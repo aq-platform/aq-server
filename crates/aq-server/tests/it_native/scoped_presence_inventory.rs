@@ -598,10 +598,13 @@ async fn swarm_reads_never_block_inventory_v2_on_the_node_row() {
 
     // A reader that locks through the authority loader (the old read).
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
     let locking = tokio::spawn({
-        let (state, pool, stop) = (state.clone(), pool.clone(), stop.clone());
+        let (state, pool, stop, started) =
+            (state.clone(), pool.clone(), stop.clone(), started.clone());
         async move {
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                started.notify_one();
                 let mut tx = pool.begin().await.unwrap();
                 sqlx::query("SET LOCAL lock_timeout='250ms'")
                     .execute(&mut *tx)
@@ -618,7 +621,7 @@ async fn swarm_reads_never_block_inventory_v2_on_the_node_row() {
             }
         }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    started.notified().await;
     let mut request = next_inventory(&c.request);
     let (status, _, body) = post_inventory(&c, &request).await;
     assert_eq!(status, 200, "{body}");
@@ -627,6 +630,7 @@ async fn swarm_reads_never_block_inventory_v2_on_the_node_row() {
 
     // Success case: the Swarm read loops on the same node and attempt.
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (read, mut done) = tokio::sync::mpsc::unbounded_channel();
     let reader = tokio::spawn({
         let (app, stop) = (app.clone(), stop.clone());
         async move {
@@ -638,16 +642,20 @@ async fn swarm_reads_never_block_inventory_v2_on_the_node_row() {
                     status.as_u16(),
                     body["data"]["server"]["running_agents"].clone(),
                 ));
+                let _ = read.send(());
             }
             statuses
         }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    done.recv().await.unwrap();
     for _ in 0..5 {
         request = next_inventory(&request);
         let (status, _, body) = post_inventory(&c, &request).await;
         assert_eq!(status, 200, "{body}");
     }
+    // One more read after the writes: the reads loop alongside them.
+    while done.try_recv().is_ok() {}
+    done.recv().await.unwrap();
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let reads = reader.await.unwrap();
     drop(held);

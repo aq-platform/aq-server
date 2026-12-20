@@ -49,7 +49,6 @@ admitted nodes, no capacity warning and no lock waits.
 - Each refusal records a specific poll decision named after its inspection
   evidence: `hosted_workspace_git_home_unavailable`,
   `..._execution_not_container`, `..._environment_not_allowed`,
-  `..._node_not_qualified`, `..._qualified_boot_differs`,
   `..._backend_not_docker_local`, `..._container_confinement_unavailable`,
   `..._bind_paths_unadvertised`, `..._environment_not_listed`,
   `..._harness_container_unavailable` and `..._template_not_ready_on_boot`.
@@ -72,21 +71,28 @@ unqualified or stale-boot node still receives no offer.
 attempt that fails and is released, so the retry has history. A second node
 is admitted with all components and an idle slot. Then:
 
-1. The polling node's qualification is for an earlier boot. It gets no offer,
-   records `hosted_workspace_qualified_boot_differs`, and the task has no
+1. The polling node polls without workspace bind paths. It gets no offer,
+   records `hosted_workspace_bind_paths_unadvertised`, and the task has no
    hold. With the fix disabled, the same test fails on the recorded
    `hosted_workspace_capacity_unavailable` hold with the incident's message.
 2. The admitted peer's latest poll advertises zero slots. Inspection then
    reports `hosted_workspace_no_idle_slot` naming the peer.
-3. The peer's qualification goes stale (a different boot). No node is
+3. Neither node's template is ready on its current boot. No node is
    admitted, the hold is recorded, and no attempt is created.
-4. The polling node is qualified for its current boot with an idle slot. The
+4. The polling node's template is ready on its current boot and it has an
+   idle slot. The
    retry is granted there once, a repeated poll redelivers the same attempt,
    exactly one attempt holds the task, and the hold clears.
 
 The previous decision assertion in
 `ineligible_hosted_polls_preserve_missing_capability_until_review` now
-expects `hosted_workspace_node_not_qualified`.
+expects `hosted_workspace_bind_paths_unadvertised`.
+
+Self-repair (2026-12-19) retired the operator's node map
+`[projects.hosted_git_postgres_nodes]` and its two decisions
+(`..._node_not_qualified`, `..._qualified_boot_differs`). Nodes now qualify
+themselves with the project's `sandbox_check` Setting; an unqualified node
+records `node_not_qualified` after selection.
 
 ## Open with Global
 

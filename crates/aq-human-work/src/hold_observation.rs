@@ -69,7 +69,7 @@ pub fn workspace_approval(
     ))
 }
 
-pub fn recovery(row: &PgRow, retry: Option<&Value>, now: i64) -> Option<Value> {
+pub fn recovery(row: &PgRow, now: i64) -> Option<Value> {
     if let Some(at) = positive(row.get("recovery_started_at_ms"))
         && let Some(expiry) = positive(row.get("recovery_deadline_ms"))
     {
@@ -97,19 +97,7 @@ pub fn recovery(row: &PgRow, retry: Option<&Value>, now: i64) -> Option<Value> {
         return Some(fact);
     }
 
-    let next = retry?["next_check_at_ms"]
-        .as_i64()
-        .filter(|next| *next > now)?;
-    let session = row.get::<Option<Uuid>, _>("retry_session_id")?;
-    let mut fact = observation(
-        "recovery_retry_scheduled",
-        "aq_scheduler",
-        "AQ will retry after the recorded launch backoff.",
-        row.get("retry_at_ms"),
-    );
-    fact["next_retry_at_ms"] = json!(next);
-    fact["recovery_session_id"] = json!(session);
-    Some(fact)
+    None
 }
 
 pub fn result_wait(row: &PgRow, readiness: &Value, reasons: &[Value], now: i64) -> Option<Value> {

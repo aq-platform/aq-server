@@ -58,10 +58,18 @@ impl Poll<'_> {
         // cannot consume an output page or advance its transport watermark.
         let query = match mode {
             PollMode::Full => {
-                "SELECT o.outbox_id,s.identity::text FROM terminal_outbox o JOIN terminal_sessions s ON s.terminal_id=o.terminal_id WHERE s.node_id=$1 AND s.boot_id=$4 AND ($5::uuid IS NULL OR s.attempt_id=$5) AND o.outbox_id>$2 AND o.kind NOT IN('input','epoch_input') AND NOT o.claimed AND NOT o.acknowledged AND(o.expires_at_ms IS NULL OR o.expires_at_ms>$3) ORDER BY o.outbox_id LIMIT 64"
+                concat!(
+                    "SELECT o.outbox_id,s.identity::text FROM terminal_outbox o JOIN terminal_sessions s ON s.terminal_id=o.terminal_id WHERE s.node_id=$1 AND s.boot_id=$4 AND ",
+                    served!(),
+                    " AND ($5::uuid IS NULL OR s.attempt_id=$5) AND o.outbox_id>$2 AND o.kind NOT IN('input','epoch_input') AND NOT o.claimed AND NOT o.acknowledged AND(o.expires_at_ms IS NULL OR o.expires_at_ms>$3) ORDER BY o.outbox_id LIMIT 64"
+                )
             }
             PollMode::Output => {
-                "SELECT o.outbox_id,s.identity::text FROM terminal_outbox o JOIN terminal_sessions s ON s.terminal_id=o.terminal_id WHERE s.node_id=$1 AND s.boot_id=$4 AND ($5::uuid IS NULL OR s.attempt_id=$5) AND o.outbox_id>$2 AND o.kind='watch' AND NOT o.claimed AND NOT o.acknowledged AND(o.expires_at_ms IS NULL OR o.expires_at_ms>$3) ORDER BY o.outbox_id LIMIT 64"
+                concat!(
+                    "SELECT o.outbox_id,s.identity::text FROM terminal_outbox o JOIN terminal_sessions s ON s.terminal_id=o.terminal_id WHERE s.node_id=$1 AND s.boot_id=$4 AND ",
+                    served!(),
+                    " AND ($5::uuid IS NULL OR s.attempt_id=$5) AND o.outbox_id>$2 AND o.kind='watch' AND NOT o.claimed AND NOT o.acknowledged AND(o.expires_at_ms IS NULL OR o.expires_at_ms>$3) ORDER BY o.outbox_id LIMIT 64"
+                )
             }
         };
         let rows = sqlx::query(query)

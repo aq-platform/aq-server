@@ -249,6 +249,7 @@ pub(super) async fn record_result_after_start(
             .bind(binding.attempt_id).bind(node_id).execute(pool).await.unwrap();
     }
     let report = ResultReport {
+        agent_turns: None,
         schema_version: 1,
         operation_id: Uuid::new_v4(),
         report_id,

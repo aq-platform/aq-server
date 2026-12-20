@@ -84,7 +84,7 @@ pub(crate) async fn recover_unretained_completion(
     if import_pending {
         return Ok(Some("source_import_pending"));
     }
-    let facts = automatic::refresh_stopped_facts_locked(tx, &r).await?;
+    let facts = automatic::refresh_stopped_facts_locked(state, tx, &r).await?;
     if facts.source_retained {
         return Ok(Some("result_source_already_retained"));
     }

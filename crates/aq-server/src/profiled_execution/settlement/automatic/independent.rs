@@ -506,7 +506,7 @@ pub(crate) async fn show(state: &AppState, s: &Subject<'_>, supervisor: bool) ->
         .map_err(db)?;
     eligible_locked(state, &mut tx, &r, s, None, supervisor).await?;
     let frozen = freeze(state, &mut tx, &r).await?;
-    let quiescent = refresh_stopped_facts_locked(&mut tx, &r)
+    let quiescent = refresh_stopped_facts_locked(state, &mut tx, &r)
         .await?
         .effects_quiescent;
     // Read-only: an effect reconciliation is kept only by the decision.
@@ -606,7 +606,7 @@ pub(crate) async fn accept(
     fence_actor(state, &mut tx, actor).await?;
     // Reconcile the attempt's outstanding effects and retain its source. The
     // progress is kept even when the decision must wait for the rest.
-    let mut facts = refresh_stopped_facts_locked(&mut tx, &r).await?;
+    let mut facts = refresh_stopped_facts_locked(state, &mut tx, &r).await?;
     let attempt = r.report.binding.attempt_id;
     let mut hot = lock_hot_state(&mut tx, attempt).await.map_err(db)?;
     let mut checkout = None;
@@ -831,7 +831,7 @@ pub(super) async fn send_fences(
             "the synced main or project binding changed before dispatch",
         ));
     }
-    if let Some(why) = missing_facts(refresh_stopped_facts_locked(tx, r).await?) {
+    if let Some(why) = missing_facts(refresh_stopped_facts_locked(state, tx, r).await?) {
         return Err(refused(why));
     }
     Ok(())

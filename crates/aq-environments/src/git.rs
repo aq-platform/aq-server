@@ -1,4 +1,5 @@
-//! Spec 0017 §6.3: a builder fetches its job's
+//! Spec 0017 §6.3: a builder fetches its job's (and a node its open
+//! qualification job's, [`crate::qualify`])
 //! commit through the server's `/v1/git/<repository>/…` route with its node
 //! credential and `AQ-Environment-Job: <job_id>` instead of `AQ-Attempt`.
 //! The job grant is fetch-only, for the job's repository, while the node
@@ -43,7 +44,9 @@ pub async fn serve(
     }
     let commit: Option<String> = sqlx::query_scalar(
         "SELECT commit FROM environment_jobs WHERE job_id=$1 AND state='claimed' \
-         AND claimed_by=$2 AND lease_until>now() AND repository_id=$3",
+         AND claimed_by=$2 AND lease_until>now() AND repository_id=$3 \
+         UNION ALL SELECT commit FROM node_project_qualifications WHERE job_id=$1 \
+         AND node_id=$2 AND passed IS NULL AND repository_id=$3 AND commit IS NOT NULL",
     )
     .bind(job)
     .bind(node)

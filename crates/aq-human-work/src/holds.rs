@@ -170,7 +170,14 @@ pub async fn recorded_hold(
 ) -> Option<Value> {
     let h = current?;
     let phrase = aq_machine_control::holds::phrase(&h.reason);
-    let mut shown = task_hold(h.attempt_id, &h.status, &h.reason, &phrase);
+    let mut shown = task_hold(
+        h.attempt_id.unwrap_or_default(),
+        &h.status,
+        &h.reason,
+        &phrase,
+    );
+    shown["attempt_id"] = json!(h.attempt_id);
+    shown["ends_on"] = json!(aq_machine_control::holds::ends_on_words(&h.ends_on));
     if h.reason == "stall_quarantined"
         && execution["stall"]["reason"] == "harness_silence"
         && execution["stall"]["task_claim"] == json!(h.attempt_id)
@@ -181,7 +188,8 @@ pub async fn recorded_hold(
         );
     }
     if aq_machine_control::holds::is_budget_hold(&h.reason)
-        && let Some(evidence) = delivery::budget_evidence(pool, project, task, h.attempt_id).await
+        && let Some(attempt) = h.attempt_id
+        && let Some(evidence) = delivery::budget_evidence(pool, project, task, attempt).await
     {
         let mut shown = shown;
         if let Some(Value::String(message)) = shown.get_mut("message") {
@@ -543,27 +551,4 @@ pub(crate) fn launch_overdue_reason(o: &aq_machine_control::lapse::Overdue) -> V
     json!({"code":"launch_overdue","attempt_id":o.attempt_id,"node_id":o.node_id,
         "blocker_owner":"aq_scheduler","wake_condition":"launch_overdue_settlement",
         "message":message})
-}
-
-/// The derived wake for repeated worker interruptions or verified nonstarts.
-pub async fn launch_retry_wait(pool: &PgPool, task: Uuid, now_ms: i64) -> Option<Value> {
-    use aq_profiled_state::{replacement, replacement_sql};
-    let now = u64::try_from(now_ms).ok()?;
-    let mut conn = pool.acquire().await.ok()?;
-    let priors = replacement_sql::load(&mut conn, task).await.ok()?;
-    if priors.len() < 2 {
-        return None;
-    }
-    let settings = aq_role_settings::selection_defaults(&mut conn).await.ok()?;
-    let (attempt, next) = replacement::launch_retry_after(&priors, settings.launch_retry_backoff)?;
-    (now < next).then(|| {
-        json!({
-            "code": replacement::LAUNCH_BACKOFF,
-            "attempt_id": attempt,
-            "message": "Repeated verified worker failures delayed the next attempt. AQ will recheck worker placement after the backoff.",
-            "blocker_owner": "aq_scheduler",
-            "wake_condition": "launch_retry_backoff_elapsed",
-            "next_check_at_ms": next,
-        })
-    })
 }

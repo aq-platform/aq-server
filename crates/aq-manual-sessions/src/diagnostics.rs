@@ -8,7 +8,6 @@ use axum::{
 use sqlx::Row;
 pub mod held_slot;
 mod receiver;
-pub mod recovery;
 mod release;
 use receiver::Receiver;
 
@@ -112,7 +111,7 @@ async fn request(
     }
     let held_slot: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM held_slot_diagnostics WHERE operation_id=$1
-         UNION ALL SELECT 1 FROM worker_receipt_recoveries WHERE operation_id=$1)",
+)",
     )
     .bind(req.operation_id)
     .fetch_one(&mut *tx)
@@ -193,19 +192,12 @@ async fn poll(
     let receiver = Receiver::from_headers(&headers)?;
     let supports_release = receiver.supports(SLOT_RELEASE);
     let supports_hold = receiver.supports(held_slot::KIND);
-    let supports_recovery = receiver.supports(recovery::KIND);
-    let reads_cache = supports_recovery && receiver.supports(recovery::CACHED);
-    let compares_ack = receiver.supports(recovery::ACK);
     let hold_receipt = req
         .report
         .as_ref()
         .is_some_and(|r| r["phase"] == held_slot::PHASE);
-    let recovery_receipt = req
-        .report
-        .as_ref()
-        .is_some_and(|r| r["phase"] == recovery::PHASE);
     let mut tx = s.pool.begin().await?;
-    if supports_release || supports_hold || hold_receipt || supports_recovery || recovery_receipt {
+    if supports_release || supports_hold || hold_receipt {
         aq_machine_control::allocation::lock(&mut tx, node)
             .await
             .map_err(management::storage)?;
@@ -219,12 +211,7 @@ async fn poll(
         return Err(Error::enrolled_worker_required());
     }
     if let (Some(id), Some(report)) = (req.operation_id, req.report) {
-        if recovery_receipt {
-            if !supports_recovery {
-                return Err(conflict("Receipt recovery receiver not advertised"));
-            }
-            recovery::save(&mut tx, node, id, report).await?;
-        } else if hold_receipt {
+        if hold_receipt {
             let report = serde_json::from_value(report)
                 .map_err(|_| bad("Invalid held-slot diagnostic receipt"))?;
             held_slot::save(&mut tx, node, receiver.id, id, report).await?;
@@ -237,7 +224,7 @@ async fn poll(
         tx.commit().await?;
         return Ok(Json(json!({"operation_id":null})));
     }
-    let boot = if supports_hold || supports_recovery {
+    let boot = if supports_hold {
         held_slot::identity(&mut tx, node).await?.1
     } else {
         None
@@ -245,12 +232,6 @@ async fn poll(
     receiver.record(&mut tx, node, boot).await?;
     // The receiver has one receipt cache. Keep its diagnosis ahead of later jobs.
     if supports_hold && let Some(job) = held_slot::dispatch(&mut tx, node, receiver.id).await? {
-        tx.commit().await?;
-        return Ok(Json(job));
-    }
-    if supports_recovery
-        && let Some(job) = recovery::dispatch(&mut tx, node, reads_cache, compares_ack).await?
-    {
         tx.commit().await?;
         return Ok(Json(job));
     }
@@ -281,14 +262,6 @@ async fn poll(
         && let Some(boot) = boot
     {
         held_slot::restart::inspect(&mut tx, node, boot, receiver.id).await?
-    } else {
-        job
-    };
-    let job = if supports_recovery
-        && job.is_none()
-        && let Some(boot) = boot
-    {
-        recovery::restart::replay(&mut tx, node, boot, reads_cache, compares_ack).await?
     } else {
         job
     };

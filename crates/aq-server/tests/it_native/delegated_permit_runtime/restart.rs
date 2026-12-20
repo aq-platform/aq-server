@@ -156,6 +156,7 @@ pub(super) async fn exercise(
         panic!("remote attempt")
     };
     let report = aq_admission::transport::ResultReport {
+        agent_turns: None,
         schema_version: 1,
         operation_id: Uuid::new_v4(),
         report_id: Uuid::new_v4(),

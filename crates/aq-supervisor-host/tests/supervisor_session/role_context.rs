@@ -41,3 +41,16 @@ fn internal_channels_and_tool_parameters_keep_ids() {
         );
     }
 }
+
+#[test]
+fn supervisors_narrow_and_only_widening_reaches_the_owner() {
+    for (name, role) in ROLES {
+        for rule in [
+            "Only a choice that widens scope, crosses projects or cannot be undone becomes an owner question, asked with choices",
+            "\"Retry\", \"CI failed\", \"conflict\" and \"no changes\" are never owner questions",
+            "tell the owner with supervisor.post: a notice, not a question",
+        ] {
+            assert!(role.contains(rule), "{name} context missing: {rule}");
+        }
+    }
+}
