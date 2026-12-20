@@ -7,7 +7,8 @@
 //! step; for `logs`, the step that failed).
 use crate::executor::Steps;
 use crate::output::{self, Tail};
-use crate::protocol::{Mark, PROGRESS_SCHEMA, Progress, Request};
+use crate::protocol::{self, Mark, PROGRESS_SCHEMA, Progress, Request};
+use crate::rollout::{self, RolloutFailure};
 use crate::spool::Spool;
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -68,6 +69,11 @@ pub struct HostConfig {
     /// Restores `AQ_HOST_PREVIOUS_COMMIT` (or the build before the last
     /// activation) and restarts the service.
     pub rollback: Option<Vec<String>>,
+    /// The log the supervisor rollout in `activate` (or another step) writes,
+    /// such as the roll-supervisors log. When a step fails and this file was
+    /// written while it ran, the receipt keeps its failing `prove_delivery`
+    /// probe and its redacted last lines (see [`crate::rollout`]).
+    pub supervisor_rollout_log: Option<PathBuf>,
     /// Prints, for the receipt, what the host knows about the failed
     /// `AQ_HOST_STEP` (a probe result, the tail of a log the step keeps, the
     /// server's log after a failed health check). Optional.
@@ -116,6 +122,8 @@ pub struct CommandHost {
     /// Credential values in this process's environment, which every command
     /// inherits; they never reach a receipt.
     secrets: Vec<String>,
+    /// The first rollout failure since the executor last took it.
+    rollout: Mutex<Option<RolloutFailure>>,
 }
 impl CommandHost {
     pub fn new(config: HostConfig) -> Result<Self, reqwest::Error> {
@@ -130,6 +138,7 @@ impl CommandHost {
             config,
             http,
             secrets,
+            rollout: Mutex::default(),
         })
     }
 
@@ -200,6 +209,7 @@ impl CommandHost {
         let Some(argv) = command else {
             return Err(format!("the host file configures no {name} command"));
         };
+        let started = std::time::SystemTime::now();
         let (ending, err, out) = match self.capture(argv, request, commit, name).await {
             Ok(captured) => captured,
             // Not started: no exit code and no output, so say so with the argv.
@@ -211,7 +221,22 @@ impl CommandHost {
         };
         let Some(ending) = ending else { return Ok(()) };
         let logs = self.logs(request, name).await;
-        let detail = output::failure(name, argv, &ending, &err, &out, &logs, &self.secrets);
+        let mut detail = output::failure(name, argv, &ending, &err, &out, &logs, &self.secrets);
+        let log = self
+            .config
+            .supervisor_rollout_log
+            .as_deref()
+            .and_then(|path| rollout::read_fresh_log(path, started));
+        let failure =
+            rollout::from_failure(log.as_deref(), &err.text(), &out.text(), &self.secrets);
+        if let Some(failure) = failure {
+            // The cause names the probe; the generic text stays below it.
+            if let Some(cause) = failure.cause() {
+                detail = protocol::bounded(&format!("{name}: {cause}\n{detail}"));
+            }
+            let mut kept = self.rollout.lock().unwrap_or_else(|e| e.into_inner());
+            kept.get_or_insert(failure);
+        }
         tracing::warn!(operation = %request.operation_id, step = name, %detail, "host command failed");
         Err(detail)
     }
@@ -283,6 +308,12 @@ impl Steps for CommandHost {
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
+    }
+    fn take_rollout_failure(&self) -> Option<RolloutFailure> {
+        self.rollout
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
     fn progress(&self, request: &Request, phases: &[Mark]) {
         let progress = Progress {
@@ -448,6 +479,112 @@ mod tests {
             settlement.detail,
             "build: `sh -c exit 1` failed: exit code 1; it wrote nothing to stdout or stderr (the build command must print why it failed)"
         );
+    }
+
+    /// A deploy whose supervisor rollout fails a `prove_delivery` probe
+    /// (task b5baa037: a Codex canary out of credits read as "Supervisor
+    /// rollout exited 1"). The receipt and the settlement name the probe and
+    /// keep the redacted, bounded rollout log tail; an unidentifiable failure
+    /// keeps the generic cause and the tail.
+    #[tokio::test]
+    async fn a_failed_supervisor_rollout_names_its_probe_and_keeps_the_log_tail() {
+        use crate::executor::execute;
+        use crate::protocol::{ErrorCode, Outcome};
+        use crate::rollout::{LOG_TAIL_MAX_BYTES, LOG_TAIL_MAX_LINES};
+        use crate::settle::from_receipt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("roll-supervisors.log");
+        // A stale log from an earlier rollout is never read.
+        std::fs::write(&log, "prove_delivery cursor_advanced: FAIL\n").unwrap();
+        let secret = ["hunter", "2", "hunter", "2"].concat();
+        let failing = format!(
+            "for i in $(seq 1 300); do echo \"roll: step $i\"; done >> {log}\n\
+             echo 'prove_delivery cursor_advanced ok' >> {log}\n\
+             echo 'prove_delivery fresh_command: FAIL canary=codex-canary (insufficient credits)' >> {log}\n\
+             echo 'codex: PASSWORD={secret} Authorization: Bearer {bearer}' >> {log}\n\
+             echo 'Supervisor rollout exited 1' >&2\nexit 1\n",
+            log = log.display(),
+            bearer = "b".repeat(40),
+        );
+        let script = dir.path().join("activate.sh");
+        std::fs::write(&script, &failing).unwrap();
+        let h = host(&format!(
+            "build=['true']\nsupervisor_rollout_log={log:?}\nactivate=['sh',{script:?}]\nrollback=['true']",
+            log = log.display().to_string(),
+            script = script.display().to_string(),
+        ));
+        // Set the stale log's time well before the command starts.
+        let old = std::time::SystemTime::now() - Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&log)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let mut req = request();
+        req.health_timeout_secs = 0;
+        let receipt = execute(&h, &req, &|| 0).await;
+        assert_eq!(receipt.error, Some(ErrorCode::RollbackFailed));
+        assert_ne!(receipt.outcome, Outcome::Succeeded);
+        assert!(receipt.well_formed(), "{receipt:?}");
+        assert!(
+            receipt.detail.starts_with(
+                "the rollback did not restore a healthy server; activate: supervisor rollout failed: prove_delivery probe fresh_command (canary codex-canary) failed\nactivate: `sh "
+            ),
+            "{}",
+            receipt.detail
+        );
+        assert!(receipt.detail.contains("Supervisor rollout exited 1"));
+        let rollout = receipt.rollout.clone().expect("the rollout failure");
+        assert_eq!(rollout.probe.as_deref(), Some("fresh_command"));
+        assert_eq!(rollout.canary.as_deref(), Some("codex-canary"));
+        let tail = &rollout.log_tail;
+        assert!(tail.len() <= LOG_TAIL_MAX_BYTES && tail.lines().count() == LOG_TAIL_MAX_LINES);
+        assert!(
+            tail.contains("prove_delivery fresh_command: FAIL")
+                && tail.contains("PASSWORD=[redacted]")
+        );
+        assert!(
+            !tail.contains(&secret) && !tail.contains(&"b".repeat(40)),
+            "{tail}"
+        );
+        assert!(
+            !tail.contains("roll: step 1\n"),
+            "only the last lines: {tail}"
+        );
+        let settled = from_receipt(req.kind, req.commit.as_deref(), &receipt);
+        assert_eq!(settled.rollout.as_ref(), Some(&rollout));
+        assert_eq!(h.take_rollout_failure(), None, "taken by the receipt");
+
+        // No probe in the log: the generic cause and the tail.
+        std::fs::write(
+            &script,
+            format!("echo 'roll: pulling images' > {}\necho 'Supervisor rollout exited 1' >&2\nexit 1\n", log.display()),
+        )
+        .unwrap();
+        let receipt = execute(&h, &req, &|| 0).await;
+        assert!(
+            receipt
+                .detail
+                .starts_with("the rollback did not restore a healthy server; activate: `sh ")
+                && !receipt.detail.contains("prove_delivery"),
+            "{}",
+            receipt.detail
+        );
+        assert!(receipt.detail.contains("Supervisor rollout exited 1"));
+        let rollout = receipt.rollout.expect("the tail is kept");
+        assert_eq!(rollout.probe, None);
+        assert!(
+            rollout.log_tail.ends_with("roll: pulling images"),
+            "{}",
+            rollout.log_tail
+        );
+
+        // A failure with no fresh log and no probe carries no rollout.
+        let plain = host(
+            "build=['true']\nactivate=['sh','-c','echo broken >&2; exit 1']\nrollback=['true']",
+        );
+        assert_eq!(execute(&plain, &req, &|| 0).await.rollout, None);
     }
 
     #[tokio::test]
