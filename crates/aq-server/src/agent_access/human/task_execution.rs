@@ -287,6 +287,23 @@ fn released(predecessor: Uuid, created: bool) -> Outcome {
     )
 }
 
+/// [`released`], also naming the never-started handoff predecessor that
+/// `operation` settled, if it did.
+async fn released_by(
+    conn: &mut sqlx::PgConnection,
+    operation: Uuid,
+    predecessor: Uuid,
+    created: bool,
+) -> Result<Outcome> {
+    use crate::profiled_execution::handoff;
+    let mut outcome = released(predecessor, created);
+    if handoff::settled_by(conn, predecessor, operation).await? {
+        let settlement = existing::entity(handoff::NONSTART_SETTLEMENT, predecessor, None);
+        outcome.receipt_refs.push(settlement);
+    }
+    Ok(outcome)
+}
+
 /// Confirm an observation of an existing release in the same transaction as
 /// its intent marker. A released intent whose operation is still unresolved
 /// can then recover the original creator's receipt after a lost confirmation.
@@ -307,7 +324,8 @@ pub(crate) async fn record_retry_release(
         .await
         .map_err(crate::error::db)?;
     if let Some(original) = existing.filter(|_| newly_marked) {
-        finish_retry(tx, &original, released(predecessor, false), now).await?;
+        let outcome = released_by(tx, operation, predecessor, false).await?;
+        finish_retry(tx, &original, outcome, now).await?;
         return Ok(false);
     }
     Ok(true)
@@ -807,8 +825,18 @@ async fn execute(
         {
             return Ok(stale_or_overridden(task, prior_override));
         }
+        // A successor held because its handoff predecessor never started and left
+        // nothing to inherit: the retry settles that predecessor (its receipt).
+        crate::profiled_execution::handoff::settle_nonstart(
+            state,
+            task,
+            r.predecessor,
+            p.operation_id,
+        )
+        .await?;
         let created = replacement::release_counted(state, task, r, None, owner_operation).await?;
-        Ok::<_, AppError>(released(r.predecessor, created))
+        let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
+        released_by(&mut conn, p.operation_id, r.predecessor, created).await
     };
     run.await.unwrap_or_else(|error| {
         if let AppError::Conflict(reason) = &error

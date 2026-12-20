@@ -671,6 +671,8 @@ async fn capacity_wait_counts_cached_objects_once_and_each_checkout_path() {
 mod disk_accounting;
 #[path = "source_inventories/lfs_checkpoints.rs"]
 mod lfs_checkpoints;
+#[path = "source_inventories/lfs_exchange.rs"]
+mod lfs_exchange;
 #[path = "source_inventories/lfs_recovery.rs"]
 mod lfs_recovery;
 #[path = "source_inventories/returned_checkouts.rs"]

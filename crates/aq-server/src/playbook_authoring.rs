@@ -311,6 +311,9 @@ impl authoring::Server for AppState {
     fn now_ms(&self) -> i64 {
         (self.clock)().timestamp_millis()
     }
+    fn reinstalls(&self) -> authoring::complete::reinstall::Reinstalls {
+        self.internal_work.authoring().reinstalls().clone()
+    }
     async fn submit(&self, id: Uuid, request: &aq_internal_work::Request) -> Result<()> {
         let submitted = self.internal_work.submit_as(id, request).await;
         submitted

@@ -1909,6 +1909,18 @@ async fn engine_controls_answer_through_commands_as_their_routes_do() {
     let via = command(&app, "playbook.status", json!({})).await;
     assert_eq!(via.0, 200, "{}", via.1);
     assert_eq!(via, direct);
+    // Task 7817fa9e: the start-up reinstall is degraded until it has run;
+    // with no active authored playbook it is ready and delivery not authored.
+    let reinstall = &via.1["playbook_reinstall"];
+    assert_eq!(reinstall["status"], "degraded", "{reinstall}");
+    assert_eq!(reinstall["delivery"], "pending", "{reinstall}");
+    let reinstalls = aq_playbook_authoring::Server::reinstalls(&e.f.state);
+    aq_playbook_authoring::complete::reinstall::pass(&e.f.state, &reinstalls).await;
+    let after = command(&app, "playbook.status", json!({})).await;
+    let reinstall = &after.1["playbook_reinstall"];
+    assert_eq!(reinstall["status"], "ready", "{reinstall}");
+    assert_eq!(reinstall["delivery"], "not_authored", "{reinstall}");
+    assert_eq!(reinstall["sources"], json!([]), "{reinstall}");
     assert_eq!(
         via.1["held_events"][0]["event_id"],
         event.to_string(),

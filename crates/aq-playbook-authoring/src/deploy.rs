@@ -84,26 +84,41 @@ pub trait Server: Host + Deployer {
     }
     /// The server clock, in milliseconds since the Unix epoch.
     fn now_ms(&self) -> i64;
+    /// Where each active playbook is on its way back into the engine after a
+    /// start: [`crate::serve`] records it here, status reads show it. A server
+    /// that returns a new value each call has the reinstall but cannot show it.
+    fn reinstalls(&self) -> crate::complete::reinstall::Reinstalls {
+        crate::complete::reinstall::Reinstalls::default()
+    }
     /// Submits the internal task `id`; submitting an id again changes nothing.
     fn submit(&self, id: Uuid, request: &Request) -> impl Future<Output = Result<()>> + Send;
 }
 
-/// The engine for authored playbooks, published when its owner opens it.
-pub struct Deployment<D>(Arc<RwLock<Option<Arc<D>>>>);
+/// The engine for authored playbooks, published when its owner opens it,
+/// and the reinstall of the active playbooks into it after a start.
+pub struct Deployment<D>(
+    Arc<RwLock<Option<Arc<D>>>>,
+    crate::complete::reinstall::Reinstalls,
+);
 
 impl<D> Clone for Deployment<D> {
     fn clone(&self) -> Self {
-        Self(self.0.clone())
+        Self(self.0.clone(), self.1.clone())
     }
 }
 
 impl<D> Default for Deployment<D> {
     fn default() -> Self {
-        Self(Arc::default())
+        Self(Arc::default(), Default::default())
     }
 }
 
 impl<D> Deployment<D> {
+    /// The reinstall state of this server's active playbooks (shared).
+    pub fn reinstalls(&self) -> &crate::complete::reinstall::Reinstalls {
+        &self.1
+    }
+
     pub fn set(&self, driver: Arc<D>) {
         if let Ok(mut slot) = self.0.write() {
             *slot = Some(driver);

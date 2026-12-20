@@ -160,6 +160,53 @@ the owner chat.
    `database` and `source_revision` it answered), then the `logs` output for
    `health`.
 
+   **Supervisor rollout failures.** When `activate` also rolls the
+   supervisor fleet, set `supervisor_rollout_log` in the host file to the log
+   that rollout writes (for example the roll-supervisors log). When a step
+   fails and that file was written while the step ran, `aq-host-control`
+   keeps, in the receipt's `rollout` member:
+
+   - `probe`: the failing `prove_delivery` probe (for example
+     `cursor_advanced` or `fresh_command`), and `scope` and `canary` when
+     known;
+   - `log_tail`: the last 50 lines of the log, at most 4096 bytes, redacted
+     as above.
+
+   The detail's first line then names the probe (`activate: supervisor
+   rollout failed: prove_delivery probe fresh_command (canary codex-canary)
+   failed`) above the generic text, such as `Supervisor rollout exited 1`.
+   When no probe can be identified, the detail keeps the generic text and
+   `rollout` keeps only the tail. Without the key, a probe is still read from
+   the command's own stdout and stderr. The operation (`rollout` in
+   `server.operations`), `server.status` (`control.last_operation.rollout`)
+   and the owner notice show both. A viewer's `server.status` and the agent
+   command `server.deployment` show the probe, scope and canary but not the
+   log tail.
+
+   The probe comes from this contract, which the rollout script should
+   follow: as its last line on failure, to the log or to stderr, print
+
+   ```text
+   aq-rollout-failure: {"probe":"fresh_command","scope":"fleet","canary":"codex-canary"}
+   ```
+
+   `probe` is required; `scope` and `canary` are optional; other members are
+   ignored. Each value must be a plain name (ASCII letters, digits and
+   `_ . - : / @`; at most 64 bytes for `probe`, 128 for the others), and a
+   value that looks like a credential is dropped. Without that line, the
+   newest log line that names `prove_delivery` and a failure (`fail`,
+   `error`, `timed out`, ...) is read, such as `prove_delivery fresh_command:
+   FAIL canary=codex-canary` or `prove_delivery probe=cursor_advanced failed
+   (scope=global)`.
+
+   **Operator step.** The host's rollout tooling (`roll.py` /
+   `fleet_roll`) is not in this repository. To get the probe reliably,
+   update it to print the `aq-rollout-failure:` line above when a
+   `prove_delivery` probe fails, set `supervisor_rollout_log` in the host
+   file, and install and restart `aq-host-control` from this release. Deploy
+   the server release first: an older server cannot read a receipt with a
+   `rollout` member and settles that operation as `host_timeout`.
+
    `health_url` is the server's loopback `/readyz` as the host reaches it. The
    host waits for `database: ok` and, for a deploy, `source_revision` equal to
    the commit (after a rollback, to the previous commit when known).
@@ -176,6 +223,39 @@ the owner chat.
 
 If the host stops between claiming a request and writing its receipt, the next
 start writes a failed receipt for it rather than running it again.
+
+### Diagnosing `build: exit status: 1: ` with an empty tail
+
+The four reported operations `be2c7732`, `31c3e61e`, `5b0e9a1c` and
+`cb90de48` used this older diagnostic format. The current `CommandHost::run`
+in `crates/aq-host-control/src/host.rs` uses `output::failure`, which names
+the argv and exit code and explicitly explains silent output. `execute`
+copies that error into the receipt; `settle::from_receipt` preserves it as
+the deploy operation detail. Updating the server image alone does not update
+the separately installed host daemon. The observed format is evidence of
+an older daemon or a different host-side adapter, not evidence that the
+current settlement path dropped the output.
+
+`aq-host-build` is an operator-installed command, not a script shipped in
+this repository. The empty historical detail cannot establish which build
+stage failed. `AQ_HOST_COMMIT` is passed explicitly by the current daemon;
+the command environment test exercises it. Server `/readyz` checks the
+running server and database, and the combined database/driver check does not
+execute the host build wrapper. Passing those checks or protected release
+checks does not establish that the host can prepare a release.
+
+The host operator must install the updated `aq-host-control` binary and
+restart its service separately. Inspect the service's actual executable and
+configured build argv, then inspect the retained build logs for these
+operations. Make the build wrapper emit stage diagnostics and mirror any
+private log to stdout/stderr with credentials omitted. Check its prerequisites
+under the service's user and environment: the requested commit, release
+access, build directory permissions and required tools. Any host-managed
+combined readiness command must include that wrapper's non-mutating
+prerequisite checks and fail when they fail. No such wrapper or combined
+probe is available here to modify or verify. Do not infer the original
+build failure's cause from a silent exit, or retry a deploy as a diagnostic;
+the global supervisor owns deployment after merge.
 
 ## Release checks before a deploy (`server.release_checks`)
 

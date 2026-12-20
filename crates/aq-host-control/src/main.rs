@@ -46,6 +46,7 @@ fn settle_abandoned(spool: &Spool) {
             detail: bounded("the host stopped while carrying this out; check the server"),
             commit: None,
             finished_at_ms: now_ms(),
+            rollout: None,
         };
         if let Err(error) = spool.write_receipt(&receipt) {
             tracing::error!(%error, "cannot write a receipt");

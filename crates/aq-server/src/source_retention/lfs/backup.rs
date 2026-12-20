@@ -18,6 +18,15 @@
 //! reads through that handle only, so releasing every other consumer's handle
 //! or clearing worker caches cannot break it. The sweep releases the handle
 //! after the reference ends and then asks aq-git to delete unreferenced bytes.
+//!
+//! A checkpoint range accepted through aq-git's verified exchange (Git LFS
+//! L9b) is held by that import's transfer retention handle, which covers
+//! every revision of the range, the reverted intermediate ones included.
+//! A live reference keeps the sweep from releasing it (see
+//! `checkpoint::exchange::release_handles`), so capture creates no handle of
+//! its own. Capture and restore locate each receipt object in a revision of
+//! the range (aq-git's `inspect` and `contains` walk from the head to the
+//! base) and read it through the transfer handle.
 use super::*;
 use crate::profiled_execution::git_grant::workspaces::extensions::{self, registered};
 use aq_delivery::offer_source::lfs::{self as client, Cause, Checkpoint, Descriptor};
@@ -49,7 +58,13 @@ struct Referenced {
     objects: Vec<ObjectId>,
     /// The reference's own retention handle (registered aq-git only).
     pin_handle: Option<Uuid>,
+    /// The unreleased transfer handle of the accepted L9b import that
+    /// recorded this checkpoint receipt.
+    transfer: Option<Uuid>,
 }
+
+/// The revisions a backup walks to locate the objects of one range.
+const MAX_RANGE_REVISIONS: usize = 1000;
 
 /// The handle a capture operation creates for one receipt. A replay of the
 /// capture asks aq-git for the same handle, so a lost reply never leaks one.
@@ -174,7 +189,16 @@ impl Referenced {
 
     /// Registered aq-git: retain the exact revision under the reference's
     /// own handle, then confirm central custody of every object through it.
-    async fn pin(&self, state: &AppState, backup: Uuid, operation: Uuid) -> Result<Uuid> {
+    /// An accepted L9b range is confirmed through its transfer handle
+    /// instead, and gets no handle of its own.
+    async fn pin(&self, state: &AppState, backup: Uuid, operation: Uuid) -> Result<Option<Uuid>> {
+        if let Some(transfer) = self.transfer {
+            for (object, revision, digest) in self.located(state, backup).await? {
+                self.open_at(state, backup, (&revision, &digest), transfer, &object)
+                    .await?;
+            }
+            return Ok(None);
+        }
         let source = self.consumer_handle(state, backup).await?;
         let handle = registered::pin(
             state,
@@ -189,7 +213,82 @@ impl Referenced {
         for object in &self.objects {
             self.open(state, backup, handle, &digest, object).await?;
         }
-        Ok(handle)
+        Ok(Some(handle))
+    }
+
+    /// Every receipt object of an accepted range with a revision of the
+    /// range that names it and that revision's inventory digest. The walk
+    /// starts at the head and follows parents that are not already part of
+    /// the base's history, then inspects the base; it stops once every
+    /// object is located.
+    async fn located(
+        &self,
+        state: &AppState,
+        backup: Uuid,
+    ) -> Result<Vec<(ObjectId, String, String)>> {
+        let base = self
+            .base
+            .as_deref()
+            .ok_or_else(|| self.problem(backup, None, "the receipt has no range"))?;
+        let walk = |_| self.problem(backup, None, "aq-git could not walk the range");
+        let mut wanted: Vec<&ObjectId> = self.objects.iter().collect();
+        let mut found = Vec::new();
+        let mut queue = std::collections::VecDeque::from([self.head.clone()]);
+        let mut seen = std::collections::BTreeSet::from([self.head.clone()]);
+        let mut base_reached = false;
+        while !wanted.is_empty() {
+            let revision = match queue.pop_front() {
+                Some(revision) => revision,
+                None if base_reached => {
+                    base_reached = false;
+                    base.to_owned()
+                }
+                None => break,
+            };
+            if seen.len() > MAX_RANGE_REVISIONS {
+                return Err(self.problem(
+                    backup,
+                    None,
+                    "the range has more revisions than a backup verifies",
+                ));
+            }
+            let (digest, objects) = registered::inventory(state, self.repo(), &revision)
+                .await
+                .map_err(|_| self.problem(backup, None, "aq-git could not inventory the range"))?;
+            wanted.retain(|object| {
+                if objects.get(&object.sha256) != Some(&object.size) {
+                    return true;
+                }
+                found.push(((*object).clone(), revision.clone(), digest.clone()));
+                false
+            });
+            if revision == base || wanted.is_empty() {
+                continue;
+            }
+            for parent in registered::parents(state, self.repo(), &revision)
+                .await
+                .map_err(walk)?
+            {
+                if parent == base {
+                    base_reached = true;
+                } else if !seen.contains(&parent)
+                    && !registered::contains(state, self.repo(), &parent, base)
+                        .await
+                        .map_err(walk)?
+                {
+                    seen.insert(parent.clone());
+                    queue.push_back(parent);
+                }
+            }
+        }
+        if let Some(object) = wanted.first() {
+            return Err(self.problem(
+                backup,
+                Some(object),
+                "no revision of the range names this object",
+            ));
+        }
+        Ok(found)
     }
 
     /// The exact revision's inventory digest, after checking it still names
@@ -252,8 +351,22 @@ impl Referenced {
         digest: &str,
         object: &ObjectId,
     ) -> Result<tokio::io::BufReader<tokio::net::UnixStream>> {
+        self.open_at(state, backup, (&self.head, digest), handle, object)
+            .await
+    }
+
+    /// Open one object of `revision` (with its inventory digest) under
+    /// `handle`.
+    async fn open_at(
+        &self,
+        state: &AppState,
+        backup: Uuid,
+        (revision, digest): (&str, &str),
+        handle: Uuid,
+        object: &ObjectId,
+    ) -> Result<tokio::io::BufReader<tokio::net::UnixStream>> {
         let retained = registered::Retained {
-            head: &self.head,
+            head: revision,
             inventory_sha256: digest,
             handle,
         };
@@ -276,8 +389,28 @@ impl Referenced {
     }
 
     /// Registered restore: read every object back through the reference's
-    /// own handle and verify length and SHA-256 independently.
+    /// own handle (an accepted L9b range: through its transfer handle, at a
+    /// revision of the range that names it) and verify length and SHA-256
+    /// independently.
     async fn restore_pinned(&self, state: &AppState, backup: Uuid) -> Result<()> {
+        if let Some(transfer) = self.transfer {
+            for (object, revision, digest) in self.located(state, backup).await? {
+                let reader = self
+                    .open_at(state, backup, (&revision, &digest), transfer, &object)
+                    .await?;
+                verified(reader, &object)
+                    .await
+                    .map_err(|cause| self.problem(backup, Some(&object), cause.message()))?;
+            }
+            return Ok(());
+        }
+        if self.kind == "checkpoint" && self.pin_handle.is_none() {
+            return Err(self.problem(
+                backup,
+                None,
+                "aq-git no longer retains this checkpoint range",
+            ));
+        }
         let handle = self.pin_handle.ok_or_else(|| {
             self.problem(
                 backup,
@@ -375,7 +508,13 @@ async fn objects(db: &PgPool, receipt: Uuid) -> Result<Vec<ObjectId>> {
 
 const RECEIPT: &str =
     "SELECT r.receipt_id,r.kind,r.attempt_id,r.repository_id,r.binding_generation,
-    r.operation_id,r.task_ref,r.base,r.head,r.manifest_sha256,r.manifest_size";
+    r.operation_id,r.task_ref,r.base,r.head,r.manifest_sha256,r.manifest_size,
+    (SELECT i.transfer_id FROM lfs_checkpoint_imports i
+      WHERE r.kind='checkpoint' AND i.import_operation_id=r.candidate_receipt_id
+        AND i.attempt_id=r.attempt_id AND i.checkpoint_operation_id=r.operation_id
+        AND i.repository_id=r.repository_id AND i.binding_generation=r.binding_generation
+        AND i.base=r.base AND i.head=r.head AND i.state='accepted'
+        AND i.handle_released_at_ms IS NULL) AS transfer";
 
 async fn referenced(db: &PgPool, rows: Vec<sqlx::postgres::PgRow>) -> Result<Vec<Referenced>> {
     let mut out = Vec::with_capacity(rows.len());
@@ -395,6 +534,7 @@ async fn referenced(db: &PgPool, rows: Vec<sqlx::postgres::PgRow>) -> Result<Vec
             manifest_size: row.get::<Option<i64>, _>("manifest_size").map(|s| s as u64),
             objects: objects(db, receipt_id).await?,
             pin_handle: row.try_get::<Option<Uuid>, _>("pin_handle").ok().flatten(),
+            transfer: row.get("transfer"),
         });
     }
     Ok(out)
@@ -489,10 +629,12 @@ pub(crate) async fn capture(state: &AppState, request: &Capture) -> Result<Value
     let mut pins = std::collections::BTreeMap::new();
     for reference in &references {
         if pinned {
-            let handle = reference
+            if let Some(handle) = reference
                 .pin(state, request.backup_id, request.operation_id)
-                .await?;
-            pins.insert(reference.receipt_id, handle);
+                .await?
+            {
+                pins.insert(reference.receipt_id, handle);
+            }
         } else {
             reference
                 .verify(&rt.config.git_socket, request.backup_id)
@@ -531,6 +673,30 @@ pub(crate) async fn capture(state: &AppState, request: &Capture) -> Result<Value
         .map_err(internal)?;
         if raced {
             return Err(release_pending());
+        }
+        // An L9b range is held by its transfer handle only while a live
+        // reference names its unreleased receipt. Lock both rows so the
+        // receipt cannot finish (and the sweep release the transfer) before
+        // this reference commits.
+        if let Some(transfer) = reference.transfer {
+            let held: Option<Uuid> = sqlx::query_scalar(
+                "SELECT r.receipt_id FROM lfs_source_receipts r JOIN lfs_checkpoint_imports i
+                   ON i.import_operation_id=r.candidate_receipt_id
+                 WHERE r.receipt_id=$1 AND r.released_at_ms IS NULL AND i.transfer_id=$2
+                   AND i.state='accepted' AND i.handle_released_at_ms IS NULL FOR SHARE",
+            )
+            .bind(reference.receipt_id)
+            .bind(transfer)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(internal)?;
+            if held.is_none() {
+                return Err(reference.problem(
+                    request.backup_id,
+                    None,
+                    "the checkpoint's custody finished during capture",
+                ));
+            }
         }
         sqlx::query(
             "INSERT INTO lfs_backup_references(backup_id,receipt_id,operation_id,task_id,repository_id,captured_at_ms,expires_at_ms,pin_handle)
