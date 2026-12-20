@@ -277,6 +277,14 @@ pub struct Limits {
     pub process_limit: u64,
     pub startup_context_bytes: u64,
     pub max_output_tokens: u64,
+    /// How long a running agent's session host keeps going while its worker is
+    /// away (restarting or down); 0 means until the grant deadline. Omitted
+    /// when 0, so profiles stored before the limit keep their digests.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub worker_absence_ms: u64,
+}
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 /// Where and how the harness runs (spec 0014 §5.3). It names no project and

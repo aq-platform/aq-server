@@ -64,6 +64,7 @@ fn default_execution_profile_pins_the_sandbox_and_limits() {
             process_limit: 512,
             startup_context_bytes: 262_144,
             max_output_tokens: 32_000,
+            worker_absence_ms: 0,
         }
     );
 }

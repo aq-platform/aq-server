@@ -421,9 +421,33 @@ fn execution_document_parses() {
                 process_limit: 512,
                 startup_context_bytes: 65_536,
                 max_output_tokens: 32_000,
+                worker_absence_ms: 0,
             },
         }
     );
+}
+#[test]
+fn worker_absence_is_optional_and_zero_means_the_grant_deadline() {
+    let with = |line: &str| {
+        let source = EXECUTION.replace(
+            "- max_output_tokens: 32000\n",
+            &format!("- max_output_tokens: 32000\n{line}"),
+        );
+        parse_execution(&source).unwrap()
+    };
+    // Absent and 0 are the same profile, and both render without the line.
+    let absent = parse_execution(EXECUTION).unwrap();
+    assert_eq!(absent.limits.worker_absence_ms, 0);
+    assert_eq!(with("- worker_absence_ms: 0\n"), absent);
+    assert!(!absent.to_markdown().contains("worker_absence_ms"));
+    assert!(
+        !serde_json::to_string(&absent)
+            .unwrap()
+            .contains("worker_absence_ms")
+    );
+    let present = with("- worker_absence_ms: 900000\n");
+    assert_eq!(present.limits.worker_absence_ms, 900_000);
+    assert_eq!(parse_execution(&present.to_markdown()).unwrap(), present);
 }
 #[test]
 fn execution_document_refusals_name_the_fault() {

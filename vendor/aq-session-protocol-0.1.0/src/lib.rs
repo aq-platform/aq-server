@@ -234,13 +234,21 @@ record!(LaunchBindings {
     outcome: ArtifactRef,
     graph_access_profile: ArtifactRef
 });
-record!(ResourceLimits {
-    memory_bytes: u64,
-    cpu_millis: u64,
-    process_limit: u32,
-    wall_time_ms: u64,
-    stop_grace_ms: u64
-});
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceLimits {
+    pub memory_bytes: u64,
+    pub cpu_millis: u64,
+    pub process_limit: u32,
+    pub wall_time_ms: u64,
+    pub stop_grace_ms: u64,
+    /// How long the session host keeps the agent running while its worker is
+    /// away; absent means until the grant deadline. Kept out of the schema: the
+    /// phase contract digest is computed from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub worker_absence_ms: Option<u64>,
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TerminalHost {

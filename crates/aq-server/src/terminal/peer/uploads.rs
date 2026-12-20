@@ -33,6 +33,9 @@ async fn upload_in(
     // Authenticate even empty uploads; no capability/boot bypass through an empty batch.
     let mut check = super::persistence::begin(state).await?;
     peer_rows(&mut check, node, &r.peer, Rows::Snapshot).await?;
+    for terminal in terminals.values() {
+        super::require_served(&mut check, node.id(), terminal).await?;
+    }
     check.commit().await.map_err(|_| AppError::Internal)?;
     let upload = Upload {
         state,

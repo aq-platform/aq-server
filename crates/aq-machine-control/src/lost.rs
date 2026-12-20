@@ -98,6 +98,15 @@ pub async fn check_locked(
         return Err(Error::Invalid("attempt_not_owned"));
     };
     require_held(&row)?;
+    // WS2: the host survived a worker restart and the node's current boot re-adopted it.
+    if crate::readoption::boot(conn, node, request.attempt_id)
+        .await?
+        .is_some()
+    {
+        return Err(Error::Refused(
+            "lost_attempt_host_alive: the node reports the attempt's host alive",
+        ));
+    }
     let reported: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM profiled_result_reports WHERE attempt_id=$1) \
          OR EXISTS(SELECT 1 FROM profiled_stopped_receipts WHERE attempt_id=$1)",

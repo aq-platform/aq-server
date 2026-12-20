@@ -1125,7 +1125,7 @@ async fn exercise_reboot(
         );
         return;
     }
-    let ReadoptionResult::Rebound { permit } = &adopted.results[0] else {
+    let ReadoptionResult::Rebound { permit, .. } = &adopted.results[0] else {
         panic!("not rebound: {:?}", adopted.results);
     };
     assert!(permit.credential.expose() != upgraded.permit.credential.expose());

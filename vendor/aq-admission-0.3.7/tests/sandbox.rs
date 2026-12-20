@@ -223,6 +223,7 @@ fn readopt_stopped_permit(permit: &DelegatedPermit, now_ms: u64) -> DelegatedPer
         current,
         results: vec![ReadoptionResult::Rebound {
             permit: rebound.clone(),
+            last_output_sequence: None,
         }],
     }
     .validate_for(&request, std::slice::from_ref(permit), now_ms)
