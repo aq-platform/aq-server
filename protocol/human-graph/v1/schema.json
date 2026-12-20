@@ -341,7 +341,6 @@
                               "enum": [
                                 "git_home",
                                 "inventory",
-                                "qualified_boot",
                                 "docker_local_bind_paths",
                                 "postgres_template"
                               ]
@@ -427,7 +426,6 @@
             "enum": [
               "git_home",
               "inventory",
-              "qualified_boot",
               "docker_local_bind_paths",
               "postgres_template"
             ]
@@ -455,7 +453,7 @@
         "additionalProperties": false
       },
       "HumanHostedWorkspace": {
-        "description": "Present when the task needs its project's hosted Git history and PostgreSQL 17 workspace. `git_home` is the server's side (source retention, Git HTTP, delivery enrollment). Each node eligible for the project lists its inventory boot and freshness and four components: `inventory` (an unexpired report from the registered, online boot without an offer hold), `qualified_boot` (the operator's multi-UID rootless qualification maps the node to this boot), `docker_local_bind_paths` (the node's latest poll on this boot had the DockerLocal runtime, container confinement and workspace bind paths; process-local evidence) and `postgres_template` (an allowed, admitted PostgreSQL 17 environment listed with container confinement and its template ready on this boot). A component that is not ready names its `evidence`. `admitted` is true only when every component is ready. Admission reserves no slot: `available_slots` is the most available slots any slot of the node advertised in its latest poll on this boot within the online window (process-local evidence, observed at `slots_observed_at_ms`); zero means no slot is idle.",
+        "description": "Present when the task needs its project's hosted Git history and PostgreSQL 17 workspace. `git_home` is the server's side (source retention, Git HTTP, delivery enrollment). Each node eligible for the project lists its inventory boot and freshness and three components: `inventory` (an unexpired report from the registered, online boot without an offer hold), `docker_local_bind_paths` (the node's latest poll on this boot had the DockerLocal runtime, container confinement and workspace bind paths; process-local evidence) and `postgres_template` (an allowed, admitted PostgreSQL 17 environment listed with container confinement and its template ready on this boot). A component that is not ready names its `evidence`. `admitted` is true only when every component is ready. Admission reserves no slot: `available_slots` is the most available slots any slot of the node advertised in its latest poll on this boot within the online window (process-local evidence, observed at `slots_observed_at_ms`); zero means no slot is idle.",
         "type": "object",
         "properties": {
           "environment": {
@@ -479,10 +477,6 @@
                   "format": "uuid"
                 },
                 "boot_id": {
-                  "type": "string",
-                  "format": "uuid"
-                },
-                "qualified_boot_id": {
                   "type": "string",
                   "format": "uuid"
                 },
@@ -4377,7 +4371,7 @@
           },
           {
             "type": "object",
-            "description": "The hosted workspace needs Git Home and a qualified worker with the PostgreSQL 17 template ready on its current boot.",
+            "description": "The hosted workspace needs Git Home and a multi-UID rootless DockerLocal worker with the PostgreSQL 17 template ready on its current boot.",
             "properties": {
               "code": {
                 "const": "hosted_workspace_capacity_unavailable"
@@ -4499,6 +4493,43 @@
               "node_id",
               "required",
               "available",
+              "message",
+              "recorded_at_ms"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "description": "Node `node_id` has not passed the project's `sandbox_check` Setting for `harness` at its current boot and worker build. Without `output_tail` its qualification job is queued or running; with it the commands failed there and `output_tail` is the last 4 KiB of their output. Kept until an offer of the task is published.",
+            "properties": {
+              "code": {
+                "const": "node_not_qualified"
+              },
+              "node_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "harness": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "output_tail": {
+                "type": "string",
+                "maxLength": 4096
+              },
+              "message": {
+                "type": "string",
+                "maxLength": 512
+              },
+              "recorded_at_ms": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "code",
+              "node_id",
+              "harness",
               "message",
               "recorded_at_ms"
             ],

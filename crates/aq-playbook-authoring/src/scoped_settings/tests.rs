@@ -17,6 +17,7 @@ fn catalog_defaults_and_scope_access() {
         json!(3),
         json!(3),
         json!(5),
+        json!([]),
     ];
     assert_eq!(PATTERNS.len(), defaults.len());
     for (pattern, default) in PATTERNS.iter().zip(defaults) {
@@ -62,7 +63,7 @@ fn required_checks_states_and_validation() {
         assert!(!validate_value(&PATTERNS[6], &bad));
     }
     assert!(validate_value(&PATTERNS[6], &json!(0)));
-    for limit in &PATTERNS[8..] {
+    for limit in &PATTERNS[8..10] {
         assert!(limit.key.ends_with("max_returns") || limit.key.ends_with("max_check_runs"));
         for good in [json!(0), json!(1), json!(7)] {
             assert!(validate_value(limit, &good), "{}", limit.key);
@@ -72,6 +73,34 @@ fn required_checks_states_and_validation() {
         }
     }
     assert!(!validate_value(&PATTERNS[5], &json!("false")));
+}
+
+#[test]
+fn sandbox_check_is_a_bounded_command_list() {
+    let pattern = &PATTERNS[10];
+    assert_eq!(pattern.key, "project.<id>.sandbox_check");
+    let long = "x".repeat(MAX_SANDBOX_COMMAND_BYTES);
+    for good in [
+        json!([]),
+        json!(["cargo check", "pg_isready"]),
+        json!([long]),
+    ] {
+        assert!(validate_value(pattern, &good), "{good}");
+    }
+    let many = vec![json!("true"); MAX_SANDBOX_COMMANDS + 1];
+    let too_long = "x".repeat(MAX_SANDBOX_COMMAND_BYTES + 1);
+    for bad in [
+        Value::Null,
+        json!("cargo check"),
+        json!([""]),
+        json!(["  "]),
+        json!([1]),
+        json!(["a\0b"]),
+        json!([too_long]),
+        Value::Array(many),
+    ] {
+        assert!(!validate_value(pattern, &bad));
+    }
 }
 
 fn run_shared_playbook(facts: &[(Uuid, Value)]) {

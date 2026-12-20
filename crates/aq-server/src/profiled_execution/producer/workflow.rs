@@ -1633,24 +1633,11 @@ async fn offers(
         let hosted_workspace_enabled = cfg!(feature = "project_environments") && git_enabled;
         // Each cause has its own decision, in the order and with the evidence
         // names of `task.admission.inspect`.
-        let qualified_boot = state
-            .config
-            .projects
-            .hosted_git_postgres_nodes
-            .get(&auth.id());
         let hosted_shortfall = if !workspace.hosted_postgres {
             None
         } else if !hosted_workspace_enabled {
             Some(compose::HostedShortfall::Task(
                 "hosted_workspace_git_home_unavailable",
-            ))
-        } else if qualified_boot.is_none() {
-            Some(compose::HostedShortfall::Node(
-                "hosted_workspace_node_not_qualified",
-            ))
-        } else if qualified_boot != Some(&request.identity.boot_id) {
-            Some(compose::HostedShortfall::Node(
-                "hosted_workspace_qualified_boot_differs",
             ))
         } else if runtime.backend_kind != Some(aq_selection::BackendKind::DockerLocal) {
             Some(compose::HostedShortfall::Node(
@@ -1790,6 +1777,24 @@ async fn offers(
             .iter()
             .find(|p| p.launch.digest == selected.choice.launch_digest)
             .ok_or_else(|| refused("selected launch missing"))?;
+        // Self-repair P46: the node must have passed the project's sandbox_check
+        // for the selected harness, in a sandbox set up as this attempt's.
+        #[cfg(feature = "project_environments")]
+        if let Some(refusal) = super::qualification::refusal(
+            state,
+            (auth.id(), request.identity.boot_id),
+            policy.project_id,
+            &selected.choice,
+            workspace.hosted_postgres,
+        )
+        .await?
+        {
+            crate::role_settings::offer_refused(state, task.task_id, policy.project_id, &refusal)
+                .await;
+            diagnostics.record(Some(task.task_id), refusal.code());
+            skipped.insert(task.task_id);
+            continue;
+        }
         let policy_record = effective::record(state, &state.store.pool, policy.project_id).await?;
         if let Some(replacement) = &replacement {
             // Composition and selection must succeed before admission releases

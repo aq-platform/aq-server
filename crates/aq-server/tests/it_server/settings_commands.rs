@@ -656,6 +656,11 @@ async fn scoped_playbook_dashboard_settings_use_one_revision_per_key() {
             json!(5),
             Some(json!(2)),
         ),
+        (
+            format!("{prefix}.sandbox_check"),
+            json!([]),
+            Some(json!(["pg_isready"])),
+        ),
     ] {
         let read = format!("{path}?key={key}");
         let (status, current) = f.request(None, "GET", &read, Value::Null).await;

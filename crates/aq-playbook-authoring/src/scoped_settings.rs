@@ -85,7 +85,19 @@ pub const PATTERNS: &[Pattern] = &[
         "integer",
         "Nonnegative whole number; default 5; 0 is no limit. Check runs a task may start before it hands back.",
     ),
+    // Read by aq-server's offer path and startup composition, which do not
+    // depend on this feature (`profiled_execution::producer::qualification`).
+    pattern(
+        "project.<id>.sandbox_check",
+        Class::Delegable,
+        "command_list",
+        "Default []: every node qualifies. Up to 32 shell commands of at most 4096 bytes each. A node takes the project's work only after they pass in its sandbox; agents run them before handing back.",
+    ),
 ];
+
+/// The most commands, and bytes per command, of `project.<id>.sandbox_check`.
+const MAX_SANDBOX_COMMANDS: usize = 32;
+const MAX_SANDBOX_COMMAND_BYTES: usize = 4096;
 
 fn default_value(pattern: &Pattern) -> Value {
     match pattern.key {
@@ -95,6 +107,7 @@ fn default_value(pattern: &Pattern) -> Value {
         "project.<id>.delivery.required_checks" => Value::Null,
         "project.<id>.delivery.renumber_migrations" => json!(false),
         "project.<id>.delivery.max_check_runs" => json!(5),
+        "project.<id>.sandbox_check" => json!([]),
         _ => json!(3),
     }
 }
@@ -120,6 +133,16 @@ fn validate_value(pattern: &Pattern, value: &Value) -> bool {
             .is_some_and(|s| s.is_empty() || !s.contains('\0')),
         "boolean" => value.is_boolean(),
         "integer" => value.as_i64().is_some_and(|n| n >= 0),
+        "command_list" => value.as_array().is_some_and(|commands| {
+            commands.len() <= MAX_SANDBOX_COMMANDS
+                && commands.iter().all(|c| {
+                    c.as_str().is_some_and(|c| {
+                        !c.trim().is_empty()
+                            && c.len() <= MAX_SANDBOX_COMMAND_BYTES
+                            && !c.contains('\0')
+                    })
+                })
+        }),
         "nullable_array" => {
             if aq_playbook_host::project_facts::required_checks_schema()
                 .validate(value)

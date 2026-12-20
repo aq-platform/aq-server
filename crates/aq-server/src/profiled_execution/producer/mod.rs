@@ -9,6 +9,7 @@ pub(crate) mod fairness;
 use super::native_offer::observation;
 
 mod publication;
+mod qualification;
 mod redelivery;
 mod result_startup;
 mod startup;
