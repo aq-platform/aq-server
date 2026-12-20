@@ -3,18 +3,14 @@
 //! checkpoint becomes an aq-git candidate on the predecessor's admitted base;
 //! the successor gets a fresh export of that commit, never the predecessor's
 //! export. The handoff note goes on the task thread once. Until that candidate
-<<<<<<< HEAD
 //! is ready the task is held with a recorded reason, which names who clears it
 //! and the event that does; the successor never falls back to the original base.
 //! A predecessor that can never produce the candidate (it ended without its saved
 //! work, or the candidate's outcome is final) moves the task to the owner hold
 //! [`aq_machine_control::fresh::HANDOFF_HOLD`], which an owner fresh retry releases.
-=======
-//! is ready the task is held with a recorded reason; the successor never falls
-//! back to the original base. A predecessor proven never started has no saved
-//! work; its successor inherits an earlier retained result ([`nonstart`]).
+//! A predecessor proven never started inherits an earlier retained result
+//! ([`nonstart`]), or waits for an explicit owner settlement.
 mod nonstart;
->>>>>>> refs/remotes/central/main
 use super::{replacement::Replacement, results::RecordedResult};
 use crate::{
     AppState,
@@ -317,48 +313,39 @@ async fn saved_source(
             .await
             .map_err(internal)?;
     let Some(report) = report else {
-<<<<<<< HEAD
-        let mut conn = pool.acquire().await.map_err(internal)?;
-        let why = if holds_true(&mut conn, ENDED_WITHOUT_RESULT, predecessor).await? {
-            NotReady::new(
-                "predecessor_ended_without_result",
-                OWNER,
-                format!(
-                    "The predecessor ended without recording a result, so its saved work cannot be recovered. {FRESH}"
-                ),
-            )
-        } else {
-            NotReady::new(
-                "predecessor_result_missing",
-                "aq-worker",
-                format!(
-                    "The predecessor's worker records its result with the saved checkpoint. {IF_NEVER}"
-                ),
-            )
-        };
-        return Ok(Err((why, None)));
-=======
         use nonstart::Nonstart;
         let why = match nonstart::resolve(state, task, predecessor).await? {
             Nonstart::Inherit(saved) => return Ok(Ok(*saved)),
             Nonstart::Settled => return Ok(Err(Unsaved::OwnerSettled)),
             Nonstart::NothingEarlier => NotReady::new(
                 nonstart::NOT_STARTED,
-                "project owner",
+                OWNER,
                 format!(
                     "Attempt {predecessor} never started and no earlier attempt of this task retained a result. Run task.retry on this task: AQ records that settlement and starts the successor from that attempt's retained source, which it never changed."
                 ),
             ),
-            Nonstart::Started => NotReady::new(
-                "predecessor_result_missing",
-                "aq-worker",
-                format!(
-                    "The predecessor's worker records its result with the saved checkpoint. {START_OVER}"
-                ),
-            ),
+            Nonstart::Started => {
+                let mut conn = pool.acquire().await.map_err(internal)?;
+                if holds_true(&mut conn, ENDED_WITHOUT_RESULT, predecessor).await? {
+                    NotReady::new(
+                        "predecessor_ended_without_result",
+                        OWNER,
+                        format!(
+                            "The predecessor ended without recording a result, so its saved work cannot be recovered. {FRESH}"
+                        ),
+                    )
+                } else {
+                    NotReady::new(
+                        "predecessor_result_missing",
+                        "aq-worker",
+                        format!(
+                            "The predecessor's worker records its result with the saved checkpoint. {IF_NEVER}"
+                        ),
+                    )
+                }
+            }
         };
         return Ok(Err(Unsaved::Held(why, None)));
->>>>>>> refs/remotes/central/main
     };
     let mut tx = pool.begin().await.map_err(internal)?;
     let record = super::results::load_locked(state, &mut tx, report).await?;
@@ -379,7 +366,6 @@ async fn saved_source(
         return Ok(Err(Unsaved::Held(why, None)));
     }
     let Some(source) = source else {
-<<<<<<< HEAD
         let mut conn = pool.acquire().await.map_err(internal)?;
         let why = if holds_true(&mut conn, SOURCE_REJECTED, predecessor).await? {
             NotReady::new(
@@ -398,17 +384,7 @@ async fn saved_source(
                 ),
             )
         };
-        return Ok(Err((why, project)));
-=======
-        let why = NotReady::new(
-            "saved_source_unconfirmed",
-            "aq-worker checkpoint upload and aq-git source retention",
-            format!(
-                "The worker uploads the saved checkpoint and AQ confirms its central retention. {START_OVER}"
-            ),
-        );
         return Ok(Err(Unsaved::Held(why, project)));
->>>>>>> refs/remotes/central/main
     };
     Ok(Ok(SavedSource {
         record,

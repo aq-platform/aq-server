@@ -553,6 +553,7 @@ pub const HANDOFF_TERMINAL_REASONS: [&str; 4] = [
 pub fn handoff_wake(reason: &str) -> (&'static str, &'static str) {
     match reason {
         "predecessor_result_missing" => ("aq_worker", "predecessor_result_recorded"),
+        "predecessor_not_started" => ("project_owner", "owner_retry_authorized"),
         "saved_source_unconfirmed" => ("aq_worker", "saved_source_retained"),
         "candidate_service_unavailable" => ("aq_git", "candidate_service_restored"),
         r if HANDOFF_TERMINAL_REASONS.contains(&r) => ("project_owner", "owner_retry_authorized"),
@@ -840,6 +841,11 @@ mod tests {
                 "candidate_receipt_invalid",
                 "aq_operator",
                 "handoff_evidence_repaired",
+            ),
+            (
+                "predecessor_not_started",
+                "project_owner",
+                "owner_retry_authorized",
             ),
             (
                 "predecessor_ended_without_result",
