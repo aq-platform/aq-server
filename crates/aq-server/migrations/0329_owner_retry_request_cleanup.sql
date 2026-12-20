@@ -6,4 +6,4 @@ UPDATE owner_task_retry_intents SET request=request-'policy_retry_approval'
 ALTER TABLE owner_task_retry_intents ENABLE TRIGGER owner_task_retry_intent_guard;
 DELETE FROM task_offer_refusals
  WHERE refusal->>'code' IN ('policy_retry_input_missing','retry_patch_exceeds_budget');
-UPDATE meta SET value='328' WHERE key='state_format_version';
+UPDATE meta SET value='329' WHERE key='state_format_version';
