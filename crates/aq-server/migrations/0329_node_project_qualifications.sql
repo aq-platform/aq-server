@@ -34,4 +34,4 @@ CREATE TABLE node_project_qualifications (
 CREATE INDEX node_project_qualifications_pending
     ON node_project_qualifications(node_id) WHERE passed IS NULL;
 
-UPDATE meta SET value='345' WHERE key='state_format_version';
+UPDATE meta SET value='329' WHERE key='state_format_version';
