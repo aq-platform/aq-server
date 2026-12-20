@@ -1,0 +1,374 @@
+//! A stopped attempt whose worker freed its slot without reporting a result is
+//! settled by the server (`profiled_execution::stopped_settlement`): effects
+//! reach a terminal disposition and its source is retained, so `task.retry`
+//! replaces it without `attempt.abandon`. Before, it stayed `effects_unknown`
+//! and `source_not_retained` for good, and held-slot diagnosis could only say
+//! `slot_not_reported_held`.
+use super::*;
+use aq_server::profiled_execution::stopped_settlement::{self, Settlement};
+use aq_worker_protocol::{
+    AttemptRef, CentralRetentionReceipt, ObjectAlgorithm, ObjectId, SourceBinding, SourceRole,
+    TransferManifest,
+};
+use common::supervisor::{supervised, supervisor_token};
+
+/// A granted, Started and then Stopped attempt on slot 1 that reported no result.
+async fn stopped(c: &mut Case) -> aq_admission::started::Request {
+    super::super::holds::owner_actions(c).await;
+    set_max_agents(c, 2).await;
+    register(c, 2, None).await;
+    let offer = offered(c, 1).await;
+    let start = super::super::lost::running_started(c, &offer).await;
+    aq_server::profiled_execution::stopped::record(
+        &c.env.env.state,
+        &auth(c).await,
+        &common::native_started::stop_request(&start),
+    )
+    .await
+    .unwrap();
+    start
+}
+
+async fn report_slots(c: &Case, at: u64, held: impl IntoIterator<Item = u32>) {
+    let (node, boot) = (c.env.env.node, c.request.identity.boot_id);
+    aq_swarm::machine::record(
+        &c.env.env.pool,
+        node,
+        &machine_report(node, boot, at, held),
+        at,
+    )
+    .await
+    .unwrap();
+}
+
+async fn show(c: &Case, attempt: Uuid) -> Value {
+    let mut conn = c.env.env.pool.acquire().await.unwrap();
+    let now = (c.env.env.state.clock)().timestamp_millis() as u64;
+    aq_profiled_state::replacement_sql::inspect(&mut conn, attempt, now)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+fn blockers(view: &Value) -> Vec<String> {
+    serde_json::from_value(view["replacement"]["blockers"].clone()).unwrap()
+}
+
+async fn abandoned(c: &Case, attempt: Uuid) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM profiled_stopped_dispositions WHERE attempt_id=$1)",
+    )
+    .bind(attempt)
+    .fetch_one(&c.env.env.pool)
+    .await
+    .unwrap()
+}
+
+/// The owner's task.retry replaces the settled attempt: confirmed, and the
+/// predecessor's claim is released through B4 rather than abandoned.
+async fn retried(c: &Case, attempt: Uuid) {
+    let task = c.env.lineage.task_id;
+    let now = (c.env.env.state.clock)().timestamp_millis() as u64;
+    let assessed =
+        aq_server::profiled_execution::replacement::assess_task(&c.env.env.state, task, now)
+            .await
+            .unwrap();
+    assert_eq!(
+        assessed.replacement().map(|r| r.predecessor),
+        Some(attempt),
+        "{assessed:?}"
+    );
+    let (status, body) = super::super::holds::retry(c, Uuid::new_v4(), None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
+    assert!(
+        !abandoned(c, attempt).await,
+        "task.retry needs no abandonment"
+    );
+}
+
+#[tokio::test]
+async fn a_freed_slot_settles_the_stopped_attempt_within_one_pass_and_retry_replaces_it() {
+    let mut c = setup().await;
+    let start = stopped(&mut c).await;
+    let attempt = start.binding.attempt_id;
+    let state = c.env.env.state.clone();
+    let before = show(&c, attempt).await;
+    assert_eq!(before["effects"]["kind"], "unknown", "{before}");
+    let held = blockers(&before);
+    for blocker in ["effects_unknown", "source_not_retained"] {
+        assert!(held.contains(&blocker.to_owned()), "{before}");
+    }
+
+    // While the worker still reports the slot held, its result may still come.
+    let now = (state.clock)().timestamp_millis() as u64;
+    report_slots(&c, now - 1, [1]).await;
+    assert_eq!(
+        stopped_settlement::settle(&state, attempt).await.unwrap(),
+        Settlement::NotDue("slot_still_held")
+    );
+    assert_eq!(show(&c, attempt).await["effects"]["kind"], "unknown");
+
+    // The worker frees the slot: one pass of the reconcile sweep settles it.
+    report_slots(&c, now, []).await;
+    let progress = stopped_settlement::Sweep::default()
+        .tick(&state)
+        .await
+        .unwrap();
+    assert_eq!(
+        (progress.inspected, progress.closed),
+        (1, 1),
+        "{progress:?}"
+    );
+    let view = show(&c, attempt).await;
+    assert_eq!(view["effects"]["kind"], "quiescent", "{view}");
+    assert!(
+        view["effects"]["receipt"]["id"]
+            .as_str()
+            .unwrap()
+            .starts_with(stopped_settlement::EFFECTS_RECONCILED),
+        "{view}"
+    );
+    assert_eq!(view["retention"]["kind"], "retained", "{view}");
+    assert_eq!(blockers(&view), Vec::<String>::new(), "{view}");
+    let settled = &view["stopped_settlement"];
+    assert_eq!(settled["trigger"], "slot_freed", "{view}");
+    assert_eq!(settled["effects_disposition"], "reconciled", "{view}");
+    // No checkpoint was pushed: the source disposition says what was kept and why.
+    assert_eq!(settled["source_disposition"], "input_export", "{view}");
+    assert_eq!(
+        settled["evidence"]["source"]["reason"],
+        "no_checkpoint_retained"
+    );
+    assert_eq!(settled["evidence"]["effects"]["graph_operations"], 0);
+    assert_eq!(settled["evidence"]["slot"]["reason"], "slot_reported_free");
+    // A second pass changes nothing.
+    assert_eq!(
+        stopped_settlement::settle(&state, attempt).await.unwrap(),
+        Settlement::Unchanged
+    );
+
+    // The freed slot's diagnosis names the evidence and the next action.
+    hold_diagnosis_names_the_settlement(&c, &start).await;
+
+    retried(&c, attempt).await;
+}
+
+/// worker.hold_diagnosis.request on the freed slot: still `unavailable` with
+/// `slot_not_reported_held`, now with the attempt's evidence and next action.
+async fn hold_diagnosis_names_the_settlement(c: &Case, start: &aq_admission::started::Request) {
+    let state = &c.env.env.state;
+    let pool = &c.env.env.pool;
+    let (node, boot) = (c.env.env.node, c.request.identity.boot_id);
+    sqlx::query("UPDATE nodes SET machine_key='freed-slot-laptop',slot=1 WHERE id=$1")
+        .bind(node)
+        .execute(pool)
+        .await
+        .unwrap();
+    // Held-slot diagnosis reads slot reports on the wall clock.
+    let wall = chrono::Utc::now().timestamp_millis() as u64;
+    report_slots(c, wall, []).await;
+    let worker = aq_server::build_worker_router(state.clone());
+    let token = supervisor_token(state, pool, None).await;
+    let target = json!({"machine_id":"freed-slot-laptop","node_id":node,"boot_id":boot,"slot":1,
+        "expected_attempt_id":start.binding.attempt_id,
+        "expected_generation":start.binding.assignment_generation});
+    let (status, body) = supervised(
+        &worker,
+        &token,
+        "worker.hold_diagnosis.request",
+        json!({"operation_id":Uuid::new_v4(),"target":target}),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "unavailable", "{body}");
+    assert_eq!(body["reason"], "slot_not_reported_held", "{body}");
+    let evidence = &body["attempt_evidence"];
+    assert_eq!(
+        evidence["attempt_id"],
+        json!(start.binding.attempt_id),
+        "{body}"
+    );
+    assert_eq!(evidence["stop"], "stopped", "{body}");
+    assert_eq!(evidence["result_reported"], false, "{body}");
+    assert_eq!(evidence["effects"], "quiescent", "{body}");
+    assert_eq!(
+        evidence["stopped_settlement"]["trigger"], "slot_freed",
+        "{body}"
+    );
+    assert_eq!(evidence["next_action"]["code"], "task.retry", "{body}");
+}
+
+#[tokio::test]
+async fn a_freed_slot_before_settlement_names_the_server_settlement_as_next_action() {
+    let mut c = setup().await;
+    let start = stopped(&mut c).await;
+    let state = &c.env.env.state;
+    let pool = &c.env.env.pool;
+    let (node, boot) = (c.env.env.node, c.request.identity.boot_id);
+    sqlx::query("UPDATE nodes SET machine_key='freed-slot-desktop',slot=1 WHERE id=$1")
+        .bind(node)
+        .execute(pool)
+        .await
+        .unwrap();
+    let wall = chrono::Utc::now().timestamp_millis() as u64;
+    report_slots(&c, wall, []).await;
+    let worker = aq_server::build_worker_router(state.clone());
+    let token = supervisor_token(state, pool, None).await;
+    let target = json!({"machine_id":"freed-slot-desktop","node_id":node,"boot_id":boot,"slot":1,
+        "expected_attempt_id":start.binding.attempt_id,
+        "expected_generation":start.binding.assignment_generation});
+    let (status, body) = supervised(
+        &worker,
+        &token,
+        "worker.hold_diagnosis.request",
+        json!({"operation_id":Uuid::new_v4(),"target":target}),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    assert_eq!(body["reason"], "slot_not_reported_held", "{body}");
+    let evidence = &body["attempt_evidence"];
+    assert_eq!(evidence["effects"], "unknown", "{body}");
+    assert!(evidence["stopped_at_ms"].is_i64(), "{body}");
+    assert!(evidence["stopped_settlement"].is_null(), "{body}");
+    assert_eq!(
+        evidence["next_action"]["code"], "await_server_settlement",
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn a_checkpoint_retained_before_the_slot_was_freed_is_the_attempts_source() {
+    let mut c = setup().await;
+    let start = stopped(&mut c).await;
+    let attempt = start.binding.attempt_id;
+    let state = c.env.env.state.clone();
+    let pool = &c.env.env.pool;
+    // The worker pushed a checkpoint (a confirmed aq-git import) before it freed the slot.
+    let spec: sqlx::types::Json<aq_admission::execution_spec::ProfiledExecutionSpec> =
+        sqlx::query_scalar("SELECT execution_spec FROM profiled_launches WHERE attempt_id=$1")
+            .bind(attempt)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let source = &spec.0.source;
+    let aq_admission::SessionIdentity::Remote { session_id, .. } = start.binding.session else {
+        unreachable!()
+    };
+    let object = |hex| ObjectId {
+        algorithm: ObjectAlgorithm::Sha1,
+        hex,
+    };
+    let manifest = TransferManifest {
+        transfer_id: Uuid::new_v4(),
+        role: SourceRole::Checkpoint,
+        checkpoint: object("b".repeat(40)),
+        attempt: AttemptRef {
+            attempt_id: attempt,
+            session_id,
+            generation: start.binding.assignment_generation,
+        },
+        resolved_spec_digest: start.binding.execution_spec_digest.as_str().into(),
+        source: SourceBinding {
+            repository_id: source.repository_id,
+            binding_generation: source.repository_binding_generation,
+            logical_identity: "fixture".into(),
+            base: object(source.resolved_object.hex.clone()),
+        },
+        artifact_id: Uuid::new_v4(),
+        manifest_digest: "c".repeat(64),
+        bundle_digest: None,
+        manifest_bytes: 1,
+        bundle_bytes: 0,
+    };
+    let receipt = CentralRetentionReceipt {
+        receipt_id: Uuid::new_v4(),
+        transfer_id: manifest.transfer_id,
+        repository_id: source.repository_id,
+        binding_generation: source.repository_binding_generation,
+        source: manifest.checkpoint.clone(),
+        retention_handle: manifest.artifact_id,
+        manifest_digest: "d".repeat(64),
+    };
+    let ack = json!({
+        "receiver_installation_id": Uuid::new_v4(), "repository_id": receipt.repository_id,
+        "binding_generation": receipt.binding_generation, "transfer_id": manifest.artifact_id,
+        "retention_handle": manifest.artifact_id, "manifest_digest": receipt.manifest_digest,
+        "source": receipt.source, "retention_state": "active", "historical": false,
+    });
+    sqlx::query("INSERT INTO source_transfers(transfer_id,attempt_id,node_id,repository_id,artifact_id,import_operation_id,manifest,state,receipt,central_receipt) VALUES($1,$2,$3,$4,$5,$6,$7,'retained',$8,$9)")
+        .bind(manifest.transfer_id).bind(attempt).bind(c.env.env.node).bind(receipt.repository_id)
+        .bind(manifest.artifact_id).bind(receipt.receipt_id).bind(json!(manifest)).bind(json!(receipt)).bind(ack)
+        .execute(pool).await.unwrap();
+
+    let now = (state.clock)().timestamp_millis() as u64;
+    report_slots(&c, now, []).await;
+    assert_eq!(
+        stopped_settlement::settle(&state, attempt).await.unwrap(),
+        Settlement::Settled
+    );
+    let view = show(&c, attempt).await;
+    assert_eq!(
+        view["retention"]["receipt"]["id"],
+        json!(format!("aq.git-import-receipt/{}", receipt.receipt_id)),
+        "{view}"
+    );
+    let settled = &view["stopped_settlement"];
+    assert_eq!(
+        settled["source_disposition"], "checkpoint_retained",
+        "{view}"
+    );
+    assert_eq!(
+        settled["evidence"]["source"]["checkpoint"]["hex"],
+        "b".repeat(40)
+    );
+    assert_eq!(blockers(&view), Vec::<String>::new(), "{view}");
+}
+
+#[tokio::test]
+async fn a_launch_refused_for_a_required_service_settles_as_a_closed_launch_and_is_retried() {
+    let mut c = setup().await;
+    let start = stopped(&mut c).await;
+    let attempt = start.binding.attempt_id;
+    let state = c.env.env.state.clone();
+    // The worker's Started evidence: the required PostgreSQL service was unavailable.
+    let evidence = json!({"workspace_required": true, "backend": "docker_local", "services": [
+        {"service": "postgres", "status": "unavailable", "reason": "required_service_unavailable",
+         "detail": "required PostgreSQL service was unavailable"}]});
+    sqlx::query("INSERT INTO attempt_service_provisioning(attempt_id,report,evidence,recorded_at_ms) VALUES($1,'started',$2,$3)")
+        .bind(attempt)
+        .bind(&evidence)
+        .bind((state.clock)().timestamp_millis())
+        .execute(&c.env.env.pool)
+        .await
+        .unwrap();
+    // No slot report at all: a refused launch ran nothing, so it settles at once.
+    assert_eq!(
+        stopped_settlement::settle(&state, attempt).await.unwrap(),
+        Settlement::Settled
+    );
+    let view = show(&c, attempt).await;
+    assert_eq!(view["effects"]["kind"], "quiescent", "{view}");
+    assert_eq!(
+        view["effects"]["receipt"]["id"],
+        json!(format!(
+            "{}{attempt}",
+            stopped_settlement::EFFECTS_LAUNCH_REFUSED
+        )),
+        "{view}"
+    );
+    assert_eq!(blockers(&view), Vec::<String>::new(), "{view}");
+    let settled = &view["stopped_settlement"];
+    assert_eq!(settled["trigger"], "launch_refused", "{view}");
+    assert_eq!(settled["effects_disposition"], "launch_refused", "{view}");
+    assert_eq!(settled["source_disposition"], "input_export", "{view}");
+    assert_eq!(
+        settled["evidence"]["source"]["reason"],
+        "launch_refused_before_harness"
+    );
+    assert_eq!(
+        settled["evidence"]["effects"]["service_provisioning"]["services"][0]["reason"],
+        "required_service_unavailable"
+    );
+    retried(&c, attempt).await;
+}
