@@ -37,6 +37,8 @@ mod placement;
 #[cfg(feature = "research_loops")]
 #[path = "native_offers/project_execution.rs"]
 mod project_execution;
+#[path = "native_offers/readoption.rs"]
+mod readoption;
 #[path = "native_offers/routed.rs"]
 mod routed;
 #[path = "native_offers/self_clearing.rs"]

@@ -334,6 +334,9 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         .iter()
         .position(|p| p.launch.digest == selected.choice.launch_digest)
         .ok_or_else(|| refused("selected launch missing from prepared set"))?;
+    // 0 in the profile is omitted from the manifest: until the grant deadline.
+    let worker_absence_ms =
+        Some(compiled.launch()?.execution.limits.worker_absence_ms).filter(|ms| *ms != 0);
     let prepared = compiled.prepared.swap_remove(index);
     let policy = prepared.policy.clone();
     #[cfg_attr(feature = "project_environments", allow(unused_variables))]
@@ -869,6 +872,7 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
             process_limit: selected.choice.resources.process_limit,
             wall_time_ms: selected.choice.resources.wall_time_ms,
             stop_grace_ms: 5000.min(selected.choice.resources.wall_time_ms),
+            worker_absence_ms,
         },
         terminal: wire::TerminalPolicy {
             host: wire::TerminalHost::Tmux,

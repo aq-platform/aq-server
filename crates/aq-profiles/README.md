@@ -260,7 +260,7 @@ confinement: container
 | `environment` | Required. The sandbox environment. |
 | `confinement` | `container` (always in a container), `container-permitted`, `native` (a container is denied) or `native-required`. `Confinement::execution_confinement` gives the worker's `ExecutionConfinement`. |
 | `## Credentials` | One `- harness: credential profile` item for each harness listed, and for no other. |
-| `## Limits` | All six keys are required and positive. `startup_context_bytes` and `max_output_tokens` are each at most 1,048,576. |
+| `## Limits` | The six keys above are required and positive. `startup_context_bytes` and `max_output_tokens` are each at most 1,048,576. `worker_absence_ms` is optional: how long a running agent's session host keeps going while its worker is away (a restart or an outage). 0, the default, means until the attempt's grant deadline. It is sent to the worker in the offer manifest's `resources`, beside `memory_bytes`. |
 
 An execution profile has no permissions and names no project.
 

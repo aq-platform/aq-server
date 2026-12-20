@@ -35,6 +35,7 @@ pub mod lost;
 pub mod management;
 pub mod offer_assembly;
 pub mod owner_retry;
+pub mod readoption;
 pub mod recent;
 pub mod settings_backend;
 pub mod skip_memo;

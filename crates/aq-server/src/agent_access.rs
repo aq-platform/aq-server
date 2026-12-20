@@ -729,7 +729,10 @@ async fn issue(
             _ => Error("internal"),
         })?;
     let a = lock_attempt(&state, &mut tx, request.attempt.attempt_id, node.id()).await?;
-    if a.identity != request.identity || a.attempt != request.attempt {
+    // A re-adopted attempt's channel reopens under the boot that re-adopted it (WS2).
+    let rebound = aq_machine_control::readoption::boot(&mut tx, node.id(), a.attempt.attempt_id);
+    let boot = rebound.await?.unwrap_or(a.identity.boot_id);
+    if boot != request.identity.boot_id || a.attempt != request.attempt {
         return Err(Error("stale_generation"));
     }
     let row=sqlx::query("SELECT binding,profile,context,revoked,credential_version,authority_revision FROM agent_launch_bindings WHERE attempt_id=$1 FOR UPDATE").bind(request.attempt.attempt_id).fetch_optional(&mut *tx).await?.ok_or(Error("scope_denied"))?;
