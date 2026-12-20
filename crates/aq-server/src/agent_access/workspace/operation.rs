@@ -63,8 +63,14 @@ impl Operation {
         attempt: Uuid,
         request: &aq_command_registry::CommandRequest,
     ) -> Option<Self> {
-        let id = request.operation_id?;
-        Some(Self::from_payload(attempt, id, json!(request.params), ""))
+        let id = request
+            .operation_id
+            .or_else(|| request.params.get("operation_id")?.as_str()?.parse().ok())?;
+        let mut params = request.params.clone();
+        if params.get("operation_id") == Some(&json!(id)) {
+            params.remove("operation_id");
+        }
+        Some(Self::from_payload(attempt, id, json!(params), ""))
     }
 
     pub(crate) fn malformed(attempt: Uuid, payload: Value) -> Option<Self> {
@@ -157,7 +163,7 @@ impl Operation {
         let receipt = Receipt {
             status: parts.status,
             body: body.unwrap_or_else(
-                || json!({"error":"invalid_request","message":"Invalid workspace request body"}),
+                || json!({"error":"invalid_request","message":String::from_utf8_lossy(&bytes)}),
             ),
         };
         let mut tx = s.store.pool.begin().await.map_err(db)?;

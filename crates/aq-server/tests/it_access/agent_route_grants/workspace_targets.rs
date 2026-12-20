@@ -564,7 +564,26 @@ async fn documented_request_shapes_pass_the_command_dispatcher() {
             }
             if let Some(op) = op {
                 // The same request replays its receipt.
-                assert_eq!(structured(&e, route, &request).await, (status, body));
+                assert_eq!(
+                    structured(&e, route, &request).await,
+                    (status, body.clone())
+                );
+                let mut relocated = request.clone();
+                relocated["operation_id"] = json!(op);
+                relocated["params"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("operation_id");
+                assert_eq!(
+                    structured(&e, route, &relocated).await,
+                    (status, body.clone())
+                );
+                let changed =
+                    json!({"operation_id":op,"params":{"service":"postgres","extra":true}});
+                assert_eq!(
+                    structured(&e, route, &changed).await.0,
+                    StatusCode::CONFLICT
+                );
                 let (status, receipt) = structured(
                     &e,
                     "/api/v1/commands/operation.show",
@@ -572,6 +591,11 @@ async fn documented_request_shapes_pass_the_command_dispatcher() {
                 )
                 .await;
                 assert_eq!(status, StatusCode::OK, "{receipt}");
+                if shape == "service" {
+                    assert_eq!(receipt["refusal"], body);
+                } else {
+                    assert_eq!(receipt["result"], body);
+                }
             }
         }
     }
@@ -587,13 +611,25 @@ async fn documented_request_shapes_pass_the_command_dispatcher() {
             json!({"target_project_id":target,"access":"read","ref":"main"}),
             "unknown field `ref`",
         ),
-        (json!({"target_project_id":target}), "missing field `access`"),
+        (
+            json!({"target_project_id":target}),
+            "missing field `access`",
+        ),
         (json!({"service":"mysql"}), "unknown variant `mysql`"),
+        (
+            json!({"workspace":[]}),
+            "workspace must name distinct projects",
+        ),
+        (json!({"workspace":"postgres"}), "invalid type"),
+        (json!({"workspace":[null]}), "workspace[0]"),
         (
             json!({"service":"postgres","access":"read"}),
             "`service` cannot be combined",
         ),
-        (json!({"workspace":[{"service":"postgres","x":1}]}), "workspace[0]"),
+        (
+            json!({"workspace":[{"service":"postgres","x":1}]}),
+            "workspace[0]",
+        ),
         (
             json!({"target_project_id":"not-a-uuid","access":"read"}),
             "target_project_id",
@@ -643,7 +679,7 @@ async fn documented_request_shapes_pass_the_command_dispatcher() {
         refusal["message"]
             .as_str()
             .unwrap()
-            .contains("unknown field `target_project_id`"),
+            .contains("unknown field `access`"),
         "{refusal}"
     );
     git.abort();

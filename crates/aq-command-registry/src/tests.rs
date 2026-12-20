@@ -2647,3 +2647,49 @@ fn scoped_library_forwards_the_same_typed_requests_through_both_bridges() {
         );
     }
 }
+
+#[test]
+fn workspace_request_operation_ids_are_command_metadata() {
+    let registry = Registry::new(&actions()).unwrap();
+    let command = registry.get("task.workspace.request").unwrap();
+    let route = command.agent.as_ref().unwrap();
+    let op = Uuid::new_v4();
+    for body in [
+        json!({"target_project_id":Uuid::new_v4(),"access":"read"}),
+        json!({"service":"postgres"}),
+        json!({"workspace":[{"service":"postgres"}]}),
+    ] {
+        for outer in [None, Some(op)] {
+            for inner in [false, true] {
+                let mut params = body.as_object().unwrap().clone();
+                if inner {
+                    params.insert("operation_id".into(), json!(op));
+                }
+                let request = CommandRequest {
+                    operation_id: outer,
+                    params,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    command.forward(route, &request, None).unwrap().body,
+                    Some(body.clone())
+                );
+            }
+        }
+    }
+    let request = CommandRequest {
+        operation_id: Some(op),
+        params: json!({"service":"postgres","operation_id":Uuid::new_v4()})
+            .as_object()
+            .unwrap()
+            .clone(),
+        ..Default::default()
+    };
+    assert!(
+        command
+            .forward(route, &request, None)
+            .unwrap_err()
+            .0
+            .contains("operation_id")
+    );
+}

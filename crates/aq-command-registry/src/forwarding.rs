@@ -17,6 +17,20 @@ impl CommandSpec {
         agent: Option<AgentRequest<'_>>,
     ) -> Result<Forward, BuildError> {
         let mut params = request.params.clone();
+        // Workspace receipts belong to the command envelope, not RequestBody.
+        if self.name == "task.workspace.request"
+            && route.path == "/v1/agent/workspace/request"
+            && let Some(value) = params.remove("operation_id")
+        {
+            let id: Uuid = serde_json::from_value(value)
+                .map_err(|_| BuildError("operation_id must be a UUID"))?;
+            if request.operation_id.is_some_and(|outer| outer != id) {
+                return Err(BuildError(
+                    "operation_id in params disagrees with CommandRequest.operation_id",
+                ));
+            }
+        }
+
         if self.name == "project.set" && params.get("expected_revision") != Some(&json!(0)) {
             return Err(BuildError(
                 "project.set only creates at expected_revision 0; use settings.set project.<id>.binding for edits",
@@ -144,6 +158,7 @@ fn params_body(route: &Route, request: &CommandRequest, mut params: Map<String, 
     ] {
         if let Some(value) = value
             && route.takes(field)
+            && !(field == "operation_id" && route.path == "/v1/agent/workspace/request")
         {
             params.entry(field).or_insert(value);
         }
