@@ -401,7 +401,9 @@ mod tests {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut request = [0; 4096];
-                stream.read(&mut request).await.unwrap();
+                if stream.read(&mut request).await.unwrap() == 0 {
+                    continue;
+                }
                 let body = std::fs::read_to_string(&response_file).unwrap();
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
