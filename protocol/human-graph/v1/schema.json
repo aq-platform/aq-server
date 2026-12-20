@@ -312,6 +312,11 @@
                             "type": "string",
                             "minLength": 1
                           },
+                          "cause": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 96
+                          },
                           "observed_at_ms": {
                             "type": "integer"
                           }
@@ -2265,6 +2270,29 @@
                   "wait_ms",
                   "stage_ms",
                   "claim_ms"
+                ],
+                "additionalProperties": false
+              },
+              "poll_decision": {
+                "type": "object",
+                "description": "The latest worker poll decision about this task in the last five minutes, with the refusal code behind it when there is one.",
+                "properties": {
+                  "decision": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "cause": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 96
+                  },
+                  "observed_at_ms": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "decision",
+                  "observed_at_ms"
                 ],
                 "additionalProperties": false
               },

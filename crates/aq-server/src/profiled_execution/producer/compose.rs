@@ -231,7 +231,8 @@ pub async fn compile(
         workspace_alternative,
     )
     .await?;
-    let ineligible = || AppError::Conflict(format!("{INELIGIBLE}{:?}", eligibility.reasons));
+    let ineligible =
+        || AppError::Conflict(format!("{INELIGIBLE}{}", eligibility.reasons.join(",")));
     let frozen = (eligibility.frozen_binding.clone())
         .filter(|_| eligibility.eligible)
         .ok_or_else(ineligible)?;

@@ -427,6 +427,26 @@ impl<'a> PollDiagnostics<'a> {
         reason: &'static str,
         assembly: Option<Box<aq_machine_control::offer_assembly::Observation>>,
     ) {
+        self.record_full(task, reason, None, assembly);
+    }
+
+    /// `composition_refused`, with the refusal's code as its cause.
+    fn record_refused(&self, task: Uuid, refusal: &str) {
+        self.record_full(
+            Some(task),
+            "composition_refused",
+            Some(refusal_cause(refusal)),
+            None,
+        );
+    }
+
+    fn record_full(
+        &self,
+        task: Option<Uuid>,
+        reason: &'static str,
+        cause: Option<String>,
+        assembly: Option<Box<aq_machine_control::offer_assembly::Observation>>,
+    ) {
         if let (Some(task), Ok(mut reasons)) = (task, self.reasons.lock()) {
             reasons.insert(task, reason);
         }
@@ -441,6 +461,7 @@ impl<'a> PollDiagnostics<'a> {
                 self.operation,
                 task,
                 reason,
+                cause,
                 (self.clock)().timestamp_millis(),
                 assembly,
             );
@@ -584,6 +605,16 @@ fn export_error(error: AppError) -> AppError {
 }
 fn not_offered(reason: &str) -> bool {
     aq_role_settings::refusals::is_refusal(reason) || reason.starts_with(compose::INELIGIBLE)
+}
+
+/// The code a [`not_offered`] refusal names: the offer refusal's code, or the
+/// binding's eligibility reasons. At most 96 characters, as stored.
+fn refusal_cause(reason: &str) -> String {
+    let cause = match reason.strip_prefix(compose::INELIGIBLE) {
+        Some(reasons) => reasons,
+        None => aq_role_settings::refusals::refusal_code(reason).unwrap_or(reason),
+    };
+    cause.chars().take(96).collect()
 }
 /// Review I5: a poll skips at most MAX_SKIPPED refused successors.
 fn skips_spent(skipped: &std::collections::BTreeSet<Uuid>) -> bool {
@@ -1709,7 +1740,7 @@ async fn offers(
             // read; the poll goes on with the next task.
             Err(AppError::Conflict(reason)) if not_offered(&reason) => {
                 tracing::warn!(task_id = %task.task_id, %reason, "task not offered");
-                diagnostics.record(Some(task.task_id), "composition_refused");
+                diagnostics.record_refused(task.task_id, &reason);
                 skipped.insert(task.task_id);
                 continue;
             }
@@ -2168,7 +2199,7 @@ async fn offers(
                     return Ok(false);
                 }
                 Err(AppError::Conflict(reason)) if not_offered(&reason) => {
-                    diagnostics.record(Some(task.task_id), "composition_refused");
+                    diagnostics.record_refused(task.task_id, &reason);
                     skipped.insert(task.task_id);
                     return Ok(false);
                 }
@@ -2516,6 +2547,23 @@ mod tests {
         agent_access::scheduling::{GraphReadStamp, ReadyPage, ReadyTask},
         profiled_execution::no_grant::AttemptCounts,
     };
+
+    #[test]
+    fn composition_refusals_record_their_own_cause() {
+        let offer = aq_role_settings::refusals::OfferRefusal::RouteApprovalMissing.refusal();
+        let binding = format!(
+            "{}node_not_eligible,environment_denied",
+            compose::INELIGIBLE
+        );
+        assert!(not_offered(&offer) && not_offered(&binding));
+        assert_eq!(refusal_cause(&offer), "route_approval_missing");
+        assert_eq!(
+            refusal_cause(&binding),
+            "node_not_eligible,environment_denied"
+        );
+        let long = format!("{}{}", compose::INELIGIBLE, "x".repeat(200));
+        assert_eq!(refusal_cause(&long).len(), 96);
+    }
 
     fn ready(count: usize) -> ReadyPage {
         let workspace_id = Uuid::new_v4();

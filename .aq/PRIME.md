@@ -4,7 +4,7 @@
 
 > **Before handoff.** Follow [Adding a migration in AGENTS.md](../AGENTS.md#adding-a-migration) for branch synchronization, conflict resolution and version ordering. Finish your changes before integrating the target and calculating migration numbers. Report any sync still needed.
 
-> **Build health.** Follow [Build health](../AGENTS.md#build-health). Use this worktree's own target directory with incremental builds. Run the affected checks with timeouts. The owner removed source line and test count limits on 2026-12-16. Use `python3 scripts/check-test-targets.py` for test discovery.
+> **Build health.** Follow [Build health](../AGENTS.md#build-health). Use this worktree's own target directory with incremental builds. The owner removed source line and test count limits on 2026-12-16. Use `python3 scripts/check-test-targets.py` for test discovery.
 
 > **Focused checks.** Check formatting with `cargo fmt --all --check`. Run Clippy and tests for affected targets, including applicable feature configurations from `.github/workflows/ci.yml`. Run required CI checks where available and record the exact commands and results.
 

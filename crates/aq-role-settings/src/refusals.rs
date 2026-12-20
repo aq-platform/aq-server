@@ -561,6 +561,11 @@ const REFUSED: &str = "offer_refused";
 pub fn is_refusal(reason: &str) -> bool {
     reason.starts_with(REFUSED)
 }
+/// The code of an [`OfferRefusal::refusal`] text.
+pub fn refusal_code(reason: &str) -> Option<&str> {
+    let rest = reason.strip_prefix(REFUSED)?.strip_prefix(' ')?;
+    rest.split_once(':').map(|(code, _)| code)
+}
 impl OfferRefusal {
     /// The refusal text of the offer path.
     pub fn refusal(&self) -> String {

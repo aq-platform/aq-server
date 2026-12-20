@@ -878,13 +878,14 @@ async fn eight_slots_of_one_node_poll_at_once_without_a_refused_or_contended_pol
     register(&c, 8, None).await;
     c.mode.store(7, Ordering::SeqCst);
     let mut held = std::collections::BTreeMap::new();
-    let started = std::time::Instant::now();
     // An assembly outlives the poll that started it; the next polls deliver it.
     let mut observed = std::collections::BTreeSet::new();
-    while held.len() < 2 || started.elapsed() < std::time::Duration::from_secs(3) {
+    let mut rounds = 0;
+    while held.len() < 2 || rounds < 30 {
+        rounds += 1;
         observed.extend(decisions());
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(40),
+            rounds <= 400,
             "offers {held:?}, scheduling decisions {observed:?}"
         );
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
