@@ -23,8 +23,10 @@ const SECRET: &str = "github_pat_synthetic_never_logged_0000";
 
 #[derive(Default)]
 struct Fake {
+    allow_profiles: bool,
     branch: String,
     tree: Vec<Value>,
+    source_profile: Option<serde_json::Map<String, Value>>,
     signing: bool,
     registers: Vec<Value>,
     syncs: Vec<Value>,
@@ -38,6 +40,15 @@ struct Fake {
     rules_gate: Option<(Arc<Notify>, Arc<Notify>)>,
     /// `project.create`: the repository does not exist until it is created.
     creation: Option<Creation>,
+    /// Branches the remote has besides the default branch (full refs).
+    remote_branches: Vec<String>,
+    /// Refs `repo.binding-update` allowed besides the default branch.
+    extra_refs: Vec<String>,
+    /// Accepted `repo.binding-update` params, and their replies by operation.
+    binding_updates: Vec<Value>,
+    updated: std::collections::BTreeMap<String, Value>,
+    /// The next `repo.sync` fails once.
+    fail_sync: bool,
 }
 #[derive(Default)]
 struct Creation {
@@ -70,7 +81,7 @@ async fn repo(
     (
         StatusCode::OK,
         Json(f.metadata_override.clone().unwrap_or_else(
-            || json!({"default_branch":f.branch,"full_name":format!("{owner}/{name}"),"private":f.creation.is_some()}),
+            || json!({"id":741,"default_branch":f.branch,"full_name":format!("{owner}/{name}"),"private":f.creation.is_some()}),
         )),
     )
 }
@@ -156,6 +167,20 @@ async fn app_token(headers: HeaderMap, Json(scope): Json<Value>) -> (StatusCode,
             .unwrap()
             .starts_with("Bearer ey")
     );
+    if scope.get("repository_ids").is_some() {
+        assert_eq!(
+            scope,
+            json!({"repository_ids":[741],"permissions":{"contents":"write","workflows":"write"}})
+        );
+        return (
+            StatusCode::CREATED,
+            Json(json!({
+                "token":"synthetic-git-grant","expires_at":(chrono::Utc::now()+chrono::Duration::hours(1)).to_rfc3339(),
+                "repositories":[{"id":741,"full_name":"acme/widgets"}],
+                "permissions":{"metadata":"read","contents":"write","workflows":"write"}
+            })),
+        );
+    }
     assert_eq!(scope, json!({"repositories":["widgets"]}));
     (
         StatusCode::CREATED,
@@ -168,6 +193,7 @@ async fn app_token(headers: HeaderMap, Json(scope): Json<Value>) -> (StatusCode,
 struct Onboarding {
     env: Env,
     app: Router,
+    state: aq_server::AppState,
     fake: Shared,
     api_base: String,
     _tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -229,8 +255,9 @@ async fn onboarding() -> Onboarding {
         })
         .unwrap(),
     ));
-    let app = aq_server::build_admin_router(state);
+    let app = aq_server::build_admin_router(state.clone());
     Onboarding {
+        state,
         env,
         app,
         fake,
@@ -265,8 +292,10 @@ async fn onboard(o: &Onboarding, body: Value) -> (StatusCode, Value) {
     .await
 }
 
+mod app;
 mod create;
 mod onboard;
+mod projects;
 
 fn adopt_request(op: Uuid) -> Value {
     json!({"operation_id":op,"project_id":Uuid::from_u128(1),"repository_id":Uuid::from_u128(2),
@@ -301,4 +330,5 @@ async fn delivery_target(
         .unwrap()
 }
 mod adoption;
+mod branch;
 mod cli;

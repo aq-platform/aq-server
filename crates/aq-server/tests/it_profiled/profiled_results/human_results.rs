@@ -369,3 +369,139 @@ async fn a_supervisor_reads_only_the_results_its_scope_covers() {
     assert_eq!(status, StatusCode::OK, "{page}");
     assert!(page["items"].as_array().unwrap().is_empty(), "{page}");
 }
+
+/// Task 0890c907-cb15-4970-91bc-20261210e032: a result delivery holds (here
+/// `actorless_lineage`) is listed with the revision and repository that
+/// `result.show` and `result.publication.redispatch` take, and `task_id`
+/// narrows the listing to that task's results.
+#[tokio::test]
+async fn a_supervisor_lists_a_delivery_held_result_by_its_task() {
+    let (f, _, report) = prepare(true, true).await;
+    let auth = context(&f).await;
+    let receipt = results::record(&f.state, &auth, &report).await.unwrap();
+    let pool = f.db.pool().await;
+    let (project, task) = (f.selection.lineage.project_id, f.selection.lineage.task_id);
+    sqlx::query(
+        "INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms)
+         VALUES($1,$2,'held',$3,1)",
+    )
+    .bind(report.report_id)
+    .bind(task)
+    .bind(aq_delivery::result_guard::ACTORLESS_LINEAGE)
+    .execute(&pool)
+    .await
+    .unwrap();
+    #[cfg(not(feature = "supervisor_full_access"))]
+    let machine = aq_server::build_worker_router(f.state.clone());
+    #[cfg(feature = "supervisor_full_access")]
+    let machine = aq_server::build_worker_router_with_owner_app(
+        f.state.clone(),
+        aq_server::build_admin_router(f.state.clone()),
+    );
+    let supervisor = supervisor_token(&f.state, &pool, Some(project)).await;
+    let (status, page) = supervised(
+        &machine,
+        &supervisor,
+        "result.list",
+        json!({"project_id": project, "task_id": task}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let item = &page["items"][0];
+    assert_eq!(item["report_id"], json!(report.report_id), "{page}");
+    assert_eq!(item["task_id"], json!(task), "{page}");
+    assert_eq!(item["revision"], receipt.report_digest.as_str(), "{page}");
+    assert!(item["repository_id"].as_str().is_some(), "{page}");
+    let exact = json!({"result_id": report.report_id, "revision": item["revision"]});
+    let (status, shown) = supervised(&machine, &supervisor, "result.show", exact).await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    assert_eq!(shown["items"][0]["repository_id"], item["repository_id"]);
+    let other = json!({"project_id": project, "task_id": Uuid::new_v4()});
+    let (status, page) = supervised(&machine, &supervisor, "result.list", other).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(page["items"].as_array().unwrap().is_empty(), "{page}");
+    let path = format!("/api/human/results?task_id={}", Uuid::nil());
+    assert_eq!(get(&f, &path).await.0, StatusCode::BAD_REQUEST);
+}
+
+/// Holds `sql`'s row locks in its own transaction until `release` after `at`.
+/// Task 6a2d9e41: a project supervisor's `result.list` on its own project was
+/// refused `identity_unavailable` ("result read unavailable") when one listed
+/// report's load waited on rows other transactions held, and the whole page
+/// was dropped. The listing now names that report unavailable; another
+/// project stays refused.
+#[tokio::test]
+async fn a_project_supervisor_lists_its_results_while_a_report_load_is_slow() {
+    let (f, _, report) = prepare(true, true).await;
+    let auth = context(&f).await;
+    results::record(&f.state, &auth, &report).await.unwrap();
+    let (own, other) = (f.selection.lineage.project_id, Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation) VALUES($1,1,$2,1,'{}')",
+    )
+    .bind(other)
+    .bind(json!({"name":"Other","enabled":true}))
+    .execute(&f.db.pool().await)
+    .await
+    .unwrap();
+    #[cfg(not(feature = "supervisor_full_access"))]
+    let machine = aq_server::build_worker_router(f.state.clone());
+    #[cfg(feature = "supervisor_full_access")]
+    let machine = aq_server::build_worker_router_with_owner_app(
+        f.state.clone(),
+        aq_server::build_admin_router(f.state.clone()),
+    );
+    let pool = f.db.pool().await;
+    let supervisor = supervisor_token(&f.state, &pool, Some(own)).await;
+    let foreign = supervisor_token(&f.state, &pool, Some(other)).await;
+    let own_page = json!({"project_id": own});
+    // Unhindered, the project supervisor reads its own project's result.
+    let (status, page) = supervised(&machine, &supervisor, "result.list", own_page.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(
+        page["items"][0]["report_id"],
+        json!(report.report_id),
+        "{page}"
+    );
+    // A row the report's load locks stays held through the read: the load
+    // cannot finish, and the listing still answers.
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM profiled_launches WHERE attempt_id=$1 FOR UPDATE")
+        .bind(report.binding.attempt_id)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let (status, page) = supervised(&machine, &supervisor, "result.list", own_page.clone()).await;
+    holder.rollback().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(
+        page["coverage"],
+        human_results::NATIVE_V2_COVERAGE,
+        "{page}"
+    );
+    assert_eq!(page["incomplete"], true, "{page}");
+    assert_eq!(
+        page["unavailable"][0]["report_id"],
+        json!(report.report_id),
+        "{page}"
+    );
+    assert_eq!(
+        page["unavailable"][0]["reason"], "temporarily_unavailable",
+        "{page}"
+    );
+    // Once the rows are free the same read lists the report again.
+    let (status, page) = supervised(&machine, &supervisor, "result.list", own_page.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(
+        page["items"][0]["report_id"],
+        json!(report.report_id),
+        "{page}"
+    );
+    // Another project's supervisor still cannot read this project's results.
+    let (status, body) = supervised(&machine, &foreign, "result.list", own_page).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "supervisor_refused", "{body}");
+    let (status, page) = supervised(&machine, &foreign, "result.list", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(page["items"].as_array().unwrap().is_empty(), "{page}");
+}

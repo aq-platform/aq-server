@@ -21,6 +21,16 @@ impl<'a> Receipt<'a> {
         Self { status, value }
     }
 }
+/// Whether `contract` only reads: declared as an observation both in its
+/// effect and in its recovery (catalog 2.10.0: `work.read`, `context.read`,
+/// `operation.get`). Such a command changes nothing outside the host's own
+/// transaction, so it may settle after its deadline passed while it was
+/// reading, and replaying it returns its retained row.
+pub fn observation(contract: &aq_playbook_host::model::CommandContract) -> bool {
+    use aq_playbook_host::model::{Effect, Recovery};
+    contract.effect == Effect::Observation && contract.recovery == Recovery::Observation
+}
+
 pub struct EffectRecord<'a> {
     pub effect: EffectIdentity<'a>,
     pub receipt: Receipt<'a>,
@@ -121,5 +131,38 @@ impl Effects<'_> {
             self.0.generation,
             &intent.id,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::review_domain::CatalogProfile;
+
+    /// Only the catalogs' pure reads may settle past their deadline; every
+    /// command that changes something keeps the commit-time deadline check.
+    #[test]
+    fn only_declared_observations_settle_past_their_deadline() {
+        for profile in [CatalogProfile::Host9, CatalogProfile::Host10] {
+            let registry = profile.registry();
+            for name in ["work.read", "context.read", "operation.get"] {
+                if let Some(contract) = registry.commands.get(name) {
+                    assert!(super::observation(contract), "{name}");
+                }
+            }
+            assert!(registry.commands.contains_key("work.read"));
+            for (name, contract) in &registry.commands {
+                if super::observation(contract) {
+                    assert!(
+                        ["work.read", "context.read", "operation.get"].contains(&name.as_str()),
+                        "{name} is not a read"
+                    );
+                }
+            }
+            for name in ["work.route", "work.complete", "work.hold", "message.send"] {
+                if let Some(contract) = registry.commands.get(name) {
+                    assert!(!super::observation(contract), "{name}");
+                }
+            }
+        }
     }
 }

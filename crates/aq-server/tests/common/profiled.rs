@@ -10,7 +10,7 @@ use aq_server::{
     tokens,
 };
 use aq_session_protocol::{
-    ArtifactRef, Digest, ProfiledOffer, SecretRef, SessionIdentity, Text, canonical_digest,
+    ArtifactRef, Digest, ProfiledOffer, SessionIdentity, Text, canonical_digest,
 };
 use aq_worker_protocol::{
     GraphBinding, NodeIdentity, ObjectAlgorithm, ObjectId, RegisterRequest, SourceBinding,
@@ -197,6 +197,7 @@ fn fixture_selection(input: &mut aq_selection::SelectionInputs) -> aq_selection:
         rules_md: String::new(),
     };
     let candidate = Candidate {
+        routing: None,
         provider: "fixture-a".into(),
         model: "model-a".into(),
         reasoning: "high".into(),
@@ -206,6 +207,7 @@ fn fixture_selection(input: &mut aq_selection::SelectionInputs) -> aq_selection:
         id: "standard-high".into(),
         name: "Standard, high".into(),
         description: "Ordinary work.".into(),
+        automatic_routing: true,
         candidates: vec![candidate.clone()],
         selection: Default::default(),
     };
@@ -224,6 +226,7 @@ fn fixture_selection(input: &mut aq_selection::SelectionInputs) -> aq_selection:
             process_limit: 8,
             startup_context_bytes: 8192,
             max_output_tokens: 128,
+            worker_absence_ms: 0,
         },
     };
     let defaults = aq_profiles::roles::SelectionDefaults {
@@ -312,10 +315,7 @@ pub fn state_from_selection(
     offer.manifest.resources.process_limit = choice.resources.process_limit;
     offer.manifest.resources.wall_time_ms = choice.resources.wall_time_ms;
     offer.manifest.context.reserved_output_tokens = choice.max_output_tokens;
-    offer.manifest.credentials = vec![SecretRef {
-        credential_profile: choice.credential_profile.clone(),
-        purpose: Text::new("model-authentication").unwrap(),
-    }];
+    offer.manifest.credentials = choice.manifest_credentials();
     let graph_artifact = artifact("graph-profile", b"synthetic-frozen-graph-profile");
     offer.manifest.bindings.graph_access_profile = graph_artifact.clone();
     offer.binding.graph_access_profile_digest = graph_artifact.digest.clone();
@@ -429,7 +429,12 @@ async fn insert_spec(
     binding.attempt_id
 }
 
-async fn insert_project_binding(f: &Fixture, pool: &sqlx::PgPool, now: u64, reuse_project: bool) {
+pub async fn insert_project_binding(
+    f: &Fixture,
+    pool: &sqlx::PgPool,
+    now: u64,
+    reuse_project: bool,
+) {
     let p = &f.profiled;
     // A real admission stores real owner observations. These synthetic table rows
     // exercise the same concrete decoder and manifest/selection digest checks.

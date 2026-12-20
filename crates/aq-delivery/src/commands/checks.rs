@@ -44,6 +44,14 @@ pub enum Refreshed {
     },
 }
 
+/// Which green PRs can release a particular check barrier.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HeldHead {
+    CurrentOrDescendant,
+    Descendant,
+    OpenExact,
+}
+
 pub struct CheckRequest<'a> {
     number: u64,
     required: Option<&'a [String]>,
@@ -54,6 +62,12 @@ pub struct CheckRequest<'a> {
     /// The pull request head this look accepted for `expected_head`.
     pin: Option<String>,
     refreshed: Option<Refreshed>,
+    owner_id: Option<u64>,
+    moved_detail: Option<&'static str>,
+    unavailable: Option<&'static str>,
+    /// A task agent's check run (P34): only the checks decide; a head behind
+    /// the base is no reason to wait or refresh.
+    checks_only: bool,
 }
 impl<'a> CheckRequest<'a> {
     pub fn new(number: u64, required: Option<&'a [String]>, log_bytes: u64) -> Self {
@@ -66,7 +80,15 @@ impl<'a> CheckRequest<'a> {
             refresh: None,
             pin: None,
             refreshed: None,
+            owner_id: None,
+            moved_detail: None,
+            unavailable: None,
+            checks_only: false,
         }
+    }
+    pub(super) fn checks_only(mut self, checks_only: bool) -> Self {
+        self.checks_only = checks_only;
+        self
     }
     pub(super) fn for_head(mut self, head: Option<&'a str>, frozen_target: bool) -> Self {
         self.expected_head = head;
@@ -75,6 +97,10 @@ impl<'a> CheckRequest<'a> {
     }
     pub(super) fn with_refresh(mut self, refresh: Option<Refresh<'a>>) -> Self {
         self.refresh = refresh;
+        self
+    }
+    pub(super) fn with_owner(mut self, owner_id: Option<u64>) -> Self {
+        self.owner_id = owner_id;
         self
     }
     fn head(&self) -> Option<&str> {
@@ -98,6 +124,7 @@ impl<'a> CheckRequest<'a> {
                 seen.mergeable = "conflicting";
                 Break(Some(Completion::new("conflict", json!({}))))
             }
+            Mergeability::Behind if self.checks_only => Continue(()),
             Mergeability::Behind if !self.repair_behind => Break(None),
             _ => Continue(()),
         }
@@ -113,7 +140,10 @@ impl<'a> CheckRequest<'a> {
         }
         let head = self.head().unwrap_or(&pr.head_sha);
         if !self.matches(pr, base, head) {
-            return Break(None);
+            return Break(Some(moved_head(
+                "conflict",
+                "The PR head differs from the retained result. Retry delivery with a frozen check target to verify the updated head, or reconcile the branch with the retained result.",
+            )));
         }
         if pr.state == PullRequestState::Open {
             return self.repair(pr.mergeability, seen);
@@ -129,6 +159,13 @@ impl<'a> CheckRequest<'a> {
         let pr = &checks.pull_request;
         let head = self.head().unwrap_or(&initial.head_sha);
         if !self.matches(pr, base, head) {
+            if pr.state == PullRequestState::Merged
+                && pr.number == self.number
+                && pr.base_branch == base
+            {
+                seen.state = "merged";
+                return Break(Some(Completion::closed()));
+            }
             return Break(None);
         }
         if self.closed(pr.state) {
@@ -188,6 +225,8 @@ impl PullRequestObserved {
             checks_state: "none",
             checks_failed: vec![],
             checks_head: None,
+            hold_head: None,
+            required_progress: None,
             checks_log: None,
         }
     }
@@ -199,6 +238,7 @@ impl PullRequestObserved {
             .map(|n| n.chars().take(NAME_BYTES).collect())
             .collect();
         self.checks_head = Some(checks.pull_request.head_sha.clone());
+        self.required_progress = checks.required_progress;
         self.checks_state = match checks.state {
             ChecksState::Passed => "passed",
             ChecksState::Failed => "failed",
@@ -215,28 +255,56 @@ impl PullRequestObserved {
     }
 }
 impl Delivery {
-    /// A held result may rejoin delivery once the exact open PR is clean and
-    /// its required checks have passed. This probe authorizes an observation,
-    /// and the delivery run still fences every write against its input head.
-    pub async fn held_checks_passed(
+    /// A held result may rejoin delivery when its PR is green at the retained
+    /// head or a verified descendant. The replay still checks before writing.
+    pub async fn held_head_ready(
         &self,
         target: &DeliveryTarget,
-        number: u64,
+        request: &Value,
         head: &str,
-        required: Option<&[String]>,
+        eligible: HeldHead,
     ) -> bool {
-        let request = CheckRequest::new(number, required, 0);
-        self.github
-            .checks(&target.github, number, required)
+        let Some(number) = request["pull_request"].as_u64() else {
+            return false;
+        };
+        let Ok(required) =
+            serde_json::from_value::<Option<Vec<String>>>(request["required"].clone())
+        else {
+            return false;
+        };
+        let Ok(checked) = self
+            .github
+            .checks(&target.github, number, required.as_deref())
             .await
-            .is_ok_and(|checked| {
-                let pr = &checked.pull_request;
-                checked.state == ChecksState::Passed
-                    && request.matches(pr, &target.default_branch, head)
-                    && pr.state == PullRequestState::Open
-                    && (pr.mergeability == Mergeability::Clean
-                        || (checked.merge_queue && pr.mergeability == Mergeability::Behind))
-            })
+        else {
+            return false;
+        };
+        let pr = &checked.pull_request;
+        if checked.state != ChecksState::Passed
+            || pr.number != number
+            || pr.base_branch != target.default_branch
+            || pr.state == PullRequestState::Closed
+            || (pr.state == PullRequestState::Open
+                && pr.mergeability != Mergeability::Clean
+                && !(checked.merge_queue && pr.mergeability == Mergeability::Behind))
+        {
+            return false;
+        }
+        if eligible == HeldHead::OpenExact {
+            return pr.state == PullRequestState::Open && pr.head_sha == head;
+        }
+        if pr.head_sha == head {
+            return eligible != HeldHead::Descendant;
+        }
+        let published = request["result_head"].as_str().unwrap_or(head);
+        self.descendant_head(
+            target,
+            pr,
+            (published, head),
+            request["pr_head_owner_id"].as_u64(),
+        )
+        .await
+        .is_ok_and(|proof| proof.is_ok())
     }
 
     /// One look at a pull request for `pull_request.await_checks`. The
@@ -263,8 +331,27 @@ impl Delivery {
             (Some(pr), Some(seen)) => self.poll_checks(target, &mut request, (pr, seen)).await,
             _ => None,
         };
-        let completion = decided
-            .or_else(|| (now_ms >= deadline_at_ms).then(|| Completion::new("timeout", json!({}))));
+        let completion = decided.or_else(|| {
+            if now_ms >= deadline_at_ms
+                && let (Some(detail), Some(seen)) = (request.unavailable, seen.as_mut())
+            {
+                // Give Actions the ordinary check window to start. If no
+                // eligible run ever appears, surface a failed verification
+                // instead of an endless sequence of anonymous timeouts.
+                let name: String = detail.chars().take(NAME_BYTES).collect();
+                seen.checks_state = "failed";
+                seen.checks_failed = vec![name.clone()];
+                return Some(Completion {
+                    diagnostic: Some("github_checks_unavailable"),
+                    detail: Some(detail.to_owned()),
+                    ..Completion::new("failed", json!({"names":[name]}))
+                });
+            }
+            (now_ms >= deadline_at_ms).then(|| match request.moved_detail {
+                Some(detail) => moved_head("timeout", detail),
+                None => Completion::new("timeout", json!({})),
+            })
+        });
         CheckPoll {
             completion,
             observed: seen,
@@ -280,11 +367,18 @@ impl Delivery {
         request: &mut CheckRequest<'_>,
         pr: &PullRequest,
     ) {
-        let (Some(result), Some(refresh)) = (request.expected_head, request.refresh) else {
+        let Some(result) = request.expected_head else {
             return;
         };
         let head = pr.head_sha.as_str();
-        if head == result || refresh.merged.or(refresh.from) == Some(head) {
+        if head == result {
+            request.pin = Some(head.to_owned());
+            return;
+        }
+        let Some(refresh) = request.refresh else {
+            return;
+        };
+        if refresh.merged.or(refresh.from) == Some(head) {
             request.pin = Some(head.to_owned());
             return;
         }
@@ -368,27 +462,105 @@ impl Delivery {
         request: &mut CheckRequest<'_>,
         (initial, seen): (&PullRequest, &mut PullRequestObserved),
     ) -> Option<Completion> {
+        if initial.number != request.number || initial.base_branch != target.default_branch {
+            return None;
+        }
+        if request.closed(initial.state) {
+            return Some(Completion::closed());
+        }
         self.accept_head(target, request, initial).await;
+        // Exact results and recorded refreshes can replay a confirmed merge.
+        // An older merged PR cannot carry this result, so skip ancestry checks.
+        if initial.state == PullRequestState::Merged && request.pin.is_none() {
+            return Some(Completion::closed());
+        }
+        let ancestry = if let Some(published) = request.expected_head
+            && request.pin.is_none()
+            && request.repair_behind
+        {
+            request.moved_detail = Some("AQ could not verify the changed PR head.");
+            let anchor = request
+                .refresh
+                .and_then(|r| r.merged.or(r.from))
+                .unwrap_or(published);
+            match self
+                .descendant_head(target, initial, (published, anchor), request.owner_id)
+                .await
+            {
+                Ok(Ok(proof)) => {
+                    request.pin = Some(proof.head.clone());
+                    request.moved_detail =
+                        Some("Required checks did not settle on the updated PR head.");
+                    Some(proof)
+                }
+                Ok(Err(detail)) => return Some(moved_head("conflict", detail)),
+                Err(error) => {
+                    unread(request.number, &error);
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(head) = request.pin.as_deref()
+            && request.matches(initial, &target.default_branch, head)
+        {
+            seen.hold_head = Some(head.to_owned());
+        }
         if let Break(result) = request.initial(initial, &target.default_branch, seen) {
             return result;
         }
-        let checks = self
+        let checks = match self
             .github
             .checks(&target.github, request.number, request.required)
             .await
-            .inspect_err(|error| unread(request.number, error))
-            .ok()?;
+        {
+            Ok(checks) => checks,
+            Err(error) => {
+                unread(request.number, &error);
+                let detail = match error {
+                    GitHubApiError::ChecksUnavailable(reason) => reason,
+                    GitHubApiError::Status {
+                        status: 401 | 403, ..
+                    } => {
+                        "GitHub denied access. Confirm the App can read branch rules, checks and statuses."
+                    }
+                    _ => return None,
+                };
+                request.unavailable = Some(detail);
+                seen.checks_state = "pending";
+                seen.checks_head = Some(initial.head_sha.clone());
+                seen.checks_log = Some(CheckLog {
+                    head: initial.head_sha.clone(),
+                    tail: detail.to_owned(),
+                });
+                return None;
+            }
+        };
         if let Break(result) = request.checked(&checks, &target.default_branch, (initial, seen)) {
+            if checks.pull_request.head_sha != initial.head_sha && request.repair_behind {
+                request.moved_detail =
+                    Some("The PR head changed while AQ read its required checks.");
+            }
             return result;
         }
-        let completion = seen.record_checks(&checks);
+        let mut completion = seen.record_checks(&checks);
         let pr = &checks.pull_request;
         // A merge queue builds onto the base itself: behind alone asks for no refresh.
         if checks.state == ChecksState::Passed
             && pr.state == PullRequestState::Open
             && !checks.merge_queue
+            && !request.checks_only
         {
             match pr.mergeability {
+                // A check may verify an external descendant for reporting.
+                // It cannot turn that head into an AQ publication by refreshing it.
+                Mergeability::Behind if ancestry.is_some() => {
+                    return Some(moved_head(
+                        "conflict",
+                        "The PR head must be reconciled before AQ can refresh it.",
+                    ));
+                }
                 Mergeability::Behind => return self.refresh(target, request, pr).await,
                 // GitHub recomputes after main moves: a merge now could find it behind.
                 Mergeability::Unknown if request.repair_behind => return None,
@@ -407,6 +579,19 @@ impl Delivery {
                 tail,
             });
         }
+        if let Some(completion) = &mut completion
+            && completion.outcome == "passed"
+        {
+            completion.head_evidence = ancestry.map(Box::new);
+        }
         completion
+    }
+}
+
+pub(super) fn moved_head(outcome: &'static str, detail: &'static str) -> Completion {
+    Completion {
+        diagnostic: Some(PR_HEAD_HOLD),
+        detail: Some(detail.to_owned()),
+        ..Completion::new(outcome, json!({}))
     }
 }

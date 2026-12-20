@@ -149,7 +149,7 @@ the saved node identity and authenticates it with a correlated worker probe,
 without marking the worker online. Missing, malformed or stale credentials are
 refused while preserving identities. Recover the original credential, or use
 fresh state, secrets and a Compose project; seed does not silently enroll a
-replacement node. Configure an actual worker for MS0/MS1; any other registered
+replacement node. Configure an actual worker for MS0/AQ; any other registered
 project is bound with `scripts/bind-project.py PROJECT_ID` (dry run; `--apply`
 saves the binding and prints the `[profiled_execution] projects` entry). E0
 establishes local service integration, not a model-backed execution claim.
@@ -194,23 +194,23 @@ does not read a sibling checkout. `AQ_WORKER_BIN=/absolute/path/to/aq-worker`
 explicitly selects a development executable; the command prints that override.
 Official artifact checks reject local executable/source overrides.
 
-## Re-pin the ms1 sandbox template or session-host helper
+## Re-pin the aq sandbox template or session-host helper
 
-On the `aq-ms1` stack the sandbox template image digest and the session-host
-helper pin (`aq.ms1-host/aq-session-host`: digest, bytes, path) sit inside
+On the `aq` stack the sandbox template image digest and the session-host
+helper pin (`aq.host/aq-session-host`: digest, bytes, path) sit inside
 several definition bodies of the vault config and in the node's `native.json`.
-`scripts/ms1-repin-template.py` rewrites both consistently: changed bodies get
+`scripts/repin-template.py` rewrites both consistently: changed bodies get
 a new version, every reference follows, and the `[profiled_execution]` and
 `[intelligence]` revisions go up by one. It changes nothing in place. Like
-`scripts/ms1-repin-project.py` (project commit pins), it needs the server
+`scripts/repin-project.py` (project commit pins), it needs the server
 recreated afterwards. The server is unavailable for about a minute.
 
-Paths below are the ms1 defaults. `compose.sh` is the copy your rollout uses
+Paths below are the aq defaults. `compose.sh` is the copy your rollout uses
 (see [the live authoring runbook](operations/0013-live-authoring-runbook.md),
 4.3). Run everything as the stack's operator.
 
 ```sh
-B=~/.local/share/aq-ms1
+B=~/.local/share/aq
 N=$B/node/config                          # installed node files
 W=$B/runtime-manual/aq-worker              # the installed node executable
 OUT=$B/repin-$(date -u +%Y%m%dT%H%M%SZ)   # new, private output directory
@@ -228,7 +228,7 @@ API=http://127.0.0.1:28080
 
    ```sh
    mkdir -p -m 0700 "$OUT" "$OUT/before"
-   docker exec aq-ms1-server-1 cat /vault/settlement/config.toml > "$OUT/before/config.toml"
+   docker exec aq-server-1 cat /vault/settlement/config.toml > "$OUT/before/config.toml"
    cp -p "$N"/*.json "$OUT/before/"
    chmod 0600 "$OUT"/before/*
    ```
@@ -238,7 +238,7 @@ API=http://127.0.0.1:28080
    `--helper-path`. It refuses when nothing would change.
 
    ```sh
-   scripts/ms1-repin-template.py "$OUT/before/config.toml" "$OUT/before/native.json" "$OUT/new" \
+   scripts/repin-template.py "$OUT/before/config.toml" "$OUT/before/native.json" "$OUT/new" \
      --template-digest NEW_HEX --old-template-digest OLD_HEX \
      --helper-path /path/to/new/aq-session-host
    ```
@@ -261,8 +261,8 @@ API=http://127.0.0.1:28080
 
    ```sh
    tag=$(date -u +%Y%m%dT%H%M%SZ)
-   image=$(docker inspect aq-ms1-server-1 --format '{{.Config.Image}}')
-   docker run --rm -i --user 10001 --entrypoint sh -v aq-ms1_dev_vault:/vault "$image" \
+   image=$(docker inspect aq-server-1 --format '{{.Config.Image}}')
+   docker run --rm -i --user 10001 --entrypoint sh -v aq_dev_vault:/vault "$image" \
      -c "umask 077; cp -p /vault/settlement/config.toml /vault/settlement/config.toml.bak-repin-$tag && cat > /vault/settlement/config.toml.next && mv /vault/settlement/config.toml.next /vault/settlement/config.toml" \
      < "$OUT/new/config.toml"
    ```
@@ -288,16 +288,16 @@ API=http://127.0.0.1:28080
    stop it first if one runs), then **restart the worker**:
 
    ```sh
-   systemctl --user stop aq-node@ms1.service
+   systemctl --user stop aq-node@aq.service
    install -m 0600 "$OUT"/new/{native,composite,inventory}.json "$N"/
    [ -f "$OUT/new/codex-composite.json" ] && install -m 0600 "$OUT/new/codex-composite.json" "$N"/
-   systemctl --user start aq-node@ms1.service
-   systemctl --user status aq-node@ms1.service
+   systemctl --user start aq-node@aq.service
+   systemctl --user status aq-node@aq.service
    ```
 
    `adapter.json` does not change. If a controller was started by hand with
-   `scripts/ms1-demo.sh node`, use `scripts/ms1-demo.sh node-stop` and
-   `scripts/ms1-demo.sh node` instead of systemd.
+   `scripts/demo.sh node`, use `scripts/demo.sh node-stop` and
+   `scripts/demo.sh node` instead of systemd.
 
 **Roll back** by re-pinning forward. The script only raises revisions and the
 server refuses changed content under an old version, so putting the old
@@ -330,7 +330,7 @@ mistake. `compose.dev.yaml` overrides it to `development`.
 The vault's `[server] public_origin` is the CSRF origin. `scripts/dev-stack.py
 prepare` derives it from `AQ_DEV_SERVER_URL` (else
 `http://127.0.0.1:$AQ_DEV_ADMIN_PORT`) when it first writes the vault, so a stack
-published on another port (MS1: 28080) accepts its own browser writes. A replay
+published on another port (AQ: 28080) accepts its own browser writes. A replay
 keeps the first origin. With `AQ_DEV_REPLACE_OPERATOR_SECTION=1` a new origin is
 written to both copies the server may read: `config.toml` and the settlement
 copy (`/vault/settlement/config.toml`). Dev auth alone also accepts the other
@@ -350,6 +350,15 @@ only real overload, with the retryable 503/429 each route already used:
 
 Playbook inspection no longer also takes the playbook work budget (2).
 
+## Checkpoint recovery
+
+The checkpoint recovery sweep accepts a top-level vault `config.toml` key,
+`checkpoint_recovery_projects = ["<project UUID>"]`. It filters candidates by
+the attempt's pinned project before pagination. Omitting the key or setting
+`checkpoint_recovery_projects = []` keeps the global sweep enabled. Restart the
+server after changing the vault configuration. This only scopes the recovery
+sweep; checkpoint evaluation and its existing action guards are unchanged.
+
 ## Tests
 
 ```sh
@@ -363,15 +372,16 @@ cargo nextest run --workspace --locked --no-fail-fast
 cargo test --workspace --locked --doc   # nextest skips doctests
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --check
-python3 scripts/build-budget.py
+python3 scripts/check-test-targets.py
 ```
 
 Install nextest once with `cargo install --locked cargo-nextest` (or the
 prebuilt binary from <https://nexte.st>). `cargo test` still works; it runs the
 test binaries one after another, so a full run is much slower. Test groups
-(tests that must not run concurrently) and per-test timeouts live in
-`.config/nextest.toml`. The build rules (incremental builds, a private target
-directory per worktree, where new tests go, size and CI-time budgets) are in
+(tests that must not run concurrently) and slow-test reporting live in
+`.config/nextest.toml`. A slow test is reported, never stopped. The build
+rules (incremental builds, a private target directory per worktree, where new
+tests go, size and CI-time budgets) are in
 the "Build health" section of [`AGENTS.md`](../AGENTS.md).
 
 ## Database migrations
@@ -383,18 +393,14 @@ and no gaps. Cargo's `build.rs` rejects duplicates, gaps and invalid ordering
 before compiling the server. CI also runs `python3 scripts/migration_catalog.py`
 and the focused catalog regressions.
 
-Coordinate the next unused numbers before parallel work: reserve distinct
-consecutive numbers and integrate in that order. Two branches adding, for example,
-`0061_first_change.sql` and `0062_second_change.sql` only add their own files;
-merging them needs no registry edits. The second branch's catalog check will
-reject the missing 0061 until it includes the first migration. If both branches
-choose 0061, the combined catalog fails CI even when Git merges their different
-filenames cleanly. Renumber only an unpublished, unapplied migration after
-coordination. Never rename, renumber or edit a migration already applied to a
-database; add a new migration instead. To move a branch's unpublished
-migrations behind main's newest one, run `python3 scripts/renumber-migrations.py`
-(`--check` only reports); it renames the files and rewrites the number in the
-branch's own lines, and the catalog passes afterwards.
+Use provisional numbers while developing. Merge the current target branch
+and resolve conflicts before renumbering the branch's new migrations.
+Follow the [handoff procedure](../AGENTS.md#adding-a-migration) for the exact
+commands and managed checkout instructions. Never renumber or edit a migration
+already applied to a database. Add a new migration instead.
+
+For downstream projects, see [Version preparation during delivery](operations/version-preparation.md)
+for project settings, independent sequences, linked values and CI checks.
 
 Each migration must set `meta.state_format_version` to its number in the same
 transaction. `store.rs` registration, `STATE_FORMAT_VERSION`, and
@@ -496,6 +502,12 @@ directory, whose path it prints. Public manifests, runner/image identities and
 logs are also retained on success (`AQ_UPDATE_EVIDENCE_DIR` selects the destination).
 The first run compiles all dependencies;
 later runs reuse BuildKit cache mounts.
+Independent preparation runs in the background: the `aq-updater` build
+alongside image A's server build, and the pinned worker image (built once,
+tagged for every release) alongside the B and C0 server builds, which stay
+in order on the shared cargo cache. Releases are pushed and published once
+their images exist. Each step's, background job's and the whole suite's wall
+time is printed at the end and kept as `timings.tsv` in the evidence directory.
 
 ## Releases and operations
 

@@ -52,6 +52,8 @@ pub struct SourceRecord {
     pub capabilities: BTreeSet<String>,
     /// Fact provider names, in the order the agent is shown them.
     pub facts: Vec<String>,
+    /// Bindings this source may call when authored.
+    pub callees: Vec<String>,
     pub revision: u64,
 }
 
@@ -79,6 +81,21 @@ pub trait Host: AsRef<PgPool> + Clone + Send + Sync + 'static {
         &self,
         source: &SourceRecord,
     ) -> impl Future<Output = Result<BTreeMap<String, Value>>> + Send;
+}
+
+/// Scoped builds own every description on the record. The host's legacy
+/// Settings document adapter remains unchanged when the feature is disabled.
+pub(crate) async fn markdown<H: Host>(host: &H, source: &SourceRecord) -> Result<(String, u64)> {
+    #[cfg(feature = "scoped_playbooks")]
+    {
+        crate::stored_markdown(host.as_ref(), &source.id)
+            .await?
+            .ok_or_else(|| crate::Error::Host(format!("{} has no document yet", source.id)))
+    }
+    #[cfg(not(feature = "scoped_playbooks"))]
+    {
+        host.markdown(source).await
+    }
 }
 
 /// `sha256:<hex>` of the Markdown text.
@@ -111,6 +128,13 @@ pub fn record_digest(record: &SourceRecord) -> String {
         "capabilities": record.capabilities,
         "facts": record.facts,
     });
+    let value = if record.callees.is_empty() {
+        value
+    } else {
+        let mut value = value;
+        value["callees"] = serde_json::json!(record.callees);
+        value
+    };
     let bytes = serde_json::to_vec(&sorted(&value)).unwrap_or_default();
     format!("sha256:{:x}", Sha256::digest(bytes))
 }
@@ -193,6 +217,7 @@ mod tests {
             events: BTreeSet::new(),
             capabilities: BTreeSet::from(["work.read".to_string()]),
             facts: vec!["routing_options".into()],
+            callees: vec![],
             revision: 1,
         };
         let later = SourceRecord {
@@ -207,6 +232,12 @@ mod tests {
         };
         assert!(!record.same_as(&wider));
         assert_ne!(record_digest(&record), record_digest(&wider));
+        let caller = SourceRecord {
+            callees: vec!["aq.child".into()],
+            ..record.clone()
+        };
+        assert!(!record.same_as(&caller));
+        assert_ne!(record_digest(&record), record_digest(&caller));
         let narrower = SourceRecord {
             events: BTreeSet::from(["aq.work.route_needed".to_string()]),
             ..record.clone()

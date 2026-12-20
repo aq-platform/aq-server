@@ -554,6 +554,122 @@ fn unwatched_upload(r: &Register) -> PeerUpload {
 }
 
 #[tokio::test]
+async fn worker_control_and_upload_survive_report_saturation_and_upload_remains_visible() {
+    let (f, dir, r) = Box::pin(setup()).await;
+    sqlx::query("UPDATE nodes SET machine_key='relay-fixture',slot=1 WHERE id=$1")
+        .bind(f.node.node_id)
+        .execute(&f.db.pool().await)
+        .await
+        .unwrap();
+    let request = || {
+        Request::post("/v1/terminal-relay/upload")
+            .header("authorization", format!("Bearer {}", f.credential))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&unwatched_upload(&r)).unwrap(),
+            ))
+            .unwrap()
+    };
+    let admin = aq_server::build_admin_router(f.state.clone());
+    let read = |path: String| {
+        admin.clone().oneshot(
+            Request::get(path)
+                .header("x-aq-dev-email", "owner@localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let project = f.selection.lineage.project_id;
+    let path = format!("/api/projects/{project}/attempt-activity");
+    let admission = f.state.store.admission_for_testing();
+    let general = admission.hold_general_for_testing();
+    assert_eq!(
+        read(path.clone()).await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let data_pool = f.state.store.terminal_data_pool_for_testing();
+    let mut held = Vec::new();
+    for _ in 0..data_pool.options().get_max_connections() {
+        held.push(data_pool.acquire().await.unwrap());
+    }
+    let general_pool = f.db.pool().await;
+    let mut worker_state = f.state.clone();
+    worker_state.store = worker_state
+        .store
+        .with_pool_for_testing(general_pool.clone());
+    let worker = aq_server::build_worker_router(worker_state);
+    let mut general_connections = Vec::new();
+    for _ in 0..general_pool.options().get_max_connections() {
+        general_connections.push(general_pool.acquire().await.unwrap());
+    }
+    let reports = f.state.store.hold_report_connections_for_testing().await;
+    let worker_post = |path, body: &'static str| {
+        worker.clone().oneshot(
+            Request::post(path)
+                .header("authorization", format!("Bearer {}", f.credential))
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+    };
+    let control = worker_post("/v1/worker/control", r#"{"schema_version":1}"#);
+    #[cfg(feature = "project_environments")]
+    let ready = worker_post("/v1/worker/environments/ready", r#"{"ready":[]}"#);
+    assert_eq!(control.await.unwrap().status(), StatusCode::OK);
+    #[cfg(feature = "project_environments")]
+    assert_eq!(ready.await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        worker.clone().oneshot(request()).await.unwrap().status(),
+        StatusCode::OK
+    );
+    drop(reports);
+    drop(general_connections);
+    drop(held);
+    drop(general);
+
+    let activity = async || {
+        let response = read(path.clone()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        body["attempts"][0]["activity"].clone()
+    };
+    assert_eq!(activity().await["last_output_at_ms"], NOW);
+    assert_eq!(activity().await["telemetry"], "missing");
+
+    // Retrying an already observed output sequence does not refresh its clock.
+    f.time
+        .store((NOW + 1) as i64, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        worker.oneshot(request()).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(activity().await["last_output_at_ms"], NOW);
+
+    // Another runtime that does not own the persisted terminal returns 503.
+    let mut unavailable = f.state.clone();
+    Arc::make_mut(&mut unavailable.config).terminals = Some(loaded(&dir));
+    let refused = aq_server::build_worker_router(unavailable)
+        .oneshot(request())
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refused.headers()["retry-after"], "5");
+    let degraded = activity().await;
+    assert_eq!(degraded["telemetry"], "degraded");
+    assert_eq!(degraded["reason"], "telemetry_ingress_refused");
+    assert_eq!(degraded["last_output_at_ms"], NOW);
+    let response = read("/api/platform/diagnostics".into()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let diagnostics: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        diagnostics["terminal_upload_refused_total"]["runtime_owner_changed"],
+        1
+    );
+}
+
+#[tokio::test]
 async fn upload_without_watcher_discards_output_and_keeps_peer_checks() {
     use aq_session_protocol::OutputGap;
     let (f, _dir, r) = Box::pin(setup()).await;
@@ -615,6 +731,67 @@ async fn upload_without_watcher_discards_output_and_keeps_peer_checks() {
         router.oneshot(send(&upload)).await.unwrap().status(),
         StatusCode::OK
     );
+}
+
+/// WS2: after a worker restart the re-adopted host relays as its launch boot.
+/// That peer is current only while the node's current boot re-adopted the attempt.
+#[tokio::test]
+async fn a_readopted_host_uploads_as_its_launch_boot_until_a_later_boot_drops_it() {
+    let (f, _dir, r) = Box::pin(setup()).await;
+    let upload = unwatched_upload(&r);
+    let router = aq_server::build_worker_router(f.state.clone());
+    let send = |body: &PeerUpload| {
+        let request = Request::post("/v1/terminal-relay/upload")
+            .header("authorization", format!("Bearer {}", f.credential))
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(body).unwrap()))
+            .unwrap();
+        let router = router.clone();
+        async move { router.oneshot(request).await.unwrap().status() }
+    };
+    let pool = f.db.pool().await;
+    let restart = |boot: Uuid| {
+        sqlx::query(
+            "UPDATE execution_nodes SET state=jsonb_set(state,'{identity,boot_id}',to_jsonb($2::text)) \
+             WHERE node_id=$1",
+        )
+        .bind(f.node.node_id)
+        .bind(boot)
+        .execute(&pool)
+    };
+    let subscription = watch(&f, &r, 15000).await;
+    let restarted = Uuid::new_v4();
+    restart(restarted).await.unwrap();
+    // Not re-adopted: the launch boot is stale.
+    assert!(send(&upload).await.is_client_error());
+    assert_eq!(http(&f, &request(&r)).await.0, StatusCode::CONFLICT);
+    sqlx::query("INSERT INTO slot_readoptions(attempt_id,node_id,boot_id,readopted_at_ms) VALUES($1,$2,$3,1)")
+        .bind(f.profiled.offer.binding.attempt_id)
+        .bind(f.node.node_id)
+        .bind(restarted)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(send(&upload).await, StatusCode::OK);
+    // Its watchers reach the re-adopted host.
+    let (code, body) = http(&f, &request(&r)).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let envelope: Envelope = serde_json::from_value(body).unwrap();
+    assert!(
+        matches!(&envelope.effects[..], [Effect::Watch(w)] if w.subscription_id == subscription),
+        "{envelope:?}"
+    );
+    // The relay speaks for its terminal's boot, never the current one.
+    let mut current = upload.clone();
+    current.peer = Peer::Remote {
+        node_id: f.node.node_id,
+        boot_id: restarted,
+    };
+    assert!(send(&current).await.is_client_error());
+    // A later boot that did not re-adopt the attempt drops it.
+    restart(Uuid::new_v4()).await.unwrap();
+    assert!(send(&upload).await.is_client_error());
+    assert_eq!(http(&f, &request(&r)).await.0, StatusCode::CONFLICT);
 }
 
 #[tokio::test]

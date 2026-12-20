@@ -14,7 +14,7 @@ const MAX_BLOCKERS: u64 = 10_000;
 impl Runtime {
     /// The task's blockers, aggregated by Graph regardless of Context bounds.
     pub async fn scheduling_readiness(&self, task: &TaskRevision) -> Result<BlockerSummary> {
-        self.scheduling_readiness_clock(task, &now).await
+        self.scheduling_readiness_clock(task, &now, false).await
     }
     /// As [`Self::scheduling_readiness`], timed by the daemon's clock.
     pub(crate) async fn scheduling_readiness_current(
@@ -23,20 +23,26 @@ impl Runtime {
         clock: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync),
     ) -> Result<BlockerSummary> {
         let observed_now = || observed_now(clock);
-        self.scheduling_readiness_clock(task, &observed_now).await
+        self.scheduling_readiness_clock(task, &observed_now, false)
+            .await
     }
     async fn scheduling_readiness_clock(
         &self,
         task: &TaskRevision,
         clock: &(dyn Fn() -> Result<u64> + Sync),
+        local_counts: bool,
     ) -> Result<BlockerSummary> {
+        let mut query = vec![("limit".into(), NAMED_LIMIT.to_string())];
+        if local_counts {
+            query.push(("local_counts".into(), "true".into()));
+        }
         let (value, ..) = self
             .scheduling_get_clock(
                 &format!(
                     "/v1/workspaces/{}/nodes/{}/readiness",
                     task.workspace_id, task.task_id
                 ),
-                &[("limit".into(), NAMED_LIMIT.to_string())],
+                &query,
                 65_536,
                 clock,
                 false,
@@ -56,18 +62,47 @@ impl Runtime {
         task: &TaskRevision,
         clock: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync),
     ) -> Result<Vec<uuid::Uuid>> {
+        let blockers = self
+            .block_relationships(task.workspace_id, task.task_id, false, clock)
+            .await?;
+        let mut summary = self.scheduling_readiness_current(task, clock).await?;
+        let listed = blockers.len() as u64;
+        // A remote completion gates execution, but its commits belong to a
+        // different repository. Require an exact local count for ancestry.
+        if summary.ready && summary.total > listed {
+            summary = self
+                .scheduling_readiness_clock(task, &|| observed_now(clock), true)
+                .await?;
+        }
+        if !summary.ready || summary.total != listed {
+            return Err(SchedulingReadError::InvalidResponse);
+        }
+        Ok(blockers)
+    }
+
+    /// Task IDs at the opposite end of every live blocks edge for this node.
+    /// Endpoints can belong to different AQ projects in the Graph workspace.
+    pub(crate) async fn block_relationships(
+        &self,
+        workspace: uuid::Uuid,
+        task: uuid::Uuid,
+        outgoing: bool,
+        clock: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync),
+    ) -> Result<Vec<uuid::Uuid>> {
         let observed_now = || observed_now(clock);
-        let path = format!(
-            "/v1/workspaces/{}/nodes/{}/relationships",
-            task.workspace_id, task.task_id
-        );
-        let (workspace, target) = (task.workspace_id.to_string(), task.task_id.to_string());
+        let path = format!("/v1/workspaces/{workspace}/nodes/{task}/relationships");
+        let (workspace, task) = (workspace.to_string(), task.to_string());
+        let (direction, this, other) = if outgoing {
+            ("outgoing", "source", "target")
+        } else {
+            ("incoming", "target", "source")
+        };
         let mut blockers = std::collections::BTreeSet::new();
         let mut cursor: Option<String> = None;
         let total = loop {
             let mut query = vec![
                 ("edge_type".to_owned(), "blocks".to_owned()),
-                ("direction".to_owned(), "incoming".to_owned()),
+                ("direction".to_owned(), direction.to_owned()),
                 ("limit".to_owned(), PAGE_LIMIT.to_string()),
             ];
             query.extend(cursor.take().map(|c| ("cursor".to_owned(), c)));
@@ -81,10 +116,10 @@ impl Runtime {
             let total = total.ok_or(SchedulingReadError::InvalidResponse)?;
             let before = blockers.len();
             for edge in page["items"].as_array().into_iter().flatten() {
-                let source = edge["source"].as_str().and_then(|s| s.parse().ok());
+                let source = edge[other].as_str().and_then(|s| s.parse().ok());
                 let live = edge["edge_type"] == "blocks"
                     && edge["deleted"] == false
-                    && edge["target"] == target.as_str()
+                    && edge[this] == task.as_str()
                     && edge["workspace_id"] == workspace.as_str();
                 match source {
                     Some(source) if live && blockers.insert(source) => {}
@@ -103,9 +138,7 @@ impl Runtime {
                 _ => break total,
             }
         };
-        let summary = self.scheduling_readiness_current(task, clock).await?;
-        let listed = blockers.len() as u64;
-        if listed != total || !summary.ready || summary.total != listed {
+        if blockers.len() as u64 != total {
             return Err(SchedulingReadError::InvalidResponse);
         }
         Ok(blockers.into_iter().collect())

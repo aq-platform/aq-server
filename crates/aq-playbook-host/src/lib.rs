@@ -2,8 +2,8 @@
 //! are registered. Synchronous engine work runs only on one dedicated OS thread.
 use aq_playbooks_model::{Artifact, CommandContract, EventEnvelope, Registry};
 use aq_playbooks_runner::{
-    Authority, CancellationResult, DispatchResult, Engine, EngineConfig, Host, IndexQuery, Intent,
-    IntentStatus, KeyedAdmissionRequest, Storage,
+    Authority, CancellationResult, DispatchResult, EffectQueueKind, Engine, EngineConfig, Host,
+    IndexQuery, Intent, IntentStatus, KeyedAdmissionRequest, Storage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -23,6 +23,7 @@ pub mod engine_retention;
 mod operations;
 pub mod plugins;
 pub mod protected;
+pub mod qualified_route;
 pub mod retention;
 mod validation;
 mod worker;
@@ -48,8 +49,43 @@ pub struct AcquiredOwner {
     pub incarnation: String,
 }
 
+/// A catalog lookup that prevented a plugin dispatch from reaching its adapter.
+#[derive(Clone, Copy, Debug)]
+pub enum PluginLookupFailure {
+    ArtifactPins,
+    Run,
+}
+
+impl PluginLookupFailure {
+    pub fn outcome(self) -> DispatchResult {
+        DispatchResult::Unknown {
+            reason: match self {
+                Self::ArtifactPins => "cannot read plugin artifact pins",
+                Self::Run => "cannot read plugin run",
+            }
+            .into(),
+        }
+    }
+}
+
 pub trait DomainHost: Host {
+    fn plugin_lookup_failed(
+        &self,
+        _intent: &Intent,
+        failure: PluginLookupFailure,
+        _at: i64,
+    ) -> DispatchResult {
+        failure.outcome()
+    }
+    /// A hold following a command refusal in the same call tree.
+    fn dispatch_hold(&mut self, intent: &Intent, _refusal: &Intent) -> DispatchResult {
+        self.dispatch(intent)
+    }
     fn set_mode(&mut self, mode: HostMode);
+    #[cfg(feature = "scoped_playbooks")]
+    fn set_run_root(&mut self, _root: &str) -> bool {
+        true
+    }
     /// Use the caller's logical time unless this host owns a live clock.
     fn transition_time(&self, now_ms: i64) -> i64 {
         now_ms
@@ -59,6 +95,17 @@ pub trait DomainHost: Host {
     fn reconcile_delivery(&mut self, _intent: &Intent) -> Option<DispatchResult> {
         None
     }
+    /// Read a matching sealed completion only. A finishing run has already
+    /// selected its return edge and cannot accept a new admission or effect.
+    #[cfg(feature = "scoped_playbooks")]
+    fn retained_delivery_completion(
+        &mut self,
+        _root: &str,
+        _intent: &Intent,
+        _completion: &model::EventContract,
+    ) -> Option<(String, Value)> {
+        None
+    }
     fn dispatch_unavailable_plugin(&mut self, _intent: &Intent) -> DispatchResult {
         DispatchResult::Unknown {
             reason: "plugin contract is unavailable".into(),
@@ -66,6 +113,23 @@ pub trait DomainHost: Host {
     }
 }
 pub use aq_playbooks_runner::MemoryStorage;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BindingSet {
+    pub artifacts: Vec<Artifact>,
+    pub removed: Vec<String>,
+    pub authority: Authority,
+    pub now_ms: i64,
+}
+
+#[cfg(feature = "scoped_playbooks")]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectActivation {
+    pub artifact: String,
+    pub authority: Authority,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -155,6 +219,18 @@ pub enum Request {
     Install {
         artifact: Box<Artifact>,
     },
+    /// Install and switch a whole authored set at one engine revision.
+    PublishBindings {
+        set: Box<BindingSet>,
+    },
+    /// Replace the server's project assignments at one engine revision.
+    #[cfg(feature = "scoped_playbooks")]
+    ReconcileProjects {
+        artifacts: Vec<Artifact>,
+        activations: std::collections::BTreeMap<String, ProjectActivation>,
+        legacy: Vec<String>,
+        now_ms: i64,
+    },
     Activate {
         binding: String,
         artifact: String,
@@ -188,6 +264,13 @@ pub enum Request {
         entry: String,
         input: Value,
         authority: Authority,
+        now_ms: i64,
+    },
+    /// A keyed run of a scoped artifact, without publishing a binding or schedules.
+    #[cfg(feature = "scoped_playbooks")]
+    AdmitScoped {
+        request: Box<KeyedAdmissionRequest>,
+        artifacts: Vec<Artifact>,
         now_ms: i64,
     },
     AdmitOnce {
@@ -230,10 +313,30 @@ pub enum Request {
     ReconcileDelivery {
         intents: Vec<String>,
         scan_after: Option<String>,
+        /// Where the previous page stopped in the engine's recovery queue
+        /// (its dispatched and unknown operations): the answer's `queue_next`.
+        #[serde(default)]
+        queue_after: Option<String>,
         now_ms: i64,
     },
     Binding {
         binding: String,
+    },
+    /// Install `artifacts` and activate `artifact` for `binding` as one owner
+    /// step, so the engine's cleanup cannot dispose of them in between (a
+    /// binding rollback to an artifact the engine disposed of).
+    RestoreActivate {
+        artifacts: Vec<Artifact>,
+        binding: String,
+        artifact: String,
+        authority: Authority,
+        #[serde(default)]
+        now_ms: Option<i64>,
+    },
+    /// The installed artifact with this digest, `null` when the engine does
+    /// not have it (never installed, or disposed of).
+    InstalledArtifact {
+        digest: String,
     },
     Runs {
         after: Option<String>,
@@ -274,6 +377,10 @@ enum Envelope {
     Operation {
         request: Request,
         reply: oneshot::Sender<Result<Value, Error>>,
+    },
+    ActiveArtifacts {
+        bindings: Vec<String>,
+        reply: oneshot::Sender<Result<std::collections::BTreeMap<String, Artifact>, Error>>,
     },
     Catalog {
         query: runner::CatalogQuery,
@@ -428,9 +535,17 @@ impl Owner {
             shared: shared.clone(),
         };
         let (ready_tx, ready_rx) = oneshot::channel();
+        // The host logs on this thread. Without a subscriber of its own it
+        // uses the process's global one (the server's); a subscriber scoped
+        // to the starting thread, as a test sets, is carried over so the
+        // host's diagnostics reach it too.
+        let trace = tracing::dispatcher::get_default(|current| {
+            (!current.is::<tracing::subscriber::NoSubscriber>()).then(|| current.clone())
+        });
         std::thread::Builder::new()
             .name("aq-playbook-owner".into())
             .spawn(move || {
+                let _trace = trace.as_ref().map(tracing::dispatcher::set_default);
                 let _exit = ThreadExit(shared.clone());
                 let result = factory().and_then(|store| worker::open(&shared, namespace, store));
                 let engine = match result {
@@ -478,7 +593,48 @@ impl Owner {
         {
             return Err(Error::Invalid);
         }
-        if !bounded_json(&request, self.shared.limits.request_bytes) {
+        if let Request::RestoreActivate { artifacts, .. } = &request
+            && !artifacts
+                .iter()
+                .all(|a| accepts(&self.shared.registry, &a.content.registry))
+        {
+            return Err(Error::Invalid);
+        }
+        let request_bytes = self.shared.limits.request_bytes;
+        let bounded = match &request {
+            #[cfg(feature = "scoped_playbooks")]
+            Request::AdmitScoped {
+                request, artifacts, ..
+            } => {
+                bounded_json(&request, request_bytes)
+                    && artifacts.iter().all(|a| {
+                        accepts(&self.shared.registry, &a.content.registry)
+                            && bounded_json(a, request_bytes)
+                    })
+            }
+            #[cfg(feature = "scoped_playbooks")]
+            Request::ReconcileProjects {
+                artifacts,
+                activations,
+                legacy,
+                now_ms,
+            } => {
+                bounded_json(&(activations, legacy, now_ms), request_bytes)
+                    && artifacts.iter().all(|a| {
+                        accepts(&self.shared.registry, &a.content.registry)
+                            && bounded_json(a, request_bytes)
+                    })
+            }
+            Request::PublishBindings { set } => {
+                bounded_json(&(&set.removed, &set.authority, set.now_ms), request_bytes)
+                    && set.artifacts.iter().all(|artifact| {
+                        accepts(&self.shared.registry, &artifact.content.registry)
+                            && bounded_json(artifact, request_bytes)
+                    })
+            }
+            _ => bounded_json(&request, request_bytes),
+        };
+        if !bounded {
             return Err(Error::Invalid);
         }
         let (reply, receiver) = oneshot::channel();
@@ -503,6 +659,36 @@ impl Owner {
             .map_err(|_| Error::Unknown)?
             .map_err(|_| Error::Stopped)?
     }
+    /// Reads the artifacts selected by the requested bindings in one engine snapshot.
+    pub async fn active_artifacts(
+        &self,
+        bindings: &[String],
+        deadline: Duration,
+    ) -> Result<std::collections::BTreeMap<String, Artifact>, Error> {
+        if !bounded_json(&bindings, self.shared.limits.request_bytes) {
+            return Err(Error::Invalid);
+        }
+        let (reply, receiver) = oneshot::channel();
+        {
+            let mut q = self.shared.queues.lock().unwrap_or_else(|e| e.into_inner());
+            if q.closing {
+                return Err(Error::Stopped);
+            }
+            if q.work.len() >= self.shared.limits.work_queue {
+                return Err(Error::Overloaded);
+            }
+            q.work.push_back(Envelope::ActiveArtifacts {
+                bindings: bindings.to_vec(),
+                reply,
+            });
+            self.shared.wake.notify_one();
+        }
+        tokio::time::timeout(deadline, receiver)
+            .await
+            .map_err(|_| Error::Unknown)?
+            .map_err(|_| Error::Stopped)?
+    }
+
     /// Interface support established once by an actual acquired bounded query.
     /// It does not cache metadata or promise later profile/ownership availability.
     pub fn catalog_supported(&self) -> bool {
@@ -586,13 +772,14 @@ fn reconcile_delivery<S: Storage>(
     engine: &Engine<S>,
     host: &mut impl DomainHost,
     ids: &[String],
-    scan_after: Option<&str>,
+    (scan_after, queue_after): (Option<&str>, Option<&str>),
     now_ms: i64,
 ) -> Result<Value, Error> {
     use runner::transition::{TransitionOutcome, TransitionRequest};
-    let mut page = (Vec::new(), None);
+    let cursors = (scan_after, queue_after);
+    let mut page = RecoveryPage::default();
     let mut plan = |state: &mut runner::State| {
-        page = delivery_recovery_page(state, ids, scan_after, now_ms)?;
+        page = delivery_recovery_page(state, ids, cursors, now_ms)?;
         Ok(false)
     };
     let request = &mut TransitionRequest {
@@ -608,7 +795,7 @@ fn reconcile_delivery<S: Storage>(
             page = delivery_recovery_page(
                 &engine.snapshot().map_err(engine_error)?,
                 ids,
-                scan_after,
+                cursors,
                 now_ms,
             )
             .map_err(engine_error)?;
@@ -616,7 +803,12 @@ fn reconcile_delivery<S: Storage>(
         TransitionOutcome::Unchanged => {}
         TransitionOutcome::Committed { .. } => return Err(Error::Unknown),
     }
-    let (candidates, next_after) = page;
+    let RecoveryPage {
+        candidates,
+        next_after,
+        queue_next,
+        queued,
+    } = page;
     let mut count = 0;
     // The tasks whose routing run was retired for an unissued command: the
     // caller asks about them again.
@@ -631,11 +823,56 @@ fn reconcile_delivery<S: Storage>(
             count += 1;
             continue;
         }
+        #[cfg(feature = "scoped_playbooks")]
+        {
+            let snapshot = engine.snapshot().map_err(engine_error)?;
+            let Some(run) = snapshot
+                .runs
+                .get(&intent.run)
+                .filter(|run| host.set_run_root(&run.root))
+            else {
+                continue;
+            };
+            if run.status == runner::RunStatus::Finishing {
+                // Never run normal reconciliation (which may resume a decision
+                // or close an unadmitted request) for a finishing run.
+                if finishing_delivery(run, &intent)
+                    && let Some(contract) = snapshot
+                        .artifacts
+                        .get(&run.artifact)
+                        .and_then(|a| a.content.registry.events.get("aq.delivery.completed"))
+                    && let Some((outcome, output)) =
+                        host.retained_delivery_completion(&run.root, &intent, contract)
+                {
+                    let at = host.transition_time(now_ms).max(now_ms);
+                    engine
+                        .record_result(
+                            &intent.id,
+                            DispatchResult::Completed { outcome, output },
+                            at,
+                        )
+                        .map_err(engine_error)?;
+                    count += 1;
+                }
+                continue;
+            }
+        }
         let Some(answer) = host.reconcile_delivery(&intent) else {
             continue;
         };
-        let close = matches!(&answer, DispatchResult::Rejected { reason } if reason == DELIVERY_ADMISSION_EXPIRED);
-        if !close
+        // An operation the host still runs under the handle the engine holds:
+        // its completion event answers it. Recording the same acceptance again
+        // would only expire it again at the next drive, every quantum.
+        if queued.contains(&intent.id)
+            && matches!(&answer, DispatchResult::Accepted { handle } if intent.handle.as_ref() == Some(handle))
+        {
+            continue;
+        }
+        let closure = match &answer {
+            DispatchResult::Rejected { reason } if delivery_closed(&intent, reason) => Some(reason),
+            _ => None,
+        };
+        if closure.is_none()
             && !matches!(
                 answer,
                 DispatchResult::Accepted { .. } | DispatchResult::Completed { .. }
@@ -644,7 +881,8 @@ fn reconcile_delivery<S: Storage>(
             continue;
         }
         let at = host.transition_time(now_ms).max(now_ms);
-        if !close || intent.reason.as_deref() != Some(DELIVERY_ADMISSION_EXPIRED) {
+        let close = closure.is_some();
+        if closure.is_none_or(|reason| intent.reason.as_ref() != Some(reason)) {
             engine
                 .record_result(&intent.id, answer, at)
                 .map_err(engine_error)?;
@@ -658,28 +896,70 @@ fn reconcile_delivery<S: Storage>(
         }
         count += 1;
     }
-    Ok(serde_json::json!({"reconciled":count,"next_after":next_after,"retired_tasks":retired}))
+    Ok(
+        serde_json::json!({"reconciled":count,"next_after":next_after,
+        "queue_next":queue_next,"retired_tasks":retired}),
+    )
 }
 
 pub const DELIVERY_ADMISSION_EXPIRED: &str = "delivery_request_expired_before_admission";
+
+/// Recovery found a definite refusal in the host ledger for this read.
+pub const DELIVERY_READ_REFUSED: &str = "delivery_read_refused";
+
+fn delivery_closed(intent: &Intent, reason: &str) -> bool {
+    reason == DELIVERY_ADMISSION_EXPIRED
+        || (intent.command.name == "work.read" && reason == DELIVERY_READ_REFUSED)
+}
 
 /// The reason a host gives when it refuses a command because the command's
 /// deadline had passed before the host started it. Nothing was done, so a
 /// routing run blocked by this answer is retired like one the engine expired.
 pub const HOST_DEADLINE_EXPIRED: &str = "command deadline expired before host dispatch";
 
+/// The reason a host gives when a mutation's deadline passed while the host
+/// was carrying it out, before its final row committed. Unlike
+/// [`HOST_DEADLINE_EXPIRED`] the host had started: a change outside its own
+/// transaction may have been made, so nothing may be retired on this reason.
+pub const HOST_DEADLINE_ELAPSED: &str = "command deadline elapsed during host dispatch";
+
+/// One page of delivery operations to reconcile, and where the next page
+/// continues the engine scan and the recovery queue.
+#[derive(Default)]
+struct RecoveryPage {
+    candidates: Vec<Intent>,
+    next_after: Option<String>,
+    queue_next: Option<String>,
+    /// The candidates only the recovery queue named.
+    queued: BTreeSet<String>,
+}
+
+/// The most operations one page takes from the engine's recovery queue.
+const QUEUED_PER_PAGE: usize = 4;
+
+/// The delivery operations to reconcile: the ledger's `ids`, then the
+/// dispatched or unknown operations in the engine's own recovery queue, then
+/// expired ones from a bounded scan of every intent. The recovery queue holds
+/// exactly the operations whose outcome the engine lost (a publication whose
+/// reply was lost or whose deadline elapsed while it ran), so they are found
+/// in the next quantum. Before task 5d1e2f30 they were found only when the
+/// ledger's rotation or the scan of every intent reached them, which can take
+/// hours, and the result waited for a manual `playbook.driver.recover`.
 fn delivery_recovery_page(
     state: &runner::State,
     ids: &[String],
-    after: Option<&str>,
+    (after, queue_after): (Option<&str>, Option<&str>),
     now_ms: i64,
-) -> runner::Result<(Vec<Intent>, Option<String>)> {
+) -> runner::Result<RecoveryPage> {
     const SCAN: usize = 32;
     let mut candidates = reconcilable_delivery(state, ids)?;
+    let ledger = candidates.len();
+    let queue_next = queued_delivery(state, &mut candidates, queue_after)?;
+    let queued = candidates[ledger..].iter().map(|i| i.id.clone()).collect();
     let keys = state.intents.keys_after(after, SCAN);
     let mut expired = 0;
     for key in &keys {
-        if ids.contains(key) {
+        if candidates.iter().any(|taken| &taken.id == key) {
             continue;
         }
         if let Some(intent) = reconcilable_delivery(state, std::slice::from_ref(key))?.pop()
@@ -688,12 +968,54 @@ fn delivery_recovery_page(
             candidates.push(intent);
             expired += 1;
             if expired == 4 {
-                return Ok((candidates, Some(key.clone())));
+                return Ok(RecoveryPage {
+                    candidates,
+                    next_after: Some(key.clone()),
+                    queue_next,
+                    queued,
+                });
             }
         }
     }
     let next = (keys.len() == SCAN).then(|| keys.last().cloned()).flatten();
-    Ok((candidates, next))
+    Ok(RecoveryPage {
+        candidates,
+        next_after: next,
+        queue_next,
+        queued,
+    })
+}
+
+/// Adds up to [`QUEUED_PER_PAGE`] reconcilable delivery operations from the
+/// engine's recovery queue after `after` to `candidates`; the cursor where the
+/// next page continues (`None`: the queue's end, start again).
+fn queued_delivery(
+    state: &runner::State,
+    candidates: &mut Vec<Intent>,
+    after: Option<&str>,
+) -> runner::Result<Option<String>> {
+    let Some(scopes) = state.indexes.effects.get(EffectQueueKind::Recovery.key()) else {
+        return Ok(None);
+    };
+    let queued: BTreeSet<&String> = scopes
+        .values()
+        .flatten()
+        .filter(|id| after.is_none_or(|after| id.as_str() > after))
+        .collect();
+    let mut taken = 0;
+    for id in queued {
+        if candidates.iter().any(|taken| &taken.id == id) {
+            continue;
+        }
+        if let Some(intent) = reconcilable_delivery(state, std::slice::from_ref(id))?.pop() {
+            candidates.push(intent);
+            taken += 1;
+            if taken == QUEUED_PER_PAGE {
+                return Ok(Some(id.clone()));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Commands that durably admit an asynchronous delivery operation before doing any external work.
@@ -709,6 +1031,84 @@ pub const ASYNC_DELIVERY_COMMANDS: [&str; 7] = [
 ];
 /// Catalog 2.10.0's renumbering of a result's migrations after main's newest.
 pub const RENUMBER_MIGRATIONS: &str = "branch.renumber_migrations";
+/// Catalog 2.14.0's synchronous rerun of a pull request head's failed jobs.
+pub const RERUN_CHECKS: &str = "pull_request.rerun_checks";
+
+/// Catalog 2.11.0 (epic research-loops): starts a batch of tasks; long-running.
+#[cfg(feature = "research_loops")]
+pub const RESEARCH_BATCH_START: &str = "research.batch.start";
+/// Catalog 2.11.0: starts the loop's next round and sends [`RESEARCH_ROUND_STARTED`].
+#[cfg(feature = "research_loops")]
+pub const RESEARCH_ROUND_START: &str = "research.round.start";
+/// Catalog 2.11.0: stops a research loop.
+#[cfg(feature = "research_loops")]
+pub const RESEARCH_LOOP_STOP: &str = "research.loop.stop";
+/// Catalog 2.11.0: submits a revised policy document from a review task.
+#[cfg(feature = "research_loops")]
+pub const RESEARCH_POLICY_REVISE: &str = "research.policy.revise";
+/// The commands catalog 2.11.0 adds to 2.10.0.
+#[cfg(feature = "research_loops")]
+pub const RESEARCH_COMMANDS: [&str; 4] = [
+    RESEARCH_BATCH_START,
+    RESEARCH_ROUND_START,
+    RESEARCH_LOOP_STOP,
+    RESEARCH_POLICY_REVISE,
+];
+/// The research commands that answer `accepted {handle}` and complete later
+/// on [`RESEARCH_BATCH_COMPLETED`], as [`ASYNC_DELIVERY_COMMANDS`] do on
+/// `aq.delivery.completed`: one handle stands for the whole batch.
+#[cfg(feature = "research_loops")]
+pub const ASYNC_RESEARCH_COMMANDS: [&str; 1] = [RESEARCH_BATCH_START];
+/// Catalog 2.11.0's trigger of a research policy: one run is one round.
+#[cfg(feature = "research_loops")]
+pub const RESEARCH_ROUND_STARTED: &str = "aq.research.round_started";
+/// Catalog 2.11.0's completion event of `research.batch.start`.
+#[cfg(feature = "research_loops")]
+pub const RESEARCH_BATCH_COMPLETED: &str = "aq.research.batch_completed";
+/// The events catalog 2.11.0 adds to 2.10.0.
+#[cfg(feature = "research_loops")]
+pub const RESEARCH_EVENTS: [&str; 2] = [RESEARCH_ROUND_STARTED, RESEARCH_BATCH_COMPLETED];
+
+/// Host catalog 2.11.0, vendored (epic research-loops).
+#[cfg(feature = "research_loops")]
+pub fn catalog_2_11() -> &'static Registry {
+    static CATALOG: OnceLock<Registry> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        serde_json::from_str(include_str!(
+            "../../../vendor/aq-host-catalog-2.11.0/registry.json"
+        ))
+        .expect("vendored AQ host catalog parses")
+    })
+}
+
+/// A namespace pinned to a catalog older than 2.11.0 takes its research
+/// commands and events when it can reconcile an asynchronous operation:
+/// it has `operation.get`, as every host catalog does (not the mail and
+/// review profiles).
+#[cfg(feature = "research_loops")]
+fn research_namespace(registry: &Registry) -> bool {
+    registry.commands.contains_key("operation.get")
+}
+
+/// Catalog 2.11.0's research command `name`, when `registry`'s namespace
+/// takes it ([`accepts_command`]).
+#[cfg(feature = "research_loops")]
+pub fn research_command(registry: &Registry, name: &str) -> Option<&'static CommandContract> {
+    if !RESEARCH_COMMANDS.contains(&name) || !research_namespace(registry) {
+        return None;
+    }
+    catalog_2_11().commands.get(name)
+}
+
+/// Catalog 2.11.0's research event `name`, when `registry`'s namespace takes
+/// it: the trigger `aq.research.round_started` and the batch completion.
+#[cfg(feature = "research_loops")]
+pub fn research_event(registry: &Registry, name: &str) -> Option<&'static model::EventContract> {
+    if !RESEARCH_EVENTS.contains(&name) || !research_namespace(registry) {
+        return None;
+    }
+    catalog_2_11().events.get(name)
+}
 
 /// The async delivery operations and the locally fenced delivery effects.
 /// A receipt or pending record commits before any change outside that transaction.
@@ -742,6 +1142,22 @@ fn routing_expired_before_dispatch(intent: &Intent) -> bool {
         }
 }
 
+/// The call has timed out after accepting a handle. Its chosen return
+/// still waits for the external effect to settle. Leave live joins alone.
+fn finishing_delivery(run: &runner::Run, intent: &Intent) -> bool {
+    cfg!(feature = "scoped_playbooks")
+        && run.status == runner::RunStatus::Finishing
+        && intent.status == IntentStatus::Unknown
+        && intent.authority.scope.starts_with("project:")
+        && intent.handle.is_some()
+        && !intent.cancel_requested
+        && !intent.cancel_dispatched
+        && intent.result.is_none()
+        && intent.completion_event.is_none()
+        && intent.command.asynchronous.is_some()
+        && ASYNC_DELIVERY_COMMANDS.contains(&intent.command.name.as_str())
+}
+
 fn reconcilable_delivery(state: &runner::State, ids: &[String]) -> runner::Result<Vec<Intent>> {
     let mut found = Vec::new();
     for id in ids {
@@ -756,7 +1172,8 @@ fn reconcilable_delivery(state: &runner::State, ids: &[String]) -> runner::Resul
             continue;
         };
         if run.status.terminal()
-            || !matches!(&run.pending, Some(runner::Pending::Effect { intent: pending }) if pending == &intent.id)
+            || !(matches!(&run.pending, Some(runner::Pending::Effect { intent: pending }) if pending == &intent.id)
+                || finishing_delivery(run, intent))
         {
             continue;
         }
@@ -769,7 +1186,10 @@ fn reconcilable_delivery(state: &runner::State, ids: &[String]) -> runner::Resul
         if !DELIVERY_RECOVERY_COMMANDS.contains(&intent.command.name.as_str())
             || !(blocked_rejection
                 || (intent.status == IntentStatus::Rejected
-                    && intent.reason.as_deref() == Some(DELIVERY_ADMISSION_EXPIRED))
+                    && intent
+                        .reason
+                        .as_deref()
+                        .is_some_and(|reason| delivery_closed(intent, reason)))
                 || matches!(
                     intent.status,
                     IntentStatus::Dispatched | IntentStatus::Unknown
@@ -807,18 +1227,34 @@ impl<S: Storage, H: DomainHost> Host for PluginCatalogHost<'_, S, H> {
     }
 
     fn dispatch(&mut self, intent: &Intent) -> DispatchResult {
+        #[cfg(feature = "scoped_playbooks")]
+        if !self
+            .engine
+            .snapshot()
+            .ok()
+            .and_then(|state| state.runs.get(&intent.run).map(|run| run.root.clone()))
+            .is_some_and(|root| self.host.set_run_root(&root))
+        {
+            return DispatchResult::Unknown {
+                reason: "run project unavailable".into(),
+            };
+        }
+
         if let Some(stale) = self.stale_artifacts
             && plugins::command_plugin(&intent.command.name).is_some()
         {
+            let at = self.host.transition_time(0);
             let Ok(state) = self.engine.snapshot() else {
-                return DispatchResult::Unknown {
-                    reason: "cannot read plugin artifact pins".into(),
-                };
+                return self.host.plugin_lookup_failed(
+                    intent,
+                    PluginLookupFailure::ArtifactPins,
+                    at,
+                );
             };
             let Some(run) = state.runs.get(&intent.run) else {
-                return DispatchResult::Unknown {
-                    reason: "cannot read plugin run".into(),
-                };
+                return self
+                    .host
+                    .plugin_lookup_failed(intent, PluginLookupFailure::Run, at);
             };
             if stale.contains(&run.artifact)
                 || state
@@ -829,14 +1265,57 @@ impl<S: Storage, H: DomainHost> Host for PluginCatalogHost<'_, S, H> {
                 return self.host.dispatch_unavailable_plugin(intent);
             }
         }
+        // The engine keeps the entire call tree until the root settles.
+        // Use its durable rejection, including after a driver restart.
+        if intent.command.name == "work.hold"
+            && let Ok(state) = self.engine.snapshot()
+            && let Some(run) = state.runs.get(&intent.run)
+            && let Some(refusal) = state
+                .intents
+                .values()
+                .filter(|other| {
+                    other.status == IntentStatus::Rejected
+                        && state
+                            .runs
+                            .get(&other.run)
+                            .is_some_and(|r| r.root == run.root)
+                })
+                .max_by_key(|other| other.dispatch_sequence)
+        {
+            return self.host.dispatch_hold(intent, refusal);
+        }
         self.host.dispatch(intent)
     }
 
     fn reconcile(&mut self, intent: &Intent) -> DispatchResult {
+        #[cfg(feature = "scoped_playbooks")]
+        if !self
+            .engine
+            .snapshot()
+            .ok()
+            .and_then(|state| state.runs.get(&intent.run).map(|run| run.root.clone()))
+            .is_some_and(|root| self.host.set_run_root(&root))
+        {
+            return DispatchResult::Unknown {
+                reason: "run project unavailable".into(),
+            };
+        }
+
         self.host.reconcile(intent)
     }
 
     fn cancel(&mut self, intent: &Intent) -> CancellationResult {
+        #[cfg(feature = "scoped_playbooks")]
+        if !self
+            .engine
+            .snapshot()
+            .ok()
+            .and_then(|state| state.runs.get(&intent.run).map(|run| run.root.clone()))
+            .is_some_and(|root| self.host.set_run_root(&root))
+        {
+            return CancellationResult::Unknown;
+        }
+
         self.host.cancel(intent)
     }
 }
@@ -872,12 +1351,21 @@ fn remember_contracts(shared: &Shared, registry: &Registry) {
         .declared_events
         .write()
         .unwrap_or_else(|e| e.into_inner())
-        .extend(
-            registry
-                .events
-                .values()
-                .filter_map(|contract| Some((contract.name.clone(), contract.fingerprint().ok()?))),
-        );
+        .extend(registry.events.values().flat_map(event_keys));
+}
+
+// The driver checks an outbox fingerprint before assigning project scope.
+// Remember the exact source contract alongside its installed specialization.
+fn event_keys(contract: &model::EventContract) -> impl Iterator<Item = (String, String)> + '_ {
+    let installed = contract.fingerprint().ok();
+    #[cfg(feature = "scoped_playbooks")]
+    let original = project_scopes::legacy_fingerprint(contract).ok().flatten();
+    #[cfg(not(feature = "scoped_playbooks"))]
+    let original = None;
+    installed
+        .into_iter()
+        .chain(original)
+        .map(|pin| (contract.name.clone(), pin))
 }
 
 fn accepts(registry: &Registry, artifact: &Registry) -> bool {
@@ -890,20 +1378,51 @@ fn accepts_base(registry: &Registry, artifact: &Registry) -> bool {
     artifact.commands.iter().all(|(name, contract)| {
         plugins::extension_command(name, contract) || accepts_command(registry, contract)
     }) && artifact.events.iter().all(|(name, contract)| {
-        plugins::command_plugin(name).is_some() || registry.events.get(name) == Some(contract)
+        plugins::command_plugin(name).is_some() || accepts_event(registry, contract)
     })
+}
+
+/// Exact host events: the namespace's catalog's, and (with the feature
+/// `research_loops`) on a namespace pinned to an older catalog, catalog
+/// 2.11.0's `aq.research.round_started` and `aq.research.batch_completed`.
+pub fn accepts_event(registry: &Registry, contract: &model::EventContract) -> bool {
+    let same = |current: &model::EventContract| {
+        #[cfg(feature = "scoped_playbooks")]
+        {
+            project_scopes::event(current.clone()) == project_scopes::event(contract.clone())
+        }
+        #[cfg(not(feature = "scoped_playbooks"))]
+        {
+            current == contract
+        }
+    };
+    let current = registry.events.get(&contract.name);
+    if current.is_some_and(same) {
+        return true;
+    }
+    #[cfg(feature = "research_loops")]
+    if current.is_none() {
+        return research_event(registry, &contract.name).is_some_and(same);
+    }
+    false
 }
 
 /// The contract a namespace on `registry` serves under the command `name`:
 /// its catalog's, or on a delivery namespace (2.3.0, or 2.5.0 with
 /// environments) catalog 2.10.0's `branch.renumber_migrations`, which its
-/// catalog does not have. Dispatch and completion look commands up here, not
-/// in `registry` alone, or that command is never routed to the host.
+/// catalog does not have, and (with the feature `research_loops`) catalog
+/// 2.11.0's research commands ([`research_command`]). Dispatch and completion
+/// look commands up here, not in `registry` alone, or that command is never
+/// routed to the host.
 pub fn served_command<'a>(registry: &'a Registry, name: &str) -> Option<&'a CommandContract> {
     if let Some(contract) = registry.commands.get(name) {
         return Some(contract);
     }
-    if name != RENUMBER_MIGRATIONS {
+    #[cfg(feature = "research_loops")]
+    if let Some(contract) = research_command(registry, name) {
+        return Some(contract);
+    }
+    if name != RENUMBER_MIGRATIONS && name != RERUN_CHECKS {
         return None;
     }
     let delivery =
@@ -918,6 +1437,9 @@ pub fn served_command<'a>(registry: &'a Registry, name: &str) -> Option<&'a Comm
     if !delivery {
         return None;
     }
+    if name == RERUN_CHECKS {
+        return catalog_2_14().commands.get(name);
+    }
     static DELIVERY_2_10: OnceLock<Registry> = OnceLock::new();
     let v2_10 = include_str!("../../../vendor/aq-host-catalog-2.10.0/registry.json");
     DELIVERY_2_10
@@ -926,19 +1448,92 @@ pub fn served_command<'a>(registry: &'a Registry, name: &str) -> Option<&'a Comm
         .get(name)
 }
 
+/// The event contract a namespace on `registry` serves under `name`: its
+/// catalog's, or (with the feature `research_loops`) catalog 2.11.0's
+/// research events ([`research_event`]). The host seals and queues events
+/// against this, as the engine accepts them ([`accepts_event`]).
+pub fn served_event<'a>(registry: &'a Registry, name: &str) -> Option<&'a model::EventContract> {
+    if let Some(contract) = registry.events.get(name) {
+        return Some(contract);
+    }
+    #[cfg(feature = "research_loops")]
+    if let Some(contract) = research_event(registry, name) {
+        return Some(contract);
+    }
+    None
+}
+
+/// [`model::validate_event`] against the contract [`served_event`] finds.
+pub fn validate_served_event(
+    event: &EventEnvelope,
+    registry: &Registry,
+) -> Result<(), model::ModelError> {
+    #[cfg(feature = "research_loops")]
+    if !registry.events.contains_key(&event.contract.name)
+        && research_event(registry, &event.contract.name).is_some()
+    {
+        return model::validate_event(event, catalog_2_11());
+    }
+    model::validate_event(event, registry)
+}
+
+#[cfg(feature = "scoped_playbooks")]
+pub mod project_facts;
+#[cfg(feature = "scoped_playbooks")]
+pub mod project_scopes;
+
 /// Exact host contracts, including the pinned Host9 work.read on Host10 so
 /// the existing routing artifact can be installed in the new namespace, and
-/// the catalog 2.9.0 work.read the delivery source is authored against (and
+/// the milestone 2.12.0 work.read and catalog 2.9.0's (and
 /// 2.8.0's, 2.7.0's and 2.6.0's, which artifacts sealed before 2.9.0 keep).
 /// A delivery namespace (2.3.0, or 2.5.0 with environments) also takes catalog
-/// 2.10.0's `branch.renumber_migrations`, the one command 2.10.0 adds.
+/// 2.10.0's `branch.renumber_migrations`, the one command 2.10.0 adds. With
+/// the feature `research_loops`, a namespace that has `operation.get` takes
+/// catalog 2.11.0's research commands ([`research_command`]).
 pub fn accepts_command(registry: &Registry, contract: &CommandContract) -> bool {
+    #[cfg(feature = "scoped_playbooks")]
+    if let Some(legacy) = project_scopes::legacy_command(contract) {
+        let mut registry = registry.clone();
+        for current in registry.commands.values_mut() {
+            if let Some(legacy) = project_scopes::legacy_command(current) {
+                *current = legacy;
+            }
+        }
+        return accepts_command(&registry, &legacy);
+    }
     let current = registry.commands.get(&contract.name);
-    if current == Some(contract) {
+    if current == Some(contract) || (delivery_host(registry) && delivery_2_13(contract)) {
         return true;
     }
-    if contract.name == RENUMBER_MIGRATIONS {
-        return served_command(registry, RENUMBER_MIGRATIONS) == Some(contract);
+    #[cfg(feature = "scoped_playbooks")]
+    {
+        if contract.name == "work.hold"
+            && let Some(current) = current
+        {
+            return project_facts::hold_compatible(current, contract);
+        }
+        if current.and_then(project_facts::without_facts).as_ref() == Some(contract) {
+            return true;
+        }
+        if let Some(legacy) = project_facts::without_facts(contract) {
+            let mut registry = registry.clone();
+            if let Some(current) = registry.commands.get_mut("work.read")
+                && let Some(clean) = project_facts::without_facts(current)
+            {
+                *current = clean;
+            }
+            return accepts_command(&registry, &legacy);
+        }
+    }
+    if contract.name == "work.route" {
+        return qualified_route::accepts(registry, contract);
+    }
+    if contract.name == RENUMBER_MIGRATIONS || contract.name == RERUN_CHECKS {
+        return served_command(registry, &contract.name) == Some(contract);
+    }
+    #[cfg(feature = "research_loops")]
+    if RESEARCH_COMMANDS.contains(&contract.name.as_str()) {
+        return research_command(registry, &contract.name) == Some(contract);
     }
     if contract.name == "work.read" {
         let pinned = |catalog: &'static OnceLock<Registry>, json: &str| {
@@ -962,6 +1557,7 @@ pub fn accepts_command(registry: &Registry, contract: &CommandContract) -> bool 
         let v2_9 = include_str!("../../../vendor/aq-host-catalog-2.9.0/registry.json");
         let delivery = || {
             pinned(&DELIVERY_2_9, v2_9)
+                || milestone_work_read() == contract
                 || pinned(&DELIVERY_2_8, v2_8)
                 || pinned(&DELIVERY_2_7, v2_7)
                 || pinned(&DELIVERY_2_6, v2_6)
@@ -976,7 +1572,87 @@ pub fn accepts_command(registry: &Registry, contract: &CommandContract) -> bool 
     false
 }
 
+/// Catalog 2.13.0 (blocked is an answer), the delivery source's: its
+/// `work.read`, `work.return` and `work.hold`. A delivery host's namespace
+/// takes them; the host serves each under its name. With `scoped_playbooks` the read may ask
+/// the project facts and the hold may carry its `detail`.
+pub fn catalog_2_13() -> &'static Registry {
+    static CATALOG: OnceLock<Registry> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        serde_json::from_str(include_str!(
+            "../../../vendor/aq-host-catalog-2.13.0/registry.json"
+        ))
+        .expect("vendored AQ host catalog parses")
+    })
+}
+
+/// Catalog 2.14.0 (agent-run checks): 2.13.0 with `pull_request.rerun_checks`
+/// and the `work.read` whose facts add `check_runs` and `checks_log`.
+pub fn catalog_2_14() -> &'static Registry {
+    static CATALOG: OnceLock<Registry> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        serde_json::from_str(include_str!(
+            "../../../vendor/aq-host-catalog-2.14.0/registry.json"
+        ))
+        .expect("vendored AQ host catalog parses")
+    })
+}
+
+/// A namespace that serves the delivery source: the same hosts that take the
+/// historical delivery reads below.
+fn delivery_host(registry: &Registry) -> bool {
+    let served = registry
+        .commands
+        .get("work.read")
+        .map(|c| c.version.as_str());
+    served == Some("2.3.0") || (served == Some("2.5.0") && cfg!(feature = "project_environments"))
+}
+
+fn delivery_2_13(contract: &CommandContract) -> bool {
+    let catalog = match contract.version.as_str() {
+        "2.13.0" => catalog_2_13(),
+        "2.14.0" => catalog_2_14(),
+        _ => return false,
+    };
+    #[allow(unused_mut)]
+    let mut contract = contract.clone();
+    #[cfg(feature = "scoped_playbooks")]
+    {
+        if let Some(clean) = project_facts::without_facts(&contract) {
+            contract = clean;
+        }
+        contract = project_facts::without_detail(contract);
+    }
+    catalog.commands.get(&contract.name) == Some(&contract)
+}
+
+/// The installation's milestone read extends only the delivery facts. Match
+/// the whole contract, as for the vendored historical reads above.
+fn milestone_work_read() -> &'static CommandContract {
+    static CONTRACT: OnceLock<CommandContract> = OnceLock::new();
+    CONTRACT.get_or_init(|| {
+        let registry: Registry = serde_json::from_str(include_str!(
+            "../../../vendor/aq-host-catalog-2.9.0/registry.json"
+        ))
+        .expect("vendored AQ host catalog parses");
+        let mut value = serde_json::to_value(&registry.commands["work.read"])
+            .expect("delivery read serializes");
+        value["version"] = serde_json::json!("2.12.0");
+        value["outcomes"]["observed"]["properties"]["facts"]["properties"]["milestone_handin_complete"] =
+            serde_json::json!({"type":"boolean"});
+        serde_json::from_value(value).expect("milestone delivery read parses")
+    })
+}
+
 pub fn plugins_match(registry: &Registry, artifact: &Registry) -> bool {
+    #[cfg(feature = "scoped_playbooks")]
+    let (registry, artifact) = {
+        let mut registry = registry.clone();
+        let mut artifact = artifact.clone();
+        project_scopes::registry(&mut registry);
+        project_scopes::registry(&mut artifact);
+        (registry, artifact)
+    };
     artifact.commands.iter().all(|(name, contract)| {
         plugins::command_plugin(name).is_none() || registry.commands.get(name) == Some(contract)
     }) && artifact.events.iter().all(|(name, contract)| {
@@ -984,25 +1660,36 @@ pub fn plugins_match(registry: &Registry, artifact: &Registry) -> bool {
     })
 }
 
+fn effect_queued<S: Storage>(engine: &Engine<S>, kind: EffectQueueKind) -> Result<bool, Error> {
+    let page = engine
+        .query(&IndexQuery::Effects {
+            kind,
+            scope_after: None,
+            limit: 1,
+        })
+        .map_err(engine_error)?;
+    Ok(!page.items.is_empty())
+}
+
 fn cancel_effect<S: Storage>(
     engine: &Engine<S>,
     host: &mut impl DomainHost,
     now_ms: i64,
 ) -> Result<bool, Error> {
-    let page = engine
-        .query(&IndexQuery::Effects {
-            kind: runner::EffectQueueKind::Cancel,
-            scope_after: None,
-            limit: 1,
-        })
-        .map_err(engine_error)?;
-    if page.items.is_empty() {
+    if !effect_queued(engine, EffectQueueKind::Cancel)? {
         return Ok(false);
     }
     // This owner serializes all engine calls. Do not invoke dispatch_next in
     // cancellation mode unless its cancellation queue is known nonempty.
     Ok(engine
-        .dispatch_next(host, now_ms)
+        .dispatch_next(
+            &mut PluginCatalogHost {
+                engine,
+                host,
+                stale_artifacts: None,
+            },
+            now_ms,
+        )
         .map_err(engine_error)?
         .is_some())
 }

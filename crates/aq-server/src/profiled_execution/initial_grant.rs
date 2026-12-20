@@ -157,6 +157,13 @@ async fn locked(
     request: &Prepare,
 ) -> Result<Locked, AppError> {
     crate::worker_api::lock_current_node(tx, auth).await?;
+    super::git_grant::workspaces::extensions::fence_locked(
+        state,
+        tx,
+        request.binding.attempt_id,
+        auth.id(),
+    )
+    .await?;
     let runtime =
         registration::current_runtime_locked(state, tx, auth.id(), request.identity.boot_id)
             .await?;
@@ -257,6 +264,14 @@ async fn locked(
     }
     let old = original(tx, request).await?;
     if old.is_none() {
+        // Exact replay reads its existing grant; this fence is for new issuance.
+        if aq_machine_control::holds::gate(tx, view.task_id)
+            .await
+            .map_err(crate::machine_api::mapped)?
+            .is_some()
+        {
+            return Err(refused());
+        }
         let scope = &offer.offered.offer.manifest.bindings;
         crate::task_workspace_resume::fence_start(
             tx,
@@ -486,6 +501,12 @@ pub async fn prepare(
     let mut tx = begin(state).await?;
     let before = locked(state, &mut tx, auth, request).await?;
     tx.commit().await.map_err(db)?;
+    super::git_grant::workspaces::extensions::verify_launch(
+        state,
+        request.binding.attempt_id,
+        auth,
+    )
+    .await?;
     let graph = graph::observe(state, &before.graph, &before.decision).await?;
     let retention = crate::source_retention::profiled_base::inspect_retained(
         state,
@@ -493,7 +514,7 @@ pub async fn prepare(
         before.source.fact(),
     )
     .await?;
-    let registry = state.config.intelligence.clone().ok_or_else(|| refused())?;
+    let registry = state.intelligence().ok_or_else(|| refused())?;
     let lease = before.material.clone();
     let node = auth.id();
     let source = super::login_refresh::lease_source(&state.store.pool, &registry, &lease).await?;

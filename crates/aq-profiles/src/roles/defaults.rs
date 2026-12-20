@@ -37,8 +37,8 @@ pub fn default_documents() -> Vec<SourceDocument> {
 /// `default.md`. The text is delivered trimmed.
 pub fn platform_text(environment: &str) -> &'static str {
     match environment {
-        "aq-ms1-docker-local-claude" => {
-            include_str!("../../defaults/platform/aq-ms1-docker-local-claude.md")
+        "aq-docker-local-claude" | "aq-ms1-docker-local-claude" => {
+            include_str!("../../defaults/platform/aq-docker-local-claude.md")
         }
         _ => include_str!("../../defaults/platform/default.md"),
     }

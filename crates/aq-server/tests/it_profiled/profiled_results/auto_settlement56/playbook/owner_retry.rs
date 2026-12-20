@@ -57,6 +57,154 @@ async fn owner_retry_proves_the_pushed_source_and_effects_of_a_failed_policy_hol
     assert!(env.holds_task().await);
 }
 
+/// Self-repair P25: `task.retry` on a result delivery holds starts no agent.
+/// It marks the hold so the next delivery pass announces the result again and
+/// the delivery document decides from its current facts.
+#[tokio::test]
+async fn retry_of_a_held_result_reruns_delivery_and_starts_no_agent() {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let env = Box::pin(held_retry_env(
+        aq_admission::transport::ProcessOutcome::Failed,
+    ))
+    .await;
+    let task = env.f.selection.lineage.task_id;
+    let project = env.f.selection.lineage.project_id;
+    let pool = env.f.db.pool().await;
+    sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,detail,decided_at_ms,facts_digest)
+        VALUES($1,$2,'held','needs_input','The agent needs the API key name.',$3,'held-under')")
+        .bind(env.report.report_id).bind(task).bind(NOW as i64).execute(&pool).await.unwrap();
+    let attempts = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM execution_attempts WHERE task_id=$1")
+            .bind(task)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let before = attempts().await;
+    let operation = Uuid::new_v4();
+    let version = env.expected_version.to_string();
+    let action = json!({"operation_id":operation,"kind":"task.retry",
+        "subject":{"type":"task","id":task,"revision":version},"expected_versions":{"task":version},
+        "payload":{"operation_id":operation,"project_id":project,"expected_version":version}});
+    let response = aq_server::build_admin_router(env.f.state.clone())
+        .oneshot(
+            axum::http::Request::post("/api/v1/actions")
+                .header("x-aq-dev-email", "owner@localhost")
+                .header("x-aq-request", "1")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(action.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
+    assert!(body.to_string().contains("delivery_rerun"), "{body}");
+    let (decision, reason, digest): (String, String, Option<String>) = sqlx::query_as(
+        "SELECT decision,reason,facts_digest FROM delivery_decisions WHERE result_id=$1",
+    )
+    .bind(env.report.report_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (decision.as_str(), reason.as_str(), digest.as_deref()),
+        ("held", "needs_input", Some("")),
+        "held until delivery decides again"
+    );
+    assert_eq!(attempts().await, before, "no agent starts");
+    assert!(env.holds_task().await);
+}
+
+#[tokio::test]
+async fn graph_conflict_reconciles_and_the_original_owner_retry_can_replace_it() {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let env = Box::pin(held_env(
+        aq_admission::transport::ProcessOutcome::Success,
+        ReportSource::Pushed { changed: false },
+    ))
+    .await;
+    let h = RetryHistory::of(env).await;
+    let env = &h.env;
+    let before: Value =
+        sqlx::query_scalar("SELECT state FROM profiled_authority_hot WHERE attempt_id=$1")
+            .bind(h.attempt)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    env.recovery.write_status.store(409, Ordering::SeqCst);
+    assert_eq!(complete(env).await, Settled::Stale);
+    check_version_conflict(env).await;
+    let facts = settlement::record_replacement_facts(&env.f.state, h.result)
+        .await
+        .unwrap();
+    assert!(facts.source_retained && facts.effects_quiescent);
+    assert!(
+        !facts.changed,
+        "dispatch already reconciled the stopped attempt"
+    );
+    assert!(
+        env.holds_task().await,
+        "reconciliation alone never releases it"
+    );
+    // A deployed predecessor may already be held without either fact. The
+    // backfill sweep and owner retry must find that exact current report too.
+    sqlx::query("UPDATE profiled_authority_hot SET state=$2 WHERE attempt_id=$1")
+        .bind(h.attempt)
+        .bind(before)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    assert!(
+        settlement::reworked_without_facts(&env.f.state, None, 8)
+            .await
+            .unwrap()
+            .contains(&h.result)
+    );
+    settlement::recover_held_for_retry(&env.f.state, h.task)
+        .await
+        .unwrap();
+    assert!(
+        !settlement::reworked_without_facts(&env.f.state, None, 8)
+            .await
+            .unwrap()
+            .contains(&h.result)
+    );
+    super::super::replacement::seed_native_offer_clock(&h.pool, h.attempt).await;
+    let project = env.f.selection.lineage.project_id;
+    h.seed_pinned_export(project).await;
+    let operation = Uuid::new_v4();
+    let version = env.expected_version.to_string();
+    let action = json!({"operation_id":operation,"kind":"task.retry",
+        "subject":{"type":"task","id":h.task,"revision":version},"expected_versions":{"task":version},
+        "payload":{"operation_id":operation,"project_id":project,"expected_version":version}});
+    let response = aq_server::build_admin_router(env.f.state.clone())
+        .oneshot(
+            axum::http::Request::post("/api/v1/actions")
+                .header("x-aq-dev-email", "owner@localhost")
+                .header("x-aq-request", "1")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(action.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
+    assert!(!env.holds_task().await);
+    assert_eq!(
+        env.writes.load(Ordering::SeqCst),
+        1,
+        "no stale Graph replay"
+    );
+}
+
 struct RetryHistory {
     env: AutoEnv,
     pool: sqlx::PgPool,
@@ -374,7 +522,7 @@ impl RetryHistory {
 
 #[tokio::test]
 async fn liveness_owner_retry_reconciles_a_stopped_cancellation_with_a_pushed_failure() {
-    use aq_delivery::git_grant::cancelled_failed_report;
+    use aq_delivery::git_grant::cancelled_retry_report;
     use aq_server::profiled_execution::{cancellation, replacement};
 
     let env = Box::pin(held_retry_env(
@@ -385,7 +533,7 @@ async fn liveness_owner_retry_reconciles_a_stopped_cancellation_with_a_pushed_fa
     let attempt = env.report.binding.attempt_id;
     let pool = env.f.db.pool().await;
     super::super::replacement::seed_native_offer_clock(&pool, attempt).await;
-    assert_eq!(cancelled_failed_report(&pool, task).await.unwrap(), None);
+    assert_eq!(cancelled_retry_report(&pool, task).await.unwrap(), None);
     let cancelled = cancellation::cancel(
         &env.f.state,
         attempt,
@@ -399,7 +547,7 @@ async fn liveness_owner_retry_reconciles_a_stopped_cancellation_with_a_pushed_fa
         cancellation::Disposition::Requested
     ));
     assert_eq!(
-        cancelled_failed_report(&pool, task).await.unwrap(),
+        cancelled_retry_report(&pool, task).await.unwrap(),
         Some(env.report.report_id)
     );
     assert_eq!(send_back(&env, "policy").await, Settled::Stale);
@@ -1043,3 +1191,6 @@ async fn a_checks_failed_return_posts_what_the_failed_checks_showed() {
         }
     );
 }
+
+#[path = "owner_retry/failed_checkpoint.rs"]
+mod failed_checkpoint;

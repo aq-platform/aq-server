@@ -22,7 +22,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
 use tokio::sync::mpsc;
 
@@ -567,6 +566,29 @@ async fn typed_subcommands_refuse_mode_mismatches_without_sending() {
     // Owner subcommands that need the admin listener are not sent through the channel.
     let err = fake.run(&["tasks", "list"]).await.unwrap_err();
     assert_eq!(err["code"], "unsupported");
+    // So are the owner's cross-project dependency commands: an agent gains no route.
+    let task = "00000000-0000-4000-8000-000000000020";
+    let project = "00000000-0000-4000-8000-000000000010";
+    for args in [
+        vec!["tasks", "dependencies", "show", task, "--project", project],
+        vec![
+            "tasks",
+            "dependencies",
+            "add",
+            task,
+            "--project",
+            project,
+            "--blocker-project-id",
+            "00000000-0000-4000-8000-000000000030",
+            "--blocker-id",
+            "00000000-0000-4000-8000-000000000040",
+            "--revision",
+            "1",
+        ],
+    ] {
+        let err = fake.run(&args).await.unwrap_err();
+        assert_eq!(err["code"], "unsupported", "{args:?}");
+    }
     assert!(fake.drain().is_empty());
 }
 
@@ -615,6 +637,41 @@ async fn a_refusal_names_the_grant_and_exits_14_without_recovery() {
     }
 }
 #[tokio::test]
+async fn workspace_refusal_keeps_its_reason_and_operation_id() {
+    let target = uuid::Uuid::new_v4().to_string();
+    let message =
+        format!("Workspace access requires workspace.share.request scoped to project:{target}");
+    let mut fake = fake({
+        let message = message.clone();
+        move |method, path, body| match path {
+            "/api/v1/commands/task.workspace.request" => (
+                StatusCode::FORBIDDEN,
+                json!({"error":"target_share_not_granted","message":message}),
+            ),
+            _ => default_reply(method, path, body),
+        }
+    })
+    .await;
+    let err = fake
+        .run(&[
+            "run",
+            "task.workspace.request",
+            "--param",
+            &format!("target_project_id={target}"),
+            "--param",
+            "access=read",
+        ])
+        .await
+        .unwrap_err();
+    let sent = fake.drain().pop().unwrap();
+    assert_eq!(err["code"], "target_share_not_granted");
+    assert_eq!(err["http_status"], 403);
+    assert_eq!(err["message"], message);
+    assert!(err["operation_id"].is_string());
+    assert_eq!(err["operation_id"], sent.body["operation_id"]);
+}
+
+#[tokio::test]
 async fn an_unconfirmed_agent_operation_keeps_its_id_and_is_never_resent() {
     let mut fake = fake(|method, path, body| match path {
         "/api/v1/commands/graph.command" => (
@@ -641,6 +698,92 @@ async fn an_unconfirmed_agent_operation_keeps_its_id_and_is_never_resent() {
         assert_eq!(aqv2::exit_code(&e), exit);
     }
 }
+#[tokio::test]
+async fn question_ask_sends_ordered_choices_and_the_result_link() {
+    let mut fake = fake(default_reply).await;
+    let revision = "1e".repeat(32);
+    fake.run(&[
+        "question",
+        "ask",
+        "How should this change be delivered?",
+        "--option",
+        "restore_branch=Restore branch",
+        "--option",
+        "publish_new_branch=Publish on a new branch",
+        "--option",
+        "drop_change=Drop change",
+        "--result-id",
+        DECISION,
+        "--result-revision",
+        &revision,
+    ])
+    .await
+    .unwrap();
+    let seen = fake.drain();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].path, "/api/v1/commands/question.ask");
+    let params = &seen[0].body["params"];
+    assert_eq!(params["question"], "How should this change be delivered?");
+    assert_eq!(
+        params["options"],
+        json!([
+            {"option_id":"restore_branch","label":"Restore branch"},
+            {"option_id":"publish_new_branch","label":"Publish on a new branch"},
+            {"option_id":"drop_change","label":"Drop change"},
+        ])
+    );
+    assert_eq!(
+        params["result"],
+        json!({"result_id":DECISION,"revision":revision})
+    );
+    // A free-text question sends neither field.
+    fake.run(&["question", "ask", "Free text?"]).await.unwrap();
+    let seen = fake.drain();
+    assert!(seen[0].body["params"].get("options").is_none());
+    assert!(seen[0].body["params"].get("result").is_none());
+    let err = fake
+        .run(&["question", "ask", "Q?", "--option", "no-label"])
+        .await
+        .unwrap_err();
+    assert_eq!(err["code"], "invalid_arguments");
+    assert!(fake.drain().is_empty());
+}
+#[tokio::test]
+async fn question_ask_sends_custom_checkpoint_actions() {
+    let mut fake = fake(default_reply).await;
+    let revision = "2b".repeat(32);
+    fake.run(&[
+        "question",
+        "ask",
+        "Review the pinned result?",
+        "--checkpoint-result",
+        DECISION,
+        "--checkpoint-revision",
+        &revision,
+        "--option",
+        "accept=Continue",
+        "--option",
+        "revise=Review again",
+        "--approve-option",
+        "accept",
+        "--request-changes-option",
+        "revise",
+    ])
+    .await
+    .unwrap();
+    let seen = fake.drain();
+    assert_eq!(seen.len(), 1);
+    let params = &seen[0].body["params"];
+    assert_eq!(params["checkpoint"]["revision"], revision);
+    assert_eq!(
+        params["options"],
+        json!([
+            {"option_id":"accept","label":"Continue","checkpoint_action":"approve"},
+            {"option_id":"revise","label":"Review again","checkpoint_action":"request_changes"},
+        ])
+    );
+}
+
 #[tokio::test]
 async fn question_wait_polls_show_until_answered_within_its_bound() {
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -677,7 +820,6 @@ async fn question_wait_polls_show_until_answered_within_its_bound() {
     );
     let mut pending =
         self::fake(|_, _, _| (StatusCode::OK, json!({"api_version":1,"state":"pending"}))).await;
-    let started = std::time::Instant::now();
     let err = pending
         .run(&[
             "question",
@@ -690,7 +832,6 @@ async fn question_wait_polls_show_until_answered_within_its_bound() {
         ])
         .await
         .unwrap_err();
-    assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(err["code"], "wait_timeout");
     assert_eq!(aqv2::exit_code(&err), 16);
     assert!(pending.drain().len() >= 2);

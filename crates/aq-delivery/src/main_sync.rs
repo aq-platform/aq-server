@@ -7,16 +7,19 @@
 //! (`delivery-limits`).
 use crate::{DeliveryError, OperationContext, Result, protocol::WireResult, source_checks::hex40};
 use aq_role_settings::delivery::DeliveryLimits;
+use aq_role_settings::refusals::SourceFailure;
 use aq_worker_protocol::ObjectId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{PgExecutor, PgPool, Row};
+use sqlx::{PgConnection, PgExecutor, PgPool, Row};
 use uuid::Uuid;
 
 mod ancestry;
 mod follower;
-pub use ancestry::OfferAncestry;
-pub use follower::{MainFollower, sync_bound};
+pub mod retain_state;
+pub use ancestry::{OfferAncestry, commit_contains};
+pub use follower::{MainFollower, RetainProgress, sync_bound};
+pub use retain_state::{GitRefusal, Park, RetainOperation, RetainState};
 
 /// The named ref of one repository binding that a project follows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,7 +147,117 @@ pub async fn limits(pool: &PgPool) -> Result<DeliveryLimits> {
     aq_role_settings::delivery_limits(pool)
         .await
         .map(|(limits, _)| limits)
-        .map_err(|_| DeliveryError::InvalidInput("delivery limits unavailable"))
+        .map_err(|error| match error {
+            aq_role_settings::Error::Database(error) => DeliveryError::Database(error),
+            _ => DeliveryError::InvalidInput("delivery limits unavailable"),
+        })
+}
+
+/// Safe categories for scheduling. Receipt and database payloads stay private.
+pub fn source_failure(error: &DeliveryError) -> SourceFailure {
+    match error {
+        DeliveryError::Transport => SourceFailure::GitTransport,
+        DeliveryError::Protocol => SourceFailure::GitProtocol,
+        DeliveryError::Database(_) => SourceFailure::SourceDatabase,
+        DeliveryError::GitReadBusy { .. } => SourceFailure::GitReadBusy,
+        DeliveryError::GitReadRefused { .. } => SourceFailure::GitOperationFailed,
+        DeliveryError::ObservationExpired => SourceFailure::ObservationExpired,
+        _ => SourceFailure::InvalidObservation,
+    }
+}
+
+/// The sanitized class of the remote failure behind an aq-git refusal, such as
+/// `remote_unavailable` after `git fetch` exited non-zero: one of a closed set
+/// of identifiers read from aq-git's message and details (git's stderr). The
+/// text itself is never kept, so no remote URL or credential can leak.
+pub fn remote_failure_class(error: &crate::GitError) -> Option<&'static str> {
+    let mut text = error.message.to_ascii_lowercase();
+    detail_strings(&error.details, &mut text);
+    let has = |needles: &[&str]| needles.iter().any(|needle| text.contains(needle));
+    if let Some(class) = http_status_class(&text) {
+        return Some(class);
+    }
+    if has(&["ssl", "tls", "certificate", "gnutls"]) {
+        Some("tls")
+    } else if has(&[
+        "could not resolve host",
+        "name or service not known",
+        "temporary failure in name resolution",
+        "nodename nor servname",
+        "dns",
+    ]) {
+        Some("dns")
+    } else if has(&["timed out", "timeout"]) {
+        Some("connect_timeout")
+    } else if has(&["connection refused"]) {
+        Some("connection_refused")
+    } else if has(&["network is unreachable", "no route to host"]) {
+        Some("network_unreachable")
+    } else if has(&[
+        "connection reset",
+        "early eof",
+        "unexpected disconnect",
+        "broken pipe",
+    ]) {
+        Some("connection_reset")
+    } else if has(&[
+        "authentication failed",
+        "could not read username",
+        "could not read password",
+        "terminal prompts disabled",
+        "permission denied",
+    ]) {
+        Some("auth")
+    } else if has(&["repository not found", "not found"]) {
+        Some("repository_not_found")
+    } else {
+        None
+    }
+}
+
+/// The string values of aq-git's details (not their keys), lowercased.
+fn detail_strings(value: &serde_json::Value, text: &mut String) {
+    match value {
+        serde_json::Value::String(s) => {
+            text.push('\n');
+            text.push_str(&s.to_ascii_lowercase());
+        }
+        serde_json::Value::Array(items) => items.iter().for_each(|v| detail_strings(v, text)),
+        serde_json::Value::Object(map) => map.values().for_each(|v| detail_strings(v, text)),
+        _ => {}
+    }
+}
+
+/// `http_<status>` for git's "The requested URL returned error: <status>".
+fn http_status_class(text: &str) -> Option<&'static str> {
+    let at = text.find("returned error:")? + "returned error:".len();
+    let status = text[at..].trim_start().get(..3)?;
+    Some(match status {
+        "400" => "http_400",
+        "401" => "http_401",
+        "403" => "http_403",
+        "404" => "http_404",
+        "408" => "http_408",
+        "429" => "http_429",
+        "500" => "http_500",
+        "502" => "http_502",
+        "503" => "http_503",
+        "504" => "http_504",
+        s if s.bytes().all(|b| b.is_ascii_digit()) => "http_error",
+        _ => return None,
+    })
+}
+
+/// Serialize a main sync with a decision based on the scope's latest head.
+pub async fn lock_scope(db: &mut PgConnection, scope: &Scope) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 234))")
+        .bind(format!(
+            "{}:{}:{}:{}",
+            scope.project_id, scope.repository_id, scope.binding_generation, scope.reference
+        ))
+        .execute(db)
+        .await?;
+    Ok(())
 }
 
 /// Record one retained head. A handle keeps the head it was first recorded
@@ -153,6 +266,8 @@ pub async fn record(pool: &PgPool, synced: &MainSync, now_ms: u64) -> Result<()>
     if !synced.validate() || now_ms > i64::MAX as u64 {
         return Err(DeliveryError::InvalidInput("invalid main sync"));
     }
+    let mut tx = pool.begin().await?;
+    lock_scope(&mut tx, &synced.scope()).await?;
     let kept: Option<String> = sqlx::query_scalar(
         "INSERT INTO profiled_main_syncs(project_id,repository_id,binding_generation,reference,\
          retention_handle,head,synced_at_ms,recorded_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7,$8) \
@@ -169,11 +284,12 @@ pub async fn record(pool: &PgPool, synced: &MainSync, now_ms: u64) -> Result<()>
     .bind(&synced.head)
     .bind(synced.synced_at_ms as i64)
     .bind(now_ms as i64)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
     if kept.as_deref() != Some(synced.head.as_str()) {
         return Err(DeliveryError::IdempotencyConflict);
     }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -396,5 +512,67 @@ mod tests {
             value[field] = bad;
             assert!(reply(value).is_err(), "{field}");
         }
+    }
+
+    fn git_error(message: &str, details: serde_json::Value) -> crate::GitError {
+        serde_json::from_value(json!({"code": "remote_unavailable", "message": message,
+            "details": details, "retry": "manual"}))
+        .unwrap()
+    }
+
+    #[test]
+    fn remote_failures_are_reduced_to_a_closed_class() {
+        let cases = [
+            (
+                "fatal: unable to access 'https://h/r.git/': Could not resolve host: h",
+                Some("dns"),
+            ),
+            (
+                "Failed to connect to h port 443 after 130000 ms: Connection timed out",
+                Some("connect_timeout"),
+            ),
+            (
+                "Failed to connect to h port 443: Connection refused",
+                Some("connection_refused"),
+            ),
+            (
+                "SSL certificate problem: unable to get local issuer certificate",
+                Some("tls"),
+            ),
+            ("The requested URL returned error: 403", Some("http_403")),
+            ("The requested URL returned error: 503", Some("http_503")),
+            ("The requested URL returned error: 418", Some("http_error")),
+            (
+                "could not read Username for 'https://h': terminal prompts disabled",
+                Some("auth"),
+            ),
+            (
+                "Failed to connect to h port 443: Network is unreachable",
+                Some("network_unreachable"),
+            ),
+            (
+                "RPC failed; curl 56 Recv failure: Connection reset by peer",
+                Some("connection_reset"),
+            ),
+            ("something else entirely", None),
+        ];
+        for (stderr, class) in cases {
+            // aq-git may put git's stderr in its message or in a details string.
+            assert_eq!(
+                remote_failure_class(&git_error(stderr, json!({}))),
+                class,
+                "{stderr}"
+            );
+            assert_eq!(
+                remote_failure_class(&git_error("git fetch failed", json!({"stderr": [stderr]}))),
+                class,
+                "{stderr}"
+            );
+        }
+        // Detail keys are not classified, only their values.
+        assert_eq!(
+            remote_failure_class(&git_error("git fetch failed", json!({"timeout_ms": 5}))),
+            None
+        );
     }
 }

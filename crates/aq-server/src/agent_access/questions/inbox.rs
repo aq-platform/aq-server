@@ -3,15 +3,19 @@
 //! closed lists answered ones most recently answered first. Cursors are the
 //! shared opaque dashboard format, bound to the owner's current identity,
 //! state, project and page size. Graph titles are best-effort and bounded:
-//! an unavailable graph yields a null title, never a failed read.
+//! an unavailable graph yields a null title, never a failed read. Items carry
+//! a choice question's ordered options and chosen option, and the exact result
+//! revision a question is linked to; `result_id` with `result_revision` lists
+//! only the questions linked to exactly that revision.
 use crate::{
     AppState,
     agent_access::human::{self as graph, ReadRuntime},
     authz::RequireOwner,
     dashboard_api::{
         contract::{
-            QuestionDelivery, QuestionInboxDetail, QuestionInboxPage, QuestionInboxVersion,
-            QuestionItem, QuestionKind, QuestionState,
+            QuestionAsker, QuestionDelivery, QuestionInboxDetail, QuestionInboxPage,
+            QuestionInboxVersion, QuestionItem, QuestionKind, QuestionOption, QuestionResultLink,
+            QuestionState,
         },
         cursor::{Binding, CursorCodec, CursorError},
         errors::ApiError,
@@ -39,7 +43,13 @@ const DEFAULT_LIMIT: u16 = 25;
 const MAX_LIMIT: u16 = 50;
 const CURSOR_TTL_MS: u64 = 300_000;
 const BRIEF_TIMEOUT: Duration = Duration::from_secs(1);
-const COLUMNS: &str = "decision_id,decision_revision,state,project_id,workspace_id,task_id,question,created_at_ms,expires_at_ms,answer,answered_at_ms,delivery";
+const COLUMNS: &str = "decision_id,decision_revision,state,project_id,workspace_id,task_id,question,created_at_ms,expires_at_ms,answer,answered_at_ms,delivery,options,selected_option_id,result_id,result_revision";
+/// Supervisor question columns, read through `to_jsonb` so a store that
+/// predates them (a fixture profile below migration 256) reads them as null.
+const ASKER: &str = "to_jsonb(question_decisions)->>'asked_by' AS asked_by,to_jsonb(question_decisions)->>'recommended_option_id' AS recommended_option_id,to_jsonb(question_decisions)->>'recommendation_reason' AS recommendation_reason";
+fn columns() -> String {
+    format!("{COLUMNS},{ASKER},{}", super::CHECKPOINT_JSON)
+}
 
 struct Runtime {
     codec: CursorCodec,
@@ -68,9 +78,29 @@ enum InboxState {
 struct ListQuery {
     #[serde(default)]
     state: InboxState,
+    /// Only this owner's explicitly hidden, still pending supervisor questions.
+    #[serde(default)]
+    dismissed_only: bool,
     limit: Option<u16>,
     project_id: Option<Uuid>,
     cursor: Option<String>,
+    /// With `result_revision`: only questions linked to exactly this revision.
+    result_id: Option<Uuid>,
+    result_revision: Option<String>,
+}
+impl ListQuery {
+    /// Both result filter parameters, or neither.
+    fn result(&self) -> Result<Option<(Uuid, &str)>> {
+        match (self.result_id, self.result_revision.as_deref()) {
+            (None, None) => Ok(None),
+            (Some(id), Some(revision))
+                if !id.is_nil() && aq_wait_engine::question::valid_result_revision(revision) =>
+            {
+                Ok(Some((id, revision)))
+            }
+            _ => Err(ApiError::invalid()),
+        }
+    }
 }
 
 fn now(state: &AppState) -> Result<u64> {
@@ -105,11 +135,18 @@ fn binding(user: &User, query: &ListQuery, limit: u16) -> Result<Binding> {
         InboxState::Open => ("open", "asked_asc_id_asc"),
         InboxState::Closed => ("closed", "answered_desc_id_desc"),
     };
+    let mut filters = json!({"state": state});
+    if query.dismissed_only {
+        filters["dismissed_only"] = json!(true);
+    }
+    if let Some((id, revision)) = query.result()? {
+        filters["result"] = json!([id, revision]);
+    }
     Ok(Binding {
         principal: user.id,
         authorization_partition: partition,
         scope: json!({"project_id": query.project_id}),
-        filters: json!({"state": state}),
+        filters,
         sort: sort.into(),
         page_size: limit,
         resource: "questions".into(),
@@ -145,7 +182,8 @@ impl Titles {
             down: false,
         }
     }
-    async fn get(&mut self, project: Uuid, task: Uuid) -> Option<String> {
+    async fn get(&mut self, project: Uuid, task: Option<Uuid>) -> Option<String> {
+        let task = task?;
         let runtime = self.runtime.as_ref()?;
         if let Some(hit) = self.cache.get(&task) {
             return hit.clone();
@@ -187,6 +225,31 @@ fn item(row: &sqlx::postgres::PgRow, task_title: Option<String>) -> Result<Quest
         .get::<Option<i64>, _>("answered_at_ms")
         .map(ms)
         .transpose()?;
+    let shape = super::shape(row);
+    let options = shape.options.map(|options| {
+        options
+            .into_iter()
+            .map(|o| QuestionOption {
+                option_id: o.option_id,
+                label: o.label,
+            })
+            .collect()
+    });
+    let result = shape.result.map(|r| QuestionResultLink {
+        result_id: r.result_id,
+        revision: r.revision,
+    });
+    let checkpoint = row
+        .get::<Option<Value>, _>("checkpoint")
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| ApiError::unavailable())?;
+    let asked_by = match row.get::<Option<String>, _>("asked_by").as_deref() {
+        None => None,
+        Some("global_supervisor") => Some(QuestionAsker::GlobalSupervisor),
+        Some("project_supervisor") => Some(QuestionAsker::ProjectSupervisor),
+        Some(_) => return Err(ApiError::unavailable()),
+    };
     Ok(QuestionItem {
         kind: QuestionKind::Question,
         decision_id: row.get("decision_id"),
@@ -202,13 +265,45 @@ fn item(row: &sqlx::postgres::PgRow, task_title: Option<String>) -> Result<Quest
         answer: row.get("answer"),
         answered_at_ms,
         delivery,
+        options,
+        selected_option_id: row.get("selected_option_id"),
+        result,
+        checkpoint,
+        asked_by,
+        recommended_option_id: row.get("recommended_option_id"),
+        recommendation_reason: row.get("recommendation_reason"),
     })
+}
+
+/// Applied both when writing the dismissal and when reading it. A new
+/// review on the same task makes the question visible again. Older stores
+/// without supervisor questions have no rows with a null attempt.
+pub(crate) const DISMISSIBLE: &str = "
+    question_decisions.attempt_id IS NULL
+    AND to_jsonb(question_decisions)->>'asked_by' IN ('global_supervisor','project_supervisor')
+    AND question_decisions.result_id IS NULL
+    AND NOT EXISTS (SELECT 1 FROM question_checkpoints c
+        WHERE c.decision_id=question_decisions.decision_id)
+    AND NOT EXISTS (SELECT 1 FROM human_decision_requests h JOIN review_subjects s USING(subject_digest)
+        WHERE h.state='pending' AND (h.decision_id=question_decisions.decision_id
+          OR s.report_id=question_decisions.decision_id OR s.task_id=question_decisions.decision_id
+          OR s.task_id=question_decisions.task_id))";
+
+/// Shared with the Overview question count. A plain question: reminder
+/// dismissal deliberately has no effect on the owner's inbox.
+pub(crate) fn dismissed(principal: &'static str) -> String {
+    format!("EXISTS (SELECT 1 FROM dashboard_attention_dismissals d
+        WHERE d.principal_id={principal}
+        AND d.attention_id='supervisor_question:'||question_decisions.decision_id::text||':'||question_decisions.project_id::text
+        AND d.expected_revision=question_decisions.decision_revision::text
+        AND {DISMISSIBLE})")
 }
 
 impl ListQuery {
     async fn rows(
         &self,
         pool: &sqlx::PgPool,
+        principal: Uuid,
         after: Option<(i64, Uuid)>,
         limit: u16,
     ) -> Result<(Vec<sqlx::postgres::PgRow>, &'static str)> {
@@ -224,14 +319,29 @@ impl ListQuery {
                 "answered_at_ms",
             ),
         };
+        let result = self.result()?;
+        let owner_inbox = self.state == InboxState::Open
+            && result.is_none()
+            && aq_supervisor_control::read::acting_supervisor().is_none();
+        if self.dismissed_only && !owner_inbox {
+            return Err(ApiError::invalid());
+        }
         let sql = format!(
-            "SELECT {COLUMNS} FROM question_decisions WHERE ($1::uuid IS NULL OR project_id=$1) AND {filter} ORDER BY {order} LIMIT $4"
+            "SELECT {} FROM question_decisions WHERE ($1::uuid IS NULL OR project_id=$1)
+             AND ($5::uuid IS NULL OR (result_id=$5 AND result_revision=$6)) AND {filter}
+             AND ($7::uuid IS NULL OR ({})=$8) ORDER BY {order} LIMIT $4",
+            columns(),
+            dismissed("$7")
         );
         let rows = sqlx::query(&sql)
             .bind(self.project_id)
             .bind(after.map(|(at, _)| at))
             .bind(after.map(|(_, id)| id))
             .bind(i64::from(limit) + 1)
+            .bind(result.map(|(id, _)| id))
+            .bind(result.map(|(_, revision)| revision))
+            .bind(owner_inbox.then_some(principal))
+            .bind(self.dismissed_only)
             .fetch_all(pool)
             .await
             .map_err(|_| ApiError::unavailable())?;
@@ -249,6 +359,7 @@ async fn list(
     if !(1..=MAX_LIMIT).contains(&limit) || query.project_id.is_some_and(|p| p.is_nil()) {
         return Err(ApiError::invalid());
     }
+    query.result()?;
     let bind = binding(user, query, limit)?;
     let at = now(state)?;
     let (after, expires) = match &query.cursor {
@@ -261,7 +372,7 @@ async fn list(
         }
         None => (None, at + CURSOR_TTL_MS),
     };
-    let (rows, key) = query.rows(&state.store.pool, after, limit).await?;
+    let (rows, key) = query.rows(&state.store.pool, user.id, after, limit).await?;
     let more = rows.len() > usize::from(limit);
     let page = &rows[..rows.len().min(usize::from(limit))];
     let mut titles = Titles::new(state, user);
@@ -297,7 +408,8 @@ async fn list(
 
 async fn detail(state: &AppState, user: &User, id: Uuid) -> Result<QuestionInboxDetail> {
     let row = sqlx::query(&format!(
-        "SELECT {COLUMNS} FROM question_decisions WHERE decision_id=$1"
+        "SELECT {} FROM question_decisions WHERE decision_id=$1",
+        columns()
     ))
     .bind(id)
     .fetch_optional(&state.store.pool)

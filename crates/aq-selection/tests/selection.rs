@@ -1,4 +1,6 @@
 mod common;
+#[path = "selection/model_capabilities.rs"]
+mod model_capabilities;
 use aq_profiles::roles::Confinement;
 use aq_profiles::{ExecutionConfinement, FallbackReason, UnknownCostPolicy};
 use aq_selection::*;
@@ -13,6 +15,8 @@ mod budget;
 mod credentials;
 #[path = "selection/evidence.rs"]
 mod evidence;
+#[path = "selection/opencode.rs"]
+mod opencode;
 #[path = "selection/placement.rs"]
 mod placement;
 #[path = "selection/routing.rs"]
@@ -161,3 +165,6 @@ fn project_environment_allowlist_cannot_be_widened_by_installed_qualified_adapte
             .any(|r| r == "project_environment_denied")
     }));
 }
+
+#[path = "selection/antigravity.rs"]
+mod antigravity;

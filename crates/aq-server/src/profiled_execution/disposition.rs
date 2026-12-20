@@ -76,7 +76,7 @@ pub async fn abandon(
 ) -> Result<Receipt, AppError> {
     // Shared authorization and launch helpers also perform database I/O and can
     // return Internal. Keep their failures within this operation's refusal contract.
-    abandon_inner(state, actor, attempt, request)
+    abandon_inner(state, actor, attempt, request, None)
         .await
         .map_err(|error| {
             if matches!(error, AppError::Internal) {
@@ -90,11 +90,18 @@ pub async fn abandon(
         })
 }
 
+pub(crate) mod source_unavailable;
+pub use source_unavailable::{SOURCE_RECONCILE_MS, expire_unavailable};
+
+// Facts only: the portable playbook condition owns the ordinary expiry policy.
+pub(crate) const EXPIRY_FACTS: &str = include_str!("disposition_expiry_facts.sql");
+
 async fn abandon_inner(
     state: &AppState,
     actor: &User,
     attempt: Uuid,
     request: &Request,
+    source_cutoff: Option<i64>,
 ) -> Result<Receipt, AppError> {
     if attempt.is_nil()
         || request.operation_id.is_nil()
@@ -151,6 +158,9 @@ async fn abandon_inner(
         return Ok(receipt);
     }
     let hot: Value = row.get("state");
+    if let Some(cutoff) = source_cutoff {
+        source_unavailable::record_locked(state, &mut tx, attempt, cutoff).await?;
+    }
     let unsettled: bool = sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM profiled_settlement_evaluations WHERE attempt_id=$1 AND disposition='accepted') AND NOT EXISTS(SELECT 1 FROM profiled_task_completions WHERE attempt_id=$1) AND NOT EXISTS(SELECT 1 FROM profiled_auto_settlements WHERE attempt_id=$1 AND disposition IN ('prepared','possible','confirmed')) AND NOT EXISTS(SELECT 1 FROM profiled_delivery_evidence WHERE attempt_id=$1 AND state='indeterminate')")
         .bind(attempt).fetch_one(&mut *tx).await.map_err(db)?;
     // A published delivery no longer blocks: a result delivered while its settlement was
@@ -265,6 +275,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route(
             "/api/execution/attempts/{id}/disposition",
             get(read).post(write),
+        )
+        .route(
+            "/api/execution/attempts/{id}/external-settlement",
+            axum::routing::post(super::settlement::publication::ancestry::settle_external),
         )
         .route(
             "/api/execution/projects/{project}/attempts/{id}/closed-launch-settlement",

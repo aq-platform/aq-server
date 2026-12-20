@@ -9,9 +9,8 @@
 //! 1. fetch the default branch and the task branch, and check that the task
 //!    branch is at a head the caller accepts (its lease);
 //! 2. merge the default branch into it (a content conflict ends here);
-//! 3. run the default branch's copy of `scripts/renumber-migrations.py`
-//!    (`--check` first: nothing to renumber ends here, and nothing is pushed),
-//!    then the default branch's `scripts/migration_catalog.py`;
+//! 3. use the default branch's version tool or legacy migration scripts.
+//!    Check first, apply only when needed, then validate the resulting tree.
 //! 4. commit the renumbering, with the operation in an `AQ-Operation:` trailer,
 //!    and push it to the task branch under the lease.
 //!
@@ -27,7 +26,9 @@ use tokio::process::Command;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-/// The repository scripts this operation runs, from the default branch.
+/// One standalone tool may own multiple version sequences and linked stamps.
+/// The legacy two-script convention is still supported for existing projects.
+const VERSION_SCRIPT: &str = ".aq/prepare-versions.py";
 pub const RENUMBER_SCRIPT: &str = "scripts/renumber-migrations.py";
 pub const CATALOG_SCRIPT: &str = "scripts/migration_catalog.py";
 /// The trailer naming the operation that made a renumbering commit, so that a
@@ -55,6 +56,8 @@ impl std::fmt::Debug for ForgeRemote {
 /// One renumbering of `branch` (a full ref, `refs/heads/aq/<task>`).
 pub struct RenumberJob<'a> {
     pub remote: &'a ForgeRemote,
+    /// Explicit per-project permission to run the general version hook.
+    pub version_tool_enabled: bool,
     pub branch: &'a str,
     /// The default branch, a short name (`main`).
     pub default_branch: &'a str,
@@ -75,6 +78,8 @@ pub struct RenumberJob<'a> {
 /// What a renumbering came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Renumbered {
+    /// The task branch became a draft while the job prepared its commit.
+    OwnerDraft,
     /// The branch is at `head` now: `from` with `main` merged in and its
     /// migrations renumbered (pushed now, or by this operation before).
     Pushed {
@@ -112,7 +117,10 @@ pub struct RenumberError(pub String);
 type Result<T> = std::result::Result<T, RenumberError>;
 
 /// Runs `job` in a fresh directory under `job.scratch`, removed afterwards.
-pub async fn renumber(job: &RenumberJob<'_>) -> Result<Renumbered> {
+pub async fn renumber(
+    job: &RenumberJob<'_>,
+    owner_draft: impl Future<Output = Result<bool>>,
+) -> Result<Renumbered> {
     let dir = job
         .scratch
         .join(format!("aq-renumber-{}-{}", job.operation, Uuid::new_v4()));
@@ -125,7 +133,7 @@ pub async fn renumber(job: &RenumberJob<'_>) -> Result<Renumbered> {
         job,
         deadline,
     };
-    let done = scratch.run().await;
+    let done = scratch.run(owner_draft).await;
     let _ = tokio::fs::remove_dir_all(&dir).await;
     done
 }
@@ -147,7 +155,7 @@ struct Ran {
 }
 
 impl Scratch<'_> {
-    async fn run(&self) -> Result<Renumbered> {
+    async fn run(&self, owner_draft: impl Future<Output = Result<bool>>) -> Result<Renumbered> {
         let job = self.job;
         let main_ref = format!("refs/remotes/origin/{}", job.default_branch);
         let clone = self
@@ -197,7 +205,7 @@ impl Scratch<'_> {
         if !job.accepted.contains(&head.as_str()) {
             return self.replayed(&head, main).await;
         }
-        self.renumbered(&head, &main).await
+        self.renumbered(&head, &main, owner_draft).await
     }
 
     /// A forge head none of the accepted ones: this operation's own push, a
@@ -229,7 +237,12 @@ impl Scratch<'_> {
         Ok(Renumbered::Moved)
     }
 
-    async fn renumbered(&self, from: &str, main: &str) -> Result<Renumbered> {
+    async fn renumbered(
+        &self,
+        from: &str,
+        main: &str,
+        owner_draft: impl Future<Output = Result<bool>>,
+    ) -> Result<Renumbered> {
         let job = self.job;
         let checkout = self
             .git(&self.work, true, &["checkout", "--quiet", "--detach", from])
@@ -265,9 +278,11 @@ impl Scratch<'_> {
                 self.fail("merge_failed", &merge)
             });
         }
-        if let Some(missing) = self.tools(main).await? {
+        let scripts = self.preparation_scripts(main).await?;
+        if let Some(missing) = self.copy_tools(main, scripts).await? {
             return Ok(self.fail("no_tool", &missing));
         }
+        let script = scripts[0];
         // The scripts diff the tree against main (their merge base now): fetch
         // both sides' blobs while the credential is in the environment, not
         // theirs. `--numstat` reads the contents; `--quiet` compared only ids.
@@ -281,9 +296,7 @@ impl Scratch<'_> {
         if !prefetch.ok {
             return Err(self.failed("diff", &prefetch));
         }
-        let check = self
-            .script(RENUMBER_SCRIPT, &["--base", main, "--check"])
-            .await?;
+        let check = self.script(script, &["--base", main, "--check"]).await?;
         match check.code {
             Some(0) => {
                 return Ok(Renumbered::Current {
@@ -293,23 +306,52 @@ impl Scratch<'_> {
             Some(1) => {}
             _ => return Ok(self.fail("renumber_failed", &check)),
         }
-        let renumber = self.script(RENUMBER_SCRIPT, &["--base", main]).await?;
+        let renumber = self.script(script, &["--base", main]).await?;
         if !renumber.ok {
             return Ok(self.fail("renumber_failed", &renumber));
         }
-        let catalog = self.script(CATALOG_SCRIPT, &[]).await?;
+        let catalog = if script == VERSION_SCRIPT {
+            // Never publish a partial update. A second check must see a fixed point.
+            self.script(script, &["--base", main, "--check"]).await?
+        } else {
+            self.script(CATALOG_SCRIPT, &[]).await?
+        };
         if !catalog.ok {
             return Ok(self.fail("catalog_failed", &catalog));
         }
-        let head = self.commit(main).await?;
+        let head = self.commit(main, script).await?;
+        if owner_draft.await? {
+            return Ok(Renumbered::OwnerDraft);
+        }
         self.push(from, main, head).await
     }
 
-    /// Main's copies of the two scripts, outside the work tree; the failed
-    /// `git show` when main lacks either one.
-    async fn tools(&self, main: &str) -> Result<Option<Ran>> {
+    /// Read scripts only from the pinned target, outside the candidate tree.
+    /// Probe the tree rather than treating a failed fetch as an absent hook.
+    async fn preparation_scripts(&self, main: &str) -> Result<&'static [&'static str]> {
+        if !self.job.version_tool_enabled {
+            return Ok(&[RENUMBER_SCRIPT, CATALOG_SCRIPT]);
+        }
+        let files = self
+            .git(
+                &self.work,
+                false,
+                &["ls-tree", "--name-only", main, "--", VERSION_SCRIPT],
+            )
+            .await?;
+        if !files.ok {
+            return Err(self.failed("list tools", &files));
+        }
+        if files.stdout.trim() == VERSION_SCRIPT {
+            Ok(&[VERSION_SCRIPT])
+        } else {
+            Ok(&[RENUMBER_SCRIPT, CATALOG_SCRIPT])
+        }
+    }
+
+    async fn copy_tools(&self, main: &str, scripts: &[&str]) -> Result<Option<Ran>> {
         std::fs::create_dir_all(&self.tools).map_err(|e| RenumberError(format!("tools: {e}")))?;
-        for script in [RENUMBER_SCRIPT, CATALOG_SCRIPT] {
+        for script in scripts {
             let shown = self
                 .git(&self.work, true, &["show", &format!("{main}:{script}")])
                 .await?;
@@ -323,13 +365,18 @@ impl Scratch<'_> {
         Ok(None)
     }
 
-    async fn commit(&self, main: &str) -> Result<String> {
+    async fn commit(&self, main: &str, script: &str) -> Result<String> {
         let add = self.git(&self.work, false, &["add", "--all"]).await?;
         if !add.ok {
             return Err(self.failed("add", &add));
         }
+        let action = if script == VERSION_SCRIPT {
+            "Prepare versions"
+        } else {
+            "Renumber migrations"
+        };
         let message = format!(
-            "Renumber migrations after {}'s newest\n\nMerged {} at {main} and ran its {RENUMBER_SCRIPT}.\n\n{OPERATION_TRAILER}: {}\n",
+            "{action} after {}'s newest\n\nMerged {} at {main} and ran its {script}.\n\n{OPERATION_TRAILER}: {}\n",
             self.job.default_branch, self.job.default_branch, self.job.operation
         );
         let commit = self

@@ -13,6 +13,10 @@
 //! the query text. `digest_throughput_window_ms` is the window of the event
 //! rate: its recent half against its earlier half, so a drop shows. Every text
 //! is scrubbed of credentials before it is returned.
+//!
+//! `delivery_dispatch` holds the delivery dispatcher's own lines
+//! ([`DISPATCH_TARGET`]): one per pass (tick, kept apart so passes do not
+//! push out the rest), and one per claimed result or operation and per failure.
 use crate::{AppState, authz::RequireOwner, error::AppError};
 use aq_role_settings::supervisor::SupervisorLimits;
 use axum::{Json, Router, extract::State, routing::get};
@@ -26,6 +30,7 @@ use std::{
 };
 use tracing::{Event, Level, Subscriber, field::Field};
 use tracing_subscriber::{Layer, layer::Context};
+use uuid::Uuid;
 
 /// What the ring keeps in memory (not what a read returns: that is the
 /// Setting). It is the Setting's largest value.
@@ -35,7 +40,17 @@ const LINE_BYTES: usize = 1024;
 /// Characters read past the query bound, so a credential that starts inside
 /// the bound is redacted whole before the text is cut.
 const QUERY_MARGIN: usize = 1024;
-const REDACTED: &str = "[redacted]";
+/// The tracing target of the delivery dispatcher: the `aq.work.result_ready`
+/// emitter and the delivery operation runner. Its claims (INFO) and failures
+/// (WARN) are kept in [`LogRing`]'s dispatch lines, whatever their level.
+pub const DISPATCH_TARGET: &str = "aq_delivery_dispatch";
+/// The dispatcher's per-pass tick lines (DEBUG, so not on stderr at the
+/// default filter), kept in their own short ring.
+pub const DISPATCH_TICK_TARGET: &str = "aq_delivery_dispatch::tick";
+/// Tick lines kept: the latest passes.
+const DISPATCH_TICKS: usize = 64;
+/// Claim and failure lines kept.
+const DISPATCH_LINES: usize = 1_000;
 
 /// One kept server log line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,10 +61,27 @@ pub struct LogLine {
     pub text: String,
 }
 
-/// The most recent warnings and errors of this process.
+/// The most recent warnings and errors of this process, and the delivery
+/// dispatcher's lines.
 #[derive(Default)]
 pub struct LogRing {
     lines: Mutex<VecDeque<LogLine>>,
+    dispatch: Mutex<VecDeque<LogLine>>,
+    ticks: Mutex<VecDeque<LogLine>>,
+}
+
+fn keep(lines: &Mutex<VecDeque<LogLine>>, mut line: LogLine, bound: usize) {
+    cut(&mut line.text, LINE_BYTES);
+    let mut lines = lines.lock().unwrap_or_else(PoisonError::into_inner);
+    if lines.len() >= bound {
+        lines.pop_front();
+    }
+    lines.push_back(line);
+}
+
+fn newest(lines: &Mutex<VecDeque<LogLine>>, n: usize) -> Vec<LogLine> {
+    let lines = lines.lock().unwrap_or_else(PoisonError::into_inner);
+    lines.iter().rev().take(n).cloned().collect()
 }
 
 impl LogRing {
@@ -59,13 +91,24 @@ impl LogRing {
         RING.get_or_init(LogRing::default)
     }
 
-    pub fn push(&self, mut line: LogLine) {
-        cut(&mut line.text, LINE_BYTES);
-        let mut lines = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
-        if lines.len() >= RING_LINES {
-            lines.pop_front();
+    pub fn push(&self, line: LogLine) {
+        keep(&self.lines, line, RING_LINES);
+    }
+
+    /// Keeps one delivery dispatcher line: a tick ([`DISPATCH_TICK_TARGET`])
+    /// in the tick ring, any other in the claim and failure ring.
+    pub fn push_dispatch(&self, line: LogLine) {
+        if line.target == DISPATCH_TICK_TARGET {
+            keep(&self.ticks, line, DISPATCH_TICKS);
+        } else {
+            keep(&self.dispatch, line, DISPATCH_LINES);
         }
-        lines.push_back(line);
+    }
+
+    /// The newest `n` dispatcher ticks and the newest `n` claim and failure
+    /// lines, newest first.
+    pub fn dispatch_recent(&self, n: usize) -> (Vec<LogLine>, Vec<LogLine>) {
+        (newest(&self.ticks, n), newest(&self.dispatch, n))
     }
 
     /// The newest `n` lines, newest first, and the warnings and errors kept.
@@ -104,31 +147,58 @@ impl tracing::field::Visit for Text {
     }
 }
 
-/// A tracing layer that keeps warnings and errors in [`LogRing::global`].
+/// A tracing layer that keeps warnings and errors, and the delivery
+/// dispatcher's lines down to DEBUG, in [`LogRing::global`].
 pub struct RingLayer;
+
+/// Whether `target` is the delivery dispatcher's ([`DISPATCH_TARGET`] or below it).
+fn dispatcher(target: &str) -> bool {
+    target
+        .strip_prefix(DISPATCH_TARGET)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+}
 
 impl<S: Subscriber> Layer<S> for RingLayer {
     fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
         let meta = event.metadata();
-        if *meta.level() > Level::WARN {
+        let dispatch = dispatcher(meta.target()) && *meta.level() <= Level::DEBUG;
+        if *meta.level() > Level::WARN && !dispatch {
             return;
         }
         let mut text = Text::default();
         event.record(&mut text);
-        LogRing::global().push(LogLine {
+        let line = LogLine {
             at_ms: Utc::now().timestamp_millis(),
             level: meta.level().as_str(),
             target: meta.target().to_owned(),
             text: text.message + &text.fields,
-        });
+        };
+        if dispatch {
+            LogRing::global().push_dispatch(line.clone());
+        }
+        if *meta.level() <= Level::WARN {
+            LogRing::global().push(line);
+        }
     }
+}
+
+/// [`RingLayer`] with the filter the server installs: warnings and errors of
+/// every target, and the delivery dispatcher's lines down to DEBUG.
+pub fn ring_layer<S>() -> impl Layer<S>
+where
+    S: Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    use tracing_subscriber::filter::{LevelFilter, filter_fn};
+    let filter = filter_fn(|meta| {
+        *meta.level() <= Level::WARN || (dispatcher(meta.target()) && *meta.level() <= Level::DEBUG)
+    })
+    .with_max_level_hint(LevelFilter::DEBUG);
+    RingLayer.with_filter(filter)
 }
 
 /// The server's tracing: the usual stderr output, plus the ring.
 pub fn init_tracing() {
-    use tracing_subscriber::{
-        EnvFilter, filter::LevelFilter, layer::SubscriberExt, util::SubscriberInitExt,
-    };
+    use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::registry()
         .with(
@@ -136,35 +206,11 @@ pub fn init_tracing() {
                 .with_writer(std::io::stderr)
                 .with_filter(filter),
         )
-        .with(RingLayer.with_filter(LevelFilter::WARN))
+        .with(ring_layer())
         .init();
 }
 
-/// `text` without credentials: provider keys, JWTs, bearer tokens,
-/// `password=`-style assignments and the userinfo of a URL such as a
-/// connection string.
-pub fn scrub(text: &str) -> String {
-    let text = aq_delivery::github::redact_credentials(text);
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text.as_str();
-    while let Some(at) = rest.find("://") {
-        let (head, tail) = rest.split_at(at + 3);
-        out.push_str(head);
-        let end = tail
-            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '"' | '\''))
-            .unwrap_or(tail.len());
-        rest = match tail[..end].rfind('@') {
-            Some(user) => {
-                out.push_str(REDACTED);
-                out.push('@');
-                &tail[user + 1..]
-            }
-            None => tail,
-        };
-    }
-    out.push_str(rest);
-    out
-}
+pub use aq_notification_service::scrub;
 
 /// `text` scrubbed, then cut to `chars` characters (`…` marks a cut).
 pub fn bounded(text: &str, chars: usize) -> String {
@@ -243,19 +289,33 @@ pub async fn collect(
         .bind(now_ms)
         .fetch_one(&mut *tx)
         .await?;
+    let github_proxy: Vec<(Uuid, i64, i64)> = sqlx::query_as(
+        "SELECT caller_id, count(*)::bigint, COALESCE(sum((target->>'rest_requests')::bigint),0)::bigint \
+         FROM command_audit WHERE command='gh' AND recorded_at_ms >= $1 \
+         GROUP BY caller_id ORDER BY 3 DESC LIMIT $2"
+    ).bind(now_ms - window).bind(rows).fetch_all(&mut *tx).await?;
     tx.rollback().await?;
 
     let (lines, warnings, errors) = ring.recent(rows as usize);
+    let (ticks, dispatch) = ring.dispatch_recent(rows as usize);
+    let line = |l: LogLine| json!({"at_ms": l.at_ms, "level": l.level, "target": l.target, "text": scrub(&l.text)});
     Ok(json!({
         "generated_at_ms": now_ms,
+        "github_rest": {
+            "forge": aq_delivery::github::rest_quota::diagnostics(),
+            "gh_proxy": {"window_ms":window, "consumers":github_proxy.into_iter().map(|(id, commands, requests)|
+                json!({"supervisor_id":id,"commands":commands,"rest_requests":requests})).collect::<Vec<_>>()},
+        },
         "bounds": {"rows": rows, "query_chars": chars},
         "server_log": {
             "warnings_kept": warnings,
             "errors_kept": errors,
-            "lines": lines.into_iter().map(|l| json!({
-                "at_ms": l.at_ms, "level": l.level, "target": l.target,
-                "text": scrub(&l.text),
-            })).collect::<Vec<_>>(),
+            "lines": lines.into_iter().map(line).collect::<Vec<_>>(),
+        },
+        "delivery_dispatch": {
+            "target": DISPATCH_TARGET,
+            "ticks": ticks.into_iter().map(line).collect::<Vec<_>>(),
+            "lines": dispatch.into_iter().map(line).collect::<Vec<_>>(),
         },
         "postgres": {
             "lock_waits": waits.into_iter().map(|(pid, kind, mode, relation, waiting_ms, blocked_by, query)| json!({
@@ -294,8 +354,12 @@ async fn read(
     let (limits, _) = aq_role_settings::supervisor_limits(pool)
         .await
         .map_err(crate::role_settings::error)?;
-    let diagnostics = collect(pool, LogRing::global(), &limits, (state.clock)())
+    let mut diagnostics = collect(pool, LogRing::global(), &limits, (state.clock)())
         .await
         .map_err(crate::error::db)?;
+    diagnostics["terminal_upload_refused_total"] =
+        json!(state.store.admission.terminal_upload_refusals());
+    diagnostics["aq_git_bundles"] =
+        crate::profiled_execution::source_exports::deletions::diagnostics(&state).await?;
     Ok(Json(diagnostics))
 }

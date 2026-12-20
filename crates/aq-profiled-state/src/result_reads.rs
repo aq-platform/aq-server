@@ -14,24 +14,38 @@ use uuid::Uuid;
 /// A page holds 1 to 25 reports (default 10).
 pub const DEFAULT_LIMIT: u32 = 10;
 
-/// Whether a result read's filters are well formed: a limit of 1 to 25, no nil
-/// project or cursor, and an exact revision that is 64 lowercase hex digits.
-pub fn query_is_valid(
+/// What an exact result read accepts as `revision`: the report digest, as a
+/// listed item's `revision` names it.
+pub const REVISION_FORM: &str = "revision must be the result's report digest: 64 lowercase hex characters, the `revision` of a result.list item (not an ordinal such as \"1\")";
+
+/// Why a result read's filters are not well formed, naming the accepted
+/// form of the first malformed field; `None` when they are: a limit of 1 to
+/// 25, no nil project, cursor or result, and an exact revision that is 64
+/// lowercase hex digits.
+pub fn query_error(
     limit: u32,
     project: Option<Uuid>,
     after: Option<Uuid>,
     exact: Option<(Uuid, &str)>,
-) -> bool {
-    (1..=25).contains(&limit)
-        && !project.is_some_and(|v| v.is_nil())
-        && !after.is_some_and(|v| v.is_nil())
-        && !exact.is_some_and(|(id, revision)| {
-            id.is_nil()
-                || revision.len() != 64
-                || !revision
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        })
+) -> Option<&'static str> {
+    if !(1..=25).contains(&limit) {
+        return Some("limit must be an integer from 1 to 25");
+    }
+    if project.is_some_and(|v| v.is_nil()) {
+        return Some("project_id must be a non-nil UUID");
+    }
+    if after.is_some_and(|v| v.is_nil()) {
+        return Some("after must be a non-nil report UUID: the next_after of the previous page");
+    }
+    let (id, revision) = exact?;
+    if id.is_nil() {
+        return Some("result_id must be a non-nil report UUID");
+    }
+    let digest = revision.len() == 64
+        && revision
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    (!digest).then_some(REVISION_FORM)
 }
 
 /// Bounds the transaction's lock and statement waits.
@@ -57,22 +71,25 @@ pub async fn is_owner(conn: &mut PgConnection, actor: Uuid) -> sqlx::Result<bool
 pub struct ReportPage {
     pub with_v2: bool,
     pub project: Option<Uuid>,
+    /// Only reports of this task's attempts, whatever their delivery state.
+    pub task: Option<Uuid>,
     pub after: Option<Uuid>,
     pub limit: i64,
 }
 
 /// Report ids after `after` in UUID order (not chronological), at most
-/// `limit` of them, in `project` when given. Reports of a v2-accepted attempt
-/// are included only with `with_v2`.
+/// `limit` of them, in `project` and of `task` when given. Reports of a
+/// v2-accepted attempt are included only with `with_v2`.
 pub async fn page_ids(conn: &mut PgConnection, page: ReportPage) -> sqlx::Result<Vec<Uuid>> {
     let ReportPage {
         with_v2,
         project,
+        task,
         after,
         limit,
     } = page;
-    sqlx::query_scalar("SELECT r.report_id FROM profiled_result_reports r JOIN profiled_launches l USING(attempt_id) WHERE ($4 OR NOT EXISTS(SELECT 1 FROM profiled_v2_accepts a WHERE a.attempt_id=r.attempt_id)) AND ($1::uuid IS NULL OR (l.execution_spec#>>'{lifecycle,project_id}')=$1::text) AND ($2::uuid IS NULL OR r.report_id>$2) ORDER BY r.report_id LIMIT $3")
-        .bind(project).bind(after).bind(limit).bind(with_v2)
+    sqlx::query_scalar("SELECT r.report_id FROM profiled_result_reports r JOIN profiled_launches l USING(attempt_id) WHERE ($4 OR NOT EXISTS(SELECT 1 FROM profiled_v2_accepts a WHERE a.attempt_id=r.attempt_id)) AND ($1::uuid IS NULL OR (l.execution_spec#>>'{lifecycle,project_id}')=$1::text) AND ($5::uuid IS NULL OR (l.execution_spec#>>'{task,task_id}')=$5::text) AND ($2::uuid IS NULL OR r.report_id>$2) ORDER BY r.report_id LIMIT $3")
+        .bind(project).bind(after).bind(limit).bind(with_v2).bind(task)
         .fetch_all(conn).await
 }
 
@@ -242,7 +259,7 @@ pub async fn head_report(conn: &mut PgConnection, attempt: Uuid) -> sqlx::Result
         .await
 }
 
-/// Lock the current report. After a platform continuation is settled, a
+/// Lock the current report. After a launch failure is settled, a
 /// different report can no longer own delivery for that attempt.
 pub async fn correction_head(
     db: &mut PgConnection,
@@ -252,7 +269,7 @@ pub async fn correction_head(
         "SELECT h.report_id, EXISTS(SELECT 1 FROM profiled_auto_settlements s \
          JOIN profiled_result_reports r USING(report_id) WHERE s.report_id=h.report_id \
          AND s.attempt_id=h.attempt_id AND s.disposition='rework_required' AND ",
-        aq_machine_control::platform_interruption_sql!("r.report_bytes"),
+        aq_machine_control::launch_failure_sql!("r"),
         ") FROM profiled_result_heads h WHERE h.attempt_id=$1 FOR UPDATE OF h",
     ))
     .bind(attempt)
@@ -313,8 +330,8 @@ pub async fn owner_settled(conn: &mut PgConnection, attempt: Uuid) -> sqlx::Resu
         .bind(attempt).fetch_one(conn).await
 }
 
-/// Reworked attempts, results the delivery playbook held (their facts never release them, see
-/// `aq_delivery::git_grant::held_gate`) or verified platform interruptions awaiting settlement,
+/// Reworked or Graph-version-conflicted attempts, results the delivery playbook held (their facts never release them, see
+/// `aq_delivery::git_grant::held_gate`) or launch failures awaiting settlement,
 /// in report order after `after`. The cursor carries no authority.
 pub async fn reworked_without_facts(
     pool: &sqlx::PgPool,
@@ -329,14 +346,14 @@ pub async fn reworked_without_facts(
          LEFT JOIN profiled_auto_settlements s ON s.report_id=r.report_id \
          WHERE a.kind='profiled_v1' AND a.holds_task \
          AND h.state#>>'{stop,kind}' IN ('stopped','not_started') \
-         AND ((s.disposition='rework_required' AND
+         AND (((s.disposition='rework_required' OR (s.disposition='held' AND s.reason='graph_version_conflict')) AND
                (h.state#>>'{retention,kind}' IS DISTINCT FROM 'retained' OR h.state#>>'{effects,kind}' IS DISTINCT FROM 'quiescent')) \
               OR (s.disposition IS NULL AND h.state->>'revoked'='false' AND h.state->>'cancellation_id' IS NULL \
                   AND (h.state#>>'{retention,kind}' IS DISTINCT FROM 'retained' OR h.state#>>'{effects,kind}' IS DISTINCT FROM 'quiescent') \
                   AND EXISTS(SELECT 1 FROM delivery_decisions d WHERE d.result_id=r.report_id AND d.task_id=a.task_id \
                              AND d.decision='held' AND d.reason IN ('policy','returns_exhausted'))) \
               OR ((s.disposition IS NULL OR (s.disposition='held' AND s.operation_id IS NULL)) AND ",
-         aq_machine_control::platform_interruption_sql!("r.report_bytes"),
+         aq_machine_control::launch_failure_sql!("r"),
         " AND h.state->>'revoked'='false' AND h.state->>'cancellation_id' IS NULL)) \
           AND ($1::UUID IS NULL OR r.report_id>$1) ORDER BY r.report_id LIMIT $2",
     ))

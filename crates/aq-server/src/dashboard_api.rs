@@ -1,6 +1,7 @@
 //! Bounded authenticated dashboard reads. No action proxy, no browser authority.
 pub mod actions;
 mod aggregation;
+mod allocation;
 mod attention;
 mod capacity;
 pub(crate) mod performance;
@@ -166,11 +167,20 @@ impl DashboardRequest {
         T: serde::Serialize,
         F: std::future::Future<Output = Result<T>>,
     {
-        let _permit = self
-            .runtime
-            .gate
-            .try_acquire()
-            .map_err(|_| Error::Unavailable)?;
+        self.reply_on(&self.runtime.gate, seconds, read).await
+    }
+
+    async fn reply_on<T, F>(
+        &self,
+        gate: &tokio::sync::Semaphore,
+        seconds: u64,
+        read: impl FnOnce() -> Result<F>,
+    ) -> Result<Json<T>>
+    where
+        T: serde::Serialize,
+        F: std::future::Future<Output = Result<T>>,
+    {
+        let _permit = gate.try_acquire().map_err(|_| Error::Unavailable)?;
         let future = read()?;
         let result = tokio::time::timeout(Duration::from_secs(seconds), future)
             .await
@@ -267,6 +277,7 @@ pub(crate) fn routes_with_reviews(
         .route("/api/v1/provider-usage", get(provider_usage))
         .route("/api/v1/capacity", get(capacity))
         .route("/api/v1/swarm", get(swarm))
+        .route("/api/v1/swarm/allocations", get(allocation::read))
         .route("/api/v1/sessions", get(sessions))
         .route("/api/v1/sessions/{id}", get(detail))
         .route("/api/v1/sessions/{id}/operations", get(operations))
@@ -333,7 +344,14 @@ async fn swarm(
     request: DashboardRequest,
     DashboardQuery(query): DashboardQuery,
 ) -> Result<Json<Envelope<Swarm>>> {
-    request.unpaged(query, swarm::swarm).await
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(swarm::READ_SECS);
+    swarm::timed(
+        "dashboard_request",
+        request.reply(swarm::READ_SECS, || {
+            Ok(swarm::swarm(&request, query.unpaged_scope()?, deadline))
+        }),
+    )
+    .await
 }
 
 async fn sessions(

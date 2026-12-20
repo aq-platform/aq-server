@@ -52,6 +52,10 @@ pub(super) struct WorkerBundle {
 }
 impl WorkerBundle {
     pub(super) async fn create(h: &mut Harness) -> Self {
+        Self::with_gitlink(h, None).await
+    }
+
+    pub(super) async fn with_gitlink(h: &mut Harness, child: Option<&str>) -> Self {
         let worker = tempfile::tempdir().unwrap();
         let seed = worker.path().join("seed");
         tokio::fs::create_dir(&seed).await.unwrap();
@@ -59,13 +63,32 @@ impl WorkerBundle {
         tokio::fs::write(seed.join("source"), "base\n")
             .await
             .unwrap();
-        git_cmd(&seed, &["add", "."]).await;
+        git_cmd(&seed, &["add", "source"]).await;
+        if let Some(child) = child {
+            tokio::fs::write(
+                seed.join(".gitmodules"),
+                b"[submodule \"shared\"]\n  path = deps/shared\n  url = ../child\n",
+            )
+            .await
+            .unwrap();
+            git_cmd(&seed, &["add", ".gitmodules"]).await;
+            git_cmd(
+                &seed,
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("160000,{child},deps/shared"),
+                ],
+            )
+            .await;
+        }
         git_cmd(&seed, &["commit", "-m", "base"]).await;
         let base = git_cmd(&seed, &["rev-parse", "HEAD"]).await;
         tokio::fs::write(seed.join("source"), "survives complete worker loss\n")
             .await
             .unwrap();
-        git_cmd(&seed, &["add", "."]).await;
+        git_cmd(&seed, &["add", "source"]).await;
         git_cmd(&seed, &["commit", "-m", "source"]).await;
         let source = git_cmd(&seed, &["rev-parse", "HEAD"]).await;
         let transfer_ref = format!("refs/aq-git/transfers/{}", h.manifest.artifact_id);
@@ -106,7 +129,7 @@ impl WorkerBundle {
         h.manifest.bundle_digest = m.bundle_sha256;
         h.manifest.bundle_bytes = m.bundle_size;
     }
-    pub(super) async fn retain(self, h: &Harness) -> Value {
+    pub(super) async fn upload(&self, h: &Harness) {
         h.upload_manifest().await;
         let path = format!(
             "/v1/execution/sources/{}/bundle?operation_id={}&offset=0&digest={}",
@@ -117,13 +140,17 @@ impl WorkerBundle {
         assert_eq!(
             h.request(
                 Request::put(&path).header("content-type", "application/octet-stream"),
-                self.bytes,
+                self.bytes.clone(),
                 Some(&h.token)
             )
             .await
             .0,
             StatusCode::OK
         );
+    }
+
+    pub(super) async fn retain(self, h: &Harness) -> Value {
+        self.upload(h).await;
         let (code, receipt) = h
             .json("/v1/execution/sources/finalize", h.status_body())
             .await;

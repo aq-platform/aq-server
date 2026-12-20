@@ -5,8 +5,8 @@ use std::path::Path;
 mod preserve;
 mod secret_file;
 pub use preserve::{
-    CopyBackIncomplete, PRESERVED_MARKER, driver_exit_success, platform_failed, preserved,
-    preserved_claim, preserved_claim_bytes, preserved_conclusion, write_exit,
+    CopyBackIncomplete, PRESERVED_MARKER, driver_exit_success, mark_preserved, platform_failed,
+    preserved, preserved_claim, preserved_claim_bytes, preserved_conclusion, write_exit,
     write_platform_failure, write_transcript,
 };
 pub mod claim;
@@ -15,6 +15,17 @@ pub mod harness;
 mod stream;
 pub use secret_file::{parse_token, read_private};
 pub use stream::{conclusion, conclusion_of, final_text, proven_success};
+
+/// `println!` for a driver line on the pane, without its panic. The pane may be what
+/// failed (a broken pane write ends the attempt): a line that cannot be written is
+/// dropped, so the driver still reaches its exit marker and claim.
+#[macro_export]
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
 
 /// Review R2-M3, R3-M2: a character the result text keeps. Dropped: control
 /// characters other than tab; every Unicode format (Cf) character (bidi embeddings,
@@ -177,7 +188,13 @@ impl TranscriptWalk {
     }
 }
 
-/// The claim text for a stopped attempt whose work was saved (at most 500
+/// What a stop's claim says of the copied-back work. The claim is written before
+/// the node retains anything: the work is saved only when the result report names a
+/// confirmed source receipt or pushed commit (a push conflict or an unconfirmed
+/// upload is neither).
+pub const UNPROVEN_SAVE: &str = "its work so far was copied back; it is saved only if this result names a source receipt or pushed commit.";
+
+/// The claim text for a stopped attempt whose work was copied back (at most 500
 /// characters): a handoff, or a stop at the node's transcript limit.
 pub fn handoff_note(
     reason: impl Into<Stop>,
@@ -205,8 +222,10 @@ pub fn handoff_note(
             shown
         }
     };
+    // Written before the node commits, pushes or uploads anything, so it never says
+    // the work is saved: only the report's source receipt or pushed commit proves that.
     let mut note = format!(
-        "{head}: the agent was stopped before it finished; its work so far is saved. Changed: {paths}."
+        "{head}: the agent was stopped before it finished; {UNPROVEN_SAVE} Changed: {paths}."
     );
     if let Some(text) = last_assistant_text(stream).filter(|t| !holds_secret(t.as_bytes(), token)) {
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");

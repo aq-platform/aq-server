@@ -26,6 +26,12 @@ async fn independent_review_reads_the_assigned_result_revision_and_retained_comm
         .await
         .unwrap()
         .unwrap();
+    // The reviewer pushed its unchanged checkout. Keep that verified base
+    // separate from the retained commit named in the review verdict.
+    assert!(!latest.changed, "the review produced no commit");
+    assert_eq!(latest.head, reviewer.f.profiled.source.base.hex);
+    assert_eq!(latest.base, latest.head);
+    assert_ne!(latest.head, target.checkpoint);
     let version = reviewer.expected_version;
     let graph = json!({"version":version,"labels":["review-only"],"body":format!("Review target: {id}@{pin}")});
     let observed = |node: Value| {
@@ -40,7 +46,7 @@ async fn independent_review_reads_the_assigned_result_revision_and_retained_comm
                 (lineage.workspace_id, lineage.project_id),
                 Some(&latest),
                 &node,
-                (false, 0, 1),
+                ((false, 0, 1), ""),
             )
             .await
             .unwrap()["facts"]
@@ -79,6 +85,19 @@ async fn two_projects_keep_distinct_result_paths_after_enrollment_changes() {
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].project_id, lineage.project_id);
     assert_eq!(pending[0].result_id, enrolled.report.report_id);
+    // Stopping this project defers announcements without changing the grant or result.
+    for enabled in [false, true] {
+        sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation)
+                     VALUES($1,1,jsonb_build_object('enabled',$2::bool),1,'{}')
+                     ON CONFLICT(project_id) DO UPDATE SET binding=project_execution_bindings.binding || EXCLUDED.binding")
+            .bind(lineage.project_id).bind(enabled).execute(&pool).await.unwrap();
+        let due = port.pending(None, 8).await.unwrap();
+        assert_eq!(
+            due.as_slice(),
+            if enabled { pending.as_slice() } else { &[] }
+        );
+    }
+
     assert!(
         port.latest(legacy.f.selection.lineage.task_id)
             .await
@@ -127,6 +146,7 @@ async fn two_projects_keep_distinct_result_paths_after_enrollment_changes() {
             .unwrap()["source"]["checkpoint"],
         enrolled.checkpoint
     );
+    record_merge(&enrolled).await;
     assert_eq!(complete(&enrolled).await, Settled::Completed);
     assert_eq!(enrolled.writes.load(Ordering::SeqCst), 1);
     assert!(port.pending(None, 8).await.unwrap().is_empty());

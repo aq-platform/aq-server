@@ -101,17 +101,22 @@ struct StatusResponse {
     update: serde_json::Value,
     /// `[workers.install]`: the hosted worker installer as published now.
     worker_install: Option<serde_json::Value>,
-    /// This boot, the deployed commit and `server.restart` / `server.deploy`.
+    /// This boot, the deployed commit and `server.restart` / `server.deploy`
+    /// (for the owner with each operation's reason and detail).
     control: serde_json::Value,
 }
 
-async fn status(State(state): State<AppState>, _user: CurrentUser) -> Json<StatusResponse> {
+async fn status(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+) -> Json<StatusResponse> {
+    let owner = user.role == Role::Owner;
     Json(StatusResponse {
         version: version_info(),
         health: "ok",
         update: crate::updates::status_summary(&state),
         worker_install: state.config.workers.install.published(),
-        control: crate::server_control::status(&state, crate::server_control::boot()).await,
+        control: crate::server_control::status(&state, crate::server_control::boot(), owner).await,
     })
 }
 
@@ -132,6 +137,10 @@ struct WorkerView {
     storage_used_bps: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     storage_observed_at: Option<DateTime<Utc>>,
+    /// The node observation quota: use, limit and next release; absent when
+    /// the node has never had an observation source.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observation_quota: Option<crate::observations::quota::View>,
 }
 
 async fn workers(
@@ -149,6 +158,7 @@ async fn workers(
         .await
         .map_err(|_| AppError::Internal)?;
     let mut storage = crate::node_storage::latest(&mut conn, &ids).await?;
+    let mut quotas = crate::observations::quota::views(&mut conn, &ids).await?;
     drop(conn);
     Ok(Json(
         nodes
@@ -167,6 +177,7 @@ async fn workers(
                     .as_ref()
                     .and_then(|r| DateTime::from_timestamp_millis(r.3 as i64)),
                 storage: report.map(|r| r.1),
+                observation_quota: quotas.remove(&n.id),
                 id: n.id,
                 name: n.name,
                 worker_version: n.worker_version,

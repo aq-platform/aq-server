@@ -4,7 +4,7 @@ use super::{contract::*, cursor, service, *};
 use serde_json::{Value, json};
 
 pub(crate) mod capacity;
-mod outcomes;
+pub(crate) mod outcomes;
 mod scheduling;
 mod usage;
 

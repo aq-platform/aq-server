@@ -35,6 +35,18 @@ pub(super) async fn inbox_thread(f: &Fixture, conversation: Uuid) -> Uuid {
 
 /// Mail in a supervisor's inbox, as the server stores it, created at `at`.
 pub(super) async fn inbox_mail(f: &Fixture, conversation: Uuid, body: &str, at: i64) -> Uuid {
+    let sender = json!({"kind":"system","component":"internal_work"});
+    inbox_mail_from(f, conversation, sender, body, at).await
+}
+
+/// [`inbox_mail`] from a given stored sender.
+pub(super) async fn inbox_mail_from(
+    f: &Fixture,
+    conversation: Uuid,
+    sender: Value,
+    body: &str,
+    at: i64,
+) -> Uuid {
     let inbox = inbox_thread(f, conversation).await;
     let key: String = sqlx::query_scalar("SELECT encode(sha256(convert_to('{\"inbox_id\":\"'||$1::text||'\",\"kind\":\"supervisor_inbox\"}','UTF8')),'hex')")
         .bind(inbox)
@@ -59,7 +71,7 @@ pub(super) async fn inbox_mail(f: &Fixture, conversation: Uuid, body: &str, at: 
         .bind(&key)
         .bind(cursor)
         .bind(inbox)
-        .bind(json!({"kind":"system","component":"internal_work"}))
+        .bind(sender)
         .bind(json!({"kind":"supervisor_inbox","inbox_id":inbox}))
         .bind("a".repeat(64))
         .bind(body)
@@ -548,4 +560,171 @@ async fn notice_page_uses_the_inbox_byte_bound_and_skips_acknowledged_mail() {
         actual["next_cursor"],
         ((expected.owner_cursor as u128) << 64 | expected.inbox_cursor as u128).to_string()
     );
+}
+
+/// Durable messages with `message_id` in the store.
+async fn stored(f: &Fixture, message: &Value) -> i64 {
+    let id: Uuid = message.as_str().unwrap().parse().unwrap();
+    sqlx::query_scalar("SELECT count(*) FROM mailbox_messages WHERE message_id=$1")
+        .bind(id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap()
+}
+
+/// c4da946d: an accepted send whose answer is lost, followed by a restart
+/// with a fresh credential, is resolved by resubmitting the exact retained
+/// request. Exactly one durable message remains, and a retained identity
+/// reused with other bytes is refused, for global and project supervisors.
+#[tokio::test]
+async fn a_send_whose_answer_was_lost_is_recorded_once_when_resubmitted() {
+    for project in [None, Some(Uuid::new_v4())] {
+        let (f, token) = running(project).await;
+        // supervisor.post: the answer is lost (dropped), then the session restarts.
+        let operation = Uuid::new_v4();
+        let post = json!({"operation_id":operation,"body":"The release is green."});
+        let (status, lost) = f
+            .post("/v1/supervisor/post", Some(&token), post.clone())
+            .await;
+        assert_eq!(status, StatusCode::OK, "{lost}");
+        let restarted = f.token().await;
+        let (status, receipt) = f
+            .post("/v1/supervisor/post", Some(&restarted), post.clone())
+            .await;
+        assert_eq!(
+            (status, &receipt),
+            (StatusCode::OK, &lost),
+            "the original receipt"
+        );
+        let message = &receipt["message_id"];
+        assert_eq!(stored(&f, message).await, 1);
+        let posts: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM supervisor_posts WHERE conversation_id=$1 AND message_id=$2",
+        )
+        .bind(f.conversation)
+        .bind(message.as_str().unwrap().parse::<Uuid>().unwrap())
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(posts, 1);
+        // Changed bytes under the retained identity are refused.
+        let changed = json!({"operation_id":operation,"body":"The release is red."});
+        let (status, _) = f
+            .post("/v1/supervisor/post", Some(&restarted), changed)
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let renamed = json!({"operation_id":Uuid::new_v4(),"message_id":message,"body":"The release is green."});
+        let (status, _) = f
+            .post("/v1/supervisor/post", Some(&restarted), renamed)
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(stored(&f, message).await, 1);
+
+        // message.send to the supervisor's own inbox, the same way.
+        let inbox = inbox_thread(&f, f.conversation).await;
+        let before = count(&f, inbox).await;
+        let operation = Uuid::new_v4();
+        let message = json!(Uuid::new_v4());
+        let mail = json!({"operation_id":operation,"message_id":message,"thread_id":f.conversation,"recipient":mailbox(f.conversation),"body":"Checked: no stuck work."});
+        let (status, lost) = f
+            .post(
+                "/v1/supervisor/messages/send",
+                Some(&restarted),
+                mail.clone(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{lost}");
+        let again = f.token().await;
+        let (status, receipt) = f
+            .post("/v1/supervisor/messages/send", Some(&again), mail.clone())
+            .await;
+        assert_eq!((status, &receipt), (StatusCode::OK, &lost));
+        assert_eq!(stored(&f, &message).await, 1);
+        let mut changed = mail.clone();
+        changed["body"] = json!("Checked: one stuck task.");
+        let (status, _) = f
+            .post("/v1/supervisor/messages/send", Some(&again), changed)
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let mut renamed = mail.clone();
+        renamed["operation_id"] = json!(Uuid::new_v4());
+        let (status, _) = f
+            .post("/v1/supervisor/messages/send", Some(&again), renamed)
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(stored(&f, &message).await, 1);
+        assert_eq!(count(&f, inbox).await, before + 1);
+    }
+}
+
+/// Another authenticated request of the supervisor (its credential fence)
+/// share-locks the session row until it commits, as authentication does.
+async fn fence(f: &Fixture) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut fence = f.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM supervisor_sessions WHERE conversation_id=$1 FOR SHARE")
+        .bind(f.conversation)
+        .execute(&mut *fence)
+        .await
+        .unwrap();
+    fence
+}
+
+/// Regression: two acknowledgements of one live supervisor that overlap each
+/// held the session row `FOR SHARE` from authentication and then updated it,
+/// so each waited for the other until `lock_timeout` refused both as
+/// `identity_unavailable` ("supervisor conversation unavailable"). Both succeed.
+#[tokio::test]
+async fn overlapping_acknowledgements_of_one_supervisor_both_succeed() {
+    let (f, token) = running(None).await;
+    let first = inbox_mail(&f, f.conversation, "first", 10).await;
+    let second = inbox_mail(&f, f.conversation, "second", 11).await;
+    let ack = |message: Uuid| json!({"operation_id":Uuid::new_v4(),"recipient":mailbox(f.conversation),"message_id":message,"disposition":"read"});
+    // Hold both acknowledgements on the session row until they overlap.
+    let held = fence(&f).await;
+    let release = async {
+        for _ in 0..80 {
+            let waiting: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND application_name='aq-supervisor-conversation' AND wait_event_type='Lock'")
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+            if waiting == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        held.commit().await.unwrap();
+    };
+    let (one, two, ()) = tokio::join!(
+        f.post("/v1/supervisor/inbox/ack", Some(&token), ack(first)),
+        f.post("/v1/supervisor/inbox/ack", Some(&token), ack(second)),
+        release,
+    );
+    for (status, body) in [one, two] {
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["disposition"], "read", "{body}");
+    }
+}
+
+/// An acknowledgement that cannot lock its session row in time is refused as
+/// retryable contention, not as an unavailable identity, and the same
+/// operation succeeds once retried.
+#[tokio::test]
+async fn a_contended_acknowledgement_is_retryable_and_its_retry_succeeds() {
+    let (f, token) = running(None).await;
+    let message = inbox_mail(&f, f.conversation, "contended", 10).await;
+    let ack = json!({"operation_id":Uuid::new_v4(),"recipient":mailbox(f.conversation),"message_id":message,"disposition":"read"});
+    let held = fence(&f).await;
+    let (status, refused) = f
+        .post("/v1/supervisor/inbox/ack", Some(&token), ack.clone())
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+    assert_eq!(refused["error"], "overloaded", "{refused}");
+    held.rollback().await.unwrap();
+    let (status, done) = f
+        .post("/v1/supervisor/inbox/ack", Some(&token), ack.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["disposition"], "read");
+    let (status, replay) = f.post("/v1/supervisor/inbox/ack", Some(&token), ack).await;
+    assert_eq!((status, &replay), (StatusCode::OK, &done));
 }

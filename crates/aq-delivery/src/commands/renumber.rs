@@ -6,7 +6,8 @@
 //! it as the result's refresh, so the check wait and the merge accept the new
 //! head and the merge deletes both refs under their own leases.
 use super::*;
-use crate::migration_renumber::{RenumberJob, Renumbered, renumber};
+use crate::migration_renumber::{RenumberError, RenumberJob, Renumbered, renumber};
+use crate::result_guard;
 use std::path::Path;
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ pub const RENUMBER_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// One renumbering of a task's forge branch.
 pub struct RenumberScope<'a> {
     pub branch: TaskOperation<'a>,
+    pub version_tool_enabled: bool,
     /// The heads the forge branch may be at: the result head, the head the
     /// last publication left (its lease) and the head a recorded refresh made.
     pub accepted: Vec<&'a str>,
@@ -37,6 +39,7 @@ impl Delivery {
     pub async fn branch_renumber_migrations(&self, scope: RenumberScope<'_>) -> Run {
         let RenumberScope {
             branch,
+            version_tool_enabled,
             accepted,
             now_ms,
             output_bytes,
@@ -48,6 +51,7 @@ impl Delivery {
         let reference = task_branch(branch.task);
         let scratch = self.scratch.clone().unwrap_or_else(std::env::temp_dir);
         let job = RenumberJob {
+            version_tool_enabled,
             remote: &remote,
             branch: &reference,
             default_branch: &branch.target.default_branch,
@@ -58,7 +62,12 @@ impl Delivery {
             timeout: RENUMBER_TIMEOUT,
             output_bytes: usize::try_from(output_bytes).unwrap_or(usize::MAX),
         };
-        let done = match renumber(&job).await {
+        let owner_draft = async {
+            result_guard::owner_draft(self, branch.target, branch.task)
+                .await
+                .map_err(|_| RenumberError("could not verify draft state before push".into()))
+        };
+        let done = match renumber(&job, owner_draft).await {
             Ok(done) => done,
             Err(error) => {
                 tracing::warn!(operation = %branch.operation, %error, "renumbering did not finish");
@@ -71,6 +80,7 @@ impl Delivery {
         };
         // The outcomes are ones `aq.delivery.completed` already carries.
         let (completion, refreshed) = match done {
+            Renumbered::OwnerDraft => (result_guard::completion(result_guard::OWNER_DRAFT), None),
             Renumbered::Pushed { from, main, head } => (
                 Completion::new("published", json!({ "head": head })),
                 Some(Refreshed::Renumbered {

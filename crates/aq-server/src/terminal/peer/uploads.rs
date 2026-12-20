@@ -6,7 +6,7 @@ pub async fn upload(
     node: &AuthenticatedNode,
     r: &PeerUpload,
 ) -> Result<UploadAck> {
-    upload_in(&state.terminal_read_view(), node, r).await
+    upload_in(&state.terminal_upload_view(), node, r).await
 }
 pub async fn control_upload(
     state: &AppState,
@@ -33,6 +33,9 @@ async fn upload_in(
     // Authenticate even empty uploads; no capability/boot bypass through an empty batch.
     let mut check = super::persistence::begin(state).await?;
     peer_rows(&mut check, node, &r.peer, Rows::Snapshot).await?;
+    for terminal in terminals.values() {
+        super::require_served(&mut check, node.id(), terminal).await?;
+    }
     check.commit().await.map_err(|_| AppError::Internal)?;
     let upload = Upload {
         state,
@@ -170,12 +173,29 @@ impl Upload<'_> {
                     .filter(|s| s.terminal == *t)
                     .map(|s| s.through_sequence),
             )
+            // A gap covers produced output even when its bytes cannot be replayed.
+            .chain(
+                r.gaps
+                    .iter()
+                    .filter(|g| g.terminal == *t)
+                    .map(|g| g.last_missing),
+            )
             .max();
         if let Some(last) = last {
             let mut tx = super::persistence::begin(state).await?;
             authority::load_locked(state, &mut tx, &t.session, Policy::TerminalHistorical).await?;
             peer_rows(&mut tx, node, &r.peer, Rows::Snapshot).await?;
-            sqlx::query("UPDATE terminal_sessions SET last_output_at_ms=$2,last_output_sequence=greatest(last_output_sequence,$3) WHERE terminal_id=$1").bind(t.terminal_id).bind(dbtime(now(state))?).bind(dbtime(last)?).execute(&mut *tx).await.map_err(|_|AppError::Internal)?;
+            sqlx::query(
+                "UPDATE terminal_sessions \
+                 SET last_output_at_ms=GREATEST(last_output_at_ms,$2),last_output_sequence=$3 \
+                 WHERE terminal_id=$1 AND last_output_sequence<$3",
+            )
+            .bind(t.terminal_id)
+            .bind(dbtime(now(state))?)
+            .bind(dbtime(last)?)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| AppError::Internal)?;
             tx.commit().await.map_err(|_| AppError::Internal)?;
         }
         Ok(())

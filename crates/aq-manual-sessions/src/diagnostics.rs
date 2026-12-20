@@ -6,6 +6,15 @@ use axum::{
     routing::{get, post},
 };
 use sqlx::Row;
+pub mod held_slot;
+mod receiver;
+mod release;
+use receiver::Receiver;
+
+const SANDBOX_STARTUP: &str = "sandbox_startup_v1";
+const RECEIVER_UPDATE: &str = "receiver_update_v1";
+const SERVICE_RESTART: &str = "service_restart_v1";
+
 pub(super) fn human_routes() -> Router<Service> {
     Router::new()
         .route("/api/worker-diagnostics", get(list))
@@ -19,7 +28,7 @@ pub(super) fn worker_routes() -> Router<Service> {
 }
 async fn list(State(s): State<Service>, headers: HeaderMap) -> Result<Json<Value>> {
     (s.owner)(headers).await?;
-    let jobs:Vec<Value>=sqlx::query_scalar("SELECT DISTINCT ON (j.node_id) to_jsonb(j)-'actor_id' FROM worker_diagnostic_jobs j JOIN nodes n ON n.id=j.node_id WHERE n.revoked_at IS NULL ORDER BY j.node_id,j.created_at_ms DESC,j.id DESC").fetch_all(&s.pool).await?;
+    let jobs:Vec<Value>=sqlx::query_scalar("SELECT DISTINCT ON (j.node_id) to_jsonb(j)-'actor_id'-'slot_release_target' FROM worker_diagnostic_jobs j JOIN nodes n ON n.id=j.node_id WHERE n.revoked_at IS NULL ORDER BY j.node_id,j.created_at_ms DESC,j.id DESC").fetch_all(&s.pool).await?;
     let receivers:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(r) FROM worker_diagnostic_receivers r JOIN nodes n ON n.id=r.node_id WHERE n.revoked_at IS NULL").fetch_all(&s.pool).await?;
     Ok(Json(
         json!({"jobs":jobs,"receivers":receivers,"server_time_ms":now()}),
@@ -32,15 +41,25 @@ struct Request {
     #[serde(default = "default_kind")]
     kind: String,
     installer_sha256: Option<String>,
+    /// The held slot a `slot_release_v1` frees.
+    slot: Option<u32>,
 }
+/// Orders the worker to free one slot it reports held: its receiver leaves the order in the
+/// slot's state and the worker archives that state instead of holding or retrying it.
+const SLOT_RELEASE: &str = "slot_release_v1";
 fn default_kind() -> String {
-    "sandbox_startup_v1".into()
+    SANDBOX_STARTUP.into()
 }
 impl Request {
     fn valid(&self) -> bool {
-        match (self.kind.as_str(), self.installer_sha256.as_deref()) {
-            ("sandbox_startup_v1", None) => true,
-            ("receiver_update_v1", Some(hash)) => {
+        match (
+            self.kind.as_str(),
+            self.installer_sha256.as_deref(),
+            self.slot,
+        ) {
+            (SANDBOX_STARTUP | SERVICE_RESTART, None, None) => true,
+            (SLOT_RELEASE, None, Some(slot)) => (1..=1024).contains(&slot),
+            (RECEIVER_UPDATE, Some(hash), None) => {
                 hash.len() == 64
                     && hash
                         .bytes()
@@ -54,6 +73,7 @@ impl Request {
             && row.get::<Uuid, _>("node_id") == node
             && row.get::<String, _>("kind") == self.kind
             && row.get::<Option<String>, _>("installer_sha256") == self.installer_sha256
+            && row.get::<Option<i32>, _>("slot") == self.slot.map(|s| s as i32)
     }
 }
 async fn request(
@@ -66,16 +86,17 @@ async fn request(
     valid_id(req.operation_id)?;
     if !req.valid() {
         return Err(bad(
-            "Choose a supported worker check or a pinned receiver update",
+            "Choose a supported worker check, pinned receiver update, service restart or slot release",
         ));
     }
     let mut tx = s.pool.begin().await?;
+    lock_operation(&mut tx, req.operation_id).await?;
     aq_machine_control::allocation::lock(&mut tx, node)
         .await
         .map_err(management::storage)?;
     super::logins::live(&mut tx, node).await?;
     if let Some(row) = sqlx::query(
-        "SELECT actor_id,node_id,kind,installer_sha256 FROM worker_diagnostic_jobs WHERE id=$1",
+        "SELECT actor_id,node_id,kind,installer_sha256,slot FROM worker_diagnostic_jobs WHERE id=$1",
     )
     .bind(req.operation_id)
     .fetch_optional(&mut *tx)
@@ -88,14 +109,52 @@ async fn request(
         }
         return Ok(Json(json!({"operation_id":req.operation_id})));
     }
+    let held_slot: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM held_slot_diagnostics WHERE operation_id=$1
+)",
+    )
+    .bind(req.operation_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if held_slot {
+        return Err(conflict(
+            "Operation was used for a different worker request",
+        ));
+    }
     let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM worker_diagnostic_jobs WHERE node_id=$1 AND status IN ('queued','running'))").bind(node).fetch_one(&mut *tx).await?;
     if active {
         return Err(conflict("A worker check is already queued or running"));
     }
-    sqlx::query("INSERT INTO worker_diagnostic_jobs(id,node_id,actor_id,kind,installer_sha256,status,created_at_ms,updated_at_ms) VALUES($1,$2,$3,$4,$5,'queued',$6,$6)").bind(req.operation_id).bind(node).bind(actor).bind(req.kind).bind(req.installer_sha256).bind(now()).execute(&mut *tx).await?;
+    let target = match req.slot {
+        Some(slot) => Some(release::target(&mut tx, node, slot).await?),
+        None => None,
+    };
+    sqlx::query(
+        "INSERT INTO worker_diagnostic_jobs
+        (id,node_id,actor_id,kind,installer_sha256,slot,status,created_at_ms,updated_at_ms,slot_release_target)
+        VALUES($1,$2,$3,$4,$5,$6,'queued',$7,$7,$8)",
+    )
+    .bind(req.operation_id)
+    .bind(node)
+    .bind(actor)
+    .bind(req.kind)
+    .bind(req.installer_sha256)
+    .bind(req.slot.map(|s| s as i32))
+    .bind(now())
+    .bind(target)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(Json(json!({"operation_id":req.operation_id})))
 }
+async fn lock_operation(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("worker-diagnostics:{id}"))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Poll {
@@ -127,10 +186,22 @@ async fn poll(
     Json(req): Json<Poll>,
 ) -> Result<Json<Value>> {
     let node = (s.node)(headers.clone()).await?;
-    if !req.valid() {
+    if req.version != 1 || req.operation_id.is_some() != req.report.is_some() {
         return Err(bad("Invalid worker diagnostic receipt"));
     }
+    let receiver = Receiver::from_headers(&headers)?;
+    let supports_release = receiver.supports(SLOT_RELEASE);
+    let supports_hold = receiver.supports(held_slot::KIND);
+    let hold_receipt = req
+        .report
+        .as_ref()
+        .is_some_and(|r| r["phase"] == held_slot::PHASE);
     let mut tx = s.pool.begin().await?;
+    if supports_release || supports_hold || hold_receipt {
+        aq_machine_control::allocation::lock(&mut tx, node)
+            .await
+            .map_err(management::storage)?;
+    }
     super::logins::live(&mut tx, node).await?;
     sqlx::query("SELECT id FROM nodes WHERE id=$1 FOR KEY SHARE")
         .bind(node)
@@ -139,48 +210,91 @@ async fn poll(
     if (s.node)(headers).await? != node {
         return Err(Error::enrolled_worker_required());
     }
-    sqlx::query("INSERT INTO worker_diagnostic_receivers(node_id,seen_at_ms,version) VALUES($1,$2,$3) ON CONFLICT(node_id) DO UPDATE SET seen_at_ms=$2,version=$3").bind(node).bind(now()).bind(req.version).execute(&mut *tx).await?;
     if let (Some(id), Some(report)) = (req.operation_id, req.report) {
-        save_receipt(&mut tx, node, id, report).await?;
+        if hold_receipt {
+            let report = serde_json::from_value(report)
+                .map_err(|_| bad("Invalid held-slot diagnostic receipt"))?;
+            held_slot::save(&mut tx, node, receiver.id, id, report).await?;
+        } else {
+            if !valid_report(&report) {
+                return Err(bad("Invalid worker diagnostic receipt"));
+            }
+            save_receipt(&mut tx, node, receiver.id, id, report).await?;
+        }
         tx.commit().await?;
         return Ok(Json(json!({"operation_id":null})));
     }
-    let job:Option<Value>=sqlx::query_scalar("SELECT jsonb_build_object('operation_id',id,'kind',kind,'installer_sha256',installer_sha256) FROM worker_diagnostic_jobs WHERE node_id=$1 AND status IN ('queued','running') ORDER BY created_at_ms LIMIT 1 FOR UPDATE").bind(node).fetch_optional(&mut *tx).await?;
-    if let Some(ref job) = job {
-        let id: Uuid = serde_json::from_value(job["operation_id"].clone())
-            .map_err(|_| bad("Invalid retained worker check"))?;
-        sqlx::query("UPDATE worker_diagnostic_jobs SET status='running',updated_at_ms=$2 WHERE id=$1 AND status='queued'").bind(id).bind(now()).execute(&mut *tx).await?;
+    let boot = if supports_hold {
+        held_slot::identity(&mut tx, node).await?.1
+    } else {
+        None
+    };
+    receiver.record(&mut tx, node, boot).await?;
+    // The receiver has one receipt cache. Keep its diagnosis ahead of later jobs.
+    if supports_hold && let Some(job) = held_slot::dispatch(&mut tx, node, receiver.id).await? {
+        tx.commit().await?;
+        return Ok(Json(job));
     }
+    let release_id = if supports_release {
+        release::dispatchable(&mut tx, node, receiver.id).await?
+    } else {
+        None
+    };
+    let job: Option<Value> = sqlx::query_scalar(
+        "UPDATE worker_diagnostic_jobs SET status='running', receiver_id=$2,
+            updated_at_ms=CASE WHEN status='queued' THEN $4 ELSE updated_at_ms END
+         WHERE node_id=$1 AND (status='queued' OR (status='running' AND receiver_id=$2))
+            AND kind=ANY($3) AND (kind<>$5 OR id=$6)
+         RETURNING jsonb_build_object(
+            'operation_id',id,'kind',kind,'installer_sha256',installer_sha256,'slot',slot
+         )",
+    )
+    .bind(node)
+    .bind(receiver.id)
+    .bind(receiver.job_kinds())
+    .bind(now())
+    .bind(SLOT_RELEASE)
+    .bind(release_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let job = if supports_hold
+        && job.is_none()
+        && let Some(boot) = boot
+    {
+        held_slot::restart::inspect(&mut tx, node, boot, receiver.id).await?
+    } else {
+        job
+    };
     tx.commit().await?;
     Ok(Json(job.unwrap_or_else(|| json!({"operation_id":null}))))
 }
 
-impl Poll {
-    fn valid(&self) -> bool {
-        self.version == 1
-            && self.operation_id.is_some() == self.report.is_some()
-            && self.report.as_ref().is_none_or(valid_report)
-    }
-}
 async fn save_receipt(
     conn: &mut sqlx::PgConnection,
     node: Uuid,
+    receiver_id: &str,
     id: Uuid,
     report: Value,
 ) -> Result<()> {
-    let existing: Option<Value> =
-        sqlx::query_scalar("SELECT result FROM worker_diagnostic_jobs WHERE id=$1 AND node_id=$2")
-            .bind(id)
-            .bind(node)
-            .fetch_optional(&mut *conn)
-            .await?
-            .flatten();
-    if existing.as_ref().is_some_and(|v| v != &report) {
-        return Err(conflict("Diagnostic receipt changed"));
+    let existing: Option<Value> = sqlx::query_scalar(
+        "SELECT result FROM worker_diagnostic_jobs
+         WHERE id=$1 AND node_id=$2 AND receiver_id=$3 AND status IN ('running','completed')
+         FOR UPDATE",
+    )
+    .bind(id)
+    .bind(node)
+    .bind(receiver_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(missing)?;
+    if let Some(existing) = existing {
+        return if existing == report {
+            Ok(())
+        } else {
+            Err(conflict("Diagnostic receipt changed"))
+        };
     }
-    let changed=sqlx::query("UPDATE worker_diagnostic_jobs SET status='completed',result=$3,updated_at_ms=$4 WHERE id=$1 AND node_id=$2").bind(id).bind(node).bind(report).bind(now()).execute(&mut *conn).await?;
-    if changed.rows_affected() != 1 {
-        return Err(missing());
-    }
+    sqlx::query("UPDATE worker_diagnostic_jobs SET status='completed',result=$2,updated_at_ms=$3 WHERE id=$1")
+        .bind(id).bind(report).bind(now()).execute(conn).await?;
     Ok(())
 }

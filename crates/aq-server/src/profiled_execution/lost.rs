@@ -17,7 +17,7 @@ use crate::{
     worker_api::AuthenticatedNode,
 };
 use aq_admission::LaunchBinding;
-use aq_machine_control::{holds, lost};
+use aq_machine_control::lost;
 use aq_protocol::{LostAttemptRelease, LostAttemptReleased};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -29,6 +29,15 @@ pub async fn release(
     state: &AppState,
     node: &AuthenticatedNode,
     request: &LostAttemptRelease,
+) -> Result<LostAttemptReleased, AppError> {
+    release_from(state, node, request, None).await
+}
+
+pub(crate) async fn release_from(
+    state: &AppState,
+    node: &AuthenticatedNode,
+    request: &LostAttemptRelease,
+    boot: Option<Uuid>,
 ) -> Result<LostAttemptReleased, AppError> {
     let attempt = request.attempt_id;
     let mut tx = state.store.pool.begin().await.map_err(database)?;
@@ -44,6 +53,15 @@ pub async fn release(
             return Err(refused("lost_attempt_released_with_another_proof"));
         }
         return retry(state, tx, attempt, reason, charged).await;
+    }
+    if let Some(boot) = boot
+        && lost::candidate(&mut tx, node.id(), boot)
+            .await
+            .map_err(mc)?
+            .map(|c| c.attempt_id)
+            != Some(attempt)
+    {
+        return Err(refused("lost_attempt_candidate_changed"));
     }
     let found = lost::check_locked(&mut tx, node.id(), request)
         .await
@@ -78,12 +96,7 @@ pub async fn release(
     let linked = super::source_exports::load_linked_locked(&mut tx, attempt)
         .await
         .map_err(|_| refused("lost_attempt_source_unknown: no verified export of its input"))?;
-    let export = linked.token().request().operation_id;
-    let manifest = linked.manifest();
-    let source = closure::reference(
-        format!("aq.source-export/{export}"),
-        &json!({"operation_id": export, "manifest_digest": manifest.manifest_digest, "bundle_digest": manifest.bundle_digest, "checkpoint": manifest.checkpoint}),
-    )?;
+    let source = linked.retention_reference()?;
     let record = json!({"attempt_id": attempt, "node_id": node.id(), "proof": request.proof,
         "reason": found.reason, "charged": found.charged});
     let stop = closure::reference(format!("aq.lost-attempt-release/{attempt}"), &record)?;
@@ -131,17 +144,12 @@ async fn retry(
     reason: aq_protocol::LostReason,
     charged: bool,
 ) -> Result<LostAttemptReleased, AppError> {
-    let (task, holding, project): (Uuid, bool, Option<String>) = sqlx::query_as(
-        "SELECT task_id,holds_task,state#>>'{offer,manifest,bindings,project_id}' FROM execution_attempts WHERE attempt_id=$1",
-    )
-    .bind(attempt)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(database)?;
-    let now = u64::try_from((state.clock)().timestamp_millis()).map_err(|_| AppError::Internal)?;
     let mc = super::super::machine_api::mapped;
-    let seen = holds::lost_attempts(&mut tx, task).await.map_err(mc)?;
-    let (release, held) = match holding {
+    let claim = lost::claim(&mut tx, attempt).await.map_err(mc)?;
+    let task = claim.task;
+    let at = (state.clock)();
+    let now = u64::try_from(at.timestamp_millis()).map_err(|_| AppError::Internal)?;
+    let (release, held) = match claim.holding {
         false => (None, None),
         true => match replacement::assess_task_in(&mut tx, task, now).await? {
             replacement::Assessment::Replace(r) if r.predecessor == attempt => (Some(r), None),
@@ -149,46 +157,12 @@ async fn retry(
             _ => (None, Some("lost_attempt_release_not_admitted")),
         },
     };
-    lost::record_held(&mut tx, attempt, held)
-        .await
-        .map_err(mc)?;
-    // R6: the hold is the task's too (its work view and the swarm read), named once.
-    let (at, project) = ((state.clock)(), project.and_then(|p| p.parse().ok()));
-    let noted = match (held, project) {
-        (Some(why), Some(project)) => {
-            let d = holds::Decision {
-                project,
-                task,
-                reason: why,
-                seen,
-                attempt: Some(attempt),
-            };
-            let body = lost::hold_comment_body(attempt, reason, why);
-            let comment = Some((lost::hold_comment_id(attempt), body));
-            holds::note(&mut tx, &d, comment, at).await.map_err(mc)?
-        }
-        _ => None,
-    };
+    let noted = claim.note(&mut tx, reason, held, at).await.map_err(mc)?;
     tx.commit().await.map_err(database)?;
     if let Some(r) = release {
         replacement::release(state, task, &r).await?;
     }
-    if let (Some(project_id), Some(noted)) = (project, noted) {
-        if noted.new {
-            tracing::info!(%attempt, %task, held = noted.reason, "lost attempt failed; its task stays held");
-        }
-        let thread = aq_task_comments::Thread {
-            project_id,
-            task_id: task,
-        };
-        holds::post(&state.store.pool, &noted, thread, at).await;
-    }
-    Ok(LostAttemptReleased {
-        schema_version: 1,
-        attempt_id: attempt,
-        reason,
-        charged,
-        released: held.is_none(),
-        held: held.map(str::to_owned),
-    })
+    Ok(claim
+        .finish(&state.store.pool, noted, at, reason, charged, held)
+        .await)
 }

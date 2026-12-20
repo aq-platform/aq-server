@@ -61,6 +61,46 @@ async fn stopped_attempt() -> (Fixture, aq_admission::started::Request) {
     (f, start)
 }
 
+#[cfg(feature = "supervisor_full_access")]
+#[tokio::test]
+async fn project_supervisor_abandons_only_an_attempt_launched_in_its_own_project() {
+    let (f, start) = stopped_attempt().await;
+    let pool = f.db.pool().await;
+    let project = f.selection.lineage.project_id;
+    let token = common::supervisor::supervisor_token(&f.state, &pool, Some(project)).await;
+    let path = format!(
+        "/api/execution/attempts/{}/disposition",
+        start.binding.attempt_id
+    );
+    let owner = aq_server::build_admin_router(f.state.clone());
+    let machine = aq_server::build_worker_router_with_owner_app(f.state.clone(), owner);
+    let (status, receipt) = common::supervisor::supervised(&machine, &token, "attempt.abandon", json!({
+        "attempt_id":start.binding.attempt_id,"operation_id":Uuid::new_v4(),"reason":"Retire stopped run"
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert!(!held(&f, start.binding.attempt_id).await);
+    // A differently scoped bearer must be refused even when it names a real attempt.
+    let other = Uuid::new_v4();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation)
+        SELECT $1,1,jsonb_set(binding,'{project_id}',to_jsonb($1::text)),validated_at_ms,binding_observation
+        FROM project_execution_bindings WHERE project_id=$2")
+        .bind(other).bind(project).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let token = common::supervisor::supervisor_token(&f.state, &pool, Some(other)).await;
+    let response = machine
+        .oneshot(
+            Request::post(format!("/v1/supervisor/owner{path}"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!(request()).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
 #[tokio::test]
 async fn successive_abandons_release_the_same_task_and_keep_current_reads() {
     let (mut f, mut start) = stopped_attempt().await;

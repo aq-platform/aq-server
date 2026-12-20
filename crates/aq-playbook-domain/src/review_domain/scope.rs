@@ -64,7 +64,11 @@ impl CatalogProfile {
             return Err(Error::Invalid);
         }
         let allowed = self.allowed_capabilities();
-        if scope.capabilities.is_empty() || !base_capabilities.is_subset(&allowed) {
+        // A playbook that only computes a result needs zero host commands.
+        // Keep the nonempty rule for owner-supplied grants at issuance.
+        if (!cfg!(feature = "scoped_playbooks") && scope.capabilities.is_empty())
+            || !base_capabilities.is_subset(&allowed)
+        {
             return Err(Error::Invalid);
         }
         validate_size(scope)
@@ -89,6 +93,11 @@ impl CatalogProfile {
         }
         if self.is_delivery() {
             allowed.extend(HOST10_DELIVERY_CAPABILITIES.iter().map(|c| c.to_string()));
+        }
+        // Every namespace that takes them: each host catalog has operation.get.
+        #[cfg(feature = "research_loops")]
+        if self.is_host() {
+            allowed.extend(RESEARCH_CAPABILITIES.iter().map(|c| c.to_string()));
         }
         allowed
     }

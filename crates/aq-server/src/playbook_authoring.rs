@@ -94,6 +94,26 @@ impl authoring::Host for AppState {
 }
 
 impl authoring::Deployer for AppState {
+    async fn active_artifacts(
+        &self,
+        bindings: &[String],
+    ) -> Result<BTreeMap<String, authoring::model::Artifact>> {
+        #[cfg(feature = "scoped_playbooks")]
+        {
+            let rows: Vec<(String, Json<authoring::model::Artifact>)> = sqlx::query_as(
+                "SELECT s.binding,r.artifact FROM playbook_sources s JOIN playbook_authoring_runs r ON r.source_id=s.id AND r.active WHERE s.binding=ANY($1) AND s.deleted_at_ms IS NULL"
+            ).bind(bindings).fetch_all(&self.store.pool).await?;
+            Ok(rows
+                .into_iter()
+                .map(|(binding, artifact)| (binding, artifact.0))
+                .collect())
+        }
+        #[cfg(not(feature = "scoped_playbooks"))]
+        {
+            let driver = self.internal_work.authoring().driver()?;
+            driver.active_artifacts(bindings).await.map_err(engine)
+        }
+    }
     async fn install(&self, artifact: &authoring::model::Artifact) -> Result<()> {
         let driver = self.internal_work.authoring().driver()?;
         driver.install(artifact.clone()).await.map_err(engine)
@@ -138,6 +158,25 @@ impl authoring::Deployer for AppState {
         Ok((id, 1))
     }
     async fn revoke_grant(&self, source: &str) -> Result<()> {
+        #[cfg(feature = "scoped_playbooks")]
+        {
+            // An uncompiled library draft can be deleted before an engine
+            // is configured. Only a live grant needs an owning runtime.
+            let ids: Vec<(Uuid, Uuid, i64)> = sqlx::query_as("SELECT grant_id, namespace_id, generation FROM playbook_project_grants JOIN playbook_grants USING(grant_id) WHERE source_id=$1 AND revoked_at_ms IS NULL")
+                .bind(source).fetch_all(&self.store.pool).await?;
+            for (id, namespace, generation) in ids {
+                let driver = self.internal_work.authoring().driver()?;
+                let ns = &driver.service.namespace;
+                if (ns.namespace_id, ns.generation) != (namespace, generation) {
+                    continue;
+                }
+                driver
+                    .service
+                    .revoke(ns.owner_user_id, id)
+                    .await
+                    .map_err(engine)?;
+            }
+        }
         let Some((id, _, _, None)) = grant_row(self, source).await? else {
             return Ok(());
         };
@@ -153,30 +192,100 @@ impl authoring::Deployer for AppState {
     }
     async fn activate(&self, source: &str, binding: &str, digest: &str) -> Result<()> {
         let driver = self.internal_work.authoring().driver()?;
+        #[cfg(feature = "scoped_playbooks")]
+        let _ = (source, binding);
+        #[cfg(not(feature = "scoped_playbooks"))]
         let Some((grant, revision, held, None)) = grant_row(self, source).await? else {
             return Err(Error::Conflict(format!("{source} has no grant")));
         };
+        #[cfg(feature = "scoped_playbooks")]
+        {
+            let artifact: Json<authoring::model::Artifact> = sqlx::query_scalar("SELECT artifact FROM playbook_authoring_runs WHERE artifact_digest=$1 AND status='saved' ORDER BY id DESC LIMIT 1")
+                .bind(digest).fetch_one(&self.store.pool).await?;
+            driver
+                .reconcile_projects(None, &[artifact.0], &[])
+                .await
+                .map_err(engine)
+        }
+        #[cfg(not(feature = "scoped_playbooks"))]
         let authority =
             (driver.service.profile).authority(grant, revision, &scope(&driver, &held.0));
-        let current = driver
-            .binding_activation(binding.into())
-            .await
-            .map_err(engine)?;
-        if current
-            .is_some_and(|a| a.artifact == digest && Some(&a.authority) == authority.as_ref().ok())
+        #[cfg(not(feature = "scoped_playbooks"))]
         {
-            // Already there: make sure the server's own record of it exists.
-            let recorded = driver.service.binding_activated(binding, digest).await;
-            return recorded.map_err(engine);
+            let current = driver
+                .binding_activation(binding.into())
+                .await
+                .map_err(engine)?;
+            if current.is_some_and(|a| {
+                a.artifact == digest && Some(&a.authority) == authority.as_ref().ok()
+            }) {
+                // Already there: make sure the server's own record of it exists.
+                let recorded = driver.service.binding_activated(binding, digest).await;
+                return recorded.map_err(engine);
+            }
+            let activated = driver
+                .activate(binding.into(), digest.into(), grant, revision)
+                .await;
+            activated.map(drop).map_err(engine)
         }
-        let activated = driver
-            .activate(binding.into(), digest.into(), grant, revision)
-            .await;
-        activated.map(drop).map_err(engine)
+    }
+
+    async fn publish_family(
+        &self,
+        source: &str,
+        artifacts: &[authoring::model::Artifact],
+        removed: &[String],
+    ) -> Result<()> {
+        let driver = self.internal_work.authoring().driver()?;
+        #[cfg(feature = "scoped_playbooks")]
+        {
+            driver
+                .reconcile_projects(Some(source), artifacts, removed)
+                .await
+                .map_err(engine)
+        }
+        #[cfg(not(feature = "scoped_playbooks"))]
+        {
+            let Some((grant, revision, _, None)) = grant_row(self, source).await? else {
+                return Err(Error::Conflict(format!("{source} has no grant")));
+            };
+            driver
+                .publish_family(artifacts, removed, grant, revision)
+                .await
+                .map_err(engine)
+        }
     }
 }
 
 impl authoring::Server for AppState {
+    #[cfg(feature = "scoped_playbooks")]
+    fn supervisor(&self, extensions: &axum::http::Extensions) -> Option<(Uuid, Option<Uuid>)> {
+        aq_supervisor_control::read::delegated_supervisor(extensions)
+            .map(|s| (s.actor_id, s.project_id))
+    }
+    #[cfg(feature = "scoped_playbooks")]
+    async fn compile_notice(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        project: Option<Uuid>,
+        body: &str,
+    ) -> Result<()> {
+        // Compile feedback belongs to this project's inbox. Keep it pending
+        // while the inbox is unavailable instead of taking the generic fallback.
+        if let Some(id) = project {
+            sqlx::query("SELECT conversation_id FROM supervisor_conversation_ids WHERE project_id=$1 FOR SHARE")
+                .bind(id).fetch_one(&mut **tx).await?;
+        }
+        crate::agent_access::supervisor_conversation::system_message_in(
+            tx,
+            project,
+            body,
+            self.now_ms() as u64,
+        )
+        .await
+        .map(drop)
+        .map_err(|_| Error::Host("Supervisor inbox unavailable".into()))
+    }
     async fn config(&self) -> Result<authoring::Config> {
         let mut conn = self.store.pool.acquire().await?;
         let limits = aq_role_settings::authoring_limits(&mut conn).await?;

@@ -14,19 +14,34 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     os::unix::fs::PermissionsExt,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
 };
 use tower::ServiceExt;
 use uuid::Uuid;
+
+mod hold_observation;
+mod label_durations;
+mod labels;
+mod list_states;
+mod offer_waits;
+mod routing_decisions;
 
 #[derive(Clone, Default)]
 struct Graph {
     nodes: Arc<Mutex<HashMap<Uuid, Value>>>,
     contexts: Arc<Mutex<HashMap<Uuid, Value>>>,
+    stall_context: Arc<AtomicBool>,
+    context_started: Arc<tokio::sync::Notify>,
     trees: Arc<Mutex<HashMap<Uuid, Value>>>,
     cursors: Arc<Mutex<Vec<Option<String>>>>,
     /// A first history page served instead of the synthetic one.
     history: Arc<Mutex<Option<Value>>>,
+    /// Whole history pages by task, served before `history`.
+    histories: Arc<Mutex<HashMap<Uuid, Value>>>,
     revisions: Arc<Mutex<HashMap<u64, Value>>>,
     /// Graph's blocker aggregate per task; a task without one answers 404.
     readiness: Arc<Mutex<HashMap<Uuid, Value>>>,
@@ -52,6 +67,10 @@ async fn read_node(State(g): State<Graph>, Path((_, id)): Path<(Uuid, Uuid)>) ->
     found(g.nodes.lock().unwrap().get(&id))
 }
 async fn read_context(State(g): State<Graph>, Path((_, id)): Path<(Uuid, Uuid)>) -> Response {
+    if g.stall_context.load(Ordering::SeqCst) {
+        g.context_started.notify_one();
+        return std::future::pending().await;
+    }
     found(g.contexts.lock().unwrap().get(&id))
 }
 async fn read_readiness(State(g): State<Graph>, Path((_, id)): Path<(Uuid, Uuid)>) -> Response {
@@ -60,17 +79,31 @@ async fn read_readiness(State(g): State<Graph>, Path((_, id)): Path<(Uuid, Uuid)
 async fn read_tree(State(g): State<Graph>, Path((_, id)): Path<(Uuid, Uuid)>) -> Response {
     found(g.trees.lock().unwrap().get(&id))
 }
-async fn list_nodes(State(g): State<Graph>) -> Response {
+async fn list_nodes(State(g): State<Graph>, Query(q): Query<HashMap<String, String>>) -> Response {
     let mut items: Vec<Value> = g.nodes.lock().unwrap().values().cloned().collect();
     items.sort_by_key(|n| n["id"].as_str().unwrap().to_owned());
-    reply(200, &json!({"items":items,"next_cursor":null}))
+    let offset = q
+        .get("cursor")
+        .map(|c| c.parse::<usize>().unwrap())
+        .unwrap_or(0);
+    let limit = q
+        .get("limit")
+        .map(|n| n.parse::<usize>().unwrap())
+        .unwrap_or(25);
+    let next = (items.len() > offset + limit).then(|| (offset + limit).to_string());
+    let items: Vec<_> = items.into_iter().skip(offset).take(limit).collect();
+    reply(200, &json!({"items":items,"next_cursor":next}))
 }
 async fn read_history(
     State(g): State<Graph>,
+    Path((_, id)): Path<(Uuid, Uuid)>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let cursor = q.get("cursor").cloned();
     g.cursors.lock().unwrap().push(cursor.clone());
+    if let Some(page) = g.histories.lock().unwrap().get(&id) {
+        return reply(200, page);
+    }
     if let Some(page) = g.history.lock().unwrap().clone() {
         return reply(200, &page);
     }
@@ -207,6 +240,13 @@ impl Drop for Fixture {
     }
 }
 fn fake_graph(graph: &Graph) -> Router {
+    graph_routes(graph).merge(
+        Router::new()
+            .route("/v1/task-list", axum::routing::post(list_states::task_list))
+            .with_state(graph.clone()),
+    )
+}
+fn graph_routes(graph: &Graph) -> Router {
     Router::new()
         .route("/v1/workspaces/{w}/nodes", get(list_nodes))
         .route("/v1/workspaces/{w}/nodes/{id}", get(read_node))
@@ -237,8 +277,12 @@ async fn graph_runtime(url: String, dir: &tempfile::TempDir) -> Runtime {
     .unwrap()
 }
 async fn setup() -> Fixture {
-    let mut f = common::profiled::fixture().await;
+    let f = common::profiled::fixture().await;
     common::profiled::insert(&f).await;
+    setup_graph(f).await
+}
+
+async fn setup_graph(mut f: common::profiled::Fixture) -> Fixture {
     let graph = Graph::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
@@ -257,6 +301,79 @@ async fn setup() -> Fixture {
         server,
         _dir: dir,
     }
+}
+
+#[tokio::test]
+async fn swarm_remains_available_while_graph_titles_stall_and_recovers() {
+    let f = setup().await;
+    let pool = f.f.db.pool().await;
+    let (node, boot) = (f.f.node.node_id, f.f.node.boot_id);
+    let now = common::profiled::NOW;
+    super::dashboard_swarm::mark_seen(&pool, node, now).await;
+    super::dashboard_swarm::journal(&pool, node, boot, now).await;
+    let task_id = f.held();
+    f.put_context(
+        task_id,
+        alone(&task(task_id, f.w(), "Recovered title", "active")),
+    );
+    f.graph.stall_context.store(true, Ordering::SeqCst);
+    let app = aq_server::build_admin_router(f.f.state.clone());
+    let subscriber = tracing_subscriber::fmt()
+        .with_test_writer()
+        .with_env_filter("aq_server::swarm_read=debug")
+        .finish();
+    let _trace = tracing::subscriber::set_default(subscriber);
+    let read = |path| {
+        let app = app.clone();
+        async move {
+            let start = Instant::now();
+            let response = app
+                .oneshot(
+                    Request::get(path)
+                        .header("x-aq-dev-email", "owner@localhost")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            eprintln!(
+                "{path} HTTP {} {}ms",
+                status.as_u16(),
+                start.elapsed().as_millis()
+            );
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+    };
+    let allocations = async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            f.graph.context_started.notified(),
+        )
+        .await
+        .expect("Graph title request started");
+        read("/api/v1/swarm/allocations").await
+    };
+    let (slow, allocation) = tokio::join!(read("/api/v1/swarm"), allocations);
+    let evidence = &allocation["data"]["machines"][0]["nodes"][0];
+    assert_eq!(evidence["boot_id"], json!(boot));
+    assert_eq!(evidence["allocation"]["compute_claims"], 1);
+    let title = |body: &Value| {
+        body["data"]["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|m| m["nodes"].as_array().unwrap())
+            .flat_map(|n| n["agents"].as_array().unwrap())
+            .find(|a| a["task"]["id"] == json!(task_id))
+            .unwrap()["task"]["title"]
+            .clone()
+    };
+    assert_eq!(title(&slow), task_id.to_string());
+    f.graph.stall_context.store(false, Ordering::SeqCst);
+    assert_eq!(title(&read("/api/v1/swarm").await), "Recovered title");
 }
 impl Fixture {
     fn w(&self) -> Uuid {
@@ -430,7 +547,9 @@ async fn a_truncated_context_settles_blockers_from_graphs_aggregate() {
         task(many, w, "Many", "active"),
         task(waiting, w, "Waiting", "active"),
     );
-    let (context, aggregate) = many_blockers(&many_node, 120, 62, None);
+    let (mut context, aggregate) = many_blockers(&many_node, 120, 62, None);
+    // The first prerequisite completed between Context and readiness reads.
+    context["nodes"][0]["task_state"] = json!("active");
     x.put_context(many, context);
     x.put_readiness(many, aggregate);
     let open = task(Uuid::new_v4(), w, "Last one", "active");
@@ -729,6 +848,13 @@ async fn work_execution_shows_node_and_last_event_time() {
             .unwrap();
     let silent = x.get(&format!("/tasks/{held}/work")).await;
     assert_eq!(silent["execution"]["node_id"], json!(node));
+    // Task b5e1c7a3: the generation `result.delivery.ancestry` and
+    // `result.delivery.merged` name for this attempt's result.
+    let generation = x.f.profiled.offer.binding.assignment_generation;
+    assert_eq!(
+        silent["execution"]["assignment_generation"],
+        json!(generation)
+    );
     assert_eq!(silent["execution"]["last_event_at_ms"], Value::Null);
     sqlx::query("INSERT INTO observation_nodes(node_id,event_count,retained_bytes) VALUES($1,2,0)")
         .bind(node)
@@ -766,6 +892,10 @@ async fn task_pages_carry_attached_executions() {
     let executions = page["executions"].as_array().unwrap();
     assert_eq!(executions.len(), 1);
     assert_eq!(executions[0]["task_id"], json!(held));
+    assert_eq!(
+        executions[0]["assignment_generation"],
+        json!(x.f.profiled.offer.binding.assignment_generation)
+    );
 }
 
 #[tokio::test]
@@ -779,6 +909,10 @@ async fn history_pages_graph_entries_and_attempts_with_bound_cursor() {
     assert_eq!(h["items"][0]["sequence"], "2");
     assert_eq!(h["attempts"].as_array().unwrap().len(), 1);
     assert_eq!(h["attempts"][0]["holds_task"], true);
+    // Task e3a91f5c: every attempt names what started it.
+    let started = &h["attempts"][0]["started_by"];
+    assert!(started["mechanism"].is_string(), "{h}");
+    assert!(started.get("predecessor_attempt_id").is_some(), "{h}");
     let cursor = h["next_cursor"].as_str().unwrap();
     assert_ne!(cursor, "upstream-page-2");
     let next = x
@@ -851,7 +985,7 @@ async fn summary_counts_descendant_completion_and_marks_truncation() {
 
 #[tokio::test]
 async fn work_reports_a_stopped_holding_attempt_as_held_with_its_reason() {
-    // QA P1-01: the MS1 cancel drill's attempt was cancelled and stopped, but
+    // QA P1-01: the AQ cancel drill's attempt was cancelled and stopped, but
     // keeps the task claim; readiness said `running`.
     let x = setup().await;
     let held = x.held();
@@ -980,6 +1114,49 @@ fn work_and_history_examples_match_the_schema() {
     assert!(aq_agent_api::check(&schema, &schema, &work), "{work}");
 }
 
+#[test]
+fn work_schema_accepts_milestone_capture_policy() {
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../../protocol/human-graph/v1/schema.json"
+    ))
+    .unwrap();
+    let mut work: Value = serde_json::from_str(include_str!(
+        "../../../../protocol/human-graph/v1/examples/work.json"
+    ))
+    .unwrap();
+    // The endpoint emits these fields even on ordinary tasks.
+    work["data"]["milestone"] = json!(false);
+    work["data"]["capture_policy"] = Value::Null;
+    assert!(aq_agent_api::check(&schema, &schema, &work), "{work}");
+    work["data"]["milestone"] = json!(true);
+    work["data"]["capture_policy"] = json!({"revision":"1","requirements":[]});
+    assert!(aq_agent_api::check(&schema, &schema, &work), "{work}");
+    let feedback: Value = serde_json::from_str(include_str!(
+        "../../../../protocol/results-feedback/v1/schema.json"
+    ))
+    .unwrap();
+    // Reuse the result policy contract, including its nested closed objects.
+    for name in ["CapturePolicy", "CaptureRequirement", "Viewport"] {
+        assert_eq!(schema["$defs"][name], feedback["$defs"][name]);
+    }
+    for kind in ["image", "video"] {
+        work["data"]["capture_policy"]["requirements"] = json!([{
+            "id":"capture-1", "policy_revision":"1", "kind":kind,
+            "scenario":"Show checkout", "steps":[],
+            "viewport":{"width_css":1280,"height_css":720,"dpr_milli":1000},
+            "environment":"milestone:capture-1", "count":1,"required":true,
+            "applicability":"always","gate_binding":"delivery_playbook"
+        }]);
+        assert!(aq_agent_api::check(&schema, &schema, &work), "{work}");
+    }
+    let valid = work.clone();
+    work["data"]["capture_policy"]["requirements"][0]["count"] = json!("1");
+    assert!(!aq_agent_api::check(&schema, &schema, &work));
+    work = valid;
+    work["data"]["capture_policy"]["requirements"][0]["unexpected"] = json!(true);
+    assert!(!aq_agent_api::check(&schema, &schema, &work));
+}
+
 async fn set_routing(pool: &sqlx::PgPool, enabled: bool) {
     sqlx::query("UPDATE routing_state SET enabled=$1 WHERE singleton")
         .bind(enabled)
@@ -1026,9 +1203,11 @@ async fn work_read_reports_waiting_then_routed() {
         json!({"state":"routed","since_ms":1790000000000_i64,"route":{"class":"standard-high",
             "harnesses":["codex"],"providers":["openai"],"prefer":[],"lane":"backend",
             "prefer_providers":["openai"],"prefer_harnesses":["codex"],
+            "sequence":1,"required_harnesses":["codex"],"required_providers":["openai"],
             "provider_intent":"any","source":"owner","policy_digest":null}})
     );
     swarm_ceiling_holds_a_routed_task_until_it_expires(&x, id).await;
+    no_capable_node_is_reported_instead_of_a_slot_wait(&x, id).await;
 }
 
 /// Records an owner route for `node` and serves the node with it.
@@ -1076,6 +1255,37 @@ async fn swarm_ceiling_holds_a_routed_task_until_it_expires(x: &Fixture, id: Uui
     assert_eq!(x.work(id).await["readiness"]["state"], "ready");
 }
 
+/// No node in this fixture advertises the routed harness: readiness names it,
+/// and the swarm counts do not show the task as waiting for a slot.
+async fn no_capable_node_is_reported_instead_of_a_slot_wait(x: &Fixture, id: Uuid) {
+    use aq_swarm_settings::admission;
+    let pool = x.pool().await;
+    let mut conn = pool.acquire().await.unwrap();
+    let required = vec!["codex".to_string()];
+    let missing = admission::unadvertised(&mut conn, &required, 1)
+        .await
+        .unwrap()
+        .expect("no node advertises codex");
+    assert_eq!(missing, required);
+    let reason = admission::harness_unavailable_reason(&missing);
+    sqlx::query("INSERT INTO swarm_waiting(task_id,provider,intelligence_class,reason,observed_at_ms,expires_at_ms) VALUES($1,'openai','standard-high',$2,0,$3) ON CONFLICT(task_id) DO UPDATE SET reason=EXCLUDED.reason,expires_at_ms=EXCLUDED.expires_at_ms")
+        .bind(id).bind(reason).bind(i64::MAX).execute(&pool).await.unwrap();
+    let queued = x.work(id).await;
+    assert_eq!(queued["readiness"]["state"], "waiting");
+    let shown = &queued["readiness"]["reasons"][0];
+    assert_eq!(shown["code"], admission::HARNESS_UNAVAILABLE);
+    assert_eq!(shown["harnesses"], json!(["codex"]));
+    assert!(shown["message"].as_str().unwrap().contains("codex harness"));
+    let counts = admission::counts_at(&mut conn, 0).await.unwrap();
+    let cell =
+        |c: &&admission::Count| c.provider == "openai" && c.intelligence_class == "standard-high";
+    assert!(
+        counts.iter().filter(cell).all(|c| c.waiting == 0),
+        "{counts:?}"
+    );
+    admission::clear_waiting(&mut conn, id).await.unwrap();
+}
+
 #[tokio::test]
 async fn routes_history_lists_reasons_newest_first() {
     let x = setup().await;
@@ -1108,6 +1318,8 @@ async fn routes_history_lists_reasons_newest_first() {
     effective["provider_intent"] = json!("any");
     effective["prefer_providers"] = json!([]);
     effective["prefer_harnesses"] = json!(["codex"]);
+    effective["required_harnesses"] = json!([]);
+    effective["required_providers"] = json!([]);
     assert_eq!(
         body,
         json!({"items":[{"sequence":2,"at_ms":2000,"route":null},

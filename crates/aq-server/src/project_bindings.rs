@@ -1,8 +1,14 @@
 //! Revisioned central project policy. Graph tasks and Git bindings remain external.
 pub use aq_project_policy as domain;
+mod branch;
+#[cfg(feature = "project_environments")]
+mod desktop_pg;
 mod external;
+pub(crate) mod settings;
 
+pub(crate) mod delete;
 pub(crate) mod pause;
+pub(crate) mod submodules;
 pub(crate) mod workspace;
 use crate::{AppState, authz::RequireOwner, error::AppError};
 use axum::{
@@ -43,12 +49,27 @@ struct Page {
     limit: Option<u32>,
 }
 pub fn admin_routes() -> Router<AppState> {
-    let routes = Router::new().merge(workspace::owner_routes());
+    let routes = Router::new()
+        .merge(workspace::owner_routes())
+        .merge(submodules::owner_routes());
+    #[cfg(feature = "project_environments")]
+    let routes = routes.merge(desktop_pg::routes());
 
-    let routes = routes.merge(pause::routes());
+    let routes = routes
+        .merge(pause::routes())
+        .merge(delete::routes())
+        .merge(branch::routes());
+    #[cfg(feature = "research_loops")]
+    let routes = routes
+        .merge(crate::profiled_execution::project_execution::admin_routes())
+        .merge(crate::research::admin_routes());
     routes
         .route("/api/projects", get(list))
         .route("/api/projects/{id}", get(inspect).post(put))
+        .route(
+            "/api/projects/{id}/admission-capacity",
+            get(admission_capacity),
+        )
         .route("/api/projects/{id}/revisions/{revision}", get(history))
         .route("/api/projects/{id}/disable", post(disable))
         .route("/api/projects/{id}/eligibility", post(eligibility))
@@ -70,12 +91,45 @@ pub(crate) async fn current(state: &AppState, id: Uuid) -> Result<ProjectRecord>
     let row=sqlx::query("SELECT revision,binding,validated_at_ms,binding_observation FROM project_execution_bindings WHERE project_id=$1").bind(id).fetch_optional(&state.store.pool).await.map_err(db)?.ok_or_else(||AppError::NotFound("project not found".into()))?;
     record(row)
 }
+pub(crate) async fn current_locked(
+    connection: &mut sqlx::PgConnection,
+    id: Uuid,
+) -> Result<ProjectRecord> {
+    let row = sqlx::query(
+        "SELECT revision,binding,validated_at_ms,binding_observation
+         FROM project_execution_bindings WHERE project_id=$1 FOR SHARE",
+    )
+    .bind(id)
+    .fetch_optional(connection)
+    .await
+    .map_err(db)?
+    .ok_or_else(|| AppError::NotFound("project not found".into()))?;
+    record(row)
+}
 async fn inspect(
     State(state): State<AppState>,
     RequireOwner(_): RequireOwner,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ProjectRecord>> {
     Ok(Json(current(&state, id).await?))
+}
+async fn admission_capacity(
+    State(state): State<AppState>,
+    RequireOwner(_): RequireOwner,
+    Path(id): Path<Uuid>,
+) -> Result<Json<aq_dashboard_contract::AdmissionCapacity>> {
+    let _project = current(&state, id).await?;
+    let mut tx = state.store.pool.begin().await.map_err(db)?;
+    sqlx::query("SET LOCAL statement_timeout='500ms'")
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    let capacity =
+        aq_swarm::admission::read(&mut tx, &[id], (state.clock)().timestamp_millis(), true)
+            .await
+            .map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    Ok(Json(capacity.into_iter().next().ok_or(AppError::Internal)?))
 }
 async fn history(
     State(state): State<AppState>,
@@ -107,7 +161,8 @@ async fn list(
     if !(1..=100).contains(&limit) || page.after.is_some_and(|id| id.is_nil()) {
         return Err(bad("invalid project page"));
     }
-    let rows=sqlx::query("SELECT project_id,revision,binding,validated_at_ms,binding_observation FROM project_execution_bindings WHERE ($1::uuid IS NULL OR project_id>$1) ORDER BY project_id LIMIT $2").bind(page.after).bind(limit as i64+1).fetch_all(&state.store.pool).await.map_err(db)?;
+    // A deleted project is not listed; `inspect` and `history` still read it by id.
+    let rows=sqlx::query(&format!("SELECT project_id,revision,binding,validated_at_ms,binding_observation FROM project_execution_bindings b WHERE ($1::uuid IS NULL OR project_id>$1) AND {} ORDER BY project_id LIMIT $2",delete::NOT_DELETED)).bind(page.after).bind(limit as i64+1).fetch_all(&state.store.pool).await.map_err(db)?;
     let more = rows.len() > limit as usize;
     let items: Vec<_> = rows
         .into_iter()
@@ -119,34 +174,36 @@ async fn list(
     } else {
         None
     };
-    let execution: std::collections::BTreeMap<_, _> = items
-        .iter()
-        .filter_map(|r| {
-            state
-                .config
-                .profiled_execution
-                .as_ref()?
-                .projects
-                .iter()
-                .find(|p| p.project_id == r.binding.project_id)
-                .map(|p| (r.binding.project_id, p.enabled))
-        })
-        .collect();
+    let execution: std::collections::BTreeMap<_, _> =
+        crate::profiled_execution::config::effective::projects(&state, &state.store.pool)
+            .await
+            .map_err(db)?
+            .into_iter()
+            .filter(|p| items.iter().any(|r| r.binding.project_id == p.project_id))
+            .map(|p| (p.project_id, p.enabled))
+            .collect();
     Ok(Json(
         json!({"items":items,"next_cursor":next,"execution":execution}),
     ))
 }
 
-async fn existing_receipt(
-    state: &AppState,
+async fn existing_receipt<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
     actor: Uuid,
     operation: Uuid,
     digest: &str,
 ) -> Result<Option<Value>> {
-    let row=sqlx::query("SELECT payload_digest,response FROM project_execution_operations WHERE actor_id=$1 AND operation_id=$2").bind(actor).bind(operation).fetch_optional(&state.store.pool).await.map_err(db)?;
-    row.map(|r| {
-        if r.get::<String, _>("payload_digest") == digest {
-            Ok(r.get("response"))
+    let row: Option<(String, Value)> = sqlx::query_as(
+        "SELECT payload_digest,response FROM project_execution_operations WHERE actor_id=$1 AND operation_id=$2",
+    )
+    .bind(actor)
+    .bind(operation)
+    .fetch_optional(executor)
+    .await
+    .map_err(db)?;
+    row.map(|(saved_digest, response)| {
+        if saved_digest == digest {
+            Ok(response)
         } else {
             Err(conflict("operation ID reused with changed content"))
         }
@@ -195,42 +252,16 @@ async fn put_request(
     }
     let digest = aq_profiles::digest(&json!({"kind":"put","project_id":id,"request":request}))
         .map_err(|_| bad("invalid project mutation"))?;
-    if let Some(receipt) = existing_receipt(&state, actor_id, request.operation_id, &digest).await?
+    if let Some(receipt) =
+        existing_receipt(&state.store.pool, actor_id, request.operation_id, &digest).await?
     {
         install_profiled_policies_after_commit(&state).await;
         return Ok(receipt);
     }
-    request
-        .binding
-        .validate(&state.config.projects)
-        .map_err(|_| bad("invalid project execution policy"))?;
-    let mut nodes = request.binding.allowed_node_ids.clone();
-    for group in &request.binding.allowed_worker_groups {
-        nodes.extend(&state.config.projects.worker_groups[group]);
-    }
-    nodes.sort();
-    nodes.dedup();
-    let count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM nodes WHERE id=ANY($1) AND revoked_at IS NULL")
-            .bind(&nodes)
-            .fetch_one(&state.store.pool)
-            .await
-            .map_err(db)?;
-    if count != nodes.len() as i64 {
-        return Err(conflict(ABSENT_WORKER));
-    }
-    let observation = external::observe(&state, &request.binding).await;
-    if observation.repository != ExternalStatus::Verified
-        || observation.graph != ExternalStatus::Verified
-    {
-        return Err(conflict(&format!(
-            "project external binding refused: repository={:?}, graph={:?}",
-            observation.repository, observation.graph
-        )));
-    }
-    if (state.clock)().timestamp_millis().max(1) as u64 >= observation.expires_at_ms {
-        return Err(conflict("external validation expired before commit"));
-    }
+    let observation = {
+        let mut conn = state.store.pool.acquire().await.map_err(db)?;
+        prepare_binding(&state, &mut conn, &request.binding).await?
+    };
     let response = mutate(
         &state,
         actor_id,
@@ -245,6 +276,44 @@ async fn put_request(
     install_profiled_policies_after_commit(&state).await;
     Ok(response)
 }
+async fn prepare_binding(
+    state: &AppState,
+    conn: &mut sqlx::PgConnection,
+    binding: &ProjectBinding,
+) -> Result<BindingObservation> {
+    binding
+        .validate(&state.config.projects)
+        .map_err(|_| bad("invalid project execution policy"))?;
+    let mut nodes = binding.allowed_node_ids.clone();
+    for group in &binding.allowed_worker_groups {
+        nodes.extend(&state.config.projects.worker_groups[group]);
+    }
+    nodes.sort();
+    nodes.dedup();
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM nodes WHERE id=ANY($1) AND revoked_at IS NULL")
+            .bind(&nodes)
+            .fetch_one(conn)
+            .await
+            .map_err(db)?;
+    if count != nodes.len() as i64 {
+        return Err(conflict(ABSENT_WORKER));
+    }
+    let observation = external::observe(state, binding).await;
+    if observation.repository != ExternalStatus::Verified
+        || observation.graph != ExternalStatus::Verified
+    {
+        return Err(conflict(&format!(
+            "project external binding refused: repository={:?}, graph={:?}",
+            observation.repository, observation.graph
+        )));
+    }
+    if (state.clock)().timestamp_millis().max(1) as u64 >= observation.expires_at_ms {
+        return Err(conflict("external validation expired before commit"));
+    }
+    Ok(observation)
+}
+
 async fn disable(
     State(state): State<AppState>,
     RequireOwner(actor): RequireOwner,
@@ -260,7 +329,8 @@ async fn disable(
     }
     let digest = aq_profiles::digest(&json!({"kind":"disable","project_id":id,"request":request}))
         .map_err(|_| bad("invalid project mutation"))?;
-    if let Some(receipt) = existing_receipt(&state, actor.id, request.operation_id, &digest).await?
+    if let Some(receipt) =
+        existing_receipt(&state.store.pool, actor.id, request.operation_id, &digest).await?
     {
         install_profiled_policies_after_commit(&state).await;
         return Ok(Json(receipt));
@@ -303,15 +373,42 @@ async fn mutate(
     disable: bool,
 ) -> Result<Value> {
     let mut tx = state.store.pool.begin().await.map_err(db)?;
+    lock_binding(&mut tx).await?;
+    let response = mutate_locked(
+        state, &mut tx, actor, id, op, expected, digest, new, disable,
+    )
+    .await?;
+    tx.commit().await.map_err(db)?;
+    Ok(response)
+}
+
+async fn lock_binding(tx: &mut sqlx::PgConnection) -> Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('aq-project-binding-write-v1',0))")
-        .execute(&mut *tx)
+        .execute(tx)
         .await
         .map_err(db)?;
-    if let Some(row)=sqlx::query("SELECT payload_digest,response FROM project_execution_operations WHERE actor_id=$1 AND operation_id=$2").bind(actor).bind(op).fetch_optional(&mut *tx).await.map_err(db)? {
-        if row.get::<String,_>("payload_digest")!=digest{return Err(conflict("operation ID reused with changed content"));}
-        return Ok(row.get("response"));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn mutate_locked(
+    state: &AppState,
+    tx: &mut sqlx::PgConnection,
+    actor: Uuid,
+    id: Uuid,
+    op: Uuid,
+    expected: u64,
+    digest: &str,
+    new: Option<(ProjectBinding, BindingObservation)>,
+    disable: bool,
+) -> Result<Value> {
+    if let Some(response) = existing_receipt(&mut *tx, actor, op, digest).await? {
+        return Ok(response);
     }
-    let old=sqlx::query("SELECT revision,binding,validated_at_ms,binding_observation FROM project_execution_bindings WHERE project_id=$1 FOR UPDATE").bind(id).fetch_optional(&mut *tx).await.map_err(db)?;
+    let old=sqlx::query(&format!("SELECT revision,binding,validated_at_ms,binding_observation,NOT ({}) AS deleted FROM project_execution_bindings b WHERE project_id=$1 FOR UPDATE",delete::NOT_DELETED)).bind(id).fetch_optional(&mut *tx).await.map_err(db)?;
+    if old.as_ref().is_some_and(|r| r.get::<bool, _>("deleted")) {
+        return Err(conflict(delete::DELETED));
+    }
     if old
         .as_ref()
         .map_or(0, |r| r.get::<i64, _>("revision") as u64)
@@ -321,12 +418,20 @@ async fn mutate(
     }
     let fresh_observation = new.as_ref().map(|(_, o)| o.clone());
     let binding = if let Some((binding, _)) = new {
+        #[cfg(feature = "project_environments")]
+        desktop_pg::check_binding_change(
+            tx,
+            &state.config.projects,
+            old.as_ref().map(|row| row.get("binding")).as_ref(),
+            &binding,
+        )
+        .await?;
         // Spec 0014 §5.4: the defaults and the role notes name documents of
         // the active role snapshot. The lock is held to commit, so a delete
         // of one of them waits and then sees this binding.
         let (role, level) = (&binding.default_role, &binding.default_intelligence);
         if crate::role_settings::tables(state) {
-            aq_role_settings::check_binding(&mut tx, role, level, &binding.role_notes)
+            aq_role_settings::check_binding(tx, role, level, &binding.role_notes)
                 .await
                 .map_err(crate::role_settings::error)?;
         }
@@ -388,7 +493,6 @@ async fn mutate(
             "external validation expired before project commit",
         ));
     }
-    tx.commit().await.map_err(db)?;
     Ok(response)
 }
 /// What the bindings name in the role store; it refuses to delete these.
@@ -404,7 +508,8 @@ pub(crate) fn role_references(
     use aq_profiles::roles::Kind;
     Box::pin(async move {
         let rows: Vec<Value> = sqlx::query_scalar(
-            "SELECT binding FROM project_execution_bindings ORDER BY project_id",
+            "SELECT binding FROM project_execution_bindings b
+             WHERE to_jsonb(b)->>'deleted' IS NULL ORDER BY project_id",
         )
         .fetch_all(conn)
         .await?;
@@ -448,7 +553,7 @@ pub async fn check_eligibility(
     id: Uuid,
     request: &EligibilityRequest,
 ) -> Result<Eligibility> {
-    check_eligibility_current(state, id, request, false, false).await
+    check_eligibility_current(state, id, request, BindingRead::Admin).await
 }
 /// For an alternative justified by the scheduler's frozen workspace scope.
 pub(crate) async fn check_workspace_eligibility(
@@ -457,7 +562,15 @@ pub(crate) async fn check_workspace_eligibility(
     request: &EligibilityRequest,
     workspace_alternative: bool,
 ) -> Result<Eligibility> {
-    check_eligibility_current(state, id, request, false, workspace_alternative).await
+    check_eligibility_current(
+        state,
+        id,
+        request,
+        BindingRead::Offer {
+            workspace_alternative,
+        },
+    )
+    .await
 }
 /// Fresh current binding facts for continuing a pinned execution. This chooses
 /// no model and does not reuse an original admission observation or decision.
@@ -468,7 +581,7 @@ pub(crate) async fn check_execution_eligibility(
     id: Uuid,
     request: &EligibilityRequest,
 ) -> Result<Eligibility> {
-    check_eligibility_current(state, id, request, true, false).await
+    check_eligibility_current(state, id, request, BindingRead::Execution).await
 }
 /// A new launch names documents of the active role snapshot: the role exists
 /// and is enabled, the level exists, the execution profile is the role's and
@@ -503,13 +616,18 @@ async fn launch_reason(
         None
     })
 }
+enum BindingRead {
+    Admin,
+    Offer { workspace_alternative: bool },
+    Execution,
+}
 async fn check_eligibility_current(
     state: &AppState,
     id: Uuid,
     request: &EligibilityRequest,
-    execution_read: bool,
-    workspace_alternative: bool,
+    read: BindingRead,
 ) -> Result<Eligibility> {
+    let execution_read = matches!(read, BindingRead::Execution);
     if request.expected_project_revision == 0 || request.node_id.is_nil() {
         return Err(bad("invalid eligibility identity/revision"));
     }
@@ -526,10 +644,10 @@ async fn check_eligibility_current(
             frozen_binding: None,
         });
     }
-    let observation = if execution_read {
-        external::observe_execution(state, &record.binding).await
-    } else {
-        external::observe(state, &record.binding).await
+    let observation = match read {
+        BindingRead::Admin => external::observe(state, &record.binding).await,
+        BindingRead::Offer { .. } => external::observe_for_offer(state, &record.binding).await?,
+        BindingRead::Execution => external::observe_execution(state, &record.binding).await,
     };
     // Read local admission-sensitive revisions after external I/O.
     let latest = current(state, id).await?;
@@ -549,6 +667,12 @@ async fn check_eligibility_current(
             .reasons
             .push("project_changed_during_external_validation".into());
     }
+    let workspace_alternative = matches!(
+        read,
+        BindingRead::Offer {
+            workspace_alternative: true
+        }
+    );
     if !execution_read
         && let Some(reason) = launch_reason(state, request, workspace_alternative).await?
     {
@@ -579,6 +703,58 @@ async fn check_eligibility_current(
 async fn node_current(state: &AppState, node: Uuid) -> Result<bool> {
     sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM nodes WHERE id=$1 AND revoked_at IS NULL AND last_seen_at>=$2)").bind(node).bind((state.clock)()-chrono::Duration::seconds(state.config.workers.offline_after_secs as i64)).fetch_one(&state.store.pool).await.map_err(db)
 }
+/// Refresh the external proof for the same project and placement after slow
+/// source I/O. A different binding needs a new offer assembly from scratch.
+pub(crate) async fn refresh_source_binding(
+    state: &AppState,
+    frozen: &FrozenProjectBinding,
+) -> Result<FrozenProjectBinding> {
+    use aq_role_settings::refusals::SourceFailure;
+    let changed = AppError::SourceObservation(SourceFailure::BindingChanged);
+    let id = frozen.project.binding.project_id;
+    let observation = external::observe_for_offer(state, &frozen.project.binding).await;
+    let record = current(state, id).await.map_err(|error| match error {
+        AppError::NotFound(_) => AppError::SourceObservation(SourceFailure::BindingChanged),
+        error => error,
+    })?;
+    if record.revision != frozen.project.revision
+        || serde_json::to_value(&record.binding).map_err(|_| AppError::Internal)?
+            != serde_json::to_value(&frozen.project.binding).map_err(|_| AppError::Internal)?
+    {
+        return Err(changed);
+    }
+    let observation = observation?;
+    let now = (state.clock)().timestamp_millis().max(1) as u64;
+    if !(observation.observed_at_ms..observation.expires_at_ms).contains(&now) {
+        return Err(AppError::SourceObservation(SourceFailure::BindingExpired));
+    }
+    let result = decide(
+        &record,
+        &offer_request(frozen),
+        &state.config.projects,
+        EligibilityEvidence::new(
+            &observation,
+            node_current(state, frozen.node_id).await?,
+            now,
+        ),
+    );
+    result.frozen_binding.ok_or(AppError::SourceObservation(
+        SourceFailure::BindingUnverified,
+    ))
+}
+
+fn offer_request(frozen: &FrozenProjectBinding) -> EligibilityRequest {
+    EligibilityRequest {
+        expected_project_revision: frozen.project.revision,
+        node_id: frozen.node_id,
+        environment: frozen.environment.clone(),
+        role: frozen.role.clone(),
+        intelligence_profile: frozen.intelligence_profile.clone(),
+        execution_profile: frozen.execution_profile.clone(),
+        snapshot_digest: frozen.snapshot_digest.clone(),
+    }
+}
+
 /// Final local fence for a future real profiled-offer transaction. This must run
 /// INSIDE the same transaction as offer insertion, with these locks retained.
 /// The caller still owns current authority/budgets and must check time again at
@@ -596,15 +772,7 @@ pub(crate) async fn fence_for_offer(
         .ok_or_else(|| conflict("node_not_eligible"))?;
     let row=sqlx::query("SELECT revision,binding,validated_at_ms,binding_observation FROM project_execution_bindings WHERE project_id=$1 FOR SHARE").bind(frozen.project.binding.project_id).fetch_optional(&mut **tx).await.map_err(db)?.ok_or_else(||conflict("project_absent"))?;
     let record = record(row)?;
-    let request = EligibilityRequest {
-        expected_project_revision: frozen.project.revision,
-        node_id: frozen.node_id,
-        environment: frozen.environment.clone(),
-        role: frozen.role.clone(),
-        intelligence_profile: frozen.intelligence_profile.clone(),
-        execution_profile: frozen.execution_profile.clone(),
-        snapshot_digest: frozen.snapshot_digest.clone(),
-    };
+    let request = offer_request(frozen);
     let now = (state.clock)();
     let live = node
         .get::<Option<chrono::DateTime<chrono::Utc>>, _>("revoked_at")

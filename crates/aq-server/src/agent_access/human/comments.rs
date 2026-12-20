@@ -46,6 +46,7 @@ pub(super) async fn read(
         kind,
         limit,
         q: None,
+        label: None,
     };
     let before = match q.cursor {
         Some(t) => Some(

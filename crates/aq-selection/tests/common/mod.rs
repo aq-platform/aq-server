@@ -5,7 +5,7 @@
 //! An execution profile names one credential profile per harness (spec 0014
 //! §5.3), so the two candidates run on different harnesses: `primary`
 //! (fixture-a) on `codex` with `account-a`, `fallback` (fixture-b) on
-//! `opencode` with `account-b`.
+//! `gemini` with `account-b`.
 use aq_profiles::roles::{Candidate, Confinement, Execution, Intelligence, Launch, Limits, Role};
 use aq_profiles::*;
 use aq_selection::*;
@@ -89,6 +89,9 @@ pub fn select(fx: &Fx, input: &SelectionInputs) -> aq_selection::Result<Selectio
 }
 pub fn installed(harness: &str) -> InstalledHarness {
     InstalledHarness {
+        bundle: None,
+        template_harness_qualifications: Default::default(),
+        ollama_models: Vec::new(),
         harness: harness.into(),
         cli_version: "fixture-1".into(),
         adapter: artifact(&format!("{harness}-adapter")),
@@ -132,18 +135,21 @@ fn profiles() -> Fx {
             id: "standard-high".into(),
             name: "Standard, high".into(),
             description: "Ordinary work.".into(),
+            automatic_routing: true,
             candidates: vec![
                 Candidate {
+                    routing: None,
                     provider: "fixture-a".into(),
                     model: "model-a".into(),
                     reasoning: "high".into(),
                     harnesses: vec!["codex".into()],
                 },
                 Candidate {
+                    routing: None,
                     provider: "fixture-b".into(),
                     model: "model-b".into(),
                     reasoning: "default".into(),
-                    harnesses: vec!["opencode".into()],
+                    harnesses: vec!["gemini".into()],
                 },
             ],
             selection: Default::default(),
@@ -152,10 +158,10 @@ fn profiles() -> Fx {
             id: "sandbox".into(),
             name: "Sandbox".into(),
             description: "The fixture node.".into(),
-            harnesses: vec!["codex".into(), "opencode".into()],
+            harnesses: vec!["codex".into(), "gemini".into()],
             environment: serde_json::from_value(serde_json::json!(ENVIRONMENT)).unwrap(),
             confinement: Confinement::Native,
-            credentials: [("codex", "account-a"), ("opencode", "account-b")]
+            credentials: [("codex", "account-a"), ("gemini", "account-b")]
                 .into_iter()
                 .map(|(harness, profile)| (harness.into(), profile.into()))
                 .collect(),
@@ -166,6 +172,7 @@ fn profiles() -> Fx {
                 process_limit: 8,
                 startup_context_bytes: 8192,
                 max_output_tokens: 128,
+                worker_absence_ms: 0,
             },
         },
         policy: policy(),
@@ -176,6 +183,7 @@ fn credentials() -> Vec<AuthorizedCredential> {
     [("a", "fixture-a"), ("b", "fixture-b")]
         .iter()
         .map(|(suffix, provider)| AuthorizedCredential {
+            kind: Default::default(),
             profile: artifact(&format!("account-{suffix}")),
             provider: (*provider).into(),
             account_reference: format!("billing-{suffix}"),
@@ -200,7 +208,7 @@ fn installation(
         revision: 1,
         observed_at_ms: 1000,
         expires_at_ms: 20000,
-        harnesses: vec![installed("codex"), installed("opencode")],
+        harnesses: vec![installed("codex"), installed("gemini")],
         credential_bindings: credentials
             .iter()
             .map(|c| CredentialBinding {
@@ -239,6 +247,7 @@ fn observations(credentials: &[AuthorizedCredential]) -> Vec<AvailabilityObserva
             received_at_ms: 1000,
             expires_at_ms: 10000,
             cooldown_until_ms: 0,
+            antigravity_quota: None,
         })
         .collect()
 }
@@ -309,7 +318,7 @@ pub fn fixture() -> (Fx, SelectionInputs) {
         now_ms: 2000,
         placement: None,
         route: None,
-        launches: vec![prepared("codex"), prepared("opencode")],
+        launches: vec![prepared("codex"), prepared("gemini")],
     };
     (fx, input)
 }

@@ -39,6 +39,7 @@ impl SwarmInput {
                 .unwrap_or_default(),
             agent_channel: ReportedState::Unreported,
             last_seen_at: n.last_seen_at.clone(),
+            allocation: None,
             slots: n.slots.clone(),
             holding: node_holds(n, extra, service, &self.history),
             agents,
@@ -73,5 +74,15 @@ fn node_holds(
         .iter()
         .filter(|h| h.scope == aq_history_caps::Scope::Node(n.node.id))
         .map(history_reason);
-    codes.into_iter().map(hold).chain(node_history).collect()
+    let describe = |code| match (code, &n.sandbox_admission) {
+        (HoldCode::SandboxAdmissionDeferred, Some(d)) => {
+            sandbox_hold(&d.code, d.available_bytes, d.required_bytes)
+        }
+        _ => hold(code),
+    };
+    codes
+        .into_iter()
+        .map(describe)
+        .chain(node_history)
+        .collect()
 }

@@ -1,5 +1,6 @@
 //! Host-owned calendar occurrences and domain-event collection.
 use super::{domain::*, review_domain::CatalogProfile, service::*};
+use crate::platform_diagnostics::{DISPATCH_TARGET, DISPATCH_TICK_TARGET};
 use aq_playbook_host::model::{ContractRef, EventEnvelope};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
@@ -92,13 +93,14 @@ impl Service {
         let mut tx = self.tx().await?;
         let ns = self.namespace_locked(&mut tx).await?;
         self.runtime(&ns, owner)?;
-        let (Some(artifact), _) = self.routing_artifact(&mut tx).await? else {
+        let (artifact, _) = self.routing_artifact(&mut tx).await?;
+        if !cfg!(feature = "scoped_playbooks") && artifact.is_none() {
             return Ok(0);
-        };
+        }
         let rows = route_store::candidates(
             &mut tx,
             &self.namespace,
-            self.installation_routing,
+            self.installation_routing || cfg!(feature = "scoped_playbooks"),
             now,
             limit,
         )
@@ -120,6 +122,15 @@ impl Service {
         let contract = self.registry().events["aq.work.route_needed"].clone();
         let mut count = 0;
         for row in rows {
+            let project = row.project.unwrap_or(self.namespace.project_id);
+            let artifact = if cfg!(feature = "scoped_playbooks") {
+                self.routing_artifact_for(&mut tx, project).await?.0
+            } else {
+                artifact.clone()
+            };
+            let Some(artifact) = artifact else {
+                continue;
+            };
             // Raise waiting tasks once per version before deciding whether to ask again.
             if let Some(at) = row.escalation(now) {
                 self.routing_failure(aq_playbook_domain::route_effect::RoutingFailure {
@@ -150,11 +161,65 @@ impl Service {
         Ok(count)
     }
     /// Announce an unsettled result or a publication whose lease is usable again.
+    /// One result whose check fails, whose Graph task cannot be read or whose
+    /// event cannot be built does not stop the others: it is marked as looked
+    /// at, so it goes behind them, and the pass reports the failure after
+    /// committing the rest. A result looked at and not announced (its Graph
+    /// task is gone or no longer active) goes behind the others too; otherwise
+    /// enough of them would hold the head of the line in every pass. Each pass
+    /// logs a tick, each announcement (a claim) and each failure under
+    /// [`DISPATCH_TARGET`], kept for `platform.diagnostics`.
     pub async fn collect_result_ready(&self, owner: &RuntimeOwner, limit: u32) -> Result<usize> {
-        use aq_playbook_domain::delivery_store as store;
         let (Some(host), true) = (self.host.as_deref(), self.profile.is_delivery()) else {
             return Ok(0);
         };
+        if let Err(error) = self.collect_delivery_repairs(owner).await {
+            tracing::warn!(target: DISPATCH_TARGET, %error, "delivery repair pass deferred");
+        }
+        let pass = self.announce_results(host, owner, limit).await;
+        self.reconcile_held().await;
+        if let Err(error) = &pass
+            && *error != Error::Overloaded
+        {
+            tracing::warn!(target: DISPATCH_TARGET, namespace = %self.namespace.namespace_id,
+                %error, "delivery dispatch pass failed; aq.work.result_ready retried next pass");
+        }
+        pass
+    }
+    /// Source custody and recorded merges are reconciled every pass. A
+    /// delivery hold has no timer: it ends when its facts move and the
+    /// delivery document decides again (catalog 2.13.0).
+    async fn reconcile_held(&self) {
+        // Source custody has its own bounded window, preserved across restarts.
+        if let Err(error) = self
+            .settlement
+            .release_unavailable_source(self.namespace.owner_user_id)
+            .await
+        {
+            tracing::warn!(target: DISPATCH_TARGET, %error, "source custody reconciliation deferred");
+        }
+        let Ok(now) = self.now() else { return };
+        self.settle_recorded_merges(now).await;
+    }
+    /// Task a013e310: a result whose merge a still running playbook merge
+    /// recorded is settled from that merge, and the operation then closes.
+    async fn settle_recorded_merges(&self, now: i64) {
+        use aq_playbook_domain::delivery_decisions::{
+            RECORDED_MERGE_GRACE_MS, settle_recorded_merges,
+        };
+        let before = now.saturating_sub(RECORDED_MERGE_GRACE_MS);
+        match settle_recorded_merges(&*self.settlement, &self.pool, now, before).await {
+            Ok(tasks) => tasks.iter().for_each(|task| tracing::info!(target: DISPATCH_TARGET, %task, "a recorded merge settled its stuck result")),
+            Err(error) => tracing::warn!(target: DISPATCH_TARGET, %error, "recorded merges not settled"),
+        }
+    }
+    async fn announce_results(
+        &self,
+        host: &super::host_adapters::HostPorts,
+        owner: &RuntimeOwner,
+        limit: u32,
+    ) -> Result<usize> {
+        use aq_playbook_domain::delivery_store as store;
         let (limits, _) = aq_role_settings::delivery_limits(&self.pool)
             .await
             .map_err(|_| Error::Unknown)?;
@@ -164,8 +229,9 @@ impl Service {
         );
         let mut tx = self.tx().await?;
         self.runtime(&self.namespace_locked(&mut tx).await?, owner)?;
-        let project = (!self.installation_routing).then_some(self.namespace.project_id);
-        let due = store::plan(
+        let project = (!(self.installation_routing || cfg!(feature = "scoped_playbooks")))
+            .then_some(self.namespace.project_id);
+        let planned = store::plan(
             &mut tx,
             ns_key,
             (&*self.delivery, host.delivery_ops.as_ref()),
@@ -175,25 +241,82 @@ impl Service {
             &limits,
         )
         .await?;
+        let namespace = ns_key.0;
+        for failed in &planned.failed {
+            let (task, result) = failed
+                .pending
+                .map_or((None, None), |p| (Some(p.task_id), Some(p.result_id)));
+            tracing::warn!(target: DISPATCH_TARGET, %namespace, task = ?task, result = ?result,
+                error = %failed.error, "delivery dispatch could not check a result; it goes behind the others");
+        }
         let contract = self.registry().events["aq.work.result_ready"].clone();
-        let mut count = 0;
-        for d in due {
-            let Some(node) = host
-                .graph
-                .node(d.pending.workspace_id, d.pending.task_id)
-                .await?
-            else {
-                continue;
-            };
-            let Some((id, event)) = d.event(&node, ns_key, now, &contract)? else {
-                continue;
-            };
-            self.queue_occurrence(&mut tx, id, &event).await?;
-            store::sent(&mut tx, &d, now).await?;
-            count += 1;
+        let (due, waiting) = (planned.due.len(), planned.waiting);
+        // Results waiting with none due always say what they wait for: the
+        // tick line (kept for `platform.diagnostics`) names the reasons and
+        // the earliest clock wake.
+        let (wakes, next_wake_ms) = (planned.wake_summary(), planned.next_wake_ms());
+        let (mut count, mut skipped, mut failures) = (0, 0, planned.failed.len());
+        for d in planned.due {
+            let p = d.pending;
+            match self.result_event(host, &d, ns_key, now, &contract).await {
+                Ok(Some((id, event))) => {
+                    if !self.delivery.lock_announcement(&mut tx, &p).await? {
+                        store::checked(&mut tx, p.task_id, now).await?;
+                        skipped += 1;
+                        continue;
+                    }
+                    self.queue_occurrence(&mut tx, id, &event).await?;
+                    store::sent(&mut tx, &d, now, id).await?;
+                    tracing::info!(target: DISPATCH_TARGET, %namespace, task = %p.task_id,
+                        result = %p.result_id, attempt = %p.attempt_id, project = %p.project_id,
+                        event = %id, redispatch = ?d.redispatch, external_merge = ?d.external_merge,
+                        "delivery dispatch claimed a result: aq.work.result_ready queued");
+                    count += 1;
+                }
+                Ok(None) => {
+                    store::checked(&mut tx, p.task_id, now).await?;
+                    tracing::info!(target: DISPATCH_TARGET, %namespace, task = %p.task_id,
+                        result = %p.result_id, "delivery dispatch skipped a result: its Graph task is missing or not active");
+                    skipped += 1;
+                }
+                Err(error) => {
+                    store::checked(&mut tx, p.task_id, now).await?;
+                    tracing::warn!(target: DISPATCH_TARGET, %namespace, task = %p.task_id,
+                        result = %p.result_id, %error,
+                        "delivery dispatch could not announce a result; it goes behind the others");
+                    failures += 1;
+                }
+            }
         }
         tx.commit().await?;
+        tracing::debug!(target: DISPATCH_TICK_TARGET, %namespace, due, waiting, %wakes,
+            next_wake_ms = ?next_wake_ms, announced = count, skipped, failed = failures,
+            "delivery dispatch tick: aq.work.result_ready");
+        if failures > 0 {
+            return Err(Error::Unknown);
+        }
         Ok(count)
+    }
+    /// The `aq.work.result_ready` of `d`, valid against the registry; `None`
+    /// when its Graph task is gone or no longer active.
+    async fn result_event(
+        &self,
+        host: &super::host_adapters::HostPorts,
+        d: &aq_playbook_domain::delivery_store::Due,
+        ns_key: (Uuid, i64),
+        now: i64,
+        contract: &aq_playbook_host::model::EventContract,
+    ) -> Result<Option<(Uuid, EventEnvelope)>> {
+        let p = &d.pending;
+        let Some(node) = host.graph.node(p.workspace_id, p.task_id).await? else {
+            return Ok(None);
+        };
+        let Some((id, event)) = d.event(&node, ns_key, now, contract)? else {
+            return Ok(None);
+        };
+        aq_playbook_host::model::validate_event(&event, self.registry())
+            .map_err(|_| Error::Invalid)?;
+        Ok(Some((id, event)))
     }
     /// Spec 0017 §6.4: `aq.environment.base_changed` once per project whose
     /// environments were built on another base than the newest one.
@@ -206,7 +329,8 @@ impl Service {
         let (now, ns) = (self.now()?, &self.namespace);
         let mut tx = self.tx().await?;
         self.runtime(&self.namespace_locked(&mut tx).await?, owner)?;
-        let only = (!self.installation_routing).then_some(ns.project_id);
+        let only = (!(self.installation_routing || cfg!(feature = "scoped_playbooks")))
+            .then_some(ns.project_id);
         let due = environments::base_changes(&mut tx, only, limit).await?;
         let contract = self.registry().events["aq.environment.base_changed"].clone();
         for (project, base) in &due {
@@ -226,13 +350,59 @@ impl Service {
         tx.commit().await?;
         Ok(due.len())
     }
+    /// Epic research-loops: one `aq.research.round_started` for each round
+    /// a loop started since the last pass (`research.loop.start`,
+    /// `research.round.start`), for the loops of this namespace's project, or
+    /// of every project when it serves the installation.
+    #[cfg(feature = "research_loops")]
+    pub async fn collect_round_started(&self, owner: &RuntimeOwner, limit: u32) -> Result<usize> {
+        use aq_research::rounds;
+        let name = aq_playbook_host::RESEARCH_ROUND_STARTED;
+        let Some(contract) = aq_playbook_host::served_event(self.registry(), name).cloned() else {
+            return Ok(0);
+        };
+        if self.host.is_none() {
+            return Ok(0);
+        }
+        let (now, ns) = (self.now()?, &self.namespace);
+        let mut tx = self.tx().await?;
+        self.runtime(&self.namespace_locked(&mut tx).await?, owner)?;
+        let only = (!(self.installation_routing || cfg!(feature = "scoped_playbooks")))
+            .then_some(ns.project_id);
+        let due = rounds::due(&mut tx, only, limit).await?;
+        for round in &due {
+            let key = format!("{}/{}", round.loop_id, round.round);
+            let id = aq_playbook_domain::stable_id(name, ns.namespace_id, ns.generation, &key)?;
+            let event = EventEnvelope {
+                producer: "aq.host.bridge@1".into(),
+                event_id: id.to_string(),
+                contract: ContractRef {
+                    name: contract.name.clone(),
+                    fingerprint: contract.fingerprint().map_err(|_| Error::Invalid)?,
+                },
+                scope: "project".into(),
+                correlation: Default::default(),
+                subject: None,
+                revision: None,
+                causation: None,
+                occurred_at_ms: Some(now),
+                observed_at_ms: Some(now),
+                payload: round.payload(),
+            };
+            self.queue_occurrence(&mut tx, id, &event).await?;
+            let at = chrono::DateTime::from_timestamp_millis(now).ok_or(Error::Invalid)?;
+            rounds::announced(&mut tx, round.loop_id, round.round, at).await?;
+        }
+        tx.commit().await?;
+        Ok(due.len())
+    }
     async fn queue_occurrence(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         id: Uuid,
         event: &EventEnvelope,
     ) -> Result<()> {
-        aq_playbook_host::model::validate_event(event, self.registry())
+        aq_playbook_host::validate_served_event(event, self.registry())
             .map_err(|_| Error::Invalid)?;
         self.seal_outbox(
             tx,

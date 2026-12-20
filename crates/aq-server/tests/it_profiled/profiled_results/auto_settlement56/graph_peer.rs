@@ -24,6 +24,8 @@ impl GraphPeer {
             active: Mutex::new(graph["node"].clone()),
             context: Mutex::new(graph.clone()),
             cas: AtomicBool::new(false),
+            downstream: Mutex::default(),
+            ready_reads: Mutex::default(),
         });
         let mut node = graph["node"].clone();
         node["task_state"] = json!("completed");
@@ -40,11 +42,16 @@ impl GraphPeer {
         let reader = recovery.clone();
         let active = recovery.clone();
         let served = recovery.clone();
+        let relationships = recovery.clone();
+        let readiness = recovery.clone();
+        let ready_task = recovery.clone();
         let app = Router::new()
             .route(
                 "/v1/workspaces/{workspace}/nodes/{id}",
-                axum::routing::get(move || {
-                    let node = active.active.lock().unwrap().clone();
+                axum::routing::get(move |axum::extract::Path((_, id)): axum::extract::Path<(Uuid, Uuid)>| {
+                    let node = active.downstream.lock().unwrap().iter()
+                        .find(|node| node["id"] == json!(id)).cloned()
+                        .unwrap_or_else(|| active.active.lock().unwrap().clone());
                     std::future::ready(([("X-AQ-Graph-API-Version", "1")], Json(node)))
                 }),
             )
@@ -53,6 +60,52 @@ impl GraphPeer {
                 axum::routing::get(move || {
                     let context = served.context.lock().unwrap().clone();
                     std::future::ready(([("X-AQ-Graph-API-Version", "1")], Json(context)))
+                }),
+            )
+            .route(
+                "/v1/workspaces/{workspace}/nodes/{id}/relationships",
+                axum::routing::get(move |axum::extract::Path((workspace, id)): axum::extract::Path<(Uuid, Uuid)>| {
+                    let root = relationships.active.lock().unwrap()["id"].clone();
+                    let nodes = relationships.downstream.lock().unwrap();
+                    let edges: Vec<_> = nodes.iter().filter(|_| root == json!(id))
+                        .map(|node| json!({"id":node["id"],"workspace_id":workspace,"source":root,"target":node["id"],
+                            "edge_type":"blocks","source_revision":null,"target_revision":null,"version":1,
+                            "deleted":false,"created_at":"2026-11-01T00:00:00Z"}))
+                        .collect();
+                    std::future::ready(([("X-AQ-Graph-API-Version", "1")], Json(json!({
+                        "items":edges,"total":edges.len(),"next_cursor":null
+                    }))))
+                }),
+            )
+            .route(
+                "/v1/workspaces/{workspace}/nodes/{id}/readiness",
+                axum::routing::get(move |axum::extract::Path((_, id)): axum::extract::Path<(Uuid, Uuid)>| {
+                    let root = readiness.active.lock().unwrap()["id"].clone();
+                    let (total, unsatisfied) = if root == json!(id) {
+                        let blockers = aq_human_work::blockers(&readiness.context.lock().unwrap(), id).unwrap();
+                        let open = blockers.iter().filter(|b| b["satisfied"] != true)
+                            .map(|b| b["id"].clone()).collect::<Vec<_>>();
+                        (blockers.len(), open)
+                    } else {
+                        (1, if readiness.has_receipt.load(Ordering::SeqCst) { vec![] } else { vec![root] })
+                    };
+                    std::future::ready(([("X-AQ-Graph-API-Version", "1")], Json(json!({
+                        "ready":unsatisfied.is_empty(),"total_blockers":total,
+                        "satisfied_blockers":total - unsatisfied.len(),
+                        "unsatisfied_blocker_ids":unsatisfied,"unsatisfied_blockers_truncated":false
+                    }))))
+                }),
+            )
+            .route(
+                "/v1/workspaces/{workspace}/ready/{id}",
+                axum::routing::get(move |axum::extract::Path((_, id)): axum::extract::Path<(Uuid, Uuid)>| {
+                    let ready = ready_task.has_receipt.load(Ordering::SeqCst);
+                    let items: Vec<_> = ready_task.downstream.lock().unwrap().iter()
+                        .filter(|node| ready && node["id"] == json!(id)).cloned().collect();
+                    ready_task.ready_reads.lock().unwrap().push((id, !items.is_empty()));
+                    std::future::ready(([( "X-AQ-Graph-API-Version", "1")], Json(json!({
+                        "items":items,"next_cursor":null
+                    }))))
                 }),
             )
             .route(
@@ -128,7 +181,7 @@ impl GraphPeer {
 }
 
 impl GraphRecovery {
-    /// Completes the served task when the write expects its current version.
+    /// Updates the served task when the write expects its current version.
     fn compare_and_set(&self, body: &Value, committed: &Value) -> (axum::http::StatusCode, Value) {
         let mut context = self.context.lock().unwrap();
         let node = &mut context["node"];
@@ -138,11 +191,14 @@ impl GraphRecovery {
                 json!({"error":"version_conflict"}),
             );
         }
-        node["task_state"] = json!("completed");
+        node["task_state"] = body["operations"][0]["patch"]["task_state"].clone();
         node["version"] = json!(node["version"].as_u64().unwrap() + 1);
         node["content_revision"] = json!(node["content_revision"].as_u64().unwrap() + 1);
         self.has_receipt.store(true, Ordering::SeqCst);
         let reply = json!({"change_set_id":committed["change_set_id"],"results":[node.clone()]});
+        if node["task_state"] == "active" {
+            *self.active.lock().unwrap() = node.clone();
+        }
         (axum::http::StatusCode::OK, reply)
     }
 
@@ -153,5 +209,11 @@ impl GraphRecovery {
         let node = &mut context["node"];
         edit(node);
         node["version"] = json!(node["version"].as_u64().unwrap() + 1);
+    }
+
+    pub(super) fn set_task(&self, edit: impl FnOnce(&mut Value)) {
+        let mut context = self.context.lock().unwrap();
+        edit(&mut context["node"]);
+        *self.active.lock().unwrap() = context["node"].clone();
     }
 }

@@ -170,7 +170,7 @@ pub const HOST10_CAPABILITIES: [&str; 16] = HOST9_CAPABILITIES;
 /// grant may name them, so that the built-in `delivery` source (spec 0016 §8)
 /// can hold a grant for the playbook its document is authored into; whether a
 /// command is served is the business of the task that implements it.
-pub const HOST10_DELIVERY_CAPABILITIES: [&str; 11] = [
+pub const HOST10_DELIVERY_CAPABILITIES: [&str; 12] = [
     "work.complete",
     "work.return",
     "work.hold",
@@ -183,6 +183,8 @@ pub const HOST10_DELIVERY_CAPABILITIES: [&str; 11] = [
     "pull_request.close",
     // Catalog 2.10.0 (task e8fd200b).
     aq_playbook_host::RENUMBER_MIGRATIONS,
+    // Catalog 2.14.0 (P36).
+    aq_playbook_host::RERUN_CHECKS,
 ];
 /// The delivery commands a Host10 namespace serves so far (Epic 0 S8).
 pub const HOST10_DELIVERY_COMMANDS: [&str; 4] = [
@@ -192,7 +194,7 @@ pub const HOST10_DELIVERY_COMMANDS: [&str; 4] = [
     "supervisor.notify",
 ];
 /// The commands a Host10 namespace serves (see [`HOST10_CAPABILITIES`]).
-pub const HOST10_COMMANDS: [&str; 27] = [
+pub const HOST10_COMMANDS: [&str; 28] = [
     "context.read",
     "work.ensure",
     "work.change",
@@ -220,9 +222,22 @@ pub const HOST10_COMMANDS: [&str; 27] = [
     "pull_request.merge",
     "pull_request.close",
     aq_playbook_host::RENUMBER_MIGRATIONS,
+    aq_playbook_host::RERUN_CHECKS,
 ];
 /// The asynchronous delivery commands: each completes by `aq.delivery.completed`.
 pub use aq_playbook_host::ASYNC_DELIVERY_COMMANDS as DELIVERY_COMMANDS;
+/// The long-running research commands: each completes by `aq.research.batch_completed`.
+#[cfg(feature = "research_loops")]
+pub use aq_playbook_host::ASYNC_RESEARCH_COMMANDS as RESEARCH_ASYNC_COMMANDS;
+/// Catalog 2.11.0's research commands (epic research-loops), which a host
+/// catalog namespace takes ([`aq_playbook_host::accepts_command`]);
+/// whether one is served is the business of the task that implements it.
+#[cfg(feature = "research_loops")]
+pub use aq_playbook_host::RESEARCH_COMMANDS;
+/// The capabilities of catalog 2.11.0's research commands, one per command.
+/// A grant of a host catalog namespace may name them.
+#[cfg(feature = "research_loops")]
+pub const RESEARCH_CAPABILITIES: [&str; 4] = aq_playbook_host::RESEARCH_COMMANDS;
 static HOST10_CATALOG: CatalogSource = CatalogSource::new(
     HOST10_VERSION,
     HOST10_FINGERPRINT,

@@ -14,10 +14,13 @@ use uuid::Uuid;
 
 mod agent;
 mod harnesses;
+pub mod hosted;
 pub use harnesses::{Running, boot_adapter, listed};
 pub mod commands;
 pub mod git;
+pub mod qualify;
 mod store;
+pub use store::admitted_definition;
 pub mod worker;
 
 /// What the boot config holds: each definition's exact reference and body,
@@ -123,9 +126,9 @@ impl<'a> Catalog<'a> {
             })
     }
     fn admitted(&self, environment: &str) -> Option<&store::Version> {
-        self.versions
-            .iter()
-            .find(|v| matches(&v.admitted, environment))
+        self.versions.iter().find(|v| {
+            (v.node.is_none() || environment.contains('@')) && matches(&v.admitted, environment)
+        })
     }
     /// The template `environment` (`name` or `name@version`) runs: its
     /// admitted version (the newest for a bare name), else the one digest the
@@ -151,14 +154,59 @@ impl<'a> Catalog<'a> {
             None => env::provided(environment, self.definitions()),
         }
     }
+    /// Whether the exact definition `listed` (id, version and digest, as a
+    /// node's inventory names it) is one this catalog holds and provides every
+    /// one of `services`. A node listing another version or digest of the same
+    /// environment does not serve them.
+    pub fn serves(&self, listed: &ArtifactRef, services: &[String]) -> bool {
+        if self.definition(listed).is_none() {
+            return false;
+        }
+        let exact = format!("{}@{}", listed.id.as_str(), listed.version.as_str());
+        let provided = self.provides(&exact);
+        services.iter().all(|service| provided.contains(service))
+    }
+    /// Whether the inventory names the admitted definition, including its digest.
+    pub fn is_admitted(&self, environment: &str, listed: &ArtifactRef) -> bool {
+        self.admitted(environment)
+            .and_then(harnesses::reference)
+            .as_ref()
+            == Some(listed)
+    }
+    /// Scoped versions require the exact project pin and the approved node.
+    pub fn allows(
+        &self,
+        node: Uuid,
+        binding: &ProjectBinding,
+        environment: &str,
+        listed: &ArtifactRef,
+    ) -> bool {
+        let (id, version) = hosted::DESKTOP_PG_ENVIRONMENT
+            .split_once('@')
+            .expect("versioned environment");
+        if listed.id.as_str() != id || listed.version.as_str() != version {
+            return true;
+        }
+        let exact = hosted::DESKTOP_PG_ENVIRONMENT;
+        self.admitted(exact).is_none_or(|v| {
+            v.node.is_none_or(|approved| {
+                node == approved
+                    && v.project == Some(binding.project_id)
+                    && environment == exact
+                    && binding.allowed_environments.iter().any(|e| e == exact)
+                    && v.body_digest == listed.digest
+            })
+        })
+    }
     /// The platform text the admitted version of `environment` carries; none
     /// for a boot environment, whose text the server ships.
     pub fn platform_text(&self, environment: &str) -> Option<&str> {
         self.admitted(environment)?.platform_text.as_deref()
     }
     /// Every admitted version, newest first, for nodes to pull and report.
-    pub fn admitted_for_nodes(&self) -> Vec<AdmittedEnvironment> {
+    pub fn admitted_for_node(&self, node: Uuid) -> Vec<AdmittedEnvironment> {
         (self.versions.iter())
+            .filter(|v| v.node.is_none_or(|approved| node == approved))
             .map(|v| AdmittedEnvironment {
                 id: v.admitted.environment.clone(),
                 version: v.admitted.version.clone(),
@@ -179,40 +227,218 @@ fn matches(admitted: &Admitted, environment: &str) -> bool {
     }
 }
 
+/// Eligibility for choosing a live environment. A busy worker may serve the
+/// task later. Registration, boot, project access and offer holds matter now.
+#[derive(Clone, Copy)]
+pub struct WorkerScope<'a> {
+    pub binding: &'a ProjectBinding,
+    pub projects: &'a aq_project_policy::ProjectConfig,
+    pub offline_after_secs: u64,
+    pub harnesses: Option<&'a [String]>,
+}
+
+struct Entry {
+    node: Uuid,
+    boot: Uuid,
+    harness: Value,
+}
+
+async fn inventory(
+    pool: &PgPool,
+    scope: WorkerScope<'_>,
+    now_ms: i64,
+) -> sqlx::Result<Vec<(Uuid, ArtifactRef)>> {
+    Ok(entries(pool, scope, now_ms)
+        .await?
+        .into_iter()
+        .filter_map(|entry| {
+            let reference = serde_json::from_value(entry.harness["environment"].clone()).ok()?;
+            Some((entry.node, reference))
+        })
+        .collect())
+}
+
+async fn entries(pool: &PgPool, scope: WorkerScope<'_>, now_ms: i64) -> sqlx::Result<Vec<Entry>> {
+    let cutoff = now_ms.saturating_sub(
+        i64::try_from(scope.offline_after_secs)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(1000),
+    );
+    let mut db = pool.acquire().await?;
+    let rows: Vec<(Uuid, Uuid, Value)> = sqlx::query_as(
+        "SELECT n.id, s.boot_id, s.snapshot->'harnesses'
+         FROM intelligence_node_snapshots s
+         JOIN nodes n ON n.id=s.node_id
+         JOIN execution_nodes e ON e.node_id=n.id AND e.state#>>'{identity,boot_id}'=s.boot_id::text
+         WHERE n.revoked_at IS NULL AND n.last_seen_at >= to_timestamp($2::bigint / 1000.0)
+           AND s.snapshot#>>'{target,kind}'='worker'
+           AND s.snapshot#>>'{target,node_id}'=n.id::text
+           AND s.snapshot#>>'{target,boot_id}'=s.boot_id::text
+           AND (s.snapshot->>'observed_at_ms')::bigint <= $1
+           AND (s.snapshot->>'expires_at_ms')::bigint > $1",
+    )
+    .bind(now_ms)
+    .bind(cutoff)
+    .fetch_all(&mut *db)
+    .await?;
+    let mut listed = Vec::new();
+    for (node, boot, harnesses) in rows {
+        if !scope.binding.eligible_node(scope.projects, node)
+            || aq_machine_control::offer_hold(&mut db, node)
+                .await
+                .map_err(|_| sqlx::Error::Protocol("cannot verify worker eligibility".into()))?
+                .is_some()
+        {
+            continue;
+        }
+        for h in harnesses.as_array().into_iter().flatten() {
+            if scope
+                .harnesses
+                .is_none_or(|allowed| allowed.iter().any(|name| h["harness"] == *name))
+            {
+                listed.push(Entry {
+                    node,
+                    boot,
+                    harness: h.clone(),
+                });
+            }
+        }
+    }
+    Ok(listed)
+}
+
+/// Capabilities provided by environments that an unexpired worker inventory
+/// lists and this project permits. Require the exact definition digest, as placement does.
+pub async fn live_services(
+    pool: &PgPool,
+    catalog: &Catalog<'_>,
+    scope: WorkerScope<'_>,
+    now_ms: i64,
+) -> sqlx::Result<std::collections::BTreeSet<String>> {
+    let binding = scope.binding;
+    let environments = inventory(pool, scope, now_ms).await?;
+    Ok(environments
+        .into_iter()
+        .filter(|(_, listed)| catalog.definition(listed).is_some())
+        .filter_map(|(node, listed)| {
+            let id = listed.id.as_str();
+            let exact = format!("{id}@{}", listed.version.as_str());
+            (catalog.allows(node, binding, &exact, &listed)
+                && binding
+                    .allowed_environments
+                    .iter()
+                    .any(|allowed| allowed == id || allowed == &exact))
+            .then_some(exact)
+        })
+        .flat_map(|environment| catalog.provides(&environment))
+        .collect())
+}
+
+/// Whether another eligible worker carries the requested definition and a
+/// compatible harness together. The polling worker is checked again at offer.
+pub async fn served(
+    pool: &PgPool,
+    catalog: &Catalog<'_>,
+    scope: WorkerScope<'_>,
+    environment: &str,
+    services: &[String],
+    now_ms: i64,
+) -> sqlx::Result<bool> {
+    Ok(inventory(pool, scope, now_ms)
+        .await?
+        .into_iter()
+        .any(|(node, reference)| {
+            (reference.id.as_str() == environment
+                || format!("{}@{}", reference.id.as_str(), reference.version.as_str())
+                    == environment)
+                && catalog.allows(node, scope.binding, environment, &reference)
+                && (services.is_empty() || catalog.serves(&reference, services))
+        }))
+}
+
+async fn live_fits(
+    pool: &PgPool,
+    catalog: &Catalog<'_>,
+    scope: WorkerScope<'_>,
+    required: &[String],
+    now_ms: i64,
+) -> sqlx::Result<std::collections::BTreeSet<String>> {
+    let mut fits = std::collections::BTreeSet::new();
+    for (node, listed) in inventory(pool, scope, now_ms).await? {
+        if catalog.serves(&listed, required) {
+            let id = listed.id.as_str();
+            for environment in [id.to_owned(), format!("{id}@{}", listed.version.as_str())] {
+                if catalog.allows(node, scope.binding, &environment, &listed) {
+                    fits.insert(environment);
+                }
+            }
+        }
+    }
+    Ok(fits)
+}
+
 /// Spec 0017 §5.4: the default rule of [`env::place`], fed the profile's pin,
-/// the environment the `predecessor` attempt ran in or else the one the
-/// router chose (`routed`), and what the catalog's definitions provide. `Err`
+/// the current route (`routed`), the predecessor's still-allowed environment,
+/// and what the catalog's definitions provide. `Err`
 /// is the hold the task's work read shows.
 #[allow(clippy::too_many_arguments)]
 pub async fn place(
     pool: &PgPool,
     catalog: &Catalog<'_>,
-    binding: &ProjectBinding,
+    scope: WorkerScope<'_>,
     pinned: Option<&str>,
     routed: Option<&str>,
-    metadata: &Value,
+    needs: &[String],
     predecessor: Option<Uuid>,
     services: &[String],
     now_ms: i64,
 ) -> Result<(String, bool), OfferRefusal> {
     use aq_role_settings::environments::{listed, ran_in};
+    let binding = scope.binding;
     // A retry keeps its predecessor's environment while a node still lists it.
     // A version every node has moved past (`name@1` after `name@2` replaced it)
     // can never run again, so the retry is placed afresh instead of waiting.
     let kept = match predecessor {
         Some(attempt) => match ran_in(pool, attempt).await {
-            Some(e) if listed(pool, &e, now_ms).await => Some(e),
+            Some(e)
+                if binding.allowed_environments.contains(&e) && listed(pool, &e, now_ms).await =>
+            {
+                Some(e)
+            }
             _ => None,
         },
         None => None,
     };
-    let provides = |e: &str| catalog.provides(e);
-    let needs = env::needs(metadata);
-    let fixed = env::FixedEnvironments {
+    // Current routing and policy take precedence over a predecessor's placement.
+    let anchor = routed.or(kept.as_deref());
+    let fixed = || env::FixedEnvironments {
         pinned,
-        kept: kept.as_deref().or(routed),
+        kept: anchor,
     };
-    env::place_with_services(binding, fixed, &needs, services, provides).map_err(
+    let free = pinned.is_none() && anchor.is_none();
+    // Only a workspace service can justify changing a fixed environment.
+    // When placement is free, prefer a live definition covering every label.
+    // Use one inventory read across the project's allowed environments.
+    let required = if free { needs } else { services };
+    let live = if required.is_empty() {
+        None
+    } else {
+        live_fits(pool, catalog, scope, required, now_ms).await.ok()
+    };
+    let provides = |e: &str| {
+        let mut labels = catalog.provides(e);
+        if live.as_ref().is_some_and(|set| !set.contains(e)) {
+            labels.retain(|label| !required.contains(label));
+        }
+        labels
+    };
+    // No complete live match: retain the catalog's actual missing labels
+    // or wait for the selected definition to appear on a worker.
+    let placed =
+        env::place_with_services(binding, fixed(), needs, services, provides).or_else(|_| {
+            env::place_with_services(binding, fixed(), needs, services, |e| catalog.provides(e))
+        });
+    placed.map_err(
         |env::Missing {
              environment,
              missing,
@@ -243,6 +469,8 @@ mod tests {
             json!([]),
             json!([]),
             json!([]),
+            None,
+            None,
         ))
         .unwrap()
     }
@@ -274,6 +502,27 @@ mod tests {
         assert_eq!(catalog.platform_text("p.web"), Some("p.web 2"));
         assert_eq!(catalog.platform_text("dev"), None);
         assert_eq!(env::provided("p.web", catalog.definitions()), ["rust"]);
+    }
+
+    #[test]
+    fn only_the_exact_listed_definition_serves_its_services() {
+        let boot = BootEnvironments::new([], None);
+        let mut newest = version("p.web", "2", 'e');
+        newest.body = newest.body.replace(r#"["rust"]"#, r#"["postgres","rust"]"#);
+        newest.body_digest = Digest::of(newest.body.as_bytes());
+        let older = version("p.web", "1", 'd');
+        let (new_ref, old_ref) = (
+            harnesses::reference(&newest).unwrap(),
+            harnesses::reference(&older).unwrap(),
+        );
+        let catalog = Catalog::new(&boot, vec![newest, older]);
+        let postgres = ["postgres".to_string()];
+        assert!(catalog.serves(&new_ref, &postgres));
+        assert!(!catalog.serves(&old_ref, &postgres), "an older version");
+        assert!(catalog.serves(&old_ref, &[]));
+        let mut forged = new_ref.clone();
+        forged.digest = old_ref.digest.clone();
+        assert!(!catalog.serves(&forged, &postgres), "another digest");
     }
 
     #[test]

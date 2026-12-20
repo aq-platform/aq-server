@@ -11,6 +11,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use uuid::Uuid;
 
+pub(crate) mod history;
 pub(crate) mod workspaces;
 
 fn socket(state: &AppState) -> Option<&std::path::Path> {
@@ -21,7 +22,6 @@ pub(super) async fn offer(
     state: &AppState,
     source: &Observation,
     task: Uuid,
-    attempt: Uuid,
 ) -> Result<GitGrant, AppError> {
     let (Some(_), Some(retention)) = (socket(state), state.source_retention.as_ref()) else {
         return Err(AppError::Maintenance(
@@ -29,10 +29,20 @@ pub(super) async fn offer(
         ));
     };
     let git = SocketGit::new(&retention.config.git_socket);
+    if let Some(grant) = crate::playbooks::host_adapters::delivery_repairs::grant(
+        state,
+        &source.admission,
+        task,
+        &git,
+    )
+    .await?
+    {
+        return Ok(grant);
+    }
     let grant =
         aq_delivery::git_grant::offer(&state.store.pool, &git, &source.admission, task).await;
     grant.map_err(|error| {
-        tracing::warn!(%attempt, code = %error.code, "git grant not issued");
+        tracing::warn!(%task, code = %error.code, "git grant not issued");
         AppError::Conflict("git grant unavailable".into())
     })
 }
@@ -48,8 +58,7 @@ pub(super) async fn confirm(
     let retention = state.source_retention.as_ref();
     let socket = retention.map(|r| &r.config.git_socket);
     let git = SocketGit::new(socket.cloned().unwrap_or_default());
-    let ids = (node, report.binding.attempt_id, report.report_id);
-    match confirm_headers(&state.store.pool, &git, ids, headers).await {
+    match confirm_headers(&state.store.pool, &git, node, report, headers).await {
         Ok(()) => Ok(()),
         Err(PushedRefusal::BadRequest(why)) => Err(AppError::BadRequest(why.into())),
         Err(PushedRefusal::Refused(why)) => Err(AppError::Conflict(why.into())),
@@ -57,7 +66,12 @@ pub(super) async fn confirm(
     }
 }
 pub fn routes(state: AppState) -> axum::Router<AppState> {
-    let routes = aq_supervisor_control::git_routes(&state.store.pool, &state.clock, socket(&state));
+    let operations = state
+        .source_retention
+        .as_ref()
+        .map(|r| &*r.config.git_socket);
+    let (pool, clock) = (&state.store.pool, &state.clock);
+    let routes = aq_supervisor_control::git_routes(pool, clock, socket(&state), operations);
     let routes = routes.route("/v1/git/{repository}/{*path}", any(proxy));
     let routes = routes.route("/v1/git/grants/{attempt}", get(grant));
     routes.merge(workspaces::routes()).with_state(state)
@@ -68,10 +82,23 @@ async fn grant(
     State(state): State<AppState>,
     Path(attempt): Path<Uuid>,
     headers: axum::http::HeaderMap,
-) -> Result<axum::Json<GitGrant>, AppError> {
+) -> Result<axum::Json<serde_json::Value>, AppError> {
     let node = crate::worker_api::authenticate_context(&state, &headers).await?;
+    workspaces::extensions::verify_attempt(&state, attempt, &node).await?;
     match aq_delivery::git_grant::lookup(&state.store.pool, attempt, node.id()).await {
-        Ok(Lookup::Granted(grant)) => Ok(axum::Json(grant)),
+        Ok(Lookup::Granted(grant)) => {
+            let mut body = serde_json::to_value(grant).map_err(|_| AppError::Internal)?;
+            // Old workers reject unknown fields. Only negotiate the extension on Home.
+            if headers.get("aq-git-history").is_some_and(|v| v == "1") {
+                let history = aq_delivery::git_grant::history::frozen(&state.store.pool, attempt)
+                    .await
+                    .map_err(|_| AppError::Maintenance("Git history unavailable".into()))?;
+                body["allow_merge"] = serde_json::json!(history.allow_merge);
+                body["optional_history"] = serde_json::json!(history.optional_history);
+                body["branches"] = serde_json::json!(history.branches);
+            }
+            Ok(axum::Json(body))
+        }
         Ok(Lookup::Absent) => Err(AppError::NotFound("no git grant".into())),
         Ok(Lookup::WrongNode) => Err(AppError::Forbidden("git grant node mismatch".into())),
         Err(_) => Err(AppError::Maintenance("git grants unavailable".into())),

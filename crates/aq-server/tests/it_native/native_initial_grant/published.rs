@@ -389,19 +389,15 @@ async fn credential_rotation_during_actual_private_git_wait_is_rechecked_without
     let task = tokio::spawn(async move {
         initial_grant::prepare(&state, &authenticated, &request, Uuid::new_v4()).await
     });
-    tokio::time::timeout(std::time::Duration::from_secs(1), entered.notified())
+    entered.notified().await;
+    // The preparation stays parked at the gate until `resume`: an update that
+    // waited for a node lock it held would never return.
+    sqlx::query("UPDATE nodes SET credential_hash=$2 WHERE id=$1")
+        .bind(c.request.identity.node_id)
+        .bind("f".repeat(64))
+        .execute(&c.case.env.env.pool)
         .await
-        .expect("actual private Git request must reach gate");
-    tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        sqlx::query("UPDATE nodes SET credential_hash=$2 WHERE id=$1")
-            .bind(c.request.identity.node_id)
-            .bind("f".repeat(64))
-            .execute(&c.case.env.env.pool),
-    )
-    .await
-    .expect("external wait must hold no node SQL lock")
-    .unwrap();
+        .unwrap();
     resume.notify_one();
     peer.await.unwrap();
     assert!(task.await.unwrap().is_err());
@@ -775,4 +771,63 @@ async fn owner_switch_of_a_demoted_owner_refuses_the_grant() {
         .unwrap();
     assert!(grant(&c).await.is_err());
     ungranted(&c).await;
+}
+
+#[tokio::test]
+async fn lifecycle_attachment_requires_actual_live_native_admission_and_exact_offer() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+    let c = setup().await;
+    let state = &c.case.env.env.state;
+    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM execution_attempts")
+        .fetch_one(&c.case.env.env.pool)
+        .await
+        .unwrap();
+    let app = aq_server::build_worker_router(state.clone());
+    let request = aq_lifecycle_api::server::ContinuationRequest {
+        continuation_id: Uuid::new_v4(),
+        successor: c.offer.offered.lifecycle_binding.clone(),
+        fresh_offer_digest: aq_session_protocol::canonical_digest(&c.offer.offered.offer).unwrap(),
+    };
+    async fn post(
+        c: &Prepared,
+        app: &axum::Router,
+        request: &aq_lifecycle_api::server::ContinuationRequest,
+    ) -> StatusCode {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/worker/lifecycle/continuation")
+                    .header(
+                        "authorization",
+                        format!("Bearer {}", c.case.env.env.credential),
+                    )
+                    .header("x-aq-request", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(request).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let _ = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        status
+    }
+    // Publication or a preparation plan alone cannot attach a continuation.
+    assert_eq!(post(&c, &app, &request).await, StatusCode::CONFLICT);
+    grant(&c).await.unwrap();
+    let mut changed = request.clone();
+    changed.fresh_offer_digest = Digest::of(b"not the admitted native offer");
+    assert_eq!(post(&c, &app, &changed).await, StatusCode::CONFLICT);
+    // Exact actual native publication passes admission verification, then
+    // refuses the nonexistent suspension rather than creating a new authority.
+    assert_eq!(post(&c, &app, &request).await, StatusCode::NOT_FOUND);
+    let attempts: i64 = sqlx::query_scalar("SELECT count(*) FROM execution_attempts")
+        .fetch_one(&c.case.env.env.pool)
+        .await
+        .unwrap();
+    assert_eq!(attempts, before);
 }

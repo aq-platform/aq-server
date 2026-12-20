@@ -14,6 +14,7 @@ pub const FORMAT: u32 = 157;
 /// A binding change requires a new source admission.
 pub const HOLD: &str = "replacement_project_revision_changed";
 pub const UNPUBLISHED_HOLD: &str = "replacement_after_unpublished_delivery_needs_new_source";
+pub const UNRETAINED_COMPLETION: &str = "unretained_completion";
 
 pub fn supports(code: &str) -> bool {
     matches!(code, HOLD | UNPUBLISHED_HOLD)
@@ -33,7 +34,7 @@ pub struct FreshStart {
 
 impl FreshStart {
     fn valid(&self) -> bool {
-        supports(&self.hold_code)
+        (supports(&self.hold_code) || self.hold_code == UNRETAINED_COMPLETION)
             && holds::valid_owner_reason(&self.reason)
             && !self.actor.is_empty()
             && self.recorded_at_ms > 0
@@ -54,7 +55,7 @@ pub fn refusal(fresh: bool, held: Option<&'static str>) -> Option<(&'static str,
         (true, held) if !held.is_some_and(supports) => {
             let why = held.map_or_else(|| "it is not held".into(), holds::phrase);
             let message = format!(
-                "Fresh retry refused: it applies only to a task held because its project binding changed, its delivery was not published, or its last base is out of date; {why}."
+                "Fresh retry needs a changed binding, unpublished delivery, or outdated base; {why}."
             );
             Some((held.unwrap_or("fresh_retry_not_applicable"), message))
         }
@@ -135,7 +136,7 @@ pub async fn record(
     .execute(&mut *conn)
     .await?;
     sqlx::query(
-        "UPDATE task_holds SET cleared_at=$2,cleared_by='owner_override' WHERE task_id=$1 AND cleared_at IS NULL",
+        "UPDATE task_holds SET cleared_at=$2,cleared_by='owner_override' WHERE task_id=$1 AND cleared_at IS NULL AND reason<>'paused'",
     )
     .bind(task)
     .bind(now)

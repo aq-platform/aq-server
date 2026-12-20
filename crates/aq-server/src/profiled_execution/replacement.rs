@@ -6,8 +6,11 @@ use crate::{AppState, error::AppError};
 use aq_admission::ArtifactRef;
 pub use aq_profiled_state::replacement::*;
 use aq_profiled_state::replacement_sql as sql;
-pub use sql::{load_complete as load, predecessor_project_revision};
+pub use sql::{OWNER_QUESTION_PENDING, load_complete as load, predecessor_project_revision};
 use uuid::Uuid;
+
+mod admission;
+pub(super) use admission::result_hold;
 
 fn internal<E>(_: E) -> AppError {
     AppError::Internal
@@ -39,7 +42,48 @@ pub async fn assess_task_in(
     task: Uuid,
     now: u64,
 ) -> Result<Assessment, AppError> {
+    if crate::checkpoint_feedback::recovery::blocks_replacement(conn, task).await? {
+        return Ok(Assessment::Blocked(
+            crate::checkpoint_feedback::recovery::BLOCKED,
+        ));
+    }
+    let assessment = assess_checkpoint_continuation(conn, task, now).await?;
+    // H5: a retained parked predecessor keeps its claim until its wait is ready.
+    if let Some(r) = assessment.replacement()
+        && r.needs_release
+        && let Some(held) = crate::hibernation::claim_hold(conn, r.predecessor, now).await?
+    {
+        return Ok(Assessment::Blocked(held));
+    }
+    Ok(assessment)
+}
+
+/// The ordinary release and budget assessment before the checkpoint's own
+/// decision to permit a continuation is recorded.
+pub(crate) async fn assess_checkpoint_continuation(
+    conn: &mut sqlx::PgConnection,
+    task: Uuid,
+    now: u64,
+) -> Result<Assessment, AppError> {
     let assessment = assess_on(conn, task, now, assess, false).await?;
+    // Fence scheduling admission while internal fresh/release assessments establish
+    // the explicit owner command that ends a gate.
+    if !matches!(assessment, Assessment::Blocked(_))
+        && let Some(code) = aq_machine_control::holds::gate(conn, task)
+            .await
+            .map_err(internal)?
+    {
+        return Ok(Assessment::Blocked(code));
+    }
+    if matches!(
+        assessment,
+        Assessment::Replace(_) | Assessment::Blocked(aq_machine_control::fresh::UNPUBLISHED_HOLD)
+    ) && super::local_integration::exhausted(conn, task).await?
+    {
+        return Ok(Assessment::Blocked(
+            "retained_integration_attempt_exhausted",
+        ));
+    }
     if let Assessment::Replace(_) = assessment
         && let Some(held) =
             (aq_delivery::git_grant::held_gate(conn, task).await).map_err(internal)?
@@ -49,6 +93,36 @@ pub async fn assess_task_in(
     Ok(assessment)
 }
 
+/// The hold of a task whose independent delivery decision has a Graph
+/// completion prepared or possibly dispatched.
+pub const INDEPENDENT_DELIVERY_PENDING: &str = "independent_delivery_pending";
+const INDEPENDENT_DELIVERY_FORMAT: u32 = 248;
+
+async fn independent_delivery_pending(
+    conn: &mut sqlx::PgConnection,
+    task: Uuid,
+) -> Result<bool, AppError> {
+    // Poll also serves frozen historical stores. Only the migration that
+    // introduced the decision can create an independent delivery hold.
+    let version: String =
+        sqlx::query_scalar("SELECT value FROM meta WHERE key='state_format_version'")
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(internal)?;
+    if version.parse::<u32>().map_err(internal)? < INDEPENDENT_DELIVERY_FORMAT {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM independent_delivery_decisions d
+         JOIN profiled_auto_settlements s USING(report_id,attempt_id)
+         WHERE d.task_id=$1 AND s.disposition IN ('prepared','possible'))",
+    )
+    .bind(task)
+    .fetch_one(conn)
+    .await
+    .map_err(internal)
+}
+
 async fn assess_on(
     conn: &mut sqlx::PgConnection,
     task: Uuid,
@@ -56,6 +130,18 @@ async fn assess_on(
     decide: fn(&[Prior], &Limits, u64) -> Assessment,
     fresh: bool,
 ) -> Result<Assessment, AppError> {
+    if sql::pending_owner_question(conn, task, None)
+        .await
+        .map_err(internal)?
+        .is_some()
+    {
+        return Ok(Assessment::Blocked(OWNER_QUESTION_PENDING));
+    }
+    // Task 98fd1031: an independent delivery decision is completing the task
+    // through its holder's claim; no replacement may start meanwhile.
+    if independent_delivery_pending(conn, task).await? {
+        return Ok(Assessment::Blocked(INDEPENDENT_DELIVERY_PENDING));
+    }
     // H3 rung 5: a quarantined lineage is never replaced until an owner acts.
     if sql::lineage_quarantined(conn, task)
         .await
@@ -86,16 +172,13 @@ async fn assess_on(
     )
 }
 
-/// Scheduling assessment against the current project binding revision. A
-/// successor reuses the predecessor's export, whose request pins the project
-/// revision it was offered under; source observation refuses any other
-/// revision. Such a lineage is reported blocked here, so one unreplaceable
-/// task cannot fail the whole poll and starve the project's other tasks.
+/// Assess replacement safety. The offer pipeline composes and selects against
+/// current settings, and fences concurrent mutations when publishing the offer.
 pub async fn assess_task_for_revision(
     state: &AppState,
     task: Uuid,
     now: u64,
-    project_revision: u64,
+    _project_revision: u64,
 ) -> Result<Assessment, AppError> {
     let assessment = assess_task(state, task, now).await?;
     if assessment
@@ -104,21 +187,7 @@ pub async fn assess_task_for_revision(
     {
         return Ok(Assessment::Blocked("closed_launch_settlement_pending"));
     }
-    if let Assessment::Blocked(code) = assessment
-        && aq_machine_control::holds::is_budget_hold(code)
-    {
-        let mut conn = state.store.pool.acquire().await.map_err(internal)?;
-        let closing = assess_on(&mut conn, task, now, assess_for_fresh_start, false).await?;
-        let fenced = sql::fence_revision(&mut *conn, closing, project_revision)
-            .await
-            .map_err(internal)?;
-        if matches!(fenced, Assessment::Blocked(aq_machine_control::fresh::HOLD)) {
-            return Ok(fenced);
-        }
-    }
-    sql::fence_revision(&state.store.pool, assessment, project_revision)
-        .await
-        .map_err(internal)
+    Ok(assessment)
 }
 /// The hold the offer path records for `task` ([`assess_task_for_revision`]), if any: why an
 /// owner retry cannot simply release it.
@@ -151,23 +220,40 @@ pub async fn override_budget(
     let at = (state.clock)();
     let now = u64::try_from(o.recorded_at_ms).map_err(internal)?;
     let mut tx = state.store.pool.begin().await.map_err(internal)?;
+    // Explicit mutations keep their optimistic concurrency check. A stale
+    // caller gets a conflict; scheduling never turns it into a task hold.
+    if crate::project_bindings::current_locked(&mut tx, project)
+        .await?
+        .revision
+        != project_revision
+    {
+        return Err(AppError::Conflict("project_revision_changed".into()));
+    }
     let known = (holds::is_budget_hold(code) || code == "stall_quarantined")
         && holds::has_overrides(&mut tx).await.map_err(internal)?;
-    let latest = holds::latest_attempt(&mut tx, task)
-        .await
-        .map_err(internal)?;
+    let anchored = !o.attempt_id.is_nil();
+    let latest = if anchored {
+        aq_machine_control::owner_retry::predecessor(&mut tx, task).await
+    } else {
+        holds::latest_attempt(&mut tx, task).await
+    }
+    .map_err(internal)?;
     let Some(attempt) = latest.filter(|_| known) else {
         return Ok(Assessment::Blocked(code));
     };
-    if !o.attempt_id.is_nil() && o.attempt_id != attempt {
+    if anchored && o.attempt_id != attempt {
         return Err(AppError::Conflict("retry predecessor changed".into()));
     }
     (o.attempt_id, o.hold_code) = (attempt, code.into());
     (holds::record_override(&mut tx, task, &o, at).await).map_err(internal)?;
     let again = assess_task_in(&mut tx, task, now).await?;
-    let again = sql::fence_revision(&mut *tx, again, project_revision)
-        .await
-        .map_err(internal)?;
+    if anchored
+        && again
+            .replacement()
+            .is_some_and(|r| r.predecessor != attempt)
+    {
+        return Err(AppError::Conflict("retry predecessor changed".into()));
+    }
     if !matches!(again, Assessment::Blocked(_)) {
         tx.commit().await.map_err(internal)?;
         tracing::info!(%task, hold = code, actor = o.actor, "owner overrode a retry hold; the task's budgets start again");
@@ -214,7 +300,8 @@ pub(super) async fn pending_publication_owner(
     sqlx::query_scalar(
         "SELECT (s.evidence->>'owner_operation_id')::uuid
          FROM profiled_result_heads h JOIN profiled_auto_settlements s USING(report_id,attempt_id)
-         WHERE h.attempt_id=$1 AND s.disposition='rework_required' AND s.reason='branch_publication_rejected'
+         WHERE h.attempt_id=$1 AND s.disposition='rework_required'
+         AND s.reason IN ('branch_publication_rejected','failed_checkpoint_retained')
          AND NOT EXISTS(SELECT 1 FROM owner_task_retry_intents i
            WHERE i.operation_id=(s.evidence->>'owner_operation_id')::uuid
              AND i.predecessor=h.attempt_id AND i.released_at IS NOT NULL)",
@@ -232,14 +319,68 @@ pub async fn release_as(
     fresh: Option<&aq_machine_control::fresh::FreshStart>,
     owner_operation: Option<Uuid>,
 ) -> Result<(), AppError> {
-    if !replacement.needs_release && fresh.is_none() && owner_operation.is_none() {
-        return Ok(());
-    }
+    release_counted(state, task, replacement, fresh, owner_operation)
+        .await
+        .map(|_| ())
+}
+
+/// [`release_as`], saying whether this call released the predecessor.
+pub(crate) async fn release_counted(
+    state: &AppState,
+    task: Uuid,
+    replacement: &Replacement,
+    fresh: Option<&aq_machine_control::fresh::FreshStart>,
+    owner_operation: Option<Uuid>,
+) -> Result<bool, AppError> {
+    let integration =
+        match fresh.filter(|f| f.hold_code == aq_machine_control::fresh::UNPUBLISHED_HOLD) {
+            Some(f) => {
+                super::local_integration::prepare(state, replacement.predecessor, f.operation_id)
+                    .await?
+            }
+            None => None,
+        };
     let db = |_: sqlx::Error| AppError::Internal;
-    let mut tx = state.store.pool.begin().await.map_err(db)?;
+    let tx = state.store.pool.begin().await.map_err(db)?;
+    release_in(
+        state,
+        tx,
+        (task, replacement),
+        fresh,
+        owner_operation,
+        integration,
+    )
+    .await
+}
+
+async fn release_in(
+    state: &AppState,
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    (task, replacement): (Uuid, &Replacement),
+    fresh: Option<&aq_machine_control::fresh::FreshStart>,
+    owner_operation: Option<Uuid>,
+    integration: Option<super::local_integration::Preparation>,
+) -> Result<bool, AppError> {
+    let db = |_: sqlx::Error| AppError::Internal;
     sql::lock_release(&mut tx, task, replacement.predecessor)
         .await
         .map_err(db)?;
+    if sql::pending_owner_question(&mut tx, task, None)
+        .await
+        .map_err(internal)?
+        .is_some()
+    {
+        return Err(AppError::Conflict(OWNER_QUESTION_PENDING.into()));
+    }
+    if crate::checkpoint_feedback::recovery::blocks_replacement(&mut tx, task).await? {
+        return Err(AppError::Conflict(
+            crate::checkpoint_feedback::recovery::BLOCKED.into(),
+        ));
+    }
+    // A poll can have selected this replacement before the decision was recorded.
+    if independent_delivery_pending(&mut tx, task).await? {
+        return Err(AppError::Conflict(INDEPENDENT_DELIVERY_PENDING.into()));
+    }
     if let Some(required) = pending_publication_owner(&mut tx, replacement.predecessor).await?
         && owner_operation != Some(required)
     {
@@ -287,8 +428,40 @@ pub async fn release_as(
             "unpublished delivery hold changed".into(),
         ));
     }
-    if locked.predecessor != replacement.predecessor {
+    if locked.predecessor != replacement.predecessor
+        || (owner_operation.is_some()
+            && aq_machine_control::owner_retry::predecessor(&mut tx, task)
+                .await
+                .map_err(internal)?
+                != Some(locked.predecessor))
+    {
         return Err(AppError::Conflict("replacement predecessor changed".into()));
+    }
+    if fresh.is_none() && owner_operation.is_none() {
+        if let Some(code) = aq_machine_control::holds::gate(&mut tx, task)
+            .await
+            .map_err(internal)?
+        {
+            return Err(AppError::Conflict(code.into()));
+        }
+        if let Some(code) = result_hold(&mut tx, task, Some(locked.predecessor)).await? {
+            return Err(AppError::Conflict(code.into()));
+        }
+        if !locked.needs_release {
+            return Ok(false);
+        }
+    }
+    if locked.needs_release
+        && crate::hibernation::claim_hold(&mut tx, locked.predecessor, now)
+            .await?
+            .is_some()
+    {
+        return Err(AppError::Conflict(
+            "suspended predecessor keeps its task claim until its wait is ready".into(),
+        ));
+    }
+    if let Some(plan) = &integration {
+        super::local_integration::record(&mut tx, plan).await?;
     }
     if locked.needs_release {
         sql::record_release(&mut tx, task, &locked, now)
@@ -308,19 +481,21 @@ pub async fn release_as(
         );
         recorded.await.map_err(internal)?;
     }
-    if let Some(operation) = owner_operation {
-        aq_machine_control::owner_retry::released(
+    let created = if let Some(operation) = owner_operation {
+        crate::agent_access::human::task_execution::record_retry_release(
             &mut tx,
             operation,
             task,
             locked.predecessor,
+            locked.needs_release,
             (state.clock)(),
         )
-        .await
-        .map_err(db)?;
-    }
+        .await?
+    } else {
+        locked.needs_release
+    };
     tx.commit().await.map_err(db)?;
-    Ok(())
+    Ok(created)
 }
 
 /// Whether a replacement of `predecessor` observes the project's moving ref, as a new offer
@@ -357,13 +532,9 @@ pub async fn fresh_base(
     };
     let request: aq_profiled_state::source_export::Request =
         serde_json::from_slice(&request).map_err(internal)?;
-    let projects = state.config.profiled_execution.as_deref();
-    let moving = projects
-        .and_then(|c| {
-            c.projects
-                .iter()
-                .find(|p| p.project_id == request.project_id)
-        })
+    let moving = super::config::effective::project(state, pool, request.project_id)
+        .await
+        .map_err(internal)?
         .is_some_and(|p| matches!(p.source, aq_admission::SourceSelection::NamedRef { .. }));
     if !moving || returned_or_unchanged {
         return Ok(moving);
@@ -380,7 +551,8 @@ pub async fn fresh_base(
     let checked = required.verify_or_refresh(&follower, &request.base.hex, None);
     Ok(matches!(
         checked.await,
-        Err(DeliveryAncestryWait::MergeMissingFromBase { .. })
+        Err(DeliveryAncestryWait::MergeMissingFromBase { .. }
+            | DeliveryAncestryWait::PrerequisiteNotDelivered { .. })
     ))
 }
 

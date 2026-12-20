@@ -26,17 +26,42 @@ pub(super) async fn follow(state: AppState, mut stop: tokio::sync::watch::Receiv
 }
 
 async fn pass(state: &AppState, operations: &ServerDelivery) {
-    if let (Some(runtime), Some(config), Some(delivery)) = (
+    if let (Some(runtime), Some(_), Some(delivery)) = (
         &state.source_retention,
         &state.config.profiled_execution,
         &state.config.delivery,
     ) && delivery.task_allowlist.is_none()
     {
-        let projects: Vec<_> = config
-            .projects
-            .iter()
-            .filter(|p| p.enabled && delivery.project_allowlist.contains(&p.project_id))
-            .filter_map(|p| match &p.source {
+        let projects =
+            match crate::profiled_execution::config::effective::projects(state, &state.store.pool)
+                .await
+            {
+                Ok(projects) => projects,
+                Err(error) => {
+                    tracing::warn!(%error, "main sync project policies deferred");
+                    Vec::new()
+                }
+            };
+        let dynamic = if crate::profiled_execution::config::effective::tables(state)
+            && delivery.git_http_socket.is_some()
+        {
+            aq_delivery::project_execution::enrolled(&state.store.pool, None)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error,"dynamic project main sync deferred");
+                    Default::default()
+                })
+        } else {
+            Default::default()
+        };
+        let projects: Vec<_> = projects
+            .into_iter()
+            .filter(|p| {
+                p.enabled
+                    && (delivery.project_allowlist.contains(&p.project_id)
+                        || dynamic.contains(&p.project_id))
+            })
+            .filter_map(|p| match p.source {
                 SourceSelection::NamedRef { reference } => {
                     Some((p.project_id, reference.as_str().to_owned()))
                 }
@@ -60,7 +85,7 @@ async fn pass(state: &AppState, operations: &ServerDelivery) {
         return;
     };
     let projects: Result<Vec<Uuid>, _> =
-        sqlx::query_scalar("SELECT project_id FROM project_execution_bindings ORDER BY project_id")
+        sqlx::query_scalar("SELECT project_id FROM project_execution_bindings b WHERE to_jsonb(b)->>'deleted' IS NULL ORDER BY project_id")
             .fetch_all(&state.store.pool)
             .await;
     let projects = match projects {
@@ -82,7 +107,8 @@ async fn pass(state: &AppState, operations: &ServerDelivery) {
                     )
                     .await
                 {
-                    tracing::warn!(%project, %error, "default branch checks deferred");
+                    tracing::warn!(%project, forge_error_class = error.forge_class(), %error,
+                        "default branch checks deferred");
                 }
             }
             Ok(None) => {}

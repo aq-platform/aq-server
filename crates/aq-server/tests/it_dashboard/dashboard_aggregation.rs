@@ -69,9 +69,5 @@ fn internal_request(
 mod attention;
 mod capacity;
 mod overview;
-/// Every owner run is an item: one about an item the dashboard cannot open
-/// by id opens the run and names the item; an unknown project is null.
-// Spec 0011 §4 W6: a task routing could not route, once with the owner, is
-// an attention item that opens the task and says why in words.
 mod quota;
 mod workers;

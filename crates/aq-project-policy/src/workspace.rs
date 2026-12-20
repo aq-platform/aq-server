@@ -1,4 +1,4 @@
-//! Decide a sibling checkout against the *target* project's policy.
+//! Decide whether a sibling checkout can be requested or preauthorized.
 //! A pin describes the input to hydration. It is never a credential.
 use crate::{ExternalStatus, ProjectRecord};
 use serde::{Deserialize, Serialize};
@@ -65,19 +65,44 @@ pub fn valid_list(requirements: &[Requirement]) -> bool {
         })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Denial {
+    ShareNotGranted,
+    Ineligible(&'static str),
+}
+
 /// Eligibility shared by discovery and checkout requests. Source resolution and
 /// revision fencing happen later, after this sharing decision.
 pub fn request_disposition(
     home: &ProjectRecord,
     target: &ProjectRecord,
     access: Access,
-) -> Result<Disposition, &'static str> {
+) -> Result<Disposition, Denial> {
     if !home.binding.enabled {
-        return Err("workspace home is unavailable");
+        return Err(Denial::Ineligible("workspace home is unavailable"));
     }
-    let decision = disposition(home.binding.project_id, target, access)?;
+    let decision = match disposition(home.binding.project_id, target, access) {
+        Err(Denial::ShareNotGranted)
+            if permits(
+                &home.binding,
+                "workspace.share.request",
+                target.binding.project_id,
+            ) || (access == Access::Read
+                && permits(
+                    &home.binding,
+                    "workspace.share.read",
+                    target.binding.project_id,
+                )) =>
+        {
+            // The home binding may authorize asking. The target still controls checkout.
+            Disposition::NeedsApproval
+        }
+        result => result?,
+    };
     if home.binding.repository_id == target.binding.repository_id {
-        return Err("sibling project aliases the home repository");
+        return Err(Denial::Ineligible(
+            "sibling project aliases the home repository",
+        ));
     }
     Ok(decision)
 }
@@ -94,31 +119,34 @@ pub fn disposition(
     home: Uuid,
     target: &ProjectRecord,
     access: Access,
-) -> Result<Disposition, &'static str> {
+) -> Result<Disposition, Denial> {
     let binding = &target.binding;
     if home.is_nil() || home == binding.project_id {
-        return Err("a sibling checkout requires a different home project");
+        return Err(Denial::Ineligible(
+            "a sibling checkout requires a different home project",
+        ));
     }
     if !binding.enabled {
-        return Err("workspace target project is disabled");
+        return Err(Denial::Ineligible("workspace target project is disabled"));
     }
-    let scope = format!("project:{home}");
-    let permits = |operation| {
-        binding
-            .ceilings
-            .permissions
-            .iter()
-            .any(|rule| rule.scope_reference == scope && rule.operation == operation)
-    };
-    if permits("workspace.share.write")
-        || (access == Access::Read && permits("workspace.share.read"))
+    if permits(binding, "workspace.share.write", home)
+        || (access == Access::Read && permits(binding, "workspace.share.read", home))
     {
         return Ok(Disposition::Preauthorized);
     }
-    if permits("workspace.share.request") {
+    if permits(binding, "workspace.share.request", home) {
         return Ok(Disposition::NeedsApproval);
     }
-    Err("target project has not enabled this workspace request")
+    Err(Denial::ShareNotGranted)
+}
+
+fn permits(binding: &crate::ProjectBinding, operation: &str, project: Uuid) -> bool {
+    let scope = format!("project:{project}");
+    binding
+        .ceilings
+        .permissions
+        .iter()
+        .any(|rule| rule.operation == operation && rule.scope_reference == scope)
 }
 
 impl SourcePin {

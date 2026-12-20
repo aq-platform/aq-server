@@ -7,7 +7,8 @@ server by `it_dashboard::supervisor_turns::stream::list_matches_the_dashboard_co
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `phase` | string | Session phase, `unavailable` for stale or absent heartbeat, or `stopped` for a disabled supervisor without a live session. |
+| `phase` | string | Session phase, `unavailable` for stale or absent heartbeat, `stopped` for a disabled supervisor without a live session, or `degraded` while the controller is alive (fresh heartbeat) but its steps fail. A successful step returns it to the session phase. |
+| `last_error` | string or null | While `degraded`: the failing controller stage, how many steps failed in a row and since when (fixed text, never settings values or native output). Null otherwise. |
 | `running_since_ms` | integer or null | Retained session start time while its recorded phase is running. |
 | `restarts` | integer | Session restart count; zero before first start. |
 | `unread_count` | integer | Inbox messages not acknowledged as read, including delivered messages. |
@@ -19,8 +20,11 @@ Owner terminal viewing reuses the manual terminal protocol:
 1. POST `/api/supervisors/{id}/terminal/connect` with `client_id` and optionally
    `expected_generation` to acquire/renew a viewer lease.
 2. Open `/api/supervisors/{id}/terminal/live?client_id=...&generation=...&read_only=true`
-   as a websocket with the configured browser Origin. Geometry comes in the
-   `ready` frame. Binary frames carry terminal bytes. `repaint` is supported.
+   as a websocket with the configured browser Origin. Frames follow the live
+   terminal stream contract `protocol/terminal-stream/v1/README.md` (version 1):
+   the pane's exact geometry comes in the `ready` frame, which is re-sent when
+   the pane size changes, and a watch-start `snapshot` follows it. Binary frames
+   carry terminal bytes. `repaint` is supported.
 3. Input, escape and resizing are refused, including for the owner (Q7).
    Closing a viewer never stops the supervisor.
 

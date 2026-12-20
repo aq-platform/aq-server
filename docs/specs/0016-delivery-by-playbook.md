@@ -30,7 +30,7 @@ Owner decisions of 2026-11-17:
 
 | Today | Where | Why it goes |
 |---|---|---|
-| A project is pinned to one commit and re-pinned by hand after each merge | vault `[profiled_execution] projects`, `scripts/ms1-repin-project.py` | Tasks must start from current main. A named ref exists (`SourceSelection::NamedRef`), but it follows only AQ's own publications (`profiled_execution/source.rs:179-206`) and never fetches from GitHub. `repo.sync` is called only at onboarding. |
+| A project is pinned to one commit and re-pinned by hand after each merge | vault `[profiled_execution] projects`, `scripts/repin-project.py` | Tasks must start from current main. A named ref exists (`SourceSelection::NamedRef`), but it follows only AQ's own publications (`profiled_execution/source.rs:179-206`) and never fetches from GitHub. `repo.sync` is called only at onboarding. |
 | Each result is uploaded as a git bundle through `/v1/execution/sources` and imported by aq-git | `aq-worker/src/source.rs`, `transfer_client.rs`, `aq-server/src/source_retention.rs:171-188` | The owner wants plain push and fetch. Starting a task downloads a whole-history bundle (`source_retention/profiled_base.rs:250`). |
 | The server decides a result's fate in a fixed order: acceptance, retained source, required checks, delivery | `settlement/default_policy.rs:78-112`, `settlement/automatic.rs` | This is policy in code. |
 | `delivery: required \| not_required`, a policy body in server TOML | `definition_bodies`, `default_policy::parse` | This is policy in configuration. |
@@ -82,7 +82,7 @@ example `refs/heads/aq/`) may be created and replaced under a lease
   ref, so moving `main` needs no config revision and no restart.
 - The recorded publication head no longer outranks what is observed on GitHub.
   `main` is whatever the last sync saw.
-- Deleted: `scripts/ms1-repin-project.py`, `SourceSelection::Immutable` for
+- Deleted: `scripts/repin-project.py`, `SourceSelection::Immutable` for
   bound projects, and the precedence branch at `source.rs:195-206`.
 
 ## 5. Push and fetch through central aq-git (E0.2–E0.4)
@@ -133,7 +133,16 @@ removed (G2d).
   `update_from_main: true` (the task's latest delivery decision returned it
   so) merges `refs/heads/main` as fetched from `endpoint` first (§3), never
   `base`. aq-git keeps that branch at the synced origin head. There is no
-  token.
+  token. When the lease or current `main` uses Git LFS or direct submodules,
+  the server prepares the merge before the offer, using only operations the
+  pinned aq-git registers: `candidate.create` (`git-ort-v1`, `main` as base,
+  the retained lease as source), then `artifact.export` and a scoped
+  `artifact.import` of that merge. Under that receipt it moves only the
+  granted task ref from the lease to the merge with an empty receive-pack on
+  aq-git's Git HTTP socket. The grant then leases the merge with
+  `update_from_main: false`. A lease that already contains `main` is used as
+  it is. A git-ort conflict moves no ref, and the grant keeps
+  `update_from_main: true`, so the node merges with conflict markers.
 - **The route.** `GET <endpoint>/info/refs?service=git-upload-pack|git-receive-pack`,
   `POST <endpoint>/git-upload-pack`, `POST <endpoint>/git-receive-pack`. Every
   request sends `Authorization: Bearer <node credential>` (the node's own, one
@@ -144,9 +153,12 @@ removed (G2d).
   (`AQ-Repository`, `AQ-Base`, `AQ-Task-Ref`, `AQ-Max-Push-Bytes`,
   `AQ-Operation`); client `AQ-*` headers are dropped.
 - **The push check, in the server.** A receive-pack request may carry no
-  command (git's probe) or exactly one: `<lease or 40 zeros> <new> <task_ref>`
-  with `new` not zero. Any other ref, a deletion or a second command is 403; an
-  old head other than the lease is 409; a body over Settings
+  command (git's probe) or exactly one: `<old> <new> <task_ref>` with `new` not
+  zero, and `old` the lease (40 zeros when absent) or a head this attempt
+  pushed to the task ref before (`delivery_git_grants.pushed_heads`, recorded
+  before the push is forwarded), so a node can push each recorded commit during
+  the attempt. Any other ref, a deletion or a second command is 403; any other
+  old head, such as another attempt's, is 409; a body over Settings
   `delivery-limits.max_push_bytes` is 413 (or the transfer is cut off); an
   encoded body or a malformed command list is 400. History is not checked: a
   task branch that merged a newer `main` than `base` is accepted. aq-git then
@@ -228,13 +240,22 @@ and the publication lease. If the branch already contains the exact result
 head or the lease is usable again, the host announces the same result. The
 delivery playbook owns the next decision and its normal checks still apply.
 
+The check wait accepts an advanced pull-request head when its first-parent
+history reaches the published result through merges of the protected base and
+all required checks pass on the advanced head. The merge uses that checked SHA.
+Merges made by GitHub, the owner, and a merge bot use the same ancestry rule.
+Set `delivery-limits.pr_head_owner_id` to a GitHub user ID to also permit
+verified commits authored and committed by that account. It defaults to unset.
+The delivery driver rechecks eligible holds after startup and on its delivery
+interval, using the original result and attempt.
+
 A refused `branch.publish` (`refused`, reason `unreachable`) keeps its result
 and claim too, and the result is announced again on the same interval. Three
 rules keep that safe:
-- Before it answers `conflict` or `refused`, the command observes the forge
-  branch. If it is already at the exact result head, the command completes
-  `published` with that head and pushes nothing, so a push whose answer was
-  lost, or whose lease moved because it had landed, recovers its receipt.
+- Publication preflight and reconciliation read the forge task branch. If
+  it already contains the exact retained result head, they recover a
+  `published` receipt for that result without pushing. A push that reports a
+  stale lease or an uncertain outcome also checks for this evidence.
 - It never forces. Every retry is a new operation under the lease frozen from
   the last recorded publication; a branch that moved elsewhere stays a
   `conflict`.
@@ -313,7 +334,7 @@ Deleted, behind the epic flag until step 11:
 - the `delivery_unpublished` replacement block (`replacement.rs:120-142`) and
   the heuristics on the conclusion text (`claimed_changes_missing`,
   `agent_blocked`);
-- `scripts/ms1-profiled.py`'s policy generator.
+- `scripts/profiled.py`'s policy generator.
 
 Kept as mechanism: the locks, idempotent dispatch before the Graph write,
 receipt validation, the report-head, revoked and cancelled fences, claim

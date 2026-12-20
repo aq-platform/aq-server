@@ -1,6 +1,7 @@
 //! The node requests only an attempt. Project, repository, commit and access
 //! come from the approved task workspace and its current target binding.
 use super::*;
+use crate::source_retention::profiled_base::workspace::{self, children as custody};
 use aq_delivery::commands::{GitTarget, object_id, task_branch};
 use axum::{Json, Router, http::HeaderMap};
 use serde::Serialize;
@@ -10,10 +11,13 @@ use std::{
     time::Duration,
 };
 
+pub(crate) mod extensions;
+pub(crate) mod submodules;
+
 const MAX_WORKSPACES: usize = 16;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct Source {
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize)]
+pub(crate) struct Source {
     home_project_id: Uuid,
     task_id: Uuid,
     target_project_id: Uuid,
@@ -33,12 +37,22 @@ pub(crate) struct WorkspaceGrant {
     pub(crate) checkout_head: String,
     #[serde(flatten)]
     pub(crate) grant: GitGrant,
+    #[serde(flatten)]
+    pub(crate) extensions: extensions::Extensions,
 }
 
 #[derive(Serialize)]
 struct GrantList {
     workspaces: Vec<WorkspaceGrant>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    primary_lfs_v1: Option<extensions::Lfs>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    read_only_git: bool,
     services: Vec<Service>,
+    /// Git submodules M9: the one authorized child pin transition of this
+    /// attempt, sealed in its workspace fence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    submodule_pin_update_v1: Option<submodules::pin_update::Envelope>,
 }
 
 #[derive(Serialize)]
@@ -101,6 +115,7 @@ impl Frozen {
     fn into_wire(self) -> WorkspaceGrant {
         let s = self.source;
         WorkspaceGrant {
+            extensions: Default::default(),
             project_id: s.target_project_id,
             project_revision: s.project_revision as u64,
             binding_generation: s.binding_generation as u64,
@@ -125,9 +140,18 @@ pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/git/grants/{attempt}/workspaces", get(list))
         .route(
+            "/v1/git/grants/{attempt}/workspaces/lfs/{repository}/{digest}",
+            get(extensions::transfer),
+        )
+        .route(
+            "/v1/git/grants/{attempt}/workspaces/lfs/{repository}/{digest}/object",
+            get(extensions::transfer_object),
+        )
+        .route(
             "/v1/git/workspaces/{project}/{repository}/{*path}",
             any(proxy),
         )
+        .merge(extensions::checkpoint::routes())
 }
 
 async fn attempt_locked(
@@ -178,11 +202,11 @@ async fn checked_scope(
     db: &mut PgConnection,
     id: Uuid,
     attempt: &Attempt,
-) -> Result<(Vec<Source>, Vec<String>), AppError> {
+) -> Result<(Vec<Source>, Vec<String>, bool), AppError> {
     let sources = sources_locked(db, id, attempt)
         .await
         .map_err(crate::error::db)?;
-    let services: Vec<String> = sqlx::query_scalar(
+    let mut services: Vec<String> = sqlx::query_scalar(
         "SELECT s.service FROM task_workspace_services s
          JOIN task_workspace_offer_fences f ON f.attempt_id=$3
          WHERE s.home_project_id=$1 AND s.task_id=$2 AND s.requested_attempt_id IS DISTINCT FROM $3
@@ -201,11 +225,26 @@ async fn checked_scope(
             .fetch_optional(&mut *db)
             .await
             .map_err(crate::error::db)?;
+    let mut read_only_git = false;
     if let Some(scope) = scope {
         if scope["sources"].as_array().map(Vec::len) != Some(sources.len())
             || scope["services"].as_array().map(Vec::len) != Some(services.len())
         {
             return Err(stale());
+        }
+        read_only_git = scope["read_only_git"] == true;
+        let available = scope["available_services"].as_array();
+        if let Some(available) = available {
+            services.retain(|service| available.iter().any(|a| a.as_str() == Some(service)));
+        }
+        // Only the hosted project default adds PostgreSQL beyond the task's own services.
+        if read_only_git && scope.get("task_needs").is_some() {
+            if !available.is_some_and(|services| services.iter().any(|s| s == "postgres")) {
+                return Err(stale());
+            }
+            if !services.iter().any(|service| service == "postgres") {
+                services.push("postgres".into());
+            }
         }
     } else {
         let workspace_required: bool = sqlx::query_scalar(
@@ -220,7 +259,7 @@ async fn checked_scope(
             return Err(stale());
         }
     }
-    Ok((sources, services))
+    Ok((sources, services, read_only_git))
 }
 
 async fn list(
@@ -229,6 +268,7 @@ async fn list(
     headers: HeaderMap,
 ) -> Result<Json<GrantList>, AppError> {
     let node = crate::worker_api::authenticate_context(&state, &headers).await?;
+    extensions::verify_launch(&state, id, &node).await?;
     let pool = &state.store.pool;
     let mut tx = pool.begin().await.map_err(crate::error::db)?;
     crate::worker_api::lock_current_node(&mut tx, &node).await?;
@@ -236,7 +276,8 @@ async fn list(
         .await
         .map_err(crate::error::db)?
         .ok_or_else(unauthorized)?;
-    let (sources, services) = checked_scope(&mut tx, id, &a).await?;
+    let (sources, services, read_only_git) = checked_scope(&mut tx, id, &a).await?;
+    let plan = extensions::fence_locked(&state, &mut tx, id, node.id()).await?;
     let frozen = frozen_locked(&mut tx, id).await.map_err(crate::error::db)?;
     tx.commit().await.map_err(crate::error::db)?;
 
@@ -285,7 +326,10 @@ async fn list(
         .await
         .map_err(crate::error::db)?
         .ok_or_else(unauthorized)?;
-    if checked_scope(&mut tx, id, &a).await? != (sources.clone(), services.clone()) {
+    if checked_scope(&mut tx, id, &a).await? != (sources.clone(), services.clone(), read_only_git) {
+        return Err(stale());
+    }
+    if extensions::fence_locked(&state, &mut tx, id, node.id()).await? != plan {
         return Err(stale());
     }
     for g in enrollments {
@@ -300,16 +344,35 @@ async fn list(
         .map_err(crate::error::db)?
         .into_iter()
         .filter(|g| current.get(&g.source.target_project_id) == Some(&g.source))
-        .map(Frozen::into_wire)
+        .map(|g| {
+            let mut wire = g.into_wire();
+            wire.extensions = plan
+                .siblings
+                .get(&wire.project_id)
+                .cloned()
+                .unwrap_or_default();
+            wire
+        })
         .collect();
     tx.commit().await.map_err(crate::error::db)?;
-    Ok(Json(GrantList {
+    let response = GrantList {
+        submodule_pin_update_v1: plan.pin_update.as_ref().map(|p| p.envelope(id)),
+        primary_lfs_v1: plan.primary_lfs_v1,
         workspaces,
+        read_only_git,
         services: services
             .into_iter()
             .map(|service| Service { service })
             .collect(),
-    }))
+    };
+    if serde_json::to_vec(&response)
+        .map_err(|_| AppError::Internal)?
+        .len()
+        > 32_768
+    {
+        return Err(stale());
+    }
+    Ok(Json(response))
 }
 
 fn git(state: &AppState) -> Result<SocketGit, AppError> {
@@ -350,8 +413,8 @@ async fn freeze(state: &AppState, source: Source, generation: i64) -> Result<Fro
     })
 }
 
-async fn previous_head(
-    pool: &PgPool,
+async fn previous_head<'e>(
+    db: impl sqlx::PgExecutor<'e>,
     source: &Source,
     generation: i64,
 ) -> sqlx::Result<Option<Option<String>>> {
@@ -364,7 +427,7 @@ async fn previous_head(
         .bind(source.binding_generation)
         .bind(&source.commit_oid)
         .bind(generation)
-        .fetch_optional(pool)
+        .fetch_optional(db)
         .await
 }
 
@@ -453,6 +516,7 @@ async fn proxy(
         .filter(|g| g.grant.repository_id == repository)
         .ok_or_else(unauthorized)?;
     let socket = socket(&state).ok_or_else(unavailable)?;
+    let child = bundle_child_locked(&state, &mut tx, node.id(), id, &grant).await?;
     let query = request.uri().query();
     if path == "aq-source-bundle" {
         let offset = (request.method() == axum::http::Method::GET)
@@ -462,7 +526,7 @@ async fn proxy(
         // Release assignment locks before export I/O, then recheck authority
         // before returning these bounded bytes to the node.
         tx.commit().await.map_err(crate::error::db)?;
-        return bundle(&state, &node, id, grant, offset).await;
+        return bundle(&state, &node, id, grant, child, offset).await;
     }
     let push =
         aq_delivery::git_grant::route(request.method(), &path, query).map_err(super::refusal)?;
@@ -487,11 +551,12 @@ async fn proxy(
         return Err(super::refusal(Refusal::StaleLease));
     }
     // The workspace grants no try refs. Hold the relevant approval, binding,
-    // and attempt locks through the upstream request.
-    let response = aq_delivery::git_grant::forward(
+    // and attempt locks through the upstream request. A push of a head this
+    // attempt's accepted LFS candidate covers carries that exchange's scope.
+    let response = aq_delivery::git_grant::forward_workspace(
         pool,
         socket,
-        (&grant.grant, None),
+        (&grant.grant, id),
         (repository, &path),
         request,
     )
@@ -506,21 +571,26 @@ async fn bundle(
     node: &crate::worker_api::AuthenticatedNode,
     attempt: Uuid,
     grant: WorkspaceGrant,
+    child: Option<custody::Pin>,
     offset: u64,
 ) -> Result<Response, AppError> {
     let pool = &state.store.pool;
     let repository = grant.grant.repository_id;
     let generation = grant.binding_generation;
     let base = &grant.grant.base;
-    let (size, digest, bytes) = crate::source_retention::profiled_base::workspace::chunk(
-        state,
-        grant.project_id,
-        repository,
-        generation,
-        base,
-        offset,
-    )
-    .await?;
+    let (size, digest, bytes) = if let Some(pin) = &child {
+        custody::chunk(state, pin, offset).await?
+    } else {
+        workspace::chunk(
+            state,
+            grant.project_id,
+            repository,
+            generation,
+            base,
+            offset,
+        )
+        .await?
+    };
     let mut tx = pool.begin().await.map_err(crate::error::db)?;
     crate::worker_api::lock_current_node(&mut tx, node).await?;
     let current = live_grant_locked(&mut tx, attempt, node.id(), grant.project_id)
@@ -535,6 +605,13 @@ async fn bundle(
     {
         return Err(stale());
     }
+    if bundle_child_locked(state, &mut tx, node.id(), attempt, &grant)
+        .await?
+        .map(|pin| pin.export_id)
+        != child.map(|pin| pin.export_id)
+    {
+        return Err(stale());
+    }
     tx.commit().await.map_err(crate::error::db)?;
     Ok((
         [
@@ -546,6 +623,33 @@ async fn bundle(
         bytes,
     )
         .into_response())
+}
+
+async fn bundle_child_locked(
+    state: &AppState,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    node: Uuid,
+    attempt: Uuid,
+    grant: &WorkspaceGrant,
+) -> Result<Option<custody::Pin>, AppError> {
+    let plan = extensions::stored(tx, attempt).await?;
+    let Some(handle) = plan.child_export(grant.project_id)? else {
+        return Ok(None);
+    };
+    // Warm checkouts and staged bundles use the current mapping and share.
+    if extensions::fence_locked(state, tx, attempt, node).await? != plan {
+        return Err(stale());
+    }
+    let pin = custody::load(&mut **tx, handle).await?;
+    let repo = pin.repository();
+    if repo.id != grant.grant.repository_id
+        || repo.generation != grant.binding_generation
+        || pin.commit() != grant.checkout_head
+        || pin.commit() != grant.grant.base
+    {
+        return Err(stale());
+    }
+    Ok(Some(pin))
 }
 
 #[cfg(test)]

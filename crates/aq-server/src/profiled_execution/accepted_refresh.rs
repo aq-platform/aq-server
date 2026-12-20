@@ -212,6 +212,7 @@ mod tests {
             received_at_ms: 1000,
             expires_at_ms: 2000,
             cooldown_until_ms: 0,
+            antigravity_quota: None,
         })
         .unwrap()
     }

@@ -139,6 +139,7 @@ fn every_kind_has_a_stable_wire_name_and_label() {
             "sandbox.preserved",
             "session.stalled",
             "supervisor.global_unavailable",
+            "supervisor.owner_escalation",
         ]
     );
     assert_eq!(

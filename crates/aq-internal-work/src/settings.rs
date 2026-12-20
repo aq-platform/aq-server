@@ -37,7 +37,7 @@ fn value<T: Serialize>(v: &T) -> Result<Value> {
 
 /// The ids of the levels (intelligence profile documents) of the active role
 /// snapshot: what a purpose may name. Empty when no snapshot is active.
-async fn levels(pool: &PgPool) -> Result<BTreeSet<String>> {
+pub(crate) async fn levels(pool: &PgPool) -> Result<BTreeSet<String>> {
     let active = aq_role_settings::active_snapshot(pool)
         .await
         .map_err(|error| match error {
@@ -80,7 +80,11 @@ fn decode(row: &sqlx::postgres::PgRow) -> Result<Document> {
 /// The document with its revision, the purposes, and every stored choice
 /// whose level no longer exists (`missing`; such a purpose runs on the
 /// default, see [`level_for`]).
-fn snapshot(revision: i64, levels: &BTreeSet<String>, document: &Document) -> Result<Value> {
+pub(crate) fn snapshot(
+    revision: i64,
+    levels: &BTreeSet<String>,
+    document: &Document,
+) -> Result<Value> {
     let mut out = value(document)?;
     out["revision"] = json!(revision.to_string());
     out["missing"] = value(&missing(document, levels))?;

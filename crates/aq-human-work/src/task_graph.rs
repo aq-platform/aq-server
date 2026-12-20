@@ -94,6 +94,9 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = 300))]
     pub priority: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 1000))]
+    pub story_points: Option<u16>,
     /// The role the task expects; it must exist. Absent: the project's
     /// default role.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -132,9 +135,31 @@ fn bounded_text(text: &str, max: usize) -> bool {
 }
 
 impl Task {
+    pub fn active(id: Uuid, title: String) -> Self {
+        Self {
+            id,
+            title,
+            body: String::new(),
+            acceptance_criteria: String::new(),
+            labels: Vec::new(),
+            task_state: InitialState::Active,
+            parent_id: None,
+            priority: None,
+            story_points: None,
+            role: None,
+            intelligence_hint: None,
+            task_type: None,
+            #[cfg(feature = "project_environments")]
+            needs: None,
+        }
+    }
+
     fn valid(&self) -> bool {
         self.valid_identity()
             && self.valid_description()
+            && self
+                .story_points
+                .is_none_or(|n| (1..=crate::MAX_STORY_POINTS).contains(&n))
             && hints_valid(
                 self.priority,
                 [&self.role, &self.intelligence_hint, &self.task_type],
@@ -149,26 +174,32 @@ impl Task {
             && bounded_text(&self.acceptance_criteria, 8192)
             && valid_labels(&self.labels)
     }
-    fn operation(&self, project: Uuid, author: Author) -> Value {
+    /// Graph records the authenticated creator. Human and agent attribution
+    /// accompanies their requests; service-created tasks have no such author.
+    pub fn operation(&self, project: Uuid, author: Option<Author>) -> Value {
         let mut m = json!({"aq:project_id":project});
         match author {
-            Author::Agent { attempt, task } => {
+            Some(Author::Agent { attempt, task }) => {
                 m["aq:agent_attempt_id"] = json!(attempt);
                 m["aq:agent_task_id"] = json!(task);
             }
-            Author::Supervisor { actor, session } => {
+            Some(Author::Supervisor { actor, session }) => {
                 m["aq:supervisor_actor_id"] = json!(actor);
                 m["aq:supervisor_session_id"] = json!(session);
             }
-            Author::Owner(actor) => {
+            Some(Author::Owner(actor)) => {
                 m["aq:human_actor_id"] = json!(actor);
             }
+            None => {}
         }
         metadata(
             &mut m,
             self.priority,
             [&self.role, &self.intelligence_hint, &self.task_type],
         );
+        if let Some(points) = self.story_points {
+            m[crate::STORY_POINTS_KEY] = json!(points);
+        }
         #[cfg(feature = "project_environments")]
         needs(&mut m, &self.needs);
         json!({"op":"create_node","id":self.id,"kind":"task","title":self.title,"body":self.body,"acceptance_criteria":self.acceptance_criteria,"labels":self.labels,"task_state":self.task_state,"metadata":m})
@@ -210,6 +241,13 @@ fn parent_edge(operation: Uuid, task: Uuid) -> Uuid {
     )
 }
 impl Dependency {
+    pub fn operation(&self) -> Value {
+        json!({
+            "op": "add_edge", "id": self.id, "source": self.source, "target": self.target,
+            "edge_type": "blocks", "description": "", "source_revision": null, "target_revision": null
+        })
+    }
+
     fn connects(&self, nodes: &BTreeSet<Uuid>) -> bool {
         !self.id.is_nil()
             && !self.source.is_nil()
@@ -267,16 +305,14 @@ impl GraphCreate {
         let mut ops: Vec<_> = self
             .tasks
             .iter()
-            .map(|t| t.operation(project, author))
+            .map(|t| t.operation(project, Some(author)))
             .collect();
         for task in &self.tasks {
             if let Some(parent) = task.parent_id {
                 ops.push(json!({"op":"add_edge","id":parent_edge(self.operation_id,task.id),"source":parent,"target":task.id,"edge_type":"parent-child","description":"Enqueued task parent","source_revision":null,"target_revision":null}));
             }
         }
-        for e in &self.edges {
-            ops.push(json!({"op":"add_edge","id":e.id,"source":e.source,"target":e.target,"edge_type":"blocks","description":"","source_revision":null,"target_revision":null}));
-        }
+        ops.extend(self.edges.iter().map(Dependency::operation));
         ops
     }
 }
@@ -349,6 +385,40 @@ impl Task {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graph_create_preserves_story_points_per_node() {
+        let project = Uuid::from_u128(1);
+        let mut request = json!({
+            "operation_id":Uuid::from_u128(2),"project_id":project,"expected_version":"1",
+            "tasks":[
+                {"id":Uuid::from_u128(3),"title":"Estimated","story_points":5,"priority":42},
+                {"id":Uuid::from_u128(4),"title":"Boundary","story_points":1000},
+                {"id":Uuid::from_u128(5),"title":"Unestimated"},
+                {"id":Uuid::from_u128(6),"title":"Null estimate","story_points":null}
+            ]
+        });
+        let graph: GraphCreate = serde_json::from_value(request.clone()).unwrap();
+        assert!(graph.valid());
+        let ops = graph.plan_operations(project, Author::Owner(Uuid::from_u128(7)));
+        for (op, expected) in ops.iter().zip([Some(5), Some(1000), None, None]) {
+            assert_eq!(op["metadata"][crate::STORY_POINTS_KEY], json!(expected));
+            if expected.is_none() {
+                assert!(op["metadata"].get(crate::STORY_POINTS_KEY).is_none());
+            }
+            let mut stored = op.clone();
+            stored["version"] = json!(1);
+            stored["content_revision"] = json!(1);
+            let shown = crate::projection::node(&stored, "task").unwrap();
+            assert_eq!(shown["story_points"], json!(expected));
+        }
+        assert_eq!(ops[0]["metadata"]["aq:priority"], 42);
+        for points in [0, 1001] {
+            request["tasks"][0]["story_points"] = json!(points);
+            let invalid: GraphCreate = serde_json::from_value(request.clone()).unwrap();
+            assert!(!invalid.valid());
+        }
+    }
 
     #[test]
     fn a_draft_graph_plans_nested_tasks_under_live_ancestors() {

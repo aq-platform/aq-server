@@ -382,6 +382,37 @@ async fn actual_profiled_source_adapter_accepts_scoped_late_retention_and_refuse
     let (status, replay) = call(body).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(replay, first);
+
+    let pool = f.db.pool().await;
+    let project = f.profiled.offer.manifest.bindings.project_id;
+    sqlx::query("UPDATE project_execution_bindings SET binding=jsonb_set(binding,'{repository_binding_generation}',$2),revision=revision+1 WHERE project_id=$1")
+        .bind(project)
+        .bind(json!(manifest.source.binding_generation + 1))
+        .execute(&pool)
+        .await
+        .unwrap();
+    // A complete persisted dispatch created before the project was rebound.
+    sqlx::query("UPDATE source_transfers SET state='import_pending',dispatch_intent=TRUE,manifest_offset=$2 WHERE transfer_id=$1")
+        .bind(manifest.transfer_id)
+        .bind(manifest.manifest_bytes as i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let response = aq_server::build_admin_router(f.state)
+        .oneshot(
+            Request::post(format!(
+                "/api/projects/{project}/source-transfers/{}/reconcile",
+                manifest.transfer_id
+            ))
+            .header("x-aq-request", "1")
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&bytes).contains("current project source binding changed"));
 }
 #[tokio::test]
 async fn authority_expiry_is_sampled_after_an_observed_node_lock_wait() {

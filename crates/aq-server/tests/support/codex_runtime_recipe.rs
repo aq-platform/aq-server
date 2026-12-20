@@ -487,6 +487,9 @@ pub fn prepare(input: PrepareInput<'_>) -> Result<Prepared> {
     )?;
     let capabilities = capabilities()?;
     let harness = aq_selection::InstalledHarness {
+        bundle: None,
+        template_harness_qualifications: Default::default(),
+        ollama_models: Vec::new(),
         harness: "codex".into(),
         cli_version: "0.166.0".into(),
         adapter: adapter.clone(),
@@ -612,6 +615,7 @@ impl Prepared {
                 kind: Default::default(),
                 allowed_backends: aq_selection::default_allowed_backends(),
                 credential: aq_selection::AuthorizedCredential {
+                    kind: Default::default(),
                     profile: self.credential.clone(),
                     provider: "openai".into(),
                     account_reference: "finite-responses-account".into(),
@@ -626,6 +630,7 @@ impl Prepared {
                 allow_enrolled_nodes: false,
                 secret_file: Some(secret_file),
                 delivery_mode: Some(MaterialDeliveryMode::ServerMaterialV1),
+                local_endpoint: false,
             }],
             qualified_harnesses: vec![self.harness.clone()],
         };
@@ -797,6 +802,7 @@ mod tests {
         let project = project(project_id, repository, 7, workspace).unwrap();
         let config = aq_server::project_bindings::domain::ProjectConfig {
             worker_groups: BTreeMap::from([(GROUP.into(), vec![Uuid::new_v4()])]),
+            ..Default::default()
         };
         project.validate(&config).unwrap();
         let mut invalid = project.clone();

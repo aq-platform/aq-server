@@ -117,11 +117,90 @@ original ID.
 ### Dependency project scope
 
 `task.dependency.add` supports blockers in the dependent task's project only.
-Cross-project dependencies are unsupported: Graph mutations are scoped to one
-workspace. Owner and supervisor callers receive HTTP 422 with the non-retryable
+Cross-project links use the explicit supervisor commands or owner API below. Owner and supervisor callers receive HTTP 422 with the non-retryable
 code `blocker_not_in_project` if the blocker ID is absent from that workspace or
 is assigned to another project. A genuinely missing blocker receives the same
 code; it does not assert that the ID exists elsewhere. Resolve or create the
-blocker in the dependent task's project before retrying with a new operation ID.
+local blocker before retrying with a new operation ID.
 This refusal also applies with `resume_held=true`: no edge or dependency intent
 is recorded and no hold is released.
+
+### Cross-project dependencies
+
+Supervisors use `task.dependency.cross_project.add` and
+`task.dependency.cross_project.remove` through `aq run` (also listed by
+`aq_discover`). Both take `project_id`, `task_id`, `expected_version` (the
+subject task's decimal revision), and an `operation_id`. Add also takes
+`blocker_project_id` and `blocker_id`; remove takes `edge_id`. Global supervisors
+may select any bound subject project; project supervisors may change only a
+subject in their own project, including a blocker in another project.
+
+For example:
+
+```sh
+aq run task.dependency.cross_project.add \
+  --param project_id=<subject-project> --param task_id=<subject-task> \
+  --param expected_version=1 --param blocker_project_id=<blocker-project> \
+  --param blocker_id=<blocker-task> --reason 'Wait for prerequisite'
+```
+
+Use the command's `reason` for the audit record. Add accepts `resume_held: true`
+with the same semantics as `task.dependency.add`: only a resumable limit hold
+qualifies, the edge is confirmed before the override is recorded, and the
+stopped attempt retains its claim until replacement. Refusals release no hold.
+Each operation is audited and replays under its original ID; after an uncertain
+response, use `operation.show` with that ID. Refresh the subject revision before
+a new operation. Graph remains responsible for cycles, duplicates, task state,
+and readiness when the remote blocker completes.
+
+With an owner account, use the dashboard, the CLI (`aqv2 tasks dependencies show|list|add|remove`; see
+[`crates/aqv2/README.md`](../../crates/aqv2/README.md#cross-project-dependencies)) or `/api/human/projects/{project_id}/tasks/{task_id}/cross-project-dependencies`.
+The endpoint requires a configured Graph server with migration 0013. Local project supervisors and task agents cannot read the other project's tasks through these routes.
+
+GET lists incoming blockers and outgoing dependents in `items`. The page also includes the current task `version` as a decimal string, `can_add`, and `next_cursor` (UUID or null).
+GET `/api/human/projects/{project_id}/cross-project-dependencies` lists edges across a project with the local `task_id` on each item. For either route, follow `?cursor={next_cursor}` until null. Each response holds up to 64 edges.
+
+An incoming row has the following shape when the owner can see both projects.
+
+```json
+{
+  "edge_id": "81395dba-47d4-489f-acc0-f41a72892725",
+  "direction": "incoming",
+  "satisfied": false,
+  "other": {
+    "project_id": "d132e712-21c7-4da6-a8ae-a6cf0ec4f46c",
+    "project_name": "Graph",
+    "enabled": true,
+    "task_id": "f831e71d-33fb-47e3-a512-b04413e8423e",
+    "title": "Publish the interface",
+    "task_state": "active"
+  }
+}
+```
+
+For a write, POST JSON with `X-AQ-Request: 1` to the task route, using the dependent's project, task ID and current version. Adding requires two enabled projects, an open dependent without a live claim, and an available blocker in the other project. Both tasks must have matching `aq:project_id` metadata.
+
+```json
+{
+  "action": "add",
+  "operation_id": "a37a7777-35ed-455e-aa5d-0137a7f2e38b",
+  "expected_version": "3",
+  "blocker_project_id": "d132e712-21c7-4da6-a8ae-a6cf0ec4f46c",
+  "blocker_id": "f831e71d-33fb-47e3-a512-b04413e8423e"
+}
+```
+
+To remove an incoming dependency, use its edge ID from the successful write or GET.
+
+```json
+{
+  "action": "remove",
+  "operation_id": "1015c903-6987-4e08-9656-f7f067f1987b",
+  "expected_version": "4",
+  "edge_id": "81395dba-47d4-489f-acc0-f41a72892725"
+}
+```
+
+A successful write returns the edge ID and updated version. Reuse the identical operation and request if the response was lost. If an edit conflicts with a live assignment, stale version, cycle or duplicate link, read the task again before deciding whether to retry.
+
+The scheduler checks Graph readiness on discovery and again before granting execution. A prerequisite satisfies a dependency only while it is a completed task. Disabling or deleting a project never satisfies unfinished work. An unavailable endpoint appears as `other: null`, with the incoming edge still removable using the dependent's own permissions. The owner can see disabled projects but cannot add new links to them.

@@ -17,7 +17,14 @@ pub const MAX_LIMIT: usize = 100;
 const OTHER_KIND_RANK: u8 = 7;
 /// Notification families eligible for dismissal. The server must additionally
 /// check current revisions, affected kinds, authorization and unresolved gates.
-const DISMISSIBLE_PREFIXES: [&str; 4] = ["result:", "internal_work:", "operation:", "worker:"];
+const DISMISSIBLE_PREFIXES: [&str; 6] = [
+    "supervisor_question:",
+    "question:",
+    "result:",
+    "internal_work:",
+    "operation:",
+    "worker:",
+];
 
 pub fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_ID_BYTES && id.bytes().all(|b| b.is_ascii_graphic())
@@ -27,6 +34,56 @@ pub fn valid_id(id: &str) -> bool {
 pub fn dismissible(id: &str) -> bool {
     valid_id(id) && DISMISSIBLE_PREFIXES.iter().any(|p| id.starts_with(p))
 }
+/// A structurally valid dismissal target. Results and questions are project-bound.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DismissalTarget {
+    InternalWork,
+    Question(Uuid),
+    SupervisorQuestion(Uuid),
+    Result(Uuid),
+    Worker,
+    Operation,
+}
+
+pub fn dismissal_target(id: &str) -> Option<(Uuid, DismissalTarget)> {
+    if !valid_id(id) {
+        return None;
+    }
+    let mut parts = id.split(':');
+    let kind = parts.next()?;
+    let subject = Uuid::parse_str(parts.next()?).ok()?;
+    let target = match (kind, parts.next()) {
+        ("internal_work", None) => DismissalTarget::InternalWork,
+        ("question" | "supervisor_question" | "result", Some(project)) => {
+            let project = Uuid::parse_str(project).ok()?;
+            if project.is_nil() {
+                return None;
+            }
+            match kind {
+                "question" => DismissalTarget::Question(project),
+                "result" => DismissalTarget::Result(project),
+                // Only store the canonical key matched by the inbox.
+                _ if id == format!("supervisor_question:{subject}:{project}") => {
+                    DismissalTarget::SupervisorQuestion(project)
+                }
+                _ => return None,
+            }
+        }
+        ("worker" | "operation", Some(project)) => {
+            if !project.is_empty() {
+                Uuid::parse_str(project).ok()?;
+            }
+            if kind == "worker" {
+                DismissalTarget::Worker
+            } else {
+                DismissalTarget::Operation
+            }
+        }
+        _ => return None,
+    };
+    (!subject.is_nil() && parts.next().is_none()).then_some((subject, target))
+}
+
 /// Invalid request revision or a subject that changed since it was read.
 #[derive(Debug, PartialEq, Eq)]
 pub enum RevisionError {
@@ -56,9 +113,14 @@ pub fn filter_dismissed(
 ) {
     let before = data.attention.len();
     for item in &mut data.attention {
-        item.dismissible = dismissible(&item.id)
-            && !matches!(item.kind, AttentionKind::Decision | AttentionKind::Question)
-            && !matches!(item.subject.kind.as_str(), "decision" | "question")
+        let eligible = match (&item.kind, item.subject.kind.as_str()) {
+            (AttentionKind::Question, "question") => item.id.starts_with("question:"),
+            (AttentionKind::Question | AttentionKind::Decision, _)
+            | (_, "decision" | "question") => false,
+            _ => !item.id.starts_with("question:"),
+        };
+        item.dismissible = eligible
+            && dismissible(&item.id)
             && !gates.contains(&item.subject.id)
             && !protected.contains(&item.id);
     }
@@ -199,18 +261,40 @@ mod tests {
     }
 
     #[test]
-    fn only_informational_entries_can_be_cleared() {
+    fn question_target_needs_exactly_one_real_project() {
+        let id = Uuid::from_u128(1);
+        let project = Uuid::from_u128(2);
+        assert_eq!(
+            dismissal_target(&format!("question:{id}:{project}")),
+            Some((id, DismissalTarget::Question(project)))
+        );
+        assert_eq!(
+            dismissal_target(&format!("supervisor_question:{id}:{project}")),
+            Some((id, DismissalTarget::SupervisorQuestion(project)))
+        );
+        for invalid in [
+            format!("supervisor_question:{id}"),
+            format!("supervisor_question:{}:{project}", id.simple()),
+            format!("supervisor_question:{id}:{}", Uuid::nil()),
+            format!("supervisor_question:{id}:{project}:"),
+            format!("question:{id}"),
+            format!("question:{id}:{}", Uuid::nil()),
+            format!("question:{id}:{project}:"),
+            format!("question:{}:{project}", Uuid::nil()),
+            format!("decision:{id}:{project}"),
+        ] {
+            assert_eq!(dismissal_target(&invalid), None);
+        }
+    }
+
+    #[test]
+    fn question_reminders_and_informational_entries_can_be_cleared() {
+        assert!(dismissible("question:abc:def"));
         assert!(dismissible("result:abc:def"));
         assert!(dismissible("internal_work:abc"));
         assert!(dismissible("operation:abc:def"));
         assert!(dismissible("worker:abc:def"));
-        for id in [
-            "decision:abc:def",
-            "question:abc",
-            "blocked:abc",
-            "",
-            "result: with space",
-        ] {
+        for id in ["decision:abc:def", "blocked:abc", "", "result: with space"] {
             assert!(!dismissible(id), "{id}");
         }
         assert!(!dismissible(&format!(
@@ -323,24 +407,24 @@ mod tests {
                 needs_you: Some(overview::total(0, false)),
                 ..Default::default()
             },
-            results: overview::Contribution {
+            questions: overview::Contribution {
                 attention: items,
                 ..Default::default()
             },
+            results: Default::default(),
             settlements: Default::default(),
             operations: Default::default(),
-            internal: Default::default(),
         }
     }
 
     #[test]
-    fn non_decision_overview_items_are_reachable_beyond_the_first_page() {
-        // Reproduce the reported ten Needs you entries with an empty decisions
-        // inbox, then exercise more entries than the default View All page.
+    fn open_questions_are_reachable_beyond_the_first_page() {
+        // Ten open questions with an empty decisions inbox, then more entries
+        // than the default View All page.
         for count in [10, DEFAULT_LIMIT + 10] {
             let overview = sources(
                 (0..count)
-                    .map(|n| item(AttentionKind::Failed, &format!("result:{n:03}")))
+                    .map(|n| item(AttentionKind::Question, &format!("question:{n:03}")))
                     .collect(),
             )
             .overview([], false);
@@ -376,25 +460,54 @@ mod tests {
         }
     }
 
+    /// Owner decision 2026-12-09: failed internal work, failed or blocked
+    /// tasks, offline workers and uncertain operations are not in the list or
+    /// in `needs_you`, whichever source reports them.
     #[test]
-    fn clearing_updates_both_views_and_cannot_hide_an_unresolved_decision() {
-        let mut sources = sources(vec![
-            item(AttentionKind::Failed, "result:1"),
-            item(AttentionKind::Failed, "result:2"),
-        ]);
+    fn only_owner_decisions_are_listed_and_counted() {
+        let mut sources = sources(vec![item(AttentionKind::Question, "question:1")]);
         sources.reviews.attention = vec![item(AttentionKind::Decision, "decision:1")];
-        let cleared = ["result:1".into(), "decision:1".into()].into();
-        sources.without_cleared(&cleared);
+        sources.results.attention = vec![
+            item(AttentionKind::Failed, "result:1"),
+            item(AttentionKind::Blocked, "blocked:1"),
+        ];
+        sources.attempts.attention = vec![item(AttentionKind::WorkerOffline, "worker:1")];
+        sources.operations.attention = vec![item(AttentionKind::UncertainOperation, "operation:1")];
+        sources.settlements.attention = vec![item(AttentionKind::InternalWork, "internal_work:1")];
+        let overview = sources.overview([], false);
+        assert_eq!(ids(&overview.attention), ["decision:1", "question:1"]);
+        assert_eq!(overview.counts.needs_you.value, Some(2));
+        assert!(!overview.attention[0].dismissible);
+        assert!(overview.attention[1].dismissible);
+        for kind in [
+            "internal_work",
+            "failed",
+            "blocked",
+            "worker_offline",
+            "uncertain_operation",
+        ] {
+            assert!(!AttentionKind::parse(kind).unwrap().listed(), "{kind}");
+        }
+        for kind in ["decision", "question", "sandbox_admission_deferred"] {
+            assert!(AttentionKind::parse(kind).unwrap().listed(), "{kind}");
+        }
+        assert!(!overview.sources.iter().any(|s| s.source == "questions"
+            && s.coverage.reason.as_deref() == Some("question_owner_not_mounted")));
+    }
+
+    #[test]
+    fn clearing_cannot_hide_an_unresolved_decision_or_question() {
+        let mut sources = sources(vec![item(AttentionKind::Question, "question:1")]);
+        sources.reviews.attention = vec![item(AttentionKind::Decision, "decision:1")];
+        let cleared = ["question:1".into(), "decision:1".into()].into();
         sources.without_cleared(&cleared);
         let overview = sources.overview([], false);
         assert_eq!(overview.counts.needs_you.value, Some(2));
         let (items, _, matching) = page(overview.attention, None, None, DEFAULT_LIMIT).unwrap();
         assert_eq!(matching, 2);
-        assert_eq!(ids(&items), ["decision:1", "result:2"]);
-        assert!(!items[0].dismissible);
-        assert!(items[1].dismissible);
+        assert_eq!(ids(&items), ["decision:1", "question:1"]);
         let (_, _, matching) =
-            page(items, Some(&AttentionKind::Failed), None, DEFAULT_LIMIT).unwrap();
+            page(items, Some(&AttentionKind::Question), None, DEFAULT_LIMIT).unwrap();
         assert_eq!(matching, 1);
     }
     #[test]

@@ -4,12 +4,15 @@
 use sqlx::PgPool;
 use uuid::Uuid;
 
-/// The environment `attempt` ran in, from its selection decision. A retry or
-/// continuation of it keeps that environment (its workspace and build cache).
+/// The environment `attempt` ran in while its project binding is still current.
+/// A settings edit invalidates inherited placement, so replacements choose
+/// their environment again under current policy and defaults.
 pub async fn ran_in(pool: &PgPool, attempt: Uuid) -> Option<String> {
     sqlx::query_scalar(
         "SELECT d.decision#>>'{project,environment}' FROM profiled_launches l \
-         JOIN intelligence_decisions d USING(decision_id) WHERE l.attempt_id=$1",
+         JOIN intelligence_decisions d USING(decision_id) \
+         JOIN project_execution_bindings b ON b.project_id=(l.execution_spec#>>'{lifecycle,project_id}')::uuid \
+         WHERE l.attempt_id=$1 AND b.revision=(l.execution_spec->>'project_revision')::bigint",
     )
     .bind(attempt)
     .fetch_optional(pool)
@@ -23,18 +26,20 @@ pub async fn ran_in(pool: &PgPool, attempt: Uuid) -> Option<String> {
 /// is listed by the inventory a node stores after reporting its template
 /// ready (spec 0017 §6.3), which carries the definition pinning that digest.
 pub async fn listed(pool: &PgPool, environment: &str, now_ms: i64) -> bool {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM intelligence_node_snapshots s, \
-         jsonb_array_elements(s.snapshot->'harnesses') h \
-         WHERE (s.snapshot->>'expires_at_ms')::bigint > $2 \
-         AND $1 IN (h#>>'{environment,id}', (h#>>'{environment,id}')||'@'||(h#>>'{environment,version}')))",
-    )
+    sqlx::query_scalar(&format!(
+        "SELECT EXISTS(SELECT 1 FROM intelligence_node_snapshots s WHERE {LISTS_ENVIRONMENT})"
+    ))
     .bind(environment)
     .bind(now_ms)
     .fetch_one(pool)
     .await
     .unwrap_or(true)
 }
+
+/// Inventory predicate for snapshot alias `s`, environment $1 and time $2.
+pub const LISTS_ENVIRONMENT: &str = "(s.snapshot->>'expires_at_ms')::bigint > $2 \
+    AND EXISTS(SELECT 1 FROM jsonb_array_elements(s.snapshot->'harnesses') h \
+    WHERE $1 IN (h#>>'{environment,id}', (h#>>'{environment,id}')||'@'||(h#>>'{environment,version}')))";
 
 /// The environment limits (spec 0017 §6.7): a Settings value of their own,
 /// read at every use and sent to the builder inside each job. The defaults

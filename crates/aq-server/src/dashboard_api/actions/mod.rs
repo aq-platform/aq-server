@@ -94,19 +94,26 @@ pub fn routes(registry: Arc<Registry>) -> Router<AppState> {
 type ActionRoute = (State<AppState>, DashboardUser, Extension<Arc<Registry>>);
 async fn post_action(
     (State(state), DashboardUser(user), Extension(registry)): ActionRoute,
+    crate::checkpoint_feedback::CommentOrigin(origin): crate::checkpoint_feedback::CommentOrigin,
     receipt: Option<Extension<AdmissionReceipt>>,
     body: Result<Json<json::UniqueJson>, axum::extract::rejection::JsonRejection>,
 ) -> Result<(StatusCode, Json<OperationResponse>), ApiError> {
     let Json(json::UniqueJson(raw)) = body.map_err(|e| ApiError::for_status(e.status()))?;
     let request: ActionRequest = serde_json::from_value(raw).map_err(|_| ApiError::invalid())?;
-    let operation = registry
-        .for_user(&state, &user)
-        .submit_observed(
+    // A Results comment written here records how this request was authenticated.
+    let comment = matches!(request.kind.as_str(), "result.comment" | "comment.revise");
+    let operation = crate::checkpoint_feedback::with_origin(
+        origin,
+        registry.for_user(&state, &user).submit_observed(
             request,
             receipt.as_ref().map(|r| &r.0),
             RequestOrigin::Union,
-        )
-        .await?;
+        ),
+    )
+    .await?;
+    if comment && let Err(error) = crate::checkpoint_feedback::deliver_pending(&state, 16).await {
+        tracing::warn!(?error, "checkpoint feedback stays queued");
+    }
     let status = operation_status(&operation);
     let response = response(&state, operation);
     if let Some(receipt) = receipt {

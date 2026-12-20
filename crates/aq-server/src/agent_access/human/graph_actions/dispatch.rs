@@ -1,6 +1,9 @@
 //! Execute a validated Graph action against the observed subject and retain its native intent.
 use super::*;
 use crate::agent_access::{settlement_post, settlement_service_identity};
+use crate::project_bindings::workspace::creation;
+/// Graph refused the change itself (for example an open child of a task being completed).
+const GRAPH_REJECTED: &str = "graph_rejected";
 pub(super) struct Dispatch<'a, P> {
     pub action: &'a GraphAction<P>,
     pub state: &'a AppState,
@@ -66,7 +69,7 @@ impl Subject {
         // A matching version means Graph rejected the change itself, e.g. an open child.
         match current(graph, self.workspace, self.id, P::ENTITY).await {
             Ok(node) if node["version"].as_u64() == Some(self.version) => {
-                existing::disposition(Disposition::Rejected)
+                Outcome::refused(GRAPH_REJECTED)
             }
             Ok(node) => node["version"].as_u64().map_or_else(
                 || Outcome::conflict(BTreeMap::new()),
@@ -90,9 +93,7 @@ impl Subject {
                 aq_human_work::task_graph::leading_guards(operations),
             ),
             409 if code(&raw) == Some("conflict") => self.conflict::<P>(graph).await,
-            400 | 401 | 403 | 404 | 422 if code(&raw).is_some() => {
-                existing::disposition(Disposition::Rejected)
-            }
+            400 | 401 | 403 | 404 | 422 if code(&raw).is_some() => Outcome::refused(GRAPH_REJECTED),
             _ => Outcome::unknown(),
         }
     }
@@ -113,23 +114,63 @@ impl<P: GraphPayload> Dispatch<'_, P> {
         if let Some(change) = self.payload.route_change() {
             return subject.route(self.state, change).await;
         }
+        if let Some(edit) = self.payload.cross_dependency() {
+            return cross_project::execute(
+                self.state,
+                self.user,
+                self.request,
+                &record,
+                subject.id,
+                edit,
+                self.payload.resume_held(),
+            )
+            .await;
+        }
         let mutations = match self.mutations(graph, &subject).await? {
             Ok(mutations) => mutations,
             Err(outcome) => return Ok(outcome),
         };
-        if self.blocked(subject.id).await? {
-            return Ok(existing::disposition(Disposition::Rejected));
+        if let Some(reason) = self.blocked(subject.id).await? {
+            return Ok(Outcome::refused(reason));
         }
         let edge = async {
             let operations:Vec<_>=self.action.guards.iter().map(|(id,version)|json!({"op":"update_node","id":id,"expected_version":version,"patch":{}})).chain(mutations).collect();
             let id = self.payload.operation_id();
             let bytes = self.body(id, &operations)?;
             let service = settlement_service_identity(graph, subject.workspace)?;
-            if !(journal::Admission {
+            let workspace = match creation::prepare(
+                self.state,
+                &record,
+                id,
+                self.payload.workspace_requirements(),
+            )
+            .await
+            {
+                Ok(workspace) => workspace,
+                Err(AppError::WorkspaceServiceUnavailable) => {
+                    return Ok(Outcome::refused("workspace_service_unavailable"));
+                }
+                Err(AppError::WorkspaceServicesUnsupported) => {
+                    return Ok(Outcome::refused("workspace_services_unsupported"));
+                }
+                Err(error) => return Err(error),
+            };
+            let recovery = self
+                .payload
+                .reopen_unretained()
+                .map(|report| journal::Reopen {
+                    task: subject.id,
+                    report,
+                    content_revision: subject.node["content_revision"].as_u64(),
+                    reason: self.request.reason.as_deref().unwrap_or_default(),
+                });
+            if let Some(reason) = (journal::Admission {
                 id,
                 record: &record,
                 service: &service,
                 body: &bytes,
+                recovery,
+                workspace: &workspace,
                 #[cfg(feature = "project_environments")]
                 needs_task: (P::KIND == needs::ACTION).then_some((
                     subject.id,
@@ -139,7 +180,7 @@ impl<P: GraphPayload> Dispatch<'_, P> {
             .retain(self.state, self.user)
             .await?
             {
-                return Ok(existing::disposition(Disposition::Rejected));
+                return Ok(Outcome::refused(reason));
             }
             // After retaining the intent, a transport failure leaves the effect unknown.
             let posted = tokio::time::timeout(
@@ -147,10 +188,20 @@ impl<P: GraphPayload> Dispatch<'_, P> {
                 settlement_post(graph, subject.workspace, bytes),
             )
             .await;
-            match posted {
-                Ok(Ok(response)) => Ok(subject.outcome::<P>(graph, response, &operations).await),
-                _ => Ok(Outcome::unknown()),
+            let outcome = match posted {
+                Ok(Ok(response)) => subject.outcome::<P>(graph, response, &operations).await,
+                _ => Outcome::unknown(),
+            };
+            if !workspace.is_empty() {
+                return journal::settle_workspace(
+                    self.state,
+                    record.binding.project_id,
+                    id,
+                    outcome,
+                )
+                .await;
             }
+            Ok(outcome)
         };
         let Some(blocker) = self.payload.resume_held() else {
             return edge.await;
@@ -192,8 +243,7 @@ impl<P: GraphPayload> Dispatch<'_, P> {
                 &subject.node,
                 action,
             )
-            .await
-            .map(Ok);
+            .await;
         }
         if P::ACTIVATE_SUBTREE {
             return subtree::plan(rt, subject.workspace, subject.id, subject.version).await;
@@ -207,26 +257,44 @@ impl<P: GraphPayload> Dispatch<'_, P> {
             version: subject.version,
             node: &subject.node,
         };
+        if let Some(reason) = payload.refusal(&current) {
+            return Ok(Err(Outcome::refused(reason)));
+        }
+        if let Some(parent) = payload.parent_set() {
+            let at = (subject.workspace, &subject.node);
+            if let Some(reason) = parent::refusal(self.state, rt, at, parent).await? {
+                return Ok(Err(Outcome::refused(reason)));
+            }
+        }
         payload.operations(&current).map(Ok).map_err(|_| invalid())
     }
-    async fn blocked(&self, subject: Uuid) -> Result<bool> {
-        if P::never_attempted() || P::not_held() {
+    /// Why the action is refused before Graph is called, as a reason code (11ea08ad:
+    /// a `task.complete` refused while a new attempt holds the task said nothing).
+    async fn blocked(&self, subject: Uuid) -> Result<Option<&'static str>> {
+        let never_attempted = P::never_attempted() && self.payload.reopen_unretained().is_none();
+        if never_attempted || P::not_held() {
             let attempted: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM execution_attempts WHERE task_id=$1 AND ($2 OR holds_task))",
             )
             .bind(subject)
-            .bind(P::never_attempted())
+            .bind(never_attempted)
             .fetch_one(&self.state.store.pool)
             .await
             .map_err(|_| AppError::Internal)?;
             if attempted {
-                return Ok(true);
+                return Ok(Some(if never_attempted {
+                    "task_has_attempts"
+                } else {
+                    "task_held_by_attempt"
+                }));
             }
         }
-        if P::never_granted() {
-            return crate::role_settings::granted(&self.state.store.pool, subject).await;
+        if P::never_granted()
+            && crate::role_settings::granted(&self.state.store.pool, subject).await?
+        {
+            return Ok(Some("task_attempt_granted"));
         }
-        Ok(false)
+        Ok(None)
     }
     fn body(&self, id: Uuid, operations: &[Value]) -> Result<Vec<u8>> {
         let reason = self

@@ -7,10 +7,7 @@ use crate::{
     error::{AppError, db},
 };
 mod http;
-use aq_routing::{
-    Class, CompactRoute, Placement, Route, Source,
-    classify::{self, Options},
-};
+use aq_routing::{Class, CompactRoute, Placement, Route, Source, classify::Options};
 pub use aq_routing::{StoredRoute, Written};
 pub(crate) use http::{admin_routes, settings_routes, view};
 use serde_json::json;
@@ -69,6 +66,13 @@ async fn store(
     // An unreadable route is replaced like no route, so placement can clear it (spec 0011 §4).
     let stored = CompactRoute::from_metadata(&node["metadata"]).unwrap_or(None);
     if !aq_routing::may_replace(stored.as_ref(), by) {
+        return Ok(Written::Stale);
+    }
+    // A required harness is never swapped for one that cannot satisfy the task (e3a91f5c).
+    let next = route.map(|r| r.compact(0)).transpose();
+    let next = next.map_err(|e| AppError::BadRequest(e.to_string()))?;
+    if !aq_routing::keeps_required_harnesses(stored.as_ref(), by, next.as_ref()) {
+        tracing::info!(%task, "route write refused: it would drop a required harness or local inference");
         return Ok(Written::Stale);
     }
     let pool = &state.store.pool;
@@ -222,14 +226,19 @@ pub async fn set_enabled(pool: &PgPool, on: bool) -> Result<(), AppError> {
     let in_effect = aq_playbook_authoring::active(pool, ROUTING_SOURCE).await?;
     if on && !in_effect.is_some_and(|run| run.deployed) {
         return Err(AppError::Conflict(
-            "Routing can be turned on once a routing playbook is active".into(),
+            aq_playbook_authoring::settings_backend::ROUTING_NEEDS_PLAYBOOK.into(),
         ));
     }
-    sqlx::query("UPDATE routing_state SET enabled=$1 WHERE singleton")
-        .bind(on)
-        .execute(pool)
-        .await
-        .map_err(db)?;
+    // No fence: a change applies at the current revision and takes the next one.
+    sqlx::query(
+        "UPDATE routing_state SET enabled=$1,revision=revision+1,updated_by=NULL,
+            updated_at_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint
+         WHERE singleton AND enabled<>$1",
+    )
+    .bind(on)
+    .execute(pool)
+    .await
+    .map_err(db)?;
     Ok(())
 }
 
@@ -251,7 +260,8 @@ async fn no_document(pool: &PgPool) -> bool {
 /// for an empty document or when nothing the agent would see changed. A server without an
 /// open playbook engine, or without the source, only logs: the save has succeeded.
 pub async fn author(state: &AppState) {
-    if no_document(&state.store.pool).await {
+    // Scoped descriptions are compiled only by an explicit library request.
+    if cfg!(feature = "scoped_playbooks") || no_document(&state.store.pool).await {
         return;
     }
     if let Err(error) = aq_playbook_authoring::author(state, ROUTING_SOURCE).await {
@@ -275,28 +285,13 @@ pub(crate) async fn reconcile(state: AppState) {
     }
 }
 
-/// What Settings offers: each class that has a level document in the active role
-/// snapshot (a level's id is the router's class, spec 0014 §5.2) with that document's
-/// name and description, and every (provider, harness) pair of that level's candidates. Worker inventory is not read: a
-/// route may name what no worker can run now, and placement makes such a route wait.
+/// What an automatic playbook may route to, both when authored and at dispatch.
+/// Owner routes instead check the requested profile with [`class_assigned`].
 pub async fn options(state: &AppState) -> Result<Options, AppError> {
-    let mut options = Options::default();
-    let Some(snapshot) = crate::role_settings::active(&state.store.pool).await? else {
-        return Ok(options);
-    };
-    for profile in snapshot.intelligence_profiles() {
-        if let Ok(class) = profile.id.parse::<Class>() {
-            let candidates =
-                (profile.candidates.iter()).map(|c| (c.provider.as_str(), c.harnesses.as_slice()));
-            options.classes.insert(class, classify::offers(candidates));
-            let described = classify::Described {
-                name: profile.name.clone(),
-                description: profile.description.clone(),
-            };
-            options.described.insert(class, described);
-        }
-    }
-    Ok(options)
+    let snapshot = crate::role_settings::active(&state.store.pool).await?;
+    Ok(snapshot.map_or_else(Options::default, |s| {
+        aq_selection::automatic_routing_options(s.intelligence_profiles())
+    }))
 }
 
 /// Whether the active role snapshot has the level document of the class.

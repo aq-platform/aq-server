@@ -29,6 +29,7 @@ type Receipts = Arc<Mutex<HashMap<String, (Vec<u8>, Value)>>>;
 pub(crate) struct Graph {
     pub(crate) nodes: Arc<Mutex<HashMap<Uuid, Value>>>,
     pub(crate) posts: Arc<Mutex<Vec<Value>>>,
+    pub(crate) contexts: Arc<Mutex<HashMap<Uuid, Value>>>,
     pub(crate) reply: Arc<Mutex<Option<(u16, Value)>>>,
     bodies: Arc<Mutex<Vec<Vec<u8>>>>,
     receipts: Receipts,
@@ -54,6 +55,24 @@ async fn read_node(State(g): State<Graph>, Path((workspace, id)): Path<(Uuid, Uu
         .filter(|n| n["workspace_id"] == json!(workspace))
     {
         Some(n) => graph_response(200, n),
+        None => graph_response(
+            404,
+            &json!({"error":{"code":"not_found","message":"missing"}}),
+        ),
+    }
+}
+async fn read_context(
+    State(g): State<Graph>,
+    Path((workspace, id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    match g
+        .contexts
+        .lock()
+        .unwrap()
+        .get(&id)
+        .filter(|v| v["node"]["workspace_id"] == json!(workspace))
+    {
+        Some(context) => graph_response(200, context),
         None => graph_response(
             404,
             &json!({"error":{"code":"not_found","message":"missing"}}),
@@ -88,6 +107,35 @@ async fn mutate(State(g): State<Graph>, headers: HeaderMap, bytes: Bytes) -> Res
     if g.timeout_after_commit.swap(false, Ordering::SeqCst) {
         g.committed.notify_one();
         return std::future::pending().await;
+    }
+    graph_response(status, &reply)
+}
+
+async fn cross_mutate(State(g): State<Graph>, bytes: Bytes) -> Response {
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    g.posts.lock().unwrap().push(body.clone());
+    let key = body["operation_id"].as_str().unwrap().to_owned();
+    if let Some((original, receipt)) = g.receipts.lock().unwrap().get(&key) {
+        assert_eq!(original, bytes.as_ref());
+        return graph_response(200, receipt);
+    }
+    let (status, reply) = g
+        .reply
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("cross-project reply");
+    if status == 200 {
+        g.receipts
+            .lock()
+            .unwrap()
+            .insert(key, (bytes.to_vec(), reply.clone()));
+        let task = body["task_id"].as_str().unwrap().parse().unwrap();
+        g.nodes.lock().unwrap().get_mut(&task).unwrap()["version"] =
+            json!(reply["version"].as_str().unwrap().parse::<u64>().unwrap());
+    }
+    if g.timeout_after_commit.swap(false, Ordering::SeqCst) {
+        return graph_response(200, &json!({}));
     }
     graph_response(status, &reply)
 }
@@ -231,7 +279,12 @@ pub(crate) async fn graph_runtime(
         .route("/v1/workspaces/{w}/nodes/{id}", get(read_node))
         .route("/v1/workspaces/{w}/nodes/{id}/history", get(read_history))
         .route("/v1/workspaces/{w}/nodes/{id}/tree", get(read_tree))
+        .route("/v1/workspaces/{w}/nodes/{id}/context", get(read_context))
         .route("/v1/workspaces/{w}/mutations", post(mutate))
+        .route(
+            "/v1/workspaces/{w}/cross-project-dependencies",
+            post(cross_mutate),
+        )
         .with_state(graph.clone());
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
@@ -343,9 +396,89 @@ impl Fixture {
     }
 }
 
+#[tokio::test]
+async fn milestone_command_sets_and_clears_capture_policy_in_work() {
+    let x = setup().await;
+    let task = Uuid::new_v4();
+    let node = node(task, x.workspace(), "task", 1);
+    x.put(node.clone());
+    x.graph.contexts.lock().unwrap().insert(
+        task,
+        json!({
+            "node":node,"nodes":[],"edges":[],"pinned_revisions":[],
+            "truncated":false,"omitted_relationships":{}
+        }),
+    );
+    let app = aq_server::build_admin_router(x.f.state.clone());
+    let work = format!("/api/human/projects/{}/tasks/{task}/work", x.project());
+    let send = |request: axum::http::request::Builder, body: Body| {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    request
+                        .header("x-aq-dev-email", "owner@localhost")
+                        .header("x-aq-request", "1")
+                        .header("content-type", "application/json")
+                        .body(body)
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body: Value =
+                serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["data"].clone()
+        }
+    };
+    let original = send(Request::get(&work), Body::empty()).await;
+    assert_eq!(original["milestone"], false);
+    assert!(original["capture_policy"].is_null());
+
+    let set = |requirements: Value| {
+        send(
+            Request::post("/api/v1/commands/task.milestone.set"),
+            Body::from(
+                json!({
+                    "operation_id":Uuid::new_v4(),"params":{
+                        "task_id":task,"project_id":x.project(),"expected_version":"1",
+                        "requirements":requirements
+                    }
+                })
+                .to_string(),
+            ),
+        )
+    };
+    let set_result = set(json!([
+        {"kind":"image","description":"Show the finished checkout","count":1},
+        {"kind":"video","description":"Place an order","count":1}
+    ]))
+    .await;
+    assert_eq!(set_result["disposition"], "confirmed", "{set_result}");
+    let marked = send(Request::get(&work), Body::empty()).await;
+    assert_eq!(marked["milestone"], true);
+    let requirements = marked["capture_policy"]["requirements"].as_array().unwrap();
+    assert_eq!(requirements.len(), 2);
+    assert_eq!(requirements[0]["scenario"], "Show the finished checkout");
+    assert_eq!(requirements[1]["kind"], "video");
+    assert_eq!(requirements[1]["count"], 1);
+
+    let cleared_result = set(Value::Null).await;
+    assert_eq!(
+        cleared_result["disposition"], "confirmed",
+        "{cleared_result}"
+    );
+    let cleared = send(Request::get(&work), Body::empty()).await;
+    assert_eq!(cleared["milestone"], false);
+    assert!(cleared["capture_policy"].is_null());
+}
+
 mod history;
 mod knowledge;
 mod lifecycle;
+mod parent;
 mod routing;
 mod supervisors;
 mod task_creation;

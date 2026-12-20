@@ -10,6 +10,7 @@ use aq_delivery::{
     retained_publication as publication,
 };
 use publication::Identity;
+use std::collections::HashMap;
 
 /// One push: its operation, lease and exact source commit.
 type Push = (Uuid, Option<String>, Option<String>);
@@ -26,16 +27,92 @@ struct Journal {
     push_allowed: AtomicBool,
     /// Every push: its operation, lease and exact source commit.
     pushes: Mutex<Vec<Push>>,
+    /// aq-git's own journal of one operation: `intent` (pending, never
+    /// dispatched), `dispatched`, `applied` or `absent` (no journal).
+    journals: Mutex<HashMap<Uuid, &'static str>>,
+    /// An operation without an entry in `journals` has no aq-git journal.
+    absent_by_default: AtomicBool,
+    /// One field of an `intent` journal that names something else.
+    forged: Mutex<Option<(&'static str, Value)>>,
+    checkpoint: Mutex<Option<(Uuid, Uuid)>>,
+    publish_barriers: Mutex<Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>>,
+}
+impl Journal {
+    fn set(&self, operation: Uuid, journal: &'static str) {
+        self.journals.lock().unwrap().insert(operation, journal);
+    }
+    /// The journal aq-git answers for `operation`, echoing the exact request it binds.
+    fn bound(
+        &self,
+        operation: Uuid,
+        repo: &GitTarget,
+        (reference, old, source): (&str, Option<&str>, &str),
+    ) -> Option<std::result::Result<Value, GitFailure>> {
+        let state = self.journals.lock().unwrap().get(&operation).copied();
+        let state = match state {
+            Some(state) => state,
+            None if self.absent_by_default.load(Ordering::SeqCst) => "absent",
+            None => return None,
+        };
+        let mut journal = json!({"operation_id":operation,"repository_id":repo.repository_id,
+            "binding_generation":repo.binding_generation,"source_ref":reference,"target":reference,
+            "expected_source":source,"expected_old":old});
+        let fields = match state {
+            "absent" => {
+                return Some(Err(GitFailure {
+                    code: "operation_not_found".into(),
+                    message: "unknown operation".into(),
+                    transient: false,
+                    details: Value::Null,
+                }));
+            }
+            "intent" => {
+                json!({"generation":1,"status":"pending","phase":"intent","published":false})
+            }
+            "dispatched" => {
+                json!({"generation":7,"status":"pending","phase":"dispatched","published":false})
+            }
+            "applied" => json!({"generation":3,"status":"complete","phase":"complete",
+                "outcome":"applied","published":true,"receipt":{"outcome":"applied","target":reference}}),
+            other => panic!("unknown journal {other}"),
+        };
+        for (key, value) in fields.as_object().unwrap() {
+            journal[key] = value.clone();
+        }
+        if state == "intent"
+            && let Some((field, value)) = self.forged.lock().unwrap().clone()
+        {
+            journal[field] = value;
+        }
+        Some(Ok(journal))
+    }
 }
 #[async_trait::async_trait]
 impl GitPort for Journal {
+    async fn prepare_checkpoint(
+        &self,
+        candidate: Uuid,
+        _: &GitTarget,
+        head: &str,
+        handle: Uuid,
+    ) -> std::result::Result<(), GitFailure> {
+        assert_eq!(*self.checkpoint.lock().unwrap(), Some((candidate, handle)));
+        assert_eq!(self.head.lock().unwrap().as_deref(), Some(head));
+        Err(GitFailure {
+            code: "object_unavailable".into(),
+            message: "commit is unavailable locally".into(),
+            transient: false,
+            details: Value::Null,
+        })
+    }
+
     async fn inspect_publication(
         &self,
         original: Uuid,
-        _: &GitTarget,
-        _: &str,
-        _: Option<&str>,
-        _: &str,
+        repo: &GitTarget,
+        reference: &str,
+        old: Option<&str>,
+        source: &str,
     ) -> std::result::Result<Value, GitFailure> {
         if self.unavailable.load(Ordering::SeqCst) {
             return Err(GitFailure {
@@ -44,6 +121,9 @@ impl GitPort for Journal {
                 transient: true,
                 details: Value::Null,
             });
+        }
+        if let Some(journal) = self.bound(original, repo, (reference, old, source)) {
+            return journal;
         }
         if self.refused.load(Ordering::SeqCst) {
             return Ok(
@@ -97,10 +177,27 @@ impl GitPort for Journal {
         expected_old: Option<&str>,
         expected_source: Option<&str>,
     ) -> std::result::Result<RefPublication, GitFailure> {
-        assert!(
-            self.push_allowed.load(Ordering::SeqCst),
-            "recovery must never publish or force"
+        let journal = self.journals.lock().unwrap().get(&operation).copied();
+        assert_ne!(
+            journal,
+            Some("dispatched"),
+            "a dispatched operation is never sent again"
         );
+        if journal == Some("intent") {
+            // aq-git goes on with the original request it journaled: the same
+            // operation UUID, source and lease, never forced.
+            self.set(operation, "applied");
+        } else {
+            assert!(
+                self.push_allowed.load(Ordering::SeqCst),
+                "recovery must never publish or force"
+            );
+        }
+        let barriers = self.publish_barriers.lock().unwrap().clone();
+        if let Some((entered, resume)) = barriers {
+            entered.wait().await;
+            resume.wait().await;
+        }
         self.pushes.lock().unwrap().push((
             operation,
             expected_old.map(str::to_owned),
@@ -134,49 +231,137 @@ impl GitPort for Journal {
 #[derive(Default)]
 struct Forge {
     branch: Mutex<Option<Option<String>>>,
+    /// The ancestor and descendant of a branch advanced outside publication.
+    ancestry: Mutex<Option<(String, String)>>,
+    /// The head branch of each pull request the forge created.
+    opened: Mutex<Vec<String>>,
+    green_queue: AtomicBool,
+    merge_observation: Mutex<Option<aq_delivery::TaskPullRequest>>,
+    merge_reads: AtomicUsize,
+    enqueues: Mutex<Vec<String>>,
+}
+impl Forge {
+    fn pull_request(number: u64, head: &str) -> PullRequest {
+        PullRequest {
+            number,
+            url: format!("https://example.invalid/pull/{number}"),
+            head_sha: head.into(),
+            base_branch: "main".into(),
+            base_sha: "c".repeat(40),
+            state: aq_delivery::PullRequestState::Open,
+            mergeability: aq_delivery::Mergeability::Unknown,
+        }
+    }
 }
 fn unread<T>() -> GitHubResult<T> {
     Err(GitHubApiError::Unconfigured)
 }
 #[async_trait::async_trait]
 impl GitHubAdapter for Forge {
+    async fn delivery_pull_request(
+        &self,
+        _: &GitHubRepository,
+        _: u64,
+    ) -> GitHubResult<Option<aq_delivery::TaskPullRequest>> {
+        self.merge_reads.fetch_add(1, Ordering::SeqCst);
+        Ok(self.merge_observation.lock().unwrap().clone())
+    }
+
+    async fn branch_has_draft(&self, _: &GitHubRepository, _: &str) -> GitHubResult<bool> {
+        Ok(false)
+    }
+
+    /// Finds the open pull request of `head`, or creates it once the branch is published.
     async fn open_or_find(
         &self,
         _: &GitHubRepository,
-        _: &str,
+        head: &str,
         _: &str,
         _: &str,
         _: &str,
     ) -> GitHubResult<PullRequest> {
-        unread()
+        let Some(Some(sha)) = self.branch.lock().unwrap().clone() else {
+            return unread();
+        };
+        let mut opened = self.opened.lock().unwrap();
+        let number = match opened.iter().position(|branch| branch == head) {
+            Some(index) => index + 1,
+            None => {
+                opened.push(head.into());
+                opened.len()
+            }
+        };
+        Ok(Self::pull_request(number as u64, &sha))
     }
-    async fn pull_request(&self, _: &GitHubRepository, _: u64) -> GitHubResult<PullRequest> {
-        unread()
+    async fn pull_request(&self, _: &GitHubRepository, number: u64) -> GitHubResult<PullRequest> {
+        let Some(Some(sha)) = self.branch.lock().unwrap().clone() else {
+            return unread();
+        };
+        if number == 0 || number as usize > self.opened.lock().unwrap().len() {
+            return unread();
+        }
+        Ok(Self::pull_request(number, &sha))
     }
     async fn checks(
         &self,
-        _: &GitHubRepository,
-        _: u64,
+        repo: &GitHubRepository,
+        number: u64,
         _: Option<&[String]>,
     ) -> GitHubResult<Checks> {
-        unread()
+        if !self.green_queue.load(Ordering::SeqCst) {
+            return unread();
+        }
+        let mut pull = self.pull_request(repo, number).await?;
+        pull.mergeability = aq_delivery::Mergeability::Clean;
+        Ok(Checks {
+            state: aq_delivery::ChecksState::Passed,
+            failed: vec![],
+            required: vec!["checks".into()],
+            pull_request: pull,
+            merge_queue: true,
+            required_progress: None,
+        })
     }
     async fn merge(
         &self,
-        _: &GitHubRepository,
-        _: u64,
+        repo: &GitHubRepository,
+        number: u64,
         _: MergeMethod,
+        head: &str,
         _: &str,
-        _: &str,
-        _: QueueWait,
+        _: QueueWait<'_>,
     ) -> GitHubResult<MergeOutcome> {
-        unread()
+        let checks = self.checks(repo, number, None).await?;
+        assert_eq!(checks.pull_request.head_sha, head);
+        self.enqueues.lock().unwrap().push(head.into());
+        Ok(MergeOutcome::Enqueued {
+            enqueued_at_ms: NOW as i64,
+        })
     }
     async fn close(&self, _: &GitHubRepository, _: u64) -> GitHubResult<PullRequest> {
         unread()
     }
     async fn branch_head(&self, _: &GitHubRepository, _: &str) -> GitHubResult<Option<String>> {
         self.branch.lock().unwrap().clone().map_or_else(unread, Ok)
+    }
+    async fn compare_commits(
+        &self,
+        _: &GitHubRepository,
+        base: &str,
+        head: &str,
+        _: bool,
+    ) -> GitHubResult<aq_delivery::CommitComparison> {
+        match self.ancestry.lock().unwrap().as_ref() {
+            Some((ancestor, descendant)) if ancestor == base && descendant == head => {
+                Ok(aq_delivery::CommitComparison {
+                    ahead_by: 1,
+                    behind_by: 0,
+                    merge_base_commit: aq_delivery::CommitOid { sha: base.into() },
+                    commits: vec![],
+                })
+            }
+            _ => unread(),
+        }
     }
     async fn delete_branch(&self, _: &GitHubRepository, _: &str) -> GitHubResult<BranchDeletion> {
         unread()
@@ -208,6 +393,10 @@ struct Case {
 impl Case {
     async fn new() -> Self {
         let env = Box::pin(auto_env("not_required", axum::http::StatusCode::OK)).await;
+        Self::of(env).await
+    }
+    /// The publication recovery case of `env`'s result.
+    async fn of(env: AutoEnv) -> Self {
         let pool = env.f.db.pool().await;
         let report = env.report.report_id;
         let project = env.f.selection.lineage.project_id;
@@ -224,9 +413,15 @@ impl Case {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        let id = publication::identity(&pool, project, report, &revision, repo)
-            .await
-            .unwrap();
+        let id = publication::identity(
+            &mut pool.acquire().await.unwrap(),
+            project,
+            report,
+            &revision,
+            repo,
+        )
+        .await
+        .unwrap();
         let target = DeliveryTarget {
             git: GitTarget {
                 repository_id: repo,
@@ -247,6 +442,11 @@ impl Case {
             landed: AtomicBool::new(false),
             push_allowed: AtomicBool::new(false),
             pushes: Mutex::new(vec![]),
+            journals: Mutex::new(HashMap::new()),
+            absent_by_default: AtomicBool::new(false),
+            forged: Mutex::new(None),
+            checkpoint: Mutex::new(None),
+            publish_barriers: Mutex::default(),
         });
         let forge = Arc::new(Forge::default());
         let delivery = Delivery::new(journal.clone(), forge.clone());
@@ -318,6 +518,9 @@ impl Case {
     async fn duplicate_with_id(&self) -> (aq_delivery::commands::Completion, Uuid) {
         let request = self.request();
         let duplicate = self.original().await;
+        (self.step(duplicate, &request).await, duplicate)
+    }
+    async fn step(&self, operation: Uuid, request: &Value) -> aq_delivery::commands::Completion {
         let mut tx = self.pool.begin().await.unwrap();
         sqlx::query("SET LOCAL lock_timeout='10s'")
             .execute(&mut *tx)
@@ -335,14 +538,14 @@ impl Case {
                 service: Some(&self.delivery),
                 target: Some(&self.target),
             },
-            FrozenCommand::new(duplicate, "branch.publish", &request),
+            FrozenCommand::new(operation, "branch.publish", request),
             NOW as i64,
         )
         .await
         .unwrap()
         .unwrap();
         tx.commit().await.unwrap();
-        (step, duplicate)
+        step
     }
     /// Settings `delivery-limits.publication_refusal_limit`.
     async fn refusal_limit(&self, limit: u64) {
@@ -399,6 +602,114 @@ impl Case {
             .unwrap()
     }
 }
+#[tokio::test]
+async fn owner_publication_command_reads_retained_outcome_only_for_its_repository() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let c = Box::pin(Case::new()).await;
+    let original = c.original().await;
+    // The receipt remains readable after the originating outbox row is gone.
+    sqlx::query(
+        "INSERT INTO delivery_decisions(result_id,task_id,decision,reason,reannounced_refusal,decided_at_ms)
+         VALUES($1,$2,'held',$3,'identity_conflict',1)",
+    )
+    .bind(c.id.report_id)
+    .bind(c.id.task_id)
+    .bind(publication::HOST_REFUSAL_HOLD)
+    .execute(&c.pool)
+    .await
+    .unwrap();
+    let git = tempfile::tempdir().unwrap();
+    let socket = git.path().join("git.sock");
+    let calls = super::super::git_peer::silent_git(&socket);
+    let config = aq_server::source_retention::SourceRetentionConfig {
+        keep_per_task: 2,
+        max_age: 30 * 86400,
+        staging_root: git.path().join("staging"),
+        git_root: git.path().join("git"),
+        git_socket: socket,
+        bulk_concurrency: 2,
+        incomplete_ttl_secs: 60,
+        git_deadline_ms: 30_000,
+    };
+    let mut state = c.env.f.state.clone();
+    state.source_retention = Some(Arc::new(
+        aq_server::source_retention::Runtime::new(config).unwrap(),
+    ));
+    let app = aq_server::build_admin_router(state);
+    let params = json!({"project_id":c.id.project_id,"report_id":c.id.report_id,
+        "revision":c.id.revision,"repository_id":c.id.repository_id});
+    // Go through the mounted registry endpoint, including query construction
+    // and the handler's retained-result authorization, rather than inspect().
+    for repository in [c.id.repository_id, Uuid::new_v4()] {
+        let mut params = params.clone();
+        params["repository_id"] = json!(repository);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/commands/result.publication.show")
+                    .header("x-aq-dev-email", "owner@localhost")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"params":params}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 262144).await.unwrap()).unwrap();
+        if repository == c.id.repository_id {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["identity"], json!(c.id));
+            let operations = body["operations"].as_array().unwrap();
+            assert_eq!(operations.len(), 1, "{body}");
+            assert_eq!(operations[0]["operation_id"], json!(original));
+            assert_eq!(operations[0]["status"], "refused");
+            assert_eq!(operations[0]["diagnostic"], "remote_rejected");
+            assert_eq!(operations[0]["reason"], "unreachable");
+            assert_eq!(body["host_refusal"]["class"], "permanent");
+            assert_eq!(body["host_refusal"]["code"], "identity_conflict");
+            assert_eq!(
+                body["delivery_decision"]["reason"],
+                publication::HOST_REFUSAL_HOLD
+            );
+        } else {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(
+                body.get("identity").is_none()
+                    && body.get("operations").is_none()
+                    && body.get("host_refusal").is_none(),
+                "{body}"
+            );
+        }
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "inspection sends nothing to aq-git"
+    );
+    // Inspection cannot create a publication dispatch or mutate the retained outcome.
+    let dispatches: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM retained_publication_dispatches WHERE report_id=$1",
+    )
+    .bind(c.id.report_id)
+    .fetch_one(&c.pool)
+    .await
+    .unwrap();
+    assert_eq!(dispatches, 0);
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM playbook_host_operations WHERE operation_id=$1")
+            .bind(original)
+            .fetch_one(&c.pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "refused");
+}
+
 #[tokio::test]
 async fn exact_result_refusal_and_uncertain_success_recover_an_idempotent_receipt_without_republication()
  {
@@ -520,9 +831,15 @@ async fn wrong_project_repository_result_revision_binding_and_cancelled_claim_ar
         ),
     ] {
         assert!(
-            publication::identity(&c.pool, project, report, &revision, repo)
-                .await
-                .is_err()
+            publication::identity(
+                &mut c.pool.acquire().await.unwrap(),
+                project,
+                report,
+                &revision,
+                repo
+            )
+            .await
+            .is_err()
         );
     }
     let mut wrong = c.target.clone();
@@ -756,6 +1073,77 @@ async fn a_proven_preflight_refusal_does_not_fence_a_fresh_request_but_a_dispatc
 }
 
 #[tokio::test]
+async fn inherited_checkpoint_publication_requests_reupload_before_dispatch() {
+    let (f, _, report) = Box::pin(prepare_with_policy_checks(
+        true,
+        true,
+        None,
+        false,
+        Some(default_policy("not_required")),
+        true,
+    ))
+    .await;
+    // The successor reports its inherited head unchanged and supplies a source
+    // receipt under its own assignment. It never pushes a central task ref.
+    let head = f.profiled.source.base.hex.clone();
+    let receipt = Uuid::new_v4();
+    retained_checkpoint_at(&f, &report, receipt, &head).await;
+    let env = Box::pin(finish_auto_env(
+        f,
+        report,
+        axum::http::StatusCode::OK,
+        ReportSource::UnverifiedReceipt(receipt),
+    ))
+    .await;
+    let c = Case::of(env).await;
+    let checkpoint = c.id.checkpoint.as_ref().unwrap();
+    assert_eq!(checkpoint.receipt_id, receipt);
+    assert_eq!(c.id.head, head);
+    *c.journal.checkpoint.lock().unwrap() = Some((
+        Uuid::new_v5(&c.id.report_id, b"aq.retained-publication.checkpoint.v1"),
+        checkpoint.retention_handle,
+    ));
+
+    let old = "b".repeat(40);
+    *c.forge.branch.lock().unwrap() = Some(Some(old.clone()));
+    let mut request = c.request();
+    request["expected_old"] = json!(old);
+    let operation = c.original().await;
+    let step = c.step(operation, &request).await;
+    retainable(&step);
+    assert_eq!(step.outcome, "refused");
+    request["answer_note"] = json!(format!(
+        "{}: {}",
+        step.diagnostic.unwrap(),
+        step.detail.unwrap()
+    ));
+    sqlx::query("UPDATE playbook_host_operations SET request=$2,output=$3 WHERE operation_id=$1")
+        .bind(operation)
+        .bind(&request)
+        .bind(step.output)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    assert!(c.pushes().is_empty());
+    assert!(
+        !publication::dispatched(&c.pool, Uuid::nil(), c.id.report_id)
+            .await
+            .unwrap()
+    );
+
+    let evidence = c.recover(Uuid::new_v4(), operation).await.unwrap();
+    assert_eq!(evidence["publisher"]["state"], "not_dispatched");
+    assert_eq!(evidence["observation"]["reason"], "object_unavailable");
+    assert!(
+        evidence["observation"]["required_action"]
+            .as_str()
+            .unwrap()
+            .contains("re-upload")
+    );
+    assert_eq!(evidence["identity"]["head"], head);
+}
+
+#[tokio::test]
 async fn a_duplicate_publication_recovers_the_proven_original_head_without_another_push() {
     let c = Box::pin(Case::new()).await;
     let original = c.dispatch().await;
@@ -951,3 +1339,479 @@ async fn an_owner_redispatch_lifts_the_hold_and_the_next_publication_pushes_once
     assert!(c.decision().await.is_some());
     assert!(c.env.holds_task().await);
 }
+
+/// Incident 2026-12-07 (aq-worker cd1a4561): aq-git's transport was down, the
+/// publish landed on the forge while its client saw a transport failure, every
+/// duplicate was refused `unreachable` until the result was held
+/// `publication_stuck`, and the original journal stayed unreadable. Reconcile
+/// now observes the forge branch at the exact commit, records the receipt and
+/// lifts the hold; redispatch agrees that it is already published.
+#[tokio::test]
+async fn a_push_that_landed_during_a_transport_outage_settles_on_reconcile() {
+    let c = Box::pin(Case::new()).await;
+    c.refusal_limit(1).await;
+    // The dispatch is committed; its client saw only a transport failure.
+    let original = c.dispatch().await;
+    c.journal.unavailable.store(true, Ordering::SeqCst);
+    // During the outage neither aq-git nor the forge can be read: held.
+    let step = c.duplicate().await;
+    assert_eq!(step.diagnostic, Some("reconciliation_required"));
+    assert_eq!(
+        c.decision().await,
+        Some(("held".into(), Some("publication_stuck".into())))
+    );
+    let held = c.recover(Uuid::new_v4(), original).await.unwrap();
+    assert_eq!(held["observation"]["state"], "held");
+    assert_eq!(held["publisher"]["state"], "unavailable");
+    assert_eq!(held["publisher"]["failure"], "git_transport");
+    assert!(
+        c.decision().await.is_some(),
+        "an unproven observation keeps the hold"
+    );
+    // The push had landed: the forge branch is at the exact retained commit,
+    // while the publisher journal is still unreadable.
+    *c.forge.branch.lock().unwrap() = Some(Some(c.id.head.clone()));
+    let operation = Uuid::new_v4();
+    let receipt = c.recover(operation, original).await.unwrap();
+    assert_eq!(receipt["publisher"]["state"], "unavailable");
+    assert_eq!(receipt["observation"]["state"], "published");
+    assert_eq!(receipt["observation"]["receipt"], "forge_branch");
+    assert_eq!(receipt["observation"]["head"], json!(c.id.head));
+    assert_eq!(receipt["observation"]["caused_by_this_operation"], false);
+    assert_eq!(c.decision().await, None, "the publication hold is lifted");
+    assert_eq!(c.recover(operation, original).await.unwrap(), receipt);
+    // Redispatch agrees: the exact result is already published.
+    assert!(matches!(
+        publication::authorize_redispatch(&c.pool, &c.id, Uuid::new_v4(), c.env.f.actor).await,
+        Err(aq_delivery::DeliveryError::InvalidInput(
+            "the exact result is already published"
+        ))
+    ));
+    // The next announcement reuses the receipt: published, nothing pushed.
+    let step = c.duplicate().await;
+    retainable(&step);
+    assert_eq!(step.outcome, "published");
+    assert!(c.pushes().is_empty());
+    assert_eq!(
+        c.journal.reads.load(Ordering::SeqCst),
+        0,
+        "nothing to reconcile in aq-git"
+    );
+    assert_eq!(
+        aq_delivery::commands::published_head(&c.pool, c.id.task_id)
+            .await
+            .unwrap(),
+        Some(c.id.head.clone())
+    );
+    assert!(
+        c.env.holds_task().await,
+        "recovery does not release or accept"
+    );
+}
+
+/// Whenever redispatch refuses "already published", reconcile of a refused
+/// operation records the receipt from that same evidence and lifts the hold,
+/// even with the journal and the forge unreadable.
+#[tokio::test]
+async fn reconcile_settles_whatever_redispatch_refuses_as_already_published() {
+    let c = Box::pin(Case::new()).await;
+    c.refusal_limit(1).await;
+    let original = c.dispatch().await;
+    c.journal.unavailable.store(true, Ordering::SeqCst);
+    assert_eq!(c.duplicate().await.outcome, "refused");
+    assert!(c.decision().await.is_some(), "held");
+    // A later publication of the exact commit completed after the hold.
+    let late = Uuid::new_v4();
+    sqlx::query("INSERT INTO playbook_host_operations(operation_id,namespace_id,generation,intent_id,command_name,subject_id,subject_revision,request,status,output,created_at_ms,completed_at_ms) VALUES($1,$2,1,$3,'branch.publish',$4,0,$5,'published',$6,$7,$7)")
+        .bind(late).bind(c.ns).bind(late.to_string()).bind(c.id.task_id.to_string())
+        .bind(c.request()).bind(json!({"head":c.id.head})).bind(NOW as i64)
+        .execute(&c.pool).await.unwrap();
+    assert!(matches!(
+        publication::authorize_redispatch(&c.pool, &c.id, Uuid::new_v4(), c.env.f.actor).await,
+        Err(aq_delivery::DeliveryError::InvalidInput(
+            "the exact result is already published"
+        ))
+    ));
+    let receipt = c.recover(Uuid::new_v4(), original).await.unwrap();
+    assert_eq!(receipt["publisher"]["state"], "unavailable");
+    assert_eq!(receipt["observation"]["state"], "published");
+    assert_eq!(receipt["observation"]["receipt"], "aq_receipt");
+    assert_eq!(
+        receipt["observation"]["journal_observation"]["reason"],
+        "publisher_inspection_required"
+    );
+    assert_eq!(c.decision().await, None, "the publication hold is lifted");
+    assert!(c.pushes().is_empty());
+    assert!(c.env.holds_task().await);
+}
+
+#[path = "publication_recovery/claim.rs"]
+mod claim;
+#[cfg(feature = "supervisor_full_access")]
+#[path = "publication_recovery/followthrough.rs"]
+mod followthrough;
+#[path = "publication_recovery/intent.rs"]
+mod intent;
+
+#[tokio::test]
+async fn abandoned_attempt_leaves_result_ready_dispatch() {
+    use aq_playbook_domain::{delivery_store, host10::DELIVERY_BINDING};
+    use aq_server::playbooks::host_adapters::ServerDelivery;
+    use tower::ServiceExt;
+
+    let c = Box::pin(Case::new()).await;
+    sqlx::query("INSERT INTO playbook_engine_bindings VALUES($1,1,$2,'fixture',$3)")
+        .bind(c.ns)
+        .bind(DELIVERY_BINDING)
+        .bind(NOW as i64)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    let state = &c.env.f.state;
+    let port = delivery_store::PgDelivery(c.env.f.db.pool().await);
+    let operations = ServerDelivery::new(state.clone());
+    let limits = aq_role_settings::delivery::DeliveryLimits::default();
+    let plan = async |db: &mut sqlx::PgConnection, now| {
+        let plan = delivery_store::plan(
+            db,
+            (c.ns, 1),
+            (&port, &operations),
+            Some(c.id.project_id),
+            1,
+            now,
+            &limits,
+        )
+        .await
+        .unwrap();
+        assert!(plan.failed.is_empty(), "{plan:?}");
+        plan.due
+    };
+    let mut db = c.pool.begin().await.unwrap();
+    let due = plan(&mut db, NOW as i64).await.pop().unwrap();
+    let attempt = due.pending.attempt_id;
+    assert_eq!(due.pending.result_id, c.id.report_id);
+    delivery_store::sent(&mut db, &due, NOW as i64, Uuid::new_v4())
+        .await
+        .unwrap();
+    db.commit().await.unwrap();
+
+    let later = NOW as i64 + limits.decision_repeat_ms as i64 + 1;
+    let mut db = c.pool.begin().await.unwrap();
+    assert_eq!(plan(&mut db, later).await.len(), 1);
+    db.rollback().await.unwrap();
+
+    // An abandon holding the attempt lock can win before a redispatch claims it.
+    let mut locking = c.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM execution_attempts WHERE attempt_id=$1 FOR UPDATE")
+        .bind(attempt)
+        .execute(&mut *locking)
+        .await
+        .unwrap();
+    let mut db = c.pool.begin().await.unwrap();
+    assert!(plan(&mut db, later).await.is_empty());
+    db.commit().await.unwrap();
+    locking.rollback().await.unwrap();
+
+    let response = aq_server::build_admin_router(state.clone())
+        .oneshot(
+            axum::http::Request::post(format!("/api/execution/attempts/{attempt}/disposition"))
+                .header("x-aq-dev-email", "owner@localhost")
+                .header("x-aq-request", "1")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    json!({
+                        "operation_id":Uuid::new_v4(), "reason":"retire stopped result"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 16384)
+        .await
+        .unwrap();
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    for now in [later, later + limits.decision_repeat_ms as i64] {
+        let mut db = c.pool.begin().await.unwrap();
+        assert!(plan(&mut db, now).await.is_empty());
+        db.commit().await.unwrap();
+    }
+}
+
+/// Catalog 2.13.0: a held result is announced again when what it is held
+/// under moves (here an owner comment on its task), once, and not again until
+/// it moves once more. An agent's own comment is not new input; there is no
+/// timer.
+#[tokio::test]
+async fn a_held_result_is_announced_again_when_its_input_changes() {
+    use aq_playbook_domain::{
+        delivery_decisions, delivery_input, delivery_runs::DeliveryOps, delivery_store,
+        host10::DELIVERY_BINDING,
+    };
+    use aq_server::playbooks::host_adapters::ServerDelivery;
+
+    /// The server's operations with a fixed Graph node: the task's input is
+    /// what the server records of it.
+    struct Inputs(ServerDelivery);
+    #[async_trait::async_trait]
+    impl DeliveryOps for Inputs {
+        async fn target(&self, p: Uuid) -> aq_playbook_domain::Result<Option<DeliveryTarget>> {
+            self.0.target(p).await
+        }
+        async fn commands(&self) -> Option<Delivery> {
+            self.0.commands().await
+        }
+        async fn pull_request_text(
+            &self,
+            w: Uuid,
+            t: Uuid,
+        ) -> aq_playbook_domain::Result<(String, String)> {
+            self.0.pull_request_text(w, t).await
+        }
+        async fn task_input(
+            &self,
+            db: &mut sqlx::PgConnection,
+            _: Uuid,
+            task: Uuid,
+        ) -> aq_playbook_domain::Result<Option<String>> {
+            let node = json!({"title": "T", "body": "B"});
+            delivery_input::revision(db, task, &node, &[])
+                .await
+                .map(Some)
+        }
+    }
+
+    let c = Box::pin(Case::new()).await;
+    sqlx::query("INSERT INTO playbook_engine_bindings VALUES($1,1,$2,'fixture',$3)")
+        .bind(c.ns)
+        .bind(DELIVERY_BINDING)
+        .bind(NOW as i64)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    let port = delivery_store::PgDelivery(c.pool.clone());
+    let operations = Inputs(ServerDelivery::new(c.env.f.state.clone()));
+    let limits = aq_role_settings::delivery::DeliveryLimits::default();
+    let repeat = limits.decision_repeat_ms as i64;
+    let plan = async |db: &mut sqlx::PgConnection, now| {
+        let plan = delivery_store::plan(
+            db,
+            (c.ns, 1),
+            (&port, &operations),
+            Some(c.id.project_id),
+            4,
+            now,
+            &limits,
+        )
+        .await
+        .unwrap();
+        assert!(plan.failed.is_empty(), "{plan:?}");
+        plan.due
+    };
+    let mut db = c.pool.acquire().await.unwrap();
+    let first = plan(&mut db, NOW as i64).await.pop().unwrap();
+    assert_eq!(first.hold_digest, None);
+    delivery_store::sent(&mut db, &first, NOW as i64, Uuid::new_v4())
+        .await
+        .unwrap();
+    let (workspace, project, task) = (first.pending.workspace_id, c.id.project_id, c.id.task_id);
+    let facts = delivery_store::hold_digest(&mut db, &operations, (workspace, project, task))
+        .await
+        .unwrap();
+    assert!(!facts.is_empty());
+    delivery_decisions::hold(
+        &mut db,
+        (task, c.id.report_id),
+        (&json!({"reason": "needs_input"}), &facts),
+        Some("blocked"),
+        NOW as i64,
+    )
+    .await
+    .unwrap();
+    // Nothing moved: no announcement, however long it is held.
+    let mut now = NOW as i64;
+    for _ in 0..3 {
+        now += 10 * repeat;
+        assert!(plan(&mut db, now).await.is_empty());
+    }
+    let thread = aq_task_comments::Thread {
+        project_id: project,
+        task_id: task,
+    };
+    let comment = async |author: aq_task_comments::Author| {
+        aq_task_comments::add(
+            &c.pool,
+            Uuid::new_v4(),
+            thread,
+            &author,
+            "Use v2.",
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+    };
+    comment(aq_task_comments::Author::Agent {
+        session_id: Uuid::new_v4(),
+        attempt_id: c.id.attempt_id,
+    })
+    .await;
+    now += repeat;
+    assert!(
+        plan(&mut db, now).await.is_empty(),
+        "an agent comment is not input"
+    );
+    comment(aq_task_comments::Author::Owner {
+        user_id: c.env.f.actor,
+    })
+    .await;
+    now += repeat;
+    let again = plan(&mut db, now).await.pop().unwrap();
+    assert_eq!(again.pending, first.pending);
+    let moved = again.hold_digest.clone().unwrap();
+    assert_ne!(moved, facts);
+    assert_ne!(again.facts, first.facts, "a fresh event");
+    delivery_store::sent(&mut db, &again, now, Uuid::new_v4())
+        .await
+        .unwrap();
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT facts_digest FROM delivery_decisions WHERE result_id=$1")
+            .bind(c.id.report_id)
+            .fetch_one(&c.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, Some(moved));
+    now += 10 * repeat;
+    assert!(plan(&mut db, now).await.is_empty(), "announced once");
+}
+
+#[tokio::test]
+async fn redispatch_requeues_a_result_with_no_publication_and_pushes_once() {
+    use aq_playbook_domain::{delivery_store, host10::DELIVERY_BINDING};
+    use aq_server::playbooks::host_adapters::ServerDelivery;
+
+    let c = Box::pin(Case::new()).await;
+    let page = publication::inspect(&c.pool, &c.id, None).await.unwrap();
+    assert_eq!(page["operations"], json!([]));
+    sqlx::query("INSERT INTO playbook_engine_bindings VALUES($1,1,$2,'fixture',$3)")
+        .bind(c.ns)
+        .bind(DELIVERY_BINDING)
+        .bind(NOW as i64)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    let port = delivery_store::PgDelivery(c.pool.clone());
+    let operations = ServerDelivery::new(c.env.f.state.clone());
+    let limits = aq_role_settings::delivery::DeliveryLimits::default();
+    let plan = async |db: &mut sqlx::PgConnection| {
+        delivery_store::plan(
+            db,
+            (c.ns, 1),
+            (&port, &operations),
+            Some(c.id.project_id),
+            1,
+            NOW as i64,
+            &limits,
+        )
+        .await
+        .unwrap()
+        .due
+    };
+    let mut db = c.pool.acquire().await.unwrap();
+    let old = plan(&mut db).await.pop().unwrap();
+    delivery_store::sent(&mut db, &old, NOW as i64, Uuid::new_v4())
+        .await
+        .unwrap();
+    assert!(plan(&mut db).await.is_empty());
+
+    let operation = Uuid::new_v4();
+    let authorize =
+        |operation| publication::authorize_redispatch(&c.pool, &c.id, operation, c.env.f.actor);
+    let receipt = authorize(operation).await.unwrap();
+    assert_eq!(receipt["state"], "queued");
+    assert!(receipt["publication_operation_id"].is_null(), "{receipt}");
+    assert_eq!(authorize(operation).await.unwrap(), receipt);
+    assert!(matches!(
+        authorize(Uuid::new_v4()).await,
+        Err(aq_delivery::DeliveryError::IdempotencyConflict)
+    ));
+    let fresh = plan(&mut db).await.pop().unwrap();
+    assert_eq!(fresh.pending, old.pending);
+    assert_ne!(fresh.facts, old.facts, "the new event has a distinct ID");
+    assert_eq!(fresh.redispatch, Some(operation));
+    assert_eq!(old.redispatch, None);
+    delivery_store::sent(&mut db, &fresh, NOW as i64, Uuid::new_v4())
+        .await
+        .unwrap();
+    assert!(plan(&mut db).await.is_empty());
+    drop(db);
+    assert!(c.pushes().is_empty(), "the request only queues delivery");
+
+    c.journal.push_allowed.store(true, Ordering::SeqCst);
+    let (step, first) = c.duplicate_with_id().await;
+    retainable(&step);
+    assert_eq!(step.outcome, "published");
+    assert_eq!(authorize(operation).await.unwrap(), receipt);
+    c.journal.push_allowed.store(false, Ordering::SeqCst);
+    assert_eq!(c.duplicate().await.outcome, "published");
+    assert_eq!(c.pushes(), [(first, None, Some(c.id.head.clone()))]);
+    // `result.publication.show` names the operation that carried out the request.
+    let page = publication::inspect(&c.pool, &c.id, None).await.unwrap();
+    assert_eq!(page["redispatches"][0]["operation_id"], json!(operation));
+    assert_eq!(page["redispatches"][0]["state"], "dispatched");
+    assert_eq!(
+        page["redispatches"][0]["publication_operation_id"],
+        json!(first)
+    );
+}
+
+#[cfg(feature = "supervisor_full_access")]
+#[tokio::test]
+async fn project_supervisor_publication_recovery_is_scoped_to_its_own_result() {
+    use crate::common::supervisor::{supervised, supervisor_token};
+    use axum::http::StatusCode;
+
+    let c = Box::pin(Case::new()).await;
+    let original = c.dispatch().await;
+    sqlx::query("INSERT INTO repository_onboardings(operation_id,actor_id,request_digest,project_id,repository_id,step,state,created_at_ms,updated_at_ms) VALUES($1,$2,repeat('b',64),$3,$4,'bound',$5,$6,$6)")
+        .bind(Uuid::new_v4()).bind(c.env.f.actor).bind(c.id.project_id).bind(c.id.repository_id)
+        .bind(json!({"binding_generation":c.id.binding_generation,"request":{"github":c.target.github},
+            "default_branch":c.target.default_branch}))
+        .bind(NOW as i64).execute(&c.pool).await.unwrap();
+    let state = &c.env.f.state;
+    let token = supervisor_token(state, &c.pool, Some(c.id.project_id)).await;
+    let owner = aq_server::build_admin_router(state.clone());
+    let machine = aq_server::build_worker_router_with_owner_app(state.clone(), owner);
+    for kind in ["redispatch", "reconcile"] {
+        let command = format!("result.publication.{kind}");
+        let operation = Uuid::new_v4();
+        let mut params = json!({"project_id":c.id.project_id,"report_id":c.id.report_id,
+            "revision":c.id.revision,"repository_id":c.id.repository_id,"operation_id":operation});
+        let receipt = if kind == "reconcile" {
+            params["publication_operation_id"] = json!(original);
+            Some(c.recover(operation, original).await.unwrap())
+        } else {
+            None
+        };
+        let mut other = params.clone();
+        other["project_id"] = json!(Uuid::new_v4());
+        let (status, out) = supervised(&machine, &token, &command, other).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
+        assert_eq!(
+            out["message"],
+            "Project supervisor can act only on its own project"
+        );
+        let (status, out) = supervised(&machine, &token, &command, params).await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+        if let Some(receipt) = receipt {
+            assert_eq!(out, receipt, "reconcile replays the retained observation");
+        } else {
+            assert_eq!(out["publication_operation_id"], json!(original));
+        }
+    }
+    assert!(c.pushes().is_empty());
+}
+
+#[path = "publication_recovery/admission_holds.rs"]
+mod admission_holds;

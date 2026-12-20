@@ -28,17 +28,27 @@ pub async fn run(path: &Path) -> Result<()> {
                 match holds_lease(&mut lease, &database_url, &lease_key).await {
                     Ok(true) => (),
                     Ok(false) => anyhow::bail!("supervisor controller already running"),
-                    Err(_) => { controller.report_error(now()).await; continue; }
+                    Err(_) => {
+                        controller.report_error("lease", now()).await;
+                        eprintln!("Supervisor controller lease check failed; retrying");
+                        continue;
+                    }
                 }
+                // A failed step records its stage itself (Controller::step).
+                // Never print provider/config/SQL error chains, which can
+                // contain secrets: only the fixed stage name.
                 if controller.step(now()).await.is_err() {
-                    // Never print provider/config/SQL error chains, which can contain secrets.
-                    controller.report_error(now()).await;
-                    eprintln!("Supervisor controller step failed; retrying");
+                    eprintln!(
+                        "Supervisor controller step failed at the {} stage ({} in a row); retrying",
+                        controller.stage(),
+                        controller.consecutive_failures()
+                    );
                 }
             }
         }
     }
     // Retain proof and revoke even if a database outage overlaps shutdown.
+    let mut reported = None;
     loop {
         match holds_lease(&mut lease, &database_url, &lease_key).await {
             Ok(true) => (),
@@ -48,10 +58,19 @@ pub async fn run(path: &Path) -> Result<()> {
                 continue;
             }
         }
-        match controller.stop(now()).await {
-            Ok(true) => return Ok(()),
-            _ => tokio::time::sleep(Duration::from_millis(750)).await,
+        if matches!(controller.stop(now()).await, Ok(true)) {
+            return Ok(());
         }
+        // Each new obstacle is printed once: process IDs and fixed text only.
+        let pending = controller.stop_pending().map(str::to_owned);
+        if pending.is_some() && pending != reported {
+            eprintln!(
+                "Supervisor stop waiting: {}",
+                pending.as_deref().unwrap_or_default()
+            );
+        }
+        reported = pending;
+        tokio::time::sleep(Duration::from_millis(750)).await;
     }
 }
 fn now() -> u64 {

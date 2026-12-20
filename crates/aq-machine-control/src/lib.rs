@@ -13,8 +13,10 @@ pub mod allocation;
 pub mod attempts;
 pub mod closed_launch;
 pub mod connections;
+pub mod failed_checkpoint;
 pub mod fresh;
 mod handoffs;
+pub mod harness_bundles;
 pub mod hold_memo;
 pub mod holds;
 pub use handoffs::{
@@ -27,14 +29,19 @@ pub use owner_availability::{
 };
 pub mod lapse;
 pub mod launch;
+pub mod launch_failure;
+pub mod launch_health;
 pub mod limits;
 pub mod lost;
 pub mod management;
 pub mod offer_assembly;
 pub mod owner_retry;
-pub mod platform_retry;
+pub mod readoption;
 pub mod recent;
+pub mod settings_backend;
+pub mod skip_memo;
 pub mod slots;
+pub mod worker_runtime;
 
 /// First `state_format_version` with these tables.
 pub const FORMAT: u32 = 101;
@@ -258,9 +265,13 @@ async fn bound(tx: &mut PgConnection) -> Result<(), Error> {
     Ok(())
 }
 /// N1: the live nodes (all of them, or one machine's) in id order.
+/// Live nodes of `key` (all with None), with a keyless node whose report names
+/// it: `accepts_new_work` holds those too, so a change of `desired` fences them.
 async fn live_nodes(tx: &mut PgConnection, key: Option<&str>) -> Result<Vec<Uuid>, Error> {
     Ok(sqlx::query_scalar(
-        "SELECT id FROM nodes WHERE revoked_at IS NULL AND ($1::text IS NULL OR machine_key=$1) ORDER BY id",
+        "SELECT id FROM nodes WHERE revoked_at IS NULL AND ($1::text IS NULL OR machine_key=$1 \
+         OR (machine_key IS NULL AND id IN (SELECT node_id FROM node_machine_reports \
+         WHERE report #>> '{machine,key}' = $1))) ORDER BY id",
     )
     .bind(key)
     .fetch_all(&mut *tx)
@@ -487,18 +498,32 @@ pub async fn set_desired(
     control(tx, key).await
 }
 
-/// desired == Running for the node's key; true for a legacy node (no key).
+/// desired == Running for the node's machine; true when no control names it.
+///
+/// The machine is the key the node holds or, for a node that holds none, the
+/// key its own machine report names. A keyless worker on a drained or stopped
+/// machine otherwise kept taking offers while the owner saw the machine
+/// draining (task 9d2a04a6). A report can only add this hold, never lift one.
 pub async fn accepts_new_work(conn: &mut PgConnection, node: Uuid) -> Result<bool, Error> {
-    let row = sqlx::query(
-        "SELECT n.machine_key, c.desired FROM nodes n \
-         LEFT JOIN machine_controls c ON c.machine_key = n.machine_key WHERE n.id=$1",
+    Ok(desired_for_node(conn, node).await? == DesiredState::Running)
+}
+
+/// Desired state used at admission, including the machine reported by a keyless node.
+pub async fn desired_for_node(conn: &mut PgConnection, node: Uuid) -> Result<DesiredState, Error> {
+    let desired: Option<String> = sqlx::query_scalar(
+        "SELECT c.desired FROM nodes n \
+         LEFT JOIN node_machine_reports r ON r.node_id = n.id AND n.machine_key IS NULL \
+         LEFT JOIN machine_controls c \
+           ON c.machine_key = COALESCE(n.machine_key, r.report #>> '{machine,key}') \
+         WHERE n.id=$1",
     )
     .bind(node)
     .fetch_optional(&mut *conn)
     .await?
     .ok_or(Error::NotFound)?;
-    let desired: Option<String> = row.try_get("desired")?;
-    Ok(desired.is_none_or(|d| d == "running"))
+    desired
+        .as_deref()
+        .map_or(Ok(DesiredState::Running), desired_of)
 }
 
 /// The offer gate of a polling node: why it gets no new offer, or None. Holds
@@ -773,3 +798,5 @@ pub async fn attempt_released(pool: &sqlx::PgPool, attempt: uuid::Uuid, node: uu
 }
 
 pub mod task_needs;
+
+pub mod slot_availability;

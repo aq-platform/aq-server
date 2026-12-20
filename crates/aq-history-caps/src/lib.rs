@@ -219,12 +219,23 @@ pub fn attested_index_rows() -> Vec<serde_json::Value> {
     ATTESTED_INDEXES.iter().map(index_row).collect()
 }
 
-/// The R6 trigger (migration 0106) that clears a task's hold when the task gets a new attempt
-/// or its claim is released, and its function, whose body is the migration's own.
-pub fn attested_trigger_rows() -> Vec<serde_json::Value> {
-    const SQL: &str = include_str!("../../aq-server/migrations/0106_task_holds.sql");
+// Keep this boundary in sync with the owner-hold migration and aq-machine-control.
+const OWNER_HOLDS_FORMAT: u32 = 268;
+// Migration 0326: holds that name what ends them.
+const SELF_CLEARING_FORMAT: u32 = 326;
+
+/// The R6 hold-clearing trigger and its function at the supported format.
+/// Migration 0268 makes owner gates survive ordinary claim release.
+pub fn attested_trigger_rows(supported: u32) -> Vec<serde_json::Value> {
+    let sql = if supported >= SELF_CLEARING_FORMAT {
+        include_str!("../../aq-server/migrations/0326_self_clearing_task_holds.sql")
+    } else if supported >= OWNER_HOLDS_FORMAT {
+        include_str!("../../aq-server/migrations/0268_authoritative_owner_holds.sql")
+    } else {
+        include_str!("../../aq-server/migrations/0106_task_holds.sql")
+    };
     const HEAD: &str = "task_holds_clear() RETURNS trigger LANGUAGE plpgsql AS $$";
-    let body = (SQL
+    let body = (sql
         .split_once(HEAD)
         .and_then(|(_, rest)| rest.split_once("$$")))
     .map_or("", |(body, _)| body);
@@ -295,7 +306,7 @@ pub fn catalog_matches(
                 expected.extend(attested_index_rows());
             }
             if supported >= 106 {
-                expected.extend(attested_trigger_rows());
+                expected.extend(attested_trigger_rows(supported));
             }
             if supported >= 185 {
                 expected.extend(attested_compute_release_rows());
@@ -482,6 +493,7 @@ pub async fn node_holds(
 #[derive(Debug, Default)]
 pub struct PollGate {
     pub stop: Option<Hold>,
+    pub admission_held: bool,
     held: Vec<Uuid>,
 }
 
@@ -499,6 +511,7 @@ pub async fn poll_gate(
 ) -> Result<PollGate, sqlx::Error> {
     let mut gate = PollGate::default();
     for hold in holds(conn, &[node], projects, snapshot).await? {
+        gate.admission_held |= hold.kind == "admission_artifacts";
         match hold.scope {
             Scope::Project(p) => gate.held.push(p),
             _ => gate.stop = gate.stop.or(Some(hold)),
@@ -524,13 +537,91 @@ pub use holds as swarm_holds;
 mod tests {
     #[test]
     fn the_task_holds_trigger_function_body_is_read_from_its_migration() {
-        let rows = attested_trigger_rows();
+        let rows = attested_trigger_rows(106);
         let body = rows[1]["body"]["body"].as_str().unwrap();
         assert!(
             body.starts_with("\nBEGIN\n") && body.ends_with("END "),
             "{body:?}"
         );
         assert!(body.contains("cleared_by = 'claim_released'"));
+    }
+
+    #[test]
+    fn owner_hold_attestation_follows_the_migration_and_rejects_drift() {
+        let old = attested_trigger_rows(OWNER_HOLDS_FORMAT - 1);
+        let current = attested_trigger_rows(OWNER_HOLDS_FORMAT);
+        assert_eq!(old[0], current[0], "the trigger definition is unchanged");
+        assert_ne!(old[1], current[1], "the hold-clearing body changed");
+        let clearing = attested_trigger_rows(SELF_CLEARING_FORMAT);
+        assert_ne!(current[1], clearing[1], "0326 clears by ends_on");
+        assert!(
+            clearing[1]["body"]["body"]
+                .as_str()
+                .unwrap()
+                .contains("ends_on")
+        );
+        assert!(
+            current[1]["body"]["body"]
+                .as_str()
+                .unwrap()
+                .contains("task_owner_hold_reason(NEW.task_id)")
+        );
+        for version in [
+            106,
+            OWNER_HOLDS_FORMAT - 1,
+            OWNER_HOLDS_FORMAT,
+            OWNER_HOLDS_FORMAT + 1,
+            SELF_CLEARING_FORMAT,
+        ] {
+            let rows = attested_trigger_rows(version);
+            let mut actual = attested_index_rows();
+            actual.extend(rows);
+            if version >= 185 {
+                actual.extend(attested_compute_release_rows());
+            }
+            if version >= 192 {
+                actual.push(index_row(&NODE_HELD_INDEX));
+            }
+            let actual = serde_json::Value::Array(actual);
+            assert!(catalog_matches(
+                &mut serde_json::json!([]),
+                &mut actual.clone(),
+                version
+            ));
+            let mut stale = actual.clone();
+            stale
+                .as_array_mut()
+                .unwrap()
+                .retain(|r| r["name"] != "task_holds_clear");
+            stale
+                .as_array_mut()
+                .unwrap()
+                .push(if version >= OWNER_HOLDS_FORMAT {
+                    old[1].clone()
+                } else {
+                    current[1].clone()
+                });
+            assert!(!catalog_matches(
+                &mut serde_json::json!([]),
+                &mut stale,
+                version
+            ));
+            for field in ["body", "security_definer"] {
+                let mut drift = actual.clone();
+                let function = drift
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|r| r["name"] == "task_holds_clear")
+                    .unwrap();
+                function["body"][field] = serde_json::json!("changed");
+                assert!(!catalog_matches(
+                    &mut serde_json::json!([]),
+                    &mut drift,
+                    version
+                ));
+            }
+        }
     }
     use super::*;
 

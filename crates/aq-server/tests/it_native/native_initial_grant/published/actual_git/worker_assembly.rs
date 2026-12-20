@@ -8,6 +8,7 @@ const WORKER_BINARY_ENV: &str = "AQ_TEST_NATIVE_WORKER";
 const WORKER_DIGEST_ENV: &str = "AQ_TEST_NATIVE_WORKER_SHA256";
 #[path = "worker_assembly/phase.rs"]
 mod phase;
+pub(super) use phase::record_operator_availability;
 #[path = "worker_assembly/phase_assessment.rs"]
 mod phase_assessment;
 #[path = "worker_assembly/phase_history.rs"]
@@ -48,6 +49,11 @@ async fn actual_worker_receives_durable_phase_execution_from_actual_issuer() {
 #[ignore = "requires pinned worker, aq-git/Git, host helper, synthetic ELF and actual tmux"]
 async fn actual_worker_phase_execution_launches_and_stops_actual_tmux_host() {
     run_worker(Mode::Host).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires pinned current worker, aq-git/Git, host helper, synthetic ELF and actual tmux"]
+async fn actual_worker_starts_once_after_phase_prepare_recovers_under_bulk_pressure() {
+    run_worker(Mode::RecoveredHost).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires pinned history-capable worker and actual aq-git/Git"]

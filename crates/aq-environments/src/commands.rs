@@ -553,7 +553,8 @@ pub async fn prune(tx: &mut PgConnection, environment: &str, keep: u64) -> sqlx:
         "DELETE FROM environment_versions v WHERE environment_id=$1 AND version IN (SELECT version FROM (\
          SELECT version,row_number() OVER (ORDER BY admitted_at DESC,\
          (CASE WHEN version ~ '^[0-9]{1,18}$' THEN version::bigint END) DESC NULLS LAST,version DESC) AS n \
-         FROM environment_versions WHERE environment_id=$1) o WHERE n>$2) \
+         FROM environment_versions old WHERE environment_id=$1 \
+           AND to_jsonb(old)->>'desktop_pg_repair' IS NULL) o WHERE n>$2) \
          AND NOT EXISTS (SELECT 1 FROM execution_attempts a JOIN profiled_launches l USING(attempt_id) \
          WHERE a.holds_task AND l.launch_manifest->'harness'->'environment'->>'id'=v.environment_id \
          AND l.launch_manifest->'harness'->'environment'->>'version'=v.version)",

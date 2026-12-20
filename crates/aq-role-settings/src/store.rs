@@ -1,6 +1,6 @@
 use crate::*;
 use aq_profiles::roles::{self, SourceDocument};
-use sqlx::{PgConnection, PgPool, Row};
+use sqlx::{PgConnection, PgExecutor, PgPool, Row};
 
 fn kind_name(kind: Kind) -> &'static str {
     match kind {
@@ -168,6 +168,12 @@ fn stored_selection_defaults(value: Option<serde_json::Value>) -> Result<Selecti
 pub async fn settings(pool: &PgPool) -> Result<Settings> {
     read_settings(&mut *pool.acquire().await?, Lock::None).await
 }
+pub async fn profiled_project_limit(conn: &mut PgConnection) -> Result<usize> {
+    Ok(read_settings(conn, Lock::Share)
+        .await?
+        .limits
+        .profiled_projects as usize)
+}
 async fn read_snapshot(conn: &mut PgConnection, digest: &str) -> Result<Option<Snapshot>> {
     let bytes: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT snapshot FROM role_snapshots WHERE digest=$1")
@@ -185,12 +191,12 @@ pub async fn snapshot(pool: &PgPool, digest: &str) -> Result<Option<Snapshot>> {
     read_snapshot(&mut *pool.acquire().await?, digest).await
 }
 /// The snapshot new work launches with. `None` until a valid set was stored.
-pub async fn active_snapshot(pool: &PgPool) -> Result<Option<Active>> {
+pub async fn active_snapshot<'e>(executor: impl sqlx::PgExecutor<'e>) -> Result<Option<Active>> {
     // One statement, so the revision and the snapshot belong together.
     let row = sqlx::query(
         "SELECT r.revision,s.digest,s.snapshot FROM role_settings r JOIN role_snapshots s ON s.digest=r.active_digest WHERE r.singleton",
     )
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await?;
     let Some(row) = row else {
         return Ok(None);
@@ -270,7 +276,9 @@ async fn activate(
 }
 
 mod mutation;
-pub use mutation::{apply, apply_referenced};
+pub mod settings_backend;
+mod values;
+pub use mutation::{apply, apply_referenced, save_delivery_document_in};
 
 /// Create or replace one document. `expected_revision` is the document's
 /// revision as last read, 0 when it does not exist yet.
@@ -377,12 +385,23 @@ pub async fn save_supervisor_limits(
 }
 /// The `supervisor` limits and their revision; the defaults at revision 0
 /// until saved. Read at the point of use, so an owner edit applies at once.
+///
+/// Only the `supervisor` column is read, so supervisor controllers keep
+/// working when another Settings group gains fields this build does not know.
+/// Unknown fields of the group itself are ignored
+/// ([`supervisor::SupervisorLimits`]); a known field with a malformed value
+/// is [`Error::Internal`].
 pub async fn supervisor_limits(pool: &PgPool) -> Result<(supervisor::SupervisorLimits, i64)> {
-    let settings = settings(pool).await?;
-    Ok((
-        settings.supervisor_limits,
-        settings.supervisor_limits_revision,
-    ))
+    let row = sqlx::query(
+        "SELECT supervisor,supervisor_limits_revision FROM role_settings WHERE singleton",
+    )
+    .fetch_one(pool)
+    .await?;
+    let limits = match row.get::<Option<serde_json::Value>, _>("supervisor") {
+        Some(value) => serde_json::from_value(value).map_err(|_| Error::Internal)?,
+        None => supervisor::SupervisorLimits::default(),
+    };
+    Ok((limits, row.get("supervisor_limits_revision")))
 }
 /// Replace the global supervisor document (its role text). `expected_revision`
 /// is its revision as last read, 0 before the first save.
@@ -416,10 +435,10 @@ pub async fn graph_limits(pool: &PgPool) -> Result<crate::graph::GraphLimits> {
 }
 /// The playbook driver's limits, read on their own (the driver reads them at
 /// every quantum): the defaults until the store's limits are first saved.
-pub async fn driver_limits(pool: &PgPool) -> Result<driver::DriverLimits> {
+pub async fn driver_limits<'a>(db: impl PgExecutor<'a>) -> Result<driver::DriverLimits> {
     let stored: Option<Option<serde_json::Value>> =
         sqlx::query_scalar("SELECT limits FROM role_settings WHERE singleton")
-            .fetch_optional(pool)
+            .fetch_optional(db)
             .await?;
     let Some(Some(value)) = stored else {
         return Ok(Default::default());

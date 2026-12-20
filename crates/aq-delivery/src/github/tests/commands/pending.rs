@@ -118,6 +118,7 @@ async fn merge(delivery: &Delivery, give_up: bool) -> Step {
                 queue: QueueWait {
                     since_ms: 0,
                     give_up,
+                    ..QueueWait::default()
                 },
                 check_log_bytes: 0,
             },
@@ -221,6 +222,7 @@ async fn an_enqueue_refused_for_pending_required_checks_waits_then_enqueues() {
             json!({"data": null, "errors": [{"type": "UNPROCESSABLE",
                 "message": "Required status check \"build and test\" is expected."}]}),
         );
+        mock.reply(200, vec![], pull(7, json!({"mergeable_state": "blocked"})));
     };
     refused_enqueue(&mock);
     refusal_reads(

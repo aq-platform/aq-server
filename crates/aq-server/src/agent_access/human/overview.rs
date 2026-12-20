@@ -68,7 +68,7 @@ impl QueryArgs {
         runtime: &ReadRuntime,
         project_limit: u16,
     ) -> Result<(Vec<ProjectRecord>, bool, Option<Uuid>)> {
-        let rows:Vec<Value> = sqlx::query_scalar("SELECT jsonb_build_object('revision',revision,'binding',binding,'validated_at_ms',validated_at_ms,'validation',binding_observation) FROM project_execution_bindings WHERE ($1::uuid IS NULL OR project_id=$1) AND ($2::uuid IS NULL OR project_id>$2) ORDER BY project_id LIMIT $3").bind(self.project_id).bind(self.after).bind(i64::from(project_limit)+1).fetch_all(&runtime.pool).await.map_err(|_|unavailable())?;
+        let rows:Vec<Value> = sqlx::query_scalar(&format!("SELECT jsonb_build_object('revision',revision,'binding',binding,'validated_at_ms',validated_at_ms,'validation',binding_observation) FROM project_execution_bindings b WHERE ($1::uuid IS NULL OR project_id=$1) AND ($2::uuid IS NULL OR project_id>$2) AND {} ORDER BY project_id LIMIT $3",crate::project_bindings::delete::NOT_DELETED)).bind(self.project_id).bind(self.after).bind(i64::from(project_limit)+1).fetch_all(&runtime.pool).await.map_err(|_|unavailable())?;
         if self.project_id.is_some() && rows.is_empty() {
             return Err(AppError::NotFound("project not found".into()));
         }

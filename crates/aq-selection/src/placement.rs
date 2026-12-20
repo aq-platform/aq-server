@@ -16,6 +16,10 @@ pub struct Placement {
     /// Capabilities the project requires; any missing one refuses.
     pub required_capabilities: Vec<String>,
     pub templates: Vec<AdvertisedTemplate>,
+    /// Node bundle versions. None is the legacy per-template advertisement;
+    /// Some(empty) explicitly advertises no installed bundles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_harnesses: Option<Vec<AdvertisedHarness>>,
     /// Activation-time `Execution.environments` entry -> template digest.
     pub environment_templates: Vec<EnvironmentTemplate>,
     pub ceiling: Option<NodeCeiling>,
@@ -51,18 +55,19 @@ pub fn container_only(backend: Option<BackendKind>) -> bool {
 }
 
 /// The adapters whose harness always runs in a node-owned sandbox container
-/// (MS1: Claude Code driven in a docker-local sandbox by the node).
-pub const NODE_SANDBOX_ADAPTER: &str = "aq.claude-result-local-adapter";
+/// (AQ: Claude Code driven in a docker-local sandbox by the node).
+pub const NODE_SANDBOX_ADAPTER: &str = crate::harness_catalog::CLAUDE_ADAPTER;
 /// The docker-local Codex counterpart (aq-worker W1). The interactive Codex
 /// adapter `aq.codex-result-local-adapter` is not a sandbox adapter.
-pub const NODE_SANDBOX_CODEX_ADAPTER: &str = "aq.codex-docker-result-local-adapter";
+pub const NODE_SANDBOX_CODEX_ADAPTER: &str = crate::harness_catalog::CODEX_ADAPTER;
 
-/// Whether `adapter` is a node sandbox adapter (Claude or Codex).
+/// Whether `adapter` is a node sandbox adapter: the adapter of a harness in
+/// the vendored harness catalog (Claude, Codex, OpenCode or Antigravity).
 pub fn is_node_sandbox_adapter(adapter: &str) -> bool {
-    adapter == NODE_SANDBOX_ADAPTER || adapter == NODE_SANDBOX_CODEX_ADAPTER
+    (aq_harness_catalog::catalog().harnesses.iter()).any(|h| h.adapter_id == adapter)
 }
 
-/// `require_container` (MS1) bypasses B1 placement facts, so it is admitted only
+/// `require_container` (AQ) bypasses B1 placement facts, so it is admitted only
 /// for a node-sandbox adapter and only when the node's authenticated
 /// capability snapshot advertises container confinement for that harness.
 fn require_container(
@@ -103,6 +108,47 @@ pub fn admit_confinement(
     profile: &aq_profiles::ExecutionConfinement,
     harness: &crate::InstalledHarness,
 ) -> Result<ConfinementMode, (CandidateState, &'static str)> {
+    if harness.harness == "antigravity" {
+        crate::harness_catalog::validate_antigravity(harness)
+            .map_err(|e| (CandidateState::Unsupported, antigravity_reason(e)))?;
+        // A node-owned sandbox registers no placement: like Claude and Codex, its
+        // authenticated snapshot (capability and installed bundle) qualifies the container.
+        if let Some(placement) = placement {
+            if !container_only(placement.backend) {
+                return Err((
+                    CandidateState::Unsupported,
+                    "antigravity_confinement_unqualified",
+                ));
+            }
+            check(placement, harness)?;
+        }
+        return require_container(profile, harness);
+    }
+    if harness.harness == "opencode" {
+        use crate::harness_catalog::{HarnessCatalogError, validate_opencode};
+        validate_opencode(harness).map_err(|e| {
+            let reason = match e {
+                HarnessCatalogError::VersionUnqualified => "opencode_version_unqualified",
+                HarnessCatalogError::AdapterUnqualified => "opencode_adapter_unqualified",
+                _ => "container_confinement_not_advertised",
+            };
+            (CandidateState::Unsupported, reason)
+        })?;
+        // Node-owned desktop sandboxes do not register a delegated backend.
+        // Their authenticated local route, bundle and model inventory qualify
+        // Ollama. OpenAI still requires delegated placement.
+        if let Some(placement) = placement {
+            check(placement, harness)?;
+        } else if !crate::harness_catalog::advertises_ollama(harness)
+            || harness.ollama_models.is_empty()
+        {
+            return Err((
+                CandidateState::Unsupported,
+                "opencode_placement_not_advertised",
+            ));
+        }
+        return require_container(profile, harness);
+    }
     if profile.require_container {
         return require_container(profile, harness);
     }
@@ -175,6 +221,25 @@ pub(crate) fn check(placement: &Placement, harness: &InstalledHarness) -> Candid
 /// facts. It applies the same checks, in the same order and with the same typed
 /// reason codes, as selection.
 pub fn recheck(placement: &Placement, choice: &ConcreteChoice) -> Result<(), &'static str> {
+    if choice.harness == "antigravity" {
+        if !container_only(placement.backend) {
+            return Err("antigravity_confinement_unqualified");
+        }
+        if choice.cli_version != crate::harness_catalog::ANTIGRAVITY_VERSION {
+            return Err("antigravity_version_unqualified");
+        }
+        if choice.adapter.id.as_str() != crate::harness_catalog::ANTIGRAVITY_ADAPTER {
+            return Err("antigravity_adapter_unqualified");
+        }
+    }
+    if choice.harness == "opencode" {
+        if choice.cli_version != crate::harness_catalog::OPENCODE_VERSION {
+            return Err("opencode_version_unqualified");
+        }
+        if choice.adapter.id.as_str() != crate::harness_catalog::OPENCODE_ADAPTER {
+            return Err("opencode_adapter_unqualified");
+        }
+    }
     check_parts(
         placement,
         &choice.harness,
@@ -216,12 +281,18 @@ fn check_parts(
     else {
         return unsupported("template_not_advertised");
     };
-    if !template
-        .harnesses
+    let (harnesses, reason) = match &placement.node_harnesses {
+        Some(harnesses) => (harnesses, "node_missing_selected_harness_version"),
+        None => (
+            &template.harnesses,
+            "template_missing_selected_harness_version",
+        ),
+    };
+    if !harnesses
         .iter()
         .any(|h| h.harness == harness && h.version == cli_version)
     {
-        return unsupported("template_missing_selected_harness_version");
+        return unsupported(reason);
     }
     Ok(())
 }
@@ -245,4 +316,15 @@ fn check_availability(placement: &Placement) -> CandidateResult {
         return unsupported("required_backend_capability_unsupported");
     }
     Ok(())
+}
+
+pub(crate) fn antigravity_reason(e: crate::harness_catalog::AntigravityError) -> &'static str {
+    use crate::harness_catalog::AntigravityError::*;
+    match e {
+        Version => "antigravity_version_unqualified",
+        Adapter => "antigravity_adapter_unqualified",
+        Confinement => "antigravity_confinement_unqualified",
+        Model => "antigravity_model_unqualified",
+        Route => "antigravity_route_unqualified",
+    }
 }

@@ -90,7 +90,16 @@ impl<'a> ActionOwner<'a> {
             return Err(ApiError::invalid());
         }
         self.require_owner().await?;
-        if project_id != self.driver.service.namespace.project_id {
+        if cfg!(feature = "scoped_playbooks") {
+            self.driver
+                .service
+                .inspection_namespace(Some(project_id))
+                .await
+                .map_err(|e| match e {
+                    Error::Forbidden => ApiError::for_status(StatusCode::NOT_FOUND),
+                    _ => ApiError::unavailable(),
+                })?;
+        } else if project_id != self.driver.service.namespace.project_id {
             return Err(ApiError::for_status(StatusCode::NOT_FOUND));
         }
         Ok(Scope::Project { project_id })
@@ -102,7 +111,16 @@ impl<'a> ActionOwner<'a> {
         kind: &str,
     ) -> std::result::Result<(), ApiError> {
         self.require_owner().await?;
-        if !matches!(scope, Scope::Project {project_id} if *project_id == self.driver.service.namespace.project_id)
+        if let Scope::Project { project_id } = scope
+            && cfg!(feature = "scoped_playbooks")
+        {
+            self.driver
+                .service
+                .inspection_namespace(Some(*project_id))
+                .await
+                .map_err(|_| ApiError::for_status(StatusCode::NOT_FOUND))?;
+        }
+        if !matches!(scope, Scope::Project {project_id} if cfg!(feature = "scoped_playbooks") || *project_id == self.driver.service.namespace.project_id)
         {
             return Err(ApiError::invalid());
         }
@@ -117,7 +135,13 @@ impl<'a> ActionOwner<'a> {
 }
 fn outcome(error: Error) -> Outcome {
     existing::disposition(match error {
-        Error::Invalid | Error::Forbidden | Error::DeadlineExpired => Disposition::Rejected,
+        Error::Invalid
+        | Error::Forbidden
+        | Error::DeadlineExpired
+        | Error::DeadlineElapsed
+        | Error::PublicationHeld
+        | Error::RollbackUnavailable(_)
+        | Error::Refused(_) => Disposition::Rejected,
         Error::Conflict | Error::Fenced => Disposition::Conflict,
         Error::Overloaded | Error::Unknown => Disposition::Unknown,
     })
@@ -243,7 +267,11 @@ impl ActionKind for CancelRun {
 impl ActionKind for StartRun {
     type Payload = RunStart;
     const KIND: &'static str = "playbook.run.start";
-    const GRANT: &'static str = "playbook.run";
+    const GRANT: &'static str = if cfg!(feature = "scoped_playbooks") {
+        "playbook.run.start"
+    } else {
+        "playbook.run"
+    };
     const TARGET: aq_command_registry::TargetRule = aq_command_registry::TargetRule::Subject;
     async fn authorize(
         &self,
@@ -297,13 +325,6 @@ impl ActionKind for StartRun {
         let Some(expected) = version(&p.expected_version) else {
             return rejected();
         };
-        let live = match current(&self.0, &p.binding, expected, Some(&p.artifact)).await {
-            Ok(live) => live,
-            Err(outcome) => return outcome,
-        };
-        let Ok((grant_id, grant_revision)) = grant_actor(&live.authority) else {
-            return rejected();
-        };
         // No typed inputs is no input, not an empty object.
         let input = if p.inputs.is_empty() {
             serde_json::Value::Null
@@ -313,11 +334,54 @@ impl ActionKind for StartRun {
                 Err(_) => return rejected(),
             }
         };
+        #[cfg(feature = "scoped_playbooks")]
+        match self.0.manual_source(p.project_id, &p.binding).await {
+            Ok(Some(source)) => {
+                // The library supplies its source ID, description revision and
+                // active authored digest, even when no project assigns the book.
+                if expected != source.revision || p.artifact != source.artifact.digest {
+                    return Outcome::conflict(
+                        [(BINDING.to_string(), source.revision.to_string())].into(),
+                    );
+                }
+                let input = if input.is_null()
+                    && source
+                        .artifact
+                        .content
+                        .playbook
+                        .entries
+                        .get(&p.entry)
+                        .is_some_and(|entry| entry.input.validate(&input).is_err())
+                {
+                    serde_json::json!({})
+                } else {
+                    input
+                };
+                return match self
+                    .0
+                    .admit_manual(p.project_id, source, p.operation_id, p.entry, input, None)
+                    .await
+                {
+                    Ok(status) => admitted(&status).unwrap_or_else(Outcome::unknown),
+                    Err(error) => outcome(error),
+                };
+            }
+            Err(error) => return outcome(error),
+            // Keep the existing owner interface for explicitly installed runtime bindings.
+            Ok(None) => {}
+        }
+        let live = match current(&self.0, &p.binding, expected, Some(&p.artifact)).await {
+            Ok(live) => live,
+            Err(outcome) => return outcome,
+        };
+        let Ok((grant_id, grant_revision)) = grant_actor(&live.authority) else {
+            return rejected();
+        };
         // The engine refuses the admission if the activation moved since.
         let prepared = self
             .0
             .service
-            .prepare(
+            .prepare_for_project(
                 user.id,
                 PrepareRequest {
                     request_id: p.operation_id,
@@ -328,6 +392,7 @@ impl ActionKind for StartRun {
                     entry: p.entry,
                     input,
                 },
+                p.project_id,
             )
             .await;
         if let Err(e) = prepared {
@@ -421,6 +486,10 @@ impl<const ROLLBACK: bool> ActionKind for UpdateBinding<ROLLBACK> {
             Ok(_) => changed(&self.0, &p.binding, &op).await,
             // No recorded revision to roll back to.
             Err(Error::Conflict) if ROLLBACK => rejected(),
+            // The recorded target can no longer be restored; nothing changed.
+            Err(Error::RollbackUnavailable(_)) => {
+                Outcome::refused("playbook_rollback_target_unavailable")
+            }
             Err(e) => outcome(e),
         }
     }

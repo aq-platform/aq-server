@@ -31,7 +31,7 @@ fn reporting() -> ArtifactRef {
 }
 async fn enable(case: &mut common::native_offer::Case, include_startup: bool) {
     let recipe = reference("aq.codex-result-local-recipe", b"fixture recipe");
-    let profile = "codex-0.166-trusted-node-named-readonly-result-local-v1";
+    let profile = "codex-trusted-node-named-readonly-result-local-v1";
     enable_as(
         case,
         include_startup,
@@ -68,7 +68,7 @@ async fn enable_as(
     let mut registry = config.intelligence.as_ref().unwrap().config.clone();
     registry.revision += 1;
     registry.qualified_harnesses[0].adapter = adapter.clone();
-    config.intelligence = Some(Arc::new(registry.load().unwrap()));
+    common::selection::replace_startup_registry(&mut config, registry.load().unwrap());
     config.profiled_execution = Some(Arc::new(profiled));
     case.env.env.state.config = Arc::new(config);
     let app = aq_server::build_admin_router(case.env.env.state.clone());
@@ -239,7 +239,7 @@ async fn docker_local_codex_adapter_publishes_the_reporting_instruction_once() {
     let mut case = common::native_offer::setup().await;
     let recipe = pinned_codex_recipe();
     let selected = (
-        "codex-0.166-docker-local-result-local-v1",
+        "codex-docker-local-result-local-v1",
         "aq.codex-docker-result-local-adapter",
         recipe,
     );
@@ -262,11 +262,54 @@ async fn docker_local_codex_profile_under_another_adapter_publishes_no_offer() {
         b"fixture recipe",
     );
     let selected = (
-        "codex-0.166-docker-local-result-local-v1",
+        "codex-docker-local-result-local-v1",
         "aq.codex-result-local-adapter",
         recipe,
     );
     enable_as(&mut case, true, selected).await;
     let (status, body) = common::native_offer::poll_offered(&case).await;
     assert_eq!(status, 409, "{body}");
+}
+
+#[tokio::test]
+async fn opencode_docker_local_adapter_publishes_and_retains_the_pinned_definition() {
+    let mut case = common::native_offer::setup().await;
+    let sandbox = aq_admission::DOCKER_LOCAL_PROFILES
+        .iter()
+        .find(|p| p.harness == "opencode")
+        .unwrap();
+    let recipe = ArtifactRef {
+        id: Text::new(sandbox.recipe_id).unwrap(),
+        version: Text::new("1").unwrap(),
+        digest: serde_json::from_value(json!(sandbox.recipe_digest.unwrap())).unwrap(),
+    };
+    enable_as(
+        &mut case,
+        true,
+        (sandbox.profile, sandbox.adapter, recipe.clone()),
+    )
+    .await;
+    let offered = published(&case).await;
+    let manifest = &offered.offered.offer.manifest;
+    assert!(!manifest.terminal.input_enabled);
+    assert_eq!(manifest.harness.adapter.id.as_str(), sandbox.adapter);
+    assert_eq!(
+        offered
+            .startup
+            .startup_inputs
+            .iter()
+            .filter(|span| span.artifact == reporting())
+            .count(),
+        1
+    );
+    let retained: Vec<u8> =
+        sqlx::query_scalar("SELECT body FROM admission_artifacts WHERE descriptor->'artifact'=$1")
+            .bind(json!(manifest.harness.adapter))
+            .fetch_one(&case.env.env.pool)
+            .await
+            .unwrap();
+    assert_eq!(Digest::of(&retained), manifest.harness.adapter.digest);
+    let opt_in: Value = serde_json::from_slice(&retained).unwrap();
+    assert_eq!(opt_in["profile"], sandbox.profile);
+    assert_eq!(opt_in["recipe"], json!(recipe));
 }

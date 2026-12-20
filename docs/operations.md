@@ -14,6 +14,14 @@ To give a reviewer an exact retained patch when result reads are not
 routable for them, see
 [Recover an exact retained patch for review](operations/retained-result-recovery.md).
 
+Before deploying a worker release or changing the accounting catalog, check
+that the catalog authorizes the worker's observation parsers; see
+[Worker parser drift and refused observations](operations/observation-parser-drift.md).
+
+To list tasks that were completed from a failed or unsourced result, or to
+find results the delivery playbook refused to complete, see
+[Undeliverable completions](operations/undeliverable-completions.md).
+
 ## The pieces
 
 - **Images** on GHCR, always referenced by digest:
@@ -533,14 +541,14 @@ inside a ceiling of 150.
 | Consumer | Worst case | Notes |
 | --- | --- | --- |
 | Server general, control, renewal, presence pools | 10, 16, 4, 4 | `[workers.limits]` `connections`, `control_connections`, `renewal_connections`, `presence_connections`. Control and renewal/presence keep reserved capacity; do not trade it for general capacity. |
-| Server notification, observation, terminal (2 pools), dashboard (2), graph read/messaging/conversation (3), playbook bridge, diagnostics | 4, 4, 8, 5, 8, 2, 1 | Lazy pools; each closes idle sessions after 20 s. |
+| Server notification, observation (ingress and read), terminal (control, read and upload), background reports, readiness probe, dashboard (2), graph read/messaging/conversation (3), playbook bridge, diagnostics | 4, 8, 12, 2, 2, 5, 8, 2, 1 | Background reports use `aq-background-reports` with a 1 s acquire, 2 s statement and 250 ms lock budget. The loopback `/readyz` and `/dependency-readyz` ping on `aq-readiness` (1 s acquire, 1 s statement), never on a request pool, so a saturated control pool does not read as `database: error`. |
 | Supervisor hosts (7) | 7 x 6 | Service pool 4 (controller 3), the lease connection and the advisory-lock connection. One short connection per reply publish. |
 | Graph | 9 | Observed peak. |
 | Internal-work host | 3 | Two runs and one. |
 | Maintenance reserve | 8 | Never planned for: psql, backups, migrations. |
 
-The planned worst case is 120 plus the 8 reserve, so a desktop PostgreSQL needs
-`max_connections` of at least 130 (150 recommended); the stock 100 does not hold
+The planned worst case is 132 plus the 8 reserve, so with PostgreSQL's default
+three superuser slots a desktop needs `max_connections` of at least 143 (150 recommended). The stock 100 does not hold
 it. At start the server compares the plan with the instance's real ceiling
 (`max_connections` less `superuser_reserved_connections`) and logs a warning that
 names every consumer when it does not fit. Steady use is far lower, because pools
@@ -959,9 +967,19 @@ Scheduling reasons in an idle-slot finding count **poll decisions in the latest
 recorded scheduling minute**, including repeated polls and poll-level decisions
 without a task. They are not counts of distinct ready tasks, may exceed the ready
 count, and are sampled independently of capacity. Observed task IDs are distinct
-within each reason; they describe the observed ready page, not an exhaustive
-inventory of all affected tasks. Reasons are bounded to five per finding, with
+within each reason: the tasks whose decision with that reason was seen during
+the minute. They describe the observed ready page, not an exhaustive inventory
+of all affected tasks. Each task keeps one decision row per reason and cause,
+with a count and its first and last time seen. Reasons are bounded to five per finding, with
 `project_node_ineligible` retained first when present.
+
+Each worker poll starts a project's ready scan at the saved cursor, reads eight
+tasks per page, and considers at most two pages for that project. A successful
+offer also advances the cursor. On a stable set of seven pages, seven successive
+polls that scan the project therefore visit every page, even if the first page
+always supplies work. The cursor wraps at the end and resets on server restart.
+Priority orders candidates within the page; worker eligibility and task holds
+still determine whether a visited candidate receives an offer.
 
 `zero_available_slots` means the polling node advertised zero available slots.
 It blocks offers for that poll; free slots on another node or at another sample
@@ -1057,3 +1075,24 @@ uses the installed `/etc/agent-q/updater.toml` matching this project, a project
 set `managed_by` or a container label `com.agent-q.managed-by` /
 `com.docker.compose.systemd.unit`. A spool mount alone does not imply an active
 updater: the production layout includes it for manually operated stacks too.
+
+## Edit an intelligence level
+
+Use `aq settings list --prefix global.intelligence.profiles` to find a level.
+Read its Markdown and revision with `aq settings get`, then edit the Markdown
+file and send it with the revision you read.
+
+```sh
+key=global.intelligence.profiles.standard-high
+aq --json settings get "$key" > level.json
+jq -j '.data.value' level.json > level.md
+# Edit the candidate model in level.md.
+aq settings set "$key" --value-file level.md \
+  --expected-revision "$(jq -r '.data.revision' level.json)" \
+  --reason "Update the model for standard-high"
+```
+
+A successful set activates a new snapshot and returns its digest and the new
+revision. On `stale_revision`, read the current level and reapply your edit.
+To recover a receipt after an uncertain response, repeat the same request with
+its original `--operation-id` and unchanged value, revision and reason.

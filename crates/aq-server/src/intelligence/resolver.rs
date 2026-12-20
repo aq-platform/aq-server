@@ -24,7 +24,7 @@ pub async fn resolve_trusted(
     snapshot: &aq_profiles::roles::Snapshot,
 ) -> Result<Decision> {
     let subject = principal::Principal::human(actor)?;
-    resolve_with_principal(state, subject, request, snapshot, false).await
+    resolve_with_principal(state, subject, request, snapshot, false, &[]).await
 }
 /// Scheduled selection derives its principal only from this daemon's configured
 /// project policy. No user identity or worker-selected policy enters this path.
@@ -33,7 +33,7 @@ pub async fn resolve_for_project_policy(
     request: ResolveRequest,
     snapshot: &aq_profiles::roles::Snapshot,
 ) -> Result<Decision> {
-    resolve_for_scheduler(state, request, snapshot, false).await
+    resolve_for_scheduler(state, request, snapshot, false, &[]).await
 }
 
 pub(crate) async fn resolve_for_scheduler(
@@ -41,9 +41,18 @@ pub(crate) async fn resolve_for_scheduler(
     request: ResolveRequest,
     snapshot: &aq_profiles::roles::Snapshot,
     workspace_alternative: bool,
+    source_capabilities: &[aq_session_protocol::Capability],
 ) -> Result<Decision> {
-    let subject = principal::Principal::configured(state, request.lineage.project_id)?;
-    resolve_with_principal(state, subject, request, snapshot, workspace_alternative).await
+    let subject = principal::Principal::configured(state, request.lineage.project_id).await?;
+    resolve_with_principal(
+        state,
+        subject,
+        request,
+        snapshot,
+        workspace_alternative,
+        source_capabilities,
+    )
+    .await
 }
 /// `snapshot` is the role snapshot the request's frozen binding names; the
 /// candidates and the selection policy are resolved from it alone.
@@ -53,6 +62,7 @@ async fn resolve_with_principal(
     request: ResolveRequest,
     snapshot: &aq_profiles::roles::Snapshot,
     workspace_alternative: bool,
+    source_capabilities: &[aq_session_protocol::Capability],
 ) -> Result<Decision> {
     let launch = request.launch(snapshot).map_err(bad)?;
     let publication = publication::Publication::new(state, subject, &request)?;
@@ -60,6 +70,48 @@ async fn resolve_with_principal(
         return Ok(decision);
     }
     let (project, mut input) = inputs::collect(state, request, snapshot.digest()).await?;
+    let full_harnesses = if source_capabilities.is_empty() {
+        None
+    } else {
+        let registry = loaded(state)?;
+        let mut conn = state.store.pool.acquire().await.map_err(db)?;
+        let qualified = crate::profiled_execution::definitions::qualified(
+            state,
+            &mut conn,
+            &registry.config.qualified_harnesses,
+        )
+        .await?;
+        let full = input.node.harnesses.clone();
+        input.node.harnesses.retain(|h| {
+            source_capabilities
+                .iter()
+                .all(|c| h.capabilities.contains(c))
+                && qualified.iter().any(|q| {
+                    q.harness == h.harness
+                        && q.cli_version == h.cli_version
+                        && q.adapter == h.adapter
+                        && q.environment == h.environment
+                        && q.qualification == h.qualification
+                        && source_capabilities
+                            .iter()
+                            .all(|c| q.capabilities.contains(c))
+                })
+        });
+        if input.node.harnesses.is_empty() {
+            let capabilities = source_capabilities
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(AppError::WorkspaceSource(
+                crate::profiled_execution::git_grant::workspaces::extensions::capability_wait(
+                    &format!("No current qualified workspace environment provides {capabilities}."),
+                    &capabilities,
+                ),
+            ));
+        }
+        Some(full)
+    };
     use aq_swarm_settings::placement::{self, PlacementError};
     let result = if workspace_alternative {
         placement::select_for_workspace(&state.store.pool, &launch, &mut input).await
@@ -70,6 +122,11 @@ async fn resolve_with_principal(
         PlacementError::Database(e) => db(e),
         PlacementError::Selection(_) => bad("selection snapshot refused"),
     })?;
+    if let Some(full) = full_harnesses {
+        // The normal inventory fence still compares the complete observation.
+        // The workspace fence retains the requirements used for this selection.
+        input.node.harnesses = full;
+    }
     publication
         .publish(Decision {
             decision_id: Uuid::new_v4(),

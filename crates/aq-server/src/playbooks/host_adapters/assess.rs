@@ -6,7 +6,7 @@
 //! answer when its deadline passes fails `deadline_exceeded`
 //! ([`Service::expire_assessments`]), also after a restart.
 use super::*;
-use aq_playbook_domain::host9;
+use aq_playbook_domain::{delivery_runs, host9, host10};
 
 fn ended(outcome: &str, reference: &str, subject: &Value, reason: &str) -> HostResult {
     HostResult {
@@ -23,6 +23,38 @@ struct AssessmentJob {
 }
 
 impl Service {
+    /// The playbook passes a bounded work.read value. Restore the evidence
+    /// only for the exact excerpt from the event's attempt, even when a
+    /// newer attempt has since posted a different final message.
+    async fn expand_conclusion(
+        &self,
+        db: &mut PgConnection,
+        intent: &Intent,
+        input: &mut Value,
+    ) -> Result<()> {
+        let root = self.execution_root.as_deref().unwrap_or(&intent.run);
+        let event = match delivery_runs::origin(db, &self.execution_namespace(), root).await {
+            Ok(Some(event)) => event,
+            // Manual and unrelated event runs have no delivery evidence.
+            Ok(None) | Err(Error::Forbidden) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let subject = &input["subject"];
+        if event.project_id == self.project_id()
+            && subject["id"] == event.task_id.to_string()
+            && subject["revision"] == event.version
+            && let Some(message) = self.final_message(&event).await?
+            && message.len() > host10::CONCLUSION_BYTES_2_7
+            && let Some(items) = input["context"]["items"].as_array_mut()
+        {
+            let excerpt = host9::truncate(&message, host10::CONCLUSION_BYTES_2_7);
+            if let Some(item) = items.iter_mut().find(|item| item["text"] == excerpt) {
+                item["text"] = message.into();
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn judgment_assess(
         &self,
         owner: &RuntimeOwner,
@@ -55,13 +87,18 @@ impl Service {
                 .await;
         }
         // The purpose is the one of the source this grant was made for.
-        let purpose: Option<String> = sqlx::query_scalar("SELECT s.judgment_purpose FROM playbook_source_grants g JOIN playbook_sources s ON s.id=g.source_id WHERE g.grant_id=$1")
+        let purpose: Option<String> = sqlx::query_scalar("SELECT s.judgment_purpose FROM (SELECT grant_id,source_id FROM playbook_source_grants UNION ALL SELECT grant_id,source_id FROM playbook_project_grants) g JOIN playbook_sources s ON s.id=g.source_id WHERE g.grant_id=$1")
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?;
         let purpose = purpose.and_then(|p| serde_json::from_value(Value::String(p)).ok());
         let budget = |name: &str| input["budget"][name].as_u64().ok_or(Error::Invalid);
-        let (instructions, context) = host9::assess_prompt(input);
+        // Keep the sealed command intact. The provider and the provenance
+        // digest must both see the same expanded context.
+        let mut assessment = input.clone();
+        self.expand_conclusion(&mut tx, intent, &mut assessment)
+            .await?;
+        let (instructions, context) = host9::assess_prompt(&assessment);
         let request = AssessRequest {
             operation,
             purpose: purpose.unwrap_or(aq_internal_work::Purpose::PlaybookCall),
@@ -85,7 +122,7 @@ impl Service {
             provider: ports.judgments.clone(),
             request,
             intent_id: intent.id.clone(),
-            input: input.clone(),
+            input: assessment,
         };
         tokio::spawn(async move {
             let _ = service.run_assessment(job).await;
@@ -122,7 +159,7 @@ impl Service {
         let result = match assessed {
             Err(reason) => ended("failed", &reference, subject, reason),
             Ok((reply, (labels, flags, rationale))) => {
-                let (workspace, project) = (self.namespace.workspace_id, self.namespace.project_id);
+                let (workspace, project) = (self.workspace_id(), self.project_id());
                 let credential = provider.and_then(|p| p.credential_profile(workspace, project));
                 let prompt =
                     digest(&("aq.judgment.assess", &request.instructions, &request.schema))?;

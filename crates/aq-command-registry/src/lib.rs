@@ -65,6 +65,8 @@ pub enum TargetRule {
     Own,
     /// The attempt's own task (its comment thread).
     OwnTask,
+    /// The attempt's own task, accepting an attempt-scoped grant.
+    AttemptTask,
     /// The task named by this param.
     Task(&'static str),
     /// A create under the task named by `field`; with no parent the command
@@ -90,6 +92,7 @@ impl TargetRule {
         match self {
             Self::Own => json!({"rule":"own"}),
             Self::OwnTask => json!({"rule":"own_task"}),
+            Self::AttemptTask => json!({"rule":"attempt_task"}),
             Self::Task(f) => json!({"rule":"task","param":f}),
             Self::ParentTask { field, unparented } => {
                 json!({"rule":"parent_task","param":field,"unparented_grant":unparented})
@@ -188,6 +191,10 @@ impl Route {
     /// The query params the handler at this path accepts, for a GET. `None`
     /// when the path has no declaration (a test requires one per GET).
     pub fn query(&self) -> Option<&'static [QueryParam]> {
+        #[cfg(feature = "scoped_playbooks")]
+        if let Some(params) = queries::playbook_library(self) {
+            return Some(params);
+        }
         queries::declared(self.path)
     }
     /// Whether the route accepts an outer request field in its body.
@@ -235,6 +242,15 @@ pub struct CommandSpec {
     pub owner: Option<Route>,
     pub supervisor: Option<Route>,
     pub agent: Option<Route>,
+    /// The `settings.*` command and key that replace this legacy command
+    /// (settings-commands design §9). Its behaviour is unchanged.
+    pub replaced_by: Option<ReplacedBy>,
+}
+/// A legacy command's replacement: `settings.get` or `settings.set` on `key`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplacedBy {
+    pub command: &'static str,
+    pub key: &'static str,
 }
 impl CommandSpec {
     pub fn route(&self, p: Principal) -> Option<&Route> {
@@ -400,8 +416,12 @@ pub fn document(
                 }
                 principals.insert(p.as_str().into(), entry);
             }
-            json!({"name":c.name,"kind":c.kind,"grant":c.grant,"owner_only":c.owner_only(),
-                "target":c.target.describe(),"summary":c.summary,"cli":c.cli(),"principals":principals})
+            let mut command = json!({"name":c.name,"kind":c.kind,"grant":c.grant,"owner_only":c.owner_only(),
+                "target":c.target.describe(),"summary":c.summary,"cli":c.cli(),"principals":principals});
+            if let Some(replaced_by) = c.replaced_by {
+                command["replaced_by"] = json!({"command":replaced_by.command,"key":replaced_by.key});
+            }
+            command
         })
         .collect();
     json!({

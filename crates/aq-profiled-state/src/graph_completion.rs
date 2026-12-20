@@ -26,6 +26,8 @@ pub enum AutoDisposition {
     Possible,
     /// A validated Graph receipt completed the task.
     Confirmed,
+    /// Publication settled and evidence retained; the task remains open.
+    EvidenceOnly,
 }
 impl AutoDisposition {
     fn parse(s: &str) -> Result<Self, sqlx::Error> {
@@ -35,6 +37,7 @@ impl AutoDisposition {
             "prepared" => Self::Prepared,
             "possible" => Self::Possible,
             "confirmed" => Self::Confirmed,
+            "evidence_only" => Self::EvidenceOnly,
             _ => {
                 return Err(sqlx::Error::Protocol(
                     "invalid automatic settlement status".into(),

@@ -33,6 +33,8 @@ struct GraphRecovery {
     /// Whether a write applies only at the served task's current version
     /// (Graph's compare-and-set), answering 409 otherwise.
     cas: AtomicBool,
+    downstream: Mutex<Vec<Value>>,
+    ready_reads: Mutex<Vec<(Uuid, bool)>>,
 }
 
 pub(crate) struct AutoEnv {
@@ -119,18 +121,36 @@ pub(crate) async fn auto_env_source(
     if let Some(conclusion) = conclusion {
         report.conclusion = Label::new(conclusion).unwrap();
     }
-    finish_auto_env(f, report, graph_status, ReportSource::Legacy { changed }).await
+    Box::pin(finish_auto_env(
+        f,
+        report,
+        graph_status,
+        ReportSource::Legacy { changed },
+    ))
+    .await
 }
 
 enum ReportSource {
-    Legacy { changed: bool },
-    Pushed { changed: bool },
+    Legacy {
+        changed: bool,
+    },
+    LegacyAt(String),
+    Pushed {
+        changed: bool,
+    },
+    PushedAt(String),
+    /// An enrolled attempt that reported without pushing its task ref and
+    /// names no source receipt (its copy-back was refused).
+    Unpushed,
+    UnverifiedReceipt(Uuid),
 }
 impl ReportSource {
     fn changed(&self) -> bool {
         match self {
             Self::Legacy { changed } => *changed,
             Self::Pushed { changed } => *changed,
+            Self::LegacyAt(_) | Self::PushedAt(_) => true,
+            Self::Unpushed | Self::UnverifiedReceipt(_) => false,
         }
     }
 }
@@ -144,16 +164,36 @@ async fn finish_auto_env(
     let auth = context(&f).await;
     let task_ref = match report_source {
         ReportSource::Pushed { changed } => {
-            Some(record_push(&mut f, &mut report, &auth, changed).await)
+            let head = if changed {
+                "4".repeat(40)
+            } else {
+                f.profiled.source.base.hex.clone()
+            };
+            Some(record_push(&mut f, &mut report, &auth, &head).await)
         }
-        ReportSource::Legacy { .. } => None,
+        ReportSource::PushedAt(ref head) => {
+            Some(record_push(&mut f, &mut report, &auth, head).await)
+        }
+        ReportSource::Unpushed => Some(record_unpushed(&mut f, &mut report, &auth, None).await),
+        ReportSource::UnverifiedReceipt(id) => {
+            Some(record_unpushed(&mut f, &mut report, &auth, Some(id)).await)
+        }
+        ReportSource::Legacy { .. } | ReportSource::LegacyAt(_) => None,
     };
     let source = match report_source {
-        ReportSource::Legacy { .. } => record_legacy(&f, &mut report, &auth).await,
-        ReportSource::Pushed { .. } => report.report_id,
+        ReportSource::Legacy { .. } | ReportSource::LegacyAt(_) => {
+            record_legacy(&f, &mut report, &auth).await
+        }
+        ReportSource::Pushed { .. }
+        | ReportSource::PushedAt(_)
+        | ReportSource::Unpushed
+        | ReportSource::UnverifiedReceipt(_) => report.report_id,
     };
 
-    let checkpoint = retained_checkpoint(&f, &report, source, changed).await;
+    let checkpoint = match report_source {
+        ReportSource::LegacyAt(head) => retained_checkpoint_at(&f, &report, source, &head).await,
+        _ => retained_checkpoint(&f, &report, source, changed).await,
+    };
     let pool = &f.db.pool().await;
     let mut tx = pool.begin().await.unwrap();
     let recorded = results::load_locked(&f.state, &mut tx, report.report_id)
@@ -194,28 +234,44 @@ async fn record_push(
     f: &mut Fixture,
     report: &mut ResultReport,
     auth: &aq_server::worker_api::AuthenticatedNode,
-    changed: bool,
+    head: &str,
 ) -> super::pushed_ref::TaskRef {
     let task_ref = super::pushed_ref::task_ref(f, report).await;
-    let head = if changed {
-        "4".repeat(40)
-    } else {
-        f.profiled.source.base.hex.clone()
-    };
-    *task_ref.at.lock().unwrap() = Some(head.clone());
+    let changed = head != f.profiled.source.base.hex;
+    *task_ref.at.lock().unwrap() = Some(head.to_owned());
     let pushed = aq_delivery::git_grant::Pushed::At(aq_delivery::git_grant::PushedRef {
         reference: task_ref.task_ref.clone(),
-        head,
+        head: head.to_owned(),
     });
     let headers = super::pushed_ref::headers(&pushed);
     results::record_pushed(&f.state, auth, report, &headers)
         .await
         .unwrap();
-    assert_eq!(settlement_rows(f, report.report_id).await, 0);
+    // A launch failure (no agent turn) is settled on receipt.
+    if report.agent_turns != Some(0) {
+        assert_eq!(settlement_rows(f, report.report_id).await, 0);
+    }
     let facts = result_facts(f, report.report_id)
         .await
         .expect("facts recorded");
-    assert_eq!(facts["source"]["changed"], json!(changed));
+    assert_eq!(
+        facts["source"]["changed"].as_bool().unwrap_or(false),
+        changed
+    );
+    task_ref
+}
+async fn record_unpushed(
+    f: &mut Fixture,
+    report: &mut ResultReport,
+    auth: &aq_server::worker_api::AuthenticatedNode,
+    claimed_receipt: Option<Uuid>,
+) -> super::pushed_ref::TaskRef {
+    let task_ref = super::pushed_ref::task_ref(f, report).await;
+    report.source_receipt_ids.extend(claimed_receipt);
+    results::record_pushed(&f.state, auth, report, &axum::http::HeaderMap::new())
+        .await
+        .unwrap();
+    assert_eq!(settlement_rows(f, report.report_id).await, 0);
     task_ref
 }
 async fn record_legacy(
@@ -248,20 +304,30 @@ async fn retained_checkpoint(
     source: Uuid,
     changed: bool,
 ) -> String {
-    // Synthetic retained-source owner row (validation only, not real Git).
+    let head = if changed {
+        "4".repeat(40)
+    } else {
+        f.profiled.source.base.hex.clone()
+    };
+    retained_checkpoint_at(f, report, source, &head).await
+}
+
+async fn retained_checkpoint_at(
+    f: &Fixture,
+    report: &ResultReport,
+    source: Uuid,
+    head: &str,
+) -> String {
+    // Synthetic retained-source owner row.
     let pool = &f.db.pool().await;
     let transfer_id = Uuid::new_v4();
     let artifact_id = Uuid::new_v4();
     let manifest = aq_worker_protocol::TransferManifest {
         transfer_id,
         role: aq_worker_protocol::SourceRole::Checkpoint,
-        checkpoint: if changed {
-            aq_worker_protocol::ObjectId {
-                algorithm: aq_worker_protocol::ObjectAlgorithm::Sha1,
-                hex: "4".repeat(40),
-            }
-        } else {
-            f.profiled.source.base.clone()
+        checkpoint: aq_worker_protocol::ObjectId {
+            algorithm: aq_worker_protocol::ObjectAlgorithm::Sha1,
+            hex: head.into(),
         },
         attempt: aq_worker_protocol::AttemptRef {
             attempt_id: report.binding.attempt_id,
@@ -374,11 +440,15 @@ impl AutoEnv {
 
 #[path = "auto_settlement56/default_policy.rs"]
 mod default_policy;
+#[path = "auto_settlement56/delivered_ancestry.rs"]
+mod delivered_ancestry;
 #[path = "auto_settlement56/git_peer.rs"]
 mod git_peer;
 #[path = "auto_settlement56/graph_peer.rs"]
 mod graph_peer;
 use graph_peer::GraphPeer;
+#[path = "auto_settlement56/local_integration.rs"]
+mod local_integration;
 #[path = "auto_settlement56/publication.rs"]
 mod publication;
 #[path = "auto_settlement56/replacement.rs"]
@@ -394,3 +464,9 @@ pub(crate) use publication::{admitted, evidence_rows, head_of, ready_candidate};
 /// was neither revoked nor cancelled.
 #[path = "auto_settlement56/playbook.rs"]
 mod playbook;
+
+#[path = "auto_settlement56/checkpoint_recovery.rs"]
+mod checkpoint_recovery;
+
+#[path = "auto_settlement56/blocked_unchanged.rs"]
+pub(crate) mod blocked_unchanged;

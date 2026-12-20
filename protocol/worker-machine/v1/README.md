@@ -50,7 +50,8 @@ Settings value `node-limits` `admission_deferral_attention_ms`
 (`observed_at_ms - since_ms`), it is an overview attention item.
 
 A report is fresh when received within 60 s. A sample is stored only when the
-node's newest sample is at least 5 s older; the latest report is always updated. The 15-minute average is the mean
+node's newest sample is at least 5 s older; the latest report is updated subject
+to the slot-snapshot ordering fence below. The 15-minute average is the mean
 of the samples received in the last 900 000 ms. Memory is stored as basis
 points of used over total.
 
@@ -63,3 +64,31 @@ several enrolled nodes. The node's authoritative slot count arrives in a schema-
 selects its one-based slot with `aq-node-slot`; registration advertises awareness
 with `aq-node-slots`. Manual session replies pin the server's logical allocation
 in `session.spec.node_slot`. Machine CPU/RAM facts never release an occupied slot.
+
+## Optional node slot availability
+
+`slot_availability` is an optional complete journal snapshot with `node_id`,
+`boot_id`, `observed_at_ms` (equal to the enclosing report time), and
+`unavailable`: an array of `{slot, code, since_ms}`. Slots are one-based,
+1–1024; at most 1024 entries. Codes use 1–64 lowercase letters, digits or
+underscores, for example `local_recovery`; `since_ms` is at most the report
+observation time. Duplicate slot identities count once. An empty array is an
+explicit all-clear. Omission means unknown worker-source coverage, not all-clear.
+
+The authenticated node must match `node_id` and `boot_id` must match its current
+execution registration. A mismatched report is rejected. Within one boot an
+older or equal observation cannot replace or refresh a newer snapshot. A new
+boot can start with an earlier clock. Slot reports never propagate through a
+machine key: two enrolled nodes on one machine retain independent availability.
+
+The server uses receive time for a 60-second freshness window. Expired reports
+and reports from a superseded boot do not block slots. Fresh unavailable slot
+identities are unioned with execution and manual-session claims; legacy or
+unbound claims block the whole node. Free siblings remain offerable. Reports
+never release server claims. Dashboard capacity and swarm expose the union,
+worker-source state, receive age, and the original reasons/since-times under
+`slots.availability`. Without fresh coverage the fleet idle total is unknown,
+while node counters retain the known server-claim view. The automatic supervisor
+digest refreshes the same slot observations every sweep; no owner refresh is
+required. The producer should replace this snapshot on each normal machine
+report and send a newer empty snapshot when recovery clears.

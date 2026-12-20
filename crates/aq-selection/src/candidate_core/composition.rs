@@ -130,8 +130,64 @@ impl Composition<'_> {
         if let Some(reason) = refusal {
             return Err((CandidateState::PolicyDenied, reason));
         }
+        if let Some(required) = input
+            .balancing_policy()
+            .and_then(|p| p.qualification.as_ref())
+        {
+            candidate.qualify(required)?;
+        }
+        if harness.harness == "opencode" {
+            crate::harness_catalog::check_opencode_provider(
+                harness,
+                candidate.provider,
+                candidate.model,
+            )
+            .map_err(|reason| (CandidateState::Unsupported, reason))?;
+        }
+        crate::harness_catalog::check_model(harness, candidate.model)
+            .map_err(|reason| (CandidateState::Unsupported, reason))?;
         self.validate_placement(context)?;
         let (credential, delivery) = self.delivery(input)?;
+        if harness.harness == "antigravity" {
+            use crate::harness_catalog::validate_antigravity_model_on_route;
+            let refuse = |e| {
+                (
+                    CandidateState::Unsupported,
+                    crate::placement::antigravity_reason(e),
+                )
+            };
+            validate_antigravity_model_on_route(
+                candidate.provider,
+                credential.kind,
+                candidate.model,
+            )
+            .map_err(refuse)?;
+            if delivery.is_none() {
+                return Err((
+                    CandidateState::MissingCredentials,
+                    match credential.kind {
+                        crate::CredentialKind::ApiKey => "antigravity_api_key_lease_required",
+                        crate::CredentialKind::SubscriptionLogin => {
+                            "antigravity_login_lease_required"
+                        }
+                    },
+                ));
+            }
+        }
+        if let Some(exhausted) = crate::antigravity_quota::exhausted(
+            input.observations,
+            &harness.harness,
+            &credential.provider,
+            &credential.account_reference,
+            candidate.model,
+            input.now_ms,
+        ) {
+            row.observation_ids = vec![exhausted.observation.observation_id];
+            return Err((
+                CandidateState::Unavailable,
+                exhausted.reading.window.exhaustion_reason(),
+            ));
+        }
         let native_reasoning = self.reasoning(policy)?;
         let resources = self.resources(input, policy)?;
         let estimate = input.estimates.iter().find(|e| {

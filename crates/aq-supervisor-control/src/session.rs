@@ -62,14 +62,44 @@ pub async fn revoke(pool: &PgPool, conversation: Uuid, now: u64) -> Result<(), E
     Ok(())
 }
 
+/// Write-locks the session row of the live lease `token` before the caller
+/// authenticates a request that updates that row in the same transaction.
+///
+/// Authentication holds the session row `FOR SHARE` until the request commits.
+/// Two requests that each hold that share lock and then update the row wait on
+/// each other until one of them times out, so a writer takes the stronger lock
+/// first: concurrent writers of one session then queue instead of deadlocking.
+/// An unknown, expired or revoked token locks nothing; authentication refuses it.
+pub async fn lock_for_update(
+    tx: &mut Transaction<'_, Postgres>,
+    token: &str,
+    now: u64,
+) -> std::result::Result<(), sqlx::Error> {
+    let Ok(now) = i64::try_from(now) else {
+        return Ok(());
+    };
+    sqlx::query("SELECT 1 FROM supervisor_session_credentials k JOIN supervisor_sessions s USING(conversation_id) WHERE k.token_digest=$1 AND k.revoked_at_ms IS NULL AND k.expires_at_ms>$2 AND k.instance_id=s.instance_id FOR NO KEY UPDATE OF s")
+        .bind(digest(token)).bind(now).fetch_optional(&mut **tx).await?;
+    Ok(())
+}
+
 pub(crate) async fn authenticate(
     tx: &mut Transaction<'_, Postgres>,
     token: &str,
     scope: &str,
     now: u64,
 ) -> Result<Option<SupervisorPrincipal>, Error> {
+    authenticate_digest(tx, &digest(token), scope, now).await
+}
+
+pub(crate) async fn authenticate_digest(
+    tx: &mut Transaction<'_, Postgres>,
+    token_digest: &str,
+    scope: &str,
+    now: u64,
+) -> Result<Option<SupervisorPrincipal>, Error> {
     let row = sqlx::query("SELECT c.actor_id,c.session_id,i.project_id FROM supervisor_session_credentials k JOIN supervisor_sessions s USING(conversation_id) JOIN supervisor_controls c USING(conversation_id) JOIN supervisor_conversation_ids i USING(conversation_id) WHERE k.token_digest=$1 AND k.revoked_at_ms IS NULL AND k.expires_at_ms>$2 AND k.instance_id=s.instance_id AND c.enabled AND s.phase IN ('starting','running','restarting') FOR SHARE OF k,s,c")
-        .bind(digest(token)).bind(i64::try_from(now).map_err(|_| rejected())?).fetch_optional(&mut **tx).await?;
+        .bind(token_digest).bind(i64::try_from(now).map_err(|_| rejected())?).fetch_optional(&mut **tx).await?;
     let Some(row) = row else {
         return Ok(None);
     };

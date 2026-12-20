@@ -33,8 +33,55 @@ impl ServerDelivery {
         }
     }
 }
+impl ServerDelivery {
+    /// The merge of exactly `origin`'s result that an owner or the project
+    /// supervisor recorded after it merged outside delivery
+    /// (`result.delivery.merged`), at the project's current target.
+    async fn external_merge(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        origin: &aq_playbook_domain::host10::ResultReady,
+    ) -> Result<Option<aq_delivery::external_merge::Recorded>> {
+        let Some(target) = self.target(origin.project_id).await? else {
+            return Ok(None);
+        };
+        let result = (
+            origin.project_id,
+            origin.task_id,
+            origin.attempt_id,
+            origin.result_id,
+        );
+        aq_delivery::external_merge::replay(tx, result, &target)
+            .await
+            .map_err(|_| Error::Unknown)
+    }
+}
+
 #[async_trait::async_trait]
 impl DeliveryOps for ServerDelivery {
+    async fn task_input(
+        &self,
+        db: &mut PgConnection,
+        workspace: Uuid,
+        task: Uuid,
+    ) -> Result<Option<String>> {
+        use aq_playbook_domain::delivery_input;
+        let Some(runtime) = self.state.agent_access.clone() else {
+            return Ok(None);
+        };
+        let graph = super::GatewayGraph(runtime);
+        let (Ok(Some(node)), Ok(context)) = (
+            super::WorkGraph::node(&graph, workspace, task).await,
+            super::WorkGraph::dependencies(&graph, workspace, task).await,
+        ) else {
+            return Ok(None);
+        };
+        let blockers = delivery_input::blockers(&context, task);
+        delivery_input::revision(db, task, &node, &blockers)
+            .await
+            .map(Some)
+    }
+
     async fn target(&self, project: Uuid) -> Result<Option<DeliveryTarget>> {
         let binding = match crate::project_bindings::current(&self.state, project).await {
             Ok(record) if record.binding.enabled => record.binding,
@@ -78,6 +125,20 @@ impl DeliveryOps for ServerDelivery {
         command: &str,
     ) -> Result<Option<delivery::Completion>> {
         use crate::task_workspace_delivery as workspaces;
+        if let Some(recorded) = self.external_merge(tx, origin).await? {
+            return Ok(aq_delivery::external_merge::replay_completion(
+                command, &recorded,
+            ));
+        }
+        if super::delivery_repairs::supported(&self.state)
+            && let Some(repaired) =
+                super::delivery_repairs::replay(self, tx, origin, command).await?
+        {
+            return Ok(Some(repaired));
+        }
+        if command == "pull_request.await_checks" {
+            return Ok(None);
+        }
         if !workspaces::has_scope(
             &self.state,
             tx,
@@ -105,6 +166,36 @@ impl DeliveryOps for ServerDelivery {
         origin: &aq_playbook_domain::host10::ResultReady,
     ) -> Result<delivery_runs::MergeReadiness> {
         use crate::task_workspace_delivery as workspaces;
+        if self.external_merge(tx, origin).await?.is_some() {
+            return Ok(delivery_runs::MergeReadiness::AlreadyDelivered);
+        }
+        if super::delivery_repairs::supported(&self.state)
+            && super::delivery_repairs::unfinished(tx, origin.result_id).await?
+        {
+            return Ok(delivery_runs::MergeReadiness::Held(
+                "task_dependencies_unmet",
+            ));
+        }
+        let binding = crate::project_bindings::current(&self.state, origin.project_id)
+            .await
+            .map_err(|_| Error::Unknown)?
+            .binding;
+        let runtime = self.state.agent_access.as_ref().ok_or(Error::Unknown)?;
+        let revision = aq_admission::TaskRevision {
+            workspace_id: binding.graph_workspace_id,
+            task_id: origin.task_id,
+            version: u64::try_from(origin.version).map_err(|_| Error::Unknown)?,
+            content_revision: 1,
+        };
+        let readiness = runtime
+            .scheduling_readiness(&revision)
+            .await
+            .map_err(|_| Error::Unknown)?;
+        if readiness.unsatisfied_count() > 0 {
+            return Ok(delivery_runs::MergeReadiness::Held(
+                "task_dependencies_unmet",
+            ));
+        }
         if !workspaces::has_scope(
             &self.state,
             tx,
@@ -126,6 +217,13 @@ impl DeliveryOps for ServerDelivery {
             .map_err(|_| Error::Unknown)
     }
 
+    async fn repair_pending(&self, db: &mut PgConnection, result: Uuid) -> Result<bool> {
+        if !super::delivery_repairs::supported(&self.state) {
+            return Ok(false);
+        }
+        super::delivery_repairs::unfinished(db, result).await
+    }
+
     async fn pull_request_text(&self, workspace: Uuid, task: Uuid) -> Result<(String, String)> {
         let node = match &self.state.agent_access {
             Some(runtime) => crate::agent_access::settlement_node(runtime, workspace, task)
@@ -139,11 +237,21 @@ impl DeliveryOps for ServerDelivery {
 }
 
 impl Service {
+    pub(super) async fn delivery_task_version(&self, workspace: Uuid, task: Uuid) -> Result<i64> {
+        let node = self
+            .ports()?
+            .graph
+            .node(workspace, task)
+            .await?
+            .ok_or(Error::Conflict)?;
+        node_version(&node)
+    }
+
     pub(super) fn delivery_runs(&self) -> Result<DeliveryRuns<'_>> {
         Ok(DeliveryRuns {
             pool: &self.pool,
             namespace: &self.namespace,
-            installation_routing: self.installation_routing,
+            installation_routing: (self.installation_routing || cfg!(feature = "scoped_playbooks")),
             results: self.delivery.as_ref(),
             operations: self.ports()?.delivery_ops.as_ref(),
         })
@@ -161,8 +269,130 @@ impl Service {
         let ns = self.namespace_locked(&mut tx).await?;
         self.runtime(&ns, owner)?;
         delivery_runs::record_origins(&mut tx, &self.namespace, id, event, runs).await?;
+        if cfg!(feature = "scoped_playbooks") {
+            sqlx::query("UPDATE playbook_outbox SET engine_receipt=engine_receipt || $4::jsonb WHERE namespace_id=$1 AND generation=$2 AND event_id=$3")
+                .bind(self.namespace.namespace_id).bind(self.namespace.generation).bind(id)
+                .bind(json!({"project_id": event.payload["project_id"]})).execute(&mut *tx).await?;
+        }
         tx.commit().await?;
         Ok(())
+    }
+
+    pub(super) async fn publish_branch(
+        &self,
+        owner: &RuntimeOwner,
+        command: HostIntent<'_>,
+    ) -> Result<HostResult> {
+        let result = self.delivery_command(owner, command).await;
+        if let Err(error) = &result
+            && error.class() == aq_playbook_domain::FailureClass::Permanent
+            && *error != Error::PublicationHeld
+        {
+            let mut tx = self.tx().await?;
+            self.runtime(&self.namespace_locked(&mut tx).await?, owner)?;
+            let grant = GrantRevision::new(command.grant, command.revision);
+            let scope = self.grant_locked(&mut tx, grant, false).await?;
+            if !self.authority_matches(
+                &scope,
+                &self.grant_authority(command.grant, command.revision, &scope)?,
+                &command.intent.authority,
+            ) || !scope.capabilities.contains("branch.publish")
+            {
+                return Err(Error::Forbidden);
+            }
+            let cause = aq_playbook_domain::host_rejection::classify(Some(&error.to_string()));
+            self.delivery_runs()?
+                .hold_refused_publication(
+                    &mut tx,
+                    command.intent,
+                    self.execution_root
+                        .as_deref()
+                        .unwrap_or(&command.intent.run),
+                    &cause,
+                    self.now()?,
+                )
+                .await?;
+            tx.commit().await?;
+        }
+        result
+    }
+
+    /// Catalog 2.14.0 `pull_request.rerun_checks` (P36), answered at once:
+    /// reruns the failed GitHub Actions runs of the head the task's open pull
+    /// request has now. A run a task agent started may name only that task.
+    /// shortcut: the forge calls run inside the effect transaction (a few
+    /// seconds of GitHub); move them out if dispatch latency matters.
+    pub(super) async fn rerun_checks(
+        &self,
+        owner: &RuntimeOwner,
+        command: HostIntent<'_>,
+    ) -> Result<HostResult> {
+        let intent = command.intent;
+        let (mut tx, stage, identity) = self.begin(Some(owner), command).await?;
+        if let Some(retained) = Self::single_phase(stage)? {
+            tx.commit().await?;
+            return Ok(retained);
+        }
+        let refused = aq_playbook_domain::delivery_decisions::refused;
+        let root = self.execution_root.as_deref().unwrap_or(&intent.run);
+        let started_by = delivery_runs::started_by_task(&mut tx, &self.namespace, root).await?;
+        let task = Uuid::parse_str(text(&intent.input, "task")?).ok();
+        let answer = match task {
+            Some(task) if started_by.is_none_or(|t| t == task) => {
+                let project = match self.delivery.latest_in(&mut tx, task).await? {
+                    Some(latest) => (latest.workspace_id, latest.project_id),
+                    None => (self.workspace_id(), self.project_id()),
+                };
+                self.check_target(intent, project)?;
+                self.rerun_task_checks(&mut tx, project.1, task).await?
+            }
+            _ => refused("unknown_task"),
+        };
+        self.settle_fresh(tx, command.retained(&identity), answer)
+            .await
+    }
+
+    async fn rerun_task_checks(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        project: Uuid,
+        task: Uuid,
+    ) -> Result<HostResult> {
+        let refused = aq_playbook_domain::delivery_decisions::refused;
+        let number: Option<i64> = sqlx::query_scalar(
+            "SELECT number FROM delivery_pull_requests WHERE task_id=$1 AND state='open'",
+        )
+        .bind(task)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some(number) = number.and_then(|n| u64::try_from(n).ok()) else {
+            return Ok(refused("no_pull_request"));
+        };
+        let ops = self.ports()?.delivery_ops.as_ref();
+        let (Some(target), Some(commands)) = (ops.target(project).await?, ops.commands().await)
+        else {
+            return Ok(refused("unreachable"));
+        };
+        let completion = match commands.rerun_checks(&target, number).await {
+            delivery::Step::Done(completion) => completion,
+            delivery::Step::Retry(_) => return Err(Error::Unknown),
+        };
+        if let Some(seen) = &completion.pull_request {
+            // The rerun head's checks are pending again: `failed_checks_head`
+            // and `checks_log` clear until a wait reads the new run.
+            sqlx::query(
+                "UPDATE delivery_pull_requests SET checks_state=$3,checks_failed='[]'::jsonb,
+                 checks_head=$4,checks_log_head=NULL,checks_log_tail=NULL
+                 WHERE task_id=$1 AND number=$2",
+            )
+            .bind(task)
+            .bind(i64::try_from(seen.number).unwrap_or(0))
+            .bind(seen.checks_state)
+            .bind(seen.checks_head.as_deref())
+            .execute(&mut **tx)
+            .await?;
+        }
+        Ok(host_result(completion.outcome, completion.output))
     }
 
     /// Dispatches one of the asynchronous delivery commands.
@@ -182,8 +412,21 @@ impl Service {
             Stage::Pending(_) => return Err(Error::Unknown),
             Stage::Fresh => {}
         }
-        let runs = self.delivery_runs()?;
-        let prepared = match runs.prepare(&mut tx, intent, || self.now()).await? {
+        let namespace = self.execution_namespace();
+        let runs = DeliveryRuns {
+            namespace: &namespace,
+            ..self.delivery_runs()?
+        };
+        let prepared = match runs
+            .prepare(
+                &mut tx,
+                intent,
+                self.execution_root.as_deref().unwrap_or(&intent.run),
+                |workspace, task| self.delivery_task_version(workspace, task),
+                || self.now(),
+            )
+            .await?
+        {
             Ok(prepared) => prepared,
             Err(answer) => {
                 return self
@@ -200,7 +443,14 @@ impl Service {
             EffectReceipt::new(outcome, output),
         )
         .await?;
-        runs.enqueue(&mut tx, operation, intent, prepared, self.now()?)
+        prepared
+            .enqueue(
+                &mut tx,
+                &self.execution_namespace(),
+                operation,
+                intent,
+                self.now()?,
+            )
             .await?;
         self.commit_fresh(tx, id, intent).await?;
         Ok(accepted)
@@ -246,17 +496,26 @@ impl Service {
         )
         .await?;
         tx.commit().await?;
-        let mut completed = 0;
+        use crate::platform_diagnostics::{DISPATCH_TARGET, DISPATCH_TICK_TARGET};
+        let (claimed, mut completed, mut failed) = (due.len(), 0, 0);
         for operation in due {
             match self.run_delivery(operation).await {
-                Ok(true) => completed += 1,
+                Ok(true) => {
+                    tracing::info!(target: DISPATCH_TARGET, %namespace, %operation,
+                        "delivery dispatch completed an operation");
+                    completed += 1
+                }
                 Err(Error::Overloaded) => return Err(Error::Overloaded),
                 Ok(false) => {}
                 Err(error) => {
-                    tracing::warn!(%operation, ?error, "delivery step failed; retried next pass")
+                    failed += 1;
+                    tracing::warn!(target: DISPATCH_TARGET, %namespace, %operation, ?error,
+                        "delivery step failed; retried next pass")
                 }
             }
         }
+        tracing::debug!(target: DISPATCH_TICK_TARGET, %namespace, claimed, completed, failed,
+            "delivery dispatch tick: operations");
         Ok(completed)
     }
 
@@ -283,17 +542,19 @@ impl Service {
         if !DELIVERY_COMMANDS.contains(&op.command.as_str()) {
             return Err(Error::Invalid);
         }
-        let mut fence = self.tx().await?;
         let completion = self
             .delivery_runs()?
-            .step(&mut fence, operation, &op.command, &op.request, || {
-                self.now()
-            })
+            .dispatch(operation, &op.command, &op.request, || self.now())
             .await?;
-        fence.commit().await?;
         let Some(completion) = completion else {
             return Ok(false);
         };
+        // Task 2c3d4e5f: each delivery decision is visible to supervisors
+        // (`platform.diagnostics`), by command, outcome and diagnostic code only.
+        tracing::info!(target: crate::platform_diagnostics::DISPATCH_TARGET,
+            namespace = %self.namespace.namespace_id, %operation, command = %op.command,
+            outcome = completion.outcome, diagnostic = completion.diagnostic.unwrap_or("none"),
+            "delivery operation answered");
         let note = match (completion.diagnostic, &completion.detail) {
             (Some(diagnostic), Some(detail)) => Some(format!("{diagnostic}: {detail}")),
             (diagnostic, _) => diagnostic.map(str::to_owned),

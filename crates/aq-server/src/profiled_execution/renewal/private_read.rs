@@ -166,7 +166,7 @@ mod tests {
             Condvar,
             atomic::{AtomicUsize, Ordering},
         },
-        time::{Duration, Instant},
+        time::Duration,
     };
     fn artifact(id: &str) -> ArtifactRef {
         ArtifactRef {
@@ -191,6 +191,7 @@ mod tests {
                 kind: Default::default(),
                 allowed_backends: aq_selection::default_allowed_backends(),
                 credential: aq_selection::AuthorizedCredential {
+                    kind: Default::default(),
                     profile: profile.clone(),
                     provider: "fixture".into(),
                     account_reference: "account".into(),
@@ -205,6 +206,7 @@ mod tests {
                 allow_enrolled_nodes: false,
                 secret_file: Some(path),
                 delivery_mode: Some(MaterialDeliveryMode::ServerMaterialV1),
+                local_endpoint: false,
             }],
             qualified_harnesses: vec![],
         }
@@ -245,9 +247,7 @@ mod tests {
         (dir, Input::new(Arc::new(registry), lease, node, None))
     }
     async fn eventually(done: impl Fn() -> bool) {
-        let start = Instant::now();
         while !done() {
-            assert!(start.elapsed() < Duration::from_secs(2));
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }

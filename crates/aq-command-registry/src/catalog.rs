@@ -41,6 +41,7 @@ const fn mutation(
         owner: None,
         supervisor: None,
         agent: None,
+        replaced_by: None,
     }
 }
 
@@ -111,6 +112,14 @@ mod collaboration;
 mod dashboard;
 mod identity;
 mod operations;
+#[cfg(feature = "scoped_playbooks")]
+mod playbook_library;
+#[cfg(feature = "scoped_playbooks")]
+mod playbook_runs;
+#[cfg(feature = "research_loops")]
+mod project_execution;
+#[cfg(feature = "research_loops")]
+mod research;
 mod results;
 mod settings;
 mod tasks;
@@ -126,7 +135,14 @@ pub fn catalog() -> Vec<CommandSpec> {
         automation::COMMANDS,
     ]
     .concat();
+    #[cfg(feature = "scoped_playbooks")]
+    commands.extend_from_slice(playbook_runs::COMMANDS);
+    #[cfg(feature = "scoped_playbooks")]
+    commands.extend_from_slice(playbook_library::COMMANDS);
     commands.extend(settings::commands());
+    commands.extend(operations::held_slot_diagnostics());
+    #[cfg(feature = "research_loops")]
+    commands.extend([project_execution::COMMAND, research::COMMAND]);
     // Every supervisor lists projects here, with full access too.
     for c in commands.iter_mut().filter(|c| c.name == "project.list") {
         c.supervisor = c.owner.map(|owner| Route {
@@ -151,8 +167,40 @@ pub fn catalog() -> Vec<CommandSpec> {
             ..owner
         });
     }
+    // Global only, as platform.diagnostics: the bridge refuses a project
+    // supervisor because these paths name no project.
+    for c in commands.iter_mut() {
+        let path = match c.name {
+            "supervisor.owner_escalate" => "/v1/supervisor/owner/api/owner-escalations",
+            "supervisor.owner_escalation.show" => {
+                "/v1/supervisor/owner/api/owner-escalations/{decision_id}/revisions/{revision}"
+            }
+            _ => continue,
+        };
+        c.supervisor = c.owner.map(|owner| Route { path, ..owner });
+    }
+    for c in &mut commands {
+        let path = match c.name {
+            "observation.parser.upload" => "/v1/supervisor/owner/api/intelligence/parsers/upload",
+            "observation.parser.check" => "/v1/supervisor/owner/api/intelligence/parsers/check",
+            "observation.parser.release" => "/v1/supervisor/owner/api/intelligence/parsers/release",
+            "observation.parser.authorize" => {
+                "/v1/supervisor/owner/api/intelligence/parsers/authorize"
+            }
+            "observation.parser.rollback" => {
+                "/v1/supervisor/owner/api/intelligence/parsers/rollback"
+            }
+            "observation.parser.verify_fresh" => {
+                "/v1/supervisor/owner/api/intelligence/parsers/verify-fresh"
+            }
+            _ => continue,
+        };
+        c.supervisor = c.owner.map(|owner| Route { path, ..owner });
+    }
     #[cfg(feature = "project_environments")]
     commands.extend(environments());
+    #[cfg(feature = "provider_records")]
+    commands.extend(provider_records());
     for command in &mut commands {
         let path = match command.name {
             "result.list" => "/v1/supervisor/read/api/human/results",
@@ -172,6 +220,9 @@ pub fn catalog() -> Vec<CommandSpec> {
                     "/v1/supervisor/read/api/human/projects/{project}/tasks/{node}/graph"
                 }
                 "task.work" => "/v1/supervisor/read/api/human/projects/{project}/tasks/{node}/work",
+                "task.admission.inspect" => {
+                    "/v1/supervisor/read/api/human/projects/{project}/tasks/{node}/admission"
+                }
                 "task.history" => {
                     "/v1/supervisor/read/api/human/projects/{project}/tasks/{node}/history"
                 }
@@ -276,4 +327,61 @@ fn environments() -> [CommandSpec; 2] {
         Route::get("/v1/agent/environments/try/{job_id}", &[]),
     );
     [queue, show]
+}
+
+/// Spec 0022 §2: provider records, one per provider account. The server
+/// generates the credential, adapter definitions, harness qualifications and
+/// accounting sources from the harness catalog; a change applies at the next
+/// admission fence without a restart. Never granted to an agent.
+#[cfg(feature = "provider_records")]
+fn provider_records() -> [CommandSpec; 5] {
+    const GRANT: &str = "intelligence.admin";
+    let list = read(
+        "provider.list",
+        GRANT,
+        TargetRule::Own,
+        "List the provider records (one per account): provider, credential kind, machines and whether each is enabled (owner)",
+    )
+    .with_owner(Some(Route::get("/api/provider-records", &[])));
+    let show = read(
+        "provider.show",
+        GRANT,
+        TargetRule::Own,
+        "One provider record with the harnesses, adapter definitions, harness qualifications and accounting sources generated for it (owner)",
+    )
+    .with_owner(Some(Route::get("/api/provider-records/{record_id}", &[])));
+    [
+        owner_write(
+            "provider.login.import",
+            GRANT,
+            "Import the provider CLI login file as the newest stored version; supersedes older leases (owner)",
+            post_route(
+                "/api/provider-records/login/import",
+                &[],
+                r#"{"type":"object","additionalProperties":false,"required":["operation_id","provider","login"],"properties":{"operation_id":{"type":"string","format":"uuid"},"provider":{"type":"string"},"record_id":{"type":"string","format":"uuid"},"login":{"type":"string","description":"Private provider CLI login file bytes, never journaled"}}}"#,
+            ),
+        ),
+        owner_write(
+            "provider.add",
+            GRANT,
+            "Add a provider account: provider, credential kind (a harness catalog route), account and endpoint references, machines (\"all\" or a list of machine ids), an optional login or key file on the server host, or a host and port per machine for a credential-free local endpoint. The server generates its credential, adapter definitions, harness qualifications and accounting sources; new starts see it at the next admission fence, without a restart. Retry with the same operation_id (owner)",
+            post_route(
+                "/api/provider-records",
+                &[],
+                r#"{"type":"object","additionalProperties":false,"required":["operation_id","provider","credential_kind","account_reference","endpoint_reference","machines"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"Your ID for this add; repeat it to retry safely"},"provider":{"type":"string","minLength":1,"maxLength":512,"description":"Provider id, as the harness catalog routes it (anthropic, openai, google, ollama...)"},"credential_kind":{"type":"string","minLength":1,"maxLength":512,"description":"A harness catalog credential kind for this provider (claude_oauth_token, codex_chatgpt_auth, antigravity_oauth_token, api_key, none)"},"account_reference":{"type":"string","minLength":1,"maxLength":512},"endpoint_reference":{"type":"string","minLength":1,"maxLength":512},"machines":{"description":"\"all\" or a list of machine ids","oneOf":[{"const":"all"},{"type":"array","minItems":1,"items":{"type":"string","format":"uuid"}}]},"source_file":{"type":"string","minLength":2,"maxLength":4096,"description":"The shared login or key file on the server host (absolute path); never for a local endpoint"},"local_endpoints":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["machine","host","port"],"properties":{"machine":{"type":"string","format":"uuid"},"host":{"type":"string","minLength":1,"maxLength":255},"port":{"type":"integer","minimum":1,"maximum":65535}}},"description":"Host and port per machine, for a credential-free local endpoint only"}}}"#,
+            ),
+        ),
+        owner_write(
+            "provider.remove",
+            GRANT,
+            "Disable a provider record: new starts no longer select its credential; attempts already reserved keep their frozen view. Retry with the same operation_id (owner)",
+            post_route(
+                "/api/provider-records/remove",
+                &[],
+                r#"{"type":"object","additionalProperties":false,"required":["operation_id","record_id"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"Your ID for this removal; repeat it to retry safely"},"record_id":{"type":"string","format":"uuid"}}}"#,
+            ),
+        ),
+        list,
+        show,
+    ]
 }

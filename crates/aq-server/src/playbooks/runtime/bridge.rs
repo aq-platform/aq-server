@@ -23,13 +23,8 @@ pub(super) async fn open(state: &AppState, config: &Loaded) -> anyhow::Result<Se
     .await?;
     config.check_socket().step("checking the engine socket")?;
     let service = service(state, config).await?;
-    let settings = &state.config.server;
-    let plugins = aq_playbook_host::plugins::Plugins::discover(
-        &settings.plugins_dir,
-        &settings.state_root,
-        &settings.vault_dir,
-    );
-    let mut service = service.with_plugins(plugins);
+    let startup = crate::plugin_assets::startup(&state.config, Some(config.profile));
+    let mut service = service.with_startup_plugins(startup);
     service.installation_routing = config.installation_routing;
     initialize(state, config, service).await
 }
@@ -111,6 +106,12 @@ async fn initialize(
                 .step("reading the stored namespace")?;
         let generation = config.namespace.generation;
         if let Some(why) = config.profile.namespace_refusal(generation, stored) {
+            return Err(refused(&why));
+        }
+        // The owner or the project binding: name the namespace, the binding
+        // revision and the remedy (the routes' 503 shows this text).
+        let binding = service.initialize_refusal().await;
+        if let Some(why) = binding.step("reading the namespace's owner and binding")? {
             return Err(refused(&why));
         }
     }

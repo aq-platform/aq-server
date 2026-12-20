@@ -1,4 +1,5 @@
 //! Actual independent pinned Graph service + PostgreSQL, never browser mocks.
+mod cross_project;
 use crate::common;
 use aq_server::{
     agent_access::{AgentAccessConfig, Runtime, human},
@@ -24,6 +25,8 @@ use std::{
 };
 use tower::ServiceExt;
 use uuid::Uuid;
+
+mod labels;
 
 const OWNER: &str = "owner@localhost";
 /// The service token of the pinned Graph fixture.
@@ -155,15 +158,21 @@ async fn task_list(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ([(&'static str, &'static str); 1], Json<Value>) {
-    list.calls.fetch_add(1, Ordering::SeqCst);
     assert_eq!(headers["authorization"], format!("Bearer {WORK_TOKEN}"));
     let requested: std::collections::BTreeSet<Uuid> =
         serde_json::from_value(body["workspace_ids"].clone()).unwrap();
     assert_eq!(requested, list.workspaces.into_iter().collect());
-    assert_eq!(body["state"], "active");
+    assert_eq!(body["state"], "draft");
     assert_eq!(body["q"], "release");
-    assert_eq!(body["limit"], 1);
     let [first, second] = &list.items;
+    // The open tasks of the filtered set, for the per-state counts.
+    if body["limit"] == 64 {
+        assert!(body["before"].is_null());
+        let page = json!({"items":[first, second],"unavailable_workspaces":[],"has_more":false});
+        return ([("x-aq-graph-api-version", "1")], Json(page));
+    }
+    list.calls.fetch_add(1, Ordering::SeqCst);
+    assert_eq!(body["limit"], 1);
     let page = if body["before"].is_null() {
         json!({"items":[first],"unavailable_workspaces":[],"has_more":true})
     } else {
@@ -208,8 +217,8 @@ async fn all_project_work_combines_bound_workspaces_and_rejects_changed_cursors(
         calls: Arc::new(AtomicUsize::new(0)),
         workspaces: [workspace, other_workspace],
         items: [
-            json!({"id":first,"workspace_id":workspace,"title":"Latest release task","task_state":"active","updated_at":"2026-11-01T12:00:00.123456Z"}),
-            json!({"id":second,"workspace_id":other_workspace,"title":"Other release task","task_state":"active","updated_at":"2026-11-01T12:00:00.123455Z"}),
+            json!({"id":first,"workspace_id":workspace,"title":"Latest release task","task_state":"draft","updated_at":"2026-11-01T12:00:00.123456Z"}),
+            json!({"id":second,"workspace_id":other_workspace,"title":"Other release task","task_state":"draft","updated_at":"2026-11-01T12:00:00.123455Z"}),
         ],
     };
     let calls = list.calls.clone();
@@ -220,13 +229,20 @@ async fn all_project_work_combines_bound_workspaces_and_rejects_changed_cursors(
     f.state.agent_access = runtime(graph_url, token_path).await;
     let graph = tokio::spawn(async move { axum::serve(socket, graph).await.unwrap() });
     let app = human::routes(&f.state).with_state(f.state.clone());
-    let path = "/api/human/work/tasks?limit=1&q=release&state=active";
+    let path = "/api/human/work/tasks?limit=1&q=release&state=draft";
     let page = ok(&app, path).await;
     assert_eq!(page["contract"], "human-work-task-list-1");
     assert_eq!(page["items"][0]["id"], json!(first));
     assert_eq!(page["projects"].as_array().unwrap().len(), 1);
     assert_eq!(page["projects"][0]["id"], json!(project));
     assert_eq!(page["unavailable_projects"], 1);
+    // Draft readiness needs no Context, keeping this fake focused on project
+    // bindings and cursor scope. Active tasks use the shared Work assessment.
+    assert_eq!(page["state_counts"]["open"], 2, "{page}");
+    assert_eq!(page["state_counts"]["draft"], 2);
+    assert!(page["state_counts"].get("unknown").is_none());
+    assert_eq!(page["items"][0]["state"], "draft");
+    assert!(page["items"][0].get("reason").is_none());
     let cursor = page["next_cursor"].as_str().unwrap();
     let next = format!("{path}&cursor={cursor}");
     let page = ok(&app, &next).await;
@@ -234,7 +250,7 @@ async fn all_project_work_combines_bound_workspaces_and_rejects_changed_cursors(
     assert_eq!(page["projects"][0]["id"], json!(other_project));
     assert!(page["next_cursor"].is_null());
     assert_eq!(calls.load(Ordering::SeqCst), 2);
-    let changed_filter = next.replace("state=active", "state=completed");
+    let changed_filter = next.replace("state=draft", "state=completed");
     assert_eq!(status(&app, &changed_filter).await, StatusCode::CONFLICT);
     bump_binding_revision(&pool, other_project).await;
     assert_eq!(status(&app, &next).await, StatusCode::CONFLICT);
@@ -322,6 +338,8 @@ async fn spawn_graph(
             &workspace.to_string(),
             "--bootstrap-token-file",
             token_path.to_str().unwrap(),
+            "--bootstrap-actor",
+            "aq-server",
             "--pool-size",
             "2",
         ])

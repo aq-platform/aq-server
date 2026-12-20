@@ -12,6 +12,116 @@ use common::{
 };
 use std::sync::{Arc, atomic::Ordering};
 use uuid::Uuid;
+
+#[tokio::test]
+async fn released_failures_do_not_accumulate_metadata_quota() {
+    use aq_history_caps::{Kind, source_exports as storage};
+
+    let (f, mut request, _dir) = setup().await;
+    let pool = f.db.pool().await;
+    common::set_source_limits(&pool, 67_108_864, 65_536).await;
+    let Reservation::Pending(verified) = source_exports::reserve(&f.state, request.clone())
+        .await
+        .unwrap()
+    else {
+        panic!("new reservation")
+    };
+    let fact = synthetic_fact(&verified);
+    source_exports::finalize(&f.state, &verified, &fact)
+        .await
+        .unwrap();
+    request.operation_id = Uuid::new_v4();
+    let Reservation::Pending(live) = source_exports::reserve(&f.state, request.clone())
+        .await
+        .unwrap()
+    else {
+        panic!("live reservation")
+    };
+    let mut conn = pool.acquire().await.unwrap();
+    let baseline = aq_history_caps::usage(
+        &mut conn,
+        Kind::SourceExports,
+        Some(request.project_id),
+        NOW,
+    )
+    .await
+    .unwrap();
+    let request_bytes = request.clone().encode().unwrap().bytes.len() as i64;
+    let pending_bytes = request_bytes + 4_194_304;
+    assert_eq!(baseline.scope_rows, 2);
+    assert_eq!(
+        baseline.scope_bytes,
+        pending_bytes + request_bytes + fact.canonical_bytes().unwrap().len() as i64
+    );
+    let staging = aq_history_caps::staging_used(&mut conn, NOW as i64)
+        .await
+        .unwrap();
+
+    // Twenty failures exceed the 64 MiB cap under the former ten-minute rule.
+    // All operations use the same clock: no expiry or reconciliation can help.
+    assert!(20 * pending_bytes > 67_108_864);
+    for _ in 0..20 {
+        request.operation_id = Uuid::new_v4();
+        assert!(matches!(
+            source_exports::reserve(&f.state, request.clone())
+                .await
+                .unwrap(),
+            Reservation::Pending(_)
+        ));
+        let mut owner = source_exports::orphans::own_operation(&f.state, request.operation_id)
+            .await
+            .unwrap();
+        storage::lock_staging(&mut owner).await.unwrap();
+        assert!(
+            storage::orphans::release_owned(
+                &mut owner,
+                request.operation_id,
+                request.project_id,
+                NOW as i64,
+                "offer_assembly",
+            )
+            .await
+            .unwrap()
+        );
+        owner.commit().await.unwrap();
+        assert_eq!(
+            aq_history_caps::usage(
+                &mut conn,
+                Kind::SourceExports,
+                Some(request.project_id),
+                NOW
+            )
+            .await
+            .unwrap(),
+            baseline
+        );
+        assert_eq!(
+            aq_history_caps::staging_used(&mut conn, NOW as i64)
+                .await
+                .unwrap(),
+            staging
+        );
+    }
+    // The diagnostic reads the same usage above and these pending/release pages.
+    let (pending, totals) = storage::pressure::pending(&mut conn, request.project_id, 64)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(totals.rows, 1);
+    assert_eq!(totals.metadata_bytes, pending_bytes);
+    assert_eq!(totals.reserved_bytes, live.reserved_bytes() as i64);
+    let releases = storage::pressure::recent_releases(&mut conn, request.project_id, 64)
+        .await
+        .unwrap();
+    assert_eq!(releases.len(), 20);
+    assert!(releases.iter().all(|r| r["charged_bytes"] == 0));
+    request.operation_id = Uuid::new_v4();
+    assert!(matches!(
+        source_exports::reserve(&f.state, request).await.unwrap(),
+        Reservation::Pending(_)
+    ));
+}
+
 #[tokio::test]
 async fn durable_reservation_precedes_io_exact_retry_survives_capacity_without_grant() {
     let (f, request, _dir) = setup().await;
@@ -432,26 +542,17 @@ async fn save_staging_cap_and_reserve(supervisor: bool) {
     let (app, request) = if supervisor {
         let token = common::supervisor::supervisor_token(&f.state, &pool, None).await;
         #[cfg(feature = "supervisor_full_access")]
-        let (app, path) = (
-            aq_server::build_worker_router_with_owner_app(
-                f.state.clone(),
-                aq_server::build_admin_router(f.state.clone()),
-            ),
-            "/api/v1/commands/settings.source_retention_limits.set".to_owned(),
+        let app = aq_server::build_worker_router_with_owner_app(
+            f.state.clone(),
+            aq_server::build_admin_router(f.state.clone()),
         );
         #[cfg(not(feature = "supervisor_full_access"))]
-        let (app, path) = (
-            aq_server::build_worker_router(f.state.clone()),
-            format!("/v1/supervisor/admin{PATH}"),
-        );
-        (app, {
-            let request = if cfg!(feature = "supervisor_full_access") {
-                Request::post(path)
-            } else {
-                Request::put(path)
-            };
-            request.header("authorization", format!("Bearer {token}"))
-        })
+        let app = aq_server::build_worker_router(f.state.clone());
+        (
+            app,
+            Request::post("/api/v1/commands/settings.set")
+                .header("authorization", format!("Bearer {token}")),
+        )
     } else {
         (
             aq_server::build_admin_router(f.state.clone()),
@@ -465,8 +566,15 @@ async fn save_staging_cap_and_reserve(supervisor: bool) {
         .body(())
         .unwrap();
     let write_body = |params: serde_json::Value| {
-        let value = if supervisor && cfg!(feature = "supervisor_full_access") {
-            serde_json::json!({"params": params})
+        let value = if supervisor {
+            serde_json::json!({
+                "operation_id": params["operation_id"],
+                "params": {
+                    "key": "global.source_retention_limits",
+                    "value": params["limits"],
+                    "expected_revision": params["expected_revision"],
+                }
+            })
         } else {
             params
         };
@@ -760,7 +868,13 @@ async fn orphan_reaper_never_releases_a_live_operation_even_past_age() {
     let owner = source_exports::orphans::own_operation(&f.state, request.operation_id)
         .await
         .unwrap();
-    source_exports::reserve(&f.state, request.clone())
+    let Reservation::Pending(token) = source_exports::reserve(&f.state, request.clone())
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    source_exports::finalize(&f.state, &token, &synthetic_fact(&token))
         .await
         .unwrap();
     f.time
@@ -783,7 +897,7 @@ async fn orphan_reaper_never_releases_a_live_operation_even_past_age() {
         .fetch_one(&f.db.pool().await)
         .await
         .unwrap(),
-        "pending"
+        "verified"
     );
     owner.rollback().await.unwrap();
     assert_eq!(
@@ -794,6 +908,59 @@ async fn orphan_reaper_never_releases_a_live_operation_even_past_age() {
     );
 }
 
+/// Task d71e4a92: an export owner sits idle in its transaction while its
+/// assembly works on other connections. That was unbounded (`0`), so a
+/// stalled assembly kept its control connection `idle in transaction`. The
+/// bound now holds, PostgreSQL ends a session idle past it (releasing the
+/// lock), and the producer's confirmation before publication sees the loss.
+#[tokio::test]
+async fn an_idle_export_owner_is_ended_by_its_bound_and_publication_sees_the_loss() {
+    use source_exports::orphans::{OWNER_IDLE, confirm_owner, own_operation};
+    let (f, request, _dir) = setup().await;
+    let operation = request.operation_id;
+    let mut owner = own_operation(&f.state, operation).await.unwrap();
+    let (idle, pid): (String, i32) = sqlx::query_as(
+        "SELECT setting,pg_backend_pid() FROM pg_settings WHERE name='idle_in_transaction_session_timeout'",
+    )
+    .fetch_one(&mut *owner)
+    .await
+    .unwrap();
+    assert_eq!(idle, OWNER_IDLE.as_millis().to_string());
+    confirm_owner(&mut owner).await.unwrap();
+    // PostgreSQL enforces the bound; a short one here instead of 15 minutes.
+    sqlx::query("SELECT set_config('idle_in_transaction_session_timeout','200ms',true)")
+        .execute(&mut *owner)
+        .await
+        .unwrap();
+    let pool = f.db.pool().await;
+    let ended = async {
+        while sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1)",
+        )
+        .bind(pid)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), ended)
+        .await
+        .expect("PostgreSQL ends the idle owner session");
+    assert!(confirm_owner(&mut owner).await.is_err());
+    drop(owner);
+    // The lock went with the session: a new owner takes it without waiting.
+    let next = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        own_operation(&f.state, operation),
+    )
+    .await
+    .expect("the ended owner released its lock")
+    .unwrap();
+    next.rollback().await.unwrap();
+}
+
 #[tokio::test]
 async fn independent_housekeeping_reaps_orphans_on_successive_ticks_without_execution_services() {
     let (mut f, request, _dir) = setup().await;
@@ -802,7 +969,14 @@ async fn independent_housekeeping_reaps_orphans_on_successive_ticks_without_exec
         .await
         .unwrap();
     common::set_source_limits(&pool, limits.max_staging_bytes * 2, limits.max_bundle_bytes).await;
-    source_exports::reserve(&f.state, request.clone())
+    let Reservation::Pending(token) = source_exports::reserve(&f.state, request.clone())
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    // A crashed assembler can have verified its bundle before linking it.
+    source_exports::finalize(&f.state, &token, &synthetic_fact(&token))
         .await
         .unwrap();
     let mut live = request.clone();
@@ -813,17 +987,22 @@ async fn independent_housekeeping_reaps_orphans_on_successive_ticks_without_exec
     source_exports::reserve(&f.state, live.clone())
         .await
         .unwrap();
+    let orphan_bundle = bundles::bundle(&f, request.operation_id);
+    let live_bundle = bundles::bundle(&f, live.operation_id);
+    for path in [&orphan_bundle, &live_bundle] {
+        std::fs::write(path, bundles::BUNDLE).unwrap();
+    }
 
-    // Synchronize with committed releases rather than sleeping or polling.
+    // Synchronize with committed deletions rather than sleeping or polling.
     let mut listener = sqlx::postgres::PgListener::connect_with(&pool)
         .await
         .unwrap();
-    listener.listen("source_export_released").await.unwrap();
+    listener.listen("source_bundle_deleted").await.unwrap();
     sqlx::raw_sql(
-        "CREATE FUNCTION test_source_export_release_notify() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN PERFORM pg_notify('source_export_released',NEW.operation_id::TEXT); RETURN NEW; END $$;
-         CREATE TRIGGER test_source_export_release_notify AFTER UPDATE ON profiled_source_exports
-         FOR EACH ROW WHEN (NEW.state='released') EXECUTE FUNCTION test_source_export_release_notify();",
+        "CREATE FUNCTION test_source_bundle_deleted_notify() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN PERFORM pg_notify('source_bundle_deleted',NEW.operation_id::TEXT); RETURN NEW; END $$;
+         CREATE TRIGGER test_source_bundle_deleted_notify AFTER UPDATE ON profiled_source_bundle_deletions
+         FOR EACH ROW WHEN (NEW.deleted_at_ms IS NOT NULL) EXECUTE FUNCTION test_source_bundle_deleted_notify();",
     )
     .execute(&pool)
     .await
@@ -833,7 +1012,6 @@ async fn independent_housekeeping_reaps_orphans_on_successive_ticks_without_exec
     let mut config = (*f.state.config).clone();
     config.profiled_execution = None;
     f.state.config = Arc::new(config);
-    f.state.source_retention = None;
     let (stop, receiver) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(aq_server::profiled_execution::expiry::run(
         f.state, receiver,
@@ -843,6 +1021,8 @@ async fn independent_housekeeping_reaps_orphans_on_successive_ticks_without_exec
         .unwrap()
         .unwrap();
     assert_eq!(first.payload(), request.operation_id.to_string());
+    assert!(!orphan_bundle.exists());
+    assert!(live_bundle.is_file());
     assert_eq!(
         sqlx::query_scalar::<_, String>(
             "SELECT state FROM profiled_source_exports WHERE operation_id=$1"
@@ -861,6 +1041,7 @@ async fn independent_housekeeping_reaps_orphans_on_successive_ticks_without_exec
     stop.send(true).unwrap();
     task.await.unwrap();
     assert_eq!(second.payload(), live.operation_id.to_string());
+    assert!(!live_bundle.exists());
     assert_eq!(
         sqlx::query_scalar::<_, i64>(
             "SELECT count(*) FROM profiled_source_exports WHERE state='released' AND charged_bytes=0 AND release_actor='reaper'"
@@ -880,3 +1061,12 @@ async fn independent_housekeeping_reaps_orphans_on_successive_ticks_without_exec
         .unwrap()
     );
 }
+
+#[path = "profiled_source_exports/pressure.rs"]
+mod pressure;
+
+#[path = "profiled_source_exports/bundles.rs"]
+mod bundles;
+
+#[path = "profiled_source_exports/scan.rs"]
+mod scan;

@@ -44,6 +44,28 @@ const DIGEST: &str = r#"{"type":"string","pattern":"^sha256:[0-9a-f]{64}$"}"#;
 const STATE: QueryParam = opt("state", r#"{"enum":["open","closed"],"default":"open"}"#);
 
 const NONE: &[QueryParam] = &[];
+
+/// Scoped library HTTP handlers in aq-playbook-authoring. GET and DELETE
+/// share a path, but only DELETE takes the required revision query.
+#[cfg(feature = "scoped_playbooks")]
+pub(super) fn playbook_library(route: &crate::Route) -> Option<&'static [QueryParam]> {
+    let path = route
+        .path
+        .strip_prefix(crate::OWNER_PREFIX)
+        .or_else(|| route.path.strip_prefix("/v1/supervisor/admin"))
+        .unwrap_or(route.path)
+        .strip_prefix("/api/playbooks/library")?;
+    Some(match (route.method, path) {
+        ("GET", "") => const { &[PROJECT] },
+        ("GET", "/{id}/graph") => const { &[opt("compile", DECIMAL)] },
+        (
+            "GET",
+            "/{id}" | "/{id}/description" | "/{id}/compiles" | "/{id}/compiles/{cid}/description",
+        ) => NONE,
+        ("DELETE", "/{id}") => const { &[req("expected_revision", SEQUENCE)] },
+        _ => return None,
+    })
+}
 /// dashboard_api.rs `ReadQuery`, for the reads that use only its scope.
 const SCOPED: &[QueryParam] = &[SCOPE];
 /// dashboard_api.rs `ReadQuery`.
@@ -55,15 +77,37 @@ const DASHBOARD_PAGE: &[QueryParam] = &[
     ),
     opt("cursor", CURSOR),
 ];
-/// agent_access/human.rs `Page`.
-const HUMAN_PAGE: &[QueryParam] = &[
-    opt(
-        "limit",
-        r#"{"type":"integer","minimum":1,"maximum":64,"default":25}"#,
-    ),
+const HUMAN_LIMIT: QueryParam = opt(
+    "limit",
+    r#"{"type":"integer","minimum":1,"maximum":64,"default":25}"#,
+);
+/// agent_access/human.rs `Page`, for knowledge.
+const HUMAN_PAGE: &[QueryParam] = &[HUMAN_LIMIT, opt("cursor", CURSOR), opt("q", TEXT)];
+/// An exact label or a label prefix: Graph's label selector rule.
+const LABEL: &str = r#"{"type":"string","minLength":1,"maxLength":128,"description":"Opaque, exact (never trimmed): 1-128 UTF-8 bytes, no control characters"}"#;
+/// agent_access/human.rs `Page`, for tasks: also an exact label.
+const HUMAN_TASK_PAGE: &[QueryParam] = &[
+    HUMAN_LIMIT,
     opt("cursor", CURSOR),
     opt("q", TEXT),
+    opt("label", LABEL),
 ];
+/// aq-human-work label_progress.rs `Query`: exactly one of label and label_prefix.
+const LABEL_PROGRESS: &[QueryParam] = &[
+    PROJECT,
+    opt("label", LABEL),
+    opt("label_prefix", LABEL),
+    opt(
+        "open_only",
+        r#"{"type":"boolean","default":false,"description":"Only groups with a draft or active task"}"#,
+    ),
+    opt(
+        "limit",
+        r#"{"type":"integer","minimum":1,"maximum":100,"default":50,"description":"Groups per read"}"#,
+    ),
+];
+/// aq-human-work label_durations.rs `Query`: one project and one exact label.
+const LABEL_DURATIONS: &[QueryParam] = &[req("project_id", UUID), req("label", LABEL)];
 const PLAYBOOK_LIMIT: QueryParam = opt(
     "limit",
     r#"{"type":"integer","minimum":1,"maximum":25,"default":25}"#,
@@ -96,6 +140,40 @@ const RESULT_PROFILE: QueryParam = opt(
     "profile",
     r#"{"enum":["recorded_native_v2","recorded_legacy_native_only"]}"#,
 );
+
+/// aq-supervisor-control panes.rs `PageQuery`.
+const SUPERVISOR_PANE: &[QueryParam] = &[
+    opt(
+        "limit",
+        r#"{"type":"integer","minimum":1,"maximum":100,"default":25}"#,
+    ),
+    opt("cursor", CURSOR),
+];
+
+/// aq-supervisor-control panes.rs `BodyQuery`: one bounded chunk of a body.
+const SUPERVISOR_BODY: &[QueryParam] = &[
+    opt(
+        "offset",
+        r#"{"type":"integer","minimum":0,"default":0,"description":"Byte offset in the UTF-8 body: 0, or a body_next_offset or next_offset the server returned"}"#,
+    ),
+    opt(
+        "max_bytes",
+        r#"{"type":"integer","minimum":1024,"maximum":16384,"default":16384}"#,
+    ),
+];
+
+// agent_access/messaging/global/telemetry.rs `Page`.
+const SUPERVISOR_TELEMETRY: &[QueryParam] = &[
+    opt("session_id", UUID),
+    opt("after_sequence", SEQUENCE),
+    opt("through_sequence", SEQUENCE),
+    opt("from_ms", MILLIS),
+    opt("until_ms", MILLIS),
+    opt(
+        "limit",
+        r#"{"type":"integer","minimum":1,"maximum":100,"default":50}"#,
+    ),
+];
 
 const TASK_GRAPH: &[QueryParam] = &[opt(
     "limit",
@@ -187,6 +265,10 @@ const HUMAN_RESULTS: &[QueryParam] = &[
     RESULT_PROFILE,
     PROJECT,
     opt(
+        "task_id",
+        r#"{"type":"string","format":"uuid","description":"Only this task's results, held or unsettled ones included"}"#,
+    ),
+    opt(
         "after",
         r#"{"type":"string","format":"uuid","description":"The last result of the previous page"}"#,
     ),
@@ -227,6 +309,14 @@ const QUESTIONS: &[QueryParam] = &[
     ),
     PROJECT,
     opt("cursor", CURSOR),
+    opt(
+        "result_id",
+        r#"{"type":"string","format":"uuid","description":"With result_revision: only questions linked to exactly this result revision"}"#,
+    ),
+    opt(
+        "result_revision",
+        r#"{"type":"string","pattern":"^[0-9a-f]{64}$","description":"With result_id"}"#,
+    ),
 ];
 
 const REVIEW_DECISIONS: &[QueryParam] = &[
@@ -276,6 +366,24 @@ const INTERNAL_RUNS: &[QueryParam] = &[
     opt("limit", r#"{"type":"integer","minimum":1,"maximum":100}"#),
 ];
 
+const SETTINGS_LIST: &[QueryParam] = &[
+    opt("prefix", r#"{"type":"string","default":""}"#),
+    PROJECT,
+    opt("depth", r#"{"enum":["units","fields"],"default":"units"}"#),
+    opt("after", CURSOR),
+    opt(
+        "limit",
+        r#"{"type":"integer","minimum":1,"maximum":200,"default":100}"#,
+    ),
+];
+const SETTINGS_GET: &[QueryParam] = &[
+    req("key", r#"{"type":"string","minLength":1}"#),
+    opt(
+        "after",
+        r#"{"type":"string","pattern":"^[1-9][0-9]*$","description":"Journal page cursor from the previous settings.get"}"#,
+    ),
+];
+
 /// The declared query of the GET route at `path`. A supervisor read
 /// (`/v1/supervisor/read/...`, or the owner bridge) is the owner's handler
 /// behind a gate that passes the query string through, so it takes the owner
@@ -286,14 +394,25 @@ pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
         .or_else(|| path.strip_prefix(crate::OWNER_PREFIX))
         .unwrap_or(path);
     Some(match path {
-        // agent_access/human.rs::tasks, ::knowledge
-        "/api/human/projects/{project}/tasks" | "/api/human/projects/{project}/knowledge" => {
-            HUMAN_PAGE
-        }
+        "/api/projects/{project_id}/tasks/{task_id}/delivery-holds" => NONE,
+        "/api/v1/settings/list" | "/v1/supervisor/settings/list" => SETTINGS_LIST,
+        "/api/v1/settings/value" | "/v1/supervisor/settings/value" => SETTINGS_GET,
+        // agent_access/human.rs::tasks
+        "/api/human/projects/{project}/tasks" => HUMAN_TASK_PAGE,
+        // agent_access/human.rs::knowledge
+        "/api/human/projects/{project}/knowledge" => HUMAN_PAGE,
+        // agent_access/human.rs::label_progress (aq-human-work `label_progress::Query`)
+        "/api/human/work/label-progress" => LABEL_PROGRESS,
+        // agent_access/human.rs::label_durations (aq-human-work `label_durations::Query`)
+        "/api/human/work/label-durations" => LABEL_DURATIONS,
+        // agent_access/human.rs::project_durations (aq-human-work `label_durations::ProjectQuery`)
+        "/api/human/work/project-durations" => const { &[req("project_id", UUID)] },
         // agent_access/human.rs::task; human/work.rs::summary, ::work
         "/api/human/projects/{project}/tasks/{node}"
         | "/api/human/projects/{project}/tasks/{node}/summary"
         | "/api/human/projects/{project}/tasks/{node}/work" => NONE,
+        // agent_access/human/admission.rs::read
+        "/api/human/projects/{project}/tasks/{node}/admission" => NONE,
         // agent_access/human.rs::graph (`GraphPage`)
         "/api/human/projects/{project}/tasks/{node}/graph" => TASK_GRAPH,
         // agent_access/human/work.rs::history (`HistoryPage`)
@@ -309,6 +428,8 @@ pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
         | "/api/human/conversations/{conversation}/read-marker" => NONE,
         // agent_access/messaging/global/reads.rs::history (`Page`)
         "/api/human/conversations/{conversation}/messages" => CONVERSATION_HISTORY,
+        "/api/human/conversations/{conversation}/telemetry"
+        | "/v1/supervisor/conversations/{conversation}/telemetry" => SUPERVISOR_TELEMETRY,
         // dashboard_api.rs::bootstrap
         "/api/v1/bootstrap" => NONE,
         // dashboard_api.rs::capacity, ::overview, ::provider_usage, ::swarm,
@@ -328,6 +449,8 @@ pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
         "/api/v1/operations/{id}" | "/v1/agent/operations/{operation_id}" => NONE,
         // aq-environments agent.rs::job
         "/v1/agent/environments/try/{job_id}" => NONE,
+        // aq-supervisor-control diagnostics.rs::show (operation ID in the path)
+        "/v1/supervisor/held-slot-diagnostics/{operation_id}" => NONE,
         // aq-supervisor-control read.rs (headers only)
         "/v1/supervisor/projects" => NONE,
         // results_feedback/api.rs::draft_status, ::detail
@@ -338,6 +461,15 @@ pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
         "/api/v1/results" => RESULT_FEED,
         // profiled_execution/human_results.rs::list (`Page`)
         "/api/human/results" => HUMAN_RESULTS,
+        "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/correction"
+        | "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/overlap" => {
+            const { &[req("repository_id", UUID)] }
+        }
+        // profiled_execution/human_results/independent.rs::inspect (no query)
+        "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/independent" => {
+            NONE
+        }
+        // profiled_execution/human_results/publication.rs::inspect (`Inspection`)
         "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication" => {
             const {
                 &[
@@ -360,6 +492,8 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         // notifications/api.rs::inbox (`Page`), ::inspect
         "/api/notifications" => NOTIFICATION_INBOX,
         "/api/notifications/{message}" => NONE,
+        // notifications/escalations.rs::show
+        "/api/owner-escalations/{decision_id}/revisions/{revision}" => NONE,
         // playbooks/inspection/catalog.rs::activations, ::definitions
         "/api/playbooks/inspection/catalog/activations"
         | "/api/playbooks/inspection/catalog/definitions" => PLAYBOOK_CATALOG,
@@ -373,6 +507,8 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         "/api/playbooks/inspection/loaded-definitions" => const { &[PROJECT] },
         // provider_accounts.rs::read
         "/api/human/provider-accounts" => NONE,
+        // provider_records.rs list, show
+        "/api/provider-records" | "/api/provider-records/{record_id}" => NONE,
         // agent_access/questions/inbox.rs::list_http (`ListQuery`), ::detail_http
         "/api/questions/decisions" => QUESTIONS,
         "/api/questions/decisions/{id}" => NONE,
@@ -400,17 +536,47 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
                 )]
             }
         }
+        // source_retention/finalize.rs::observe, ::reconcile accept only path parameters.
+        "/api/projects/{project}/source-transfers/{transfer}"
+        | "/api/projects/{project}/source-transfers/{transfer}/reconcile" => NONE,
+        // profiled_execution/source_exports/pressure.rs::show, ::reconcile
+        "/api/projects/{project}/source-exports"
+        | "/api/projects/{project}/source-exports/{operation}/reconcile" => NONE,
+        // observations/activity.rs::read (`ActivityQuery`)
+        "/api/projects/{project}/attempt-activity" => {
+            const {
+                &[
+                    opt("attempt_id", UUID),
+                    opt("task_id", UUID),
+                    opt(
+                        "limit",
+                        r#"{"type":"integer","minimum":1,"maximum":50,"default":20}"#,
+                    ),
+                ]
+            }
+        }
         // project_bindings.rs::inspect, ::history
         "/api/projects/{id}"
+        | "/api/projects/{id}/admission-capacity"
         | "/api/projects/{id}/revisions/{revision}"
         | "/api/projects/{home}/tasks/{task}/workspace"
         | "/api/projects/{target}/workspace-requests" => NONE,
         // admin_api.rs::workers, ::status; execution/api.rs::inspect
         "/api/workers" | "/api/status" | "/api/execution/attempts/{id}" => NONE,
+        // server_control/release_checks.rs::read
+        "/api/server/release-checks/{commit}" => NONE,
+        // aq-server agent_access.rs::server_deployment
+        "/v1/agent/server/deployment" => NONE,
         // aq-supervisor-control api.rs::list
         "/api/supervisors" => NONE,
         // aq-server platform_diagnostics.rs::read
         "/api/platform/diagnostics" | "/api/supervisors/{id}/inspect" => NONE,
+        // aq-supervisor-control activity.rs::read
+        "/api/supervisors/{id}/activity" => NONE,
+        // aq-supervisor-control panes.rs::inbox, ::actions (`PageQuery`); ::body (`BodyQuery`); ::notes
+        "/api/supervisors/{id}/inbox" | "/api/supervisors/{id}/actions" => SUPERVISOR_PANE,
+        "/api/supervisors/{id}/inbox/{message_id}" => SUPERVISOR_BODY,
+        "/api/supervisors/{id}/notes" => NONE,
         // aq-manual-sessions api.rs::list (`Scope`)
         "/api/manual-agents" => const { &[PROJECT] },
         // aq-role-settings http.rs::read; intelligence.rs::inspect
@@ -437,6 +603,8 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         // ::operation, ::run; routing/http.rs::policy, ::routes
         "/api/playbooks/sources"
         | "/api/playbooks/sources/{id}"
+        | "/api/playbooks/sources/{id}/tests"
+        | "/api/playbooks/sources/{id}/tests/{test_id}"
         | "/api/settings/internal-work"
         | "/api/settings/internal-work/operations/{id}"
         | "/api/internal-work/runs/{id}"

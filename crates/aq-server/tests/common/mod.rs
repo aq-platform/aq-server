@@ -154,6 +154,8 @@ pub mod retry;
 pub mod presence;
 /// Spec 0008 relational-only seeding for sealed history counting tests.
 pub mod sealed;
+/// Runtimes with the production default worker stack size.
+pub mod stack;
 
 /// Runs a test body on its own thread with a large stack and a current-thread
 /// runtime (as `#[tokio::test]` uses). For bodies whose debug-build async poll
@@ -242,4 +244,23 @@ pub async fn set_source_limits(pool: &sqlx::PgPool, staging: u64, bundle: u64) {
         .execute(pool)
         .await
         .unwrap();
+}
+
+/// Wait until a session of this test's database waits on a lock: the
+/// condition a test needs before it asserts that an operation is blocked.
+/// It probes on its own connection, so a full pool does not stop it.
+pub async fn until_lock_wait(pool: &sqlx::PgPool) {
+    use sqlx::Connection;
+    let mut probe = sqlx::PgConnection::connect_with(&pool.connect_options())
+        .await
+        .unwrap();
+    let waiting = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity \
+                   WHERE datname=current_database() AND wait_event_type='Lock')";
+    while !sqlx::query_scalar::<_, bool>(waiting)
+        .fetch_one(&mut probe)
+        .await
+        .unwrap()
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
 }

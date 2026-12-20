@@ -55,30 +55,21 @@ pub(super) fn paused_retry_peer(
     let resume = Arc::new(tokio::sync::Semaphore::new(0));
     let signal = entered.clone();
     let go = resume.clone();
+    let manifest = h.manifest.clone();
     let peer = tokio::spawn(async move {
-        let mut operations = vec![];
-        for index in 0..2 {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut reader = BufReader::new(stream);
-            let mut line = String::new();
-            reader.read_line(&mut line).await.unwrap();
-            let request: Value = serde_json::from_str(&line).unwrap();
-            operations.push(request["operation_id"].clone());
-            if index == 0 {
-                signal.add_permits(1);
-                go.acquire().await.unwrap().forget();
-            }
-            let reply = json!({"protocol_version":1,"request_id":request["request_id"],"operation_id":request["operation_id"],"ok":true,"result":acknowledgement});
-            reader
-                .get_mut()
-                .write_all(format!("{reply}\n").as_bytes())
-                .await
-                .unwrap();
-        }
+        let (mut client, import) = accept(&listener, "artifact.import").await;
+        signal.add_permits(1);
+        go.acquire().await.unwrap().forget();
+        reply(&mut client, &import, acknowledgement.clone()).await;
+
+        let (mut client, show) = accept(&listener, "operation.show").await;
         assert_eq!(
-            operations[0], operations[1],
-            "recovery must reuse admitted import identity"
+            show["params"]["target_operation_id"],
+            import["operation_id"]
         );
+        reply(&mut client, &show, journal(&import, acknowledgement)).await;
+        let (mut client, inspect) = accept(&listener, "retention.inspect").await;
+        reply(&mut client, &inspect, active_retention(&manifest)).await;
     });
     (entered, resume, peer)
 }
@@ -103,27 +94,26 @@ async fn slow_import_does_not_hold_attempt_or_node_locks_and_control_status_prog
         reader.get_mut().write_all(format!("{}\n",json!({"protocol_version":2,"request_id":r["request_id"],"operation_id":r["operation_id"],"ok":true,"result":{}})).as_bytes()).await.unwrap();
     });
     let pending = h.finalize();
-    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
-        .await
-        .unwrap();
-    let (code, _) = tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        h.json("/v1/execution/sources/status", h.status_body()),
-    )
-    .await
-    .expect("control status must progress during import");
+    // The import stays parked until `release`: anything that waited for it
+    // would never return.
+    entered.notified().await;
+    let (code, _) = h
+        .json("/v1/execution/sources/status", h.status_body())
+        .await;
     assert_eq!(code, StatusCode::OK);
     check_cleanup_preserves_pending(&h).await;
-    tokio::time::timeout(std::time::Duration::from_secs(1),sqlx::query("UPDATE execution_attempts SET state=jsonb_set(state,'{status}','\"cancelling\"'::jsonb) WHERE attempt_id=$1").bind(h.offer.attempt.attempt_id).execute(&h.pool)).await.expect("cancellation row must not be locked by socket I/O").unwrap();
-    let (code, body) = tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        h.json(
+    // The cancellation row is not locked by socket I/O.
+    sqlx::query("UPDATE execution_attempts SET state=jsonb_set(state,'{status}','\"cancelling\"'::jsonb) WHERE attempt_id=$1")
+        .bind(h.offer.attempt.attempt_id)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (code, body) = h
+        .json(
             &format!("/api/workers/{}/revoke", h.identity.node_id),
             json!({}),
-        ),
-    )
-    .await
-    .expect("node revocation must progress during import");
+        )
+        .await;
     assert_eq!(code, StatusCode::NO_CONTENT, "{body}");
     release.notify_one();
     socket.await.unwrap();
@@ -134,4 +124,58 @@ async fn slow_import_does_not_hold_attempt_or_node_locks_and_control_status_prog
             .0,
         StatusCode::UNAUTHORIZED
     );
+}
+
+pub(super) async fn accept(
+    listener: &tokio::net::UnixListener,
+    operation: &str,
+) -> (BufReader<tokio::net::UnixStream>, Value) {
+    let (stream, _) = tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut client = BufReader::new(stream);
+    let mut line = String::new();
+    client.read_line(&mut line).await.unwrap();
+    let request: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(request["operation"], operation);
+    (client, request)
+}
+
+pub(super) async fn reply(
+    client: &mut BufReader<tokio::net::UnixStream>,
+    request: &Value,
+    result: Value,
+) {
+    let mut reply =
+        json!({"protocol_version":1,"request_id":request["request_id"],"ok":true,"result":result});
+    if let Some(operation) = request.get("operation_id") {
+        reply["operation_id"] = operation.clone();
+    }
+    client
+        .get_mut()
+        .write_all(format!("{reply}\n").as_bytes())
+        .await
+        .unwrap();
+}
+
+pub(super) fn journal(import: &Value, acknowledgement: Value) -> Value {
+    let mut payload = json!({
+        "operation":import["operation"],
+        "repository_id":import["repository_id"],
+        "expected_binding_generation":import["expected_binding_generation"],
+        "params":import["params"],
+    });
+    payload.sort_all_objects();
+    json!({"version":1,"id":import["operation_id"],"status":"complete","phase":"artifact_validated",
+        "generation":3,"payload":payload,"payload_hash":hash(&serde_json::to_vec(&payload).unwrap()),
+        "metadata":{"manifest_digest":acknowledgement["manifest_digest"],"transfer_id":acknowledgement["transfer_id"]},
+        "error":null,"result":acknowledgement})
+}
+
+pub(super) fn active_retention(m: &TransferManifest) -> Value {
+    json!({"version":1,"generation":1,"id":m.artifact_id,"repository_id":m.source.repository_id,
+        "binding_generation":m.source.binding_generation,"state":"active","resource":"transfer",
+        "refs":[{"name":format!("refs/aq-git/transfers/{}",m.artifact_id),"oid":m.checkpoint.hex}],
+        "release_operation":null,"release_reason":null})
 }

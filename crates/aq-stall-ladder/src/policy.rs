@@ -18,19 +18,21 @@ pub struct ExecutionPolicy {
     pub notify_grace_ms: u64,
     /// A stop not confirmed within this window quarantines.
     pub stop_confirm_ms: u64,
-    /// Ladder replacements per lineage; B4 budgets still fence each one.
+    /// Ladder replacements per lineage, 0 for no ceiling; B4 budgets still
+    /// fence each one. The Setting `global.stall_limits.replacement_ceiling`.
     pub replacement_ceiling: u32,
     /// An open tool call younger than this is a known long check.
     pub long_check_ms: u64,
-    /// A session whose observation source is expected but records nothing at
-    /// all (no harness event of any kind) for this long is not running
-    /// normally: the ladder stops it, so the task can be retried.
+    /// No output or events for this long on a heartbeating worker requests
+    /// a stop and a hold for an explicit retry.
     pub silence_bound_ms: u64,
     /// Escalation destination recorded on notify and quarantine.
     pub escalation: String,
 }
 
 const MINUTE: u64 = 60_000;
+pub const DEFAULT_SILENCE_BOUND_SECS: u64 = 60 * 60;
+pub const DEFAULT_REPLACEMENT_CEILING: u32 = 1;
 
 impl ExecutionPolicy {
     pub fn v1() -> Self {
@@ -43,9 +45,9 @@ impl ExecutionPolicy {
             max_deferrals: 3,
             notify_grace_ms: 10 * MINUTE,
             stop_confirm_ms: 5 * MINUTE,
-            replacement_ceiling: 1,
+            replacement_ceiling: DEFAULT_REPLACEMENT_CEILING,
             long_check_ms: 60 * MINUTE,
-            silence_bound_ms: 60 * MINUTE,
+            silence_bound_ms: DEFAULT_SILENCE_BOUND_SECS * 1000,
             escalation: "owner".into(),
         }
     }
@@ -63,15 +65,8 @@ impl ExecutionPolicy {
         if self.version == 0 || positive.contains(&0) {
             return Err("stall_policy_invalid_window");
         }
-        // A shorter bound would stop sessions the ladder still calls unobservable.
-        if self.silence_bound_ms < self.grace_ms {
-            return Err("stall_policy_invalid_silence_bound");
-        }
         if !(1..=8).contains(&self.nudge_limit) || self.max_deferrals == 0 {
             return Err("stall_policy_invalid_nudges");
-        }
-        if self.replacement_ceiling > 3 {
-            return Err("stall_policy_invalid_replacement_ceiling");
         }
         if self.escalation.trim().is_empty() || self.escalation.len() > 64 {
             return Err("stall_policy_invalid_escalation");
@@ -93,11 +88,6 @@ mod tests {
         p.evidence_window_ms = 0;
         assert!(p.validate().is_err());
         let mut p = ExecutionPolicy::v1();
-        p.replacement_ceiling = 4;
-        assert!(p.validate().is_err());
-        let mut p = ExecutionPolicy::v1();
-        p.silence_bound_ms = p.grace_ms - 1;
-        assert_eq!(p.validate(), Err("stall_policy_invalid_silence_bound"));
         p.silence_bound_ms = 0;
         assert!(p.validate().is_err());
     }

@@ -25,6 +25,7 @@ impl AgentScope {
         Ok(match rule {
             TargetRule::Own => Target::OwnAttempt,
             TargetRule::OwnTask => self.task(self.own_task),
+            TargetRule::AttemptTask => Target::AttemptTask(self.holder.project),
             TargetRule::Project(field) => Target::Project(self.project(params, field)?),
             TargetRule::Task(field) => self.named_task(params, field)?,
             TargetRule::Comment(field) => {

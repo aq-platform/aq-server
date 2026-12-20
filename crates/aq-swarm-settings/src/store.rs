@@ -6,7 +6,7 @@ use sqlx::{PgConnection, PgPool, Row};
 pub async fn lock(conn: &mut PgConnection) -> Result<Settings> {
     settings(conn, true).await
 }
-async fn settings(conn: &mut PgConnection, locked: bool) -> Result<Settings> {
+pub(crate) async fn settings(conn: &mut PgConnection, locked: bool) -> Result<Settings> {
     let sql = if locked {
         "SELECT revision,active_mode,normal,reduced,limits FROM swarm_settings WHERE singleton FOR UPDATE"
     } else {
@@ -62,7 +62,7 @@ pub async fn levels(conn: &mut PgConnection) -> Result<Vec<LevelCell>> {
     }
     Ok(cells.into_values().collect())
 }
-async fn snapshot(
+pub(crate) async fn snapshot(
     conn: &mut PgConnection,
     settings: Settings,
     levels: Vec<LevelCell>,
@@ -123,6 +123,12 @@ async fn snapshot(
             })
             .collect(),
     })
+}
+/// The owner-managed limits alone (credit preferences and balancing policy),
+/// without occupancy counts.
+pub async fn limits(pool: &PgPool) -> Result<Limits> {
+    let mut conn = pool.acquire().await?;
+    Ok(settings(&mut conn, false).await?.limits)
 }
 pub async fn read(pool: &PgPool) -> Result<Snapshot> {
     let mut tx = pool.begin().await?;
@@ -206,6 +212,7 @@ pub async fn set_limits(
     if request.provider.is_none()
         && request.cell.is_none()
         && request.balancing.is_none()
+        && request.credit_preference.is_none()
         && !supervisor_edit
     {
         return Err(invalid("Select a provider or intelligence class limit"));
@@ -230,10 +237,13 @@ pub async fn set_limits(
             .sort_by(|a, b| a.provider.cmp(&b.provider));
     }
     if let Some(policy) = request.balancing {
-        if !policy.valid() {
+        if policy.qualification.is_some() || !policy.valid() {
             return Err(invalid("Invalid routing balancing policy"));
         }
         settings.limits.balancing = policy;
+    }
+    if let Some(change) = request.credit_preference {
+        settings.limits.set_credit_preference(change, &levels)?;
     }
     if let Some(provider) = request.provider {
         settings.limits.set_provider(provider, &levels)?;
@@ -248,6 +258,36 @@ pub async fn set_limits(
     Ok(snapshot)
 }
 impl Limits {
+    pub(crate) fn set_credit_preference(
+        &mut self,
+        change: CreditPreferenceChange,
+        levels: &[LevelCell],
+    ) -> Result<()> {
+        let account = &change.account_reference;
+        if !levels.iter().any(|c| c.provider == change.provider)
+            || account.is_empty()
+            || account.len() > 512
+            || account.chars().any(char::is_control)
+        {
+            return Err(invalid("Select a supported provider account"));
+        }
+        self.credit_preferences
+            .retain(|p| p.provider != change.provider || &p.account_reference != account);
+        if let Some(ends_at_ms) = change.ends_at_ms {
+            if ends_at_ms == 0 || self.credit_preferences.len() >= 32 {
+                return Err(invalid("Invalid credit preference"));
+            }
+            self.credit_preferences.push(CreditPreference {
+                provider: change.provider,
+                account_reference: change.account_reference,
+                ends_at_ms,
+            });
+            self.credit_preferences.sort_by(|a, b| {
+                (&a.provider, &a.account_reference).cmp(&(&b.provider, &b.account_reference))
+            });
+        }
+        Ok(())
+    }
     fn set_provider(&mut self, provider: ProviderLimit, levels: &[LevelCell]) -> Result<()> {
         if !levels.iter().any(|c| c.provider == provider.provider) {
             return Err(invalid("Select a supported provider"));
@@ -312,7 +352,7 @@ pub async fn set_mode(pool: &PgPool, actor: uuid::Uuid, request: ModeRequest) ->
     tx.commit().await?;
     Ok(snapshot)
 }
-async fn persist(conn: &mut PgConnection, settings: &mut Settings) -> Result<()> {
+pub(crate) async fn persist(conn: &mut PgConnection, settings: &mut Settings) -> Result<()> {
     let mode = match settings.active_mode {
         Mode::Normal => "normal",
         Mode::Reduced => "reduced",
@@ -335,7 +375,7 @@ async fn persist(conn: &mut PgConnection, settings: &mut Settings) -> Result<()>
     Ok(())
 }
 
-async fn replay(
+pub(crate) async fn replay(
     conn: &mut PgConnection,
     operation: OperationKey,
     request: &serde_json::Value,
@@ -362,11 +402,11 @@ async fn replay(
         .map_err(|_| Error::Internal)
 }
 #[derive(Clone, Copy)]
-struct OperationKey {
-    actor: uuid::Uuid,
-    id: uuid::Uuid,
+pub(crate) struct OperationKey {
+    pub(crate) actor: uuid::Uuid,
+    pub(crate) id: uuid::Uuid,
 }
-async fn record(
+pub(crate) async fn record(
     conn: &mut PgConnection,
     operation: OperationKey,
     request: serde_json::Value,

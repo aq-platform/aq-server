@@ -12,8 +12,13 @@ project_environments = ["aq-profiles/project_environments"]
 schemars = "1"
 aq-profiles = { path = "../aq-profiles", version = "=0.1.2" }
 aq-routing = { path = "../aq-routing" }
+aq-harness-catalog.workspace = true
 aq-session-protocol = { path = "../../vendor/aq-session-protocol-0.1.0", version = "=0.1.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 uuid = { version = "1", features = ["serde"] }
+
+[build-dependencies]
+# The `harness_catalog` constants are generated from the vendored catalog (build.rs).
+aq-harness-catalog.workspace = true

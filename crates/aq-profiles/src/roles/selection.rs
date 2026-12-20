@@ -7,8 +7,9 @@ use crate::{FallbackReason, IntelligenceBudgetPolicy, SelectionPolicy, UnknownCo
 use aq_session_protocol::{Capability, Text};
 use serde::{Deserialize, Deserializer, Serialize};
 
-/// Delay before replacing an attempt after repeated verified nonstarts.
-/// The first verified nonstart can be retried immediately.
+/// Spacing of the offers to a node and harness whose launches keep failing
+/// (past `launch_failure_streak_limit`): `initial_delay_ms`, doubling per
+/// further failure up to `max_delay_ms`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LaunchRetryBackoff {
@@ -63,11 +64,31 @@ pub struct SelectionDefaults {
     /// task is held.
     #[serde(default = "initial_never_granted")]
     pub max_never_granted_offers: u32,
-    /// Current Settings control the wait after a verified launch failure;
-    /// the time budget and attempt limit remain pinned to the launch.
+    /// Spacing of the offers to a failing node and harness. Current Settings apply.
     /// Omitting the default preserves existing snapshot and request digests.
     #[serde(default, skip_serializing_if = "LaunchRetryBackoff::is_default")]
     pub launch_retry_backoff: LaunchRetryBackoff,
+    /// Launch failures in a row on one node and harness after which that pair
+    /// gets one offer at a time, spaced by `launch_retry_backoff`. 0 is off.
+    #[serde(
+        default = "initial_streak_limit",
+        skip_serializing_if = "is_initial_streak_limit"
+    )]
+    pub launch_failure_streak_limit: u32,
+    /// How long an offer waits for its node to accept it (at most
+    /// [`MAX_OFFER_WINDOW_MS`]).
+    #[serde(
+        default = "initial_offer_window_ms",
+        skip_serializing_if = "is_initial_offer_window"
+    )]
+    pub offer_window_ms: u64,
+    /// How long a node may prepare an accepted offer before its grant (at most
+    /// [`MAX_PREPARATION_WINDOW_MS`]).
+    #[serde(
+        default = "initial_preparation_window_ms",
+        skip_serializing_if = "is_initial_preparation_window"
+    )]
+    pub preparation_window_ms: u64,
     /// Time after its grant within which a granted attempt's agent must start.
     /// Past it, the server ends the attempt as not started (fenced, so it can
     /// never start later) and offers its task again. Current Settings apply;
@@ -83,6 +104,30 @@ pub struct SelectionDefaults {
         skip_serializing_if = "is_initial_source_export_orphan_age"
     )]
     pub source_export_orphan_age_ms: u64,
+}
+/// The offer window's ceiling: the selection, budget and Graph reads an offer
+/// rests on are fresh for 30 s (`aq_selection::OFFER_SELECTION_TTL_MS`).
+pub const MAX_OFFER_WINDOW_MS: u64 = 30_000;
+/// The preparation window's ceiling: the worker protocol's
+/// `aq_admission::MAX_PREPARATION_MS`.
+pub const MAX_PREPARATION_WINDOW_MS: u64 = 120_000;
+fn initial_streak_limit() -> u32 {
+    3
+}
+fn is_initial_streak_limit(value: &u32) -> bool {
+    *value == initial_streak_limit()
+}
+fn initial_offer_window_ms() -> u64 {
+    MAX_OFFER_WINDOW_MS
+}
+fn is_initial_offer_window(value: &u64) -> bool {
+    *value == MAX_OFFER_WINDOW_MS
+}
+fn initial_preparation_window_ms() -> u64 {
+    MAX_PREPARATION_WINDOW_MS
+}
+fn is_initial_preparation_window(value: &u64) -> bool {
+    *value == MAX_PREPARATION_WINDOW_MS
 }
 fn initial_source_export_orphan_age_ms() -> u64 {
     3_600_000
@@ -135,6 +180,9 @@ impl Default for SelectionDefaults {
             max_wake_lineage_elapsed_ms: 24 * 3_600_000,
             max_never_granted_offers: 8,
             launch_retry_backoff: LaunchRetryBackoff::default(),
+            launch_failure_streak_limit: initial_streak_limit(),
+            offer_window_ms: MAX_OFFER_WINDOW_MS,
+            preparation_window_ms: MAX_PREPARATION_WINDOW_MS,
             launch_deadline_ms: LAUNCH_DEADLINE_MS,
             source_export_orphan_age_ms: initial_source_export_orphan_age_ms(),
         }
@@ -267,6 +315,9 @@ impl SelectionDefaults {
             max_wake_lineage_elapsed_ms: d.max_wake_lineage_elapsed_ms,
             max_never_granted_offers: d.max_never_granted_offers,
             launch_retry_backoff: d.launch_retry_backoff,
+            launch_failure_streak_limit: d.launch_failure_streak_limit,
+            offer_window_ms: d.offer_window_ms,
+            preparation_window_ms: d.preparation_window_ms,
             launch_deadline_ms: d.launch_deadline_ms,
             source_export_orphan_age_ms: d.source_export_orphan_age_ms,
         }
@@ -309,6 +360,13 @@ impl SelectionDefaults {
             || self.source_export_orphan_age_ms > 7 * 24 * 3_600_000
         {
             return Err("source export orphan age must be between 1 ms and 7 days".into());
+        }
+        if !(1..=MAX_OFFER_WINDOW_MS).contains(&self.offer_window_ms)
+            || !(1..=MAX_PREPARATION_WINDOW_MS).contains(&self.preparation_window_ms)
+        {
+            return Err(format!(
+                "offer window must be 1 to {MAX_OFFER_WINDOW_MS} ms and preparation window 1 to {MAX_PREPARATION_WINDOW_MS} ms"
+            ));
         }
         if self.launch_deadline_ms == 0 || self.launch_deadline_ms > 24 * 3_600_000 {
             return Err("launch deadline must be above zero and at most 24 hours".into());

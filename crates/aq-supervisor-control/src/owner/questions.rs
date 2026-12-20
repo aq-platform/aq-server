@@ -9,7 +9,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 fn error(status: StatusCode, message: &'static str) -> Response {
-    aq_manual_sessions::Error(status, message).into_response()
+    crate::read::Refused(status, message).into_response()
 }
 
 /// Handle only the question inbox, detail and answer routes. These use relational
@@ -39,8 +39,10 @@ pub(super) async fn authorize(
             .strip_prefix(&format!("{LIST}/"))
             .and_then(|id| id.parse::<Uuid>().ok()),
         (&Method::POST, "/api/v1/actions")
-            if body.and_then(|b| b.get("kind")).and_then(Value::as_str)
-                == Some("question.answer") =>
+            if matches!(
+                body.and_then(|b| b.get("kind")).and_then(Value::as_str),
+                Some("question.answer" | "question.comment_decide")
+            ) =>
         {
             body.filter(|b| b.pointer("/subject/type").and_then(Value::as_str) == Some("decision"))
                 .and_then(|b| b.pointer("/subject/id"))
@@ -55,7 +57,9 @@ pub(super) async fn authorize(
             .bind(decision)
             .fetch_optional(pool)
             .await
-            .map_err(|e| aq_manual_sessions::Error::from(e).into_response())?;
+            .map_err(|e| {
+                crate::read::Refused::from(aq_manual_sessions::Error::from(e)).into_response()
+            })?;
     match actual {
         Some(actual) if actual == project => Ok(true),
         Some(_) => Err(error(
@@ -134,6 +138,8 @@ mod tests {
         for body in [
             serde_json::json!({"kind":"question.answer"}),
             serde_json::json!({"kind":"question.answer", "subject":{"type":"project", "id":project}}),
+            serde_json::json!({"kind":"question.comment_decide"}),
+            serde_json::json!({"kind":"question.comment_decide", "subject":{"type":"project", "id":project}}),
         ] {
             assert_eq!(
                 authorize(&pool, project, &Method::POST, &mut uri, Some(&body))

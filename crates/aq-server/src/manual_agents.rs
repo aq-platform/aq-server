@@ -38,7 +38,7 @@ pub(super) fn service(state: &AppState) -> Service {
     });
     let config = &state.config;
     let sources = aq_manual_sessions::configured_sources(config.profiled_execution.as_ref());
-    Service::new(
+    let service = Service::new(
         state.store.pool.clone(),
         Authentication { owner, node },
         sources,
@@ -49,11 +49,27 @@ pub(super) fn service(state: &AppState) -> Service {
     .browser_origin(
         config.server.public_origin.clone(),
         matches!(config.auth, crate::config::AuthConfig::Dev { .. }),
-    )
+    );
+    let state = state.clone();
+    service.load_project_sources(Arc::new(move || {
+        let state = state.clone();
+        Box::pin(async move {
+            let projects =
+                crate::profiled_execution::config::effective::projects(&state, &state.store.pool)
+                    .await?;
+            Ok(projects
+                .into_iter()
+                .filter(|project| project.enabled)
+                .map(|project| (project.project_id, serde_json::json!(project.source)))
+                .collect())
+        })
+    }))
 }
 
 pub(super) fn supervisor_controls(state: &AppState) -> axum::Router<AppState> {
-    aq_supervisor_control::Service::new(state.store.pool.clone(), service(state).owner).routes()
+    aq_supervisor_control::Service::new(state.store.pool.clone(), service(state).owner)
+        .with_list_pool(state.store.report_pool.clone())
+        .routes()
 }
 
 pub(super) fn supervisor_terminals(state: &AppState) -> (Router<AppState>, Router<AppState>) {
@@ -116,10 +132,12 @@ pub(super) fn supervisor_terminals(state: &AppState) -> (Router<AppState>, Route
 }
 
 pub(super) fn supervisor_nests(state: &AppState, owner: Option<Router>) -> Router<AppState> {
-    let settings = crate::routing::settings_routes()
-        .merge(crate::role_settings::admin_routes())
-        .merge(internal_work::admin_routes())
-        .merge(crate::playbook_authoring::admin_routes());
+    let settings = (!cfg!(feature = "supervisor_full_access")).then(|| {
+        crate::routing::settings_routes()
+            .merge(crate::role_settings::admin_routes())
+            .merge(internal_work::admin_routes())
+            .merge(crate::playbook_authoring::admin_routes())
+    });
     let human = crate::results_feedback::with_feed(Router::new())
         .merge(crate::agent_access::human::routes(state))
         .merge(crate::execution::api::inspection());

@@ -5,6 +5,7 @@ mod inbox;
 mod marker;
 mod reads;
 pub mod reply;
+mod telemetry;
 mod writes;
 use super::{Envelope as Mail, append, digest, receipt, replay, sender_key};
 use crate::{AppState, authz::RequireOwner, error::AppError, store::User};
@@ -27,7 +28,10 @@ pub(crate) use writes::action::SendMessage;
 
 pub use writes::digest_in;
 pub(crate) use writes::system_message;
-pub(crate) use writes::system_message_in;
+pub(crate) use writes::{
+    supervisor_answer_with_operation, system_message_in, system_message_with_operation,
+    system_wait_in,
+};
 type Result<T> = std::result::Result<T, AppError>;
 const CONTRACT: &str = "human-supervisor-conversation-1";
 pub(super) const MAX_OPERATIONS: i64 = 4096;
@@ -45,8 +49,15 @@ fn conflict() -> AppError {
 fn missing() -> AppError {
     AppError::NotFound("conversation or operation not found".into())
 }
-fn db(_: sqlx::Error) -> AppError {
-    unavailable()
+/// Row-lock contention (a lock timeout or deadlock) and a saturated pool are
+/// transient: the caller may retry the same operation (`overloaded`, 503 with
+/// `Retry-After`). Neither says anything about the conversation's identity.
+fn db(error: sqlx::Error) -> AppError {
+    if aq_machine_control::is_contention(&error) || crate::error::is_saturation(&error) {
+        AppError::Busy
+    } else {
+        unavailable()
+    }
 }
 fn hash(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(sha2::Sha256::digest(bytes)))
@@ -142,6 +153,11 @@ pub fn routes(state: &AppState) -> Router<AppState> {
             "/api/human/conversations/{conversation}/attachments/{attachment}/metadata",
             get(attachments::metadata),
         )
+        .route(
+            "/api/human/conversations/{conversation}/telemetry",
+            get(telemetry::for_owner),
+        )
+        .merge(crate::owner_gates::routes())
         .layer(DefaultBodyLimit::max(131072))
         .layer(Extension(service.clone()))
         .layer(middleware::from_fn_with_state(service, gate))
@@ -161,6 +177,10 @@ pub fn supervisor_routes(state: &AppState) -> Router<AppState> {
         );
 
     let router = router
+        .route(
+            "/v1/supervisor/conversations/{conversation}/telemetry",
+            get(telemetry::for_supervisor),
+        )
         .route("/v1/supervisor/messages/send", post(inbox::send))
         .route("/v1/supervisor/inbox", post(inbox::list))
         .route("/v1/supervisor/inbox/body", post(inbox::body))
@@ -173,8 +193,10 @@ pub fn supervisor_routes(state: &AppState) -> Router<AppState> {
         .layer(middleware::from_fn_with_state(service, gate))
 }
 async fn gate(State(service): State<Arc<Service>>, request: Request, next: Next) -> Response {
+    // Every request in flight holds a permit: a refusal is load shedding, so
+    // the caller may retry rather than treat the conversation as unavailable.
     let Ok(_permit) = service.gate.try_acquire() else {
-        return unavailable().into_response();
+        return AppError::Busy.into_response();
     };
     let mut response = match tokio::time::timeout(Duration::from_secs(4), next.run(request)).await {
         Ok(r) => r,

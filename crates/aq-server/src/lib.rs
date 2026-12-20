@@ -2,11 +2,14 @@ pub mod admin_api;
 pub mod admission;
 pub mod agent_access;
 pub mod authz;
+pub mod checkpoint_feedback;
 pub mod commands;
 pub mod config;
 pub mod dashboard_api;
 pub mod dashboard_assets;
 pub mod delegated_permits;
+mod host_exec;
+mod plugin_assets;
 mod scheduling_diagnostics;
 mod task_workspace_resume;
 pub use aq_delivery as delivery;
@@ -26,17 +29,26 @@ mod manual_agents;
 pub mod node_storage;
 pub mod notifications;
 pub mod observations;
+mod owner_gates;
+pub mod panic_guard;
 
 mod credential_reload;
+mod delivery_holds;
 pub mod platform_diagnostics;
 pub mod playbooks;
 pub mod profiled_execution;
 pub mod project_bindings;
 pub mod protected_storage;
 pub mod provider_accounts;
+#[cfg(feature = "provider_records")]
+pub mod provider_records;
+mod pull_request_interventions;
 pub use aq_human_http::read_gate;
+pub mod milestones;
 pub mod readiness;
 pub mod repository_onboarding;
+#[cfg(feature = "research_loops")]
+pub mod research;
 pub mod result_media;
 pub mod results_feedback;
 pub mod reviews;
@@ -45,6 +57,7 @@ pub mod routing;
 pub mod row_retention;
 pub mod server_control;
 pub mod session_access;
+mod settings_commands;
 pub mod source_retention;
 pub mod stall;
 pub mod store;
@@ -118,7 +131,27 @@ pub struct AppState {
     pub internal_work: InternalWork,
 }
 
+#[cfg(feature = "provider_records")]
+fn provider_record_routes() -> Router<AppState> {
+    provider_records::routes()
+}
+#[cfg(not(feature = "provider_records"))]
+fn provider_record_routes() -> Router<AppState> {
+    Router::new()
+}
+
 impl AppState {
+    /// The live intelligence registry: the startup configuration and, with
+    /// `provider_records`, what is generated from the stored records.
+    pub fn intelligence(&self) -> Option<Arc<intelligence::config::LoadedRegistry>> {
+        #[cfg(feature = "provider_records")]
+        if let Some(registry) =
+            (self.config.provider_records.get()).and_then(|s| s.registry.clone())
+        {
+            return Some(registry);
+        }
+        self.config.intelligence.clone()
+    }
     /// The D1 delivery service over the configured aq-git socket, if source
     /// retention (which owns that socket) is configured.
     pub fn delivery(&self) -> Option<delivery::DeliveryService> {
@@ -129,6 +162,12 @@ impl AppState {
     pub(crate) fn terminal_read_view(&self) -> Self {
         Self {
             store: self.store.terminal_read_view(),
+            ..self.clone()
+        }
+    }
+    pub(crate) fn terminal_upload_view(&self) -> Self {
+        Self {
+            store: self.store.terminal_upload_view(),
             ..self.clone()
         }
     }
@@ -161,7 +200,8 @@ impl AppState {
 async fn harden(req: Request, next: Next) -> Response {
     let api = req.uri().path() == "/api" || req.uri().path().starts_with("/api/");
     let mut resp = aq_request_site::record(req, next).await; // for the refusal log
-    let success = resp.status().is_success();
+    let resp_status = resp.status();
+    let success = resp_status.is_success();
     let h = resp.headers_mut();
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -169,7 +209,7 @@ async fn harden(req: Request, next: Next) -> Response {
     );
     let cache = h.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok());
     let cacheable_asset = !api
-        && success
+        && (success || resp_status == StatusCode::NOT_MODIFIED)
         && matches!(
             cache,
             Some("no-cache" | "private, max-age=31536000, immutable")
@@ -272,7 +312,7 @@ pub fn build_admin_router_with_optional_owners(
     let policy_routes = playbooks
         .clone()
         .map(playbooks::api::routes)
-        .unwrap_or_default();
+        .unwrap_or_else(playbooks::api::unmounted_routes);
     let review_routes = reviews
         .clone()
         .map(reviews::admin_routes)
@@ -281,10 +321,15 @@ pub fn build_admin_router_with_optional_owners(
         .map(result_media::api::routes)
         .unwrap_or_else(|| result_media::api::unavailable_routes(false));
 
+    let plugin_routes = plugin_assets::routes(plugin_assets::startup(
+        &state.config,
+        state.config.playbooks.as_ref().map(|config| config.profile),
+    ));
     let supervisor_terminals = manual_agents::supervisor_terminals(&state).0;
 
     let app = Router::new()
         .merge(supervisor_terminals)
+        .merge(plugin_routes)
         .merge(
             dashboard
                 .as_ref()
@@ -306,6 +351,9 @@ pub fn build_admin_router_with_optional_owners(
         .merge(results_feedback::routes())
         .merge(provider_accounts::routes())
         .merge(credential_reload::routes())
+        .merge(provider_record_routes())
+        .merge(pull_request_interventions::routes())
+        .merge(delivery_holds::routes())
         .merge(notifications::api::routes(state.clone()))
         .merge(observations::api::admin_routes(state.clone()))
         .merge(terminal::api::human_routes(state.clone()))
@@ -316,6 +364,7 @@ pub fn build_admin_router_with_optional_owners(
         .merge(dashboard_api::performance::settings_routes())
         .merge(swarm_settings::routes())
         .merge(role_settings::admin_routes())
+        .merge(settings_commands::admin_routes())
         .merge(project_bindings::admin_routes())
         .merge(task_workspace_delivery_admin_routes())
         .merge(repository_onboarding::admin_routes())
@@ -324,6 +373,7 @@ pub fn build_admin_router_with_optional_owners(
         .merge(hibernation::admin_routes())
         .merge(source_retention::admin_routes())
         .merge(profiled_execution::source_exports::orphans::routes())
+        .merge(profiled_execution::source_exports::pressure::routes())
         .merge(execution::api::admin_routes(state.clone()))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readiness::readyz))
@@ -347,11 +397,11 @@ pub fn build_admin_router_with_optional_owners(
     } else {
         app
     };
-    commands::mount(
+    panic_guard::catch_panics(commands::mount(
         app.with_state(state.clone()),
         state,
         commands::Listener::Admin,
-    )
+    ))
 }
 
 fn mounted_owners(
@@ -419,6 +469,8 @@ fn build_worker_router_inner(
     let closure = closure
         .merge(profiled_execution::git_grant::routes(state.clone()))
         .merge(task_workspace_delivery::worker_routes());
+    #[cfg(feature = "research_loops")]
+    let closure = closure.merge(profiled_execution::project_execution::machine_routes());
     #[cfg(feature = "project_environments")]
     let closure = closure.merge(aq_environments::worker::routes_with_worker_state(
         &state.config.projects,
@@ -426,6 +478,8 @@ fn build_worker_router_inner(
     ));
 
     let supervisor_terminals = manual_agents::supervisor_terminals(&state).1;
+    #[cfg(feature = "scoped_playbooks")]
+    let closure = closure.merge(playbooks::agent_runs::routes());
 
     let router = Router::new()
         .merge(supervisor_terminals)
@@ -449,6 +503,10 @@ fn build_worker_router_inner(
         ))
         .merge(profiled_execution::started::routes(state.clone()))
         .merge(profiled_execution::stopped::routes(state.clone()))
+        .merge(profiled_execution::no_grant::routes(state.clone()))
+        .merge(profiled_execution::terminal_retention::routes(
+            state.clone(),
+        ))
         .merge(profiled_execution::results::routes(state.clone()))
         .merge(profiled_execution::material_api::routes(state.clone()))
         .merge(profiled_execution::login_refresh::api::routes(
@@ -466,6 +524,7 @@ fn build_worker_router_inner(
             &state,
         ))
         .merge(agent_access::human::enqueue::supervisor::routes())
+        .merge(settings_commands::machine_routes())
         .merge(manual_agents::supervisor_nests(&state, owner_app))
         .merge(source_retention::machine_routes(state.clone()))
         .merge(lifecycle_artifacts::routes(state.clone()))
@@ -489,7 +548,7 @@ fn build_worker_router_inner(
         ))
         .layer(from_fn(harden))
         .with_state(state.clone());
-    commands::mount(router, state, commands::Listener::Machine)
+    panic_guard::catch_panics(commands::mount(router, state, commands::Listener::Machine))
 }
 
 /// Serves both routers until `shutdown` resolves, then drains gracefully.
@@ -552,21 +611,37 @@ async fn run_with_listeners_and_dashboard(
         notification_dispatcher,
         rx.clone(),
     ));
+    tokio::spawn(owner_gates::discord::run(state.clone(), rx.clone()));
     let terminal_task = tokio::spawn(terminal::runtime::run(state.clone(), rx.clone()));
     tokio::spawn(aq_machine_control::connections::watch(
         state.store.control_view().pool,
         rx.clone(),
     ));
     let retention_task = tokio::spawn(row_retention::run(state.clone(), rx.clone()));
+    // Keeps the Results feed's Graph task projection and highlight cards current.
+    tokio::spawn(results_feedback::highlights::run(state.clone(), rx.clone()));
     tokio::spawn(aq_machine_control::warn_widened_bindings(
         state.store.pool.clone(),
     ));
     let server_control_task = tokio::spawn(server_control::run(state.clone(), rx.clone()));
     let waits_task = tokio::spawn(agent_access::waits::run(state.clone(), rx.clone()));
     let wakes_task = tokio::spawn(agent_access::wakes::run(state.clone(), rx.clone()));
+    // Delivers checkpoint feedback a restart left queued, then keeps the queue drained.
+    let checkpoint_feedback_task =
+        tokio::spawn(checkpoint_feedback::run(state.clone(), rx.clone()));
     let expiry_task = tokio::spawn(profiled_execution::expiry::run(state.clone(), rx.clone()));
     let source_gc_task = tokio::spawn(source_retention::gc::run(state.clone(), rx.clone()));
     let login_sync_task = tokio::spawn(credential_reload::run(state.clone(), rx.clone()));
+    tokio::spawn(aq_delivery::repository_onboarding::app::rotate(
+        state.store.pool.clone(),
+        state.config.onboarding.clone(),
+        state
+            .config
+            .delivery
+            .as_ref()
+            .and_then(|d| d.github.clone()),
+        rx.clone(),
+    ));
     tokio::spawn(profiled_execution::source::follow_main(
         state.clone(),
         rx.clone(),
@@ -604,6 +679,12 @@ async fn run_with_listeners_and_dashboard(
         }
         .open_later(state.clone(), failed, build),
     };
+    #[cfg(feature = "supervisor_full_access")]
+    let followthrough_task = tokio::spawn(stall::followthrough::run(
+        state.clone(),
+        admin_app.clone(),
+        rx.clone(),
+    ));
     let worker_app = build_worker_router_inner(state, None, Some(admin_app.clone()));
     let serving = tokio::try_join!(
         async {
@@ -631,6 +712,8 @@ async fn run_with_listeners_and_dashboard(
     let _ = waits_task.await;
     wakes_task.abort();
     let _ = wakes_task.await;
+    checkpoint_feedback_task.abort();
+    let _ = checkpoint_feedback_task.await;
     terminal_task.abort();
     let _ = terminal_task.await;
     notification_task.abort();
@@ -641,6 +724,11 @@ async fn run_with_listeners_and_dashboard(
     let _ = login_sync_task.await;
     expiry_task.abort();
     let _ = expiry_task.await;
+    #[cfg(feature = "supervisor_full_access")]
+    {
+        followthrough_task.abort();
+        let _ = followthrough_task.await;
+    }
     stall_task.abort();
     let _ = stall_task.await;
     internal_work_task.abort();
@@ -686,6 +774,8 @@ pub async fn build_state(
     store: Store,
     http: reqwest::Client,
 ) -> anyhow::Result<AppState> {
+    #[cfg(feature = "provider_records")]
+    let config = provider_records::initialize(config, &store).await?;
     let agent_access = match &config.agent_access {
         Some(settings) => Some(Arc::new(agent_access::Runtime::new(settings).await?)),
         None => None,
@@ -695,11 +785,18 @@ pub async fn build_state(
         None => None,
     };
     let clock = system_clock();
+    #[cfg(not(feature = "provider_records"))]
+    let registry = config.intelligence.clone();
+    #[cfg(feature = "provider_records")]
+    let registry = config
+        .provider_records
+        .get()
+        .and_then(|snapshot| snapshot.registry.clone());
     let internal_work = InternalWork::new(
         store.pool.clone(),
         clock.clone(),
         config.internal_work.as_ref(),
-        config.intelligence.clone(),
+        registry,
     )?;
     Ok(AppState {
         agent_access,
@@ -724,7 +821,7 @@ pub async fn run(config: Config, store: Store) -> anyhow::Result<()> {
         .build()?;
     let admin = tokio::net::TcpListener::bind(config.server.admin_bind).await?;
     let worker = tokio::net::TcpListener::bind(config.server.worker_bind).await?;
-    tracing::info!(admin = %admin.local_addr()?, worker = %worker.local_addr()?, "listening");
     let state = build_state(config, store, http).await?;
+    tracing::info!(admin = %admin.local_addr()?, worker = %worker.local_addr()?, "listening");
     run_with_listeners_and_dashboard(state, admin, worker, shutdown_signal(), dashboard).await
 }

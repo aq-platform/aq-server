@@ -18,6 +18,53 @@ def settings(output, account, cache=None, account_id=None):
 
 
 class UsageTests(unittest.TestCase):
+    def example(self):
+        return {"status":"SUCCESS", "num_turns":0, "usage":{}, "command":{"name":"usage", "data":{"groups":[
+            {"name":"Gemini Models", "buckets":[{"window":"weekly", "remaining_fraction":0.65, "reset_time":"1970-01-03T00:00:00Z"}]},
+            {"name":"Claude and GPT models", "buckets":[{"window":"5h", "remaining_fraction":1, "reset_time":"1970-01-01T00:00:00Z"}]}]}}}
+
+    def test_antigravity_reads_only_reported_percentages(self):
+        response = self.example()
+        result = usage.antigravity_pools(response, 5000)
+        self.assertEqual(result["pools"], {"gemini":{"weekly":{"remaining_percent":65.0,"resets_at_ms":172800000}},
+                         "claude_and_gpt":{"five_hour":{"remaining_percent":100,"resets_at_ms":None}}})
+        bucket = response["command"]["data"]["groups"][0]["buckets"][0]
+        for value in [-1, True, "1", None, float("nan"), 1.1]:
+            bucket["remaining_fraction"] = value
+            with self.assertRaises(ValueError):
+                usage.antigravity_pools(response, 5000)
+        bucket["remaining_fraction"] = 0
+        self.assertEqual(usage.antigravity_pools(response, 5000)["pools"]["gemini"]["weekly"]["remaining_percent"], 0)
+        response["command"]["data"]["groups"][0]["buckets"].append(bucket)
+        with self.assertRaises(ValueError):
+            usage.antigravity_pools(response, 5000)
+
+    def test_antigravity_refuses_wrong_command_or_turn(self):
+        for update in [{"status":"FAILURE"}, {"num_turns":1}, {"command":{"name":"login"}}]:
+            with self.assertRaises(ValueError):
+                usage.antigravity_pools(dict(self.example(), **update), 5000)
+
+    def test_antigravity_snapshot_is_opt_in_and_drops_on_account_change(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "usage.json"
+            config = settings(output, "claude")
+            self.assertEqual(len(usage.usage_sources(config)), 2)
+            config.antigravity, config.antigravity_account = "/bin/agy", "test"
+            row = usage.antigravity_pools(self.example(), 5000)
+            with patch.object(usage, "codex", side_effect=ValueError), patch.object(usage, "claude", side_effect=ValueError), patch.object(usage,"antigravity",side_effect=[row, ValueError, usage.WrongAccount]):
+                self.assertEqual(usage.refresh(config)["google"],"refreshed")
+                self.assertEqual(usage.refresh(config)["google"],"retained stale reading")
+                self.assertEqual(json.loads(output.read_text())["accounts"],[dict(row,provider="google",account_ref="test")])
+                self.assertEqual(usage.refresh(config)["google"],"account unverified")
+                self.assertEqual(json.loads(output.read_text())["accounts"],[])
+
+    def test_antigravity_guard_checks_both_sides_of_the_cli_call(self):
+        resp = type("Result", (), {"stdout":json.dumps(self.example()).encode()})
+        with patch.object(usage.subprocess,"run",side_effect=[None,resp,OSError]) as run:
+            with self.assertRaises(usage.WrongAccount):
+                usage.antigravity("/tmp","/bin/agy","/guard")
+            self.assertEqual([c.args[0] for c in run.call_args_list],[["/guard"],["/bin/agy","usage","--json"],["/guard"]])
+
     def test_claude_usage_windows_do_not_claim_a_reset_count(self):
         result = type("Result", (), {"stdout": json.dumps({"rate_limits_available": True, "rate_limits": {
             "seven_day": {"utilization": 70, "resets_at": "2026-12-01T00:00:00Z"},
@@ -137,7 +184,45 @@ class UsageTests(unittest.TestCase):
             def send(self, method, params): pass
             def close(self): pass
         with patch.object(usage.catalog, "Rpc", Client):
-            self.assertEqual(usage.codex("/tmp"), ([{"id": "primary", "label": "Weekly", "used_percent": 52, "reset_at": 1800000000}], usage.reset_unknown()))
+            self.assertEqual(usage.codex("/tmp"), ([{"id": "primary", "label": "Weekly", "used_percent": 52, "reset_at": 1800000000}], usage.reset_unknown(), usage.credits_unknown()))
+
+    def test_codex_prepaid_credits_are_read_separately_and_bound_to_the_workers_account(self):
+        class Client:
+            def __init__(self, command, cwd): self.methods = []
+            def request(self, method, params):
+                self.methods.append(method)
+                if method == "initialize": return {}
+                if method == "account/read": return {"account": {"type": "chatgpt", "email": "Owner@example.test"}}
+                if method != "account/rateLimits/read": raise AssertionError(method)
+                return {"rateLimits": {"primary": {"usedPercent": 100}, "credits": {"hasCredits": True, "unlimited": False, "balance": "12.50"}},
+                        "rateLimitResetCredits": {"availableCount": 1, "credits": []}}
+            def send(self, method, params): pass
+            def close(self): pass
+        with patch.object(usage.catalog, "Rpc", Client):
+            windows, resets, credits = usage.codex("/tmp", "owner@example.test")
+            self.assertEqual(windows[0]["used_percent"], 100)
+            self.assertEqual(resets["available_count"], 1)
+            self.assertEqual(credits, {"state": "known", "has_credits": True, "unlimited": False, "balance": "12.50"})
+            with self.assertRaises(ValueError):
+                usage.codex("/tmp", "someone-else@example.test")
+        norm = lambda block: usage.codex_credits({"credits": block}, None)
+        self.assertEqual(norm({"hasCredits": False, "unlimited": False, "balance": "0"})["balance"], "0")
+        self.assertEqual(norm({"hasCredits": True, "unlimited": False, "balance": None})["state"], "known")
+        for bad in [None, {}, {"hasCredits": "yes", "unlimited": False}, {"hasCredits": True, "unlimited": False, "balance": "-1"},
+                    {"hasCredits": True, "unlimited": False, "balance": 12.5}, {"hasCredits": True, "unlimited": False, "balance": "1e9"}]:
+            self.assertEqual(norm(bad), usage.credits_unknown(), bad)
+        self.assertEqual(usage.codex_credits({}, {"credits": {"hasCredits": True, "unlimited": True}})["unlimited"], True)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "usage.json"
+            known = {"state": "known", "has_credits": True, "unlimited": False, "balance": "3"}
+            reading = ([usage.window("primary", "Weekly", 100, None)], usage.reset_unknown(), known)
+            with patch.object(usage, "claude", side_effect=ValueError()), patch.object(usage, "codex", return_value=reading), patch.object(usage.time, "time", return_value=1700000000):
+                usage.refresh(settings(path, "owner"))
+            with patch.object(usage, "claude", side_effect=ValueError()), patch.object(usage, "codex", side_effect=ValueError()), patch.object(usage.time, "time", return_value=1700000050):
+                usage.refresh(settings(path, "owner"))
+            account = json.loads(path.read_text())["accounts"][0]
+            self.assertEqual(account["prepaid_credits"], dict(known, observed_at_ms=1700000000000))
+            self.assertEqual(account["reset_credits"]["state"], "unknown")
 
 
 if __name__ == "__main__": unittest.main()

@@ -54,7 +54,7 @@ again. Follow them in interactive sessions and in AQ task sessions.
 
   | Binary | Modules |
   | --- | --- |
-  | `it_profiled` | `profiled_*`, `profile_*`, `replacement_*`, `source_retention`, `stopped_dispositions`, `lifecycle_artifacts` |
+  | `it_profiled` | `profiled_*`, `profile_*`, `replacement_*`, `source_retention`, `stopped_dispositions`, `terminal_retention`, `lifecycle_artifacts` |
   | `it_native` | `native_*`, `never_granted`, `granted_closure`, `delegated_permit*`, `permit_fixture_conformance`, `scoped_presence_inventory`, `subscription_refresh` |
   | `it_phase` | `phase_*`, `terminal_tail` |
   | `it_schema` | `schema*`, `store`, `migration_catalog`, `*_migration`, `row_retention` |
@@ -66,13 +66,10 @@ again. Follow them in interactive sessions and in AQ task sessions.
   `tests/common` is compiled once per binary (`main.rs` declares it; modules
   write `use crate::common;`). A module's own submodules live in a directory
   next to it, for example `tests/it_profiled/profiled_results/`.
-- **New integration tests go into an existing test binary.** Add a test
-  function to the closest module, or a new module file listed in that
-  binary's `main.rs`. Do not add a test target: each one is another executable
-  that links the whole aq-server library and all its dependencies. CI rejects
-  an increase in the number of test binaries (see the budgets below), and
-  `scripts/build-budget.py` also rejects a `tests/*.rs` file that no target
-  builds (with `autotests = false` it would silently never run).
+- Prefer the closest existing group for related integration tests to reuse
+  fixtures and reduce linking time. Declare new test targets in Cargo.toml
+  when automatic discovery is disabled. Run `python3 scripts/check-test-targets.py`
+  to catch entry points that Cargo would silently skip.
 - **Process-wide serialization needs a nextest test group.** CI runs each test
   in its own process, so a `static` mutex in `tests/common` serializes nothing
   across tests. If tests must not run concurrently, add them to a test group in
@@ -116,42 +113,30 @@ matters.
 
 ### Adding a migration
 
-Migrations in `crates/aq-server/migrations/` are numbered without gaps
-(`python3 scripts/migration_catalog.py` checks them; see
-[`docs/development.md`](docs/development.md#database-migrations)). When
-another PR has taken your number, do not renumber by hand: after
-`git fetch origin` and merging `origin/main`, run
-`python3 scripts/renumber-migrations.py`. It renames the migrations your
-branch adds to follow main's newest one and rewrites the number where your
-branch wrote it (`value='N'`, `supported >= N`, `COUNTS_N`, `PRIORS_N`,
-`*_FORMAT N`, `const FORMAT: u32 = N;`, `migration N`). `--check` only reports and exits 1 when
-renumbering is needed. Its test is `python3 scripts/test-renumber-migrations.py`.
-CI ran against an older main, so run `python3 scripts/renumber-migrations.py --check`
-again right before merging (after `git fetch`). For delivered task results the
-host can do this itself: host catalog 2.10.0's `branch.renumber_migrations`
-merges main into the task branch, runs main's copy of the script, commits and
-re-publishes, when the delivery playbook asks for it
-([`docs/implementation/delivery-migration-renumber-rule.md`](docs/implementation/delivery-migration-renumber-rule.md)).
+Numbers in `crates/aq-server/migrations/` must be unique and gap-free. Use
+a provisional number while developing. Follow the
+[database migration conventions](docs/development.md#database-migrations).
+Tests name a migration by its description, never its number:
+`aq_server::test_support::migration("stall_settings")` returns the number, so
+a renumbered migration needs no test edit.
 
-### Budgets
-
-`build-budget.toml` holds ceilings, and `scripts/build-budget.py` (CI lint job)
-compares this tree with `origin/main`: the test binary count and each ratcheted
-crate's lib lines may not be higher than on main.
-
-| Budget | Recorded 2026-11-05 | Rule |
-| --- | --- | --- |
-| Integration test binaries in the workspace | 81 (204 before aq-server's tests were grouped) | May only go down. |
-| Lines in one crate's lib (`src/`, minus bin targets) | target 40,000 | No crate lib may grow past the target. |
-| aq-server lib lines | 109,000 (ratchet; 105,727 by 2026-11-15, then raised to 107,000, temporarily, see `build-budget.toml`) | Over the target while it is split into crates. May only go down. |
-
-- Check locally with `python3 scripts/build-budget.py` (after `git fetch`).
-- **When a number goes down**, nothing to do: main's lower value is the next
-  limit. Pull requests do not edit `build-budget.toml` to keep a gain, so two
-  pull requests never conflict on it.
-- **Raising a number** needs an explicit edit of `build-budget.toml` in its own
-  commit, a reason in the commit message, and the owner's review. Prefer
-  moving code into another crate or tests into an existing binary.
+1. Finish the change. In a branch you can update, run `git fetch origin`
+   and merge `origin/main`. Resolve conflicts within scope, preserving both
+   changes. An AQ-managed checkout uses the supplied base. Inspect AQ's
+   checkout notes and resolve any flagged paths. A frozen history mount
+   cannot confirm the live tip. Leave commits and publication to AQ when
+   it manages them.
+2. Once integrated, run `python3 scripts/renumber-migrations.py --check`.
+   If it reports a collision, run `python3 scripts/renumber-migrations.py`
+   and repeat the check. The tool renames the branch's new migrations and
+   updates their state-format stamps and supported references.
+3. Run `python3 scripts/migration_catalog.py`, review the diff including
+   version references, and rerun the affected checks. If changing the
+   renumbering tool, run `python3 scripts/test-renumber-migrations.py`.
+4. Report unresolved paths, unavailable Git operations and missing checks.
+   If you control the merge, check the current target again before merging.
+   During AQ delivery, `branch.renumber_migrations` can merge a newer main
+   and run its tools on the original branch when the playbook requests it.
 
 ### CI wall time
 
@@ -159,10 +144,10 @@ crate's lib lines may not be higher than on main.
 | --- | --- |
 | `tests` | 10 min |
 | `fmt and clippy` | 10 min |
-| Each image or smoke job (`smoke`, `execution-smoke`, `recovery-smoke`, `update-lifecycle`) | 15 min |
+| Each image or smoke job (`smoke`, `execution-smoke`, `recovery-smoke`, `update-lifecycle`, `checkpoint-runtime`) | 15 min |
 | Whole workflow (critical path, push to last green job) | 20 min |
 
-**Pull requests run the fast gate; the merge queue runs everything** (owner, 2026-11-29). On `pull_request` the heavy jobs (test archive and shards, feature-on runs, doctests, the smoke, execution, recovery and update-lifecycle suites) are skipped, which GitHub and AQ delivery count as passed; `fmt and clippy` (with migration numbering and the build budget), agent-contract conformance, musl and postgres-only still run. The full suite runs once on the `merge_group` run, which is what guards `main`, and on pushes to `main`. A green pull request therefore proves only the fast gate: run the tests you touched before handing off.
+**The server selects merge-queue tests from the combined diff against protected main.** Operations Markdown changes skip Rust and image suites. Changes confined to named integration-test directories run those domain binaries and the feature configurations. Delivery and supervisor inbox changes in the paths listed in `scripts/ci-scope.py` run all Rust suites and skip the five image and lifecycle exercises. Mixed changes take the broader scope. Unknown paths, deleted files, and changes to CI or shared fixtures get full queue coverage. Pull requests keep the fast gate. Manual CI runs always exercise the full suite. A push to main runs only what the merge queue did not run on that exact commit (`queue_left` in `scripts/ci-scope.py`), so the deploy does not wait for the same tests twice: nothing after a full queue run, the five image and lifecycle exercises after a queue run that skipped only those. After any other scoped queue run, or when the queue run cannot be read, the push runs everything. Run affected tests locally before handing off.
 
 The `tests` check is a fan-out of jobs in `ci.yml`, and the `tests` job at the
 end is the one aggregate check (it fails unless every job below succeeded):
@@ -178,17 +163,14 @@ Before the split the single job took 17m51s. Measured locally on 24 cores
 (not CI): the workspace archive holds 2511 tests and is 1.0 GB, and the six
 hash shards list 405, 430, 453, 403, 419 and 401 tests (sum 2511, so the same
 set as the unsharded run). Measured in CI on 2026-11-19 (PR #192): `tests` takes 9m25s (build 5m39s plus the slowest shard, 3m46s), down from 17m51s. Wall time of `tests` is the build
-job plus the slowest shard (or the feature-on job, if it is longer). The shard
-count is `6` in two places in `ci.yml` (the matrix and `--partition hash:i/6`);
-change both together, and fill the table above from a CI run.
+job plus the slowest shard (or the feature-on job, if it is longer). The six named shard jobs share services and steps in `ci.yml`. Each starts only after the archive succeeds. A merge group restricted to integration test binaries with at most 300 archived tests uses the first two jobs and partitions the entire archive in two. Larger archives and protected main use all six. Keep the required job names, active partitions and aggregate coverage check in sync.
 
 `timeout-minutes` in `ci.yml` is a hang guard, not the budget. A job that goes
 over budget on main is a defect, not a fact of life. Open a task the same day
 with the measured times from the run and the cause. Until the job is back under
 budget, do not add work to it. Fix it with caching, parallelism (nextest test
 groups, splitting a job), consolidating test binaries or a cheaper fixture, not
-by raising the budget. Raising a budget needs the owner's review, as for
-`build-budget.toml`.
+by raising the budget. Raising a time budget needs the owner's review.
 
 ### Docker images
 
@@ -200,6 +182,17 @@ by raising the budget. Raising a budget needs the owner's review, as for
   `Dockerfile.worker` keys its cache by the verified archive digest. Without
   either, cargo's mtime check reuses another branch's build. 458f682d hit this,
   and `cargo clean -p` of the workspace crates missed the `vendor/` path crates.
+  A third way, which rebuilds only the crates whose inputs changed, is
+  `scripts/content-mtimes.py` in the same `RUN`, as in
+  `Dockerfile.supervisor-host`. It needs a cache id that only builds running
+  the script use (change the id when the scheme changes), and it clears that
+  target cache, and only it, when the cache is ahead of the clock;
+  `python3 scripts/test-content-mtimes.py` checks it against real cargo.
+  AQ release builds use a cache id that `scripts/supervisor-release-cache.py`
+  derives from the toolchain, features, build recipe and scheme
+  ([`docs/operations/supervisor-release-cache.md`](docs/operations/supervisor-release-cache.md)).
+  Never name an `aq-supervisor-host-protected-*` id in a Dockerfile: those
+  caches are for protected main builds only.
 - **Release-only settings stay out of CI images.** ThinLTO and opt-level 3
   live only in `[profile.release]`. CI, smoke and test images build with
   `--build-arg CARGO_PROFILE=ci-image`: no LTO, workspace crates at

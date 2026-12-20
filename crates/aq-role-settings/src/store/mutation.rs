@@ -1,7 +1,4 @@
 use super::*;
-/// The most bytes of the supervisor document. The supervisor host installs
-/// each turn, with this text in it, as a file of at most 64 KiB.
-const SUPERVISOR_DOCUMENT_BYTES: usize = 16_384;
 /// Apply one change (see the crate documentation). `Error::Problems` when the
 /// resulting set is not valid, `Error::Conflict` when `expected_revision` is
 /// stale or the operation id was used for another request.
@@ -21,81 +18,199 @@ pub async fn apply_referenced(
     mutation: &Mutation,
     references: Option<References>,
 ) -> Result<Receipt> {
-    let operation = Operation::new(writer, mutation)?;
+    let operation = Operation::new(writer, mutation, None)?;
     let mut tx = writer.pool.begin().await?;
-    let state = read_settings(&mut tx, Lock::Update).await?;
-    if let Some(receipt) = operation.replay(&mut tx).await? {
-        return Ok(receipt);
-    }
-    let mut change = Candidate {
-        version: Version {
-            revision: state.revision + 1,
-            now_ms: writer.now_ms,
-        },
-        documents: documents(&mut tx, None).await?,
-        state,
-        problems: Vec::new(),
-    };
-    let current = change.stage(&mutation.change, &mut tx).await?;
-    if current != mutation.expected_revision {
-        return Err(conflict(&format!(
-            "This changed since it was read; reload before saving. Its current revision is {current}, not the expected_revision {} you sent",
-            mutation.expected_revision
-        )));
-    }
-    change
-        .check_references(&mutation.change, references, &mut tx)
-        .await?;
-    let snapshot = change.snapshot(&mutation.change)?;
-    persist(&mut tx, &mutation.change, &change).await?;
-    let receipt = change.activate(&mut tx, &mutation.change, snapshot).await?;
-    operation
-        .record(&mut tx, &receipt, change.state.limits.operations_kept)
-        .await?;
+    let receipt = apply_in(&mut tx, &operation, references).await?;
     tx.commit().await?;
     Ok(receipt)
 }
 
-struct Operation<'a> {
+/// Save the document and its pre-checked delivery family in one transaction.
+pub async fn save_delivery_document_in(
+    conn: &mut PgConnection,
+    edit: Edit<'_>,
+    markdown: &str,
+) -> Result<Receipt> {
+    let mutation = Mutation {
+        change: Change::DeliveryDocument(markdown.into()),
+        expected_revision: edit.expected_revision,
+        operation_id: edit.operation_id,
+    };
+    let operation = Operation::new(edit.writer, &mutation, None)?;
+    apply_in(conn, &operation, None).await
+}
+
+async fn apply_in(
+    conn: &mut PgConnection,
+    operation: &Operation<'_>,
+    references: Option<References>,
+) -> Result<Receipt> {
+    let state = read_settings(conn, Lock::Update).await?;
+    let applied = apply_locked(conn, state, operation, references)
+        .await
+        .map_err(|error| error.legacy(operation.mutation.expected_revision))?;
+    Ok(applied.receipt)
+}
+
+/// Used by the settings backend after taking the same lock as legacy calls.
+pub(super) async fn apply_locked(
+    conn: &mut PgConnection,
+    state: Settings,
+    operation: &Operation<'_>,
+    references: Option<References>,
+) -> std::result::Result<Applied, ApplyError> {
+    if let Some(receipt) = operation.replay(conn).await? {
+        return Ok(Applied {
+            receipt,
+            replayed: true,
+            changed: false,
+        });
+    }
+    let mutation = operation.mutation;
+    // A supervisor may not change an owner-write field: compare the unit's
+    // value before and after the change, under the same lock.
+    let guarded = match (
+        operation.writer.supervisor,
+        values::guarded(&mutation.change),
+    ) {
+        (true, Some(group)) => Some((group, values::read_group(conn, &state, group).await?.0)),
+        _ => None,
+    };
+    let mut change = Candidate {
+        version: Version {
+            revision: state.revision + 1,
+            now_ms: operation.writer.now_ms,
+        },
+        documents: documents(conn, None).await?,
+        state,
+        problems: Vec::new(),
+    };
+    let changed = match &mutation.change {
+        Change::Save { kind, id, markdown } => change
+            .position(*kind, id)
+            .is_none_or(|at| change.documents[at].markdown != *markdown),
+        Change::Delete { kind, id }
+            if operation.settings
+                && change.position(*kind, id).is_none()
+                && mutation.expected_revision != 0 =>
+        {
+            return Err(ApplyError::Stale(0));
+        }
+        _ => true,
+    };
+    let current = change.stage(&mutation.change, conn).await?;
+    if current != mutation.expected_revision {
+        return Err(ApplyError::Stale(current));
+    }
+    if let Some((group, before)) = guarded {
+        let after = values::value_after(&mutation.change, &change.state)?;
+        if let Some(field) = values::owner_write_change(group, &before, &after) {
+            return Err(ApplyError::Forbidden(field));
+        }
+    }
+    change
+        .check_references(&mutation.change, references, conn)
+        .await?;
+    let snapshot = change.snapshot(&mutation.change)?;
+    persist(conn, &mutation.change, &change).await?;
+    let receipt = change.activate(conn, &mutation.change, snapshot).await?;
+    operation
+        .record(conn, &receipt, change.state.limits.operations_kept)
+        .await?;
+    Ok(Applied {
+        receipt,
+        replayed: false,
+        changed,
+    })
+}
+
+pub(super) struct Applied {
+    pub receipt: Receipt,
+    pub replayed: bool,
+    pub changed: bool,
+}
+
+pub(super) enum ApplyError {
+    Store(Error),
+    Stale(i64),
+    OperationConflict,
+    /// A supervisor's change to this owner-write key.
+    Forbidden(String),
+}
+
+impl From<Error> for ApplyError {
+    fn from(error: Error) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl ApplyError {
+    fn legacy(self, expected: i64) -> Error {
+        match self {
+            Self::Store(error) => error,
+            Self::Stale(current) => conflict(&format!(
+                "This changed since it was read; reload before saving. Its current revision is {current}, not the expected_revision {expected}"
+            )),
+            Self::OperationConflict => conflict("Operation ID already used for another request"),
+            Self::Forbidden(key) => Error::Forbidden(key),
+        }
+    }
+}
+
+pub(super) struct Operation<'a> {
     writer: Writer<'a>,
     mutation: &'a Mutation,
     digest: String,
+    settings: bool,
 }
 impl<'a> Operation<'a> {
-    fn new(writer: Writer<'a>, mutation: &'a Mutation) -> Result<Self> {
+    pub(super) fn new(
+        writer: Writer<'a>,
+        mutation: &'a Mutation,
+        settings_digest: Option<String>,
+    ) -> Result<Self> {
         if mutation.operation_id.is_nil() {
             return Err(invalid("Enter a valid operation ID"));
         }
         if mutation.expected_revision < 0 {
             return Err(invalid("Invalid revision"));
         }
-        let request_digest = aq_profiles::digest(&serde_json::json!({
-            "change": mutation.change,
-            "expected_revision": mutation.expected_revision,
-        }))
-        .map_err(|_| Error::Internal)?;
+        let settings = settings_digest.is_some();
+        let request_digest = if let Some(digest) = settings_digest {
+            format!("settings:{digest}")
+        } else {
+            aq_profiles::digest(&serde_json::json!({
+                "change": mutation.change,
+                "expected_revision": mutation.expected_revision,
+            }))
+            .map_err(|_| Error::Internal)?
+        };
         Ok(Self {
             writer,
             mutation,
             digest: request_digest,
+            settings,
         })
     }
-    async fn replay(&self, conn: &mut PgConnection) -> Result<Option<Receipt>> {
+    async fn replay(
+        &self,
+        conn: &mut PgConnection,
+    ) -> std::result::Result<Option<Receipt>, ApplyError> {
         let replayed = sqlx::query(
         "SELECT actor_id,request_digest,receipt FROM role_settings_operations WHERE operation_id=$1",
     )
     .bind(self.mutation.operation_id)
     .fetch_optional(conn)
-    .await?;
+    .await.map_err(Error::from)?;
         if let Some(row) = replayed {
-            if row.get::<Uuid, _>("actor_id") != self.writer.actor
+            if (!self.settings && row.get::<Uuid, _>("actor_id") != self.writer.actor)
                 || row.get::<String, _>("request_digest") != self.digest
             {
-                return Err(conflict("Operation ID already used for another request"));
+                return Err(ApplyError::OperationConflict);
             }
             return serde_json::from_value(row.get("receipt"))
                 .map(Some)
-                .map_err(|_| Error::Internal);
+                .map_err(|_| Error::Internal.into());
         }
         Ok(None)
     }
@@ -175,6 +290,7 @@ impl Candidate {
     fn save(&mut self, kind: Kind, id: &str, markdown: &str) -> i64 {
         if let Some(stated) = stated_id(kind, markdown).filter(|stated| stated != id) {
             self.problems.push(Problem {
+                reason: None,
                 document: format!("{} document `{id}`", kind.label()),
                 field: "id".into(),
                 message: format!("is `{stated}`; a document saved as `{id}` must have that id"),
@@ -211,6 +327,7 @@ impl Candidate {
             for reference in read(conn).await? {
                 if reference.kind == *kind && reference.id == *id {
                     self.problems.push(Problem {
+                        reason: None,
                         document: format!("{} `{id}`", kind.label()),
                         field: String::new(),
                         message: format!("is {}", reference.by),
@@ -222,6 +339,12 @@ impl Candidate {
     }
     fn snapshot(&mut self, change: &Change) -> Result<Option<Snapshot>> {
         if let Change::Limits(limits) = change {
+            if !(1..=crate::MAX_PROFILED_PROJECTS).contains(&limits.profiled_projects) {
+                return Err(invalid(&format!(
+                    "profiled_projects must be between 1 and {}",
+                    crate::MAX_PROFILED_PROJECTS
+                )));
+            }
             limits
                 .graph
                 .validate()
@@ -249,13 +372,10 @@ impl Candidate {
             }
             Change::SupervisorDocument(markdown) => {
                 self.validate_markdown("supervisor", markdown)?;
-                // It goes into every installed supervisor turn, which is bounded.
-                if markdown.len() > SUPERVISOR_DOCUMENT_BYTES {
-                    return Err(invalid(&format!(
-                        "The supervisor document is {} bytes, over the limit of {SUPERVISOR_DOCUMENT_BYTES} bytes",
-                        markdown.len()
-                    )));
-                }
+                self.state
+                    .supervisor_limits
+                    .validate_document(markdown)
+                    .map_err(|message| invalid(&message))?;
             }
             Change::DeliveryDocument(markdown) => self.validate_markdown("delivery", markdown)?,
             Change::DeliveryLimits(_) => self

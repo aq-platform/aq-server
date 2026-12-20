@@ -126,6 +126,11 @@ impl Service {
         self.plugins = Arc::new(plugins);
         self
     }
+    pub(crate) fn with_startup_plugins(mut self, startup: &crate::plugin_assets::Startup) -> Self {
+        self.registry = startup.registry.clone();
+        self.plugins = startup.plugins.clone();
+        self
+    }
     pub fn registry(&self) -> &Registry {
         &self.registry
     }
@@ -209,6 +214,9 @@ impl Service {
         };
         Ok(Self {
             namespace,
+            execution_root: None,
+            execution_project: None,
+            execution_workspace: None,
             pool,
             keys,
             clock: state.clock.clone(),

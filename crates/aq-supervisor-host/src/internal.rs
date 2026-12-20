@@ -104,7 +104,7 @@ async fn run_candidate(
         (Some("claude"), _, Some(h)) => claude::claude(h, run).await,
         _ => Err(failure(
             Reason::ProviderUnavailable,
-            "no runner for this harness on this host",
+            aq_internal_work::diagnostic::launch::NO_RUNNER,
         )),
     }
 }
@@ -175,15 +175,11 @@ fn login_secrets(config: &InternalConfig) -> Vec<zeroize::Zeroizing<String>> {
         .into_iter()
         .collect();
     if let Some(login) = config.codex.as_ref().and_then(codex_login) {
-        secrets.extend(
-            ["id_token", "access_token", "refresh_token"]
-                .iter()
-                .filter_map(|key| {
-                    login["tokens"][key]
-                        .as_str()
-                        .map(|s| Zeroizing::new(s.to_owned()))
-                }),
-        );
+        secrets.extend(crate::subscription::CODEX_SECRETS.iter().filter_map(|key| {
+            login["tokens"][key]
+                .as_str()
+                .map(|s| Zeroizing::new(s.to_owned()))
+        }));
     }
     secrets
 }

@@ -2,6 +2,10 @@
 //! Ordered migrations must create the ledger in the assembled daemon.
 #[path = "profiled_results/cancellation.rs"]
 mod cancellation;
+#[path = "profiled_results/checkpoint_comments.rs"]
+mod checkpoint_comments;
+#[path = "profiled_results/checkpoint_sweep.rs"]
+mod checkpoint_sweep;
 use crate::common;
 #[path = "profiled_results/notification_sources.rs"]
 mod notification_sources;
@@ -66,7 +70,7 @@ async fn prepare_with_policy(
     .await
 }
 /// `keep_checks: false` is the production offer shape: the producer seals no
-/// required checks (MS1 review B1).
+/// required checks (AQ review B1).
 async fn prepare_with_policy_checks(
     pin: bool,
     stop_now: bool,
@@ -89,7 +93,7 @@ async fn prepare_with_policy_checks(
 }
 
 async fn prepare_on(
-    mut f: Fixture,
+    f: Fixture,
     pin: bool,
     stop_now: bool,
     graph_profile: Option<serde_json::Value>,
@@ -97,11 +101,64 @@ async fn prepare_on(
     policy_actor: Option<aq_server::profiled_execution::definitions::Definition>,
     keep_checks: bool,
 ) -> (Fixture, aq_admission::started::Request, ResultReport) {
+    Box::pin(prepare_on_checks(
+        f,
+        pin,
+        stop_now,
+        graph_profile,
+        pilot,
+        policy_actor,
+        keep_checks,
+        None,
+    ))
+    .await
+}
+#[allow(clippy::too_many_arguments)]
+async fn prepare_on_checks(
+    f: Fixture,
+    pin: bool,
+    stop_now: bool,
+    graph_profile: Option<serde_json::Value>,
+    pilot: bool,
+    policy_actor: Option<aq_server::profiled_execution::definitions::Definition>,
+    keep_checks: bool,
+    checks: Option<(Vec<aq_admission::outcome::RequiredCheck>, bool)>,
+) -> (Fixture, aq_admission::started::Request, ResultReport) {
+    let (f, start, report) = Box::pin(prepare_before_start(
+        f,
+        pin,
+        graph_profile,
+        pilot,
+        policy_actor,
+        keep_checks,
+        checks,
+    ))
+    .await;
+    let auth = context(&f).await;
+    started::record(&f.state, &auth, &start).await.unwrap();
+    let stop = native_started::stop_request(&start);
+    if stop_now {
+        stopped::record(&f.state, &auth, &stop).await.unwrap();
+    }
+    (f, start, report)
+}
+
+async fn prepare_before_start(
+    mut f: Fixture,
+    pin: bool,
+    graph_profile: Option<serde_json::Value>,
+    pilot: bool,
+    policy_actor: Option<aq_server::profiled_execution::definitions::Definition>,
+    keep_checks: bool,
+    checks: Option<(Vec<aq_admission::outcome::RequiredCheck>, bool)>,
+) -> (Fixture, aq_admission::started::Request, ResultReport) {
+    let seed_empty_ledger = policy_actor.is_some() && graph_profile.is_none();
+    let graph_profile = graph_profile.or_else(|| seed_empty_ledger.then(read_only_profile));
     // Optional synthetic ledger-fixture profile is pinned BEFORE the launch is
     // sealed. The original prepare wrapper preserves every prior fixture byte.
-    if let Some(profile) = graph_profile {
-        assert!(aq_agent_api::valid("ResolvedProfile", &profile));
-        let digest = aq_agent_api::digest(&profile).unwrap();
+    if let Some(profile) = &graph_profile {
+        assert!(aq_agent_api::valid("ResolvedProfile", profile));
+        let digest = aq_agent_api::digest(profile).unwrap();
         let reference = ArtifactRef {
             id: Text::new(profile["profile_id"].as_str().unwrap()).unwrap(),
             version: Text::new(profile["revision"].as_str().unwrap()).unwrap(),
@@ -219,6 +276,12 @@ async fn prepare_on(
             outcome.required_checks.clear();
         }
     }
+    if let Some((checks, human)) = checks {
+        outcome.required_checks = checks;
+        if human {
+            outcome.review = outcome::ReviewRequirement::HumanOwner;
+        }
+    }
     spec.outcome_artifact = outcome.artifact().unwrap();
     f.profiled.offer.manifest.bindings.outcome = spec.outcome_artifact.clone();
     f.profiled.offer.binding.launch_manifest_digest =
@@ -320,13 +383,21 @@ async fn prepare_on(
         .unwrap();
         tx.commit().await.unwrap();
     }
-    let auth = context(&f).await;
-    started::record(&f.state, &auth, &start).await.unwrap();
-    let stop = native_started::stop_request(&start);
-    if stop_now {
-        stopped::record(&f.state, &auth, &stop).await.unwrap();
+    if seed_empty_ledger {
+        let mut tx = pool.begin().await.unwrap();
+        seed_agent_launch_binding(
+            &mut tx,
+            &f,
+            &start.binding,
+            &spec,
+            graph_profile.as_ref().unwrap(),
+        )
+        .await;
+        tx.commit().await.unwrap();
     }
+    let stop = native_started::stop_request(&start);
     let report = ResultReport {
+        agent_turns: None,
         schema_version: 1,
         operation_id: Uuid::new_v4(),
         identity: transport::WorkerIdentity {
@@ -344,6 +415,37 @@ async fn prepare_on(
     };
     result_record::validate_report(&report).unwrap();
     (f, start, report)
+}
+
+fn read_only_profile() -> serde_json::Value {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../protocol/agent-access/v1/fixtures/mutation-delivery.json"
+    ))
+    .unwrap();
+    let mut profile = fixture["proposal_profiles"][0]["profile"].clone();
+    profile["capabilities"] = json!(["read.get", "read.context"]);
+    profile
+}
+
+async fn seed_agent_launch_binding(
+    tx: &mut sqlx::PgConnection,
+    f: &Fixture,
+    launch: &aq_admission::LaunchBinding,
+    spec: &ProfiledExecutionSpec,
+    profile: &serde_json::Value,
+) {
+    let SessionIdentity::Remote {
+        node_id,
+        boot_id,
+        session_id,
+        ..
+    } = launch.session
+    else {
+        unreachable!()
+    };
+    let binding = json!({"task_id":spec.task.task_id,"attempt_id":launch.attempt_id,"session_id":session_id,"generation":launch.assignment_generation,"node_id":node_id,"boot_id":boot_id,"project_id":spec.lifecycle.project_id,"workspace_id":spec.task.workspace_id,"resolved_spec_digest":launch.execution_spec_digest,"profile_digest":aq_agent_api::digest(profile).unwrap(),"context_digest":f.profiled.graph.context_digest});
+    assert!(aq_agent_api::valid("Binding", &binding));
+    sqlx::query("INSERT INTO agent_launch_bindings(attempt_id,node_id,binding,profile,context) VALUES($1,$2,$3,$4,'{}')").bind(launch.attempt_id).bind(node_id).bind(binding).bind(profile).execute(tx).await.unwrap();
 }
 
 #[path = "profiled_results/settlement_effects.rs"]
@@ -1286,15 +1388,22 @@ async fn review_env_for_outcome(
     let inspection = json!({"version":1,"id":artifact_id,"repository_id":manifest.source.repository_id,"binding_generation":manifest.source.binding_generation,"generation":1,"state":"active","resource":"transfer","release_operation":null,"release_reason":null,"refs":[{"name":format!("refs/aq-git/transfers/{artifact_id}"),"oid":receipt.source.hex}]});
     let peer = tokio::spawn(async move {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-        for _ in 0..peer_count {
+        let mut inspections = 0;
+        while inspections < peer_count {
             let (socket, _) = listener.accept().await.unwrap();
             let mut reader = tokio::io::BufReader::new(socket);
             let mut line = String::new();
             reader.read_line(&mut line).await.unwrap();
             let request: serde_json::Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(request["operation"], "retention.inspect");
-            assert_eq!(request["params"]["handle_id"], artifact_id.to_string());
-            let reply = json!({"protocol_version":1,"request_id":request["request_id"],"ok":true,"result":inspection});
+            let result = if request["operation"] == "capabilities" {
+                json!({})
+            } else {
+                assert_eq!(request["operation"], "retention.inspect");
+                assert_eq!(request["params"]["handle_id"], artifact_id.to_string());
+                inspections += 1;
+                inspection.clone()
+            };
+            let reply = json!({"protocol_version":1,"request_id":request["request_id"],"ok":true,"result":result});
             let mut bytes = serde_json::to_vec(&reply).unwrap();
             bytes.push(b'\n');
             reader.get_mut().write_all(&bytes).await.unwrap();
@@ -1923,6 +2032,8 @@ pub(crate) mod auto_settlement56;
 mod operations;
 #[path = "profiled_results/pushed_ref.rs"]
 mod pushed_ref;
+#[path = "profiled_results/question_choices.rs"]
+mod question_choices;
 #[path = "profiled_results/question_inbox.rs"]
 mod question_inbox;
 #[path = "profiled_results/questions.rs"]

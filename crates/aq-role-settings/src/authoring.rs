@@ -16,10 +16,33 @@ pub const OUTCOME_BYTES: std::ops::RangeInclusive<u64> = 1..=4_194_304;
 /// [`AuthoringLimits::case_transitions`] of a build: the engine's budget for
 /// the cases of one playbook (`CASES_TRANSITION_BUDGET`).
 pub const CASE_TRANSITIONS: usize = 40_000;
+/// Description bytes already covered by the definition endpoint's base budget.
+pub const BASE_DESCRIPTION_BYTES: u64 = 131_072;
+
+fn default_inspection_artifact_bytes() -> u64 {
+    4_194_304
+}
+
+fn default_inspection_description_bytes() -> u64 {
+    262_144
+}
+
+fn default_owner_tests() -> u64 {
+    100
+}
+fn default_owner_test_bytes() -> u64 {
+    65_536
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthoringLimits {
+    /// Owner tests allowed per source.
+    #[serde(default = "default_owner_tests")]
+    pub owner_tests: u64,
+    /// Encoded bytes of one owner test, including its name and situation.
+    #[serde(default = "default_owner_test_bytes")]
+    pub owner_test_bytes: u64,
     /// How long an agent may work on one source, from submission.
     pub deadline_ms: u64,
     /// How many turns the agent's harness may take.
@@ -40,10 +63,18 @@ pub struct AuthoringLimits {
     /// How many times in a row authoring starts again by itself because the
     /// facts changed while the agent worked.
     pub facts_restarts: u32,
+    /// Largest verified retained artifact decoded for detailed step inspection.
+    #[serde(default = "default_inspection_artifact_bytes")]
+    pub inspection_artifact_bytes: u64,
+    /// Largest encoded source description returned by definition inspection.
+    #[serde(default = "default_inspection_description_bytes")]
+    pub inspection_description_bytes: u64,
 }
 impl Default for AuthoringLimits {
     fn default() -> Self {
         Self {
+            owner_tests: default_owner_tests(),
+            owner_test_bytes: default_owner_test_bytes(),
             deadline_ms: 1_800_000,
             max_turns: 200,
             outcome_bytes: 4_194_304,
@@ -52,6 +83,8 @@ impl Default for AuthoringLimits {
             check_deadline_ms: 600_000,
             keep_finished_runs: 50,
             facts_restarts: 3,
+            inspection_artifact_bytes: default_inspection_artifact_bytes(),
+            inspection_description_bytes: default_inspection_description_bytes(),
         }
     }
 }
@@ -59,6 +92,8 @@ impl AuthoringLimits {
     /// Every value in its range; the message names the first that is not.
     pub fn validate(&self) -> Result<(), String> {
         let fields = [
+            ("owner_tests", self.owner_tests, 1, 100_000),
+            ("owner_test_bytes", self.owner_test_bytes, 1, 4_194_304),
             (
                 "deadline_ms",
                 self.deadline_ms,
@@ -92,6 +127,18 @@ impl AuthoringLimits {
             ),
             ("keep_finished_runs", self.keep_finished_runs, 1, 1_000_000),
             ("facts_restarts", self.facts_restarts.into(), 0, 100),
+            (
+                "inspection_artifact_bytes",
+                self.inspection_artifact_bytes,
+                1,
+                16_777_216,
+            ),
+            (
+                "inspection_description_bytes",
+                self.inspection_description_bytes,
+                1,
+                4_194_304,
+            ),
         ];
         for (name, value, least, most) in fields {
             if !(least..=most).contains(&value) {

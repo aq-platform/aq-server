@@ -38,19 +38,35 @@ async fn register_definition(
 /// Owner mutation installs immutable startup configuration; no filesystem or
 /// provider I/O occurs here.
 pub(super) async fn register(state: &AppState) -> Result<()> {
-    let registry = loaded(state)?;
-    let digest = registry.digest().map_err(|_| AppError::Internal)?;
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     sqlx::query("SELECT pg_advisory_xact_lock(712009)")
         .execute(&mut *tx)
         .await
         .map_err(db)?;
-    let previous=sqlx::query("SELECT revision,config_revision,config_digest,credentials,private_fingerprints FROM intelligence_registry WHERE singleton=TRUE FOR UPDATE").fetch_optional(&mut *tx).await.map_err(db)?;
+    #[cfg(feature = "provider_records")]
+    crate::provider_records::refresh(state, &mut tx).await?;
+    let registry = loaded(state)?;
+    install(&mut tx, &registry).await?;
+    tx.commit().await.map_err(db)?;
+    Ok(())
+}
+/// Installs `registry` under the caller's advisory lock 712009.
+pub(super) async fn install(
+    tx: &mut Transaction<'_, Postgres>,
+    registry: &config::LoadedRegistry,
+) -> Result<()> {
+    let digest = registry.digest().map_err(|_| AppError::Internal)?;
+    let previous=sqlx::query("SELECT revision,config_revision,config_digest,credentials,private_fingerprints FROM intelligence_registry WHERE singleton=TRUE FOR UPDATE").fetch_optional(&mut **tx).await.map_err(db)?;
     let revision = if let Some(row) = previous {
-        if row.get::<String, _>("config_digest") == digest.as_str() {
+        let installed: &str = row.get("config_digest");
+        if installed == digest.as_str() {
             return Ok(());
         }
-        if registry.config.revision <= row.get::<i64, _>("config_revision") as u64 {
+        if registry.config.revision <= row.get::<i64, _>("config_revision") as u64
+            && !registry
+                .matches_legacy_digest(installed)
+                .map_err(|_| AppError::Internal)?
+        {
             return Err(conflict(
                 "intelligence configuration revision must increase; restart after rotating credentials",
             ));
@@ -72,10 +88,9 @@ pub(super) async fn register(state: &AppState) -> Result<()> {
     };
     for definition in registry.definitions() {
         let credential = definition.map_err(|_| AppError::Internal)?;
-        register_definition(&mut tx, credential).await?;
+        register_definition(tx, credential).await?;
     }
-    sqlx::query("INSERT INTO intelligence_registry(singleton,revision,config_revision,config_digest,credentials,private_fingerprints) VALUES(TRUE,$1,$2,$3,$4,$5) ON CONFLICT(singleton) DO UPDATE SET revision=excluded.revision,config_revision=excluded.config_revision,config_digest=excluded.config_digest,credentials=excluded.credentials,private_fingerprints=excluded.private_fingerprints").bind(revision as i64).bind(registry.config.revision as i64).bind(digest.as_str()).bind(serde_json::to_value(&registry.credentials).map_err(|_|AppError::Internal)?).bind(serde_json::to_value(&registry.fingerprints).map_err(|_|AppError::Internal)?).execute(&mut *tx).await.map_err(db)?;
-    tx.commit().await.map_err(db)?;
+    sqlx::query("INSERT INTO intelligence_registry(singleton,revision,config_revision,config_digest,credentials,private_fingerprints) VALUES(TRUE,$1,$2,$3,$4,$5) ON CONFLICT(singleton) DO UPDATE SET revision=excluded.revision,config_revision=excluded.config_revision,config_digest=excluded.config_digest,credentials=excluded.credentials,private_fingerprints=excluded.private_fingerprints").bind(revision as i64).bind(registry.config.revision as i64).bind(digest.as_str()).bind(serde_json::to_value(&registry.credentials).map_err(|_|AppError::Internal)?).bind(serde_json::to_value(&registry.fingerprints).map_err(|_|AppError::Internal)?).execute(&mut **tx).await.map_err(db)?;
     Ok(())
 }
 pub(super) async fn check_current(
@@ -104,11 +119,16 @@ async fn current(state: &AppState, tx: &mut Transaction<'_, Postgres>, lock: &st
         .await
         .map_err(db)?
         .ok_or_else(|| conflict("intelligence registry has not been installed"))?;
-    if row.get::<String, _>("config_digest")
-        != loaded(state)?
-            .digest()
+    // Records stored since this view was built (here or by another process)
+    // apply at this fence.
+    #[cfg(feature = "provider_records")]
+    crate::provider_records::refresh(state, tx).await?;
+    let registry = loaded(state)?;
+    let installed: &str = row.get("config_digest");
+    if registry.digest().map_err(|_| AppError::Internal)?.as_str() != installed
+        && !registry
+            .matches_legacy_digest(installed)
             .map_err(|_| AppError::Internal)?
-            .as_str()
     {
         return Err(conflict("daemon intelligence configuration is stale"));
     }

@@ -28,7 +28,12 @@ pub(crate) enum Observation {
         operation_id: Uuid,
         task_id: Option<Uuid>,
         reason: &'static str,
+        /// The refusal code behind a reason such as `composition_refused`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cause: Option<String>,
         observed_at_ms: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        assembly: Option<Box<aq_machine_control::offer_assembly::Observation>>,
     },
     Claim {
         attempt_id: Uuid,
@@ -60,13 +65,17 @@ impl Capture {
         operation_id: Uuid,
         task_id: Option<Uuid>,
         reason: &'static str,
+        cause: Option<String>,
         observed_at_ms: i64,
+        assembly: Option<Box<aq_machine_control::offer_assembly::Observation>>,
     ) {
         self.offer(Observation::Decision {
             operation_id,
             task_id,
             reason,
+            cause,
             observed_at_ms,
+            assembly,
         });
     }
 
@@ -131,7 +140,12 @@ async fn flush(pool: PgPool, mut receiver: mpsc::Receiver<Observation>, dropped:
     }
 }
 
-async fn write(pool: &PgPool, batch: &[Observation], losses: u64, now: i64) -> anyhow::Result<()> {
+pub(crate) async fn write(
+    pool: &PgPool,
+    batch: &[Observation],
+    losses: u64,
+    now: i64,
+) -> anyhow::Result<()> {
     let mut tx = pool.begin().await?;
     sqlx::query("SET LOCAL statement_timeout='750ms';")
         .execute(&mut *tx)
@@ -158,7 +172,7 @@ mod tests {
         let (capture, mut receiver) = Capture::channel(1);
         let operation = Uuid::new_v4();
         for _ in 0..2 {
-            capture.decision(operation, None, "zero_available_slots", 1);
+            capture.decision(operation, None, "zero_available_slots", None, 1, None);
         }
         assert_eq!(capture.dropped.load(Ordering::Relaxed), 1);
         assert!(matches!(
@@ -166,7 +180,7 @@ mod tests {
             Observation::Decision { operation_id, .. } if operation_id == operation
         ));
         drop(receiver);
-        capture.decision(operation, None, "unknown", 2);
+        capture.decision(operation, None, "unknown", None, 2, None);
         assert_eq!(capture.dropped.load(Ordering::Relaxed), 2);
     }
 
@@ -178,5 +192,39 @@ mod tests {
             receiver.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
         ));
+    }
+
+    #[test]
+    fn scheduling_decision_uses_the_same_bounded_assembly_snapshot_as_task_work() {
+        use aq_machine_control::offer_assembly::{claim_task, current};
+        use serde_json::{Value, json};
+        let [project, task, node, owner_poll, sibling_poll, git] =
+            std::array::from_fn(|_| Uuid::new_v4());
+        let claim = claim_task(project, task, node, 1, owner_poll).unwrap();
+        claim.stage("initial source read");
+        claim.waiting_for_git("repo.retain_ref", git);
+        let contention = claim_task(project, task, node, 2, sibling_poll)
+            .err()
+            .unwrap();
+        let (capture, mut receiver) = Capture::channel(1);
+        capture.decision(
+            sibling_poll,
+            Some(task),
+            "task_assembly_contention",
+            None,
+            1,
+            contention.observation,
+        );
+        let stored = json!(receiver.try_recv().unwrap());
+        let live = json!(current(project, task).unwrap());
+        assert_eq!(stored["task_id"], json!(task));
+        assert_eq!(stored["assembly"]["claim_id"], live["claim_id"]);
+        assert_eq!(stored["assembly"]["git_operation_id"], json!(git));
+        let schema: Value =
+            serde_json::from_str(include_str!("../../../protocol/human-graph/v1/schema.json"))
+                .unwrap();
+        let assembly = &schema["components"]["schemas"]["HumanWork"]["properties"]["readiness"]["properties"]
+            ["offer_assembly"];
+        assert!(aq_agent_api::check(&schema, assembly, &live));
     }
 }

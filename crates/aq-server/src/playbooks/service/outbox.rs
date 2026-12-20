@@ -1,6 +1,15 @@
 use super::*;
 
 impl Service {
+    pub(in crate::playbooks) fn sealed_outbox(row: &sqlx::postgres::PgRow) -> Sealed {
+        Sealed {
+            version: row.get::<i32, _>("sealed_version") as u32,
+            key_id: row.get("key_id"),
+            nonce: row.get("nonce"),
+            ciphertext: row.get("ciphertext"),
+        }
+    }
+
     pub async fn outbox(
         &self,
         owner: &RuntimeOwner,
@@ -34,13 +43,8 @@ impl Service {
         let (mut result, mut undecryptable) = (Vec::new(), None);
         for row in rows {
             let id: Uuid = row.get("event_id");
+            let sealed = Self::sealed_outbox(&row);
             let digest: String = row.get("event_digest");
-            let sealed = Sealed {
-                version: row.get::<i32, _>("sealed_version") as u32,
-                key_id: row.get("key_id"),
-                nonce: row.get("nonce"),
-                ciphertext: row.get("ciphertext"),
-            };
             let aad = self.aad("aq.playbooks.outbox", id, &digest)?;
             let producer: String = row.get("producer");
             let Ok(bytes) = self.keys.open(&aad, &sealed) else {
@@ -64,7 +68,7 @@ impl Service {
                         extension_capability(&producer)
                             .is_some_and(|name| command_plugin(&event.contract.name) == Some(name))
                     } else {
-                        aq_playbook_host::model::validate_event(event, self.registry()).is_ok()
+                        aq_playbook_host::validate_served_event(event, self.registry()).is_ok()
                     }
             });
             let Some(event) = event else {
@@ -73,7 +77,11 @@ impl Service {
                 sqlx::query("UPDATE playbook_outbox SET status='unknown',held_reason='invalid' WHERE namespace_id=$1 AND generation=$2 AND event_id=$3").bind(self.namespace.namespace_id).bind(self.namespace.generation).bind(id).execute(&mut *tx).await?;
                 continue;
             };
-            let accepted = row.get::<Option<Value>, _>("engine_receipt").is_some();
+            let accepted = row
+                .get::<Option<Value>, _>("engine_receipt")
+                .is_some_and(|receipt| {
+                    !cfg!(feature = "scoped_playbooks") || receipt.get("key").is_some()
+                });
             result.push((row.get("sequence"), id, event, accepted));
         }
         tx.commit().await?;
@@ -116,11 +124,13 @@ impl Service {
         }
         let old: Option<Value> = row.get("engine_receipt");
         if old.is_some_and(|v| {
-            v["key"] != stable["key"] || v["destinations"] != stable["destinations"]
+            (!cfg!(feature = "scoped_playbooks") || v.get("key").is_some()) && {
+                v["key"] != stable["key"] || v["destinations"] != stable["destinations"]
+            }
         }) {
             return Err(Error::Conflict);
         }
-        sqlx::query("UPDATE playbook_outbox SET status='engine_accepted',engine_receipt=COALESCE(engine_receipt,$4),fanout_complete=fanout_complete OR $5 WHERE namespace_id=$1 AND generation=$2 AND event_id=$3 AND producer=$6").bind(self.namespace.namespace_id).bind(self.namespace.generation).bind(id).bind(stable).bind(fanout_complete).bind(&producer).execute(&mut *tx).await?;
+        sqlx::query("UPDATE playbook_outbox SET status='engine_accepted',engine_receipt=COALESCE(engine_receipt,'{}'::jsonb) || $4::jsonb,fanout_complete=fanout_complete OR $5 WHERE namespace_id=$1 AND generation=$2 AND event_id=$3 AND producer=$6").bind(self.namespace.namespace_id).bind(self.namespace.generation).bind(id).bind(stable).bind(fanout_complete).bind(&producer).execute(&mut *tx).await?;
         if producer == crate::playbooks::review_domain::GRAPH_PRODUCER {
             // The engine has durably accepted this exact event key; only now is
             // the graph outbox row delivered. The owner route keeps the row.

@@ -74,18 +74,23 @@ fn criteria(context: &Value, task: Uuid) -> Result<Vec<Criterion>, AppError> {
         .as_array()
         .and_then(|a| a.iter().find(|n| n["id"] == task.to_string()))
         .ok_or_else(|| refused("root task missing from context"))?;
+    task_criteria(root).map_err(refused)
+}
+/// The pinned acceptance criteria of a Graph task node: its acceptance
+/// criteria text (or its body when that is blank) in chunks of at most
+/// 8192 bytes. A later revision of the task yields the criteria an explicit
+/// re-pin judges, with the same identities the attempt was pinned with.
+pub(crate) fn task_criteria(root: &Value) -> Result<Vec<Criterion>, &'static str> {
     let acceptance = root["acceptance_criteria"]
         .as_str()
-        .ok_or_else(|| refused("task acceptance criteria missing"))?;
+        .ok_or("task acceptance criteria missing")?;
     let body = if acceptance.trim().is_empty() {
-        root["body"]
-            .as_str()
-            .ok_or_else(|| refused("task body missing"))?
+        root["body"].as_str().ok_or("task body missing")?
     } else {
         acceptance
     };
     if body.trim().is_empty() || body.len() > 16384 {
-        return Err(refused("task criterion blank or oversized"));
+        return Err("task criterion blank or oversized");
     }
     let mut result = Vec::new();
     let mut rest = body;
@@ -96,7 +101,7 @@ fn criteria(context: &Value, task: Uuid) -> Result<Vec<Criterion>, AppError> {
         }
         result.push(Criterion {
             id: aq_admission::Label::new(format!("authorized-task-text-{}", result.len() + 1))
-                .map_err(|_| refused("criterion label"))?,
+                .map_err(|_| "criterion label")?,
             text: rest[..end].into(),
         });
         rest = &rest[end..];
@@ -185,7 +190,8 @@ pub struct Assembly<'a> {
     pub generation: u64,
     pub enrolled: bool,
     pub supports_git_author: bool,
-    pub workspace: &'a crate::task_workspace_resume::Scope,
+    pub workspace: crate::task_workspace_resume::Scope,
+    pub git: Option<aq_delivery::git_grant::GitGrant>,
 }
 /// Re-derives the frozen confinement mode from the selection's placement facts
 /// and the role's execution profile.
@@ -202,6 +208,81 @@ fn confinement_mode(
     aq_selection::admit_confinement(decision.inputs.placement.as_ref(), &confinement, harness)
         .map_err(|_| refused("selected confinement admission"))
 }
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn checkout(
+    state: &AppState,
+    compiled: &Compiled,
+    source: &Observation,
+    task: &TaskRevision,
+    context: &serde_json::Value,
+    workspace: &crate::task_workspace_resume::Scope,
+    generation: u64,
+    enrolled: bool,
+) -> Result<
+    (
+        crate::task_workspace_resume::Scope,
+        Option<aq_delivery::git_grant::GitGrant>,
+    ),
+    AppError,
+> {
+    let mut workspace = workspace.clone();
+    // The persisted grant and the review requirement are published together.
+    let mut git = if enrolled {
+        #[cfg(feature = "research_loops")]
+        if let Some(base_task) = aq_research::base::Origin::from_observation(&source.bytes)
+            .and_then(|base| base.pushed_from)
+        {
+            let retention = state
+                .source_retention
+                .as_ref()
+                .ok_or_else(|| refused("source retention unavailable"))?;
+            let current = aq_delivery::git_grant::base_task_ref_matches(
+                &retention.config.git_socket,
+                &source.admission,
+                base_task,
+            )
+            .await;
+            if !matches!(current, Ok(true)) {
+                return Err(refused("research base task ref unavailable or moved"));
+            }
+        }
+        Some(super::super::git_grant::offer(state, source, task.task_id).await?)
+    } else {
+        None
+    };
+    let project = &compiled.frozen.project.binding;
+    let returned = if let Some(grant) = &mut git {
+        let main_ref = project
+            .publication
+            .as_ref()
+            .map_or("refs/heads/main", |p| p.target.as_str());
+        super::super::git_grant::workspaces::extensions::prepare_return(
+            state, source, main_ref, grant,
+        )
+        .await?
+    } else {
+        None
+    };
+    let sources: Vec<super::super::git_grant::workspaces::Source> =
+        serde_json::from_value(workspace.evidence["sources"].clone())
+            .map_err(|_| refused("workspace source identities"))?;
+    workspace.extensions = super::super::git_grant::workspaces::extensions::discover(
+        state,
+        source,
+        git.as_ref(),
+        &sources,
+        generation as i64,
+        task.task_id,
+        context,
+    )
+    .await?;
+    workspace.extensions.returned = returned;
+    if workspace.extensions.has_resources() {
+        workspace.requires_workspace = true;
+    }
+    Ok((workspace, git))
+}
+
 pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
     let Assembly {
         stage,
@@ -218,7 +299,8 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         generation,
         enrolled,
         supports_git_author,
-        workspace,
+        mut workspace,
+        git,
     } = input;
     let selected: &ResolvedSelection = decision
         .outcome
@@ -251,6 +333,9 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         .iter()
         .position(|p| p.launch.digest == selected.choice.launch_digest)
         .ok_or_else(|| refused("selected launch missing from prepared set"))?;
+    // 0 in the profile is omitted from the manifest: until the grant deadline.
+    let worker_absence_ms =
+        Some(compiled.launch()?.execution.limits.worker_absence_ms).filter(|ms| *ms != 0);
     let prepared = compiled.prepared.swap_remove(index);
     let policy = prepared.policy.clone();
     #[cfg_attr(feature = "project_environments", allow(unused_variables))]
@@ -285,8 +370,10 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         harness.qualification.clone(),
         selected.choice.adapter.clone(),
         selected.choice.environment.clone(),
-        selected.choice.credential_profile.clone(),
     ];
+    if !selected.choice.is_local_ollama() {
+        needed.push(selected.choice.credential_profile.clone());
+    }
     let project = &compiled.frozen.project.binding;
     let validation = ArtifactRef {
         id: Text::new(&project.policy.identity).map_err(|_| refused("project policy id"))?,
@@ -295,6 +382,7 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         digest: serde_json::from_value(json!(project.policy.digest))
             .map_err(|_| refused("project policy digest"))?,
     };
+    let validation_only = !needed.contains(&validation);
     needed.push(validation.clone());
     let mut unique = Vec::new();
     let mut keys = BTreeSet::new();
@@ -316,21 +404,74 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         &source_operation,
         &canonical(&(decision.decision_id, node, generation))?,
     );
-    // The persisted grant and the review requirement are published together.
-    let git = if enrolled {
-        Some(super::super::git_grant::offer(state, &source, task.task_id, attempt_id).await?)
-    } else {
-        None
+    let ready_node = ready
+        .items
+        .iter()
+        .find(|r| &r.revision == task)
+        .map(|r| &r.node)
+        .ok_or_else(|| refused("ready task metadata missing"))?;
+    let optional_history = workspace.history.optional_history;
+    workspace.history = match super::super::git_grant::history::offer(
+        state,
+        &source,
+        ready_node,
+        &compiled.effective,
+        workspace.read_only_git && git.is_some(),
+    )
+    .await
+    {
+        Ok(history) => history,
+        Err(tool) => {
+            let reason = aq_role_settings::refusals::OfferRefusal::RouteToolUnavailable { tool };
+            return Err(crate::role_settings::offer_refused(
+                state,
+                task.task_id,
+                source.admission.project_id,
+                &reason,
+            )
+            .await);
+        }
     };
+    workspace.history.optional_history = optional_history;
     #[cfg(feature = "project_environments")]
     let catalog = super::super::definitions::catalog(state, &state.store.pool).await?;
     #[cfg(feature = "project_environments")]
-    let body = |r: &ArtifactRef| catalog.definition(r);
+    let generated = super::super::definitions::with_generated(state, &[]);
+    #[cfg(feature = "project_environments")]
+    let body = |r: &ArtifactRef| {
+        let mut bodies = generated.iter();
+        (catalog.definition(r)).or_else(|| bodies.find(|d| d.artifact() == r).map(|d| d.body()))
+    };
+    #[cfg(not(feature = "project_environments"))]
+    let all = super::super::definitions::with_generated(state, &configuration.definition_bodies);
     #[cfg(not(feature = "project_environments"))]
     let body = |r: &ArtifactRef| {
-        let mut bodies = configuration.definition_bodies.iter();
+        let mut bodies = all.iter();
         bodies.find(|d| d.artifact() == r).map(|d| d.body())
     };
+    // Dashboard v1 pins its validation policy to the exact public ceilings.
+    // Resolve it only for the current delivery enrollment, never for any
+    // other required artifact or for non-delivery settlement.
+    let dashboard = if enrolled
+        && validation_only
+        && body(&validation).is_none()
+        && let Some(bytes) = aq_delivery::repository_onboarding::projects::validation_body(
+            project.project_id,
+            project.repository_id,
+            &validation,
+            &project.ceilings,
+        )
+        && aq_delivery::project_execution::enrolled(&state.store.pool, Some(project.project_id))
+            .await
+            .map_err(crate::error::db)?
+            .contains(&project.project_id)
+    {
+        Some(bytes)
+    } else {
+        None
+    };
+    let body =
+        |r: &ArtifactRef| body(r).or_else(|| dashboard.as_deref().filter(|_| *r == validation));
     let review = if enrolled {
         aq_admission::outcome::ReviewRequirement::PolicyActor
     } else {
@@ -395,12 +536,11 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
     modules.push(policy_ref);
     // The accounting catalog entry of the selection, when there is one: the
     // worker derives its observation source identity from it.
-    let accounting = (state.config.intelligence.as_ref()).map(|r| &r.config.accounting);
-    if let Some(entry) =
-        accounting.and_then(|a| a.source(&selected.choice.provider, &selected.choice.harness))
+    if let Some((module, bytes)) =
+        crate::observations::catalog::effective_offer_module(state, &selected.choice)
+            .await
+            .map_err(|_| refused("accounting observation source module"))?
     {
-        let (module, bytes) = aq_admission::observation_source::module(&entry.reference)
-            .map_err(|_| refused("accounting observation source module"))?;
         let (kind, owner) = (ArtifactKind::Definition, OwnerKind::Composition);
         on_heap(|| {
             let artifact_body = ArtifactBody::new(kind, module.clone(), &bytes);
@@ -408,6 +548,15 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         })
         .await?;
         modules.push(module);
+    } else {
+        // Visible in platform.diagnostics: the session will report
+        // no_observation_source, and the worker only logs this at info.
+        tracing::warn!(
+            %attempt_id,
+            provider = %selected.choice.provider,
+            harness = %selected.choice.harness,
+            "launch carries no observation source: the accounting catalog has no [[intelligence.accounting.sources]] entry for this provider and harness, so the session's observations are refused and stall detection cannot see its progress"
+        );
     }
     let model = aq_profiles::ResolvedGraphModel {
         provider: selected.choice.provider.clone(),
@@ -513,6 +662,22 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         attempt_generation: generation,
         session: session.clone(),
     };
+    let required_checks = if let Some(plan) = &compiled.integration {
+        let validator = aq_delivery::local_integration::required_check().validator;
+        set.retain(
+            state,
+            OwnerKind::Composition,
+            ArtifactBody::new(
+                ArtifactKind::Definition,
+                validator,
+                aq_delivery::local_integration::VALIDATOR,
+            ),
+        )
+        .await?;
+        plan.checks()
+    } else {
+        vec![]
+    };
     let outcome = ExpectedOutcomeDefinition {
         schema_version: 1,
         kind: OutcomeKind::SourceChangeReviewed,
@@ -531,7 +696,7 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         acceptance_criteria: criteria(&compiled.projection.context, task.task_id)?,
         validation_policy: validation,
         review,
-        required_checks: vec![],
+        required_checks,
     };
     outcome
         .validate()
@@ -597,6 +762,27 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         .collect::<Result<Vec<_>, _>>()?;
     let mode = confinement_mode(&compiled, &decision, harness)?;
     let required_caps = capabilities(mode)?;
+    if workspace.extensions.has_resources() {
+        workspace.extensions.require(&harness.capabilities)?;
+        let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
+        let registered =
+            super::super::registration::admitted_runtime_locked(&mut tx, node.0, runtime.boot_id)
+                .await?;
+        workspace
+            .extensions
+            .require(&registered.request.capabilities)?;
+        let qualified = configuration
+            .qualified_runtimes
+            .iter()
+            .find(|q| q.runtime == runtime.runtime && q.qualification == runtime.qualification)
+            .ok_or_else(|| refused("runtime qualification"))?;
+        workspace.extensions.require(&qualified.capabilities)?;
+        tx.commit().await.map_err(crate::error::db)?;
+        let bytes = workspace.extensions.verify_objects(state).await?;
+        if workspace.extensions.manifests().next().is_some() {
+            workspace.extensions.source_bytes = Some(bytes);
+        }
+    }
     let spending_budget = project
         .ceilings
         .cost_limit_microunits
@@ -653,11 +839,7 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
             environment: selected.choice.environment.clone(),
             required_capabilities: required_caps[2..].to_vec(),
         },
-        credentials: vec![wire::SecretRef {
-            credential_profile: selected.choice.credential_profile.clone(),
-            purpose: Text::new("model-authentication")
-                .map_err(|_| refused("credential purpose text"))?,
-        }],
+        credentials: selected.choice.manifest_credentials(),
         permissions: wire::PermissionPlan {
             requested,
             effective: effective.clone(),
@@ -671,6 +853,7 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
             process_limit: selected.choice.resources.process_limit,
             wall_time_ms: selected.choice.resources.wall_time_ms,
             stop_grace_ms: 5000.min(selected.choice.resources.wall_time_ms),
+            worker_absence_ms,
         },
         terminal: wire::TerminalPolicy {
             host: wire::TerminalHost::Tmux,
@@ -700,10 +883,19 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         required_capabilities: required_caps,
     };
     let time = now(state)?;
+    if !super::super::source::binding_current_at(&decision.project, time) {
+        return Err(AppError::SourceObservation(
+            aq_role_settings::refusals::SourceFailure::BindingExpired,
+        ));
+    }
+    let windows = compiled.snapshot.selection_defaults();
+    let (offer_window_ms, preparation_window_ms) =
+        (windows.offer_window_ms, windows.preparation_window_ms);
     let deadline = [
-        time.checked_add(30000)
+        time.checked_add(offer_window_ms)
             .ok_or_else(|| refused("offer deadline overflow"))?,
         source.admission.expires_at_ms,
+        decision.project.binding_observation.expires_at_ms,
         selected.expires_at_ms,
         ready.stamp.expires_at_ms,
         context.stamp.expires_at_ms,
@@ -718,7 +910,7 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
             offer: offer.clone(),
             clock: DeliveryClock::new(time, deadline)
                 .map_err(|_| refused("offer delivery clock"))?,
-            reservation_ttl_ms: 120000,
+            reservation_ttl_ms: preparation_window_ms,
             required_features: vec![
                 Feature::ArtifactTransferV1,
                 Feature::ServerMaterialV1,
@@ -793,7 +985,7 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         decision,
         deadline,
         supports_git_author,
-        workspace: workspace.clone(),
+        workspace,
         git,
     })
 }

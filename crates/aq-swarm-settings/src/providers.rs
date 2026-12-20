@@ -53,7 +53,7 @@ pub async fn codex_login_max_age_days(
         .fetch_one(conn)
         .await
 }
-fn snapshot(
+pub(crate) fn snapshot(
     revision: i64,
     stored: Option<Vec<String>>,
     max_age: Option<i32>,
@@ -102,10 +102,25 @@ pub async fn save(
     request: SaveRequest,
     available: &[Provider],
 ) -> Result<Value> {
-    let expected = request.expected_revision()?;
-    let digest = aq_profiles::digest(&serde_json::to_value(&request).map_err(|_| Error::Internal)?)
-        .map_err(|_| Error::Internal)?;
     let mut tx = pool.begin().await?;
+    let response = save_in(&mut tx, actor, &request, available).await?;
+    tx.commit().await?;
+    Ok(response)
+}
+/// The provider save inside the caller's transaction, which commits it.
+pub(crate) async fn save_in(
+    tx: &mut PgConnection,
+    actor: Uuid,
+    request: &SaveRequest,
+    available: &[Provider],
+) -> Result<Value> {
+    #[cfg(feature = "provider_records")]
+    sqlx::query("SELECT pg_advisory_xact_lock(712009)")
+        .execute(&mut *tx)
+        .await?;
+    let expected = request.expected_revision()?;
+    let digest = aq_profiles::digest(&serde_json::to_value(request).map_err(|_| Error::Internal)?)
+        .map_err(|_| Error::Internal)?;
     sqlx::query("SET LOCAL lock_timeout='1s'")
         .execute(&mut *tx)
         .await?;
@@ -113,7 +128,7 @@ pub async fn save(
         .execute(&mut *tx)
         .await?;
     // Same order as admission: swarm, then provider membership. Running agents are untouched.
-    crate::lock(&mut tx).await?;
+    crate::lock(&mut *tx).await?;
     let row =
         sqlx::query("SELECT revision,providers,codex_login_max_age_days FROM provider_settings WHERE singleton FOR UPDATE")
             .fetch_one(&mut *tx)
@@ -126,7 +141,28 @@ pub async fn save(
         return Ok(receipt.get("response"));
     }
     let (revision, max_age, response) = request.apply(&row, expected, available)?;
-    check_receipt_capacity(&mut tx, &response).await?;
+    check_receipt_capacity(&mut *tx, &response).await?;
+    #[cfg(feature = "provider_records")]
+    if sqlx::query_scalar::<_, bool>("SELECT to_regclass('provider_records') IS NOT NULL")
+        .fetch_one(&mut *tx)
+        .await?
+    {
+        // Including a provider enables its accounts; an unchanged membership
+        // must preserve individual removals (including an age-limit-only save).
+        let previous = row.get::<Option<Value>, _>("providers").unwrap_or_else(|| {
+            snapshot(
+                row.get("revision"),
+                None,
+                row.get("codex_login_max_age_days"),
+                available,
+            )["providers"]
+                .clone()
+        });
+        let previous: Vec<String> =
+            serde_json::from_value(previous).map_err(|_| Error::Internal)?;
+        sqlx::query("UPDATE provider_records SET enabled=(provider=ANY($1)),updated_at_ms=GREATEST(updated_at_ms,(extract(epoch FROM clock_timestamp())*1000)::bigint) WHERE (enabled AND NOT(provider=ANY($1))) OR (provider=ANY($1) AND NOT(provider=ANY($2)))")
+            .bind(&request.providers).bind(&previous).execute(&mut *tx).await?;
+    }
     sqlx::query("UPDATE provider_settings SET revision=$1,providers=$2,codex_login_max_age_days=$3 WHERE singleton")
         .bind(revision)
         .bind(json!(request.providers))
@@ -135,11 +171,10 @@ pub async fn save(
         .await?;
     sqlx::query("INSERT INTO provider_settings_operations(actor_id,operation_id,payload_digest,response) VALUES($1,$2,$3,$4)")
         .bind(actor).bind(request.operation_id).bind(digest).bind(&response).execute(&mut *tx).await?;
-    tx.commit().await?;
     Ok(response)
 }
 impl SaveRequest {
-    fn expected_revision(&self) -> Result<i64> {
+    pub(crate) fn expected_revision(&self) -> Result<i64> {
         let expected = self
             .expected_revision
             .parse::<i64>()

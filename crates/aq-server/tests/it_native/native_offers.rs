@@ -4,7 +4,7 @@ use aq_admission::{
     Digest,
     control::{ControlReply, decode_reply},
 };
-use common::native_offer::{poll, poll_offered, setup};
+use common::native_offer::{assembled, poll, poll_offered, setup};
 use http_body_util::BodyExt;
 use serde_json::Value;
 use std::sync::atomic::Ordering;
@@ -21,18 +21,32 @@ mod git_author;
 mod git_grant;
 #[path = "native_offers/handoff.rs"]
 mod handoff;
+#[path = "native_offers/hibernation.rs"]
+mod hibernation;
 #[path = "native_offers/history_caps.rs"]
 mod history_caps;
 #[path = "native_offers/holds.rs"]
 mod holds;
+// Self-repair WS3: holds that end by themselves, and task.pause.
+#[path = "native_offers/launch_health.rs"]
+mod launch_health;
 #[path = "native_offers/launches.rs"]
 mod launches;
 #[path = "native_offers/lost.rs"]
 mod lost;
 #[path = "native_offers/placement.rs"]
 mod placement;
+#[cfg(feature = "research_loops")]
+#[path = "native_offers/project_execution.rs"]
+mod project_execution;
+#[path = "native_offers/readoption.rs"]
+mod readoption;
 #[path = "native_offers/routed.rs"]
 mod routed;
+#[path = "native_offers/self_clearing.rs"]
+mod self_clearing;
+#[path = "native_offers/source_export_pressure.rs"]
+mod source_export_pressure;
 #[path = "native_offers/truncated_context.rs"]
 mod truncated_context;
 
@@ -350,6 +364,53 @@ async fn stopped_machine_gets_no_new_offer_but_keeps_cancellations() {
     let (status, body) = poll_offered(&c).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(offers(body), 1);
+}
+
+/// Task 9d2a04a6: a worker that holds no machine key but reports the key of a
+/// draining machine gets no new offer until the machine runs again.
+#[tokio::test]
+async fn keyless_worker_on_a_draining_machine_gets_no_new_offer() {
+    let c = setup().await;
+    let pool = &c.env.env.pool;
+    let who: Uuid = sqlx::query_scalar("SELECT id FROM users LIMIT 1")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO node_machine_reports(node_id,report,received_at_ms) VALUES($1,$2,1) \
+         ON CONFLICT(node_id) DO UPDATE SET report=EXCLUDED.report",
+    )
+    .bind(c.env.env.node)
+    .bind(serde_json::json!({"machine": {"key": "desk"}}))
+    .execute(pool)
+    .await
+    .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    let change = |expected_generation| aq_machine_control::OwnerChange {
+        expected_generation,
+        actor: who,
+        operation_id: Uuid::new_v4(),
+        now: chrono::Utc::now(),
+    };
+    let draining = aq_machine_control::DesiredState::Draining;
+    aq_machine_control::set_desired(&mut conn, "desk", draining, change(1))
+        .await
+        .unwrap();
+    let (status, body) = poll(&c).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(poll_offers(&body).is_empty(), "{body}");
+    let attempts: i64 = sqlx::query_scalar("SELECT count(*) FROM execution_attempts")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(attempts, 0);
+    let running = aq_machine_control::DesiredState::Running;
+    aq_machine_control::set_desired(&mut conn, "desk", running, change(2))
+        .await
+        .unwrap();
+    let (status, body) = poll_offered(&c).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(poll_offers(&body).len(), 1, "{body}");
 }
 
 fn poll_offers(body: &Value) -> Vec<aq_admission::startup::NativeOffer> {
@@ -721,6 +782,7 @@ async fn swarm_zero_limit_waits_without_claiming_task_then_same_ready_task_is_ad
         .unwrap();
     for _ in 0..2 {
         let (status, body) = poll(&c).await;
+        assembled(&c).await;
         assert_eq!(
             status, 200,
             "capacity is an ordinary retryable poll: {body}"

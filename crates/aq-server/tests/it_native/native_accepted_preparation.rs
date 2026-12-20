@@ -295,6 +295,8 @@ async fn mixed_candidate_schema_is_corruption_not_older_profile() {
         sqlx::query("ALTER TABLE profiled_phase_execution_grants DROP CONSTRAINT profiled_phase_execution_grants_attempt_id_fkey")
             .execute(&c.env.env.pool).await.unwrap();
     }
+    sqlx::query("ALTER TABLE profiled_phase_prepare_failures DROP CONSTRAINT profiled_phase_prepare_failures_attempt_id_fkey")
+        .execute(&c.env.env.pool).await.unwrap();
     sqlx::query("DROP TABLE profiled_v2_accepts")
         .execute(&c.env.env.pool)
         .await
@@ -981,6 +983,8 @@ async fn current30_missing_both_phase_tables_cannot_undercharge_legacy_admission
         sqlx::query("ALTER TABLE profiled_phase_execution_grants DROP CONSTRAINT profiled_phase_execution_grants_attempt_id_fkey")
             .execute(&c.env.env.pool).await.unwrap();
     }
+    sqlx::query("ALTER TABLE profiled_phase_prepare_failures DROP CONSTRAINT profiled_phase_prepare_failures_attempt_id_fkey")
+        .execute(&c.env.env.pool).await.unwrap();
     sqlx::query("DROP TABLE profiled_v2_accepts")
         .execute(&c.env.env.pool)
         .await

@@ -2,6 +2,7 @@
 //! clears a held task, releases source/effects, or changes the graph.
 use super::artifacts;
 mod origin;
+mod retained_source;
 use crate::{
     AppState,
     error::AppError,
@@ -14,6 +15,7 @@ use aq_admission::{
     transport::ResultReport,
 };
 use aq_profiled_state::result_reads::Stored;
+pub(super) use retained_source::repair;
 use sqlx::Row;
 use uuid::Uuid;
 fn conflict() -> AppError {
@@ -85,10 +87,34 @@ pub async fn record(
         }
         return Ok(receipt);
     }
+    // A launch failure goes to no settlement or delivery: its replacement facts
+    // free the task now (the rework sweep repeats this if it is deferred).
+    let mut conn = pool.acquire().await.map_err(db)?;
+    let launch_failed =
+        aq_machine_control::launch_failure::report_failed(&mut conn, report.report_id);
+    let launch_failed = launch_failed.await.map_err(db)?;
+    drop(conn);
+    if launch_failed {
+        let reason = serde_json::json!(report.stop.reason);
+        let reason = reason.as_str().unwrap_or("stopped");
+        let error = format!("{reason}: {}", report.conclusion.as_str());
+        super::launch_health::failed(state, attempt, &error).await;
+    } else {
+        super::launch_health::succeeded(state, attempt).await;
+    }
+    if launch_failed
+        && let Err(error) =
+            super::settlement::record_replacement_facts(state, report.report_id).await
+    {
+        tracing::warn!(report_id = %report.report_id, ?error, "launch failure facts deferred");
+    }
     if enrolled {
         if let Err(error) = super::settlement::record_facts(state, report.report_id).await {
             tracing::warn!(report_id = %report.report_id, ?error, "result facts deferred");
         }
+        return Ok(receipt);
+    }
+    if launch_failed {
         return Ok(receipt);
     }
     match super::settlement::settle_after_record(state, report.report_id).await {
@@ -129,9 +155,62 @@ pub async fn record_pushed(
     report: &ResultReport,
     headers: &axum::http::HeaderMap,
 ) -> Result<Receipt, AppError> {
+    super::git_grant::workspaces::extensions::checkpoint::require_complete(
+        state, node, report, headers,
+    )
+    .await?;
     super::git_grant::confirm(state, node.id(), report, headers).await?;
+    pin_candidate(state, report, headers).await?;
     record(state, node, report).await
 }
+/// Git submodules M9b: before a successful result of a parent whose plan
+/// sealed a pin transition is recorded, create (or replay) the trusted
+/// aq-git candidate from its transport source: the confirmed pushed head,
+/// the retained source, or the parent commit itself when nothing changed.
+/// The result is then recorded with the candidate as its delivery head.
+async fn pin_candidate(
+    state: &AppState,
+    report: &ResultReport,
+    headers: &axum::http::HeaderMap,
+) -> Result<(), AppError> {
+    use aq_delivery::git_grant::Pushed;
+    if !matches!(
+        report.outcome,
+        aq_admission::transport::ProcessOutcome::Success
+    ) {
+        return Ok(());
+    }
+    use super::git_grant::workspaces::submodules::pin_update::candidate::{Source, prepare};
+    // `None`: the worker changed nothing; `Some(None)`: a named source is not retained.
+    let head: Option<Option<String>> = match Pushed::from_headers(headers) {
+        Ok(Some(Pushed::At(at))) => Some(Some(at.head)),
+        Ok(Some(Pushed::Conflict)) => return Ok(()),
+        Ok(None) if !report.source_receipt_ids.is_empty() => Some(
+            sqlx::query_scalar(
+                "SELECT receipt#>>'{source,hex}' FROM source_transfers
+                 WHERE import_operation_id=ANY($1) AND attempt_id=$2 AND state='retained'
+                 ORDER BY array_position($1,import_operation_id) LIMIT 1",
+            )
+            .bind(&report.source_receipt_ids)
+            .bind(report.binding.attempt_id)
+            .fetch_optional(&state.store.pool)
+            .await
+            .map_err(db)?
+            .flatten(),
+        ),
+        Ok(None) => None,
+        Err(_) => return Err(AppError::BadRequest("invalid pushed ref headers".into())),
+    };
+    let source = match &head {
+        Some(Some(head)) => Source::Head(head),
+        Some(None) => Source::Unretained,
+        None => Source::Unchanged,
+    };
+    prepare(state, report.binding.attempt_id, report.report_id, source)
+        .await
+        .map(|_| ())
+}
+use super::git_grant::workspaces::submodules::pin_update::candidate::bind_locked as pin_bind_locked;
 async fn record_only(
     state: &AppState,
     node: &AuthenticatedNode,
@@ -157,6 +236,8 @@ async fn record_only(
         .execute(&mut *tx)
         .await
         .map_err(db)?;
+    crate::milestones::fence(&mut tx, binding.attempt_id).await?;
+    crate::result_media::presentation::lock_budgets(&mut tx, binding.attempt_id).await?;
     crate::worker_api::lock_current_node(&mut tx, node).await?;
     let view =
         authority::load_locked(state, &mut tx, &binding.session, Policy::IdentityOnly).await?;
@@ -202,6 +283,10 @@ async fn record_only(
         .await?;
         let checkpoint =
             crate::task_workspace_resume::checkpoint_required(&mut tx, binding.attempt_id).await?;
+        if !checkpoint {
+            retained_source::bind_locked(&mut tx, report, &spec).await?;
+            pin_bind_locked(&mut tx, state, report.report_id).await?;
+        }
         tx.commit().await.map_err(db)?;
         return Ok((receipt, checkpoint));
     }
@@ -215,6 +300,23 @@ async fn record_only(
     if retry_chosen || report.supersedes != head {
         return Err(conflict());
     }
+    if !report.source_receipt_ids.is_empty() {
+        let missing: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM unnest($1::uuid[]) id
+             WHERE NOT EXISTS(SELECT 1 FROM source_transfers
+                 WHERE import_operation_id=id AND attempt_id=$2 AND node_id=$3)",
+        )
+        .bind(&report.source_receipt_ids)
+        .bind(binding.attempt_id)
+        .bind(node_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        if !missing.is_empty() {
+            tracing::warn!(report_id = %report.report_id, attempt_id = %binding.attempt_id,
+                source_receipt_ids = ?missing, "result names unknown source import operations");
+        }
+    }
     require_report_capacity_locked(&mut tx, binding.attempt_id, bytes.len()).await?;
     let now = u64::try_from((state.clock)().timestamp_millis()).map_err(|_| conflict())?;
     let receipt = Receipt {
@@ -223,7 +325,7 @@ async fn record_only(
         report_id: report.report_id,
         binding: binding.clone(),
         report_digest: digest.clone(),
-        expected_outcome: spec.outcome_artifact,
+        expected_outcome: spec.outcome_artifact.clone(),
         stopped_receipt: stopped.artifact().map_err(|_| AppError::Internal)?,
         recorded_at_ms: now,
         disposition: Disposition::Recorded,
@@ -252,6 +354,8 @@ async fn record_only(
             .bind(&origin_pin.stopped_ack_bytes);
     }
     insert.execute(&mut *tx).await.map_err(db)?;
+    crate::result_media::presentation::attach(state, &mut tx, report.report_id, binding.attempt_id)
+        .await?;
     sqlx::query("SELECT pin_result_feedback_revision($1)")
         .bind(report.report_id)
         .execute(&mut *tx)
@@ -270,6 +374,10 @@ async fn record_only(
     let checkpoint = !view.revoked
         && view.cancellation_id.is_none()
         && super::settlement::settle_workspace_checkpoint_locked(&mut tx, &receipt).await?;
+    if !checkpoint {
+        retained_source::bind_locked(&mut tx, report, &spec).await?;
+        pin_bind_locked(&mut tx, state, report.report_id).await?;
+    }
     tx.commit().await.map_err(db)?;
     Ok((receipt, checkpoint))
 }
@@ -378,6 +486,9 @@ pub struct RecordedResult {
     pub outcome_descriptor: aq_admission::RetainedArtifact,
     pub head_report_id: Uuid,
     pub is_current_report_head: bool,
+    /// Stopped before the agent's first turn and left nothing
+    /// ([`aq_machine_control::launch_failure`]): closed like a non-start.
+    pub launch_failed: bool,
 }
 /// Historical read under common node/attempt locks. No current machine
 /// credential, launch allowlist or fresh node incarnation is required. The
@@ -449,7 +560,11 @@ pub async fn load_locked(
     let head = aq_profiled_state::result_reads::head_report(tx, binding.attempt_id);
     let head_report_id = head.await.map_err(db)?.ok_or(AppError::Internal)?;
     let receipt_artifact = receipt.artifact(&report).map_err(|_| AppError::Internal)?;
+    let launch_failed = aq_machine_control::launch_failure::report_failed(tx, report.report_id)
+        .await
+        .map_err(db)?;
     Ok(RecordedResult {
+        launch_failed,
         origin: result_origin,
         is_current_report_head: head_report_id == report.report_id,
         head_report_id,

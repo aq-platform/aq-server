@@ -1,7 +1,41 @@
 # Needs-you attention list and dismissal
 
-Implemented server contract for task 602c3994, based on the proposed dashboard
-contract at aq-dashboard commit 11349ba. Dashboard controls are a separate task.
+Owners can clear an open question's reminder from Overview without answering
+it. The question stays open in Decisions and still counts toward its badge.
+Use the displayed `question:<decision_id>:<project_id>` and revision. A missing,
+answered or changed question returns 409 `attention_revision_changed`.
+
+## Dismiss a supervisor question in Decisions
+
+An owner with `questions.dismiss@1` can hide a pending supervisor question
+from their open inbox and Overview together. Use the same POST below with
+`supervisor_question:<decision_id>:<project_id>` as the encoded ID and the
+question's decimal `decision_revision` as `expected_revision`. Both UUIDs
+must use their canonical lower-case hyphenated form. Browser requests send
+`x-aq-request: 1` and `Content-Type: application/json`.
+
+Only questions with `asked_by` equal to `global_supervisor` or
+`project_supervisor` are eligible. An agent question, checkpoint, result
+link or pending review on the question or its task returns 409
+`attention_not_dismissible`. The same missing, answered and changed revision
+rules apply as for the Overview reminder. A supervisor acting for an owner
+cannot dismiss on the owner's behalf.
+
+The question stays pending, with its escalation and answer controls intact.
+A new revision or pending review on its task returns it to the open inbox.
+To read hidden questions, use
+`GET /api/questions/decisions?state=open&dismissed_only=true`. This returns
+the same paged response, filtered before pagination. Use a fresh cursor
+when switching lists. The filter accepts project scope and rejects closed
+or result-filtered queries. Direct
+`GET /api/questions/decisions/{decision_id}` remains available. Other owners,
+supervisor reads, result links and answered history are unaffected.
+
+## Shared dismissal rules
+
+Pending review decisions stay visible. Workers with deferred sandbox admission
+can be dismissed when the server offers the control. Clients should require both
+the capability and the individual entry's `dismissible: true` flag.
 
 `GET /api/v1/bootstrap` advertises `attention.dismiss`. It is enabled for owners.
 Owner authorization is checked against current server state on **every** call,
@@ -28,10 +62,10 @@ A successful response is HTTP 200:
 Repeating a dismissal returns the **same record**, including the original
 `dismissed_at_ms`. A current subject with a different revision returns 409
 `attention_revision_changed`, even if the requested revision was previously
-dismissed. An already-gone subject succeeds. Malformed IDs or revision bodies
+dismissed. An already-gone informational subject succeeds. Malformed IDs or revision bodies
 are rejected with 422. Missing `expected_revision` is invalid.
 
-Decisions, questions, and internal work directed at decisions or questions
+Review decisions and internal work directed at decisions or questions
 return 409 `attention_not_dismissible`. So do notifications whose subject is a
 pending review gate (including failed results and tasks with pending reviews).
 Pending requests stay protected until their owner resolves them; passage of

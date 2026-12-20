@@ -1,7 +1,11 @@
 use super::*;
 
-#[tokio::test]
-async fn non_success_or_cancelled_report_never_reaches_aq_git() {
+#[test]
+fn non_success_or_cancelled_report_never_reaches_aq_git() {
+    common::on_large_stack(refuses_non_success_and_cancelled_reports);
+}
+
+async fn refuses_non_success_and_cancelled_reports() {
     use aq_admission::transport::ProcessOutcome;
     use aq_server::profiled_execution::settlement::publication;
     // A non-Success report is refused by D3 before any delivery.

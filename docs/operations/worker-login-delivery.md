@@ -122,6 +122,58 @@ nothing. A source rejected by the probe is remembered by digest and is not probe
 again until its contents change. Log in again with the CLI on the source host,
 then reload with a new operation ID.
 
+## Antigravity: one Google consumer login shared with the host
+
+Sign in once with `agy` on the host using its browser flow. Configure an enabled
+`subscription-login` credential for provider `google`, `server_material_v1`
+delivery, a `material_store`, and `secret_file` pointing to
+`$HOME/.gemini/antigravity-cli/antigravity-oauth-token`. Keep that source file
+owner-only (0600) and readable by the server. Import it with:
+
+```sh
+aq-server import-login --credential <id@version> --revision <n> \
+  --source ~/.gemini/antigravity-cli/antigravity-oauth-token
+```
+
+Import checks consumer authentication, account email, a nonempty access and
+refresh token, Bearer token type, RFC 3339 expiry with an offset, and positive
+`expires_in`. An expired access token is accepted when refresh material is
+present: the format records no refresh-token expiry, and `agy` must validate
+and refresh it. Malformed logins are refused with a fixed error; token values
+are never logged. Do not print or copy the file into task evidence.
+
+Import creates a new operator version and supersedes old leases. Container
+agents receive the whole file through the existing private material lease
+with provider `google`, purpose `model-authentication`, and
+`aq-material-version`. The worker installs only that login in its private HOME;
+no sandbox signs in. Native and confined-worktree placement remain refused.
+An API-key credential continues to use GeminiApiProxy. A subscription login
+uses the signed-in Cloud Code route directly and its usage has subscription
+allocation billing.
+
+The shared-login rules above also apply to Google, including versioned worker
+write-back, source adoption every 60 seconds, `provider.credential.reload`,
+`needs_reload`, and atomic compare-and-swap publication back to `secret_file`.
+Google freshness means the same `id_token_email` and a later token `expiry`;
+the refresh token may change. Older versions and other accounts cannot replace
+the current login through refresh. Operator import always wins. A rejected
+login can be replaced on reload by a different login of the same account.
+Retrying bytes already accepted from the same lease acknowledges their original
+version without replacing the newest stored login or the shared source file.
+
+On 2026-12-10, agy 1.5.27 refreshed the owner's login about four minutes before
+access-token expiry and rewrote its access token and expiry in place. The refresh
+token stayed unchanged in that single observation. Copies therefore kept working
+across that refresh; the newest-wins rules still allow a future refresh to rotate
+the refresh token.
+
+Unlike Codex/Claude, no read-only Google validation endpoint is qualified by
+this task. Google reload validates the file locally, without a network probe
+or server-side token refresh; provider acceptance is checked by `agy`.
+If the refresh token no longer works, sign in again on the host and import or
+reload the new file. Sharing is coordinated through AQ's existing source-file
+rules; it cannot prevent an unrelated host CLI from refreshing concurrently.
+
 ## Claude: token delivery to connected workers
 
 A Claude `setup-token` does not rotate, so it stays a file on the worker. The
@@ -164,9 +216,45 @@ the same delivery/receipt contract.
 
 Owners can queue a fixed sandbox startup check from the selected worker's pane.
 `POST /api/worker-diagnostics/{node}` accepts an operation identity and one of
-`sandbox_startup_v1` or `receiver_update_v1`. The latter requires the checksum of
-a hosted installer. `GET /api/worker-diagnostics` returns the latest job and
-receiver observation for each worker. These routes require the owner role.
+`sandbox_startup_v1`, `receiver_update_v1`, `service_restart_v1` or
+`slot_release_v1`. A receiver update requires the lowercase SHA-256 checksum of
+a hosted installer in `installer_sha256`. A slot release requires the number
+of a slot the worker reports as held in `slot`.
+`GET /api/worker-diagnostics` returns the latest job for each node and receiver
+observations keyed by `node_id` and `receiver_id`, with `features` (a JSON array),
+the last poll time `seen_at_ms`, `version` and `held_slot_boot_id`. These routes
+require the owner role.
+
+### Releasing a held slot
+
+Only the owner or a global supervisor can order a release. Migration 0297
+adds a private `slot_release_target` to new orders. It records the boot ID,
+hold start time and code from the worker's fresh report for that slot. A
+repeat submission with the same operation ID keeps its original target.
+
+At an eligible poll, the server checks the latest report for the current
+boot again. Stale, missing, superseded or ambiguous reports defer delivery.
+A fresh report showing the hold gone or replaced completes an unclaimed
+order with `ok: false`, phase `dispatch`, and error `slot_not_reported_held`
+or `hold_changed`. No receiver was assigned and no release ran. Check the
+current hold before ordering another release with a new operation ID.
+
+Orders queued before migration 0297 have no target. If the slot is still
+held, the server leaves the order queued. Have the operator inspect and
+resolve that hold on the worker. Once a fresh report shows the slot clear,
+a release-capable poll closes the obsolete order. A running order stays
+assigned to its original receiver. That receiver can replay a cached
+receipt when the slot clears. If a new hold replaces the old one, inspect
+the receiver's saved receipt and reconcile the original operation before
+requesting any further releases. A changed hold never causes automatic
+completion of a running order.
+
+Roll out the server before submitting releases. Older servers lack these
+dispatch checks. The receiver wire format is unchanged and carries only
+the slot number as the target. The server can compare reported holds up
+to dispatch. It cannot detect a change on the worker after its last report.
+
+### Receiver polling
 
 The enrolled receiver polls `/v1/worker/diagnostics`, executes its built-in check,
 and returns a bounded typed receipt. A missing/offline receiver leaves the job
@@ -177,12 +265,124 @@ commands and existing agent logs are excluded. The probe's uniquely named
 container and volume are cleaned up. Receipts survive a lost acknowledgement so
 retry does not rerun a completed check.
 
-An installation predating this protocol needs the hosted installer once. Later
-receiver updates are owner-requested and remote: download the checksum-pinned
-installer only from the saved HTTPS origin, refuse redirects, extract and compile
-the embedded receiver, then replace only its private Python file atomically.
+The poll and receipt body version stays 1. Scoped receivers on the same node
+use the same enrollment and supply these headers on every poll, receipt and
+receipt replay.
+
+| Header | Value |
+| --- | --- |
+| `X-AQ-Receiver-Version` | `2` |
+| `X-AQ-Receiver-ID` | `hosted` or `local_diagnosis` |
+| `X-AQ-Receiver-Features` | Comma-separated job kind names the receiver supports |
+
+Hosted receivers may advertise all four owner job kinds and
+`held_slot_diagnosis_v1`. A `local_diagnosis` receiver can advertise
+`held_slot_diagnosis_v1` and `slot_release_v1`. The server ignores other
+features from the local receiver.
+Each scoped job requires the matching feature. An ineligible poll returns HTTP 200 with
+`{"operation_id":null}` and the job stays queued until an eligible receiver
+polls. Owner jobs and held-slot diagnoses are assigned to the claiming
+receiver ID. On the owner-job receipt path, submitting a receipt before
+claim or from another node or receiver returns HTTP 404. A changed receipt
+from the assigned receiver returns HTTP 409.
+A malformed receiver advertisement, including a repeated receiver ID or
+version header, returns HTTP 400.
+The feed exposes the assigned `receiver_id` and preserves the submitted report,
+including distinct `unsupported` and `identity_mismatch` outcomes.
+
+The `legacy` receiver ID in readback covers requests without a receiver ID.
+Version 1 receivers with no capability headers can still run
+`sandbox_startup_v1`. A receiver with no ID can advertise `slot_release_v1`,
+or the held-slot diagnosis feature with version 2.
+Legacy slot release and held-slot diagnosis accept headerless receipt replays
+for claims made with no ID.
+Legacy receivers advertise no installer or restart capability. An operator
+can bootstrap a legacy hosted node by running the hosted installer on the
+machine. The remote deployer needs a fresh hosted receiver that advertises
+`receiver_update_v1` before it opens a drain. An in-flight update claimed before
+this migration ends with `receiver_unverified`. Check the host before starting
+a new operation.
+
+For a remote update, the hosted receiver downloads the checksum-pinned
+installer only from the saved HTTPS origin and refuses redirects. It extracts
+and compiles the embedded receiver, then atomically replaces its private Python file.
 The installer shell is not executed. Runtime binaries, enrollment and running
 agents are retained. The next timer invocation loads the new receiver.
 
-Migration 112 stores diagnostic jobs and receiver observations. Report shapes
-and sizes are validated before storage; a worker can report only its own job.
+Report shapes and sizes are validated before storage.
+
+### Held-slot diagnosis
+
+A project or global supervisor can call `worker.hold_diagnosis.request` with a
+new `operation_id` and a `target` containing `machine_id`, `node_id`, the
+launch's `boot_id`, the runtime `slot`, `expected_attempt_id` and
+`expected_generation`. The server resolves the project's identity from the
+sealed launch and slot assignment. The current receiver boot can differ from
+the launch boot when a hold survives a restart. For a cancelling attempt
+with a compute claim, the supervisor can also request diagnosis when a
+fresh report shows the slot available. This requires the receiver to be
+on the launch boot.
+
+Repeat the operation ID with the same target to retry. Poll
+`worker.hold_diagnosis.show` with that operation ID. A completed diagnosis can
+include both an observed hold code and a precise evidence gap under
+`result.diagnosis`. Read `result.status` for a receiver refusal and `reason`
+for a server-side evidence gap, including an offline or older receiver. The
+server accepts evidence for 60 seconds after the request and fences it against
+changes in boot, hold and slot assignment. Request a new operation after the
+window expires.
+
+The worker uses the same diagnostic endpoint and empty v1 poll body, with
+`held_slot_diagnosis_v1` among its advertised features. The flat job carries
+only its kind, operation ID, node, historical boot, slot, expected attempt and
+generation. Acknowledgements use the existing envelope with phase
+`held_slot_diagnosis`. Readback is limited to the worker's enumerated codes and
+typed IDs, timestamps, receipt digest and journal flags.
+
+For an available slot, inspect `result.diagnosis.available_slot`. A
+`stopped` result carries a stop-proof digest validated by the worker for the targeted
+attempt, boot and generation. An unknown or running state leaves the
+compute claim held. `slot_reused` describes another occupant without
+disclosing its identity.
+
+After a positive stop, `result.compute_settlement` reports whether the
+compute claim was released and lists the remaining effects or source
+blockers. The existing effect and retention owners still supply those
+facts. Replay the original native stop and result receipts through their
+normal routes when they are missing centrally. The diagnostic digest
+serves as compute stop evidence. The native stopped acknowledgement
+continues to own result and terminal-retention receipt handling.
+
+### Recover after a missing journal
+
+A restarted service can ask for the original guardian of a revoked, cancelling
+assignment through the node-authenticated `GET /v1/worker/lost-attempts` route.
+The `boot_id` parameter identifies the current registration. The returned
+assignment names the original registration. A fresh slot inventory must agree
+with the receiver that reported the missing journal. The server skips attempts
+with stop evidence, reported results, known effects or no linked source export.
+
+The missing journal alone leaves the slot reserved. A compatible service
+checks for retained work and verifies a machine reboot or teardown of the
+prior service invocation. Only then can it submit an external stop proof to
+the existing POST route with the same current registration parameter.
+The server rechecks the reservation before applying the ordinary lost-attempt
+rules. Success frees compute. The task may still be held by its retry policy.
+Workers with a sealed journal replay their own receipts through ordinary recovery.
+
+### Source custody of a stopped attempt
+
+A stopped attempt with a git grant keeps its task until its source custody is
+known. Custody is one read of the task branch in aq-git, taken on each
+settlement pass:
+
+- The branch moved from the grant's lease: the source is retained at that head.
+- The report says nothing changed, or the agent took no turn: there is nothing
+  to keep.
+- The report says something changed and the branch is still at the lease: the
+  task is held `source_push_owed`. The hold ends by itself when a later read
+  sees the branch move.
+
+An aq-git read error changes nothing; the next pass reads again. The worker's
+ordinary recovery resends an undelivered stopped or result report after a
+restart. No person or supervisor command settles custody.

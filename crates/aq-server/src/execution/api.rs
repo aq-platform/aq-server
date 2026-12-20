@@ -299,11 +299,14 @@ async fn inspect(
     scope: Option<axum::Extension<aq_supervisor_control::read::ProjectScope>>,
 ) -> Result<Response, AppError> {
     let (now, pool) = (now(&state), &state.store.pool);
-    let mut conn = pool.acquire().await.map_err(|_| AppError::Internal)?;
+    let mut conn = super::authority::snapshot(pool)
+        .await
+        .map_err(crate::error::db)?;
     let Some(mut view) = aq_profiled_state::replacement_sql::inspect(&mut conn, id, now)
         .await
         .map_err(|_| AppError::Internal)?
     else {
+        conn.commit().await.map_err(crate::error::db)?;
         let legacy = state.store.execution_get(id).await;
         return Ok(legacy.map(Json).into_response());
     };
@@ -312,6 +315,7 @@ async fn inspect(
         let assess = crate::profiled_execution::replacement::assess_task_in;
         view["task_assessment"] = assess(&mut conn, task, now).await?.view();
     }
+    conn.commit().await.map_err(crate::error::db)?;
     Ok(Json(view).into_response())
 }
 #[derive(Deserialize)]

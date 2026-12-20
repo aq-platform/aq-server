@@ -3,17 +3,12 @@
 /// `$exempt` is the spec 0007 Q1 handoff exemption, `FALSE` before format 101. `$forgiven` is
 /// "offered before the owner's latest override of a budget hold", `FALSE` before format 151.
 /// `$fresh` is an extra condition of the history: the attempts an owner's fresh start left out.
+/// `$launch` says whether the current report `rr` is a launch failure, `FALSE` before format 157.
 macro_rules! priors {
-    ($exempt:literal) => {
-        priors!($exempt, "FALSE")
-    };
-    ($exempt:literal, $forgiven:literal) => {
-        priors!($exempt, $forgiven, "")
-    };
-    ($exempt:literal, $forgiven:literal, $fresh:expr) => {
+    ($exempt:literal, $forgiven:literal, $fresh:expr, $launch:expr) => {
         concat!("SELECT a.attempt_id,a.holds_task,h.state AS hot,", $exempt, " AS exempt,", $forgiven, " AS forgiven,\
  (SELECT (convert_from(rr.receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::BIGINT FROM profiled_result_heads rh JOIN profiled_result_reports rr ON (rr.attempt_id,rr.report_id)=(rh.attempt_id,rh.report_id) WHERE rh.attempt_id=a.attempt_id AND ",
- aq_machine_control::platform_interruption_sql!("rr.report_bytes"), ") AS platform_interrupted_at_ms,\
+ $launch, ") AS launch_failed_at_ms,\
  (l.graph_task_observation#>>'{native_offer,offered,clock,server_time_ms}')::BIGINT AS offered_at_ms,\
  (SELECT r.recorded_at_ms FROM profiled_replacement_releases r WHERE r.attempt_id=a.attempt_id) AS released_at_ms,\
  EXISTS(SELECT 1 FROM profiled_settlement_evaluations e WHERE e.attempt_id=a.attempt_id AND e.disposition='accepted') AS accepted,\
@@ -24,6 +19,15 @@ macro_rules! priors {
  FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id) LEFT JOIN profiled_launches l USING(attempt_id) \
  WHERE a.task_id=$1 AND a.kind='profiled_v1' AND NOT (NOT a.holds_task AND profiled_never_granted_valid(a.attempt_id))", $fresh, " \
  ORDER BY a.attempt_id")
+    };
+    ($exempt:literal) => {
+        priors!($exempt, "FALSE")
+    };
+    ($exempt:literal, $forgiven:literal) => {
+        priors!($exempt, $forgiven, "")
+    };
+    ($exempt:literal, $forgiven:literal, $fresh:expr) => {
+        priors!($exempt, $forgiven, $fresh, "FALSE")
     };
 }
 pub const PRIORS: &str = priors!(
@@ -45,7 +49,8 @@ pub const PRIORS_151: &str = priors!(
 pub const PRIORS_157: &str = priors!(
     "EXISTS(SELECT 1 FROM attempt_handoffs x WHERE x.attempt_id=a.attempt_id AND x.reason IN ('owner_stop','service_stop','workspace_expansion')) OR EXISTS(SELECT 1 FROM lost_attempt_releases l WHERE l.attempt_id=a.attempt_id AND NOT l.charged)",
     "COALESCE((l.graph_task_observation#>>'{native_offer,offered,clock,server_time_ms}')::BIGINT<=(SELECT max(o.recorded_at_ms) FROM task_limit_overrides o WHERE o.task_id=a.task_id),FALSE)",
-    aq_machine_control::current_lineage_sql!()
+    aq_machine_control::current_lineage_sql!(),
+    aq_machine_control::launch_failure_sql!("rr")
 );
 
 fn decode(
@@ -54,15 +59,13 @@ fn decode(
     use sqlx::Row;
     let hot: crate::hot::HotState = serde_json::from_value(row.get("hot"))
         .map_err(|_| aq_machine_control::Error::Invalid("hot state"))?;
-    let released_at_ms = row.get::<Option<i64>, _>("released_at_ms");
     Ok(crate::replacement::Prior {
         attempt_id: row.get("attempt_id"),
         offered_at_ms: row
             .get::<Option<i64>, _>("offered_at_ms")
             .and_then(|v| u64::try_from(v).ok()),
         holds_task: row.get("holds_task"),
-        released: released_at_ms.is_some(),
-        released_at_ms: released_at_ms.and_then(|ms| u64::try_from(ms).ok()),
+        released: row.get::<Option<i64>, _>("released_at_ms").is_some(),
         status: hot.status,
         execution_deadline_ms: hot.execution_deadline_ms,
         stop: hot.stop,
@@ -74,8 +77,8 @@ fn decode(
         cancelled_settled: row.get("cancelled"),
         completion: row.get("completion"),
         exempt: row.get("exempt"),
-        platform_interrupted_at_ms: row
-            .get::<Option<i64>, _>("platform_interrupted_at_ms")
+        launch_failed_at_ms: row
+            .get::<Option<i64>, _>("launch_failed_at_ms")
             .and_then(|ms| u64::try_from(ms).ok()),
         forgiven: row.get("forgiven"),
     })
@@ -110,6 +113,9 @@ pub async fn load_complete(
 pub const AUTO_SETTLEMENT_FORMAT: u32 = 59;
 /// First `state_format_version` carrying `stall_quarantines` (migration 81, H3).
 pub const STALL_QUARANTINE_FORMAT: u32 = 81;
+const QUESTION_FORMAT: u32 = 92;
+const QUESTION_CHECKPOINT_FORMAT: u32 = 224;
+pub const OWNER_QUESTION_PENDING: &str = "owner_question_pending";
 async fn format(conn: &mut sqlx::PgConnection) -> Result<u32, aq_machine_control::Error> {
     let version: String =
         sqlx::query_scalar("SELECT value FROM meta WHERE key='state_format_version'")
@@ -118,6 +124,46 @@ async fn format(conn: &mut sqlx::PgConnection) -> Result<u32, aq_machine_control
     version
         .parse()
         .map_err(|_| aq_machine_control::Error::Invalid("format"))
+}
+
+/// An unanswered question on the task or on one of its pinned checkpoint results,
+/// including questions whose waits have ended.
+/// Admission uses the task-wide claim key. Work reads also fence the project and workspace.
+pub async fn pending_owner_question(
+    conn: &mut sqlx::PgConnection,
+    task: uuid::Uuid,
+    scope: Option<(uuid::Uuid, uuid::Uuid)>,
+) -> Result<Option<uuid::Uuid>, aq_machine_control::Error> {
+    let version = format(conn).await?;
+    if version < QUESTION_FORMAT {
+        return Ok(None);
+    }
+    let checkpoint = if version >= QUESTION_CHECKPOINT_FORMAT {
+        "UNION ALL
+         SELECT q.decision_id,q.created_at_ms,q.project_id,q.workspace_id
+         FROM question_checkpoints c JOIN result_revision_pins p USING(report_id,report_revision)
+         JOIN question_decisions q USING(decision_id)
+         WHERE p.task_id=$1 AND p.project_id=q.project_id AND q.state='pending'"
+    } else {
+        ""
+    };
+    let (project, workspace) = scope.unzip();
+    let query = format!(
+        "SELECT decision_id FROM (
+            SELECT q.decision_id,q.created_at_ms,q.project_id,q.workspace_id
+            FROM execution_attempts a JOIN question_decisions q USING(attempt_id)
+            WHERE a.task_id=$1 AND q.task_id=$1 AND q.state='pending'
+            {checkpoint}
+         ) AS pending
+         WHERE ($2::uuid IS NULL OR (project_id=$2 AND workspace_id=$3))
+         ORDER BY created_at_ms,decision_id LIMIT 1",
+    );
+    Ok(sqlx::query_scalar(&query)
+        .bind(task)
+        .bind(project)
+        .bind(workspace)
+        .fetch_optional(conn)
+        .await?)
 }
 /// Whether the H3 stall ladder quarantined this lineage. A store held at an earlier migration
 /// prefix has no quarantine table and so records no quarantine, instead of failing every poll
@@ -244,14 +290,80 @@ pub async fn predecessor_project_revision<'e>(
 /// server-owned (no worker text, no input). `None` when `attempt` is not a profiled attempt.
 /// `blockers` names each fact that keeps this attempt from being replaced
 /// ([`crate::replacement::blockers`]); `in_history` is false for an attempt B4 does not count
-/// (never granted, or left out by an owner's fresh start).
+/// (never granted, or left out by an owner's fresh start). `assignment_generation` is the
+/// generation of the attempt's launch binding: the value an owner or supervisor names in
+/// `result.delivery.ancestry` and `result.delivery.merged` for this attempt's result.
+/// `slot_recovery_candidate` is an inventory observation for an unreleased cancelling claim.
+/// Format 322: a no-grant closure can be a worker's decline, with its detail.
+const LAUNCH_FAILURE_FORMAT: u32 = 322;
+
+/// How `attempt`, or the latest of `task`'s attempts that did, ended before
+/// its agent's first turn: its no-grant closure (the reason, and the declining
+/// worker's stage and error as `detail`) or a stop with no agent turn
+/// (`launch_failed`, the worker's stop text as `detail`).
+pub async fn early_closure(
+    conn: &mut sqlx::PgConnection,
+    (attempt, task): (Option<uuid::Uuid>, Option<uuid::Uuid>),
+) -> Result<Option<serde_json::Value>, aq_machine_control::Error> {
+    if format(conn).await? < LAUNCH_FAILURE_FORMAT {
+        return Ok(None);
+    }
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT f FROM execution_attempts a CROSS JOIN LATERAL (",
+        "SELECT jsonb_build_object('attempt_id',c.attempt_id,'reason',c.reason,'detail',c.detail,'at_ms',c.closed_at_ms) f ",
+        "FROM profiled_never_granted_closures c WHERE c.attempt_id=a.attempt_id ",
+        "UNION ALL SELECT jsonb_build_object('attempt_id',r.attempt_id,'reason',$3::text,",
+        "'detail',convert_from(r.report_bytes,'UTF8')::jsonb->>'conclusion',",
+        "'at_ms',(convert_from(r.receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::BIGINT) ",
+        "FROM profiled_result_heads h JOIN profiled_result_reports r ON (r.attempt_id,r.report_id)=(h.attempt_id,h.report_id) ",
+        "WHERE h.attempt_id=a.attempt_id AND ",
+        aq_machine_control::launch_failure_sql!("r"),
+        ") x WHERE a.kind='profiled_v1' AND ($1::uuid IS NULL OR a.attempt_id=$1) AND ($2::uuid IS NULL OR a.task_id=$2) ",
+        "ORDER BY (f->>'at_ms')::BIGINT DESC LIMIT 1"
+    ))
+    .bind(attempt)
+    .bind(task)
+    .bind(aq_machine_control::launch_failure::REASON)
+    .fetch_optional(conn)
+    .await?)
+}
+
 pub async fn inspect(
     conn: &mut sqlx::PgConnection,
     attempt: uuid::Uuid,
     now: u64,
 ) -> Result<Option<serde_json::Value>, aq_machine_control::Error> {
+    let Some(mut view) = inspect_replacement(conn, attempt, now).await? else {
+        return Ok(None);
+    };
+    if let Some(closure) = early_closure(conn, (Some(attempt), None)).await? {
+        view["closure"] = closure;
+    }
+    const PHASE_PREPARE_FAILURE_FORMAT: u32 = 243;
+    if format(conn).await? >= PHASE_PREPARE_FAILURE_FORMAT
+        && let Some(failure) = sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT failure FROM profiled_phase_prepare_failures WHERE attempt_id=$1",
+        )
+        .bind(attempt)
+        .fetch_optional(conn)
+        .await?
+    {
+        view["last_phase_prepare_failure"] = failure;
+    }
+    Ok(Some(view))
+}
+
+async fn inspect_replacement(
+    conn: &mut sqlx::PgConnection,
+    attempt: uuid::Uuid,
+    now: u64,
+) -> Result<Option<serde_json::Value>, aq_machine_control::Error> {
     use sqlx::Row;
-    let Some(row) = sqlx::query("SELECT a.task_id,a.holds_task,h.state FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id) WHERE a.attempt_id=$1 AND a.kind='profiled_v1'")
+    let Some(row) = sqlx::query(concat!(
+        "SELECT a.task_id,a.holds_task,h.state,",
+        aq_machine_control::current_lineage_sql!(generation "a"),
+        " AS assignment_generation FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id) WHERE a.attempt_id=$1 AND a.kind='profiled_v1'"
+    ))
         .bind(attempt).fetch_optional(&mut *conn).await?
     else {
         return Ok(None);
@@ -268,53 +380,100 @@ pub async fn inspect(
     } else {
         Vec::new()
     };
-    let facts = prior.as_ref().map(|p| {
+    let facts = prior.map(|mut p| {
+        if !p.holds_task && settlements.iter().any(|s| s["disposition"] == "confirmed") {
+            // The completion owner released the claim, so there is no
+            // replacement release row. This projection never authorizes B4.
+            p.released = true;
+            p.completion = Some("confirmed".into());
+        }
         serde_json::json!({"released": p.released, "accepted": p.accepted, "rejected": p.rejected,
             "needs_reconciliation": p.needs_reconciliation, "cancelled_settled": p.cancelled_settled,
             "completion": p.completion, "exempt": p.exempt, "forgiven": p.forgiven,
             "proven_nonstart": p.proven_nonstart(),
-            "blockers": crate::replacement::blockers(p, now)})
+            "blockers": crate::replacement::blockers(&p, now)})
     });
-    Ok(Some(serde_json::json!({
+    let holds_task: bool = row.get("holds_task");
+    let mut view = serde_json::json!({
         "kind": "profiled_v1", "attempt_id": attempt, "task_id": task,
-        "holds_task": row.get::<bool, _>("holds_task"), "status": hot["status"],
+        "holds_task": holds_task, "status": hot["status"],
+        "assignment_generation": row.get::<Option<i64>, _>("assignment_generation"),
         "execution_deadline_ms": hot["execution_deadline_ms"], "stop": hot["stop"],
-        "retention": hot["retention"], "effects": hot["effects"], "in_history": prior.is_some(),
+        "retention": hot["retention"], "effects": hot["effects"], "in_history": facts.is_some(),
         "replacement": facts, "settlement_evaluations": evaluations, "auto_settlements": settlements,
+    });
+    if holds_task
+        && hot["status"] == "cancelling"
+        && let Some(candidate) = slot_recovery_candidate(conn, attempt, now).await?
+    {
+        view["slot_recovery_candidate"] = candidate;
+    }
+    Ok(Some(view))
+}
+
+async fn slot_recovery_candidate(
+    conn: &mut sqlx::PgConnection,
+    attempt: uuid::Uuid,
+    now: u64,
+) -> Result<Option<serde_json::Value>, aq_machine_control::Error> {
+    use aq_machine_control::slot_availability::{SlotAvailabilityState, latest};
+    use sqlx::Row;
+
+    if !aq_machine_control::allocation::present(conn).await? {
+        return Ok(None);
+    }
+    let Some(row) = sqlx::query(
+        "SELECT a.node_id,a.offer_id,s.slot,l.launch_binding
+         FROM execution_attempts a JOIN execution_attempt_slots s USING(attempt_id,node_id)
+         JOIN profiled_launches l USING(attempt_id)
+         JOIN nodes n ON n.id=a.node_id
+         WHERE a.attempt_id=$1 AND n.revoked_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM execution_attempt_compute c
+                           WHERE c.attempt_id=a.attempt_id AND c.released)",
+    )
+    .bind(attempt)
+    .fetch_optional(&mut *conn)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let binding: serde_json::Value = row.get("launch_binding");
+    let (Some(assignment_boot), Some(assignment_generation)) = (
+        binding["session"]["boot_id"]
+            .as_str()
+            .and_then(|id| id.parse::<uuid::Uuid>().ok()),
+        binding["assignment_generation"].as_u64(),
+    ) else {
+        return Ok(None);
+    };
+    let node: uuid::Uuid = row.get("node_id");
+    let slot = row.get::<i32, _>("slot") as u32;
+    let availability = latest(conn, node, now).await?;
+    let Some(report) = availability.report.filter(|report| {
+        availability.state == SlotAvailabilityState::Fresh
+            && report
+                .unavailable
+                .iter()
+                .all(|unavailable| unavailable.slot != slot)
+    }) else {
+        return Ok(None);
+    };
+    // A current-boot report can prompt exact-attempt diagnosis even after a reboot.
+    // Only the separate stop-evidence path can release compute or allow replacement.
+    Ok(Some(serde_json::json!({
+        "reason": "slot_not_reported_held",
+        "node_id": node,
+        "offer_id": row.get::<uuid::Uuid, _>("offer_id"),
+        "slot": slot,
+        "assignment_boot_id": assignment_boot,
+        "assignment_generation": assignment_generation,
+        "report_boot_id": report.boot_id,
+        "report_age_ms": availability.age_ms,
     })))
 }
 
-/// Binding fields that only decide where a task may run, not the source, repository, policy,
-/// environments, graph or limits it runs with.
-pub const PLACEMENT_FIELDS: [&str; 3] = [
-    "allowed_node_ids",
-    "allow_enrolled_nodes",
-    "allowed_worker_groups",
-];
-
-/// SQL for `binding` (a jsonb expression of the project `e.project_id`) without the
-/// cross-project workspace grants in `ceilings.permissions`: `workspace.share.read`,
-/// `workspace.share.write` and `workspace.share.request` entries whose `scope_reference` is
-/// `project:<another project>`. Such an entry decides what other projects' tasks may read of
-/// this repository and changes nothing about how this project's own tasks run. Every other
-/// permission keeps its place, so any other ceilings change still differs.
-fn without_workspace_shares(binding: &str) -> String {
-    format!(
-        "(CASE WHEN jsonb_typeof({binding}#>'{{ceilings,permissions}}')='array' THEN jsonb_set({binding},'{{ceilings,permissions}}',\
-           COALESCE((SELECT jsonb_agg(r.perm ORDER BY r.ord) \
-                     FROM jsonb_array_elements({binding}#>'{{ceilings,permissions}}') WITH ORDINALITY AS r(perm,ord) \
-                     WHERE (r.perm->>'operation' IN ('workspace.share.read','workspace.share.write','workspace.share.request') \
-                                AND r.perm->>'scope_reference' LIKE 'project:%' \
-                                AND r.perm->>'scope_reference' <> 'project:' || e.project_id::text) IS NOT TRUE),'[]'::jsonb)) \
-         ELSE {binding} END)"
-    )
-}
-
-/// Compare the export's pinned binding to the current project binding. Node
-/// placement can change, the environment allow-list can grow, and workspace
-/// grants to other projects can change. The next offer still resolves and
-/// validates its environment under current policy. All other fields stay
-/// exact. Missing export or historical binding refuses.
+/// Whether the requested revision is still current. Historical settings never
+/// constrain continuation; selection and publication validate current policy.
 pub async fn pinned_binding_current<'e>(
     executor: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
     attempt: uuid::Uuid,
@@ -322,34 +481,20 @@ pub async fn pinned_binding_current<'e>(
 ) -> Result<bool, aq_machine_control::Error> {
     let revision = i64::try_from(project_revision)
         .map_err(|_| aq_machine_control::Error::Invalid("project revision"))?;
-    let pinned_binding = without_workspace_shares("(h.record->'binding')");
-    let current_binding = without_workspace_shares("b.binding");
-    let current: Option<Option<bool>> = sqlx::query_scalar(&format!(
-        "SELECT p.revision=b.revision OR (
-           {pinned_binding} - ($3::text[] || ARRAY['allowed_environments'])
-                = {current_binding} - ($3::text[] || ARRAY['allowed_environments'])
-           AND (pinned.environments IS NOT DISTINCT FROM current.environments
-             OR (jsonb_typeof(pinned.environments)='array' AND jsonb_typeof(current.environments)='array'
-                 AND current.environments @> pinned.environments))
-         )
-         FROM profiled_launch_source_exports x JOIN profiled_source_exports e USING(operation_id)
-         JOIN project_execution_bindings b ON b.project_id=e.project_id AND b.revision=$2
-         CROSS JOIN LATERAL (SELECT (convert_from(e.request_bytes,'UTF8')::jsonb->>'project_revision')::BIGINT AS revision) p
-         LEFT JOIN project_execution_binding_history h ON h.project_id=e.project_id AND h.revision=p.revision
-         CROSS JOIN LATERAL (SELECT h.record#>'{{binding,allowed_environments}}' AS environments) pinned
-         CROSS JOIN LATERAL (SELECT b.binding->'allowed_environments' AS environments) current
-         WHERE x.attempt_id=$1"
-    ))
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM profiled_launch_source_exports x
+         JOIN profiled_source_exports e USING(operation_id)
+         JOIN project_execution_bindings b ON b.project_id=e.project_id
+         WHERE x.attempt_id=$1 AND b.revision=$2)",
+    )
     .bind(attempt)
     .bind(revision)
-    .bind(&PLACEMENT_FIELDS[..])
-    .fetch_optional(executor)
-    .await?;
-    Ok(current.flatten().unwrap_or(false))
+    .fetch_one(executor)
+    .await?)
 }
 
 /// Whether `export` re-pins the predecessor's retained commit in the same
-/// repository and binding generation under a compatible current project binding.
+/// repository and binding generation under the current project binding.
 pub async fn repins_retained(
     conn: &mut sqlx::PgConnection,
     predecessor: uuid::Uuid,
@@ -374,21 +519,6 @@ pub async fn repins_retained(
     let same = export.source_retention_handle == retained.operation_id
         && scope(export) == scope(&retained);
     Ok(same && pinned_binding_current(conn, predecessor, export.project_revision).await?)
-}
-
-use crate::replacement::Assessment;
-pub async fn fence_revision<'e>(
-    executor: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
-    assessment: Assessment,
-    project_revision: u64,
-) -> Result<Assessment, aq_machine_control::Error> {
-    let Some(replacement) = assessment.replacement() else {
-        return Ok(assessment);
-    };
-    if !pinned_binding_current(executor, replacement.predecessor, project_revision).await? {
-        return Ok(Assessment::Blocked("replacement_project_revision_changed"));
-    }
-    Ok(assessment)
 }
 
 /// Persist the predecessor's immutable release receipt and clear its claim on the caller's transaction.

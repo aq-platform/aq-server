@@ -168,18 +168,33 @@ impl Forge {
         }
     }
     async fn renumber(&self, branch: &str, accepted: &[&str], operation: Uuid) -> Renumbered {
+        self.renumber_with_draft_check(branch, accepted, operation, false)
+            .await
+    }
+
+    async fn renumber_with_draft_check(
+        &self,
+        branch: &str,
+        accepted: &[&str],
+        operation: Uuid,
+        draft_at_push: bool,
+    ) -> Renumbered {
         let remote = self.remote();
-        renumber(&RenumberJob {
-            remote: &remote,
-            branch,
-            default_branch: "main",
-            accepted,
-            operation,
-            at_s: 1_800_000_000,
-            scratch: &self.scratch,
-            timeout: Duration::from_secs(120),
-            output_bytes: 4096,
-        })
+        renumber(
+            &RenumberJob {
+                version_tool_enabled: true,
+                remote: &remote,
+                branch,
+                default_branch: "main",
+                accepted,
+                operation,
+                at_s: 1_800_000_000,
+                scratch: &self.scratch,
+                timeout: Duration::from_secs(120),
+                output_bytes: 4096,
+            },
+            async { Ok(draft_at_push) },
+        )
         .await
         .unwrap()
     }
@@ -243,6 +258,17 @@ async fn the_second_result_adding_the_same_number_is_renumbered_after_main() {
     let (names, catalog) = forge.catalog_at(&main);
     assert!(catalog.status.success(), "main passes: {names:?}");
 
+    assert_eq!(
+        forge
+            .renumber_with_draft_check(BRANCH_B, &[&b], operation, true)
+            .await,
+        Renumbered::OwnerDraft
+    );
+    assert_eq!(
+        forge.head(BRANCH_B),
+        b,
+        "draft conversion keeps the branch head"
+    );
     let pushed = forge.renumber(BRANCH_B, &[&b], operation).await;
     let Renumbered::Pushed {
         from,
@@ -416,4 +442,83 @@ fn the_remote_header_is_redacted() {
         !shown.contains("c2VjcmV0") && shown.contains("<redacted>"),
         "{shown}"
     );
+}
+
+#[tokio::test]
+async fn prepares_independent_and_linked_versions_using_only_the_live_targets_tool() {
+    let forge = Forge::new(false);
+    // The tool belongs to the target. Never execute the PR's replacement.
+    forge.write(
+        VERSION_SCRIPT,
+        r#"import argparse, os, pathlib, subprocess
+p = argparse.ArgumentParser()
+p.add_argument('--root', type=pathlib.Path)
+p.add_argument('--base')
+p.add_argument('--check', action='store_true')
+a = p.parse_args()
+assert os.getcwd() == str(a.root)
+assert 'GIT_CONFIG_VALUE_4' not in os.environ
+def number(key):
+    return int(subprocess.check_output(['git','show',a.base+':'+key]))
+db, api = number('db')+1, number('api')+1
+expected = {'db':db,'schema':db,'api':api}
+if a.check:
+    raise SystemExit(int(any((a.root/key).read_text() != str(n) for key,n in expected.items())))
+for key,n in expected.items():
+    (a.root/key).write_text(str(n))
+"#,
+    );
+    forge.write("db", "7");
+    forge.write("schema", "7");
+    forge.write("api", "41");
+    forge.commit("install the trusted version recipe");
+    forge.push("main");
+    git(&forge.work, &["checkout", "--quiet", "--detach", "main"]);
+    forge.write(VERSION_SCRIPT, "raise SystemExit('candidate tool ran')");
+    forge.write("feature", "ready");
+    let original = forge.commit("work on a feature");
+    forge.push(BRANCH_B);
+    git(&forge.work, &["checkout", "--quiet", "main"]);
+    forge.write("api", "42");
+    let base = forge.commit("another API change landed");
+    forge.push("main");
+    let operation = Uuid::new_v4();
+    let pushed = forge.renumber(BRANCH_B, &[&original], operation).await;
+    let Renumbered::Pushed { main, head, .. } = &pushed else {
+        panic!("{pushed:?}")
+    };
+    assert_eq!(main, &base);
+    for (name, expected) in [
+        ("db", "8"),
+        ("schema", "8"),
+        ("api", "43"),
+        ("feature", "ready"),
+    ] {
+        assert_eq!(
+            git(&forge.bare, &["show", &format!("{head}:{name}")]),
+            expected
+        );
+    }
+    assert_eq!(
+        forge.renumber(BRANCH_B, &[&original], operation).await,
+        pushed
+    );
+    assert_eq!(
+        forge.renumber(BRANCH_B, &[head], Uuid::new_v4()).await,
+        Renumbered::Current { main: base }
+    );
+    assert_eq!(&forge.head(BRANCH_B), head);
+}
+
+#[tokio::test]
+async fn incomplete_version_updates_are_never_published() {
+    let forge = Forge::new(false);
+    forge.write(
+        VERSION_SCRIPT,
+        "import sys\nif '--check' in sys.argv: sys.exit(1)\nopen('partial','w').close()\n",
+    );
+    forge.commit("broken version preparation");
+    forge.push("main");
+    let head = forge.branch_adding(BRANCH_B, 3, "feature");
+    assert_eq!(forge.failed(&head).await.0, "catalog_failed");
 }

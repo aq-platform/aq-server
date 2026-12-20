@@ -77,7 +77,18 @@ fn valid_name(name: &str) -> bool {
 /// The structured refusal (§6.8), keeping only its published fields.
 pub fn refusal(body: &Value) -> Option<Value> {
     let code = body["code"].as_str()?;
-    let known = crate::REFUSED.contains(&code)
+    let settings = matches!(
+        code,
+        "unknown_setting"
+            | "setting_forbidden"
+            | "secret_setting"
+            | "stale_revision"
+            | "invalid_setting"
+            | "operation_conflict"
+            | "read_only_setting"
+    );
+    let known = settings
+        || crate::REFUSED.contains(&code)
         || matches!(
             code,
             "unknown_command"
@@ -101,6 +112,23 @@ pub fn refusal(body: &Value) -> Option<Value> {
         "message":message,"effect":"not_applied","request_id":body["request_id"]});
     if body["retryable"].is_boolean() {
         r["retryable"] = body["retryable"].clone();
+    }
+    if settings {
+        for field in [
+            "key",
+            "unit",
+            "class",
+            "needs",
+            "use",
+            "nearest",
+            "current_revision",
+            "problems",
+            "operation_id",
+        ] {
+            if let Some(value) = body.get(field) {
+                r[field] = value.clone();
+            }
+        }
     }
     Some(r)
 }
@@ -143,6 +171,14 @@ pub async fn invoke(ctx: &Ctx, inv: &Invocation) -> Result<Value> {
 impl Invocation {
     fn failure(&self, mode: crate::Mode, err: Value) -> Value {
         match self.operation_id {
+            Some(id) if self.name == "settings.set" => {
+                let mut err = err;
+                err["operation_id"] = json!(id);
+                err["recovery"] = json!(format!(
+                    "Repeat the original settings.set request with --operation-id {id}."
+                ));
+                err
+            }
             Some(id) => with_operation_in(mode, err, id),
             None => err,
         }
@@ -158,6 +194,24 @@ impl Invocation {
                 r["operation_id"] = json!(id);
             }
             return Err(r);
+        }
+        if self.name == "task.workspace.request"
+            && let Some(code) = raw.body["error"].as_str()
+            && matches!(
+                (raw.status, code),
+                (400 | 422, "bad_request" | "invalid_request")
+                    | (403, "forbidden" | "target_share_not_granted")
+                    | (404, "not_found")
+                    | (409, "conflict")
+                    | (503, "maintenance" | "overloaded")
+            )
+            && let Some(message) = raw.body["message"]
+                .as_str()
+                .filter(|message| !message.is_empty() && message.len() <= 4096)
+        {
+            let mut refusal = error(code, message);
+            refusal["http_status"] = json!(raw.status);
+            return Err(self.failure(mode, refusal));
         }
         Err(self.failure(
             mode,
@@ -384,7 +438,17 @@ pub fn help(mode: Mode, tokens: &[String]) -> Option<Value> {
         .collect();
     let asked = args.iter().any(|t| *t == "--help" || *t == "-h");
     let text = match catalog::resolve(catalog::commands(), &words) {
-        Some((name, _)) if asked => flags::help(&name, mode.principal()),
+        Some((name, _)) if asked => flags::help(&name, mode.principal()).map(|mut text| {
+            if mode == Mode::Owner
+                && matches!(name.as_str(), "task.dependency.add" | "task.dependency.remove")
+            {
+                text.push_str(&format!(
+                    "\nAcross projects (owner): `{} tasks dependencies --help`, for example\n  tasks dependencies add TASK --project PROJECT --blocker-project-id BLOCKER_PROJECT --blocker-id BLOCKER\n",
+                    program()
+                ));
+            }
+            text
+        }),
         Some(_) => None,
         None => flags::group_help(&words),
     };
