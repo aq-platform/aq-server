@@ -1077,6 +1077,15 @@ async fn lfs_first_branch_publication_uploads_reverted_history_before_ref_and_re
         )
         .unwrap();
     }
+    // aq-git uploads only for commits newly reachable from the published
+    // branch, excluding the upstream main. Upstream main therefore must not
+    // already hold the asset history: point it at the unrelated approved
+    // commit, so the asset, revision 2 and its revert are all new upstream.
+    git(
+        &remotes.primary.dir.join("repo.git"),
+        &["update-ref", "refs/heads/main", &f.approved],
+    )
+    .await;
     let candidate = rpc(&socket, f.primary, "candidate.create", json!({
         "base":{"algorithm":"sha1","hex":f.history[0]},
         "sources":[{"oid":{"algorithm":"sha1","hex":f.history[2]},"retention_handle":f.main_handle}],
@@ -1094,17 +1103,15 @@ async fn lfs_first_branch_publication_uploads_reverted_history_before_ref_and_re
     let operation = Uuid::new_v4();
     let central = SocketGit::new(&socket);
     let pinned = CheckpointCandidate { id, head };
-    let token = std::fs::read(remotes.primary.dir.join("accepted-token")).unwrap();
-    private(
-        &remotes.primary.dir.join("accepted-token"),
-        b"fixture-access-revoked",
-    );
-    assert!(
-        central
-            .publish_checkpoint(operation, &target, &branch, None, pinned)
-            .await
-            .is_err()
-    );
+    // Deny only the upstream object upload. Git access stays valid, so aq-git
+    // keeps the refused publication pending for replay under the same
+    // operation (a Git authentication failure would be terminal instead).
+    remotes.primary.mode("upload-denied");
+    let denied = central
+        .publish_checkpoint(operation, &target, &branch, None, pinned)
+        .await
+        .expect_err("a denied LFS upload must refuse the publication");
+    assert_eq!(denied.code, "lfs_remote_denied", "{denied:?}");
     let remote_git = remotes.primary.dir.join("repo.git");
     git(&remote_git, &["config", "core.logAllRefUpdates", "true"]).await;
     let absent = tokio::process::Command::new(&wrapper)
@@ -1114,7 +1121,7 @@ async fn lfs_first_branch_publication_uploads_reverted_history_before_ref_and_re
         .await
         .unwrap();
     assert!(!absent.success(), "denied upload created the task branch");
-    private(&remotes.primary.dir.join("accepted-token"), &token);
+    remotes.primary.mode("available");
 
     // Forward the actual successful request to aq-git, consume its reply,
     // then close without acknowledging it to the server's normal Git port.
@@ -1184,10 +1191,22 @@ async fn lfs_first_branch_publication_uploads_reverted_history_before_ref_and_re
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_COUNT", "1")
-        .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+        // Scoped to the remote: the signed object origin refuses any
+        // request that carries the repository credential.
+        .env(
+            "GIT_CONFIG_KEY_0",
+            format!("http.{}.extraHeader", remotes.primary.url()),
+        )
         .env(
             "GIT_CONFIG_VALUE_0",
-            format!("Authorization: Bearer {}", access.trim()),
+            // The fixture accepts the token as GitHub-style Basic access.
+            format!(
+                "Authorization: Basic {}",
+                base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    format!("x-access-token:{}", access.trim()),
+                )
+            ),
         )
         .args([
             "-c",
@@ -1206,7 +1225,8 @@ async fn lfs_first_branch_publication_uploads_reverted_history_before_ref_and_re
         .unwrap();
     assert!(
         cloned.status.success(),
-        "fresh PR-head Git LFS checkout failed"
+        "fresh PR-head Git LFS checkout failed: {}",
+        String::from_utf8_lossy(&cloned.stderr)
     );
     let bytes = std::fs::read(fresh.join(ASSET)).unwrap();
     assert!(bytes == f.asset);
