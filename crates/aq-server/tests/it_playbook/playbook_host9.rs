@@ -2080,15 +2080,17 @@ mod delivery {
         assert_eq!(v2_10.commands.len(), v2_9.commands.len() + 1);
         assert_eq!(v2_9.events, v2_10.events);
         // Without environments (spec 0017, see playbook_environments) the
-        // record keeps 2.10.0 with only the milestone work.read extended.
+        // record keeps 2.10.0 with work.read, work.return and work.hold at 2.13.0.
         let milestone_catalog = {
             let record = aq_playbook_authoring::builtin::delivery(false);
             let pinned = aq_playbook_authoring::request::pinned_catalog(&record).unwrap();
-            assert_eq!(pinned.commands["work.read"].version, "2.12.0");
+            assert_eq!(pinned.commands["work.read"].version, "2.13.0");
             let mut historical = pinned.clone();
-            historical
-                .commands
-                .insert("work.read".into(), v2_10.commands["work.read"].clone());
+            for name in ["work.read", "work.return", "work.hold"] {
+                historical
+                    .commands
+                    .insert(name.into(), v2_10.commands[name].clone());
+            }
             assert_eq!(historical, v2_10);
             let kept = aq_playbook_authoring::request::catalog_for(&record, &pinned).unwrap();
             assert!(kept.commands.contains_key("judgment.assess"));
@@ -2161,18 +2163,12 @@ mod delivery {
         pub answer: Mutex<Settled>,
         /// (`complete` or the return reason, result) per call.
         pub calls: Mutex<Vec<(String, Uuid)>>,
-        /// Whether the task's pull request was merged outside delivery.
-        pub merged: Mutex<bool>,
-        /// The cutoff of each `release_stopped` call (stopped-attempt hold expiry).
-        pub released: Mutex<Vec<i64>>,
     }
     impl Default for Settle {
         fn default() -> Self {
             Self {
                 answer: Mutex::new(Settled::Completed),
                 calls: Mutex::default(),
-                merged: Mutex::default(),
-                released: Mutex::default(),
             }
         }
     }
@@ -2185,13 +2181,6 @@ mod delivery {
         async fn send_back(&self, result: Uuid, reason: &str) -> Result<Settled> {
             self.calls.lock().unwrap().push((reason.into(), result));
             Ok(*self.answer.lock().unwrap())
-        }
-        async fn merged_elsewhere(&self, _: Uuid, _: Uuid) -> Result<bool> {
-            Ok(*self.merged.lock().unwrap())
-        }
-        async fn release_stopped(&self, _: Uuid, cutoff_ms: i64) -> Result<Vec<Uuid>> {
-            self.released.lock().unwrap().push(cutoff_ms);
-            Ok(Vec::new())
         }
     }
 
@@ -2762,11 +2751,10 @@ mod delivery {
     }
 
     #[tokio::test]
-    async fn definitive_publication_rejection_uses_the_slow_followup_cadence() {
+    async fn definitive_publication_rejection_waits_one_decision_repeat() {
         let h = delivery(false).await;
         h.limits(DeliveryLimits {
-            decision_repeat_ms: 120_000,
-            hold_followup_interval_ms: 600_000,
+            decision_repeat_ms: 600_000,
             ..Default::default()
         })
         .await;
@@ -2841,7 +2829,7 @@ mod delivery {
             .execute(&h.pool().await)
             .await
             .unwrap();
-        h.later(119_999);
+        h.later(599_999);
         assert_eq!(
             h.asked().await,
             1,

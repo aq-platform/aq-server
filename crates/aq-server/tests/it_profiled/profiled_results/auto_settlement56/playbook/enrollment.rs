@@ -46,7 +46,7 @@ async fn independent_review_reads_the_assigned_result_revision_and_retained_comm
                 (lineage.workspace_id, lineage.project_id),
                 Some(&latest),
                 &node,
-                (false, 0, 1),
+                ((false, 0, 1), ""),
             )
             .await
             .unwrap()["facts"]

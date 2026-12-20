@@ -148,6 +148,16 @@ pub trait DeliveryOps: Send + Sync {
     }
     /// The title and body of the task's pull request.
     async fn pull_request_text(&self, workspace: Uuid, task: Uuid) -> Result<(String, String)>;
+    /// Catalog 2.13.0 `input_revision` of `task`
+    /// ([`crate::delivery_input`]), `None` where the Graph cannot be read.
+    async fn task_input(
+        &self,
+        _db: &mut PgConnection,
+        _workspace: Uuid,
+        _task: Uuid,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 pub struct DeliveryRuns<'a> {
@@ -398,26 +408,6 @@ impl DeliveryRuns<'_> {
             }
             _ => None,
         };
-        // The owner's rule for an expired hold: the returned task's next result
-        // replaces whatever the pull request branch holds by then.
-        let overwrite = match (name, task, &target, &retired) {
-            ("branch.publish", Some(task), Some(target), None)
-                if replay.is_none() && sqlx::query_scalar::<_, bool>(
-                    "SELECT COALESCE((SELECT reason=$2 FROM delivery_decisions WHERE task_id=$1 \
-                     AND decision='returned' ORDER BY decided_at_ms DESC LIMIT 1),false)",
-                )
-                .bind(task)
-                .bind(crate::delivery_decisions::HOLD_EXPIRED)
-                .fetch_one(self.pool)
-                .await? =>
-            {
-                match self.operations.commands().await {
-                    Some(commands) => commands.observe_task_branch(target, task).await.ok(),
-                    None => None,
-                }
-            }
-            _ => None,
-        };
         let accepting = Accepting {
             command: name,
             project: subject.project,
@@ -434,7 +424,6 @@ impl DeliveryRuns<'_> {
             target,
             result_ids: current.map(|r| (r.attempt_id, r.result_id)),
             retired,
-            overwrite,
         };
         let mut request = match delivery::frozen_request(self.pool, accepting, input, now()?)
             .await

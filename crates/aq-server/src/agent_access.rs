@@ -153,6 +153,34 @@ pub(crate) async fn activation_tree(
     Ok(raw)
 }
 
+/// The task's incoming relationships, one level deep: the tasks that block it
+/// with their states (catalog 2.13.0 `input_revision`).
+pub(crate) async fn dependency_context(
+    rt: &Runtime,
+    workspace: Uuid,
+    task: Uuid,
+) -> std::result::Result<Value, crate::error::AppError> {
+    let unavailable =
+        || crate::error::AppError::UpdatesUnavailable("Graph dependencies unavailable".into());
+    let raw = rt
+        .human_get(
+            &format!("/v1/workspaces/{workspace}/nodes/{task}/context"),
+            &[
+                ("depth".into(), "1".into()),
+                ("direction".into(), "incoming".into()),
+                ("limit".into(), "200".into()),
+                ("max_bytes".into(), "262144".into()),
+            ],
+            262_144,
+        )
+        .await
+        .map_err(|_| unavailable())?;
+    if !contract::upstream_valid("Context", &raw) || raw["node"]["id"] != json!(task) {
+        return Err(unavailable());
+    }
+    Ok(raw)
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentAccessConfig {

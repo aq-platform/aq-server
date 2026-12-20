@@ -137,6 +137,7 @@ pub(super) async fn plan(
                     },
                     redispatch: None,
                     external_merge: Some(operation),
+                    hold_digest: None,
                     repair_of,
                 });
                 continue;

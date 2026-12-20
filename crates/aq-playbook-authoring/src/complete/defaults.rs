@@ -213,7 +213,7 @@ mod tests {
             assert_eq!(parent.name, "parent");
             assert_eq!(children.len(), if delivery { 6 } else { 1 });
             let catalog = if delivery {
-                aq_playbook_host::project_facts::extend(request::catalog_2_10().unwrap())
+                aq_playbook_host::project_facts::extend(request::catalog_2_13().unwrap())
             } else {
                 request::catalog_2_3().unwrap()
             };

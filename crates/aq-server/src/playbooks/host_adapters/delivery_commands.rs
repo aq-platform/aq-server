@@ -59,6 +59,29 @@ impl ServerDelivery {
 
 #[async_trait::async_trait]
 impl DeliveryOps for ServerDelivery {
+    async fn task_input(
+        &self,
+        db: &mut PgConnection,
+        workspace: Uuid,
+        task: Uuid,
+    ) -> Result<Option<String>> {
+        use aq_playbook_domain::delivery_input;
+        let Some(runtime) = self.state.agent_access.clone() else {
+            return Ok(None);
+        };
+        let graph = super::GatewayGraph(runtime);
+        let (Ok(Some(node)), Ok(context)) = (
+            super::WorkGraph::node(&graph, workspace, task).await,
+            super::WorkGraph::dependencies(&graph, workspace, task).await,
+        ) else {
+            return Ok(None);
+        };
+        let blockers = delivery_input::blockers(&context, task);
+        delivery_input::revision(db, task, &node, &blockers)
+            .await
+            .map(Some)
+    }
+
     async fn target(&self, project: Uuid) -> Result<Option<DeliveryTarget>> {
         let binding = match crate::project_bindings::current(&self.state, project).await {
             Ok(record) if record.binding.enabled => record.binding,

@@ -389,10 +389,11 @@ impl Service {
         };
         let (charged, ended) = ports.routing.attempts(task).await?;
         let facts = (self.namespace_work(tx, task).await?, charged, ended);
-        let output = store::observed(tx, task, at, latest.as_ref(), &node, facts).await?;
+        let input = self.task_input(tx, (at.0, task), &node).await?;
+        let output = store::observed(tx, task, at, latest.as_ref(), &node, (facts, &input)).await?;
         let output = host10::for_catalog(output, version);
         let output = match version {
-            "2.6.0" | "2.7.0" | "2.8.0" | "2.9.0" | "2.12.0" => {
+            "2.6.0" | "2.7.0" | "2.8.0" | "2.9.0" | "2.12.0" | "2.13.0" => {
                 let conclusion = match &latest {
                     Some(l) => self.final_message(&l.ready(task, asked)).await?,
                     None => None,
@@ -421,6 +422,20 @@ impl Service {
             output
         };
         Ok(host_result("observed", output))
+    }
+
+    /// Catalog 2.13.0 `input_revision` of `task` in `workspace`, whose Graph
+    /// node is `node` ([`aq_playbook_domain::delivery_input`]).
+    pub(super) async fn task_input(
+        &self,
+        db: &mut PgConnection,
+        (workspace, task): (Uuid, Uuid),
+        node: &Value,
+    ) -> Result<String> {
+        use aq_playbook_domain::delivery_input;
+        let context = self.ports()?.graph.dependencies(workspace, task).await?;
+        let blockers = delivery_input::blockers(&context, task);
+        delivery_input::revision(db, task, node, &blockers).await
     }
 
     /// The whole final message posted by this result's worker attempt.
