@@ -6,7 +6,7 @@
 -- that names no task.
 SET LOCAL lock_timeout = '5s';
 
-ALTER TABLE performance_scheduling_decisions RENAME TO performance_scheduling_polls_0322;
+ALTER TABLE performance_scheduling_decisions RENAME TO performance_scheduling_polls_0324;
 ALTER INDEX performance_scheduling_decisions_age RENAME TO performance_scheduling_polls_0322_age;
 
 CREATE TABLE performance_scheduling_decisions (
@@ -22,9 +22,9 @@ CREATE INDEX performance_scheduling_decisions_age ON performance_scheduling_deci
 
 INSERT INTO performance_scheduling_decisions (task_id, reason, cause, count, first_seen_at_ms, last_seen_at_ms)
 SELECT task_id, reason, '', count(*), min(observed_at_ms), max(observed_at_ms)
-FROM performance_scheduling_polls_0322
+FROM performance_scheduling_polls_0324
 GROUP BY task_id, reason;
 
-DROP TABLE performance_scheduling_polls_0322;
+DROP TABLE performance_scheduling_polls_0324;
 
-UPDATE meta SET value='322' WHERE key='state_format_version';
+UPDATE meta SET value='324' WHERE key='state_format_version';

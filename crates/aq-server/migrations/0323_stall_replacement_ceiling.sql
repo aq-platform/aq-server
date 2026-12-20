@@ -5,4 +5,4 @@ UPDATE stall_settings
 SET value = value || '{"replacement_ceiling": 1}'::jsonb
 WHERE NOT value ? 'replacement_ceiling';
 
-UPDATE meta SET value='321' WHERE key='state_format_version';
+UPDATE meta SET value='323' WHERE key='state_format_version';
