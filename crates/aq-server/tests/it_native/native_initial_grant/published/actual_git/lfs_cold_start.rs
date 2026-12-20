@@ -1163,7 +1163,11 @@ async fn lfs_first_branch_publication_uploads_reverted_history_before_ref_and_re
     );
 
     let updates = git(&remote_git, &["reflog", "show", "--format=%H", &branch]).await;
-    assert_eq!(updates.lines().collect::<Vec<_>>(), [head], "branch updated more than once");
+    assert_eq!(
+        updates.lines().collect::<Vec<_>>(),
+        [head],
+        "branch updated more than once"
+    );
 
     // A clean PR-head checkout has neither central nor worker object caches.
     // It uses the real official LFS filter and only this fixture's authority.

@@ -39,7 +39,9 @@ pub(crate) fn diagnostic(operation: Uuid, wait: &Value) -> Option<Value> {
     let next_action = action(code)?;
     let repository: Uuid = wait["repository_id"].as_str()?.parse().ok()?;
     let generation = wait["binding_generation"].as_u64().filter(|g| *g > 0)?;
-    let head = wait["head"].as_str().filter(|h| aq_delivery::commands::object_id(h))?;
+    let head = wait["head"]
+        .as_str()
+        .filter(|h| aq_delivery::commands::object_id(h))?;
     Some(json!({"operation_id":operation,"repository_id":repository,
         "binding_generation":generation,"head":head,"cause":code,
         "responsible_service":"aq-git","next_action":next_action,
@@ -51,7 +53,10 @@ pub(crate) fn diagnostic(operation: Uuid, wait: &Value) -> Option<Value> {
 /// publication identity and payload hash were checked by SocketGit; the raw
 /// journal contributes only an allowlisted code, never its message or details.
 fn failure<'a>(journal: &'a Value, bound: &Value) -> Option<(&'a str, &'static str)> {
-    if journal["payload_hash"] != bound["payload_hash"]
+    if journal["version"] != 1
+        || journal["id"] != bound["operation_id"]
+        || !journal["result"].is_null()
+        || journal["payload_hash"] != bound["payload_hash"]
         || journal["generation"] != bound["generation"]
         || journal["status"] != "pending"
         || journal["phase"] != "intent"
@@ -204,13 +209,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn persisted_wait_is_due_at_its_scheduled_recheck() {
+        assert!(due(&json!({}), 0));
+        let request = json!({"lfs_publication_wait":{"next_check_at_ms":5000}});
+        assert!(!due(&request, 4999));
+        assert!(due(&request, 5000));
+    }
+
+    #[test]
     fn only_bound_pre_dispatch_lfs_failures_are_recoverable() {
-        let bound = json!({"payload_hash":"a".repeat(64),"generation":2,"status":"pending","phase":"intent"});
+        let bound = json!({"operation_id":Uuid::from_u128(1),"payload_hash":"a".repeat(64),"generation":2,"status":"pending","phase":"intent"});
         let mut journal = bound.clone();
+        journal["version"] = json!(1);
+        journal["id"] = bound["operation_id"].clone();
         journal["error"] =
             json!({"code":"lfs_remote_denied","message":"private upstream response"});
         assert_eq!(failure(&journal, &bound).unwrap().0, "lfs_remote_denied");
         for (key, value) in [
+            ("id", json!(Uuid::from_u128(2))),
             ("payload_hash", json!("b".repeat(64))),
             ("generation", json!(3)),
             ("status", json!("complete")),

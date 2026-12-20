@@ -7,14 +7,22 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 struct Publication {
     h: D,
+    fake: Arc<Fake>,
     operation: Uuid,
     request: Value,
     dir: tempfile::TempDir,
 }
 
+pub(super) async fn retain_fixture(pool: &sqlx::PgPool, attempt: Uuid, task: Uuid) {
+    sqlx::query("INSERT INTO lfs_source_receipts(receipt_id,kind,attempt_id,task_id,repository_id,binding_generation,operation_id,task_ref,base,head,object_count,object_bytes,recorded_at_ms) VALUES($1,'checkpoint',$2,$3,$4,1,$5,$6,$7,$8,1,1048576,0)")
+        .bind(Uuid::new_v4()).bind(attempt).bind(task).bind(default_target().git.repository_id)
+        .bind(Uuid::new_v4()).bind(aq_delivery::commands::task_branch(task)).bind(oid('b')).bind(oid('a'))
+        .execute(pool).await.unwrap();
+}
+
 impl Publication {
     async fn new() -> Self {
-        let (h, _) = harness().await;
+        let (h, fake) = harness().await;
         let (task, _) = h.stopped(h.scope.project_id, "success");
         let operation = h
             .accepted("branch.publish", json!({"task":task}))
@@ -35,12 +43,10 @@ impl Publication {
             .unwrap()
             .parse()
             .unwrap();
-        sqlx::query("INSERT INTO lfs_source_receipts(receipt_id,kind,attempt_id,task_id,repository_id,binding_generation,operation_id,task_ref,base,head,object_count,object_bytes,recorded_at_ms) VALUES($1,'checkpoint',$2,$3,$4,1,$5,$6,$7,$8,1,1048576,0)")
-            .bind(Uuid::new_v4()).bind(attempt).bind(task).bind(default_target().git.repository_id)
-            .bind(Uuid::new_v4()).bind(aq_delivery::commands::task_branch(task)).bind(oid('b')).bind(oid('a'))
-            .execute(&h.pool().await).await.unwrap();
+        retain_fixture(&h.pool().await, attempt, task).await;
         Self {
             h,
+            fake,
             operation,
             request,
             dir: tempfile::tempdir().unwrap(),
@@ -118,6 +124,63 @@ impl Publication {
 }
 
 #[tokio::test]
+async fn lfs_failed_checks_and_changed_pr_head_keep_custody_without_merge_or_settlement() {
+    let f = Publication::new().await;
+    let task: Uuid = f.request["task"].as_str().unwrap().parse().unwrap();
+    let attempts: i64 = sqlx::query_scalar("SELECT count(*) FROM execution_attempts")
+        .fetch_one(&f.h.pool().await)
+        .await
+        .unwrap();
+    assert_eq!(f.h.pass().await, 1);
+    f.h.accepted("pull_request.open", json!({"task":task}))
+        .await;
+    assert_eq!(f.h.pass().await, 1);
+    *f.fake.checks.lock().unwrap() = (ChecksState::Failed, vec!["asset verification".into()]);
+    f.h.accepted(
+        "pull_request.await_checks",
+        json!({"task":task,"deadline_ms":600_000}),
+    )
+    .await;
+    assert_eq!(f.h.pass().await, 1);
+    let completion = f.h.completions().await;
+    assert_eq!(completion.last().unwrap().1["outcome"], "failed");
+    assert!(f.h.settle.calls.lock().unwrap().is_empty());
+    // A green answer for a different PR head does not authorize the retained
+    // result's protected merge or release its object custody.
+    *f.fake.checks.lock().unwrap() = (ChecksState::Passed, vec![]);
+    *f.fake.pr_head.lock().unwrap() = oid('c');
+    f.h.accepted(
+        "pull_request.merge",
+        json!({"task":task,"method":"merge","expected_head_sha":oid('a')}),
+    )
+    .await;
+    assert_eq!(f.h.pass().await, 1);
+    assert!(
+        f.fake
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|line| !line.starts_with("merge ") && !line.starts_with("delete "))
+    );
+    assert!(f.h.settle.calls.lock().unwrap().is_empty());
+    let pool = f.h.pool().await;
+    let retained: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM lfs_source_receipts WHERE released_at_ms IS NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(retained, 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM execution_attempts")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        attempts
+    );
+}
+
+#[tokio::test]
 async fn lfs_publication_failure_keeps_the_original_operation_and_redacted_recovery_across_restart()
 {
     let f = Publication::new().await;
@@ -186,12 +249,40 @@ async fn lfs_publication_failure_keeps_the_original_operation_and_redacted_recov
     assert_eq!((status.as_str(), completed), ("running", None));
     assert!(f.h.completions().await.is_empty());
     assert!(f.h.settle.calls.lock().unwrap().is_empty());
+    let saved = f.request().await;
+    assert!(
+        lfs_publication_wait(
+            &pool,
+            &f.dir.path().join("unavailable.sock"),
+            &default_target(),
+            FrozenCommand::new(f.operation, "branch.publish", &saved),
+            at + 100_000,
+        )
+        .await
+        .unwrap()
+    );
+    let resumed = f.request().await;
+    assert_eq!(
+        resumed["lfs_publication_wait"]["last_change_at_ms"],
+        saved["lfs_publication_wait"]["last_change_at_ms"]
+    );
+    assert_eq!(
+        resumed["lfs_publication_wait"]["next_check_at_ms"],
+        at + 105_000
+    );
     // An empty process log after restart still exposes the durable source,
     // cause and next action through the existing diagnostics surface.
     let diagnostics = aq_server::platform_diagnostics::collect(
-        &pool, &Default::default(), &Default::default(), (f.h.f.state.clock)(),
-    ).await.unwrap();
-    let waits = diagnostics["delivery_dispatch"]["lfs_publication_waits"].as_array().unwrap();
+        &pool,
+        &Default::default(),
+        &Default::default(),
+        (f.h.f.state.clock)(),
+    )
+    .await
+    .unwrap();
+    let waits = diagnostics["delivery_dispatch"]["lfs_publication_waits"]
+        .as_array()
+        .unwrap();
     assert_eq!(waits.len(), 1);
     assert_eq!(waits[0]["operation_id"], json!(f.operation));
     assert_eq!(waits[0]["cause"], "lfs_grant_revoked");
