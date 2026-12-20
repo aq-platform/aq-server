@@ -43,13 +43,21 @@ pub async fn available(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
 fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key)?.as_str()
 }
+/// The limit provider of a stored choice, manual spec or saved profile.
+fn provider(choice: &Value) -> Option<&str> {
+    Some(aq_selection::antigravity_quota::limit_provider(
+        text(choice, "provider")?,
+        text(choice, "harness").unwrap_or_default(),
+        text(choice, "model").unwrap_or_default(),
+    ))
+}
 /// The class of a stored choice that pins its own level: a manual session's
 /// spec (`intelligence_class`) or a supervisor's saved profile (`profile_id`).
 /// A level's id is the class (spec 0014 §5.2), so nothing is looked up.
 pub fn pinned_cell(choice: &Value) -> Option<Cell> {
     let class = text(choice, "intelligence_class").or_else(|| text(choice, "profile_id"))?;
     Some(Cell {
-        provider: text(choice, "provider")?.into(),
+        provider: provider(choice)?.into(),
         intelligence_class: class.into(),
     })
 }
@@ -82,7 +90,7 @@ async fn occupancy(conn: &mut PgConnection) -> Result<Vec<(Cell, bool)>, sqlx::E
             continue;
         }
         let cell = pinned_cell(&spec).unwrap_or_else(|| Cell {
-            provider: text(&spec, "provider").unwrap_or("unknown").into(),
+            provider: provider(&spec).unwrap_or("unknown").into(),
             intelligence_class: "__unclassified".into(),
         });
         out.push((cell, status == "pending"));
@@ -97,7 +105,7 @@ fn attempt_cell(row: &sqlx::postgres::PgRow) -> Cell {
     // names no role snapshot; its attempt is counted, unclassified, and
     // nothing of its old catalog is read.
     let launched: Option<bool> = row.get("launched");
-    let provider = text(&choice, "provider");
+    let provider = provider(&choice);
     match (launched, profile, provider) {
         (Some(true), Some(class), Some(provider)) => Cell {
             provider: provider.into(),
@@ -634,6 +642,50 @@ mod wait_tests {
                 .unwrap()
                 .contains("openai standard-medium slot")
         );
+    }
+    #[test]
+    fn antigravity_claude_has_its_own_limits_and_running_counts() {
+        let choice = |model: &str| {
+            pinned_cell(
+                &serde_json::json!({"provider":"google","harness":"antigravity",
+                "model":model,"intelligence_class":"deep-high"}),
+            )
+            .unwrap()
+        };
+        let (claude, gemini) = (choice("claude-opus-5-5-high"), choice("gemini-4-neon-high"));
+        assert_eq!(claude.provider, "google-claude");
+        assert_eq!(gemini.provider, "google");
+        let limit = |provider: &str| crate::IndividualCellLimit {
+            provider: provider.into(),
+            intelligence_class: "deep-high".into(),
+            limit: Some(0),
+        };
+        let mut capacity = Capacity {
+            settings: crate::Settings {
+                limits: crate::Limits {
+                    provider_limits: vec![crate::ProviderLimit {
+                        provider: "google".into(),
+                        limit: Some(1),
+                    }],
+                    cell_limits: vec![limit("google")],
+                    ..Default::default()
+                },
+                revision: "1".into(),
+                active_mode: crate::Mode::Normal,
+                normal: None,
+                reduced: None,
+            },
+            // Membership names the credential provider only.
+            providers: Some(serde_json::json!(["google"])),
+            active: Some(vec![(claude.clone(), false)]),
+        };
+        // Gemini's paused cell and full provider limit leave Claude untouched.
+        assert_eq!(capacity.reason(Some(&claude)), None);
+        assert_eq!(capacity.reason(Some(&gemini)), Some(CEILING));
+        capacity.settings.limits.cell_limits = vec![limit("google-claude")];
+        assert_eq!(capacity.reason(Some(&claude)), Some(CEILING));
+        // The running Claude agent does not count against Gemini's provider limit.
+        assert_eq!(capacity.reason(Some(&gemini)), None);
     }
     #[test]
     fn one_advertised_harness_satisfies_the_route() {
