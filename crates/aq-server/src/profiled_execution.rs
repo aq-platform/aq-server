@@ -77,6 +77,7 @@ pub mod started;
 
 pub mod disposition;
 pub mod stopped;
+pub mod stopped_settlement;
 pub mod terminal_retention;
 
 pub mod human_results;

@@ -195,7 +195,9 @@ use aq_delivery::source_transport::{GitManifest, RetentionRecord, successful_rep
 mod upload;
 use base::{base_download, base_status, provision_base};
 pub use confirmation::{RecordedSourceConfirmation, load_confirmed_locked};
-pub(crate) use confirmation::{first_confirmed_locked, first_for_report_locked};
+pub(crate) use confirmation::{
+    first_confirmed_locked, first_for_report_locked, latest_for_attempt_locked,
+};
 use finalize::finalize;
 use upload::{begin, chunk, status};
 
