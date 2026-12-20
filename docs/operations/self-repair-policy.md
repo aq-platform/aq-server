@@ -150,9 +150,8 @@ a notice. Only a choice that widens scope reaches the owner.
 
 ## Settings text to apply
 
-The live documents are Settings in the database. The full new texts are in
-`~/.local/share/aq-ms1/self-repair/settings/`; each is the live text of
-2026-12-19 with the changes below. Apply them with the Settings commands (or
+The live documents are Settings in the database. The new texts are the live
+texts of 2026-12-19 with the changes below. Apply them with the Settings commands (or
 the dashboard) after the server with S4 is deployed, since the role texts
 rely on `stated_outcome`.
 
