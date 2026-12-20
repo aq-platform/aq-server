@@ -11,4 +11,4 @@ CREATE TABLE slot_readoptions (
   readopted_at_ms BIGINT NOT NULL
 );
 
-UPDATE meta SET value='323' WHERE key='state_format_version';
+UPDATE meta SET value='328' WHERE key='state_format_version';
