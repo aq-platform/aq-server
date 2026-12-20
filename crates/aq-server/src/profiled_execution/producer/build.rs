@@ -888,8 +888,11 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
             aq_role_settings::refusals::SourceFailure::BindingExpired,
         ));
     }
+    let windows = compiled.snapshot.selection_defaults();
+    let (offer_window_ms, preparation_window_ms) =
+        (windows.offer_window_ms, windows.preparation_window_ms);
     let deadline = [
-        time.checked_add(30000)
+        time.checked_add(offer_window_ms)
             .ok_or_else(|| refused("offer deadline overflow"))?,
         source.admission.expires_at_ms,
         decision.project.binding_observation.expires_at_ms,
@@ -907,7 +910,7 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
             offer: offer.clone(),
             clock: DeliveryClock::new(time, deadline)
                 .map_err(|_| refused("offer delivery clock"))?,
-            reservation_ttl_ms: 120000,
+            reservation_ttl_ms: preparation_window_ms,
             required_features: vec![
                 Feature::ArtifactTransferV1,
                 Feature::ServerMaterialV1,

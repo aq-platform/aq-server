@@ -9,7 +9,8 @@ use serde_json::{Value, json};
 
 pub(crate) const LFS: &str = "lfs_v1";
 pub(crate) const SUBMODULE: &str = "submodule_v1";
-/// Advertised by workers with node Git; accepted, not yet required (P9).
+/// Advertised by workers that start an attempt on a leased branch that is not their own
+/// task's; a repair task's grant requires it (P9).
 pub(crate) const LEASED_BRANCH: &str = "leased_branch_v1";
 const CHUNK: u64 = 32768;
 pub(crate) mod checkpoint;

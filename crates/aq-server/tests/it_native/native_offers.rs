@@ -28,6 +28,8 @@ mod history_caps;
 #[path = "native_offers/holds.rs"]
 mod holds;
 // Self-repair WS3: holds that end by themselves, and task.pause.
+#[path = "native_offers/launch_health.rs"]
+mod launch_health;
 #[path = "native_offers/launches.rs"]
 mod launches;
 #[path = "native_offers/lost.rs"]

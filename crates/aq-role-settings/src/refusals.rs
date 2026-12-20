@@ -130,6 +130,12 @@ pub enum OfferRefusal {
         required: SlotResources,
         available: SlotResources,
     },
+    /// Node `node_id`'s worker does not register `capability`, which the offer needs
+    /// (`leased_branch_v1` for a repair task starting on another task's branch).
+    NodeLacksCapability {
+        node_id: Uuid,
+        capability: String,
+    },
 }
 
 /// The bytes one source contributes to a startup text.
@@ -381,6 +387,7 @@ impl OfferRefusal {
             Self::NoNodeHasEnvironment { .. } => "no_node_has_environment",
             Self::SlotResourcesShort { .. } => "slot_resources_short",
             Self::NodeNotQualified { .. } => "node_not_qualified",
+            Self::NodeLacksCapability { .. } => "node_lacks_capability",
             Self::SubmoduleSource { .. } => "submodule_source",
             Self::HandoffCandidateNotReady { .. } => "handoff_candidate_not_ready",
         }
@@ -492,6 +499,9 @@ impl OfferRefusal {
                 node_id, harness, ..
             } => format!(
                 "AQ does not offer this task on node {node_id}: the project's sandbox_check failed there for {harness} (output_tail). It runs again when main moves, the node reboots or updates, or the Setting changes; an empty sandbox_check qualifies every node."
+            ),
+            Self::NodeLacksCapability { node_id, capability } => format!(
+                "AQ does not offer this task on node {node_id}: its worker does not register {capability}, which this task's start needs. Another node whose worker registers it gets the task; AQ rechecks when the worker registers again."
             ),
             Self::SlotResourcesShort {
                 node_id,

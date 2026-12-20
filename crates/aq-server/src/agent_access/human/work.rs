@@ -419,7 +419,6 @@ impl TaskWork<'_> {
             .chain(role_hold)
             .chain(offer_hold)
             .chain(graph_wait)
-            .chain(aq_human_work::launch_retry_wait(pool, id, (s.clock)().timestamp_millis()).await)
             .chain(owner_retry.filter(|reason| {
                 !supervised_recovery_available
                     || reason["code"] != "owner_retry_evidence_wait_expired"

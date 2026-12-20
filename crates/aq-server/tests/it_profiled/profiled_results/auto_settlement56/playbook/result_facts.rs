@@ -177,7 +177,6 @@ async fn zero_turn_permit_expiry_is_a_launch_failure_and_spends_no_budget() {
     let limits = aq_profiled_state::replacement::Limits {
         max_attempts: 1,
         max_uncharged_continuations: 0,
-        launch_retry_backoff: Default::default(),
     };
     assert_eq!(
         aq_profiled_state::replacement::charged(&priors, &limits).0,
@@ -957,7 +956,6 @@ async fn zero_turn_runner_failure_is_a_launch_failure() {
     let limits = aq_profiled_state::replacement::Limits {
         max_attempts: 1,
         max_uncharged_continuations: 0,
-        launch_retry_backoff: Default::default(),
     };
     assert_eq!(
         aq_profiled_state::replacement::charged(&priors, &limits).0,

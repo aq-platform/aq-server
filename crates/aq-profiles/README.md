@@ -184,7 +184,10 @@ The selection policy has one set of defaults for all profiles
 | `max_wake_attempts` | `3`: launches a task may have spent for a waiting session to still be woken (defaults only) |
 | `max_wake_lineage_elapsed_ms` | `86400000`: time since a task's first offer within which a waiting session is still woken (defaults only) |
 | `max_never_granted_offers` | `8`: offers of a task that may expire without ever being granted before the task is held (defaults only) |
-| `launch_retry_backoff` | `{"initial_delay_ms": 30000, "max_delay_ms": 300000}` (defaults only) |
+| `launch_retry_backoff` | `{"initial_delay_ms": 30000, "max_delay_ms": 300000}`: spacing of the offers to a node and harness past `launch_failure_streak_limit` (defaults only, current Settings apply) |
+| `launch_failure_streak_limit` | `3`: launch failures in a row on one node and harness after which the pair gets one offer at a time; `0` is off (defaults only, current Settings apply) |
+| `offer_window_ms` | `30000`: how long an offer waits for its node; 1 ms to 30 s, the freshness of the reads an offer rests on (defaults only, current Settings apply) |
+| `preparation_window_ms` | `120000`: how long a node may prepare an accepted offer before its grant; 1 ms to 120 s, the worker protocol's ceiling (defaults only, current Settings apply) |
 | `source_export_orphan_age_ms` | `3600000`: pending source reservations without a live attempt or operation are released after this age (1 ms–7 days, current Settings apply) |
 | `launch_deadline_ms` | `300000`: time after its grant within which a granted attempt's agent must start; past it the server ends the attempt as not started and offers its task again (defaults only, current Settings apply) |
 
@@ -194,12 +197,17 @@ earlier attempts' time never counts against a retry. A launch pins them
 with its policy, and the server reads them from the last attempt's pinned
 policy when it decides on a replacement; it has no limits of its own. An
 owner retry of a task a limit holds starts every budget again, the
-never-granted count and the cost budget included. The first verified nonstart
-can be retried as soon as its claim is released. The second consecutive
-nonstart waits `initial_delay_ms`, then each further one doubles the delay
-up to `max_delay_ms`. Both values are positive, and the maximum must be at
-least the initial delay. The scheduler uses the current Selection defaults
-and measures each delay from the latest claim release.
+never-granted count and the cost budget included. A task never waits for its
+own launch failures: a failed launch is ready again at once. Launch health
+belongs to the node and harness instead (`node_harness_launch_health`): a
+worker's launch-failure report, a stop before the agent's first turn and a
+verified nonstart each add one to the pair's streak, and a result with an agent
+turn, a new worker boot or a new worker build ends it. At
+`launch_failure_streak_limit` the pair gets one offer at a time, the first
+`initial_delay_ms` after its latest failure and each further one double that,
+up to `max_delay_ms` (both positive, the maximum at least the initial delay);
+the project supervisor is told once per streak, with the last error. Other
+nodes and harnesses keep getting the task.
 
 A save of the Selection defaults over HTTP keeps every key the request does
 not state.

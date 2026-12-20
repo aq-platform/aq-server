@@ -290,6 +290,49 @@ fn launch_deadline_defaults_in_older_snapshots_and_must_be_positive() {
         assert!(selection.check().unwrap_err().contains("launch deadline"));
     }
 }
+/// P5, P7: the launch streak limit and the offer and preparation windows default in older
+/// snapshots (and are omitted at their defaults, so digests stay the same); the windows stay
+/// within the protocol's ceilings.
+#[test]
+fn launch_streak_and_window_settings_default_in_older_snapshots() {
+    let snapshot = compile(&default_documents(), &defaults(), &limits()).unwrap();
+    let content: serde_json::Value = serde_json::from_slice(snapshot.canonical_bytes()).unwrap();
+    for key in [
+        "launch_failure_streak_limit",
+        "offer_window_ms",
+        "preparation_window_ms",
+    ] {
+        assert!(content["selection_defaults"].get(key).is_none(), "{key}");
+    }
+    let stored = Snapshot::from_stored_bytes(snapshot.canonical_bytes()).unwrap();
+    let mut selection = stored.selection_defaults().clone();
+    assert_eq!(
+        (
+            selection.launch_failure_streak_limit,
+            selection.offer_window_ms,
+            selection.preparation_window_ms
+        ),
+        (3, 30_000, 120_000)
+    );
+    selection.launch_failure_streak_limit = 0;
+    selection.offer_window_ms = 10_000;
+    selection.preparation_window_ms = 60_000;
+    assert!(selection.check().is_ok());
+    let saved = serde_json::to_value(&selection).unwrap();
+    assert_eq!(saved["launch_failure_streak_limit"], 0);
+    assert_eq!(saved["offer_window_ms"], 10_000);
+    assert_eq!(saved["preparation_window_ms"], 60_000);
+    for (offer, preparation) in [
+        (0, 60_000),
+        (30_001, 60_000),
+        (10_000, 0),
+        (10_000, 120_001),
+    ] {
+        selection.offer_window_ms = offer;
+        selection.preparation_window_ms = preparation;
+        assert!(selection.check().unwrap_err().contains("window"));
+    }
+}
 #[test]
 fn a_profile_is_its_candidates_and_selection_is_optional() {
     let source = &INTELLIGENCE[..INTELLIGENCE.find("\n## Selection").unwrap()];

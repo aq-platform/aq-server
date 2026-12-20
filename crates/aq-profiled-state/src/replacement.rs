@@ -1,7 +1,6 @@
 //! The pure B4 replacement decision over a task's started-attempt history (moved out of the
 //! aq-server lib). The server loads the facts (`Prior`) and acts on the `Assessment`.
 use crate::{Effects, Retention, Status, Stop};
-use aq_profiles::roles::LaunchRetryBackoff;
 use aq_session_protocol::ArtifactRef;
 use uuid::Uuid;
 
@@ -25,18 +24,16 @@ pub fn evidence(
     })
 }
 
-/// A task's retry budget and launch wait. The budget comes from the latest
-/// pinned policy where available. The wait follows current Selection defaults.
+/// A task's retry budget. It comes from the latest pinned policy where available.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub max_attempts: u32,
     pub max_uncharged_continuations: u32,
-    pub launch_retry_backoff: LaunchRetryBackoff,
 }
 impl Limits {
     /// The retry budgets come from the latest attempt's pinned policy when available, and
     /// never below the current Setting.
-    /// The launch backoff and any absent budget values come from current Settings.
+    /// Any absent budget value comes from current Settings.
     pub fn of(
         pinned: Option<&aq_profiles::SelectionPolicy>,
         settings: &aq_profiles::roles::SelectionDefaults,
@@ -49,7 +46,6 @@ impl Limits {
             max_uncharged_continuations: pinned
                 .and_then(|p| p.max_uncharged_continuations)
                 .unwrap_or(settings.max_uncharged_continuations),
-            launch_retry_backoff: settings.launch_retry_backoff,
         }
     }
 }
@@ -62,7 +58,6 @@ pub struct Prior {
     pub offered_at_ms: Option<u64>,
     pub holds_task: bool,
     pub released: bool,
-    pub released_at_ms: Option<u64>,
     pub status: Status,
     pub execution_deadline_ms: Option<u64>,
     pub stop: Stop,
@@ -100,7 +95,7 @@ pub struct Replacement {
 }
 impl Replacement {
     /// The closure owner frees a verified nonstart before scheduling can
-    /// admit its successor. That release starts any launch backoff.
+    /// admit its successor.
     pub fn waiting_for_launch_release(&self) -> bool {
         self.needs_release && launch_stop_receipt(&self.stop_receipt)
     }
@@ -179,47 +174,6 @@ fn launch_stop_receipt(receipt: &ArtifactRef) -> bool {
     id.starts_with(aq_machine_control::lapse::RECEIPT) || id.starts_with("aq.launch-closure/")
 }
 
-pub const LAUNCH_BACKOFF: &str = "launch_retry_backoff";
-
-/// The first verified worker failure can continue right away. Repeated nonstarts
-/// wait from claim release. Repeated launch failures wait from the receipt
-/// of the original result, including when the scheduler can release and offer in one poll.
-pub fn launch_retry_after(priors: &[Prior], backoff: LaunchRetryBackoff) -> Option<(Uuid, u64)> {
-    let mut ordered = priors.iter().collect::<Vec<_>>();
-    ordered.sort_by_key(|p| (p.offered_at_ms, p.attempt_id));
-    launch_retry_after_ordered(&ordered, backoff)
-}
-
-fn launch_retry_after_ordered(
-    ordered: &[&Prior],
-    backoff: LaunchRetryBackoff,
-) -> Option<(Uuid, u64)> {
-    let last = ordered.last()?;
-    let (anchor, same_kind): (u64, fn(&Prior) -> bool) = if let Some(at) = last.launch_failed_at_ms
-    {
-        last.verify_settlement().ok()?;
-        last.receipts().ok()?;
-        (at, Prior::launch_failed)
-    } else {
-        if last.holds_task {
-            return None;
-        }
-        (last.released_at_ms?, Prior::proven_nonstart)
-    };
-    let consecutive = ordered
-        .iter()
-        .rev()
-        .take_while(|p| same_kind(p) && !p.forgiven)
-        // A positive initial delay has reached any u64 cap after 64 doublings.
-        .take(u64::BITS as usize + 2)
-        .count();
-    let exponent = consecutive.checked_sub(2)? as u32;
-    let delay = backoff
-        .initial_delay_ms
-        .saturating_mul(2u64.saturating_pow(exponent))
-        .min(backoff.max_delay_ms);
-    Some((last.attempt_id, anchor.saturating_add(delay)))
-}
 /// The started attempts charged to the retry budget, counted as [`assess`] counts them (owner
 /// and service stops may be exempt under spec 0007 Q1, and verified platform
 /// failures are always uncharged), and the latest attempt.
@@ -405,12 +359,6 @@ fn lineage_budget(
     if charge_budget && attempts_started - exempt_attempts >= limits.max_attempts {
         return Err("lineage_retry_budget_exhausted");
     }
-    if charge_budget
-        && launch_retry_after_ordered(ordered, limits.launch_retry_backoff)
-            .is_some_and(|(_, next)| now < next)
-    {
-        return Err(LAUNCH_BACKOFF);
-    }
     // Lineage time is recorded, never charged: each attempt has its own window (its execution
     // profile's wall time) and a retry is limited by `max_attempts` alone. It is the sum of the
     // charged attempts' windows, each from its publication to the next one (or now).
@@ -477,7 +425,6 @@ mod tests {
             offered_at_ms: Some(offered_at_ms),
             holds_task: true,
             released: false,
-            released_at_ms: None,
             status: Status::Finished,
             execution_deadline_ms: Some(offered_at_ms + 60_000),
             stop: Stop::Stopped {
@@ -504,7 +451,6 @@ mod tests {
         Limits {
             max_attempts: 3,
             max_uncharged_continuations: 5,
-            launch_retry_backoff: LaunchRetryBackoff::default(),
         }
     }
     fn released(mut prior: Prior) -> Prior {
@@ -600,71 +546,37 @@ mod tests {
         );
     }
 
+    /// P5: a task never waits for its own launch failures (launch health is the node's and
+    /// harness's): repeated nonstarts and launch failures are replaced at once, uncharged.
     #[test]
-    fn repeated_verified_nonstarts_wait_without_spending_the_execution_budget() {
+    fn repeated_launch_failures_are_replaced_at_once_without_spending_the_budget() {
         let limits = Limits {
             max_attempts: 1,
             max_uncharged_continuations: 0,
-            ..budget()
         };
-        let first = released(failed_prior(1_000));
-        let second = released(failed_prior(2_000));
-        let mut failures = [first, second];
-        for attempt in &mut failures {
-            attempt.stop = Stop::NotStarted {
-                receipt: receipt(&format!(
-                    "{}{}",
-                    aq_machine_control::lapse::RECEIPT,
-                    attempt.attempt_id
-                )),
-            };
-            attempt.released_at_ms = Some(3_000);
-        }
+        let mut failures = [released(failed_prior(1_000)), failed_prior(2_000)];
+        failures[0].stop = Stop::NotStarted {
+            receipt: receipt(&format!(
+                "{}{}",
+                aq_machine_control::lapse::RECEIPT,
+                failures[0].attempt_id
+            )),
+        };
+        failures[1].launch_failed_at_ms = Some(2_500);
         assert_eq!(charged(&failures, &limits).0, 0);
-        assert_eq!(
-            launch_retry_after(&failures, limits.launch_retry_backoff),
-            Some((failures[1].attempt_id, 33_000))
-        );
-        assert_eq!(
-            assess(&failures, &limits, 32_999),
-            Assessment::Blocked(LAUNCH_BACKOFF)
-        );
-        let Assessment::Replace(retry) = assess(&failures, &limits, 33_000) else {
-            panic!("the same ticket can continue when the backoff elapses");
+        let Assessment::Replace(retry) = assess(&failures, &limits, 2_501) else {
+            panic!("a task is not delayed by its own launch failures");
         };
         assert_eq!((retry.attempts_started, retry.exempt_attempts), (2, 2));
-        assert!(!retry.needs_release);
+        assert_eq!(retry.predecessor, failures[1].attempt_id);
+        assert!(retry.needs_release);
         let mut actual_failure = failures.to_vec();
+        actual_failure[1] = released(actual_failure[1].clone());
         actual_failure.push(failed_prior(34_000));
         assert_eq!(
             assess(&actual_failure, &limits, 35_000),
             Assessment::Blocked("lineage_retry_budget_exhausted")
         );
-    }
-
-    #[test]
-    fn repeated_launch_failures_wait_before_same_poll_release() {
-        let mut first = released(failed_prior(1_000));
-        first.launch_failed_at_ms = Some(1_500);
-        let mut second = failed_prior(3_000);
-        second.launch_failed_at_ms = Some(3_500);
-        let limits = budget();
-        let history = [first, second];
-        let next = 3_500 + limits.launch_retry_backoff.initial_delay_ms;
-        assert_eq!(
-            launch_retry_after(&history, limits.launch_retry_backoff),
-            Some((history[1].attempt_id, next))
-        );
-        assert_eq!(charged(&history, &limits).0, 0);
-        assert_eq!(
-            assess(&history, &limits, next - 1),
-            Assessment::Blocked(LAUNCH_BACKOFF)
-        );
-        let Assessment::Replace(retry) = assess(&history, &limits, next) else {
-            panic!("the next poll after the delay must admit continuation");
-        };
-        assert!(retry.needs_release);
-        assert_eq!(retry.predecessor, history[1].attempt_id);
     }
 
     #[test]
@@ -677,7 +589,6 @@ mod tests {
         let limits = Limits {
             max_attempts: 3,
             max_uncharged_continuations: 1,
-            launch_retry_backoff: LaunchRetryBackoff::default(),
         };
         let mut history = vec![
             interrupted,
@@ -695,52 +606,6 @@ mod tests {
             assess(&history, &limits, 5_001),
             Assessment::Blocked("lineage_retry_budget_exhausted")
         );
-    }
-
-    #[test]
-    fn launch_backoff_uses_current_settings_and_the_latest_release_time() {
-        let settings = aq_profiles::roles::SelectionDefaults {
-            launch_retry_backoff: LaunchRetryBackoff {
-                initial_delay_ms: 10_000,
-                max_delay_ms: 15_000,
-            },
-            ..Default::default()
-        };
-        let pinned = aq_profiles::roles::SelectionDefaults::default().policy(1, Vec::new());
-        let limits = Limits::of(Some(&pinned), &settings);
-        let mut failures = Vec::new();
-        for index in 1..=3 {
-            let mut attempt = released(failed_prior(index * 1_000));
-            attempt.stop = Stop::NotStarted {
-                receipt: receipt("aq.launch-closure/verified"),
-            };
-            attempt.released_at_ms = Some(index * 1_000 + 500);
-            failures.push(attempt);
-        }
-        assert_eq!(
-            launch_retry_after(&failures[..1], settings.launch_retry_backoff),
-            None
-        );
-        assert!(matches!(
-            assess(&failures[..1], &limits, 1_500),
-            Assessment::Replace(_)
-        ));
-        for (index, wake_at) in [(2, 12_500), (3, 18_500)] {
-            let history = &failures[..index];
-            assert_eq!(
-                launch_retry_after(history, settings.launch_retry_backoff),
-                Some((history[index - 1].attempt_id, wake_at))
-            );
-            assert_eq!(charged(history, &limits).0, 0);
-            assert_eq!(
-                assess(history, &limits, wake_at - 1),
-                Assessment::Blocked(LAUNCH_BACKOFF)
-            );
-            assert!(matches!(
-                assess(history, &limits, wake_at),
-                Assessment::Replace(_)
-            ));
-        }
     }
 
     #[test]
@@ -1023,7 +888,6 @@ mod tests {
         let one = Limits {
             max_uncharged_continuations: 1,
             max_attempts: 1,
-            ..budget()
         };
         let mut stopped = forgiven.clone().map(released).map(exempt).to_vec();
         stopped.push(exempt(long(now)));
@@ -1088,7 +952,6 @@ mod tests {
         let wide = Limits {
             max_attempts: 32,
             max_uncharged_continuations: 0,
-            ..budget()
         };
         assert!(matches!(
             assess(&history, &wide, now),
@@ -1131,7 +994,6 @@ mod tests {
         let all = |n: u64| Limits {
             max_attempts: n as u32,
             max_uncharged_continuations: n as u32 + 5,
-            ..budget()
         };
         assert_eq!(Limits::of(None, &settings), all(4));
         let mut pinned = aq_profiles::roles::SelectionDefaults {
