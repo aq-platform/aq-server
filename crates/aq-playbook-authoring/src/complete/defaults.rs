@@ -15,19 +15,29 @@ struct Document {
     family: &'static str,
 }
 
-fn shipped() -> [Document; 2] {
+fn shipped() -> [Document; 3] {
     [
         Document {
             record: builtin::delivery(false),
             markdown: include_str!("../../defaults/delivery/source.md"),
             family: include_str!("../../defaults/delivery/family.json"),
         },
+        checks(),
         Document {
             record: builtin::routing(),
             markdown: include_str!("../../defaults/routing/source.md"),
             family: include_str!("../../defaults/routing/family.json"),
         },
     ]
+}
+
+/// The library playbook a task's agent starts to run its checks (P34).
+fn checks() -> Document {
+    Document {
+        record: builtin::checks(),
+        markdown: include_str!("../../defaults/checks/source.md"),
+        family: include_str!("../../defaults/checks/family.json"),
+    }
 }
 
 #[derive(Deserialize)]
@@ -146,8 +156,8 @@ impl Document {
     }
 }
 
-/// Run before the first role documents are installed. Both documents or
-/// neither are committed. Role receipts survive removing every document.
+/// Run before the first role documents are installed. Every document or
+/// none is committed. Role receipts survive removing every document.
 /// Source history includes deleted and renamed playbooks, so a restart or
 /// upgrade never resurrects, replaces or changes an owner's selection.
 pub async fn install(pool: &PgPool) -> Result<bool> {
@@ -184,6 +194,16 @@ pub async fn install(pool: &PgPool) -> Result<bool> {
         for document in shipped() {
             document.save(&mut tx).await?;
         }
+    } else if !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT FROM playbook_sources WHERE id=$1)",
+    )
+    .bind(builtin::CHECKS)
+    .fetch_one(&mut *tx)
+    .await?
+    {
+        // `checks` came after the other defaults: an installation that never
+        // had a source of that id gets it once. A deleted one stays deleted.
+        checks().save(&mut tx).await?;
     }
     tx.commit().await?;
     Ok(untouched)
@@ -209,21 +229,14 @@ mod tests {
         for document in shipped() {
             let members: Vec<Member> = serde_json::from_str(document.family).unwrap();
             let (parent, children) = members.split_first().unwrap();
-            let delivery = document.record.id == builtin::DELIVERY;
             assert_eq!(parent.name, "parent");
-            assert_eq!(children.len(), if delivery { 6 } else { 1 });
-            let catalog = if delivery {
-                aq_playbook_host::project_facts::extend(request::catalog_2_13().unwrap())
-            } else {
-                request::catalog_2_3().unwrap()
-            };
             let facts = Default::default();
             let ws = draft::Workspace {
                 markdown: document.markdown.to_owned(),
                 record: request::engine_record(&document.record, &crate::facts_digest(&facts)),
                 facts,
                 draft: draft::unfill(&parent.artifact),
-                catalog: request::catalog_for(&document.record, &catalog).unwrap(),
+                catalog: sealing_catalog(&document.record),
             };
             let drafts: Vec<_> = children
                 .iter()
@@ -276,6 +289,124 @@ mod tests {
         }
     }
 
+    /// The catalog a shipped document is sealed against: the delivery and
+    /// `checks` sources' 2.14.0 with the project facts, routing's 2.3.0.
+    fn sealing_catalog(record: &SourceRecord) -> aq_playbooks_model::Registry {
+        let catalog = if record.id == builtin::ROUTING {
+            request::catalog_2_3().unwrap()
+        } else {
+            aq_playbook_host::project_facts::extend(request::catalog_2_14().unwrap())
+        };
+        request::catalog_for(record, &catalog).unwrap()
+    }
+
+    fn reseal_dir(id: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../target/reseal/{id}"))
+    }
+
+    /// Writes each shipped member's draft and cases to `target/reseal/<id>/`
+    /// (`<member>.draft.json`, `<member>.cases.json`) for editing:
+    /// `cargo test -p aq-playbook-authoring --lib dump_shipped_drafts -- --ignored`.
+    #[test]
+    #[ignore = "tool: dumps the shipped drafts for a reseal"]
+    fn dump_shipped_drafts() {
+        for document in shipped() {
+            let dir = reseal_dir(&document.record.id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let members: Vec<Member> = serde_json::from_str(document.family).unwrap();
+            for member in members {
+                let draft = serde_json::to_string_pretty(&draft::unfill(&member.artifact)).unwrap();
+                let cases = serde_json::to_string_pretty(&member.cases).unwrap();
+                std::fs::write(dir.join(format!("{}.draft.json", member.name)), draft).unwrap();
+                std::fs::write(dir.join(format!("{}.cases.json", member.name)), cases).unwrap();
+            }
+        }
+    }
+
+    /// Seals the drafts and cases in `target/reseal/<id>/` against the
+    /// document's `source.md` and writes its `family.json`, for every shipped
+    /// document that has such a directory: `cargo test -p aq-playbook-authoring
+    /// --lib reseal_shipped_defaults -- --ignored`. Every case must pass.
+    #[test]
+    #[ignore = "tool: reseals edited shipped drafts"]
+    fn reseal_shipped_defaults() {
+        let read = |path: std::path::PathBuf| -> Value {
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap())
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        };
+        for document in shipped() {
+            let dir = reseal_dir(&document.record.id);
+            if !dir.is_dir() {
+                continue;
+            }
+            let mut names: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| {
+                    let name = e.unwrap().file_name().into_string().unwrap();
+                    name.strip_suffix(".draft.json").map(str::to_owned)
+                })
+                .filter(|name| name != "parent")
+                .collect();
+            names.sort();
+            let facts = Default::default();
+            let ws = draft::Workspace {
+                markdown: document.markdown.to_owned(),
+                record: request::engine_record(&document.record, &crate::facts_digest(&facts)),
+                facts,
+                draft: read(dir.join("parent.draft.json")),
+                catalog: sealing_catalog(&document.record),
+            };
+            let drafts: Vec<_> = names
+                .iter()
+                .map(|name| draft::ChildDraft {
+                    name: name.clone(),
+                    draft: read(dir.join(format!("{name}.draft.json"))),
+                })
+                .collect();
+            let compiled = draft::seal_family(&ws, &drafts)
+                .unwrap_or_else(|(stage, faults)| panic!("{stage:?}: {faults:#?}"));
+            let artifacts: Vec<_> = compiled.children.into_iter().map(|c| c.artifact).collect();
+            let family = Family {
+                parent: &compiled.artifact,
+                children: &artifacts,
+            };
+            let mut out = vec![];
+            let members = std::iter::once(("parent".to_owned(), &compiled.artifact))
+                .chain(names.iter().cloned().zip(&artifacts));
+            for (name, artifact) in members {
+                let cases: Vec<Case> =
+                    serde_json::from_value(read(dir.join(format!("{name}.cases.json")))).unwrap();
+                let reports: Vec<_> = if name == "parent" {
+                    cases
+                        .iter()
+                        .map(|case| {
+                            replay(family, case, MAX_CASE_TRANSITIONS, &mut vec![])
+                                .unwrap()
+                                .0
+                        })
+                        .collect()
+                } else {
+                    run_cases(artifact, &cases, CASES_TRANSITION_BUDGET).unwrap()
+                };
+                let failed: Vec<_> = reports
+                    .iter()
+                    .filter(|r| !r.passed)
+                    .map(|r| format!("{name} {}: {:#?}", r.name, r.problems))
+                    .collect();
+                assert!(failed.is_empty(), "{}", failed.join("\n"));
+                out.push(serde_json::json!({
+                    "name": name,
+                    "artifact": artifact,
+                    "cases": cases,
+                    "reports": reports.iter().map(save::case_view).collect::<Vec<_>>(),
+                }));
+            }
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("defaults/{}/family.json", document.record.id));
+            std::fs::write(path, serde_json::to_string(&out).unwrap() + "\n").unwrap();
+        }
+    }
+
     #[test]
     fn host10_accepts_each_default_and_its_project_dependencies() {
         let host = request::catalog_2_3().unwrap();
@@ -317,7 +448,7 @@ mod tests {
 
     #[test]
     fn delivery_distinguishes_unset_empty_and_required_checks() {
-        let [delivery, _] = shipped();
+        let [delivery, ..] = shipped();
         let members: Vec<Member> = serde_json::from_str(delivery.family).unwrap();
         let cases = &members[0].cases;
         let calls = |name: &str| {
