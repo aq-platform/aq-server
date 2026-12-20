@@ -18226,7 +18226,7 @@
       "principals": {
         "agent": {
           "body": "params",
-          "params_digest": "sha256:db761f5ff1f90562d8797203ce9b7a1b1a8ac704f357c8eafcd84f339f6cc5a3",
+          "params_digest": "sha256:f6740d603dd49bc943f90df39d22bf84d07a24956e3cb38751810f6523024615",
           "params_schema": {
             "$defs": {
               "requirement": {
@@ -18343,6 +18343,10 @@
                   "read",
                   "write"
                 ]
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
               },
               "service": {
                 "const": "postgres"

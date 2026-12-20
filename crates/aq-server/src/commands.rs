@@ -272,17 +272,14 @@ async fn invoke(
             .into_response();
         }
     };
-    let request: CommandRequest = match serde_json::from_slice::<Value>(&body)
-        .ok()
-        .and_then(|v| serde_json::from_value(v).ok())
-    {
-        Some(r) => r,
-        None if body.is_empty() => CommandRequest::default(),
-        None => {
+    let request: CommandRequest = match serde_json::from_slice::<CommandRequest>(&body) {
+        Ok(r) => r,
+        Err(_) if body.is_empty() => CommandRequest::default(),
+        Err(cause) => {
             let refusal = error(
                 RefusalCode::InvalidRequest,
                 spec.name,
-                "The body must be a CommandRequest.",
+                &format!("The body must be a CommandRequest: {cause}"),
                 request_id,
             );
             if spec.name == "task.workspace.request"

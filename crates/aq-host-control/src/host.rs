@@ -284,8 +284,21 @@ impl Steps for CommandHost {
         }
     }
     async fn activate(&self, request: &Request, commit: &str) -> Result<(), String> {
-        self.run("activate", &self.config.activate, request, Some(commit))
-            .await
+        let result = self
+            .run("activate", &self.config.activate, request, Some(commit))
+            .await;
+        // A replay can hit the adapter's old-image guard after the switch
+        // already completed. Readiness must confirm the exact target, and a
+        // supervisor rollout failure must still fail the deployment.
+        let rollout_failed = self
+            .rollout
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        if result.is_err() && !rollout_failed && self.probe(Some(commit)).await.is_ok() {
+            return Ok(());
+        }
+        result
     }
     async fn restart(&self, request: &Request) -> Result<(), String> {
         self.run("restart", &self.config.restart, request, None)
@@ -376,6 +389,116 @@ mod tests {
             spool.display().to_string()
         );
         CommandHost::new(HostConfig::from_toml(&text).unwrap()).unwrap()
+    }
+
+    /// A local readiness endpoint whose response follows the simulated switch.
+    async fn ready_host(dir: &Path, extra: &str) -> (CommandHost, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let response_file = dir.join("readiness.json");
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                if stream.read(&mut request).await.unwrap() == 0 {
+                    continue;
+                }
+                let body = std::fs::read_to_string(&response_file).unwrap();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let config = HostConfig::from_toml(&format!(
+            "spool_dir={:?}\nhealth_url='http://{address}/readyz'\n{extra}",
+            dir.display().to_string()
+        ))
+        .unwrap();
+        (CommandHost::new(config).unwrap(), server)
+    }
+
+    #[tokio::test]
+    async fn activation_reentry_after_the_switch_succeeds_and_settles_as_deployed() {
+        use crate::executor::execute;
+        use crate::protocol::Outcome;
+        use crate::settle::{State, from_receipt};
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("activate.sh");
+        let readiness = dir.path().join("readiness.json");
+        let switched = dir.path().join("switched");
+        std::fs::write(
+            &script,
+            format!(
+                "if test -f {switched:?}; then echo 'A different release now owns the server' >&2; exit 1; fi\nprintf '%s' '{{\"database\":\"ok\",\"source_revision\":\"{commit}\"}}' > {readiness:?}\ntouch {switched:?}\n",
+                commit = "a".repeat(40),
+            ),
+        )
+        .unwrap();
+        let (h, server) = ready_host(
+            dir.path(),
+            &format!("build=['true']\nactivate=['sh',{script:?}]\nrollback=['false']"),
+        )
+        .await;
+        let req = request();
+        for _ in 0..2 {
+            let receipt = execute(&h, &req, &|| 0).await;
+            assert_eq!(receipt.outcome, Outcome::Succeeded, "{receipt:?}");
+            assert_eq!(receipt.error, None);
+            assert_eq!(receipt.commit, req.commit);
+            assert!(receipt.well_formed());
+            assert_eq!(
+                from_receipt(req.kind, req.commit.as_deref(), &receipt).state,
+                State::Succeeded
+            );
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn activation_errors_require_a_healthy_target_and_no_rollout_failure() {
+        use crate::executor::execute;
+        use crate::protocol::{ErrorCode, Outcome};
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("rollout.log");
+        let (h, server) = ready_host(
+            dir.path(),
+            &format!("activate=['sh','-c','exit 1']\nsupervisor_rollout_log={log:?}"),
+        )
+        .await;
+        for (database, revision) in [("down", "a".repeat(40)), ("ok", "b".repeat(40))] {
+            std::fs::write(
+                dir.path().join("readiness.json"),
+                serde_json::json!({"database": database, "source_revision": revision}).to_string(),
+            )
+            .unwrap();
+            assert!(h.activate(&request(), &"a".repeat(40)).await.is_err());
+        }
+        std::fs::write(
+            dir.path().join("readiness.json"),
+            serde_json::json!({"database": "ok", "source_revision": "a".repeat(40)}).to_string(),
+        )
+        .unwrap();
+        let (rollout_host, rollout_server) = ready_host(
+            dir.path(),
+            &format!(
+                "build=['true']\nactivate=['sh','-c','echo prove_delivery fresh_command: FAIL > {log}; exit 1']\nrollback=['false']\nsupervisor_rollout_log={log:?}",
+                log = log.display().to_string(),
+            ),
+        )
+        .await;
+        let mut req = request();
+        req.health_timeout_secs = 0;
+        let receipt = execute(&rollout_host, &req, &|| 0).await;
+        assert_eq!(receipt.outcome, Outcome::Failed);
+        assert_eq!(receipt.error, Some(ErrorCode::ActivationFailed));
+        assert!(receipt.detail.contains("target release remains healthy"));
+        assert!(receipt.rollout.is_some());
+        assert!(receipt.well_formed());
+        server.abort();
+        rollout_server.abort();
     }
 
     #[test]
