@@ -142,7 +142,8 @@ def select(cases, requested, *, require_all):
     unknown = sorted(set(requested) - set(names))
     if unknown:
         raise SelectionError("unknown cases: " + ", ".join(unknown))
-    wanted = set(requested) if requested else set(names)
+    # No explicit selection runs every required case; an optional case runs only when named.
+    wanted = set(requested) if requested else {case.name for case in cases if case.required}
     selected = [case for case in cases if case.name in wanted]
     if not selected:
         raise SelectionError("empty test selection")

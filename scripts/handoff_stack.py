@@ -64,6 +64,17 @@ POLL_S = 3
 PRESENCE_PREFIX = "aq.scoped-material-presence-qualification/"
 PRESENCE_MAX_TTL_MS = 30000
 SYNC_EVERY_S = 15
+SERVER_LOG = "info,aq_refusal=debug,aq_server::profiled_execution=debug"
+# Why interrupted-publication cannot run against the current product (owner limit: no new
+# publication-interrupt API, no product change in this task).
+BLOCKED_PUBLICATION = (
+    "BLOCKED: result.publication.reconcile does not apply to this stack's D1 fast-forward delivery. "
+    "Reconcile resolves the result through aq_delivery::retained_publication::identity, which needs a "
+    "delivery_git_grants row and a delivery_pushed_results row on refs/heads/aq/<task>; D1 attempts have "
+    "neither, so it answers 400 'exact retained result not found'. A D1 push to an offline upstream is a "
+    "definitive aq-git rejection (preflight_observation_unavailable): the evidence is recorded unpublished, "
+    "settlement is rework_required (delivery_unpublished), nothing retries, and a replacement is held with "
+    "replacement_after_unpublished_delivery_needs_new_source. Recovering it needs a product change.")
 
 
 def load(name, file):
@@ -280,6 +291,7 @@ class ImageBackend:
         self.commands = []
         self.configured = False
         self.prepared = {}
+        self.compose_overrides = []
         self.ports = {"AQ_DEV_ADMIN_PORT": "0", "AQ_DEV_WORKER_PORT": "0", "AQ_DEV_GRAPH_PORT": "0"}
 
     # Commands ---------------------------------------------------------
@@ -309,8 +321,9 @@ class ImageBackend:
                 **self.ports}
 
     def compose(self, *args, label, **kwargs):
-        return self.run(["docker", "compose", "-f", str(ROOT / "compose.yaml"), "-f", str(ROOT / "compose.dev.yaml"),
-                         *args], label=label, **kwargs)
+        files = [ROOT / "compose.yaml", ROOT / "compose.dev.yaml", *self.compose_overrides]
+        return self.run(["docker", "compose", *[arg for f in files for arg in ("-f", str(f))], *args],
+                        label=label, **kwargs)
 
     def query(self, query, *params, label="sql"):
         """`query` with :'p0'-style parameters, read through psql on stdin."""
@@ -446,6 +459,11 @@ class ImageBackend:
     def start_stack(self):
         # This process drives one disposable stack: dev-stack.py reads the same environment.
         os.environ.update(self.stack_env())
+        # The server's own refusal checks (target aq_refusal) in its log: an offer refused with 409
+        # names no check on the wire (CI runs 50830312841 and 50836506442).
+        logging = self.work / "compose.handoff.yaml"
+        logging.write_text(f"services:\n  server:\n    environment:\n      RUST_LOG: {SERVER_LOG}\n")
+        self.compose_overrides = [logging]
         self.prepared = self.dev.prepare()
         revision = self.run(["git", "rev-parse", "--verify", "HEAD"], label="server-revision").strip()
         profile = self.env.get("AQ_IMAGE_CARGO_PROFILE", "ci-image")
@@ -822,8 +840,7 @@ class ImageBackend:
                      f'test ! -d {UPSTREAM}.offline || mv {UPSTREAM}.offline {UPSTREAM}', label="upstream-online")
 
     def reconcile_publication(self, attempt):
-        raise hs.ScenarioError("pending: the image backend does not yet drive result.publication.reconcile; "
-                               "the owner's order is the plain checkpoint-handoff case green in CI first")
+        raise hs.ScenarioError(BLOCKED_PUBLICATION)
 
     def grant(self, attempt, worker):
         node = self.nodes[worker["name"]]
@@ -880,15 +897,20 @@ class ImageBackend:
             found["nodes"][name] = {"running": bool(node.process and node.process.poll() is None),
                                     "log_tail": log.read_text(errors="replace")[-4000:] if log.exists() else None}
         try:
-            found["server_log_tail"] = self.compose("logs", "--no-color", "--tail", "80", "server",
-                                                    label=f"server-log-{case}", check=False)[-6000:]
+            log = re.sub(r"\x1b\[[0-9;]*m", "", self.compose("logs", "--no-color", "server",
+                                                             label=f"server-log-{case}", check=False))
+            found["server_log_tail"] = log[-6000:]
+            # Distinct refusal checks the server logged (one line each, without the timestamp).
+            found["server_refusals"] = sorted({line.split("Z ", 1)[-1][:400] for line in log.splitlines()
+                                               if "aq_refusal" in line})[:20]
             found["handoffs"] = self.rows("SELECT row_to_json(h) FROM attempt_handoffs h", label="all-handoffs")
             found["refusals"] = self.rows("SELECT row_to_json(r) FROM task_offer_refusals r", label="all-refusals")
             # The server's own refusal checks (target aq_refusal), from the owner's platform diagnostics ring.
             _, platform = self.http(self.server + "/api/platform/diagnostics", expected=None)
             lines = ((platform or {}).get("server_log") or {}).get("lines") or [] if isinstance(platform, dict) else []
-            found["refusal_log"] = sorted({line.get("text", "") for line in lines
-                                           if line.get("target") == "aq_refusal"})[:20]
+            found["refusal_log"] = sorted({f"{line.get('target')}: {line.get('text')}" for line in lines
+                                           if line.get("target") != "aq_server::profiled_execution::control_api"})[:20]
+            found["refusal_log_lines"] = len(lines)
         except (hs.ScenarioError, OSError, subprocess.SubprocessError, ValueError) as error:
             found["error"] = str(error)
         return found

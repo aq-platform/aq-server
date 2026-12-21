@@ -272,7 +272,8 @@ class DriverTest(unittest.TestCase):
         status, record, backend, _ = run(self.directory, ["--require-all"])
         self.assertEqual(status, 0, record.get("error"))
         self.assertEqual(record["outcome"], "passed")
-        self.assertEqual(record["selected"], [case.name for case in smoke.CASES])
+        self.assertEqual(record["selected"], [case.name for case in smoke.CASES if case.required])
+        self.assertNotIn("interrupted-publication", record["selected"], "a blocked case is never reported as a pass")
         self.assertTrue(all(case["status"] == "passed" and case["assertions"] > 0 for case in record["cases"]))
         self.assertGreaterEqual(record["assertions"], 29)
         self.assertTrue(backend.torn_down)
@@ -323,7 +324,7 @@ class DriverTest(unittest.TestCase):
     def test_skipped_required_cases_fail_in_ci_mode(self):
         status, record, backend, output = run(self.directory, ["--require-all", "--case", "checkpoint-handoff"])
         self.assertEqual(status, 1)
-        self.assertIn("required cases skipped: interrupted-publication", record["error"])
+        self.assertIn("required cases skipped: wrong-grant, revoked-grant, failed-handoff", record["error"])
         self.assertFalse(backend.setup_done, "no resource is created")
         self.assertIn("handoff: failed", output)
 
@@ -434,7 +435,8 @@ class DriverTest(unittest.TestCase):
         out = io.StringIO()
         with redirect_stdout(out):
             self.assertEqual(smoke.main(["handoff-smoke", "--list"]), 0)
-        self.assertEqual(out.getvalue().split(), [case.name for case in smoke.CASES])
+        self.assertEqual(out.getvalue().splitlines(),
+                         [case.name + ("" if case.required else " (optional)") for case in smoke.CASES])
         evidence = Path(self.directory) / "image"
         saved = os.environ.pop("AQ_SANDBOX_SOCKET", None)
         try:

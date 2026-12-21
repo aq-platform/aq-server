@@ -32,9 +32,10 @@ disconnects and the revoke-driven resume of its edits, aq-worker checkpoint
 salvage, and any new publication-interrupt API. No case uses a server fault
 hook; there is none.
 
-`--list` prints the cases. CI selects the plain handoff before qualifying
-the fault matrix. For the full matrix, `--require-all` refuses partial
-selections. Missing fixtures, an empty selection, a case without assertions
+`--list` prints the cases. Without `--case` the run selects every required
+case; `interrupted-publication` is optional because it is blocked on the
+product (see BLOCKED_PUBLICATION in scripts/handoff_stack.py). `--require-all`
+refuses a selection that skips a required case. Missing fixtures, an empty selection, a case without assertions
 and failed teardown all fail the run. Evidence (release identities, outcomes,
 sanitized timelines, transfer counts, measured storage, memory and timing, and
 the reproducing command) is written to $AQ_HANDOFF_EVIDENCE_DIR or a printed
@@ -214,8 +215,11 @@ def record_costs(ctx, backend, task, workers):
 CASES = [
     hs.Case("checkpoint-handoff", checkpoint_handoff, fixtures=("git", "plain-parent"),
             description="graceful stop, recorded handoff, worker two continues from the successor candidate"),
-    hs.Case("interrupted-publication", interrupted_publication, fixtures=("git", "plain-parent"),
-            description="blocked upstream, result.publication.reconcile settles once, dependent picked up"),
+    # Blocked on the product (see BLOCKED_PUBLICATION in scripts/handoff_stack.py): optional, so the
+    # CI selection excludes it and the evidence never reports it as a pass.
+    hs.Case("interrupted-publication", interrupted_publication, required=False, fixtures=("git", "plain-parent"),
+            description="blocked upstream, result.publication.reconcile settles once, dependent picked up "
+                        "(BLOCKED: reconcile does not apply to D1 fast-forward delivery)"),
     hs.Case("wrong-grant", refused_grant("wrong"), fixtures=("git", "plain-parent")),
     hs.Case("revoked-grant", refused_grant("revoked"), fixtures=("git", "plain-parent")),
     hs.Case("failed-handoff", failed_handoff, fixtures=("git", "plain-parent"),
@@ -296,7 +300,7 @@ def failure_annotations(record):
                                     node.get("log_tail") or "no log"))
         if found.get("server_log_tail"):
             lines.append(annotation(f"{case['id']}: server log", found["server_log_tail"]))
-        state = {key: found[key] for key in ("handoffs", "refusals", "refusal_log", "error") if found.get(key)}
+        state = {key: found[key] for key in ("handoffs", "refusals", "server_refusals", "refusal_log", "error") if found.get(key)}
         if state or case.get("diagnostics_error"):
             lines.append(annotation(f"{case['id']}: handoffs and refusals",
                                     json.dumps({**state, "diagnostics_error": case.get("diagnostics_error")},
