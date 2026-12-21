@@ -318,7 +318,10 @@ class Fixture:
             observed = git_image_checks.parse(self.run(git_image_checks.probe_command(image),
                                                        name=role + "-git-runtime"))
             self.record["git_runtime"][role] = git_image_checks.verify_image_runtime(
-                observed, git_candidate, worker_pin_check=pin_check)
+                observed, git_candidate, worker_pin_check=pin_check,
+                worker_candidate=self.record["worker_candidate"] if pin_check else None,
+                worker_native_sources=(snapshot / "vendor/worker-native-sources.sha256").read_bytes()
+                if pin_check else None)
         self.write_git_qualification(roles, git_candidate)
 
     def write_git_qualification(self, roles, git_candidate):

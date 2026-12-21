@@ -351,11 +351,13 @@ pub(crate) fn recovery_reason(
             "closed_launch_settlement",
             "AQ will check the original launch closure, retained source, and effects before freeing the claim.",
         ),
+        // Task 7d3c1e52: the server settles a stopped attempt's effects and
+        // source custody (`stopped_settlement`); no worker receipt is awaited.
         (Some("stopped"), _, false) => (
             "stopped_result_recovery_pending",
-            "aq_worker",
+            "aq_scheduler",
             "stopped_result_reconciled",
-            "The attempt stopped without a recorded result. The worker needs to reconcile the retained workspace and the stopped result.",
+            "The attempt stopped without a recorded result. AQ settles its effects from the operation ledger and its source custody from aq-git once the worker frees the slot.",
         ),
         _ => return None,
     };
@@ -476,7 +478,7 @@ pub async fn owner_retry_wait(pool: &PgPool, project: Uuid, task: Uuid) -> Optio
             "AQ will recheck the approved retry once the original attempt's effects have settled.",
         ),
         (true, Some("replacement_source_retention_unknown")) => (
-            "aq_worker",
+            "aq_git",
             "original_source_retained",
             "AQ will recheck the approved retry once it can verify retention of the original attempt's source.",
         ),

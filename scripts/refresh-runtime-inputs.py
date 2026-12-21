@@ -8,7 +8,9 @@ trusted build context; nothing is copied from a sibling checkout.
       Fetch `git archive --format=tar.gz REV` of aq-worker (REV must be on its
       protected branch), replace vendor/aq-worker-source.tar.gz, update
       vendor/worker-candidate.json and .sha256, and derive the shared session
-      sources from the archive. The result must pass check-worker-candidate.py.
+      and public contract sources and native source checksums from the archive.
+      Contract dependency versions and manifests must already match upstream.
+      The result must pass check-worker-candidate.py.
 
   refresh-runtime-inputs.py aq-git [--revision REV] [--capabilities FILE] [--protected-check URL ...]
       Pin aq-git, Git and Git LFS. By default the revision, archive digest and
@@ -98,6 +100,33 @@ def write_session_sources(root, files):
         path.write_bytes(data)
 
 
+def refresh_contract_sources(root, archive, revision):
+    """Keep server dependency manifests, derive public source bytes from upstream."""
+    path = root / 'vendor/worker-contracts.json'
+    contracts = json.loads(path.read_text())
+    with tarfile.open(fileobj=io.BytesIO(archive), mode='r:gz') as tar:
+        workspace = tomllib.loads(tar.extractfile('Cargo.toml').read().decode())['workspace']
+        WORKER.check_members(tar)
+        for package in contracts['packages']:
+            prefix = f"crates/{package['name']}/"
+            if WORKER.package_version(tar, prefix, workspace) != package['version']:
+                raise ValueError('public contract version changed; update server dependency pins first')
+            WORKER.check_source_set(tar, package, prefix)
+            base = root / 'vendor' / f"{package['name']}-{package['version']}"
+            # A changed manifest may need new server dependencies; do not silently rewrite it.
+            if tar.extractfile(prefix + 'Cargo.toml').read() != (base / 'Cargo.toml.orig').read_bytes():
+                raise ValueError('public contract manifest changed; update server dependency pins first')
+            for item in package['files']:
+                name = item['path']
+                WORKER.verify_match(runtime_inputs.digest((base / name).read_bytes()), item['sha256'],
+                                    f'public contract changed locally: {name}')
+                if name not in ('.cargo_vcs_info.json', 'Cargo.lock', 'Cargo.toml', 'Cargo.toml.orig'):
+                    (base / name).write_bytes(tar.extractfile(prefix + name).read())
+                item['sha256'] = runtime_inputs.digest((base / name).read_bytes())
+    contracts['source_revision'] = revision
+    dump(path, contracts)
+
+
 def refresh_worker(args, root):
     archive = runtime_inputs.fetch_git_archive(args.repository, args.revision, git=args.git,
                                                protected_ref=args.protected_ref)
@@ -114,13 +143,13 @@ def refresh_worker(args, root):
     dump(path, manifest)
     (root / 'vendor/worker-candidate.sha256').write_text(f"{manifest['archive_sha256']}  {manifest['archive']}\n")
     write_session_sources(root, files)
+    refresh_contract_sources(root, archive, args.revision)
+    with tarfile.open(fileobj=io.BytesIO(archive), mode='r:gz') as tar:
+        native = ''.join(f'{runtime_inputs.digest(tar.extractfile(name).read())}  {name}\n'
+                         for name in WORKER.NATIVE_SOURCES)
+    (root / 'vendor/worker-native-sources.sha256').write_text(native)
     set_roots(root)
     WORKER.candidate(official=True)
-    # The public contract packages were just verified against this revision.
-    contracts_path = root / 'vendor/worker-contracts.json'
-    contracts = json.loads(contracts_path.read_text())
-    contracts['source_revision'] = args.revision
-    dump(contracts_path, contracts)
     return manifest
 
 

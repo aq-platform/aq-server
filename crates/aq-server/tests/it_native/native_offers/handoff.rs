@@ -104,6 +104,7 @@ pub(super) enum Completion {
     Handoff,
     WorkspaceExpansion,
     Unpublished,
+    Retained { handle: Uuid, conflict: bool },
     Pushed(ProcessOutcome),
 }
 
@@ -242,7 +243,25 @@ pub(super) async fn record_result_after_start(
         .unwrap();
         vec![]
     } else {
-        vec![retain_checkpoint(c, binding, checkpoint).await]
+        vec![match completion {
+            Completion::Retained { handle, .. } => {
+                let admitted: Value =
+                    sqlx::query_scalar("SELECT manifest FROM source_bases WHERE attempt_id=$1")
+                        .bind(binding.attempt_id)
+                        .fetch_one(pool)
+                        .await
+                        .unwrap();
+                retain_checkpoint_with_handle(
+                    c,
+                    binding,
+                    checkpoint,
+                    handle,
+                    admitted["source"]["base"].clone(),
+                )
+                .await
+            }
+            _ => retain_checkpoint(c, binding, checkpoint).await,
+        }]
     };
     if handoff {
         sqlx::query("INSERT INTO attempt_handoffs(attempt_id,node_id,reason,requested_at) VALUES($1,$2,'owner_stop',now()) ON CONFLICT(attempt_id) DO NOTHING")
@@ -258,19 +277,31 @@ pub(super) async fn record_result_after_start(
         supersedes: None,
         outcome: match completion {
             Completion::Pushed(outcome) => outcome,
+            Completion::Retained { conflict: true, .. } => ProcessOutcome::Failed,
             Completion::Handoff => ProcessOutcome::Failed,
             _ => ProcessOutcome::Success,
         },
         stop: stop.evidence,
         source_receipt_ids,
         pending_effect_ids: vec![],
-        conclusion: Label::new(if matches!(completion, Completion::Unpublished) {
-            "Completed work retained after publication refusal"
-        } else if pushed {
-            "Stopped with a partial implementation"
-        } else {
-            "Handoff (owner stop): step1 and step2 saved"
-        })
+        conclusion: Label::new(
+            if matches!(
+                completion,
+                Completion::Unpublished
+                    | Completion::Retained {
+                        conflict: false,
+                        ..
+                    }
+            ) {
+                "Completed work retained after publication refusal"
+            } else if matches!(completion, Completion::Retained { conflict: true, .. }) {
+                "Outcome: blocked; conflict in source; original retained implementation preserved"
+            } else if pushed {
+                "Stopped with a partial implementation"
+            } else {
+                "Handoff (owner stop): step1 and step2 saved"
+            },
+        )
         .unwrap(),
     };
     results::record(state, &auth, &report).await.unwrap();
@@ -328,6 +359,23 @@ pub(super) async fn retain_checkpoint(
     binding: &aq_admission::LaunchBinding,
     checkpoint: &str,
 ) -> Uuid {
+    retain_checkpoint_with_handle(
+        c,
+        binding,
+        checkpoint,
+        Uuid::new_v4(),
+        json!({"algorithm":"sha1","hex":"a".repeat(40)}),
+    )
+    .await
+}
+
+async fn retain_checkpoint_with_handle(
+    c: &Case,
+    binding: &aq_admission::LaunchBinding,
+    checkpoint: &str,
+    handle: Uuid,
+    base: Value,
+) -> Uuid {
     let pool = &c.env.env.pool;
     // The worker's checkpoint transfer, centrally retained (validation only).
     let aq_session_protocol::SessionIdentity::Remote {
@@ -338,13 +386,13 @@ pub(super) async fn retain_checkpoint(
     else {
         unreachable!()
     };
-    let (source, transfer_id, artifact_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let (source, transfer_id, artifact_id) = (Uuid::new_v4(), Uuid::new_v4(), handle);
     let repository = c.env.frozen.project.binding.repository_id;
     let sha1 = |hex: &str| json!({"algorithm":"sha1","hex":hex});
     let manifest = json!({"transfer_id":transfer_id,"role":"checkpoint","checkpoint":sha1(checkpoint),
         "attempt":{"attempt_id":binding.attempt_id,"session_id":session_id,"generation":binding.assignment_generation},
         "resolved_spec_digest":binding.execution_spec_digest,
-        "source":{"repository_id":repository,"binding_generation":1,"logical_identity":"synthetic-native-repository","base":sha1(&"a".repeat(40))},
+        "source":{"repository_id":repository,"binding_generation":1,"logical_identity":"synthetic-native-repository","base":base},
         "artifact_id":artifact_id,"manifest_digest":"a".repeat(64),"bundle_digest":null,"manifest_bytes":1,"bundle_bytes":0});
     let receipt = json!({"receipt_id":source,"transfer_id":transfer_id,"repository_id":repository,"binding_generation":1,
         "source":sha1(checkpoint),"retention_handle":artifact_id,"manifest_digest":"b".repeat(64)});

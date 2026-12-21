@@ -839,3 +839,6 @@ mod lapsed;
 
 #[path = "pushed_ref/returned.rs"]
 mod returned;
+
+#[path = "pushed_ref/stopped_result.rs"]
+mod stopped_result;

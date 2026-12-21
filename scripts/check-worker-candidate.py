@@ -11,6 +11,18 @@ import tomllib
 from worker_session_vendor import verify as verify_session_sources
 
 ROOT = Path(__file__).resolve().parents[1]
+# Production entry points and native transport paths required by L9c, M8r and M9a.
+NATIVE_SOURCES = (
+    'crates/aq-worker/Cargo.toml',
+    'crates/aq-worker/src/native/hydration.rs',
+    'crates/aq-node-git/Cargo.toml',
+    'crates/aq-node-git/src/lib.rs',
+    'crates/aq-node-git/src/transport/lfs.rs',
+    'crates/aq-node-git/src/lfs/candidate.rs',
+    'crates/aq-node-git/src/workspaces.rs',
+    'crates/aq-node-git/src/workspaces/sources.rs',
+    'crates/aq-node-git/src/pin_update.rs',
+)
 
 
 def verify_match(actual, expected, message):
@@ -88,11 +100,16 @@ def check_source_set(tar, package, prefix):
 
 
 def verify_archive(archive, manifest, contracts):
+    verify_match(contracts['source_revision'], manifest['source_revision'],
+                 'public contracts name another worker revision')
     with tarfile.open(archive) as tar:
         workspace = tomllib.loads(tar.extractfile("Cargo.toml").read().decode())["workspace"]
         verify_match(tar.pax_headers.get("comment"), manifest["source_revision"], "source archive commit identity disagrees with candidate")
         verify_match(package_version(tar, "crates/aq-worker/", workspace), manifest["version"], "worker package version disagrees with candidate")
         check_members(tar)
+        native = ''.join(f'{digest(tar.extractfile(name).read())}  {name}\n' for name in NATIVE_SOURCES)
+        verify_match((ROOT / 'vendor/worker-native-sources.sha256').read_text(), native,
+                     'native worker sources disagree with selected archive')
         if "crates/aq-manual-session/Cargo.toml" in tar.getnames():
             verify_session_sources(tar, ROOT / "vendor")
         for package in contracts["packages"]:

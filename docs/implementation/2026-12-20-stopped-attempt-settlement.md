@@ -81,3 +81,56 @@ slot is aq-worker behaviour. That is a separate repository, vendored here as a
 pinned archive. This server reads such a checkpoint, either as a confirmed
 import or as a moved task branch. Without one, it records why no checkpoint was
 retained.
+
+## Stopped attempts with a result (task 7d3c1e52)
+
+Recovery `reconcile_worker_effects` named `aq_worker` as its owner, and the
+`replacement_effects_unreconciled` hold waited for a worker effects receipt.
+No aq-worker revision sends one: the only legacy path,
+`receipt_recovery_v1` posting to `/v1/worker/profiled-v2/receipt-inventory`,
+was removed (aq-worker #337 and P56 here), because the server reads custody
+from aq-git. Stopped attempts with a result stayed held for good. The
+result-driven owners record effects and source only for reworked, delivered,
+launch-failed and retried results.
+
+`stopped_settlement` now also settles a held, stopped attempt whose current
+result has empty `pending_effect_ids`. It uses the same triggers (slot freed or
+report overdue) and the same effects disposition from the attempt's operation
+ledger. It leaves the attempt to its other owners when an owner disposition is
+recorded, a task completion is recorded, or the result's settlement is
+`confirmed`, `prepared` or `possible`. The row's evidence names the result
+(`evidence.result`).
+
+Source custody adds three outcomes to the ones above:
+
+- `result_pushed`: the task branch head the result named, which aq-git
+  confirmed when the result was recorded.
+- `merged_to_main`: delivery recorded the result head as merged into main.
+  This uses the merge evidence or ancestry receipt for the result, a merge of
+  the branch head, or a merged pull request at that head. The task branch may
+  be unmoved or deleted. A result whose PR merged after delivery renumbered a
+  migration on top of it counts too, because the merge evidence names the
+  result.
+- `open_pull_request`: the branch head is the head of the task's open pull
+  request.
+
+A task branch that is missing in aq-git (it had a lease) and has no such
+publication is `task_branch_missing`. Its evidence names `owner: aq_server`.
+Retention stays pending and the next pass reads aq-git again. Before this
+change a missing branch counted as a moved branch. A result that reported
+changes without a Git grant or retained checkpoint is `source_unavailable`
+(`result_source_not_retained`). A result that changed nothing on an unmoved
+branch is `result_unchanged`. When the server settles a result's source, it
+ends any `source_push_owed` hold of the task: the stopped worker will not push.
+
+Recovery advice now names the server: `replacement_effects_unreconciled` and
+`failed_checkpoint_effects_outstanding` (no delivery pending) are
+`aq_server` / `settle_stopped_effects`. `replacement_source_retention_unknown`
+is `aq_server` / `verify_retained_source`. The recovery pass rewrites existing
+`aq_worker` / `reconcile_worker_effects` rows at their next check. The
+housekeeping sweep settles the attempts on its next pass after deploy.
+
+`/v1/worker/profiled-v2/receipt-inventory` answers any method with
+`410 Gone` and `{"error":"route_retired"}`. It reads neither body nor
+credential and logs only at debug level. It replaces an unmatched-route 404
+and its "API request refused" warning.
