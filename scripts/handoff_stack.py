@@ -143,6 +143,23 @@ def base_script(files, message, *, create=False):
     return "\n".join(lines) + "\n"
 
 
+GRAPH_MANIFEST = "protocol/agent-access/v1/upstream/manifest.json"
+GRAPH_CONTEXT = re.compile(r"(?m)^\s+context: (https://github\.com/[A-Za-z0-9_.-]+/aq-graph\.git)#[0-9a-f]{40}\s*$")
+
+
+def graph_source(dev_compose, manifest):
+    """The aq-graph repository compose.dev.yaml builds from, at the revision the server's retained
+    upstream contract names. compose.dev.yaml's default (the manifest's older fixture revision) and
+    the released image compose.yaml pins both answer Context without `omitted_relationships`, which
+    that contract requires, so every offer was refused at "Graph task context read" (CI runs
+    50830312841, 50836506442 and 50842280645)."""
+    found = GRAPH_CONTEXT.findall(dev_compose)
+    revision = str(manifest.get("source_revision", ""))
+    if len(found) != 1 or manifest.get("repository") != "aq-graph" or not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise hs.ScenarioError("no single aq-graph source and retained contract revision to build the Graph from")
+    return found[0], revision
+
+
 def media_root(intelligence):
     """The private result-media root the generated [result_media] section names (scripts/profiled.py)."""
     import tomllib
@@ -474,8 +491,17 @@ class ImageBackend:
                      f"AQ_SOURCE_REVISION={revision}", "server", label="server-build", timeout=None)
         self.ids["stack"]["server_image_id"] = self.run(
             ["docker", "image", "inspect", "--format", "{{.Id}}", server_image], label="server-image-id").strip()
-        if not self.env.get("AQ_DEV_GRAPH_IMAGE"):
-            self.compose("build", "aq-graph", label="graph-build", timeout=None)
+        # The Graph revision the server's retained upstream contract names, unless the caller names an image.
+        graph = self.env.get("AQ_DEV_GRAPH_IMAGE")
+        if not graph:
+            source, revision = graph_source((ROOT / "compose.dev.yaml").read_text(),
+                                            json.loads((ROOT / GRAPH_MANIFEST).read_text()))
+            graph = f"{self.project}-graph:{revision[:12]}"
+            self.session.host_images.append(graph)
+            self.run(["docker", "build", "-t", graph, f"{source}#{revision}"], label="graph-build", timeout=None)
+            self.ids["stack"]["graph_source"] = {"repository": source, "revision": revision}
+        os.environ["AQ_DEV_GRAPH_IMAGE"] = graph
+        self.ids["stack"]["graph_image"] = graph
         self.compose("up", "-d", "--no-build", "--wait", "--wait-timeout", "300", "postgres", "graph-db-init",
                      "aq-graph", "aq-git", "server", label="stack-up", timeout=600)
 

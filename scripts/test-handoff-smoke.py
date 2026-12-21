@@ -517,6 +517,16 @@ class ImageBackendTest(unittest.TestCase):
             with self.assertRaisesRegex(hs.ScenarioError, "no digest-pinned reference"):
                 stack.pinned_template(digests)
 
+    def test_stack_builds_the_graph_the_server_contract_names(self):
+        manifest = json.loads((ROOT / stack.GRAPH_MANIFEST).read_text())
+        source, revision = stack.graph_source((ROOT / "compose.dev.yaml").read_text(), manifest)
+        self.assertRegex(source, r"^https://github\.com/.+/aq-graph\.git$")
+        self.assertEqual(revision, manifest["source_revision"])
+        with self.assertRaisesRegex(hs.ScenarioError, "no single aq-graph source"):
+            stack.graph_source("services: {}\n", manifest)
+        with self.assertRaisesRegex(hs.ScenarioError, "no single aq-graph source"):
+            stack.graph_source((ROOT / "compose.dev.yaml").read_text(), {**manifest, "source_revision": "main"})
+
     def test_result_media_root_exists_before_the_server_restarts(self):
         # profiled.py configure writes [result_media]; the server opens that root at startup
         # and never creates it, so the driver makes it first (the 2026-12-20 CI failure).

@@ -7,7 +7,7 @@ server fault hook, failpoint or test-only gate. None exists.
 | Case | Proves |
 | --- | --- |
 | `checkpoint-handoff` | Worker one's attempt saves a checkpoint. Its node service then stops gracefully (SIGTERM to `aq-worker run --service-config`). That posts `POST /v1/worker/handoffs` (an `attempt_handoffs` row with reason `service_stop`) and records the attempt's result with the saved work. Worker two continues from the candidate that `successor_base` (`crates/aq-server/src/profiled_execution/handoff.rs`) builds from that result, and finds the same edits. The parent settles once, and then the dependent is picked up from the settled commit. |
-| `interrupted-publication` | The disposable upstream is taken offline during protected delivery. Once it is restored, the existing `result.publication.reconcile` command settles exactly once and unblocks the dependent. No duplicate attempt is made. |
+| `interrupted-publication` | **Blocked on the product; optional, never selected by default.** The intent: the disposable upstream is taken offline during protected delivery; once it is restored, the existing `result.publication.reconcile` command settles exactly once and unblocks the dependent, with no duplicate attempt. See "Blocked: interrupted publication" below. |
 | `wrong-grant`, `revoked-grant` | `GET /v1/git/grants/{attempt}` is refused in three situations: with another node's credential, for an attempt that does not exist, and after the owning node is revoked. Each refusal carries a status, a code and a diagnostic. No attempt is added. The managed handoff path itself fetches no grant. |
 | `failed-handoff` | The predecessor's result is recorded, but central aq-git is unavailable, so the successor's candidate cannot be built. The task is held with the X7b refusal `handoff_candidate_not_ready`, which names its reason, the service, the next action and the predecessor. No attempt starts from the original base. Once aq-git is back, exactly one successor starts from the candidate. |
 
@@ -21,12 +21,13 @@ These product gaps are tracked as separate tickets.
 
 ```sh
 scripts/handoff-smoke --list
-scripts/handoff-smoke --case checkpoint-handoff  # current CI selection
-scripts/handoff-smoke --require-all              # full matrix, including pending fault cases
+scripts/handoff-smoke --case checkpoint-handoff  # the plain handoff only
+scripts/handoff-smoke --require-all              # every required case (interrupted-publication is optional)
 python3 scripts/test-handoff-smoke.py            # driver tests (recorded backend)
 ```
 
-A run fails in any of these situations:
+Without `--case` a run selects every required case. A run fails in any of
+these situations:
 
 - The selection is empty, or names an unknown case.
 - `--require-all` is given and a required case is skipped.
@@ -134,52 +135,64 @@ the `tests` aggregate and `FULL_ONLY` in `scripts/ci-scope.py`, and uploads the
 
 ## Status
 
-The owner's order is:
+**Blocked on the product (2026-12-21).** No case can start an attempt on the
+current server, so `checkpoint-handoff` is not green and the job still fails.
 
-1. Get the plain `checkpoint-handoff` case green in that required job. The
-   previous merge-queue run of the full matrix failed.
-2. Qualify the fault cases and enable `--require-all` in the same job.
+The server selects a launch whose adapter is the harness catalog's own
+(`aq.claude-result-local-adapter`) only on a node that reports that harness's
+installed bundle, at the catalog's version and archive digest
+(`aq_selection::harness_catalog::check_model`; this has applied since
+841a6e42). The worker only installs and reports bundles when it is built with
+`provider_records`. The checkpoint runtime is not built with it, so every
+selection ends in `no_eligible_candidate` with candidate reason
+`harness_bundle_unavailable`, and the poll is refused with "selection
+unresolved". A worker built with `provider_records` installs the catalog's
+pinned Claude CLI from npm. The sandbox then runs that sha-checked binary
+instead of the image's CLI (`BUNDLE_LAUNCH`), so the deterministic fixture
+agent never runs. The real CLI would need a real provider login, which this
+test must not use. To unblock it, either the server must place catalog
+adapters on a node with no bundle using the image's CLI, or the test needs a
+qualified fixture route. Both are product decisions.
 
-The image backend implements every case except one step: it does not yet
-drive `result.publication.reconcile`, so `interrupted-publication` fails with
-a pending error. That command is documented in
-[retained-publication-recovery.md](retained-publication-recovery.md) as an
-owner or supervisor `aq run` command for task-branch publication. Whether it
-applies to this project's fast-forward delivery is still open.
+Seen in a local run of the image backend with a diagnostic print added to the
+server (not committed):
+`reasons=["no_eligible_candidate"]`,
+`state: Unsupported, reason_codes: ["harness_bundle_unavailable"]`, and
+`node_harness_bundles` holding `[]` for worker-one.
 
-The plain handoff's image result is pending. Its first packaged merge-group
-run (50654662070) stopped in setup when the server recreated with the
-generated `[result_media]` section exited. The root that section names did not
-exist, and the server requires it at startup. Setup step 6 now creates it.
-The second run (50662773108, group on main 006b407e) and the third
-(50672101443, group on main 0d227fa3) completed setup. Both then timed out
-after 600 s in `checkpoint-handoff`, waiting for the task to run on worker-one,
-with no attempt and no offer refusal. Worker-one's log showed the cause. Its
-enrolled native template names the state directory `node/state` in the stack,
-which nothing had created, so every registration failed validation. The node
-never registered, so it was never offered the task, and the server refused its
-transport observations (403, no registered boot). Setup step 6 now creates the
-directory. The pickup timeout also reports whether the node registered.
+Driver fixes on the way to this point, each from a failed run:
 
-The fourth run (50694307060, group on main 66811b8b) got past that point and
-timed out the same way. Worker slots 1 and 2 failed every attempt with
-`presence qualification identity`, and the server refused their transport
-observations (403, `identity=claimed`). `profiled.py` named the node's
-scoped-presence qualification `aq.scoped-material-presence-qualification`
-with no suffix. The deployment-name rename had dropped its original suffix.
-aq-worker (`QualifiedPresenceProfile::from_definition`) and aq-server
-(presence `Loaded::load`) accept only an id in that namespace with a suffix,
-so no slot registered. `profiled.py` now generates
-`aq.scoped-material-presence-qualification/claude-docker-local-result-local-v1`,
-and `repin-template.py` selects that id by default. Setup step 6 fails
-straight away, naming the problem, if the generated qualification would be
-refused. Earlier driver fixes still apply. The stop waits out the `shutdown_grace_ms` that
-enrollment always writes, plus the stop margin. A timed-out wait names the
-missing evidence in a public annotation.
-Read the hosted run's
-`two-worker-recovery` artifact for the image scenario outcome. The driver
-tests (`scripts/test-handoff-smoke.py`) exercise a recorded backend.
+- Runs 50654662070, 50662773108, 50672101443 and 50694307060 (merge group)
+  failed on setup gaps that the driver now covers: the `[result_media]` root,
+  the node state directory, and the presence qualification id suffix.
+- Run 50830312841 (dispatch, b38a8178): every slot reported "launch template
+  image not resolved". aq-worker's docker-local backend accepts only a
+  digest-pinned template reference. The driver now takes it from the sandbox
+  daemon's `RepoDigests`.
+- Runs 50836506442 (e1b5d4d3) and 50842280645 (3036b997): every poll was
+  refused at "Graph task context read", and task admission answered 503
+  "Graph read unavailable". The Graph that compose.dev.yaml builds by default,
+  and the released image in compose.yaml, both answer Context without
+  `omitted_relationships`, which the server's retained Graph contract
+  requires. The driver now builds aq-graph at the contract's
+  `source_revision` (from `protocol/agent-access/v1/upstream/manifest.json`).
+  A local run with that Graph got past the Graph read and stopped at the
+  bundle check above.
 
-The X7b change (#972) is in main. A successor whose candidate is not ready is
-held with a recorded `handoff_candidate_not_ready` refusal and never falls back
-to the original base. The `failed-handoff` case asserts that hold.
+The grant cases record the status the owning node reads. Under D1 no node Git
+grant is issued, so the owner may read 404 "no git grant"; it must never be
+refused for authority.
+
+## Blocked: interrupted publication
+
+`result.publication.reconcile` does not apply to this stack's D1 fast-forward
+delivery. Reconcile resolves the result through
+`aq_delivery::retained_publication::identity`. That needs a
+`delivery_git_grants` row and a `delivery_pushed_results` row on
+`refs/heads/aq/<task>`. D1 attempts have neither, so it answers 400 "exact
+retained result not found". A D1 push to an offline upstream is a definitive
+aq-git rejection (`preflight_observation_unavailable`). The evidence is
+recorded as unpublished, and settlement is `rework_required`
+(`delivery_unpublished`). Nothing retries, and a replacement is held with
+`replacement_after_unpublished_delivery_needs_new_source`. Recovering it needs
+a product change, so the case is optional and never selected by default.

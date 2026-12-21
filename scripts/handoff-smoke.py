@@ -157,7 +157,13 @@ def refused_grant(kind):
         # The fixture holds this attempt open; retire the task before its node stops.
         ctx.defer("retire the held task", lambda: b.retire_task(task))
         attempt = b.wait_running(task, first)
-        ctx.equal(b.grant(attempt, first).get("status"), 200, "the owning node may read its grant")
+        # D1 fast-forward delivery issues no node Git grant, so the owner may read 404 "no git grant";
+        # either way it is never refused for authority (401/403). The statuses are recorded as evidence.
+        own = b.grant(attempt, first)
+        ctx.event("grant_owner", kind=kind, status=own.get("status"), code=own.get("code"),
+                  diagnostic=own.get("diagnostic"))
+        ctx.check(own.get("status") == 200 or (own.get("status") == 404 and "no git grant" in str(own.get("diagnostic"))),
+                  "the owning node reads its grant, or the absence of one")
         if kind == "wrong":
             refusals = [b.grant(attempt, second), b.grant(hs.wrong_attempt(attempt), first)]
         else:
