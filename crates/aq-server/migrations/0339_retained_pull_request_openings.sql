@@ -12,4 +12,4 @@ CREATE TABLE retained_pull_request_openings (
 CREATE UNIQUE INDEX retained_pull_request_openings_pending
  ON retained_pull_request_openings(task_id) WHERE response IS NULL;
 SET LOCAL lock_timeout TO DEFAULT;
-UPDATE meta SET value='338' WHERE key='state_format_version';
+UPDATE meta SET value='339' WHERE key='state_format_version';
