@@ -497,7 +497,7 @@ async fn slot_freed_locked(
 
 /// The terminal effects disposition read from the attempt's own ledger:
 /// (`disposition`, receipt when terminal, evidence).
-async fn effects_locked(
+pub(crate) async fn effects_locked(
     tx: &mut Transaction<'_, Postgres>,
     attempt: Uuid,
     stop: &ArtifactRef,

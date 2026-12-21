@@ -488,3 +488,5 @@ async fn an_owner_disposition_clears_the_tasks_hold_in_both_reads() {
             .unwrap();
     assert_eq!(by.as_deref(), Some("claim_released"));
 }
+
+mod source_loss;
