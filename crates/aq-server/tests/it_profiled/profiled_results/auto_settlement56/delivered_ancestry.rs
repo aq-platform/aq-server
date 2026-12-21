@@ -276,6 +276,8 @@ impl Git {
                     "ok":false,"error":{"code":code,"details":{}}})
                 };
                 let result = match op {
+                    // A no-change verifier can leave the task branch absent.
+                    "ref.show" => json!({"ref":p["ref"],"oid":null}),
                     "repo.retain_ref" => {
                         let (scope, remote, time, available, pause) = {
                             let mut followed = followed.lock().unwrap();
@@ -871,6 +873,15 @@ async fn granted_profiled(
     outcome: transport::ProcessOutcome,
     graph_profile: Option<Value>,
 ) -> Held {
+    Box::pin(granted_report(f, outcome, graph_profile, false)).await
+}
+
+async fn granted_report(
+    f: Fixture,
+    outcome: transport::ProcessOutcome,
+    graph_profile: Option<Value>,
+    no_change: bool,
+) -> Held {
     let (f, _, mut report) = Box::pin(prepare_on(
         f,
         true,
@@ -882,19 +893,26 @@ async fn granted_profiled(
     ))
     .await;
     report.outcome = outcome;
+    if no_change {
+        report.conclusion =
+            Label::new("Changes: none; Checks: verification passed; Limits: none").unwrap();
+    }
     let env = Box::pin(finish_auto_env(
         f,
         report,
         axum::http::StatusCode::OK,
-        ReportSource::Pushed { changed: true },
+        ReportSource::Pushed {
+            changed: !no_change,
+        },
     ))
     .await;
     let head: String =
         sqlx::query_scalar("SELECT head FROM delivery_pushed_results WHERE report_id=$1")
             .bind(env.report.report_id)
-            .fetch_one(&env.f.db.pool().await)
+            .fetch_optional(&env.f.db.pool().await)
             .await
-            .unwrap();
+            .unwrap()
+            .unwrap_or_else(|| env.checkpoint.clone());
     let held = Box::pin(synced(env, head)).await;
     let operations: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM playbook_host_operations WHERE request#>>'{result_ready,result_id}'=$1::text",
