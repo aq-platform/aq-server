@@ -155,3 +155,50 @@ passed. This managed checkout has no prepared ref or flagged conflict paths.
 No merge or version renumbering was needed against the supplied main; AQ must
 recheck the live target at delivery because the mounted history is frozen.
 Commits and publication are left to AQ. No unresolved conflict paths.
+
+## Follow-up: deployment-name inventory (2026-12-21)
+
+The retained server-image run `50693707675` failed its deploy-tests job at
+`python3 scripts/check-deployment-names.py`. This failure reproduced in the
+supplied tree: the source-evidence file records an exact upstream check name,
+and the refreshed protocol moved two retained compatibility fixture lines.
+The inventory now records that evidence and the new line numbers. Vendored
+source bytes, upstream check names and the exhaustive checker are unchanged.
+
+Checks rerun in this attempt (all passed):
+
+- `python3 scripts/check-deployment-names.py`: 175 inventoried files.
+- `PYTHONPATH=/tmp/x6r-test-deps PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q -p no:cacheprovider scripts/test-deploy.py scripts/test-deployment-names.py`:
+  70 tests; includes the checked-out-tree inventory drift rejection.
+- `python3 scripts/check-worker-candidate.py --official`.
+- `python3 scripts/worker_session_vendor.py`.
+- `python3 scripts/check-session-contract.py`.
+- `python3 scripts/check-git-candidate.py --official`.
+- `python3 scripts/refresh-runtime-inputs.py stages --check`: no drift.
+- `python3 scripts/refresh-runtime-inputs.py verify`: refetched protected inputs;
+  reproduced worker and AQ Git archive digests and official Git LFS digest above.
+- `python3 scripts/test-worker-candidate.py`: 8 tests.
+- `python3 scripts/test-worker-session-vendor.py`: 3 tests.
+- `python3 scripts/test-observation-parsers.py`: 15 tests.
+- `python3 scripts/test-git-candidate.py`: 24 tests.
+- `python3 scripts/test-git-image-checks.py`: 26 mocked driver tests.
+- `python3 scripts/test-checkpoint-runtime.py -v`: 28 tests.
+- `CARGO_TARGET_DIR=/tmp/aq-target CARGO_HOME=/tmp/aq-cargo cargo fmt --all --check`.
+
+The Python scripts ran with `PYTHONDONTWRITEBYTECODE=1`. Python test dependencies
+and Cargo caches are under `/tmp`. The first formatting invocation without
+`CARGO_HOME` refused because this sandbox has no `HOME`; the explicit cache
+invocation above passed. No Rust sources changed in this follow-up.
+
+All four recorded prerequisite source hashes were rechecked against the archive
+and match. A fresh public GitHub API read reports protected worker main
+`ab8d674f8477580e2225dc32057b64bedafa5919`; the already-pinned matching candidate
+remains selected. Its 10 public check runs still report success. Local image
+driver fixtures remain distinct from actual product image CI qualification.
+
+AQ prepared a clean merge of server main
+`66811b8bd763e1106d79fe903573068417668160`; the ancestry check
+`git -c safe.directory=/aq/git-source --git-dir=/aq/git-source merge-base --is-ancestor main prepared`
+passed. AQ's workspace fetch returned the same main. No conflict markers or
+unresolved paths were found in the task's changed paths. The inventory diff was
+reviewed. No version or migration numbers changed. Publication remains with AQ.
