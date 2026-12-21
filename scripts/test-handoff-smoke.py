@@ -153,7 +153,7 @@ class RecordedBackend:
         worker["online"] = False
         self.running.pop(attempt["task"], None)
         self.tasks[attempt["task"]]["predecessor"] = attempt
-        reason = "restart" if "wrong_handoff_reason" in self.faults else "service_stop"
+        reason = "restart" if "wrong_handoff_reason" in self.faults else "owner_stop"
         checkpoint = attempt["base"] if "wrong_retained_checkpoint" in self.faults else self.saved
         self.handoffs[attempt["attempt_id"]] = {"reason": reason, "node_id": worker["node_id"],
                                                 "candidate_oid": None, "checkpoint_oid": checkpoint}
@@ -161,6 +161,10 @@ class RecordedBackend:
 
     def handoff(self, attempt):
         return dict(self.handoffs.get(attempt["attempt_id"], {}))
+
+    def descends(self, oid, ancestor):
+        return subprocess.run(["git", "merge-base", "--is-ancestor", ancestor, oid], cwd=self.repo.checkout,
+                              capture_output=True).returncode == 0
 
     def workspace_digest(self, attempt, files):
         found = {}
@@ -527,6 +531,18 @@ class ImageBackendTest(unittest.TestCase):
         with self.assertRaisesRegex(hs.ScenarioError, "no single aq-graph source"):
             stack.graph_source((ROOT / "compose.dev.yaml").read_text(), {**manifest, "source_revision": "main"})
 
+    def test_fixture_documents_apply_to_the_servers_default_documents(self):
+        # The driver copies the server's shipped documents; a changed default must fail here, not in CI.
+        folders = {"execution-profiles": "execution", "roles": "roles", "intelligence-profiles": "intelligence"}
+        for kind, source, (target, edits) in stack.FIXTURE_DOCUMENTS:
+            text = (ROOT / "crates/aq-profiles/defaults" / folders[kind] / f"{source}.md").read_text()
+            for old, new in edits:
+                self.assertIn(old, text, f"{kind}/{source}")
+                text = text.replace(old, new)
+            self.assertIn(f"id: {target}\n", text)
+            self.assertNotIn("claude |", text.split("## Candidates")[-1] if kind == "intelligence-profiles" else "")
+        self.assertEqual(stack.FIXTURE_ENVIRONMENT["AQ_STACK_HARNESS"], "fixture")
+
     def test_result_media_root_exists_before_the_server_restarts(self):
         # profiled.py configure writes [result_media]; the server opens that root at startup
         # and never creates it, so the driver makes it first (the 2026-12-20 CI failure).
@@ -682,6 +698,7 @@ class ImageBackendTest(unittest.TestCase):
             backend.wait_running("task", node)
         state = {"handoff": None, "result_head": "r1", "transfers": []}
         backend.stop = lambda worker: None
+        backend.machine_action = lambda worker, kind: None
         backend.rows = lambda query, *params, label="sql": [state] if label == "handoff-state" else []
         with self.assertRaisesRegex(hs.ScenarioError, r'handoff evidence so far: .*"handoff": null.*"result_head": "r1"'):
             backend.graceful_stop(node, {"attempt_id": "a1"})

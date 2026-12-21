@@ -4,10 +4,21 @@
 the current product, through supported interfaces only. No case adds or uses a
 server fault hook, failpoint or test-only gate. None exists.
 
+Every task runs on the `fixture` harness (aq-worker
+`aq_handoff_note::harness::FIXTURE_HARNESS`): Claude's docker-local result
+recipe, run with the template image's own CLI, which in the handoff template is
+the scripted agent `scripts/handoff-fixture-agent.py`. The fixture has no harness
+catalog entry, so the node installs no CLI bundle and no provider login is
+used. The server offers it only to a node whose configuration declares it.
+Setup declares it on both workers (`AQ_STACK_HARNESS=fixture` for
+`scripts/profiled.py`) and saves three Settings documents copied from the
+server's defaults: the `fixture-sandbox` execution profile, the
+`fixture-developer` role and the `fixture` intelligence profile.
+
 | Case | Proves |
 | --- | --- |
-| `checkpoint-handoff` | Worker one's attempt saves a checkpoint. Its node service then stops gracefully (SIGTERM to `aq-worker run --service-config`). That posts `POST /v1/worker/handoffs` (an `attempt_handoffs` row with reason `service_stop`) and records the attempt's result with the saved work. Worker two continues from the candidate that `successor_base` (`crates/aq-server/src/profiled_execution/handoff.rs`) builds from that result, and finds the same edits. The parent settles once, and then the dependent is picked up from the settled commit. |
-| `interrupted-publication` | **Blocked on the product; optional, never selected by default.** The intent: the disposable upstream is taken offline during protected delivery; once it is restored, the existing `result.publication.reconcile` command settles exactly once and unblocks the dependent, with no duplicate attempt. See "Blocked: interrupted publication" below. |
+| `checkpoint-handoff` | Worker one's attempt saves a checkpoint. The owner then stops worker one's machine (the `worker.stop` action, `POST /api/v1/actions`). The server records an `attempt_handoffs` row with reason `owner_stop`, the node stops the agent and records the attempt's result with the saved work, and its service then stops gracefully (SIGTERM to `aq-worker run --service-config`). A SIGTERM alone hands nothing off: since aq-worker #333 (P20) a service stop leaves a running agent for re-adoption. Worker two continues from the candidate that `successor_base` (`crates/aq-server/src/profiled_execution/handoff.rs`) builds from that result, and finds the same edits. The parent settles once, and then the dependent is picked up from the settled commit. |
+| `interrupted-publication` | **Not part of X7; a known product gap (owner decision 2026-12-21).** Optional and never selected by default. The intent: the disposable upstream is taken offline during protected delivery; once it is restored, the existing `result.publication.reconcile` command settles exactly once and unblocks the dependent, with no duplicate attempt. See "Known gap: interrupted publication" below. |
 | `wrong-grant`, `revoked-grant` | `GET /v1/git/grants/{attempt}` is refused in three situations: with another node's credential, for an attempt that does not exist, and after the owning node is revoked. Each refusal carries a status, a code and a diagnostic. No attempt is added. The managed handoff path itself fetches no grant. |
 | `failed-handoff` | The predecessor's result is recorded, but central aq-git is unavailable, so the successor's candidate cannot be built. The task is held with the X7b refusal `handoff_candidate_not_ready`, which names its reason, the service, the next action and the predecessor. No attempt starts from the original base. Once aq-git is back, exactly one successor starts from the candidate. |
 
@@ -135,30 +146,54 @@ the `tests` aggregate and `FULL_ONLY` in `scripts/ci-scope.py`, and uploads the
 
 ## Status
 
-**Blocked on the product (2026-12-21).** No case can start an attempt on the
-current server, so `checkpoint-handoff` is not green and the job still fails.
+**Not green (2026-12-21). Blocked by the sandbox daemon's copy-back.** The
+fixture harness (owner decision 2026-12-21) cleared the bundle blocker. Locally,
+with the server `fixture-harness` branch and the worker re-pinned to aq-worker
+`fixture-harness` (aa3a4c2e), worker one launches the fixture, the fixture
+records its checkpoint, the owner stop records an `owner_stop` handoff, and
+successor_base builds a candidate. Worker two then starts from that candidate.
 
-The server selects a launch whose adapter is the harness catalog's own
-(`aq.claude-result-local-adapter`) only on a node that reports that harness's
-installed bundle, at the catalog's version and archive digest
-(`aq_selection::harness_catalog::check_model`; this has applied since
-841a6e42). The worker only installs and reports bundles when it is built with
-`provider_records`. The checkpoint runtime is not built with it, so every
-selection ends in `no_eligible_candidate` with candidate reason
-`harness_bundle_unavailable`, and the poll is refused with "selection
-unresolved". A worker built with `provider_records` installs the catalog's
-pinned Claude CLI from npm. The sandbox then runs that sha-checked binary
-instead of the image's CLI (`BUNDLE_LAUNCH`), so the deterministic fixture
-agent never runs. The real CLI would need a real provider login, which this
-test must not use. To unblock it, either the server must place catalog
-adapters on a node with no bundle using the image's CLI, or the test needs a
-qualified fixture route. Both are product decisions.
+The candidate does not hold the saved edit. The node commits the stopped
+attempt's work ("Retained execution checkpoint") on top of the agent's
+checkpoint, and that commit restores the base: it deletes
+`notes/checkpoint.txt` and reverts `value.txt`. The work is still in the
+stopped sandbox. The copy-back reads it with `GET /containers/{id}/archive?path=/aq/work`.
+On the rootless Podman sandbox daemon (5.8.8 locally; CI's
+`scripts/ci-sandbox-socket` also uses Podman), a running container's archive
+names its members `work/...`, as Docker does, and aq-worker strips `work/`. A
+stopped container's archive names them `/`, `/notes/checkpoint.txt`, ...
+(the `/aq/work` volume read directly). Every copy-back after a stop then
+loses the tree (worker one) or is refused as "tree archive malformed or unsafe"
+(worker two). This affects every attempt's end and every handoff, not only
+this case. Either the X7 job runs its sandbox daemon as rootless Docker (test
+tooling), or aq-worker accepts Podman's naming (product). Not decided.
 
-Seen in a local run of the image backend with a diagnostic print added to the
-server (not committed):
-`reasons=["no_eligible_candidate"]`,
-`state: Unsupported, reason_codes: ["harness_bundle_unavailable"]`, and
-`node_harness_bundles` holding `[]` for worker-one.
+Seen on the way, and handled in the driver:
+
+- `scripts/profiled.py` named the three refresh-profile definitions without
+  their namespace suffix (`aq.accepted-preparation-refresh-policy/<profile>`
+  and the two refresh qualifications), so the proposal route was never
+  mounted (404 on every launch).
+- The long phase (schema 3) admits only catalog docker-local harnesses
+  (`PhasePolicy::validate_for_manifest`), so the fixture runs the short phase:
+  schema 2, a 120 s execution lease, the short refresh contract. The fixture
+  reports no observations, and a successor that ran past 120 s lost its grant
+  ("the attempt grant ended"). The cases' attempts are shorter than that.
+- `Dockerfile.worker`'s `checkpoint-build` passed
+  `--features aq-worker/project_environments`. aq-worker's self
+  dev-dependency takes that name, so Cargo enabled nothing, and the agent
+  channel had no checkpoint route (404 on `/v1/agent/workspace/commits`).
+  `packaging/native-runtime/Dockerfile` in aq-worker uses the same flag.
+- Since aq-worker #333 (P20), a service stop leaves a running agent for
+  re-adoption and posts no handoff. The case hands off with the owner's
+  `worker.stop` action, then stops the service, then lets the machine take
+  work again (`worker.start`).
+- The node's result commit builds on the agent's checkpoint, so the case
+  checks ancestry in central aq-git, not equality.
+
+Before the fixture harness: selection refused every launch with
+`harness_bundle_unavailable` (`aq_selection::harness_catalog::check_model`),
+because the checkpoint runtime reports no installed bundle.
 
 Driver fixes on the way to this point, each from a failed run:
 
@@ -183,7 +218,7 @@ The grant cases record the status the owning node reads. Under D1 no node Git
 grant is issued, so the owner may read 404 "no git grant"; it must never be
 refused for authority.
 
-## Blocked: interrupted publication
+## Known gap: interrupted publication
 
 `result.publication.reconcile` does not apply to this stack's D1 fast-forward
 delivery. Reconcile resolves the result through

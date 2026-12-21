@@ -125,7 +125,9 @@ def verify_dockerfile(text, pins, patch_sha):
             f"{DOCKERFILE}: checkpoint tmux source differs from the worker source pin")
     for name in ("checkpoint-inputs", "checkpoint-tmux"):
         require(f"echo '{patch_sha}  " in stages[name], f"{DOCKERFILE}: {name} tmux patch digest differs from the pin")
-    require("--features aq-worker/project_environments" in stages["checkpoint-build"]
+    # Not `--features aq-worker/project_environments`: aq-worker's self dev-dependency takes that
+    # name, so Cargo enables nothing and the agent channel records no checkpoint (404).
+    require("-p aq-worker --bin aq-worker --features project_environments" in stages["checkpoint-build"]
             and all(f"--bin {b}" in stages["checkpoint-build"] for b in ("aq-worker", "aq-session-host", "aq-agent")),
             f"{DOCKERFILE}: checkpoint-build differs from the native runtime's worker build")
     require(stages["checkpoint-runtime"].startswith("FROM worker-base AS checkpoint-runtime"),

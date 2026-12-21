@@ -50,6 +50,13 @@ COPIED_PROGRAMS = {**{name: name for name in PROGRAMS},
 OBSERVATION = "/tmp/aq-handoff-fixture.json"
 # The disposable upstream lives in central aq-git's writable volume.
 UPSTREAM = "/var/lib/aq/remotes/handoff.git"
+# Run in aq-git with $1 the ancestor and $2 the commit: "yes" once a repository has both, related.
+DESCENDS = """for objects in $(find /var/lib/aq -type d -name objects -prune); do
+  dir=${objects%/objects}
+  git --git-dir "$dir" cat-file -e "$2^{commit}" 2>/dev/null || continue
+  git --git-dir "$dir" merge-base --is-ancestor "$1" "$2" && echo yes && exit 0
+done
+echo no"""
 GIT_IDENTITY = ("-c user.name='AQ Recovery Fixture' -c user.email=fixture@invalid -c core.hooksPath=/dev/null")
 # Bounds for one CI run; each wait records its duration in the case evidence.
 RUNNING_S = 600
@@ -67,6 +74,23 @@ SYNC_EVERY_S = 15
 SERVER_LOG = "info,aq_refusal=debug,aq_server::profiled_execution=debug"
 # Why interrupted-publication cannot run against the current product (owner limit: no new
 # publication-interrupt API, no product change in this task).
+# The harness every task runs on (aq-worker FIXTURE_HARNESS): Claude's docker-local recipe with
+# the template's scripted agent as its CLI. It has no catalog entry, so no bundle and no provider
+# login, and only these nodes declare it (scripts/profiled.py AQ_STACK_HARNESS).
+FIXTURE = "fixture"
+FIXTURE_ENVIRONMENT = {"AQ_STACK_HARNESS": FIXTURE, "AQ_STACK_DEFAULT_ROLE": "fixture-developer",
+                       "AQ_STACK_DEFAULT_INTELLIGENCE": FIXTURE}
+FIXTURE_DOCUMENTS = (
+    ("execution-profiles", "sandbox", ("fixture-sandbox", (
+        ("id: sandbox\n", "id: fixture-sandbox\n"), ("harnesses: [claude]", f"harnesses: [{FIXTURE}]"),
+        ("- claude: owner-claude-subscription", f"- {FIXTURE}: owner-claude-subscription")))),
+    ("roles", "developer", ("fixture-developer", (
+        ("id: developer\n", "id: fixture-developer\n"), ("execution: sandbox\n", "execution: fixture-sandbox\n")))),
+    ("intelligence-profiles", "standard-high", (FIXTURE, (
+        ("id: standard-high\n", f"id: {FIXTURE}\n"),
+        ("| anthropic | claude-sonnet-5-5 | high | claude |", f"| anthropic | claude-sonnet-5-5 | default | {FIXTURE} |")))),
+)
+
 BLOCKED_PUBLICATION = (
     "BLOCKED: result.publication.reconcile does not apply to this stack's D1 fast-forward delivery. "
     "Reconcile resolves the result through aq_delivery::retained_publication::identity, which needs a "
@@ -303,6 +327,7 @@ class ImageBackend:
         self.nodes = {}
         self.runtime_roots = []
         self.seen = {}
+        self.generations = {}
         self.ids = {}
         self.last_sync = 0.0
         self.commands = []
@@ -357,14 +382,14 @@ class ImageBackend:
         """JSON rows: `query` must select one json value per row."""
         return [json.loads(line) for line in self.query(query, *params, label=label).splitlines() if line.strip()]
 
-    def http(self, url, body=None, *, token=None, expected=(200, 201)):
+    def http(self, url, body=None, *, token=None, expected=(200, 201), method=None):
         headers = {"X-AQ-Request": "1"}
         if token:
             headers["Authorization"] = "Bearer " + token
         data = None if body is None else json.dumps(body).encode()
         if data is not None:
             headers["Content-Type"] = "application/json"
-        request = urllib.request.Request(url, data, headers, method="POST" if data is not None else "GET")
+        request = urllib.request.Request(url, data, headers, method=method or ("POST" if data is not None else "GET"))
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
                 status, raw = response.status, response.read()
@@ -534,12 +559,19 @@ class ImageBackend:
             raise hs.ScenarioError("the upstream base commit was not created")
         return oid
 
+    def descends(self, oid, ancestor):
+        """Whether a repository of central aq-git holds commit `oid` with `ancestor` in its history."""
+        out = self.compose("exec", "-T", "aq-git", "sh", "-c", DESCENDS, "descends", ancestor, oid,
+                           label="descends", check=False)
+        return out.strip().endswith("yes")
+
     def upstream(self, *args, label, check=True):
         return self.compose("exec", "-T", "aq-git", "git", "--git-dir", UPSTREAM, *args, label=label, check=check,
                             quiet=True)
 
     def configure_execution(self):
         """scripts/profiled.py with the copied runtime, then import the disposable login."""
+        os.environ.update(FIXTURE_ENVIRONMENT)
         worker = self.base / "worker"
         worker.mkdir(parents=True, exist_ok=True)
         (worker / "node.json").write_text(json.dumps(node_document(self.socket, self.template["launch_image"],
@@ -562,9 +594,24 @@ class ImageBackend:
         self.compose("up", "-d", "--no-build", "--force-recreate", "--wait", "--wait-timeout", "300", "server",
                      label="server-with-execution")
         self.import_login()
+        self.fixture_documents()
         self.profiled("apply")
         self.profiled("observe")
         self.configured = True
+
+    def fixture_documents(self):
+        """The Settings documents that run the project's tasks on the fixture harness: the
+        server's sandbox execution profile and developer role, renamed and pointed at it."""
+        for kind, source, (target, edits) in FIXTURE_DOCUMENTS:
+            markdown = self.http(f"{self.server}/api/settings/{kind}/{source}")[1]["markdown"]
+            for old, new in edits:
+                if old not in markdown:
+                    raise hs.ScenarioError(f"the server's {kind} document {source!r} has no {old!r}")
+                markdown = markdown.replace(old, new)
+            self.http(f"{self.server}/api/settings/{kind}/{target}",
+                      {"markdown": markdown, "expected_revision": "0", "operation_id": str(uuid.uuid4())},
+                      method="PUT")
+        self.ids["fixture_documents"] = [target for _, _, (target, _) in FIXTURE_DOCUMENTS]
 
     def profiled(self, command):
         out = self.run(["python3", str(ROOT / "scripts/profiled.py"), command], label="profiled-" + command)
@@ -770,8 +817,25 @@ class ImageBackend:
             raise hs.ScenarioError("the fixture checkpointed another edit than the test expects")
         return {"oid": seen["checkpoint"]}
 
+    def machine_action(self, worker, kind):
+        """An owner action (POST /api/v1/actions) on the node's machine. `worker.stop` makes the
+        server record an `owner_stop` handoff for each attempt the machine runs; the node's next
+        control reply carries it, and the node stops the agent and reports the attempt's result."""
+        operation, machine = str(uuid.uuid4()), "handoff-" + worker["name"]
+        generation = self.generations.get(machine, 1)
+        _, body = self.http(f"{self.server}/api/v1/actions", {
+            "operation_id": operation, "kind": kind, "expected_versions": {},
+            "subject": {"type": "machine", "id": machine},
+            "payload": {"operation_id": operation, "machine": machine, "expected_generation": str(generation)}},
+            expected=(200, 201, 202))
+        self.generations[machine] = generation + 1
+        return body
+
     def graceful_stop(self, worker, attempt):
-        self.stop(worker)
+        # aq-worker #333 (P20): a service stop no longer stops a running agent. It leaves it for
+        # re-adoption and posts no handoff, so SIGTERM alone hands nothing off. The owner's stop is
+        # the handoff; the node service then stops gracefully with nothing left running.
+        self.machine_action(worker, "worker.stop")
 
         def recorded():
             rows = self.rows(
@@ -790,7 +854,11 @@ class ImageBackend:
                 return rows[0]
             # Not yet: name which part of the evidence is still missing for the timeout message.
             raise hs.ScenarioError("handoff evidence so far: " + json.dumps(self.handoff_state(attempt), sort_keys=True))
-        return self.wait("the handoff and the predecessor's retained result checkpoint", recorded, HANDOFF_S)
+        found = self.wait("the handoff and the predecessor's retained result checkpoint", recorded, HANDOFF_S)
+        self.stop(worker)
+        # Later cases start this node again; the owner lets its machine take work.
+        self.machine_action(worker, "worker.start")
+        return found
 
     def handoff_state(self, attempt):
         """The parts graceful_stop's evidence query joins, each on its own."""

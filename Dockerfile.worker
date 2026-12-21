@@ -179,8 +179,8 @@ ARG CARGO_PROFILE=release
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,id=aq-worker-${AQ_WORKER_ARCHIVE_SHA256},sharing=locked,target=/build/target \
     case "$CARGO_PROFILE" in release) set --;; ci-image) set -- --config 'profile.ci-image.inherits="release"' --config profile.ci-image.lto=false --config profile.ci-image.opt-level=0 --config 'profile.ci-image.package."*".opt-level=1' --config profile.ci-image.codegen-units=16;; *) echo "unsupported CARGO_PROFILE=$CARGO_PROFILE" >&2; exit 1;; esac \
-    && cargo build --locked "$@" --profile "$CARGO_PROFILE" --features aq-worker/project_environments \
-       -p aq-worker --bin aq-worker -p aq-session-host --bin aq-session-host -p aq-agent-client --bin aq-agent \
+    && cargo build --locked "$@" --profile "$CARGO_PROFILE" -p aq-worker --bin aq-worker --features project_environments \
+    && cargo build --locked "$@" --profile "$CARGO_PROFILE" -p aq-session-host --bin aq-session-host -p aq-agent-client --bin aq-agent \
     && mkdir /out-checkpoint \
     && cp "target/$CARGO_PROFILE/aq-worker" "target/$CARGO_PROFILE/aq-session-host" "target/$CARGO_PROFILE/aq-agent" /out-checkpoint/
 

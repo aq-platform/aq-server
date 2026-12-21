@@ -33,8 +33,8 @@ salvage, and any new publication-interrupt API. No case uses a server fault
 hook; there is none.
 
 `--list` prints the cases. Without `--case` the run selects every required
-case; `interrupted-publication` is optional because it is blocked on the
-product (see BLOCKED_PUBLICATION in scripts/handoff_stack.py). `--require-all`
+case; `interrupted-publication` is optional: it is a known product gap, split
+out of X7 by the owner (see BLOCKED_PUBLICATION in scripts/handoff_stack.py). `--require-all`
 refuses a selection that skips a required case. Missing fixtures, an empty selection, a case without assertions
 and failed teardown all fail the run. Evidence (release identities, outcomes,
 sanitized timelines, transfer counts, measured storage, memory and timing, and
@@ -57,7 +57,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import handoff_scenarios as hs  # noqa: E402
 
-HANDOFF_REASON = "service_stop"
+HANDOFF_REASON = "owner_stop"
 HOLD_CODE = "handoff_candidate_not_ready"
 
 
@@ -85,9 +85,11 @@ def checkpoint_handoff(ctx):
         handoff = b.graceful_stop(first, attempt)
     ctx.event("handed_off", attempt=attempt["attempt_id"], reason=handoff.get("reason"),
               report=handoff.get("report_id"), retained_checkpoint=handoff.get("checkpoint_oid"))
-    ctx.equal(handoff.get("reason"), HANDOFF_REASON, "the graceful stop records a service-stop handoff")
+    ctx.equal(handoff.get("reason"), HANDOFF_REASON, "the owner's stop records an owner-stop handoff")
     ctx.equal(handoff.get("node_id"), first["node_id"], "the handoff belongs to worker one")
-    ctx.equal(handoff.get("checkpoint_oid"), saved["oid"], "the predecessor's result retained the saved checkpoint")
+    # The node's result commit (the handoff's work and note) is built on the agent's checkpoint.
+    ctx.check(b.descends(handoff.get("checkpoint_oid"), saved["oid"]),
+              "the predecessor's retained result builds on the saved checkpoint")
     b.start(second)
     ctx.defer("stop worker-two", lambda: b.stop(second))
     with hs.measured(ctx, "successor_pickup"):
@@ -220,7 +222,7 @@ def record_costs(ctx, backend, task, workers):
 
 CASES = [
     hs.Case("checkpoint-handoff", checkpoint_handoff, fixtures=("git", "plain-parent"),
-            description="graceful stop, recorded handoff, worker two continues from the successor candidate"),
+            description="owner stop, recorded handoff, worker two continues from the successor candidate"),
     # Blocked on the product (see BLOCKED_PUBLICATION in scripts/handoff_stack.py): optional, so the
     # CI selection excludes it and the evidence never reports it as a pass.
     hs.Case("interrupted-publication", interrupted_publication, required=False, fixtures=("git", "plain-parent"),
