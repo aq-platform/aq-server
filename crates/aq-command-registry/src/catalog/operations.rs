@@ -217,6 +217,16 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         ),
     ),
     owner_write(
+        "attempt.dispose_source_loss",
+        "attempt.control",
+        "Dispose a stopped attempt only after fresh enrolled-worker custody proves local source absent, aq-git and transfers contain no recoverable source, and effects reconcile; recover material first. Retry the same operation_id",
+        post_route(
+            "/api/execution/attempts/{id}/source-loss-disposition",
+            &[("id", "attempt_id")],
+            r#"{"type":"object","additionalProperties":false,"required":["attempt_id","operation_id","reason","custody_operation_id"],"properties":{"attempt_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"custody_operation_id":{"type":"string","format":"uuid","description":"Fresh node-authenticated source-custody operation for this exact stopped launch"},"reason":{"type":"string","minLength":1,"maxLength":4096}}}"#,
+        ),
+    ),
+    owner_write(
         "attempt.settle_external",
         "attempt.settle_external",
         "Settle a finished retained attempt from an exact verified PR merge, completing its task even when published or held by delivery policy. For indeterminate or unpublished results intact on the latest synced main, release the claim for task.complete. Human review and owner checkpoints keep their holds",
