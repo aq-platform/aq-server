@@ -186,7 +186,8 @@ pass without leaving a trace:
   `report_overdue` triggers. The settlement row, and its effects and source
   dispositions, are then recorded as for the other triggers. Retention is
   retained, or the row names the explicit reason it is not (for example
-  `source_unavailable` or `task_branch_missing`).
+  `source_unavailable` or `task_branch_missing`). Migration
+  `stopped_settlement_deadline` adds the value to the row's `trigger` check.
 - The sweep runs on its own 15 s loop next to the checkpoint and offer-wait
   loops. It no longer waits behind the other housekeeping steps. Each
   attempt has its own 8 s bound (`SETTLE_TIMEOUT`), so one slow attempt
