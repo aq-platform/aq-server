@@ -558,6 +558,16 @@ driver. An `announced` replay has a durable `event_id` for
 `aq.work.result_ready`. `held` identifies a pending review or admission hold.
 `completed` or `inactive` identifies a result that no longer needs delivery.
 
+An exact verified merge needs no further attempt or return. It also settles a
+result whose lineage used up its retry or return budget
+(`returns_exhausted`, `lineage_retry_budget_exhausted` and the other lineage
+budget holds) while its stopped attempt still holds the task. The settlement
+passes the gates of `work.complete`, releases the claim, completes the task
+and clears the budget hold. It needs no `task.retry`, delivery return or
+`attempt.abandon`. Scope, quarantine, question and pause holds still gate it.
+A merge at another head never settles the result. Delivery reconciliation
+reports the merged head and the retained head once.
+
 For an older receipt with no replay, repeat the exact
 `result.delivery.merged` command. AQ returns the first receipt and schedules at
 most one replay for the still-current result. A fresh operation ID also returns
