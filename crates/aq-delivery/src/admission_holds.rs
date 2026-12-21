@@ -217,7 +217,7 @@ impl Task {
                AND r.result_head=b.head
              WHERE p.task_id=$1 AND p.state='open' AND b.head IS NOT NULL
                AND NOT EXISTS (SELECT 1 FROM delivery_external_merges WHERE report_id=$3::text::uuid)
-               AND EXISTS (
+               AND (EXISTS (
                    SELECT 1 FROM playbook_host_operations o
                    WHERE o.subject_id=$1::uuid::text AND o.request->>'project'=$2
                      AND o.request#>>'{result_ready,result_id}'=$3
@@ -226,7 +226,12 @@ impl Task {
                        OR (o.command_name='pull_request.await_checks'
                              AND o.request->>'pull_request'=p.number::text
                              AND o.request#>>'{head_evidence,head}'=p.checks_head))
-               )",
+               ) OR EXISTS (
+                   SELECT 1 FROM retained_pull_request_openings f
+                   WHERE f.task_id=p.task_id AND f.report_id=$3::text::uuid
+                     AND f.response->>'state'='opened' AND f.response->>'number'=p.number::text
+                     AND f.response->>'head'=b.head
+               ))",
         )
         .bind(self.task)
         .bind(self.project.to_string())

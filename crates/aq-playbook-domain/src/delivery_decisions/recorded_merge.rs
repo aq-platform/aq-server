@@ -81,9 +81,11 @@ pub async fn settle_recorded_merge(
             ON CONFLICT(result_id) DO NOTHING")
             .bind(result).bind(now_ms).bind(original_hold).bind(original_task_hold).bind(merged).execute(&mut *tx).await?;
         record(&mut tx, &d, now_ms).await?;
+        // The completed task starts no further attempt, so no budget hold
+        // remains to end. A setting-bound one would otherwise outlive the claim.
         sqlx::query("UPDATE task_holds SET cleared_at=to_timestamp($2::double precision/1000),cleared_by='task_closed'
-            WHERE task_id=$1 AND cleared_at IS NULL AND reason IN ('returns_exhausted','delivery_policy_held','delivery_result_held')")
-            .bind(task).bind(now_ms).execute(&mut *tx).await?;
+            WHERE task_id=$1 AND cleared_at IS NULL AND reason=ANY($3)")
+            .bind(task).bind(now_ms).bind(&MERGE_SUPERSEDES_TASK_HOLDS[..]).execute(&mut *tx).await?;
         tx.commit().await?;
     }
     let mut tx = crate::bridge_tx(pool).await?;
@@ -212,6 +214,23 @@ pub const MERGE_SUPERSEDES: [&str; 14] = [
     "delivery_result_not_deliverable",
 ];
 
+/// Task holds a verified merge of the exact result supersedes: delivery's own
+/// holds, and the lineage budget holds. A budget hold only refuses a further
+/// attempt or return, and a merged result needs neither (task 8852b35b: an
+/// exhausted lineage whose stopped attempt held the task stayed pending after
+/// its merge, waiting for a retry or return its budget forbade). Scope,
+/// quarantine, question and pause holds still gate the settlement.
+pub const MERGE_SUPERSEDES_TASK_HOLDS: [&str; 8] = [
+    "returns_exhausted",
+    "delivery_policy_held",
+    "delivery_result_held",
+    "lineage_retry_budget_exhausted",
+    "lineage_cost_budget_exhausted",
+    "never_granted_retry_bound_exhausted",
+    "replacement_policy_retry_budget_exhausted",
+    "replacement_policy_time_budget_exhausted",
+];
+
 /// Owner gates remain binding when exact merge evidence supersedes delivery policy.
 /// The native settlement repeats this read under its result and authority locks.
 pub async fn merge_holds_allow(db: &mut PgConnection, task: Uuid, result: Uuid) -> Result<bool> {
@@ -221,7 +240,7 @@ pub async fn merge_holds_allow(db: &mut PgConnection, task: Uuid, result: Uuid) 
          AND NOT EXISTS(SELECT 1 FROM review_subjects s JOIN human_decision_requests r USING(subject_digest)
              WHERE s.report_id=$1 AND r.state='pending')
          AND NOT EXISTS(SELECT 1 FROM task_holds_current h
-             WHERE h.task_id=$3 AND h.reason NOT IN ('returns_exhausted','delivery_policy_held','delivery_result_held'))
+             WHERE h.task_id=$3 AND (h.reason=ANY($4)) IS NOT TRUE)
          AND NOT EXISTS(SELECT 1 FROM delivery_admission_holds h WHERE h.task_id=$3
              AND NOT EXISTS(SELECT 1 FROM delivery_admission_releases r
                  WHERE r.hold_id=h.hold_id AND r.result_id=$1
@@ -234,7 +253,7 @@ pub async fn merge_holds_allow(db: &mut PgConnection, task: Uuid, result: Uuid) 
                             LIMIT 1
                          ),m.expected_head_sha)))))",
     ).bind(result).bind(&MERGE_SUPERSEDES[..])
-    .bind(task).fetch_one(db).await?)
+    .bind(task).bind(&MERGE_SUPERSEDES_TASK_HOLDS[..]).fetch_one(db).await?)
 }
 
 /// The protected-branch merge of exactly this retained result, with its evidence.
@@ -243,9 +262,59 @@ pub async fn verified_merge(
     task: Uuid,
     result: Uuid,
 ) -> Result<Option<serde_json::Value>> {
-    Ok(sqlx::query_scalar(include_str!("verified_merge.sql"))
-        .bind(result)
-        .bind(task)
-        .fetch_optional(db)
-        .await?)
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT to_jsonb(m) FROM delivery_merge_evidence m\n",
+        include_str!("retained_head.sql"),
+        include_str!("verified_merge.sql"),
+    ))
+    .bind(result)
+    .bind(task)
+    .fetch_optional(db)
+    .await?)
+}
+
+/// A recorded merge of `result` that is not its verified merge, for the
+/// finding that explains why it cannot settle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergeMismatch {
+    pub operation_id: Uuid,
+    pub pull_request: i64,
+    /// The exact head the retained result names, when it can be read.
+    pub retained_head: Option<String>,
+    /// The head the pull request merged at.
+    pub merged_head: String,
+}
+
+/// The latest recorded merge of `result` when none verifies the retained
+/// result ([`verified_merge`]): `None` when a verified merge exists or no
+/// merge is recorded.
+pub async fn merge_mismatch(
+    db: &mut PgConnection,
+    task: Uuid,
+    result: Uuid,
+) -> Result<Option<MergeMismatch>> {
+    if verified_merge(db, task, result).await?.is_some() {
+        return Ok(None);
+    }
+    let row: Option<(Uuid, i64, Option<String>, String)> = sqlx::query_as(concat!(
+        "SELECT m.operation_id,m.pull_request,COALESCE(p.head,retained.head),
+                COALESCE(x.receipt#>>'{merged,pull_request_head}',m.expected_head_sha)
+         FROM delivery_merge_evidence m\n",
+        include_str!("retained_head.sql"),
+        "LEFT JOIN delivery_external_merges x ON x.operation_id=m.operation_id
+         WHERE m.result_id=$1 AND m.task_id=$2
+         ORDER BY m.observed_at_ms DESC,m.operation_id LIMIT 1",
+    ))
+    .bind(result)
+    .bind(task)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(
+        |(operation_id, pull_request, retained_head, merged_head)| MergeMismatch {
+            operation_id,
+            pull_request,
+            retained_head,
+            merged_head,
+        },
+    ))
 }
