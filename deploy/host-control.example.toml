@@ -13,6 +13,10 @@ command_timeout_secs = 1800
 # A systemd user service; /usr/local/bin/aq-host-build builds the commit into
 # /opt/aq/builds/<commit> with AQ_SOURCE_REVISION set to it.
 build    = ["/usr/local/bin/aq-host-build"]
+# Optional: if the build adapter redirects output to a private operation log,
+# include its fresh, redacted tail in a failed receipt. Use the adapter's real
+# absolute path; {operation_id} expands to AQ_HOST_OPERATION_ID.
+# build_log = "/var/lib/aq/host-control/operations/{operation_id}/release-build.log"
 activate = ["/usr/local/bin/aq-host-activate"]   # ln -sfn /opt/aq/builds/$AQ_HOST_COMMIT /opt/aq/current && systemctl --user restart aq-server
 restart  = ["systemctl", "--user", "restart", "aq-server"]
 rollback = ["/usr/local/bin/aq-host-rollback"]   # same, with $AQ_HOST_PREVIOUS_COMMIT

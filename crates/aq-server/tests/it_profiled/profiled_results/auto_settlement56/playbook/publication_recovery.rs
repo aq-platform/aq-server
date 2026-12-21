@@ -230,6 +230,9 @@ impl GitPort for Journal {
 /// `Some(None)` is absent and `Some(Some(head))` is at `head`.
 #[derive(Default)]
 struct Forge {
+    fresh_old: Mutex<Option<PullRequest>>,
+    fresh_main: Mutex<Option<String>>,
+    fresh_existing: Mutex<Option<PullRequest>>,
     branch: Mutex<Option<Option<String>>>,
     /// The ancestor and descendant of a branch advanced outside publication.
     ancestry: Mutex<Option<(String, String)>>,
@@ -267,6 +270,30 @@ impl GitHubAdapter for Forge {
         Ok(self.merge_observation.lock().unwrap().clone())
     }
 
+    async fn branch_open_pull_request(
+        &self,
+        _: &GitHubRepository,
+        _: &str,
+    ) -> GitHubResult<Option<PullRequest>> {
+        Ok(self.fresh_existing.lock().unwrap().clone())
+    }
+    async fn open_fresh_or_find(
+        &self,
+        _: Uuid,
+        _: &GitHubRepository,
+        (head, _): (&str, &str),
+        _: (&str, &str),
+    ) -> GitHubResult<PullRequest> {
+        let mut existing = self.fresh_existing.lock().unwrap();
+        if let Some(pr) = existing.as_ref() {
+            return Ok(pr.clone());
+        }
+        let sha = self.branch.lock().unwrap().clone().flatten().unwrap();
+        self.opened.lock().unwrap().push(head.into());
+        let pr = Self::pull_request(422, &sha);
+        *existing = Some(pr.clone());
+        Ok(pr)
+    }
     async fn branch_has_draft(&self, _: &GitHubRepository, _: &str) -> GitHubResult<bool> {
         Ok(false)
     }
@@ -294,6 +321,24 @@ impl GitHubAdapter for Forge {
         Ok(Self::pull_request(number as u64, &sha))
     }
     async fn pull_request(&self, _: &GitHubRepository, number: u64) -> GitHubResult<PullRequest> {
+        if let Some(pr) = self
+            .fresh_old
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|pr| pr.number == number)
+        {
+            return Ok(pr.clone());
+        }
+        if let Some(pr) = self
+            .fresh_existing
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|pr| pr.number == number)
+        {
+            return Ok(pr.clone());
+        }
         let Some(Some(sha)) = self.branch.lock().unwrap().clone() else {
             return unread();
         };
@@ -341,7 +386,16 @@ impl GitHubAdapter for Forge {
     async fn close(&self, _: &GitHubRepository, _: u64) -> GitHubResult<PullRequest> {
         unread()
     }
-    async fn branch_head(&self, _: &GitHubRepository, _: &str) -> GitHubResult<Option<String>> {
+    async fn branch_head(
+        &self,
+        _: &GitHubRepository,
+        branch: &str,
+    ) -> GitHubResult<Option<String>> {
+        if branch == "main"
+            && let Some(main) = self.fresh_main.lock().unwrap().clone()
+        {
+            return Ok(Some(main));
+        }
         self.branch.lock().unwrap().clone().map_or_else(unread, Ok)
     }
     async fn compare_commits(
@@ -360,6 +414,14 @@ impl GitHubAdapter for Forge {
                     commits: vec![],
                 })
             }
+            _ if self.fresh_main.lock().unwrap().is_some() => Ok(aq_delivery::CommitComparison {
+                ahead_by: 1,
+                behind_by: 1,
+                merge_base_commit: aq_delivery::CommitOid {
+                    sha: "b".repeat(40),
+                },
+                commits: vec![],
+            }),
             _ => unread(),
         }
     }
@@ -1783,14 +1845,32 @@ async fn project_supervisor_publication_recovery_is_scoped_to_its_own_result() {
     let token = supervisor_token(state, &c.pool, Some(c.id.project_id)).await;
     let owner = aq_server::build_admin_router(state.clone());
     let machine = aq_server::build_worker_router_with_owner_app(state.clone(), owner);
-    for kind in ["redispatch", "reconcile"] {
-        let command = format!("result.publication.{kind}");
+    for kind in ["redispatch", "reconcile", "open-pull-request"] {
+        let command = if kind == "open-pull-request" {
+            "result.pull_request.open".into()
+        } else {
+            format!("result.publication.{kind}")
+        };
         let operation = Uuid::new_v4();
         let mut params = json!({"project_id":c.id.project_id,"report_id":c.id.report_id,
             "revision":c.id.revision,"repository_id":c.id.repository_id,"operation_id":operation});
         let receipt = if kind == "reconcile" {
             params["publication_operation_id"] = json!(original);
             Some(c.recover(operation, original).await.unwrap())
+        } else if kind == "open-pull-request" {
+            Some(
+                aq_delivery::commands::open_retained_pull_request(
+                    &c.pool,
+                    &c.delivery,
+                    &c.target,
+                    &c.id,
+                    operation,
+                    c.env.f.actor,
+                    NOW as i64,
+                )
+                .await
+                .unwrap(),
+            )
         } else {
             None
         };
@@ -1805,7 +1885,7 @@ async fn project_supervisor_publication_recovery_is_scoped_to_its_own_result() {
         let (status, out) = supervised(&machine, &token, &command, params).await;
         assert_eq!(status, StatusCode::OK, "{out}");
         if let Some(receipt) = receipt {
-            assert_eq!(out, receipt, "reconcile replays the retained observation");
+            assert_eq!(out, receipt, "recovery replays the retained receipt");
         } else {
             assert_eq!(out["publication_operation_id"], json!(original));
         }
@@ -1815,3 +1895,6 @@ async fn project_supervisor_publication_recovery_is_scoped_to_its_own_result() {
 
 #[path = "publication_recovery/admission_holds.rs"]
 mod admission_holds;
+
+#[path = "publication_recovery/fresh_pr.rs"]
+mod fresh_pr;
