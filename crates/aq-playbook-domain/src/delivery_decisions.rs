@@ -360,6 +360,33 @@ pub async fn decision(db: &mut PgConnection, result: Uuid) -> Result<Option<Stri
     )
 }
 
+/// The terminal Graph conflict `result`'s settlement is held on, if any
+/// (`graph_version_conflict`, `graph_completion_receipt_conflict`). Graph
+/// refused the task's completion at the version AQ admitted, so the result
+/// is not the task's accepted work. Only its owner can release that hold
+/// (task 5b1f3e0e): until then no merge may land the result on the target.
+pub async fn settlement_conflict(
+    db: &mut PgConnection,
+    result: Uuid,
+) -> Result<Option<&'static str>> {
+    use aq_profiled_state::graph_completion::{RECEIPT_CONFLICT, VERSION_CONFLICT};
+    let reason: Option<String> = sqlx::query_scalar(
+        "SELECT reason FROM profiled_auto_settlements
+         WHERE report_id=$1 AND disposition='held' AND reason IN ($2,$3)",
+    )
+    .bind(result)
+    .bind(VERSION_CONFLICT)
+    .bind(RECEIPT_CONFLICT)
+    .fetch_optional(db)
+    .await?
+    .flatten();
+    Ok(match reason.as_deref() {
+        Some(VERSION_CONFLICT) => Some(VERSION_CONFLICT),
+        Some(RECEIPT_CONFLICT) => Some(RECEIPT_CONFLICT),
+        _ => None,
+    })
+}
+
 /// A decision on one result. `detail` can explain a return or a host refusal.
 #[derive(Clone, Copy, Debug)]
 pub struct Decision<'a> {
