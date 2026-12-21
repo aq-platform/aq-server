@@ -175,13 +175,16 @@ impl Sweep {
 
 /// The attempt's task-branch custody, read from aq-git before any lock is
 /// taken (no SQL connection crosses remote I/O).
-struct Branch {
-    task_ref: String,
-    lease: Option<String>,
-    head: Result<Option<String>, &'static str>,
+pub(crate) struct Branch {
+    pub(crate) task_ref: String,
+    pub(crate) lease: Option<String>,
+    pub(crate) head: Result<Option<String>, &'static str>,
 }
 
-async fn read_branch(state: &AppState, attempt: Uuid) -> Result<Option<Branch>, AppError> {
+pub(crate) async fn read_branch(
+    state: &AppState,
+    attempt: Uuid,
+) -> Result<Option<Branch>, AppError> {
     let Some(row) = sqlx::query(
         "SELECT g.repository_id,g.task_ref,g.lease,
                 (l.execution_spec#>>'{source,repository_binding_generation}')::bigint AS generation
@@ -497,7 +500,7 @@ async fn slot_freed_locked(
 
 /// The terminal effects disposition read from the attempt's own ledger:
 /// (`disposition`, receipt when terminal, evidence).
-async fn effects_locked(
+pub(crate) async fn effects_locked(
     tx: &mut Transaction<'_, Postgres>,
     attempt: Uuid,
     stop: &ArtifactRef,

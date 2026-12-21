@@ -30,4 +30,5 @@ mod replacement_source;
 mod source_publication_evidence;
 mod source_retention;
 mod stopped_dispositions;
+mod stopped_source_loss;
 mod terminal_retention;

@@ -33,6 +33,10 @@ pub struct Receipt {
     pub reason: String,
     pub stop_receipt_digest: String,
     pub recorded_at_ms: i64,
+    /// Present only on a stopped source-loss disposition ([`source_loss`]): what the server
+    /// verified before it recorded this receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_loss: Option<source_loss::Evidence>,
 }
 
 fn db(error: sqlx::Error) -> AppError {
@@ -60,6 +64,7 @@ fn replay(
         || receipt.operation_id != request.operation_id
         || receipt.reason != request.reason
         || receipt.actor_id != actor
+        || receipt.source_loss.is_some()
     {
         return Err(conflict());
     }
@@ -90,6 +95,7 @@ pub async fn abandon(
         })
 }
 
+pub mod source_loss;
 pub(crate) mod source_unavailable;
 pub use source_unavailable::{SOURCE_RECONCILE_MS, expire_unavailable};
 
@@ -211,6 +217,7 @@ async fn abandon_inner(
         reason: request.reason.clone(),
         stop_receipt_digest: stop.ok_or_else(conflict)?,
         recorded_at_ms,
+        source_loss: None,
     };
     sqlx::query("SELECT set_config('aq.stopped_disposition_owner','1',true)")
         .execute(&mut *tx)
@@ -277,6 +284,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
             get(read).post(write),
         )
         .route(
+            "/api/execution/attempts/{id}/source-loss-disposition",
+            axum::routing::post(write_source_loss),
+        )
+        .route(
             "/api/execution/attempts/{id}/external-settlement",
             axum::routing::post(super::settlement::publication::ancestry::settle_external),
         )
@@ -294,6 +305,16 @@ async fn write(
     ApiJson(request): ApiJson<Request>,
 ) -> Result<Json<Receipt>, AppError> {
     Ok(Json(abandon(&state, &actor, id, &request).await?))
+}
+async fn write_source_loss(
+    State(state): State<AppState>,
+    RequireOwner(actor): RequireOwner,
+    Path(id): Path<Uuid>,
+    ApiJson(request): ApiJson<source_loss::Request>,
+) -> Result<Json<Receipt>, AppError> {
+    Ok(Json(
+        source_loss::dispose(&state, &actor, id, &request).await?,
+    ))
 }
 /// `attempt.settle_closed_launch`: the attested settlement of a closed launch that does not
 /// prove nonstart (`aq_machine_control::closed_launch`); never a disposition. Idempotent.

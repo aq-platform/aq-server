@@ -258,6 +258,112 @@
     {
       "cli": [
         "attempt",
+        "dispose-source-loss"
+      ],
+      "grant": "attempt.control",
+      "kind": "mutation",
+      "name": "attempt.dispose_source_loss",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:03b5b3d3f078f9e62740f761be01edf93a827e219292f1a8b2a930c6c37b2ef6",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "assignment_generation": {
+                "description": "The attempt's original assignment generation",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "attempt_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "description": "Your ID for this change; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "stop_receipt_digest": {
+                "description": "Hex SHA-256 of the attempt's recorded stop receipt",
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "attempt_id",
+              "operation_id",
+              "assignment_generation",
+              "stop_receipt_digest",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/execution/attempts/{id}/source-loss-disposition"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:03b5b3d3f078f9e62740f761be01edf93a827e219292f1a8b2a930c6c37b2ef6",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "assignment_generation": {
+                "description": "The attempt's original assignment generation",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "attempt_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "description": "Your ID for this change; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "stop_receipt_digest": {
+                "description": "Hex SHA-256 of the attempt's recorded stop receipt",
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "attempt_id",
+              "operation_id",
+              "assignment_generation",
+              "stop_receipt_digest",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/execution/attempts/{id}/source-loss-disposition"
+          }
+        }
+      },
+      "summary": "Record that a stopped attempt which never reported a result lost its source, and release its hold on the task (cannot be undone). Keyed to the attempt's assignment generation and stop receipt digest (attempt.show). Refused with a typed code unless its worker reported local source absence, no source transfer is in flight, aq-git holds none of its work and every effect of the attempt is final; when material exists, recover it instead",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "attempt",
         "disposition",
         "show"
       ],

@@ -217,6 +217,16 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         ),
     ),
     owner_write(
+        "attempt.dispose_source_loss",
+        "attempt.control",
+        "Record that a stopped attempt which never reported a result lost its source, and release its hold on the task (cannot be undone). Keyed to the attempt's assignment generation and stop receipt digest (attempt.show). Refused with a typed code unless its worker reported local source absence, no source transfer is in flight, aq-git holds none of its work and every effect of the attempt is final; when material exists, recover it instead",
+        post_route(
+            "/api/execution/attempts/{id}/source-loss-disposition",
+            &[("id", "attempt_id")],
+            r#"{"type":"object","additionalProperties":false,"required":["attempt_id","operation_id","assignment_generation","stop_receipt_digest","reason"],"properties":{"attempt_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"assignment_generation":{"type":"integer","minimum":1,"description":"The attempt's original assignment generation"},"stop_receipt_digest":{"type":"string","pattern":"^[0-9a-f]{64}$","description":"Hex SHA-256 of the attempt's recorded stop receipt"},"reason":{"type":"string","minLength":1,"maxLength":2048}}}"#,
+        ),
+    ),
+    owner_write(
         "attempt.settle_external",
         "attempt.settle_external",
         "Settle a finished retained attempt from an exact verified PR merge, completing its task even when published or held by delivery policy. For indeterminate or unpublished results intact on the latest synced main, release the claim for task.complete. Human review and owner checkpoints keep their holds",
