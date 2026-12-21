@@ -1187,13 +1187,20 @@ fn published_result_list_takes_a_task_filter() {
 fn published_delivery_recovery_commands_match_the_scoped_registry() {
     let registry = Registry::new(&actions()).unwrap();
     let generated = document(&registry, &BTreeMap::new());
-    let published: Value =
-        serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json")).unwrap();
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../protocol/commands/v1/commands.json"
+    );
+    let mut published: Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let regenerate = std::env::var_os("AQ_REGENERATE_COMMANDS").is_some();
     for name in [
         "result.pull_request.open",
         "result.delivery.merged",
         "result.delivery.overlap.show",
         "result.delivery.overlap.accept",
+        "result.delivery.independent.show",
+        "result.delivery.independent.accept",
     ] {
         let entry = |doc: &Value| {
             doc["commands"]
@@ -1204,7 +1211,24 @@ fn published_delivery_recovery_commands_match_the_scoped_registry() {
                 .cloned()
                 .unwrap()
         };
-        assert_eq!(entry(&generated), entry(&published));
+        let expected = entry(&generated);
+        if regenerate {
+            let current = published["commands"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|command| command["name"] == name)
+                .unwrap();
+            *current = expected.clone();
+        }
+        assert_eq!(expected, entry(&published));
+    }
+    if regenerate {
+        std::fs::write(
+            path,
+            format!("{}\n", serde_json::to_string_pretty(&published).unwrap()),
+        )
+        .unwrap();
     }
 }
 
