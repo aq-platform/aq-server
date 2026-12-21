@@ -659,6 +659,15 @@ async fn worker_control_and_upload_survive_report_saturation_and_upload_remains_
     assert_eq!(degraded["telemetry"], "degraded");
     assert_eq!(degraded["reason"], "telemetry_ingress_refused");
     assert_eq!(degraded["last_output_at_ms"], NOW);
+    assert_eq!(
+        degraded["telemetry_ingress_refusal"]["reason"],
+        "runtime_owner_changed"
+    );
+    assert_eq!(degraded["telemetry_ingress_refusal"]["status"], 503);
+    assert_eq!(
+        degraded["telemetry_ingress_refusal"]["route"],
+        "/v1/terminal-relay/upload"
+    );
     let response = read("/api/platform/diagnostics".into()).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let body = response.into_body().collect().await.unwrap().to_bytes();
@@ -831,4 +840,41 @@ async fn relay_internal_failures_have_safe_named_http_errors() {
         assert_eq!(body["error"], code);
         assert!(!String::from_utf8_lossy(&bytes).contains("unavailable_terminal_sessions"));
     }
+}
+
+#[tokio::test]
+async fn upload_pool_pressure_is_bounded_and_the_same_upload_recovers() {
+    let (f, _dir, r) = Box::pin(setup()).await;
+    let pool = f.state.store.terminal_upload_pool_for_testing();
+    let worker = aq_server::build_worker_router(f.state.clone());
+    let mut held = Vec::new();
+    for _ in 0..pool.options().get_max_connections() {
+        held.push(pool.acquire().await.unwrap());
+    }
+    let request = || {
+        Request::post("/v1/terminal-relay/upload")
+            .header("authorization", format!("Bearer {}", f.credential))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&unwatched_upload(&r)).unwrap(),
+            ))
+            .unwrap()
+    };
+    let started = std::time::Instant::now();
+    let response = worker.clone().oneshot(request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(started.elapsed() < std::time::Duration::from_millis(3750));
+    assert_eq!(response.headers()["retry-after"], "5");
+    assert_eq!(
+        f.state
+            .store
+            .admission_for_testing()
+            .terminal_upload_refusals()["database_busy"],
+        1
+    );
+    drop(held);
+    assert_eq!(
+        worker.oneshot(request()).await.unwrap().status(),
+        StatusCode::OK
+    );
 }
