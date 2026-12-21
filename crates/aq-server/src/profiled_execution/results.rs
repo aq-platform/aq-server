@@ -668,8 +668,11 @@ pub fn routes(state: AppState) -> axum::Router<AppState> {
 async fn report(
     axum::extract::State(state): axum::extract::State<AppState>,
     headers: axum::http::HeaderMap,
+    claim: Option<axum::Extension<crate::admission::uploads::UploadClaim>>,
     crate::admin_api::ApiJson(request): crate::admin_api::ApiJson<ResultReport>,
 ) -> Result<axum::response::Response, AppError> {
+    let attempt = Some(request.binding.attempt_id);
+    crate::admission::uploads::claim(claim, Some(request.identity.node_id), attempt);
     let node = crate::delegated_permits::runtime::authenticate_runner(
         &state,
         &headers,

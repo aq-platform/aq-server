@@ -667,6 +667,20 @@ async fn worker_control_and_upload_survive_report_saturation_and_upload_remains_
         diagnostics["terminal_upload_refused_total"]["runtime_owner_changed"],
         1
     );
+    // The same refusal, labelled by the uploading node, kind and reason (task f7c06f8f).
+    let refusals = &diagnostics["upload_refusals"];
+    assert_eq!(
+        refusals["labels"],
+        serde_json::json!(["node_id", "kind", "reason"])
+    );
+    let labelled = serde_json::json!({"node_id": f.node.node_id, "kind": "terminal_telemetry",
+        "reason": "runtime_owner_changed", "count": 1});
+    assert!(refusals["total"].as_array().unwrap().contains(&labelled));
+    let events = refusals["events"].as_array().unwrap();
+    assert!(events.iter().any(|e| e["reason"] == "runtime_owner_changed"
+        && e["kind"] == "terminal_telemetry"
+        && e["status"] == 503
+        && e["at_ms"].as_i64().unwrap() > 0));
 }
 
 #[tokio::test]

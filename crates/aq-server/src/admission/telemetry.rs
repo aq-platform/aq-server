@@ -30,6 +30,10 @@ impl Identity {
         *self.0.lock().unwrap() = (node, boot);
     }
 
+    pub(crate) fn node(&self) -> Option<Uuid> {
+        self.0.lock().unwrap().0
+    }
+
     pub(crate) fn refused(&self, route: &str, response: &Response) {
         let (node_id, boot_id) = *self.0.lock().unwrap();
         let reason = response
