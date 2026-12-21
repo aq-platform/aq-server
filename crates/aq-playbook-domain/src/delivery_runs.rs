@@ -811,7 +811,9 @@ impl DeliveryRuns<'_> {
                 // held for its owner. No merge lands it on the target, however
                 // the run reached this step (a re-announcement after its
                 // facts moved, a replayed or recovered run).
-                if let Some(reason) = None::<&'static str> {
+                if let Some(reason) =
+                    delivery_decisions::settlement_conflict(db, origin.result_id).await?
+                {
                     MergeReadiness::Held(reason)
                 } else if let Some(number) = request["pull_request"].as_u64()
                     && aq_delivery::pull_request_interventions::enqueue_blocked(
@@ -844,7 +846,7 @@ impl DeliveryRuns<'_> {
                     // enqueued the pull request must take it back out, or the
                     // forge's merge queue lands the held result anyway. Until
                     // the forge confirms, the merge stays pending.
-                    if false
+                    if reason != "supervisor_dequeued"
                         && request["queue_enqueue"].is_object()
                         && let Some(pr) = request["pull_request"].as_u64()
                     {
