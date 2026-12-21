@@ -202,3 +202,21 @@ AQ prepared a clean merge of server main
 passed. AQ's workspace fetch returned the same main. No conflict markers or
 unresolved paths were found in the task's changed paths. The inventory diff was
 reviewed. No version or migration numbers changed. Publication remains with AQ.
+
+The remaining deploy-tests commands also passed locally:
+`python3 scripts/test-release-pair.py` (12 tests) and
+`python3 scripts/test-release-images.py` (15 tests).
+
+AQ retained the correction as `f16281475163bef64af07fd83353ed03231ad8e2`.
+The hosted checks request (the equivalent of
+`aq playbook run start --param playbook_id=checks --param 'input={"task":"d24d62c3-764a-504f-8521-2a9bd80185f5"}'`)
+returned `run-00000000000fff82`. The CLI itself is absent here, so this used
+AQ's channel playbook endpoint. Polling with `timeout_ms=1000` reports running;
+a longer wait returned a request deadline error. Repeated start requests with
+operation `b65bc3a8-3401-4d78-8875-a6d7a9d9dd08` returned that same run identity.
+No successful hosted result is claimed. At the last public GitHub check, the
+task branch still named `6d4d155e9d148fad8c7484f4f6dae048dcddb6b0` and its
+server-image run `50693707675` still failed. Publication of the correction,
+server-image checks on the final head, and full product image scenarios remain
+pending with AQ. The supervisor was notified with the retained commit and run
+identities. A final AQ fetch again returned the integrated server main above.
