@@ -75,6 +75,10 @@ jobs:
           python3 scripts/worker_session_vendor.py
           python3 scripts/test-worker-candidate.py
           python3 scripts/test-worker-session-vendor.py
+      - name: Release image build preflight (context files and pinned checksums)
+        run: |
+          python3 scripts/release-build-preflight.py
+          python3 scripts/test-release-build-preflight.py
       - name: Verify the worker parser/catalog drift check
         run: python3 scripts/test-observation-parsers.py
       - name: Verify the pinned independent session contract
