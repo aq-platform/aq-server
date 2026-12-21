@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeSet, VecDeque},
     sync::{
         Arc, Condvar, Mutex, OnceLock, RwLock, Weak,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -411,6 +411,8 @@ struct Shared {
     plugin_artifacts: AtomicBool,
     stale_artifacts: OnceLock<BTreeSet<String>>,
     catalog_supported: AtomicBool,
+    /// How often the namespace was taken again on a new storage session.
+    reacquired: AtomicU64,
 }
 impl Shared {
     fn catalog_supported(&self) -> bool {
@@ -510,6 +512,27 @@ impl Owner {
         H: DomainHost + 'static,
         HF: FnOnce(AcquiredOwner) -> Result<H, Error> + Send + 'static,
     {
+        let mut once = Some(factory);
+        let factory = move || (once.take().ok_or(Error::Stopped)?)();
+        Self::start_reacquiring(registration, factory, host_factory).await
+    }
+    /// [`Self::start_registered`] whose owner thread calls `factory` again
+    /// when an operation fails and the storage session no longer answers
+    /// (PostgreSQL restarted and ended it): it takes the namespace on the new
+    /// session under the same owner, so the host and its fencing stay valid.
+    /// The namespace's session lock admits the new session only once the old
+    /// one has ended, so this never makes a second owner.
+    pub async fn start_reacquiring<S, F, H, HF>(
+        registration: Registration,
+        factory: F,
+        host_factory: HF,
+    ) -> Result<Self, Error>
+    where
+        S: Storage + 'static,
+        F: FnMut() -> Result<S, Error> + Send + 'static,
+        H: DomainHost + 'static,
+        HF: FnOnce(AcquiredOwner) -> Result<H, Error> + Send + 'static,
+    {
         let Registration {
             namespace,
             limits,
@@ -530,6 +553,7 @@ impl Owner {
             plugin_artifacts: AtomicBool::default(),
             stale_artifacts: OnceLock::default(),
             catalog_supported: AtomicBool::new(false),
+            reacquired: AtomicU64::new(0),
         });
         let owner = Self {
             shared: shared.clone(),
@@ -547,8 +571,9 @@ impl Owner {
             .spawn(move || {
                 let _trace = trace.as_ref().map(tracing::dispatcher::set_default);
                 let _exit = ThreadExit(shared.clone());
+                let mut factory = factory;
                 let result = factory().and_then(|store| worker::open(&shared, namespace, store));
-                let engine = match result {
+                let mut engine = match result {
                     Ok(engine) => engine,
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
@@ -567,12 +592,17 @@ impl Owner {
                     let _ = engine.release();
                     return;
                 }
-                shared.serve(&engine, &mut host);
+                shared.serve(&mut engine, &mut host, &mut factory);
                 let _ = engine.release();
             })
             .map_err(|_| Error::Thread)?;
         ready_rx.await.map_err(|_| Error::Stopped)??;
         Ok(owner)
+    }
+    /// How often the owner thread took the namespace again on a new storage
+    /// session ([`Self::start_reacquiring`]).
+    pub fn reacquired(&self) -> u64 {
+        self.shared.reacquired.load(Ordering::Acquire)
     }
     pub fn has_plugin_artifacts(&self) -> bool {
         self.shared.plugin_artifacts.load(Ordering::Acquire)
