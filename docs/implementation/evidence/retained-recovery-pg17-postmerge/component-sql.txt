@@ -1,0 +1,11 @@
+$ cargo test -p aq-server --test it_profiled --locked --features recovery-test-support auto_settlement56::local_integration:: -- --nocapture
+Exit: 0
+
+running 5 tests
+test profiled_results::auto_settlement56::local_integration::fresh_retry_preserves_a_recorded_result_with_a_missing_head ... ok
+test profiled_results::auto_settlement56::local_integration::a_changed_task_cannot_silently_complete_after_integration_ci ... ok
+test profiled_results::auto_settlement56::local_integration::integration_ci_never_approves_a_pending_human_phase ... ok
+test profiled_results::auto_settlement56::local_integration::recovered_result_requires_exact_ci_then_publishes_and_settles_once ... ok
+test profiled_results::auto_settlement56::local_integration::red_integration_ci_stays_unpublished_and_a_second_attempt_is_refused ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 540 filtered out; finished in 12.33s

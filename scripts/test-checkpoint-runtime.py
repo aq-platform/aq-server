@@ -153,12 +153,26 @@ class Inputs(unittest.TestCase):
                 copied.update(word for word in line.split()[1:-1] if not word.startswith("--"))
         self.assertEqual(copied | {driver.DOCKERFILE}, set(driver.CONTEXT_FILES))
 
-    def test_product_stages_are_unchanged_from_main(self):
+    def test_product_stages_only_add_native_source_verification(self):
         main = Path("/aq/main") / driver.DOCKERFILE
         if not main.is_file():
             self.skipTest("no read-only main copy here")
         current = (ROOT / driver.DOCKERFILE).read_text()
-        self.assertTrue(current.startswith(main.read_text()), "only appended stages may change Dockerfile.worker")
+        additions = (
+            ' vendor/worker-native-sources.sha256',
+            '    && (cd /build && sha256sum --check /candidate/worker-native-sources.sha256) \\\n',
+            'COPY --from=build /candidate/worker-native-sources.sha256 /usr/share/agent-q/worker-native-sources.sha256\n',
+        )
+        for addition in additions:
+            self.assertIn(addition, current)
+
+        def without_native_evidence(text):
+            for addition in additions:
+                text = text.replace(addition, '')
+            return text
+
+        self.assertTrue(without_native_evidence(current).startswith(without_native_evidence(main.read_text())),
+                        'product changes are limited to native source verification')
 
 
 class FixtureTests(unittest.TestCase):

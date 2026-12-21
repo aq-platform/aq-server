@@ -616,6 +616,148 @@ async fn a_failing_health_check_rolls_the_deploy_back_with_a_typed_error() {
     );
 }
 
+/// The host's steps for a build that fails; records every step it is asked for.
+#[derive(Default)]
+struct BuildFails {
+    calls: std::sync::Mutex<Vec<&'static str>>,
+}
+impl BuildFails {
+    fn step(&self, name: &'static str) -> Result<(), String> {
+        self.calls.lock().unwrap().push(name);
+        Ok(())
+    }
+}
+#[async_trait]
+impl Steps for BuildFails {
+    async fn build(&self, _: &aq_host_control::Request, _: &str) -> Result<(), String> {
+        self.calls.lock().unwrap().push("build");
+        Err("build: release.py exit code 1".into())
+    }
+    async fn migrate(&self, _: &aq_host_control::Request, _: &str) -> Result<(), String> {
+        self.step("migrate")
+    }
+    async fn activate(&self, _: &aq_host_control::Request, _: &str) -> Result<(), String> {
+        self.step("activate")
+    }
+    async fn restart(&self, _: &aq_host_control::Request) -> Result<(), String> {
+        self.step("restart")
+    }
+    async fn rollback(&self, _: &aq_host_control::Request) -> Result<(), String> {
+        self.step("rollback")
+    }
+    async fn healthy(&self, _: Option<&str>, _: Duration) -> Result<(), String> {
+        self.step("healthy")
+    }
+}
+
+/// Incident 8a30c0f0: the host's build failed and the old boot settled the
+/// deploy as `build_failed`, yet the commit then booted live through another
+/// path on the host. The boot that runs it corrects the record to `succeeded`
+/// under its own boot id; a boot that still runs the previous build does not.
+#[tokio::test]
+async fn a_failed_build_whose_commit_still_boots_live_is_recorded_as_succeeded_by_that_boot() {
+    let f = started().await;
+    f.settings(false, true, 0).await;
+    let first = Uuid::new_v4();
+    assert_eq!(f.deploy(first, &f.main).await.0, StatusCode::ACCEPTED);
+    let old = server_control::Boot {
+        id: Uuid::new_v4(),
+        at_ms: T0 - 60_000,
+    };
+    f.host_answers(first, Outcome::Succeeded, None, Some(&f.main), &old)
+        .await;
+
+    git(
+        f.forge.path(),
+        &["commit", "--quiet", "--allow-empty", "-m", "two"],
+    );
+    let next = git(f.forge.path(), &["rev-parse", "HEAD"]);
+    f.now.store(T0 + 1_000, Ordering::SeqCst);
+    let op = Uuid::new_v4();
+    let (status, accepted) = f.deploy(op, &next).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let request = f.request_of(op);
+    assert!(f.spool().claim(op).unwrap());
+    let host = BuildFails::default();
+    let receipt = execute(&host, &request, &|| T0 + 2_000).await;
+    assert_eq!(
+        (receipt.outcome, receipt.error),
+        (Outcome::Failed, Some(ErrorCode::BuildFailed))
+    );
+    assert_eq!(
+        *host.calls.lock().unwrap(),
+        ["build"],
+        "a failed build never activates the new commit"
+    );
+    f.spool().write_receipt(&receipt).unwrap();
+
+    // The old boot, still running the previous commit, settles the receipt.
+    assert_eq!(
+        server_control::settle_open(&f.state, &old).await.unwrap(),
+        Some(op)
+    );
+    let row = f.row(op).await;
+    assert_eq!(
+        (row["state"].as_str(), row["error"].as_str()),
+        (Some("failed"), Some("build_failed"))
+    );
+    assert_eq!(row["settled_boot_id"], json!(old.id));
+    assert_eq!(
+        server_control::reconcile_live(&f.state, &old, &f.main)
+            .await
+            .unwrap(),
+        None,
+        "the old boot runs the previous commit: the failure stands"
+    );
+    // A new boot that came back on the previous build changes nothing either.
+    let back = restarted();
+    assert_eq!(
+        server_control::reconcile_live(&f.state, &back, &f.main)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(f.row(op).await["state"], "failed");
+
+    // The commit boots live anyway: that boot records the deploy as succeeded.
+    let live = restarted();
+    assert_eq!(
+        server_control::reconcile_live(&f.state, &live, &next)
+            .await
+            .unwrap(),
+        Some(op)
+    );
+    let row = f.row(op).await;
+    assert_eq!(row["state"], "succeeded");
+    assert_eq!(row["error"], Value::Null);
+    assert_eq!(row["settled_boot_id"], json!(live.id));
+    let detail = row["detail"].as_str().unwrap();
+    assert!(
+        detail.starts_with(&format!("{next} booted live as boot {}", live.id))
+            && detail.contains("the host reported failed (build_failed)")
+            && detail.contains("release.py exit code 1"),
+        "{detail}"
+    );
+    let status = f.control(&live).await;
+    assert_eq!(status["last_operation"]["state"], "succeeded");
+    assert_eq!(status["last_operation"]["settled_boot_id"], json!(live.id));
+    // Once corrected, it stays as it is.
+    assert_eq!(
+        server_control::reconcile_live(&f.state, &live, &next)
+            .await
+            .unwrap(),
+        None
+    );
+    let notices: Vec<String> = sqlx::query_scalar(
+        "SELECT body FROM mailbox_messages WHERE sender->>'kind'='system' AND body LIKE '%booted live%'",
+    )
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains(&format!("server.deploy of {next} succeeded")));
+}
+
 /// The real host commands, except that the server answers healthy only as
 /// `previous`, so a failed activation rolls back.
 struct RollingHost {

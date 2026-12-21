@@ -177,6 +177,21 @@ pub async fn lfs_collect(state: &crate::AppState) -> Result<usize, crate::error:
     crate::source_retention::lfs::collect(state).await
 }
 
+/// The production delivery wait gate, with an exact frozen publication.
+#[cfg(feature = "test-support")]
+pub async fn lfs_publication_wait(
+    pool: &PgPool,
+    socket: &std::path::Path,
+    target: &aq_delivery::commands::DeliveryTarget,
+    frozen: aq_delivery::commands::FrozenCommand<'_>,
+    now_ms: i64,
+) -> aq_playbook_domain::Result<bool> {
+    crate::playbooks::host_adapters::delivery_lfs::retain_wait(
+        pool, socket, target, frozen, now_ms, 5000,
+    )
+    .await
+}
+
 #[cfg(feature = "test-support")]
 tokio::task_local! { static STORE_PROFILE: u32; }
 

@@ -70,7 +70,11 @@ jobs:
       - name: cargo fmt
         run: cargo fmt --all --check
       - name: Verify the pinned standalone worker and public contracts
-        run: python3 scripts/check-worker-candidate.py --official
+        run: |
+          python3 scripts/check-worker-candidate.py --official
+          python3 scripts/worker_session_vendor.py
+          python3 scripts/test-worker-candidate.py
+          python3 scripts/test-worker-session-vendor.py
       - name: Verify the worker parser/catalog drift check
         run: python3 scripts/test-observation-parsers.py
       - name: Verify the pinned independent session contract
