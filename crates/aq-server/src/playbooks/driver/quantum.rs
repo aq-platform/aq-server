@@ -32,6 +32,7 @@ impl Driver {
     async fn quantum_with(&self, partial: &mut Partial) -> Result<serde_json::Value> {
         let mut cursor = self.gate.try_lock().map_err(|_| Error::Overloaded)?;
         let limits = self.limits(partial).await;
+        self.recover_reacquired(partial).await;
         #[cfg(feature = "scoped_playbooks")]
         self.reconcile_projects(None, &[], &[]).await?;
         let admissions = self.deliver_admissions(partial, limits.admissions).await?;
@@ -53,6 +54,20 @@ impl Driver {
         Ok(
             serde_json::json!({"admissions_checked":admissions,"events_checked":events,"tick":tick,"more":more}),
         )
+    }
+    /// After the owner took the namespace again on a new session (the old
+    /// one was lost), the engine recovers what was in flight, as at startup.
+    async fn recover_reacquired(&self, partial: &mut Partial) {
+        let ordering = std::sync::atomic::Ordering::SeqCst;
+        let reacquired = self.owner.reacquired();
+        if self.recovered.load(ordering) == reacquired {
+            return;
+        }
+        let recovered = self.recover().await;
+        if recovered.is_ok() {
+            self.recovered.store(reacquired, ordering);
+        }
+        partial.defer("recovering the engine on its new session", recovered);
     }
     async fn deliver_admissions(&self, partial: &mut Partial, limit: u32) -> Result<usize> {
         let pending = self

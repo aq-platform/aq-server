@@ -2890,6 +2890,32 @@ mod delivery {
     }
 
     #[tokio::test]
+    async fn a_held_announcement_blocks_another_until_it_ends() {
+        let h = delivery(false).await;
+        h.activated().await;
+        h.stopped(h.scope.project_id, "success");
+        assert_eq!(h.asked().await, 1);
+        // The engine refused the event (2026-12-21: its storage was lost). It
+        // is held, and a retry delivers it, so it still owns the result.
+        let pool = h.pool().await;
+        let set = |from: &str, to: &str, reason: Option<&str>| {
+            sqlx::query("UPDATE playbook_outbox SET status=$3,held_reason=$4 WHERE namespace_id=$1 AND status=$2")
+                .bind(h.service.namespace.namespace_id)
+                .bind(from.to_owned())
+                .bind(to.to_owned())
+                .bind(reason.map(str::to_owned))
+                .execute(&pool)
+        };
+        set("pending", "unknown", Some("refused")).await.unwrap();
+        h.later(10_000_000);
+        assert_eq!(h.asked().await, 0, "the held event still owns the result");
+        // Retried, it fans out to no run: it ended without a decision.
+        set("unknown", "pending", None).await.unwrap();
+        h.acknowledge_ready(Some(&[]), true).await;
+        assert_eq!(h.asked().await, 1, "announced again once it ended");
+    }
+
+    #[tokio::test]
     async fn a_result_with_a_decision_is_not_announced_and_a_new_result_is_at_once() {
         let h = delivery(false).await;
         h.activated().await;
