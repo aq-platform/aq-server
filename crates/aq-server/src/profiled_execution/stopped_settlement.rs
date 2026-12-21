@@ -1,4 +1,4 @@
-//! Settlement of a stopped attempt that never reported a result.
+//! Server settlement of a stopped attempt's effects and source custody.
 //!
 //! A worker can stop an attempt (a verified Stopped receipt) and then free its
 //! slot without reporting a result: an interrupted run, a run whose report was
@@ -7,6 +7,16 @@
 //! effects `unknown` and retention `pending` for good. Held-slot diagnosis
 //! cannot reach a freed slot, so before this owner existed only an owner
 //! abandonment ended it, losing the lineage and its unretained work.
+//!
+//! A stopped attempt that did report a result can stay unsettled the same way.
+//! The result-driven owners record effects and source only for some results
+//! (reworked, delivered, launch failures, retries). Any other held result waited
+//! for a worker effects receipt that no worker sends: aq-worker reads custody
+//! from aq-git, and the legacy receipt-inventory route is gone (task 7d3c1e52).
+//! This owner therefore also settles a stopped attempt whose current result
+//! names no pending effect (`pending_effect_ids` is empty). It skips a result
+//! that delivery has confirmed or is completing, and a result whose task
+//! completion is recorded; those owners keep it.
 //!
 //! This owner settles such an attempt from server-owned facts once the worker
 //! no longer holds its slot (a fresh slot report without it, or a newer boot),
@@ -22,11 +32,19 @@
 //!   dispatch owner and read again on the next pass. A launch refused for a
 //!   required service with no operation and no mail is `launch_refused`.
 //! - **source**: the newest server-confirmed checkpoint the worker retained
-//!   (pushed before it freed the slot); else, for a Git-granted attempt, its
-//!   task branch in aq-git (moved: retained at its head; unmoved: the unpushed
-//!   work is given up and the branch is retained where the lease left it); else
-//!   the attempt's own verified input export. When none is available the
-//!   reason is recorded as the source disposition and retention stays pending.
+//!   (pushed before it freed the slot); else the task branch head a reported
+//!   result names and aq-git confirmed; else, for a Git-granted attempt, its
+//!   task branch in aq-git (moved: retained at its head). A result head that
+//!   delivery recorded as merged into main, or as the head of an open pull
+//!   request, is custody too, even when the task branch is unmoved or deleted.
+//!   An unmoved branch otherwise gives up the unpushed work and retains the
+//!   branch where the lease left it. A branch that is missing with no such
+//!   publication is recorded as `task_branch_missing`: the server reads aq-git
+//!   again on each pass and the recovery owner is the server, not the worker.
+//!   Without a Git grant the attempt's own verified input export is its source
+//!   (for a reported result, only when the result changed nothing). When none
+//!   is available the reason is recorded as the source disposition and
+//!   retention stays pending.
 //!
 //! Every outcome is recorded in `stopped_attempt_settlements` with its
 //! evidence, which `worker.hold_diagnosis` and `attempt.show` read. It never
@@ -108,9 +126,10 @@ fn now_ms(state: &AppState) -> Result<u64, AppError> {
         .ok_or(AppError::Internal)
 }
 
-/// Held attempts with a server-verified stop, no result and an unsettled
-/// effects or source fact, in attempt order after `after`. The cursor is
-/// disposable; [`settle`] re-checks everything under its locks.
+/// Held attempts with a server-verified stop and an unsettled effects or source
+/// fact, with no result or a result that no delivery or completion owner is
+/// settling, in attempt order after `after`. The cursor is disposable;
+/// [`settle`] re-checks everything under its locks.
 pub async fn candidates(
     state: &AppState,
     after: Option<Uuid>,
@@ -123,7 +142,12 @@ pub async fn candidates(
            AND (h.state#>>'{effects,kind}' IS DISTINCT FROM 'quiescent'
              OR h.state#>>'{retention,kind}' IS DISTINCT FROM 'retained')
            AND EXISTS(SELECT 1 FROM profiled_stopped_receipts s WHERE s.attempt_id=a.attempt_id)
-           AND NOT EXISTS(SELECT 1 FROM profiled_result_reports r WHERE r.attempt_id=a.attempt_id)
+           AND NOT EXISTS(SELECT 1 FROM profiled_stopped_dispositions d WHERE d.attempt_id=a.attempt_id)
+           AND NOT EXISTS(SELECT 1 FROM profiled_task_completions c WHERE c.attempt_id=a.attempt_id)
+           AND NOT EXISTS(SELECT 1 FROM profiled_result_heads rh JOIN profiled_auto_settlements x
+                            USING(attempt_id,report_id)
+                          WHERE rh.attempt_id=a.attempt_id
+                            AND x.disposition IN ('confirmed','prepared','possible'))
            AND ($1::uuid IS NULL OR a.attempt_id>$1)
          ORDER BY a.attempt_id LIMIT $2",
     )
@@ -152,11 +176,11 @@ impl Sweep {
             progress.inspected += 1;
             match settle(state, attempt).await {
                 Ok(Settlement::Settled) => {
-                    tracing::info!(%attempt, "stopped attempt without a result settled: effects terminal, source retained");
+                    tracing::info!(%attempt, "stopped attempt settled: effects terminal, source retained");
                     progress.closed += 1;
                 }
                 Ok(Settlement::Partial) => {
-                    tracing::info!(%attempt, "stopped attempt without a result partly settled");
+                    tracing::info!(%attempt, "stopped attempt partly settled");
                     progress.closed += 1;
                 }
                 Ok(Settlement::NotDue(why)) => {
@@ -223,7 +247,8 @@ pub(crate) async fn read_branch(
     }))
 }
 
-/// Settles one stopped attempt without a result (see the module comment).
+/// Settles one stopped attempt, with no result or a result that names no
+/// pending effect (see the module comment).
 pub async fn settle(state: &AppState, attempt: Uuid) -> Result<Settlement, AppError> {
     let pre: Option<(Uuid, Value)> = sqlx::query_as(
         "SELECT a.node_id,h.state FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id)
@@ -276,25 +301,21 @@ pub async fn settle(state: &AppState, attempt: Uuid) -> Result<Settlement, AppEr
     if !row.get::<bool, _>("holds_task") {
         return Ok(Settlement::NotDue("claim_released"));
     }
-    let blocked: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM profiled_result_reports WHERE attempt_id=$1)
-             OR EXISTS(SELECT 1 FROM profiled_stopped_dispositions WHERE attempt_id=$1)",
-    )
-    .bind(attempt)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(db)?;
-    if blocked {
-        // A reported result is settled by the result owners.
-        return Ok(Settlement::NotDue("result_reported"));
-    }
+    let reported = match result_locked(&mut tx, attempt).await? {
+        Ok(reported) => reported,
+        Err(why) => return Ok(Settlement::NotDue(why)),
+    };
     let effects_settled = matches!(hot.effects, Effects::Quiescent { .. });
     let retained = matches!(hot.retention, Retention::Retained { .. });
     if effects_settled && retained {
         tx.commit().await.map_err(db)?;
         return Ok(Settlement::Unchanged);
     }
-    let refused = launch_refused_locked(&mut tx, attempt).await?;
+    // A reported result proves the harness ran: it is never a refused launch.
+    let refused = match &reported {
+        Some(_) => None,
+        None => launch_refused_locked(&mut tx, attempt).await?,
+    };
     let (trigger, slot) = match refused {
         Some(_) => (Trigger::LaunchRefused, json!(null)),
         None => match slot_freed_locked(&mut tx, attempt, node, &binding, now).await? {
@@ -317,6 +338,12 @@ pub async fn settle(state: &AppState, attempt: Uuid) -> Result<Settlement, AppEr
         "attempt_id": attempt, "trigger": trigger.name(), "stopped": stop,
         "stopped_at_ms": stopped_at, "slot": slot, "observed_at_ms": now,
     });
+    if let Some(reported) = &reported {
+        // No worker effects receipt is awaited: the result names no pending
+        // effect, and the server reads the ledger and aq-git itself.
+        evidence["result"] = json!({"report_id": reported.report_id, "pending_effect_ids": [],
+            "changed_nothing": reported.changed_nothing, "pushed": reported.pushed});
+    }
     // Effects: always a terminal disposition unless an operation is still in flight.
     let effects_disposition = if effects_settled {
         effects_disposition(&hot.effects)
@@ -342,8 +369,14 @@ pub async fn settle(state: &AppState, attempt: Uuid) -> Result<Settlement, AppEr
     let source_disposition = if retained {
         Some("retained")
     } else {
-        let (disposition, receipt, fact) =
-            source_locked(&mut tx, (&binding, attempt), refused.is_some(), branch).await?;
+        let (disposition, receipt, fact) = source_locked(
+            &mut tx,
+            (&binding, attempt),
+            (refused.is_some(), reported.as_ref()),
+            branch,
+            now,
+        )
+        .await?;
         evidence["source"] = fact;
         if let Some(receipt) = receipt {
             hot.retention = Retention::Retained { receipt };
@@ -374,13 +407,135 @@ pub async fn settle(state: &AppState, attempt: Uuid) -> Result<Settlement, AppEr
         && matches!(hot.retention, Retention::Retained { .. });
     if changed {
         tracing::warn!(%attempt, %task, trigger = trigger.name(), effects = ?effects_disposition,
-            source = ?source_disposition, "stopped attempt without a result settled by the server");
+            source = ?source_disposition, result = reported.is_some(),
+            "stopped attempt settled by the server");
     }
     Ok(match (changed, settled) {
         (true, true) => Settlement::Settled,
         (true, false) => Settlement::Partial,
         (false, _) => Settlement::Unchanged,
     })
+}
+
+/// The current result of a stopped attempt, when it reported one that this
+/// owner may settle.
+struct Reported {
+    report_id: Uuid,
+    /// The result says it changed nothing ([`aq_delivery::git_grant::changed_nothing`]).
+    changed_nothing: bool,
+    /// The task branch head the result named and aq-git confirmed.
+    pushed: Option<aq_delivery::git_grant::PushedRef>,
+}
+
+/// `Ok(None)`: no result. `Ok(Some)`: a current result naming no pending
+/// effect that no other owner is settling. `Err`: why this owner leaves the
+/// attempt to another owner.
+async fn result_locked(
+    tx: &mut Transaction<'_, Postgres>,
+    attempt: Uuid,
+) -> Result<Result<Option<Reported>, &'static str>, AppError> {
+    let row = sqlx::query(
+        "SELECT EXISTS(SELECT 1 FROM profiled_stopped_dispositions WHERE attempt_id=$1) AS disposed,
+                EXISTS(SELECT 1 FROM profiled_result_reports WHERE attempt_id=$1) AS reported,
+                EXISTS(SELECT 1 FROM profiled_task_completions WHERE attempt_id=$1) AS completion,
+                h.report_id, r.report_bytes,
+                (SELECT s.disposition FROM profiled_auto_settlements s
+                  WHERE s.report_id=h.report_id AND s.attempt_id=$1) AS settlement
+         FROM (SELECT $1::uuid AS attempt_id) x
+         LEFT JOIN profiled_result_heads h USING(attempt_id)
+         LEFT JOIN profiled_result_reports r ON r.report_id=h.report_id AND r.attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db)?;
+    if row.get::<bool, _>("disposed") {
+        return Ok(Err("owner_disposition_recorded"));
+    }
+    let (report_id, bytes): (Option<Uuid>, Option<Vec<u8>>) =
+        (row.get("report_id"), row.get("report_bytes"));
+    let (report_id, bytes) = match (report_id, bytes) {
+        (Some(id), Some(bytes)) => (id, bytes),
+        _ if row.get::<bool, _>("reported") => return Ok(Err("result_head_unknown")),
+        _ => return Ok(Ok(None)),
+    };
+    if row.get::<bool, _>("completion") {
+        return Ok(Err("task_completion_recorded"));
+    }
+    match row.get::<Option<String>, _>("settlement").as_deref() {
+        // Delivery's merge settles a confirmed result's facts (`record_delivered_facts`).
+        Some("confirmed") => return Ok(Err("result_delivered")),
+        Some("prepared" | "possible") => return Ok(Err("completion_in_flight")),
+        _ => {}
+    }
+    let report = aq_admission::result_record::decode_report(&bytes).map_err(internal)?;
+    if report.binding.attempt_id != attempt || report.report_id != report_id {
+        return Err(AppError::Internal);
+    }
+    if !report.pending_effect_ids.is_empty() {
+        // The worker named effects of its own; their owner settles them.
+        return Ok(Err("result_effects_pending"));
+    }
+    let pushed = aq_delivery::git_grant::pushed_of(&mut **tx, report_id)
+        .await
+        .map_err(db)?;
+    Ok(Ok(Some(Reported {
+        report_id,
+        changed_nothing: aq_delivery::git_grant::changed_nothing(&report),
+        pushed,
+    })))
+}
+
+/// Delivery's own record that the attempt's result head is published: merged
+/// into main (merge evidence or an ancestry receipt for the result, or a merge
+/// of exactly one of `heads`), or the head of the task's open pull request.
+async fn published_locked(
+    tx: &mut Transaction<'_, Postgres>,
+    (attempt, task): (Uuid, Uuid),
+    report: Option<Uuid>,
+    heads: &[String],
+) -> Result<Option<(&'static str, Value)>, AppError> {
+    let merged: Option<Value> = sqlx::query_scalar(
+        "SELECT COALESCE(
+           (SELECT jsonb_build_object('evidence','merge','operation_id',m.operation_id,
+                   'pull_request',m.pull_request,'target_ref',m.target_ref,
+                   'expected_head_sha',m.expected_head_sha,'merge_sha',m.merge_sha,
+                   'result_id',m.result_id)
+              FROM delivery_merge_evidence m
+             WHERE m.task_id=$1 AND ((m.result_id=$2 AND m.attempt_id=$3)
+                                     OR m.expected_head_sha=ANY($4))
+             ORDER BY m.observed_at_ms DESC,m.operation_id LIMIT 1),
+           (SELECT jsonb_build_object('evidence','ancestry','operation_id',d.operation_id,
+                   'original_head',d.original_head,'published_head',d.published_head)
+              FROM delivery_ancestry_receipts d
+             WHERE d.report_id=$2 AND d.attempt_id=$3 AND d.task_id=$1),
+           (SELECT jsonb_build_object('evidence','pull_request','pull_request',p.number,
+                   'url',p.url,'head',p.checks_head)
+              FROM delivery_pull_requests p
+             WHERE p.task_id=$1 AND p.state='merged' AND p.checks_head=ANY($4)))",
+    )
+    .bind(task)
+    .bind(report)
+    .bind(attempt)
+    .bind(heads)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db)?;
+    if let Some(merged) = merged {
+        return Ok(Some(("merged_to_main", merged)));
+    }
+    let open: Option<Value> = sqlx::query_scalar(
+        "SELECT jsonb_build_object('evidence','pull_request','pull_request',p.number,
+                'url',p.url,'head',p.checks_head)
+           FROM delivery_pull_requests p
+          WHERE p.task_id=$1 AND p.state='open' AND p.checks_head=ANY($2)",
+    )
+    .bind(task)
+    .bind(heads)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?;
+    Ok(open.map(|open| ("open_pull_request", open)))
 }
 
 fn effects_disposition(effects: &Effects) -> Option<&'static str> {
@@ -592,8 +747,9 @@ pub(crate) async fn effects_locked(
 async fn source_locked(
     tx: &mut Transaction<'_, Postgres>,
     (binding, attempt): (&LaunchBinding, Uuid),
-    launch_refused: bool,
+    (launch_refused, reported): (bool, Option<&Reported>),
     branch: Option<Branch>,
+    now: u64,
 ) -> Result<(&'static str, Option<ArtifactRef>, Value), AppError> {
     let spec: ProfiledExecutionSpec = serde_json::from_value(
         sqlx::query_scalar::<_, Value>(
@@ -626,6 +782,19 @@ async fn source_locked(
             tracing::debug!(%attempt, ?error, "retained checkpoint unreadable");
         }
     }
+    let (project, task) = (spec.lifecycle.project_id, spec.task.task_id);
+    // The task branch head the result named, which aq-git confirmed when the
+    // result was recorded.
+    if let Some(reported) = reported
+        && let Some(pushed) = &reported.pushed
+    {
+        end_push_owed(tx, (project, task), now).await?;
+        let fact = json!({"ref": pushed.reference, "head": pushed.head});
+        let receipt = reference(format!("aq.git-task-ref/{}", reported.report_id), &fact)?;
+        let mut shown = fact;
+        shown["source_disposition"] = json!("result_pushed");
+        return Ok(("result_pushed", Some(receipt), shown));
+    }
     let importing: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM source_transfers WHERE attempt_id=$1
            AND state IN ('uploading','import_pending')
@@ -641,38 +810,25 @@ async fn source_locked(
         return Ok(("checkpoint_import_pending", None, fact));
     }
     if !launch_refused && let Some(branch) = branch {
-        let unchanged = |head: &Option<String>| head == &branch.lease;
-        return Ok(match branch.head {
-            Ok(head) if !unchanged(&head) => {
-                let fact = json!({"ref": branch.task_ref, "head": head});
-                let receipt = reference(format!("aq.git-task-ref/{attempt}"), &fact)?;
-                let mut shown = fact;
-                shown["source_disposition"] = json!("task_branch_pushed");
-                ("task_branch_pushed", Some(receipt), shown)
-            }
-            Ok(head) => {
-                // No checkpoint reached the branch before the slot was freed: the
-                // work since the lease is not retained, and a successor resumes
-                // from the branch where the lease left it.
-                let fact = json!({"ref": branch.task_ref, "head": head, "owed_push_given_up": true,
-                    "reason": "no_checkpoint_before_slot_free"});
-                let receipt = reference(format!("aq.git-task-ref/{attempt}"), &fact)?;
-                let mut shown = fact;
-                shown["source_disposition"] = json!("unpushed_work_not_retained");
-                ("unpushed_work_not_retained", Some(receipt), shown)
-            }
-            Err(reason) => (
-                "task_branch_unread",
-                None,
-                json!({"source_disposition": "task_branch_unread", "reason": reason, "ref": branch.task_ref}),
-            ),
-        });
+        return branch_locked(tx, (attempt, project, task), reported, branch, now).await;
     }
-    // The attempt's own verified input export, as for a launch that never started.
+    // The attempt's own verified input export, as for a launch that never
+    // started. A result that changed something is not in that export.
+    if reported.is_some_and(|r| !r.changed_nothing) {
+        return Ok((
+            "source_unavailable",
+            None,
+            json!({"source_disposition": "source_unavailable", "reason": "result_source_not_retained",
+                "owner": "aq_server",
+                "detail": "The result reported changes, and no retained checkpoint or Git task branch holds them."}),
+        ));
+    }
     let mut read = sqlx::Connection::begin(&mut **tx).await.map_err(db)?;
     let export = source_receipt_locked(&mut read, attempt).await;
     let reason = if launch_refused {
         "launch_refused_before_harness"
+    } else if reported.is_some() {
+        "result_changed_nothing"
     } else {
         "no_checkpoint_retained"
     };
@@ -694,6 +850,105 @@ async fn source_locked(
             ))
         }
     }
+}
+
+/// Source custody from the attempt's task branch in aq-git, or from
+/// delivery's record that its head is merged into main or is the head of an
+/// open pull request.
+async fn branch_locked(
+    tx: &mut Transaction<'_, Postgres>,
+    (attempt, project, task): (Uuid, Uuid, Uuid),
+    reported: Option<&Reported>,
+    branch: Branch,
+    now: u64,
+) -> Result<(&'static str, Option<ArtifactRef>, Value), AppError> {
+    let id = format!("aq.git-task-ref/{attempt}");
+    let head = match branch.head {
+        Ok(head) => head,
+        Err(reason) => {
+            return Ok((
+                "task_branch_unread",
+                None,
+                json!({"source_disposition": "task_branch_unread", "reason": reason,
+                    "ref": branch.task_ref, "owner": "aq_server"}),
+            ));
+        }
+    };
+    let retained = |disposition: &'static str, fact: Value| -> Result<_, AppError> {
+        let receipt = reference(id.clone(), &fact)?;
+        let mut shown = fact;
+        shown["source_disposition"] = json!(disposition);
+        Ok((disposition, Some(receipt), shown))
+    };
+    if head.is_some() && head != branch.lease {
+        if reported.is_some() {
+            end_push_owed(tx, (project, task), now).await?;
+        }
+        return retained(
+            "task_branch_pushed",
+            json!({"ref": branch.task_ref, "head": head}),
+        );
+    }
+    let heads: Vec<String> = head.iter().cloned().collect();
+    let report = reported.map(|r| r.report_id);
+    if let Some((disposition, published)) =
+        published_locked(tx, (attempt, task), report, &heads).await?
+    {
+        if reported.is_some() {
+            end_push_owed(tx, (project, task), now).await?;
+        }
+        return retained(
+            disposition,
+            json!({"ref": branch.task_ref, "head": head, "lease": branch.lease,
+                "published": published}),
+        );
+    }
+    if head.is_none() && branch.lease.is_some() {
+        // The branch held a pushed head once and is gone, and no merge or open
+        // pull request holds it. The server reads aq-git again on each pass.
+        return Ok((
+            "task_branch_missing",
+            None,
+            json!({"source_disposition": "task_branch_missing", "ref": branch.task_ref,
+                "lease": branch.lease, "owner": "aq_server",
+                "detail": "The task branch is missing in aq-git, and no merge into main or open pull request records its head. AQ reads aq-git again on each pass."}),
+        ));
+    }
+    if reported.is_some_and(|r| r.changed_nothing) {
+        return retained(
+            "result_unchanged",
+            json!({"ref": branch.task_ref, "head": head, "changed": false}),
+        );
+    }
+    // No checkpoint reached the branch before the slot was freed: the work
+    // since the lease is not retained, and a successor resumes from the branch
+    // where the lease left it. A result's owed push is given up too: its
+    // worker has stopped and will not push.
+    if reported.is_some() {
+        end_push_owed(tx, (project, task), now).await?;
+    }
+    retained(
+        "unpushed_work_not_retained",
+        json!({"ref": branch.task_ref, "head": head, "owed_push_given_up": true,
+            "reason": "no_checkpoint_before_slot_free"}),
+    )
+}
+
+/// Ends a `source_push_owed` hold of the task: the server settled the stopped
+/// attempt's source, so no push from the worker is awaited any more.
+async fn end_push_owed(
+    tx: &mut Transaction<'_, Postgres>,
+    at: (Uuid, Uuid),
+    now: u64,
+) -> Result<(), AppError> {
+    let now = i64::try_from(now)
+        .ok()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .ok_or(AppError::Internal)?;
+    aq_machine_control::holds::push_settled(tx, at, now)
+        .await
+        .map_err(crate::machine_api::mapped)?;
+    Ok(())
 }
 
 /// Upserts the attempt's row when its trigger or a disposition changed.

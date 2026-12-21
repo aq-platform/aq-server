@@ -42,6 +42,9 @@ emit usr_bin_git_lfs "$(readlink -f /usr/bin/git-lfs || true)"
 emit candidate "$(b64 /usr/share/agent-q/git-candidate.json)"
 emit attestation "$(b64 /usr/share/agent-q/aq-git-build.json)"
 emit worker_pins "$(b64 /usr/share/agent-q/worker-native-pins.json)"
+emit worker_candidate "$(b64 /usr/share/agent-q/worker-candidate.json)"
+emit worker_native_sources "$(b64 /usr/share/agent-q/worker-native-sources.sha256)"
+emit worker_version "$(/usr/local/bin/aq-worker --version 2>/dev/null || true)"
 emit sha_aq_git "$(sha256sum /usr/local/bin/aq-git 2>/dev/null | cut -d ' ' -f 1)"
 emit sha_git "$(sha256sum /opt/aq-git-runtime/bin/git 2>/dev/null | cut -d ' ' -f 1)"
 emit sha_git_lfs "$(sha256sum /opt/aq-git-runtime/bin/git-lfs 2>/dev/null | cut -d ' ' -f 1)"
@@ -211,7 +214,8 @@ def verify_round_trip(observed):
             'hooks': 'disabled; planted pre-commit hook did not run', 'network': 'none'}
 
 
-def verify_image_runtime(observed, candidate, *, worker_pin_check=None):
+def verify_image_runtime(observed, candidate, *, worker_pin_check=None, worker_candidate=None,
+                         worker_native_sources=None):
     """Return evidence for one image, or raise ValueError naming the first defect."""
     require(decoded_json(observed, 'candidate', 'embedded aq-git candidate') == candidate,
             'aq-git provenance differs from immutable candidate')
@@ -229,4 +233,13 @@ def verify_image_runtime(observed, candidate, *, worker_pin_check=None):
         pins = decoded_json(observed, 'worker_pins', 'packaged worker aq-git source pin')
         worker_pin_check(pins)
         evidence['worker_pin'] = 'packaged worker names the central aq-git source and Git/Git LFS runtime'
+    if worker_candidate is not None:
+        require(decoded_json(observed, 'worker_candidate', 'embedded worker candidate') == worker_candidate,
+                'packaged worker candidate differs from selected revision')
+        expected = f"aq-worker {worker_candidate['version']}+{worker_candidate['source_revision']}"
+        require(observed.get('worker_version') == expected, 'worker executable version differs from selected revision')
+        require(observed.get('worker_native_sources') == base64.b64encode(worker_native_sources).decode(),
+                'packaged native source evidence differs from selected revision')
+        evidence['worker'] = {'version': expected, 'candidate': worker_candidate,
+                              'native_sources_sha256': sha256(worker_native_sources)}
     return evidence

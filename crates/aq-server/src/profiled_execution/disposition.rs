@@ -12,6 +12,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use source_loss::Refusal as SourceLossRefusal;
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -33,10 +34,8 @@ pub struct Receipt {
     pub reason: String,
     pub stop_receipt_digest: String,
     pub recorded_at_ms: i64,
-    /// Present only on a stopped source-loss disposition ([`source_loss`]): what the server
-    /// verified before it recorded this receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_loss: Option<source_loss::Evidence>,
+    pub source_loss: Option<Value>,
 }
 
 fn db(error: sqlx::Error) -> AppError {
@@ -54,19 +53,32 @@ fn replay(
     attempt: Uuid,
     request: &Request,
     actor: Uuid,
+    custody: Option<Uuid>,
 ) -> Result<Receipt, AppError> {
+    let mismatch =
+        || custody.map_or_else(conflict, |_| SourceLossRefusal::OperationConflict.into());
     if old.len() != 1 {
-        return Err(conflict());
+        return Err(mismatch());
     }
     let receipt: Receipt =
         serde_json::from_value(old[0].get("receipt")).map_err(|_| AppError::Internal)?;
+    if custody.is_some()
+        && receipt.attempt_id == attempt
+        && receipt.operation_id != request.operation_id
+    {
+        return Err(SourceLossRefusal::AlreadyDisposed.into());
+    }
     if receipt.attempt_id != attempt
         || receipt.operation_id != request.operation_id
         || receipt.reason != request.reason
         || receipt.actor_id != actor
-        || receipt.source_loss.is_some()
+        || receipt
+            .source_loss
+            .as_ref()
+            .and_then(|v| v["custody_operation_id"].as_str())
+            != custody.as_ref().map(Uuid::to_string).as_deref()
     {
-        return Err(conflict());
+        return Err(mismatch());
     }
     Ok(receipt)
 }
@@ -81,7 +93,7 @@ pub async fn abandon(
 ) -> Result<Receipt, AppError> {
     // Shared authorization and launch helpers also perform database I/O and can
     // return Internal. Keep their failures within this operation's refusal contract.
-    abandon_inner(state, actor, attempt, request, None)
+    abandon_inner(state, actor, attempt, request, None, None)
         .await
         .map_err(|error| {
             if matches!(error, AppError::Internal) {
@@ -108,6 +120,7 @@ async fn abandon_inner(
     attempt: Uuid,
     request: &Request,
     source_cutoff: Option<i64>,
+    custody: Option<Uuid>,
 ) -> Result<Receipt, AppError> {
     if attempt.is_nil()
         || request.operation_id.is_nil()
@@ -159,7 +172,7 @@ async fn abandon_inner(
     .await
     .map_err(db)?;
     if !old.is_empty() {
-        let receipt = replay(&old, attempt, request, actor.id())?;
+        let receipt = replay(&old, attempt, request, actor.id(), custody)?;
         tx.commit().await.map_err(db)?;
         return Ok(receipt);
     }
@@ -177,6 +190,25 @@ async fn abandon_inner(
         && hot["stop"]["kind"] == "stopped"
         && stop.is_some()
         && hot["stop"]["receipt"]["digest"].as_str() == stop.as_deref();
+    if custody.is_some() {
+        if !stopped || !row.get::<bool, _>("holds_task") {
+            return Err(SourceLossRefusal::NotStopped.into());
+        }
+        let reported: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM profiled_result_reports WHERE attempt_id=$1)
+                 OR EXISTS(SELECT FROM profiled_result_heads WHERE attempt_id=$1)",
+        )
+        .bind(attempt)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
+        if reported {
+            return Err(SourceLossRefusal::ResultReported.into());
+        }
+        if !unsettled {
+            return Err(SourceLossRefusal::Protected.into());
+        }
+    }
     // A granted launch its worker closed before the agent started: its stop proof is the
     // launch closure's receipt. The server keeps such an attempt for an operator when the
     // closure does not prove that nothing ran, and this is that operator's action.
@@ -204,6 +236,19 @@ async fn abandon_inner(
             None => conflict(),
         });
     }
+    let source_loss = if let Some(custody) = custody {
+        match source_loss::verify_locked(state, &mut tx, attempt, custody, &hot).await {
+            Ok(evidence) => Some(evidence),
+            Err(error @ AppError::SourceLossRefused(..)) => {
+                // Reconciliation is independent of source disposition.
+                tx.commit().await.map_err(db)?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
     let recorded_at_ms = (state.clock)().timestamp_millis();
     if recorded_at_ms <= 0 {
         return Err(AppError::Internal);
@@ -217,7 +262,7 @@ async fn abandon_inner(
         reason: request.reason.clone(),
         stop_receipt_digest: stop.ok_or_else(conflict)?,
         recorded_at_ms,
-        source_loss: None,
+        source_loss,
     };
     sqlx::query("SELECT set_config('aq.stopped_disposition_owner','1',true)")
         .execute(&mut *tx)
@@ -231,9 +276,11 @@ async fn abandon_inner(
         .execute(&mut *tx)
         .await
         .map_err(db)?;
-    // Close launch-scoped access; retained source and unresolved effects keep
-    // their existing owner records and are never declared quiescent here.
-    super::journal::revoke(&mut tx, attempt).await?;
+    // Ordinary abandonment also handles launch closures. A verified stop
+    // already revoked launch access and recorded the final assignment revision.
+    if custody.is_none() {
+        super::journal::revoke(&mut tx, attempt).await?;
+    }
     refuse_abandoned_retries(&mut tx, attempt, (state.clock)()).await?;
     tx.commit().await.map_err(db)?;
     Ok(receipt)
@@ -285,7 +332,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         )
         .route(
             "/api/execution/attempts/{id}/source-loss-disposition",
-            axum::routing::post(write_source_loss),
+            axum::routing::post(source_loss::write),
         )
         .route(
             "/api/execution/attempts/{id}/external-settlement",
@@ -305,16 +352,6 @@ async fn write(
     ApiJson(request): ApiJson<Request>,
 ) -> Result<Json<Receipt>, AppError> {
     Ok(Json(abandon(&state, &actor, id, &request).await?))
-}
-async fn write_source_loss(
-    State(state): State<AppState>,
-    RequireOwner(actor): RequireOwner,
-    Path(id): Path<Uuid>,
-    ApiJson(request): ApiJson<source_loss::Request>,
-) -> Result<Json<Receipt>, AppError> {
-    Ok(Json(
-        source_loss::dispose(&state, &actor, id, &request).await?,
-    ))
 }
 /// `attempt.settle_closed_launch`: the attested settlement of a closed launch that does not
 /// prove nonstart (`aq_machine_control::closed_launch`); never a disposition. Idempotent.

@@ -53,7 +53,7 @@ pub async fn expire_unavailable(state: &AppState, owner: Uuid) -> Result<Vec<Uui
                 operation_id: Uuid::new_v5(&attempt, b"aq.source-unavailable.abandon"),
                 reason: REASON.into(),
             };
-            match abandon_inner(state, &owner, attempt, &request, Some(cutoff)).await {
+            match abandon_inner(state, &owner, attempt, &request, Some(cutoff), None).await {
                 Ok(receipt) => released.push(receipt.task_id),
                 Err(error) => tracing::debug!(%attempt, ?error, "source custody still protected"),
             }

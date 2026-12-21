@@ -1,6 +1,6 @@
 {
   "source_repository": "aq-worker",
-  "source_revision": "d7e5762bd4e207964b7685e40546a7b34f86d441",
+  "source_revision": "24dd8c02e92da5a3b0e6947e03c88669a6f73d36",
   "method": "Public package sources and inventories verified against the pinned merged worker source archive; Cargo manifests retain server dependency pins.",
   "packages": [
     {
@@ -87,7 +87,7 @@
         },
         {
           "path": "src/lib.rs",
-          "sha256": "56f8edf693d53845c9a688df2eac5680432ed30b22bb83d396b4979a78b33cd8"
+          "sha256": "75403643c634327422e73cd3743a441579bd92a1b501508d0ee240125497cf29"
         }
       ]
     }

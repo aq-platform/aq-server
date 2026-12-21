@@ -219,11 +219,11 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "attempt.dispose_source_loss",
         "attempt.control",
-        "Record that a stopped attempt which never reported a result lost its source, and release its hold on the task (cannot be undone). Keyed to the attempt's assignment generation and stop receipt digest (attempt.show). Refused with a typed code unless its worker reported local source absence, no source transfer is in flight, aq-git holds none of its work and every effect of the attempt is final; when material exists, recover it instead",
+        "Dispose a stopped attempt only after fresh enrolled-worker custody proves local source absent, aq-git and transfers contain no recoverable source, and effects reconcile; recover material first. Retry the same operation_id",
         post_route(
             "/api/execution/attempts/{id}/source-loss-disposition",
             &[("id", "attempt_id")],
-            r#"{"type":"object","additionalProperties":false,"required":["attempt_id","operation_id","assignment_generation","stop_receipt_digest","reason"],"properties":{"attempt_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"assignment_generation":{"type":"integer","minimum":1,"description":"The attempt's original assignment generation"},"stop_receipt_digest":{"type":"string","pattern":"^[0-9a-f]{64}$","description":"Hex SHA-256 of the attempt's recorded stop receipt"},"reason":{"type":"string","minLength":1,"maxLength":2048}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["attempt_id","operation_id","reason","custody_operation_id"],"properties":{"attempt_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"custody_operation_id":{"type":"string","format":"uuid","description":"Fresh node-authenticated source-custody operation for this exact stopped launch"},"reason":{"type":"string","minLength":1,"maxLength":4096}}}"#,
         ),
     ),
     owner_write(

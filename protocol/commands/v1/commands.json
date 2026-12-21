@@ -267,16 +267,16 @@
       "principals": {
         "owner": {
           "body": "params",
-          "params_digest": "sha256:03b5b3d3f078f9e62740f761be01edf93a827e219292f1a8b2a930c6c37b2ef6",
+          "params_digest": "sha256:bc2b301a414f01a01ac8df11a04ecb5e6f0d28c898e31aedad5d6ceffe9c4090",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
-              "assignment_generation": {
-                "description": "The attempt's original assignment generation",
-                "minimum": 1,
-                "type": "integer"
-              },
               "attempt_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "custody_operation_id": {
+                "description": "Fresh node-authenticated source-custody operation for this exact stopped launch",
                 "format": "uuid",
                 "type": "string"
               },
@@ -286,22 +286,16 @@
                 "type": "string"
               },
               "reason": {
-                "maxLength": 2048,
+                "maxLength": 4096,
                 "minLength": 1,
-                "type": "string"
-              },
-              "stop_receipt_digest": {
-                "description": "Hex SHA-256 of the attempt's recorded stop receipt",
-                "pattern": "^[0-9a-f]{64}$",
                 "type": "string"
               }
             },
             "required": [
               "attempt_id",
               "operation_id",
-              "assignment_generation",
-              "stop_receipt_digest",
-              "reason"
+              "reason",
+              "custody_operation_id"
             ],
             "type": "object"
           },
@@ -312,16 +306,16 @@
         },
         "supervisor": {
           "body": "params",
-          "params_digest": "sha256:03b5b3d3f078f9e62740f761be01edf93a827e219292f1a8b2a930c6c37b2ef6",
+          "params_digest": "sha256:bc2b301a414f01a01ac8df11a04ecb5e6f0d28c898e31aedad5d6ceffe9c4090",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
-              "assignment_generation": {
-                "description": "The attempt's original assignment generation",
-                "minimum": 1,
-                "type": "integer"
-              },
               "attempt_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "custody_operation_id": {
+                "description": "Fresh node-authenticated source-custody operation for this exact stopped launch",
                 "format": "uuid",
                 "type": "string"
               },
@@ -331,22 +325,16 @@
                 "type": "string"
               },
               "reason": {
-                "maxLength": 2048,
+                "maxLength": 4096,
                 "minLength": 1,
-                "type": "string"
-              },
-              "stop_receipt_digest": {
-                "description": "Hex SHA-256 of the attempt's recorded stop receipt",
-                "pattern": "^[0-9a-f]{64}$",
                 "type": "string"
               }
             },
             "required": [
               "attempt_id",
               "operation_id",
-              "assignment_generation",
-              "stop_receipt_digest",
-              "reason"
+              "reason",
+              "custody_operation_id"
             ],
             "type": "object"
           },
@@ -356,7 +344,7 @@
           }
         }
       },
-      "summary": "Record that a stopped attempt which never reported a result lost its source, and release its hold on the task (cannot be undone). Keyed to the attempt's assignment generation and stop receipt digest (attempt.show). Refused with a typed code unless its worker reported local source absence, no source transfer is in flight, aq-git holds none of its work and every effect of the attempt is final; when material exists, recover it instead",
+      "summary": "Dispose a stopped attempt only after fresh enrolled-worker custody proves local source absent, aq-git and transfers contain no recoverable source, and effects reconcile; recover material first. Retry the same operation_id",
       "target": {
         "rule": "own"
       }

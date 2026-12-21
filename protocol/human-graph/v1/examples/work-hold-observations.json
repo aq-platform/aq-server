@@ -382,9 +382,9 @@
             {
               "code": "stopped_result_recovery_pending",
               "attempt_id": "00000000-0000-0000-0000-000000000004",
-              "blocker_owner": "aq_worker",
+              "blocker_owner": "aq_scheduler",
               "wake_condition": "stopped_result_reconciled",
-              "message": "The worker is reconciling the stopped result."
+              "message": "AQ is settling the stopped attempt from its operation ledger and aq-git."
             }
           ]
         },
