@@ -114,6 +114,15 @@ pub enum OfferRefusal {
         service: String,
         action: String,
     },
+    /// The task names retained result `result_id` (`git-result:<id>`) as its
+    /// verification input, and AQ cannot pin that result's exact head from
+    /// central aq-git for the attempt's Git history. `reason` is the server
+    /// reason code and `action` the next action. Nothing is published.
+    VerificationResultUnavailable {
+        result_id: Uuid,
+        reason: String,
+        action: String,
+    },
     /// Node `node_id` has not passed the project's `sandbox_check` for
     /// `harness` at its current boot and worker build: its qualification job
     /// is queued or running (`output_tail` absent), or the commands failed
@@ -390,6 +399,7 @@ impl OfferRefusal {
             Self::NodeLacksCapability { .. } => "node_lacks_capability",
             Self::SubmoduleSource { .. } => "submodule_source",
             Self::HandoffCandidateNotReady { .. } => "handoff_candidate_not_ready",
+            Self::VerificationResultUnavailable { .. } => "verification_result_unavailable",
         }
     }
     /// Which of the two limits is the one exceeded.
@@ -487,6 +497,13 @@ impl OfferRefusal {
                 action,
             } => format!(
                 "AQ holds this task: the saved work of handed-off attempt {predecessor} is not ready ({reason}), and its successor does not start from the original base. Responsible: {service}. Next: {action} AQ rechecks on each scheduling pass and starts the successor once from the saved work."
+            ),
+            Self::VerificationResultUnavailable {
+                result_id,
+                reason,
+                action,
+            } => format!(
+                "AQ holds this task: its verification input, retained result {result_id}, cannot be pinned from central AQ Git ({reason}). AQ does not publish the result to provide it. Next: {action}"
             ),
             Self::NodeNotQualified {
                 node_id,
@@ -659,14 +676,14 @@ pub async fn clear(pool: &PgPool, task: Uuid) {
 
 /// Composition resolves startup refusals. Keep an ancestry wait until the
 /// current Graph prerequisites and the exact export pass the publication fence,
-/// and keep source, slot, hosted workspace and handoff candidate refusals until
-/// publication (the handoff hold also clears once its candidate is ready).
+/// and keep source, slot, hosted workspace, handoff candidate and verification
+/// result refusals until publication (the handoff hold also clears once its candidate is ready).
 pub async fn clear_after_compose(pool: &PgPool, task: Uuid) {
     clear_matching(pool, task, false).await;
 }
 
 async fn clear_matching(pool: &PgPool, task: Uuid, include_ancestry: bool) {
-    let cleared = sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND ($2 OR refusal->>'code' NOT IN ('delivery_ancestry_wait','slot_resources_short','node_not_qualified','source_observation','hosted_workspace_capacity_unavailable','workspace_source_unavailable','submodule_source','handoff_candidate_not_ready'))")
+    let cleared = sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND ($2 OR refusal->>'code' NOT IN ('delivery_ancestry_wait','slot_resources_short','node_not_qualified','source_observation','hosted_workspace_capacity_unavailable','workspace_source_unavailable','submodule_source','handoff_candidate_not_ready','verification_result_unavailable'))")
         .bind(task)
         .bind(include_ancestry)
         .execute(pool)
@@ -770,6 +787,30 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("Next: Confirm"), "{message}");
+        assert!(super::is_refusal(&hold.refusal()));
+        assert_eq!(
+            serde_json::from_value::<super::OfferRefusal>(serde_json::to_value(&hold).unwrap())
+                .unwrap(),
+            hold
+        );
+    }
+
+    #[test]
+    fn verification_result_hold_names_the_result_reason_and_action() {
+        let result_id = uuid::Uuid::new_v4();
+        let hold = super::OfferRefusal::VerificationResultUnavailable {
+            result_id,
+            reason: "retained_source_lost".into(),
+            action: "Re-upload the exact checkpoint.".into(),
+        };
+        let shown = hold.shown(7);
+        assert_eq!(shown["code"], "verification_result_unavailable");
+        assert_eq!(shown["result_id"], serde_json::json!(result_id));
+        assert_eq!(shown["reason"], "retained_source_lost");
+        assert_eq!(shown["recorded_at_ms"], 7);
+        let message = shown["message"].as_str().unwrap();
+        assert!(message.contains(&result_id.to_string()), "{message}");
+        assert!(message.contains("does not publish"), "{message}");
         assert!(super::is_refusal(&hold.refusal()));
         assert_eq!(
             serde_json::from_value::<super::OfferRefusal>(serde_json::to_value(&hold).unwrap())
