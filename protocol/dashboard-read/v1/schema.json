@@ -829,6 +829,72 @@
       ],
       "type": "string"
     },
+    "CliFetchProgress": {
+      "additionalProperties": false,
+      "properties": {
+        "bundle_digest": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cli": {
+          "type": "string"
+        },
+        "fresh": {
+          "description": "Whether the worker report is within the inventory freshness interval.",
+          "type": "boolean"
+        },
+        "last_error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "phase": {
+          "description": "requested, awaiting_report, installed, or waiting; never inferred download percent.",
+          "type": "string"
+        },
+        "started_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Server request start; null for an unsolicited worker report."
+        },
+        "state": {
+          "$ref": "#/$defs/CliFetchState"
+        },
+        "updated_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "cli",
+        "version",
+        "state",
+        "phase",
+        "updated_at",
+        "fresh"
+      ],
+      "type": "object"
+    },
+    "CliFetchState": {
+      "description": "Coarse fetch status. Workers currently report installed/waiting, not byte counters.",
+      "enum": [
+        "pending",
+        "installed",
+        "failed"
+      ],
+      "type": "string"
+    },
     "Completeness": {
       "enum": [
         "complete",
@@ -5412,6 +5478,14 @@
             "integer",
             "null"
           ]
+        },
+        "cli_fetch_progress": {
+          "default": [],
+          "description": "Latest authenticated bundle phases; empty when no reports or requests exist.",
+          "items": {
+            "$ref": "#/$defs/CliFetchProgress"
+          },
+          "type": "array"
         },
         "control": {
           "anyOf": [

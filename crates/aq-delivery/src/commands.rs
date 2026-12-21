@@ -26,8 +26,10 @@ pub mod repair;
 mod work_observation;
 pub use renumber::{RENUMBER_TIMEOUT, RenumberScope};
 pub use work_observation::record_queue;
+mod fresh_pr;
 mod requeue;
 mod retired;
+pub use fresh_pr::open_retained_pull_request;
 pub use retired::{REFUSAL_HOLD, RetiredPullRequest, finished_elsewhere, retirement};
 
 pub(crate) use git::empty_push;
