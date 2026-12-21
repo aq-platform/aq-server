@@ -497,3 +497,9 @@ character boundaries, so continue from the returned `next_offset` (or
 | 401 | no current owner |
 | 403 | a project supervisor through the owner bridge |
 | 404 | an unknown conversation, or a message that is not this supervisor's mail (owner mail in its conversation or its inbox thread), including another supervisor's message |
+
+Machine CLI fetch phases and the machine-scoped update route for dashboard task
+964fcef5 are documented in [machine-cli/v1](../../machine-cli/v1/README.md).
+`SwarmMachine.cli_fetch_progress` is additive and defaults to an empty array
+when reading older fixtures. Its freshness flag and nullable start timestamp
+must be respected; the worker does not report transfer byte counts.

@@ -434,6 +434,7 @@ jobs:
           --features project_environments,supervisor_full_access,provider_records,scoped_playbooks
           --test it_server --test it_dashboard --test it_access --test it_native
           -E 'test(/^commands::/) | test(/^supervisor_turns::/)
+          | test(/^dashboard_worker_actions::cli_updates::/)
           | test(/^intelligence::provider_records::/) | test(/^worker_api::control_.*(bundle_report|machine_scope)/)
           | test(/^native_placement::(bundle|desired_scope)/)'
 
