@@ -645,3 +645,5 @@ async fn bootstrap_lists_availability_capability() {
     let (_f, _pool, app) = machine(1).await;
     assert_eq!(capability(app).await["enabled"], json!(false));
 }
+
+mod cli_updates;

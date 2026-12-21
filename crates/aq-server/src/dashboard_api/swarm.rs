@@ -72,6 +72,8 @@ pub(super) async fn swarm(
         data.waiting.admission_capacity = admission;
         aq_swarm::routing::apply(&mut *state.store.pool.acquire().await?, &mut data).await?;
         state.store.inventory_diagnostics.annotate(&mut data);
+        crate::machine_cli::annotate(&mut *state.store.pool.acquire().await?, &mut data, now)
+            .await?;
         Ok(data)
     })
     .await?;
