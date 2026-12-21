@@ -165,8 +165,12 @@ stopped container's archive names them `/`, `/notes/checkpoint.txt`, ...
 (the `/aq/work` volume read directly). Every copy-back after a stop then
 loses the tree (worker one) or is refused as "tree archive malformed or unsafe"
 (worker two). This affects every attempt's end and every handoff, not only
-this case. Either the X7 job runs its sandbox daemon as rootless Docker (test
-tooling), or aq-worker accepts Podman's naming (product). Not decided.
+this case. Owner decision: fixed in aq-worker as a product bug (branch
+`fix/podman-stopped-copy-back`); the job keeps rootless Podman. The live
+sandbox daemon is the same Podman 5.8.8 and names stopped members the same
+way, but the deployed worker (c4f7411b) does not require the root name, so
+live copy-backs were not refused. aq-worker main since f4cce4aa (2026-12-20) refuses
+every stopped copy-back on Podman until the fix lands.
 
 Seen on the way, and handled in the driver:
 
@@ -183,11 +187,14 @@ Seen on the way, and handled in the driver:
   `--features aq-worker/project_environments`. aq-worker's self
   dev-dependency takes that name, so Cargo enabled nothing, and the agent
   channel had no checkpoint route (404 on `/v1/agent/workspace/commits`).
-  `packaging/native-runtime/Dockerfile` in aq-worker uses the same flag.
+  `packaging/native-runtime/Dockerfile` in aq-worker uses the same flag (fixed on
+  aq-worker `fix/native-runtime-features`; the published worker image builds
+  with `-p aq-worker --features` and was never affected).
 - Since aq-worker #333 (P20), a service stop leaves a running agent for
   re-adoption and posts no handoff. The case hands off with the owner's
   `worker.stop` action, then stops the service, then lets the machine take
-  work again (`worker.start`).
+  work again (`worker.start`). Owner decision: this owner-stop handoff is
+  what "graceful stop" means for X7.
 - The node's result commit builds on the agent's checkpoint, so the case
   checks ancestry in central aq-git, not equality.
 
