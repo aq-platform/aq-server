@@ -252,10 +252,7 @@ enabled=true
             source_retention: None,
         };
         let admin = aq_server::build_admin_router(state.clone());
-        #[cfg(feature = "supervisor_full_access")]
         let machine = aq_server::build_worker_router_with_owner_app(state.clone(), admin.clone());
-        #[cfg(not(feature = "supervisor_full_access"))]
-        let machine = aq_server::build_worker_router(state.clone());
         let (project, repository, task) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
         let binding = json!({
             "schema_version": 1, "project_id": project, "name": "Intervention project",
@@ -591,10 +588,7 @@ async fn enqueue_restores_the_original_head_after_a_no_change_retry() {
     let f = Fixture::new().await;
     let (original, revision) = retained_report(&f, f.report, true, NOW - 1).await;
     let dequeue = intervention(f.project, BACKING, Uuid::new_v4(), "main is red");
-    #[cfg(feature = "supervisor_full_access")]
     let global = Some(supervisor_token(&f.state, &f.pool, None).await);
-    #[cfg(not(feature = "supervisor_full_access"))]
-    let global: Option<String> = None;
     let (status, body) = f
         .command(global.as_deref(), "pull_request.dequeue", dequeue)
         .await;
@@ -832,46 +826,43 @@ async fn global_supervisor_dequeues_and_a_project_supervisor_or_missing_reason_i
     }
     assert!(f.calls().is_empty());
 
-    #[cfg(feature = "supervisor_full_access")]
-    {
-        let global = supervisor_token(&f.state, &f.pool, None).await;
-        let reason = "owner asked to take the duplicate out of the queue";
-        let request = intervention(f.project, BACKING, Uuid::new_v4(), reason);
-        let (status, body) = f
-            .command(Some(&global), "pull_request.dequeue", request)
-            .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let answer: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(answer["actor"], "supervisor");
-        assert_eq!(answer["forge"]["state"], "dequeued");
-        // Both waits end and the pull request stays open.
-        let mut waits = f.waits;
-        waits.sort();
-        assert_eq!(answer["settlement"]["operations"], json!(waits));
-        assert_eq!(f.calls(), ["POST graphql", "POST graphql"]);
-        let graphql = f.forge.lock().unwrap().graphql.clone();
-        assert_eq!(graphql[1]["variables"], json!({"id": "PR_615"}));
-        let state: String =
-            sqlx::query_scalar("SELECT state FROM delivery_pull_requests WHERE task_id=$1")
-                .bind(f.task)
-                .fetch_one(&f.pool)
-                .await
-                .unwrap();
-        assert_eq!(state, "open");
-        f.complete_waits("not_mergeable", Some("merge_queue_manual_removal"))
-            .await;
-        assert_eq!(f.calls(), ["POST graphql", "POST graphql"]);
-        let history = aq_delivery::pull_request_interventions::task_history(&f.pool, f.task, 10)
+    let global = supervisor_token(&f.state, &f.pool, None).await;
+    let reason = "owner asked to take the duplicate out of the queue";
+    let request = intervention(f.project, BACKING, Uuid::new_v4(), reason);
+    let (status, body) = f
+        .command(Some(&global), "pull_request.dequeue", request)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(answer["actor"], "supervisor");
+    assert_eq!(answer["forge"]["state"], "dequeued");
+    // Both waits end and the pull request stays open.
+    let mut waits = f.waits;
+    waits.sort();
+    assert_eq!(answer["settlement"]["operations"], json!(waits));
+    assert_eq!(f.calls(), ["POST graphql", "POST graphql"]);
+    let graphql = f.forge.lock().unwrap().graphql.clone();
+    assert_eq!(graphql[1]["variables"], json!({"id": "PR_615"}));
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM delivery_pull_requests WHERE task_id=$1")
+            .bind(f.task)
+            .fetch_one(&f.pool)
             .await
             .unwrap();
-        assert_eq!(history[0]["action"], "dequeue");
-        assert_eq!(history[0]["reason"], reason);
-        // The global supervisor's action log shows it with the reason.
-        let logged: Value = sqlx::query_scalar("SELECT to_jsonb(a) FROM supervisor_actions a WHERE command='pull_request.dequeue' AND grant_operation='pull_request.admin' AND target ? 'action'")
-            .fetch_one(&f.pool).await.unwrap();
-        assert_eq!(logged["decision"], "allow");
-        assert_eq!(logged["target"]["reason"], reason);
-    }
+    assert_eq!(state, "open");
+    f.complete_waits("not_mergeable", Some("merge_queue_manual_removal"))
+        .await;
+    assert_eq!(f.calls(), ["POST graphql", "POST graphql"]);
+    let history = aq_delivery::pull_request_interventions::task_history(&f.pool, f.task, 10)
+        .await
+        .unwrap();
+    assert_eq!(history[0]["action"], "dequeue");
+    assert_eq!(history[0]["reason"], reason);
+    // The global supervisor's action log shows it with the reason.
+    let logged: Value = sqlx::query_scalar("SELECT to_jsonb(a) FROM supervisor_actions a WHERE command='pull_request.dequeue' AND grant_operation='pull_request.admin' AND target ? 'action'")
+        .fetch_one(&f.pool).await.unwrap();
+    assert_eq!(logged["decision"], "allow");
+    assert_eq!(logged["target"]["reason"], reason);
 }
 
 #[tokio::test]

@@ -52,7 +52,6 @@ pub(super) fn playbook_library(route: &crate::Route) -> Option<&'static [QueryPa
     let path = route
         .path
         .strip_prefix(crate::OWNER_PREFIX)
-        .or_else(|| route.path.strip_prefix("/v1/supervisor/admin"))
         .unwrap_or(route.path)
         .strip_prefix("/api/playbooks/library")?;
     Some(match (route.method, path) {
@@ -384,15 +383,11 @@ const SETTINGS_GET: &[QueryParam] = &[
     ),
 ];
 
-/// The declared query of the GET route at `path`. A supervisor read
-/// (`/v1/supervisor/read/...`, or the owner bridge) is the owner's handler
-/// behind a gate that passes the query string through, so it takes the owner
-/// route's params.
+/// The declared query of the GET route at `path`. A supervisor read through
+/// the owner bridge is the owner's handler behind a gate that passes the
+/// query string through, so it takes the owner route's params.
 pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
-    let path = path
-        .strip_prefix("/v1/supervisor/read")
-        .or_else(|| path.strip_prefix(crate::OWNER_PREFIX))
-        .unwrap_or(path);
+    let path = path.strip_prefix(crate::OWNER_PREFIX).unwrap_or(path);
     Some(match path {
         "/api/projects/{project_id}/tasks/{task_id}/delivery-holds" => NONE,
         "/api/v1/settings/list" | "/v1/supervisor/settings/list" => SETTINGS_LIST,

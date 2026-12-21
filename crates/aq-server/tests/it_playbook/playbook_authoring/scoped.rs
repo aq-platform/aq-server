@@ -533,11 +533,6 @@ async fn only_scoped_switch_deadlines_warn_against_blind_retries() {
             true,
             20,
         ),
-        (
-            "/v1/supervisor/admin/api/playbooks/library/routing/compiles/71/restore",
-            true,
-            15,
-        ),
         ("/api/v1/commands/playbook.source.rollback", true, 20),
         ("/api/v1/commands/playbook.library.restore", true, 20),
         ("/api/playbooks/sources/routing/runs", false, 15),

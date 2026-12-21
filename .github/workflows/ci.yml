@@ -53,7 +53,7 @@ jobs:
         run: |
           changed=$(git diff --name-only "$BASE_SHA" HEAD -- crates/aq-command-registry protocol/commands .github/workflows/ci.yml)
           if [[ -n "$changed" ]]; then
-            cargo test --locked -p aq-command-registry --lib --features supervisor_full_access
+            cargo test --locked -p aq-command-registry --lib
           fi
       - name: Verify Cargo discovers integration test entry points
         run: python3 scripts/check-test-targets.py
@@ -400,7 +400,7 @@ jobs:
         run: >-
           python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci
           -p aq-command-registry -p aq-supervisor-control -p aq-internal-work -p aq-supervisor-host -p aq-provider-records
-          --lib --features project_environments,supervisor_full_access,provider_records,scoped_playbooks
+          --lib --features project_environments,provider_records,scoped_playbooks
 
   # The server integration targets and the host library suite resolve different
   # dev dependencies. Build them in parallel on separate runners.
@@ -421,7 +421,7 @@ jobs:
       - name: Delegated permit runtime with published image features
         run: >-
           cargo nextest run --locked --no-fail-fast --profile ci -p aq-server
-          --features project_environments,supervisor_full_access,provider_records,scoped_playbooks
+          --features project_environments,provider_records,scoped_playbooks
           --test it_native -E 'test(/^delegated_permit_runtime::/)'
       # Use the same feature combination as server-image.yml and build each
       # affected domain binary once for commands, supervisor turns and cutover.
@@ -429,7 +429,7 @@ jobs:
         if: github.event_name != 'pull_request' && needs.postgres-only.outputs.scope != 'docs'
         run: >-
           python3 scripts/ci-feature-run.py cargo nextest run --locked --no-fail-fast --profile ci -p aq-server
-          --features project_environments,supervisor_full_access,provider_records,scoped_playbooks
+          --features project_environments,provider_records,scoped_playbooks
           --test it_server --test it_dashboard --test it_access --test it_native
           -E 'test(/^commands::/) | test(/^supervisor_turns::/)
           | test(/^dashboard_worker_actions::cli_updates::/)
@@ -457,12 +457,12 @@ jobs:
       - name: Project-scoped task command discovery and authorization
         run: >-
           python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-server
-          --features project_environments,supervisor_full_access,provider_records,scoped_playbooks
+          --features project_environments,provider_records,scoped_playbooks
           --test it_access -E 'test(/^messaging::playbook_runs::/)'
       - name: Scoped routing, library, activation, execution and receipt replay
         run: >-
           python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-server
-          --features project_environments,supervisor_full_access,provider_records,scoped_playbooks
+          --features project_environments,provider_records,scoped_playbooks
           --lib --test it_server --test it_playbook --test it_profiled --test it_schema --test it_dashboard
           -E 'test(/^playbooks::agent_runs::tests::/) | test(/^commands::/)
           | test(/^playbooks::runtime::deferred::tests::/)
@@ -490,7 +490,7 @@ jobs:
           -p aq-agent-grants -p aq-command-registry -p aq-playbook-domain -p aq-playbook-authoring
           -p aq-playbook-host -p aq-supervisor-control -p aq-supervisor-host
           --lib --test owner --test registered
-          --features project_environments,supervisor_full_access,provider_records,scoped_playbooks
+          --features project_environments,provider_records,scoped_playbooks
 
   # nextest does not run doctests.
   tests-doc:

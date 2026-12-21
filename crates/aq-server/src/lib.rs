@@ -442,7 +442,6 @@ pub fn build_worker_router(state: AppState) -> Router {
     build_worker_router_inner(state, None, None)
 }
 /// Machine routes plus the owner bridge, which forwards to `owner_app`.
-#[cfg(feature = "supervisor_full_access")]
 pub fn build_worker_router_with_owner_app(state: AppState, owner_app: Router) -> Router {
     build_worker_router_inner(state, None, Some(owner_app))
 }
@@ -684,7 +683,6 @@ async fn run_with_listeners_and_dashboard(
         }
         .open_later(state.clone(), failed, build),
     };
-    #[cfg(feature = "supervisor_full_access")]
     let followthrough_task = tokio::spawn(stall::followthrough::run(
         state.clone(),
         admin_app.clone(),
@@ -729,11 +727,8 @@ async fn run_with_listeners_and_dashboard(
     let _ = login_sync_task.await;
     expiry_task.abort();
     let _ = expiry_task.await;
-    #[cfg(feature = "supervisor_full_access")]
-    {
-        followthrough_task.abort();
-        let _ = followthrough_task.await;
-    }
+    followthrough_task.abort();
+    let _ = followthrough_task.await;
     stall_task.abort();
     let _ = stall_task.await;
     internal_work_task.abort();

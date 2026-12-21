@@ -78,10 +78,7 @@ enabled=true
             source_retention: None,
         };
         let admin = aq_server::build_admin_router(state.clone());
-        #[cfg(feature = "supervisor_full_access")]
         let machine = aq_server::build_worker_router_with_owner_app(state.clone(), admin.clone());
-        #[cfg(not(feature = "supervisor_full_access"))]
-        let machine = aq_server::build_worker_router(state.clone());
         Self {
             _db: db,
             state,
@@ -410,7 +407,6 @@ async fn create_delete_listing_and_project_scope_use_the_normal_listener_routes(
     let global = supervisor_token(&f.state, &f.pool, None).await;
     let scoped = supervisor_token(&f.state, &f.pool, Some(project)).await;
 
-    #[cfg(feature = "supervisor_full_access")]
     assert_refusal(
         f.request(
             Some(&global),

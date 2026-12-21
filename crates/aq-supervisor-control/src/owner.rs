@@ -92,7 +92,7 @@ async fn project_body(
         )
         .into_response()
     };
-    if crate::admin::library(uri.path()) {
+    if library(uri.path()) {
         // The library reads its scope from the database, never a supplied project id.
         return Ok(body);
     }
@@ -154,6 +154,34 @@ async fn project_body(
         }
     }
     Ok(body)
+}
+
+/// Library handlers validate the authenticated actor against the stored scope.
+/// Only these explicit routes are exposed to a project supervisor.
+pub(crate) fn library(path: &str) -> bool {
+    if !cfg!(feature = "scoped_playbooks") {
+        return false;
+    }
+    let Some(rest) = path.strip_prefix("/api/playbooks/library") else {
+        return false;
+    };
+    if matches!(rest, "" | "/") {
+        return true;
+    }
+    let Some(item) = rest.strip_prefix('/') else {
+        return false;
+    };
+    let mut parts = item.split('/');
+    if parts.next().is_none_or(str::is_empty) {
+        return false;
+    }
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (None | Some("description" | "graph" | "compiles"), None, None, None) => true,
+        (Some("compiles"), Some(run), Some("answer" | "restore" | "description"), None) => {
+            !run.is_empty()
+        }
+        _ => false,
+    }
 }
 
 /// `playbook.status` and `playbook.driver.recover` (task 95309e37). Their
@@ -318,14 +346,24 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
             {
                 return StatusCode::FORBIDDEN.into_response();
             }
-            let body = match permit.project {
-                Some(project) => {
+            // Result and attempt evidence names no project: storage decides
+            // what a project supervisor reads (`result.list`, `attempt.show`).
+            let evidence = crate::read::evidence(&parts.method, uri.path());
+            let scoped_evidence = evidence.is_some() && permit.project.is_some();
+            let body = match (evidence, permit.project) {
+                (Some(target), project) => {
+                    match crate::read::scope_evidence(&pool, target, &mut uri, project).await {
+                        Ok(()) => body,
+                        Err(refusal) => return refusal.into_response(),
+                    }
+                }
+                (None, Some(project)) => {
                     match project_body(&pool, project, (&parts.method, &mut uri), body).await {
                         Ok(body) => body,
                         Err(response) => return response,
                     }
                 }
-                None => body,
+                (None, None) => body,
             };
             // A fresh request: the outer router's path params and matched
             // path would otherwise leak into the owner app's routing.
@@ -341,6 +379,9 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
             headers.insert("x-aq-request", HeaderValue::from_static("1"));
             if let Some(peer) = parts.extensions.get::<ConnectInfo<SocketAddr>>() {
                 forwarded.extensions_mut().insert(*peer);
+            }
+            if scoped_evidence {
+                forwarded.extensions_mut().insert(crate::read::ProjectScope);
             }
             forwarded.extensions_mut().insert(permit.owner.clone());
             forwarded.extensions_mut().insert(permit.supervisor);
@@ -443,6 +484,38 @@ mod tests {
                     axum::http::StatusCode::FORBIDDEN
                 );
             }
+        }
+    }
+
+    #[test]
+    fn scoped_library_routes_do_not_open_other_playbook_paths() {
+        let enabled = cfg!(feature = "scoped_playbooks");
+        for suffix in [
+            "",
+            "/",
+            "/id",
+            "/id/description",
+            "/id/graph",
+            "/id/compiles",
+            "/id/compiles/2/answer",
+            "/id/compiles/2/restore",
+            "/id/compiles/2/description",
+        ] {
+            assert_eq!(
+                super::library(&format!("/api/playbooks/library{suffix}")),
+                enabled,
+                "{suffix}"
+            );
+        }
+        for path in [
+            "/api/playbooks",
+            "/api/playbooks/libraryish",
+            "/api/playbooks/library/id/other",
+            "/api/playbooks/library/id/compiles/2/answer/other",
+            "/api/playbooks/inspection",
+            "/api/settings",
+        ] {
+            assert!(!super::library(path), "{path}");
         }
     }
 

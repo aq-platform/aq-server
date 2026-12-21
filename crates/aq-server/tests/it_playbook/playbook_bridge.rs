@@ -47,7 +47,6 @@ async fn setup() -> Env {
     setup_with(false).await
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn supervisors_inspect_only_the_requested_projects_admission_metadata() {
     use axum::http::StatusCode;
@@ -130,7 +129,6 @@ async fn supervisors_inspect_only_the_requested_projects_admission_metadata() {
 /// project. Each answer is scoped to that project: the engine's held events
 /// and global recovery stay with the owner and the global supervisor, and
 /// another project's runs are refused.
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn project_supervisors_run_playbook_status_recovery_and_runs_for_their_own_project() {
     use axum::http::StatusCode;

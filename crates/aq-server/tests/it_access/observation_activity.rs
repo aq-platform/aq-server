@@ -6,7 +6,6 @@
 //! replacement start. Peer contact never counts as provider progress, and
 //! another project's attempts, manual sessions, terminal bytes, question text
 //! and credentials stay outside the read.
-#![cfg(feature = "supervisor_full_access")]
 use crate::common;
 use aq_server::profiled_execution::{started, stopped};
 use axum::http::StatusCode;

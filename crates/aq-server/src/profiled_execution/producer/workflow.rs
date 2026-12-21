@@ -1066,7 +1066,6 @@ async fn offers(
     )
     .await
     .map_err(|_| refused("history admission gate"))?;
-    #[cfg(feature = "supervisor_full_access")]
     if gate.admission_held {
         crate::stall::followthrough::wake_for_admission(state, &mut conn, observed_at).await;
     }

@@ -1509,7 +1509,6 @@ async fn reconcile_settles_whatever_redispatch_refuses_as_already_published() {
 
 #[path = "publication_recovery/claim.rs"]
 mod claim;
-#[cfg(feature = "supervisor_full_access")]
 #[path = "publication_recovery/followthrough.rs"]
 mod followthrough;
 #[path = "publication_recovery/intent.rs"]
@@ -1828,7 +1827,6 @@ async fn redispatch_requeues_a_result_with_no_publication_and_pushes_once() {
     );
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn project_supervisor_publication_recovery_is_scoped_to_its_own_result() {
     use crate::common::supervisor::{supervised, supervisor_token};

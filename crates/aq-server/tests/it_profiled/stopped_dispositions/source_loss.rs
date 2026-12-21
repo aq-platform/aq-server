@@ -399,7 +399,6 @@ async fn unreconciled_effects_refuse_even_when_source_is_absent() {
     peer.abort();
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn guarded_command_scopes_supervisors_to_the_original_project() {
     let (mut f, start) = stopped_attempt().await;

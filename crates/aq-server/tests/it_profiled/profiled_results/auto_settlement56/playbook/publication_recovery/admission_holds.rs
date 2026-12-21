@@ -611,7 +611,6 @@ async fn a_racing_publish_and_hold_are_ordered_at_dispatch() {
     );
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn a_supervisor_queue_hold_requires_approval_of_the_published_head() {
     use crate::common::supervisor::{supervised, supervisor_token};
@@ -672,7 +671,6 @@ async fn a_supervisor_queue_hold_requires_approval_of_the_published_head() {
     );
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn a_project_supervisor_releases_only_its_own_task_with_attributed_evidence() {
     use crate::common::supervisor::{supervised, supervisor_token};
