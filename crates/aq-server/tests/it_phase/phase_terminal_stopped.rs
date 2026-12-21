@@ -227,3 +227,75 @@ async fn paired_stop_does_not_qualify_old_sql_result_or_release_owners() {
     );
     assert_eq!(snapshot(&f).await, before);
 }
+/// A stopped attempt whose task moved to another attempt reconciles as Released by its
+/// exact stopped receipt, so its worker can archive it. Live 2026-12-20: attempt f4db7acf
+/// was refused instead and its slot stayed held after its source publication was refused.
+#[tokio::test]
+async fn stopped_attempt_that_no_longer_holds_its_task_reconciles_as_released() {
+    use aq_admission::{
+        SessionIdentity,
+        control::{CurrentPhase, ReconcileEntry},
+        transport::{JournalEvidence, Reconcile, ReconcileAttempt, WorkerIdentity},
+    };
+    let f = Box::pin(terminal::prepared_terminal()).await;
+    let execution = terminal::issue(&f).await;
+    let auth = terminal::auth(&f).await;
+    let state = &f.c.env.env.state;
+    let start = terminal::started_request(&f, &execution);
+    started::record(state, &auth, &start).await.unwrap();
+    let stop = terminal::stop_request(&start);
+    let ack = stopped::record(state, &auth, &stop).await.unwrap();
+    let q = &start.original;
+    let SessionIdentity::Remote {
+        node_id, boot_id, ..
+    } = q.binding.session
+    else {
+        panic!()
+    };
+    // Released as an abandoning stopped disposition released it live; that record is not
+    // read by reconciliation, so the claim is released past the guards here.
+    let mut tx = f.c.env.env.pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE execution_attempts SET holds_task=FALSE WHERE attempt_id=$1")
+        .bind(q.binding.attempt_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let request = Reconcile {
+        schema_version: 1,
+        operation_id: uuid::Uuid::new_v4(),
+        identity: WorkerIdentity { node_id, boot_id },
+        after_attempt: None,
+        limit: 1,
+        attempts: vec![ReconcileAttempt {
+            binding: q.binding.clone(),
+            guardian_id: q.guardian_id,
+            launch_id: q.launch_id,
+            last_grant_id: Some(q.grant_id),
+            journal: JournalEvidence::Recorded {
+                revision: 1,
+                digest: aq_admission::Digest::of(b"worker journal"),
+            },
+        }],
+    };
+    let page = aq_server::profiled_execution::reconciliation::reconcile(
+        state,
+        &auth,
+        &request,
+        uuid::Uuid::new_v4(),
+    )
+    .await
+    .unwrap();
+    let [ReconcileEntry::Current { authority }] = page.attempts.as_slice() else {
+        panic!("{:?}", page.attempts)
+    };
+    assert!(
+        matches!(&authority.phase, CurrentPhase::Released { release } if *release == ack.original.artifact().unwrap()),
+        "{:?}",
+        authority.phase
+    );
+}

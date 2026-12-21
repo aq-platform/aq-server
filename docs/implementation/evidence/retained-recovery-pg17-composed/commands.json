@@ -1,0 +1,189 @@
+[
+  {
+    "name": "component-sql",
+    "command": [
+      "cargo",
+      "test",
+      "-p",
+      "aq-server",
+      "--test",
+      "it_profiled",
+      "--locked",
+      "--features",
+      "recovery-test-support",
+      "auto_settlement56::local_integration::",
+      "--",
+      "--nocapture"
+    ],
+    "exit": 0,
+    "log": "/tmp/final-component-sql.log",
+    "retained_output": "component-sql.txt"
+  },
+  {
+    "name": "real-entry",
+    "command": [
+      "cargo",
+      "test",
+      "-p",
+      "aq-server",
+      "--test",
+      "it_profiled",
+      "--locked",
+      "--features",
+      "recovery-test-support",
+      "profiled_source::real_git::",
+      "--",
+      "--ignored",
+      "--nocapture"
+    ],
+    "exit": 0,
+    "log": "/tmp/final-real-entry.log",
+    "retained_output": "real-entry.txt"
+  },
+  {
+    "name": "real-offer",
+    "command": [
+      "cargo",
+      "test",
+      "-p",
+      "aq-server",
+      "--test",
+      "it_native",
+      "--locked",
+      "--features",
+      "recovery-test-support",
+      "native_initial_grant::published::actual_git::unchanged_main_refreshes_at_completion_and_publishes_an_offer",
+      "--",
+      "--ignored",
+      "--nocapture"
+    ],
+    "exit": 0,
+    "log": "/tmp/final-real-offer.log",
+    "retained_output": "real-offer.txt"
+  },
+  {
+    "name": "composed",
+    "command": [
+      "cargo",
+      "test",
+      "-p",
+      "aq-server",
+      "--test",
+      "it_native",
+      "--locked",
+      "--features",
+      "recovery-test-support",
+      "native_offers::retained_real_git::",
+      "--",
+      "--ignored",
+      "--nocapture"
+    ],
+    "exit": 0,
+    "log": "/tmp/final-composed.log",
+    "retained_output": "composed.txt"
+  },
+  {
+    "name": "component-source",
+    "command": [
+      "cargo",
+      "test",
+      "-p",
+      "aq-server",
+      "--test",
+      "it_profiled",
+      "--locked",
+      "--features",
+      "recovery-test-support",
+      "profiled_source::named_main_follows_remote_pushes_through_synced_retained_heads",
+      "--",
+      "--nocapture"
+    ],
+    "exit": 0,
+    "log": "/tmp/final-component-source.log",
+    "retained_output": "component-source.txt"
+  },
+  {
+    "name": "component-git",
+    "command": [
+      "cargo",
+      "test",
+      "-p",
+      "aq-delivery",
+      "--lib",
+      "--locked",
+      "local_integration::",
+      "--",
+      "--nocapture"
+    ],
+    "exit": 0,
+    "log": "/tmp/final-component-git.log",
+    "retained_output": "component-git.txt"
+  },
+  {
+    "name": "sibling-regression",
+    "command": [
+      "cargo",
+      "test",
+      "-p",
+      "aq-server",
+      "--test",
+      "it_native",
+      "--locked",
+      "--features",
+      "recovery-test-support",
+      "native_offers::ancestry::unpublished_fast_forward_sibling_race_can_retry_fresh_without_recreating_task",
+      "--",
+      "--nocapture"
+    ],
+    "exit": 0,
+    "log": "/tmp/final-sibling-regression.log",
+    "retained_output": "sibling-regression.txt"
+  },
+  {
+    "name": "fmt",
+    "command": [
+      "cargo",
+      "fmt",
+      "--all",
+      "--check"
+    ],
+    "exit": 0,
+    "log": "/tmp/final-fmt.log",
+    "retained_output": "fmt.txt"
+  },
+  {
+    "name": "targets",
+    "command": [
+      "python3",
+      "scripts/check-test-targets.py"
+    ],
+    "exit": 0,
+    "log": "/tmp/final-targets.log",
+    "retained_output": "targets.txt"
+  },
+  {
+    "name": "migrations",
+    "command": [
+      "python3",
+      "scripts/migration_catalog.py"
+    ],
+    "exit": 0,
+    "log": "/tmp/final-migrations.log",
+    "retained_output": "migrations.txt"
+  },
+  {
+    "name": "renumber",
+    "command": [
+      "python3",
+      "scripts/renumber-migrations.py",
+      "--root",
+      "/tmp/verifier",
+      "--base",
+      "origin/main",
+      "--check"
+    ],
+    "exit": 0,
+    "log": "/tmp/final-renumber.log",
+    "retained_output": "renumber.txt"
+  }
+]

@@ -651,6 +651,19 @@ with an `automatic_driver_reason` means the last quantum failed or was
 partial. It retries by itself with a backoff. A reason that stays for many
 minutes needs a look.
 
+9.4a. **Reinstall after a start.** The status read's `playbook_reinstall`
+(also on the loopback `/dependency-readyz` when an engine is configured)
+shows each active authored playbook on its way back into the engine:
+`state` `pending`, `failed` (with `attempts`, `last_error` and
+`retry_in_ms`) or `active`. `delivery` names the delivery source's state, and
+`status` stays `degraded` until every source is `active`. A failed source is
+retried by itself, 2 s after the first failure and doubling to at most 60 s,
+without end; one that is back is not touched again. `last_error`
+`playbook_capacity_exhausted` means the engine bridge was busy. That is
+usually a 500 ms lock wait on the namespace row while the drive works through
+recovery or a backlog. It clears by itself. A different error that stays needs
+a look. This `status` does not change the top-level readiness `status`.
+
 9.5. **503 `playbooks_unavailable`.** Every `/api/playbooks/…` route answers
 `{"error":"playbooks_unavailable","message":"playbooks unavailable: <reason>"}`
 while the engine cannot be opened. The rest of the server works, the open is

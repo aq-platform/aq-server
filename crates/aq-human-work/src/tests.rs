@@ -850,7 +850,7 @@ fn closed_launch_shows_the_owner_and_the_event_that_can_release_it() {
     );
 
     let stopped = crate::holds::recovery_reason(attempt, Some("stopped"), None, false).unwrap();
-    assert_eq!(stopped["blocker_owner"], "aq_worker");
+    assert_eq!(stopped["blocker_owner"], "aq_scheduler");
     assert!(crate::holds::recovery_reason(attempt, Some("stopped"), None, true).is_none());
 }
 

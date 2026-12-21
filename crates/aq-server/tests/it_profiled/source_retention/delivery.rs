@@ -629,6 +629,73 @@ async fn delivery_indeterminate_receipts_and_lost_replies_keep_destination_held(
     }
 }
 
+/// Central Git owns upstream object transfer. A failed transfer is never a
+/// Git publication receipt, and cannot release the retained candidate or its
+/// destination to another operation after a server restart.
+#[tokio::test]
+async fn delivery_lfs_upload_faults_keep_exact_candidate_and_destination_recoverable() {
+    for code in [
+        "lfs_object_unavailable",
+        "lfs_object_corrupt",
+        "lfs_remote_denied",
+        "lfs_grant_revoked",
+    ] {
+        let h = Harness::new().await;
+        let svc = service(&h);
+        let request = ready_to_publish(&h, &svc).await;
+        let before: Vec<u8> =
+            sqlx::query_scalar("SELECT response FROM delivery_receipts WHERE operation_id=$1")
+                .bind(request.candidate_id)
+                .fetch_one(&h.pool)
+                .await
+                .unwrap();
+        let task = response_peer(
+            &h,
+            json!({"ok":false,"operation_state":"pending",
+            "error":{"code":code,"message":"object publication interrupted",
+                "retry":"safe_same_operation","details":{"dispatched":false}}}),
+        )
+        .await;
+        let failed = svc.publish(request.clone()).await.unwrap();
+        let wire = task.await.unwrap();
+        assert_eq!(wire["repository_id"], json!(request.context.repository_id));
+        assert_eq!(wire["expected_binding_generation"], 1);
+        assert_eq!(wire["params"]["candidate_id"], json!(request.candidate_id));
+        assert_eq!(wire["params"]["expected_old"], json!(request.expected_old));
+        assert_eq!(failed.outcome.as_ref().unwrap_err().code, code);
+        std::fs::remove_file(h.dir.path().join("git.sock")).unwrap();
+        // A restarted caller reads the same receipt. Only reconciliation of
+        // this operation may retire the hold; a fresh publisher cannot evade it.
+        assert_eq!(
+            service(&h).publish(request.clone()).await.unwrap().raw,
+            failed.raw
+        );
+        assert_eq!(
+            service(&h)
+                .destination_owner(request.context.repository_id, &request.target)
+                .await
+                .unwrap(),
+            Some(request.context.operation_id)
+        );
+        let mut other = request.clone();
+        other.context.operation_id = Uuid::new_v4();
+        assert!(matches!(
+            service(&h).publish(other).await,
+            Err(DeliveryError::DestinationBlocked)
+        ));
+        let after: Vec<u8> =
+            sqlx::query_scalar("SELECT response FROM delivery_receipts WHERE operation_id=$1")
+                .bind(request.candidate_id)
+                .fetch_one(&h.pool)
+                .await
+                .unwrap();
+        assert_eq!(after, before, "{code}: candidate evidence changed");
+        let retained: i64 = sqlx::query_scalar("SELECT count(*) FROM source_transfers WHERE state='retained' AND central_receipt IS NOT NULL")
+            .fetch_one(&h.pool).await.unwrap();
+        assert_eq!(retained, 1, "{code}: source custody lost");
+    }
+}
+
 #[tokio::test]
 async fn delivery_publish_errors_require_conclusive_refusal_to_release_destination() {
     for (code, state, details, held) in [

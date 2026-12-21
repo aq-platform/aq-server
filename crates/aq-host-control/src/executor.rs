@@ -16,6 +16,7 @@ use crate::output;
 use crate::protocol::{
     ErrorCode, Kind, Mark, Outcome, Phase, RECEIPT_SCHEMA, Receipt, Request, bounded, valid_commit,
 };
+use crate::rollout::RolloutFailure;
 use async_trait::async_trait;
 use std::time::Duration;
 
@@ -43,6 +44,11 @@ pub trait Steps: Send + Sync {
     async fn logs(&self, _request: &Request, _step: &str) -> String {
         String::new()
     }
+    /// The supervisor rollout failure the first failed step since the last
+    /// call left, if any (see [`crate::rollout`]). Taking it clears it.
+    fn take_rollout_failure(&self) -> Option<RolloutFailure> {
+        None
+    }
 }
 
 fn finish(
@@ -61,6 +67,7 @@ fn finish(
         detail: bounded(detail),
         commit,
         finished_at_ms: now_ms,
+        rollout: None,
     }
 }
 
@@ -70,12 +77,23 @@ async fn unhealthy(steps: &dyn Steps, request: &Request, what: String, probe: &s
     output::with_logs(&format!("{what}; last probe: {probe}"), &logs)
 }
 
-/// Carries out `request` and returns the receipt to write.
+/// Carries out `request` and returns the receipt to write. A receipt that is
+/// not a success carries the supervisor rollout failure a step left.
 pub async fn execute(
     steps: &dyn Steps,
     request: &Request,
     now_ms: &(dyn Fn() -> i64 + Sync),
 ) -> Receipt {
+    // Nothing an earlier request left may reach this receipt.
+    let _ = steps.take_rollout_failure();
+    let mut receipt = run(steps, request, now_ms).await;
+    if receipt.outcome != Outcome::Succeeded {
+        receipt.rollout = steps.take_rollout_failure();
+    }
+    receipt
+}
+
+async fn run(steps: &dyn Steps, request: &Request, now_ms: &(dyn Fn() -> i64 + Sync)) -> Receipt {
     let fail = |code: ErrorCode, detail: &str| {
         finish(request, Outcome::Failed, Some(code), detail, None, now_ms())
     };
@@ -160,13 +178,12 @@ pub async fn execute(
             };
             let previous = request.previous_commit.clone().filter(|c| valid_commit(c));
             start(Phase::Rollback);
-            let restored = match steps.rollback(request).await {
-                Ok(()) => {
-                    start(Phase::Health);
-                    steps.healthy(previous.as_deref(), timeout).await.is_ok()
-                }
-                Err(_) => false,
-            };
+            let _ = steps.rollback(request).await;
+            // Command exit status does not establish the running state: the
+            // rollback may have completed before its command failed, or a
+            // guard may have left the healthy target running.
+            start(Phase::Health);
+            let restored = steps.healthy(previous.as_deref(), timeout).await.is_ok();
             if restored {
                 finish(
                     request,
@@ -175,6 +192,11 @@ pub async fn execute(
                     &detail,
                     previous,
                     now_ms(),
+                )
+            } else if steps.healthy(Some(commit), Duration::ZERO).await.is_ok() {
+                fail(
+                    cause,
+                    &format!("the target release remains healthy after rollback; {detail}"),
                 )
             } else {
                 // Said first: the cause's detail may already fill the bound.
@@ -343,7 +365,7 @@ mod tests {
         for fake in [
             Fake {
                 fail: vec!["rollback"],
-                unhealthy: vec![Some(NEW.into())],
+                unhealthy: vec![Some(NEW.into()), Some(OLD.into())],
                 ..Fake::default()
             },
             Fake {
@@ -357,6 +379,35 @@ mod tests {
             assert!(receipt.detail.contains("rollback did not restore"));
             assert!(receipt.well_formed());
         }
+    }
+
+    #[tokio::test]
+    async fn a_rollback_command_error_still_checks_the_previous_release() {
+        let fake = Fake {
+            fail: vec!["rollback"],
+            unhealthy: vec![Some(NEW.into())],
+            ..Fake::default()
+        };
+        let receipt = run(&fake, Kind::Deploy).await;
+        assert_eq!(receipt.outcome, Outcome::RolledBack);
+        assert_eq!(receipt.error, Some(ErrorCode::HealthCheckFailed));
+        assert_eq!(receipt.commit.as_deref(), Some(OLD));
+        assert!(receipt.well_formed());
+    }
+
+    #[tokio::test]
+    async fn a_healthy_target_after_failed_activation_and_rollback_is_not_rollback_failed() {
+        let fake = Fake {
+            fail: vec!["activate", "rollback"],
+            unhealthy: vec![Some(OLD.into())],
+            ..Fake::default()
+        };
+        let receipt = run(&fake, Kind::Deploy).await;
+        assert_eq!(receipt.outcome, Outcome::Failed);
+        assert_eq!(receipt.error, Some(ErrorCode::ActivationFailed));
+        assert!(receipt.detail.contains("target release remains healthy"));
+        assert_eq!(fake.calls().last().unwrap(), &format!("healthy:{NEW}"));
+        assert!(receipt.well_formed());
     }
 
     #[tokio::test]

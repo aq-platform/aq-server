@@ -1,0 +1,36 @@
+    Finished `test` profile [unoptimized] target(s) in 1.09s
+     Running tests/it_native/main.rs (/tmp/aq-target/debug/deps/it_native-45592b92ef4abd97)
+
+running 2 tests
+REAL_RECOVERY_ENTRY conflict=true source=0dc59d836e3f0b4abc85fe98f44ccff8fe04c414 retained=38278f5825662336ec5aaa89865e8b65ab9b7636
+SOURCE_RETENTION_OWNER group=29982 start=15021095 session=19655 root=/tmp/.tmpsJtbB0/real-recovery
+{"bytes_removed":0,"errors":0,"event":"temp_pack_sweep","files_kept_open":0,"files_removed":0,"max_age_secs":3600,"pools_scanned":0,"staging_directories_removed":0,"trigger":"start"}
+REAL_RECOVERY admission_status=200 OK refusal=None
+REAL_RECOVERY_ENTRY task=2dcb1a77-a7da-4393-9d34-854dd4f86bf9 predecessor=82ce0d1d-00b4-5c03-8c52-3e60fcdaa9a7 target=7d6d5e179af2319622652a4cdb3cf19b491cc27e original_handle=7e61bb10-4ed9-4fe3-aff9-120fc47093e4
+
+thread 'native_offers::retained_real_git::supervisor_recovery_conflict_preserves_original_and_main' (29906) panicked at crates/aq-server/tests/it_native/native_offers/handoff.rs:141:49:
+called `Result::unwrap()` on an `Err` value: Conflict("execution authority expired")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+SOURCE_RETENTION_OWNER_DRAINED group=29982
+test native_offers::retained_real_git::supervisor_recovery_conflict_preserves_original_and_main ... FAILED
+REAL_RECOVERY_ENTRY conflict=false source=42987bd7f6997b7b3ffb31e5c3dd113b96bbaf92 retained=e0f46735e2ed6ae6f4e5c606f0baf84fdddb3e3c
+SOURCE_RETENTION_OWNER group=30245 start=15022083 session=19655 root=/tmp/.tmpbbu2mY/real-recovery
+{"bytes_removed":0,"errors":0,"event":"temp_pack_sweep","files_kept_open":0,"files_removed":0,"max_age_secs":3600,"pools_scanned":0,"staging_directories_removed":0,"trigger":"start"}
+REAL_RECOVERY admission_status=200 OK refusal=None
+
+thread 'native_offers::retained_real_git::supervisor_recovers_retained_patch_and_fast_forwards_once' (29905) panicked at crates/aq-server/tests/it_native/../common/native_offer.rs:1690:5:
+assertion `left == right` failed: {"kind":"failure","body":{"schema_version":1,"code":"conflict","operation_id":null}}
+  left: 409
+ right: 200
+SOURCE_RETENTION_OWNER_DRAINED group=30245
+test native_offers::retained_real_git::supervisor_recovers_retained_patch_and_fast_forwards_once ... FAILED
+
+failures:
+
+failures:
+    native_offers::retained_real_git::supervisor_recovers_retained_patch_and_fast_forwards_once
+    native_offers::retained_real_git::supervisor_recovery_conflict_preserves_original_and_main
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 544 filtered out; finished in 21.55s
+
+error: test failed, to rerun pass `-p aq-server --test it_native`

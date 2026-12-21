@@ -92,13 +92,36 @@ An accepted request answers 202 with the operation. Its `state` becomes:
 | --- | --- | --- |
 | `succeeded` | | done; for a deploy the new commit answers its health check |
 | `failed` | `build_failed`, `migration_failed` | nothing changed: the old build still runs |
-| `failed` | `activation_failed` | a restart step failed, or the receipt named another commit |
-| `failed` | `rollback_failed` | the rollback did not restore a healthy server: **the host needs the owner** |
+| `failed` | `activation_failed`, `health_check_failed` | a step failed; after a deploy rollback the target may still be healthy (see detail); also used for restart failures or a receipt naming another commit |
+| `failed` | `rollback_failed` | neither the previous nor target release passed readiness after rollback: **the host needs the owner** |
 | `rolled_back` | `health_check_failed` or `activation_failed` | the new build was not healthy in time; the previous build runs again |
 | `timed_out` | `host_timeout` | no receipt before the deadline (the host is down or stuck); an unclaimed request is withdrawn |
 
 On every outcome the server sends the global supervisor a notice to relay in
 the owner chat.
+
+If the activation adapter exits unsuccessfully after switching the server,
+host control probes readiness for the exact target revision. A healthy target
+makes activation succeed, including re-entry that hits the adapter's old-image
+guard. A recorded supervisor rollout failure still fails activation even when
+the server is healthy. After rollback, readiness is checked even if the
+rollback command exits unsuccessfully; command exit status alone does not
+establish which release is healthy. The server settles from this host receipt,
+so install the updated `aq-host-control` binary and restart its host service
+to use these checks. The host-local `release.py` adapter is maintained separately.
+
+The receipt says what host-control's own steps did. If the requested commit
+still boots live after a `failed`, `rolled_back` or `timed_out` outcome, the
+server corrects the record. This happens when the server booted after the
+request and runs that commit. Another path on the host can start the commit,
+for example the `aq-deploy.timer` that follows `:main`
+([automated-deploy.md](automated-deploy.md)). The booted server records the
+newest deploy as `succeeded` with its own boot as `settled_boot_id`. The
+detail keeps what the host reported, and the owner is told again. Operation
+`8a30c0f0` showed this: `release.py` exited 1 and the host reported
+`build_failed`. Then dbe3bb98 booted about 22 s later while the old boot
+`e311c8dc` stayed the `settled_boot_id`. Such a correction means two deployers
+are active on the host. Disable the timer where host-control deploys.
 
 ## Host setup
 
@@ -139,12 +162,44 @@ the owner chat.
    and the like), credential assignments, URL passwords, bearer tokens,
    provider keys and private key blocks are replaced by `[redacted]`, and the
    whole is at most 2048 bytes. `aq-host-control` logs the same text. It can
-   only show what the command writes to its own stdout and stderr. A command
+   show what the command writes to its own stdout and stderr. A command
    that wrote nothing is reported as `... wrote nothing to stdout or stderr`.
    So a `build` wrapper that keeps a log file should also `tee` it to its
    output, print a line naming each stage before it runs (for example
    `stage: pull release`, `stage: docker build`, `stage: migration check`,
    `stage: image tag`), and print why it exits non-zero.
+
+   **Private release build logs.** If the build adapter prints only
+   `Private host build diagnostics: operations/<operation>/release-build.log`,
+   set `build_log` in the host file to that log's absolute path, for example:
+
+   ```toml
+   build_log = "/var/lib/aq/host-control/operations/{operation_id}/release-build.log"
+   ```
+
+   Use the installed adapter's actual operations directory. The host replaces
+   `{operation_id}` with the request UUID; it never follows a path printed by
+   a command. After a failed `build`, it reads at most the final 64 KiB of a
+   log modified during that step (with one second of filesystem clock slack).
+   Missing, unreadable and stale logs leave the command diagnostics intact.
+   The log is redacted by the same rules, then limited to 40 lines and 8192
+   bytes before inclusion under `host logs`; the whole receipt detail still
+   fits in 2048 bytes, so fewer lines may fit. Keep step names and the final
+   error at the end of the adapter's log. The running release is untouched.
+   Install and restart the updated host daemon before adding this key; older
+   daemons reject unknown configuration keys. A server image update alone
+   does not install it. No server receipt schema update is required.
+
+   The local regression
+   `cargo test -p aq-host-control --locked --lib host::tests::a_private_release_build_log_reaches_the_failed_receipt_and_settlement`
+   exercises a preparation wrapper that redirects output and prints only the
+   private path. It proves receipt diagnostics and redaction, not the cause
+   of operation `56357a18-2140-416b-8eec-112595f0b502`. Reproducing that build
+   requires the installed host-owned `release.py`, its service environment
+   and retained log, which are not repository inputs. Inspect those before
+   changing release gates or claiming the build defect repaired. After the
+   host repair, a separately approved deploy must confirm
+   `server.status.deployed_commit` equals the qualified target commit.
 
    **A rollout script must put its failing probe and log tail in the
    receipt.** A step that sends a sub-command's output to a file (a supervisor
@@ -159,6 +214,53 @@ the owner chat.
    (`GET <health_url>:` and the connection error, or the HTTP status and the
    `database` and `source_revision` it answered), then the `logs` output for
    `health`.
+
+   **Supervisor rollout failures.** When `activate` also rolls the
+   supervisor fleet, set `supervisor_rollout_log` in the host file to the log
+   that rollout writes (for example the roll-supervisors log). When a step
+   fails and that file was written while the step ran, `aq-host-control`
+   keeps, in the receipt's `rollout` member:
+
+   - `probe`: the failing `prove_delivery` probe (for example
+     `cursor_advanced` or `fresh_command`), and `scope` and `canary` when
+     known;
+   - `log_tail`: the last 50 lines of the log, at most 4096 bytes, redacted
+     as above.
+
+   The detail's first line then names the probe (`activate: supervisor
+   rollout failed: prove_delivery probe fresh_command (canary codex-canary)
+   failed`) above the generic text, such as `Supervisor rollout exited 1`.
+   When no probe can be identified, the detail keeps the generic text and
+   `rollout` keeps only the tail. Without the key, a probe is still read from
+   the command's own stdout and stderr. The operation (`rollout` in
+   `server.operations`), `server.status` (`control.last_operation.rollout`)
+   and the owner notice show both. A viewer's `server.status` and the agent
+   command `server.deployment` show the probe, scope and canary but not the
+   log tail.
+
+   The probe comes from this contract, which the rollout script should
+   follow: as its last line on failure, to the log or to stderr, print
+
+   ```text
+   aq-rollout-failure: {"probe":"fresh_command","scope":"fleet","canary":"codex-canary"}
+   ```
+
+   `probe` is required; `scope` and `canary` are optional; other members are
+   ignored. Each value must be a plain name (ASCII letters, digits and
+   `_ . - : / @`; at most 64 bytes for `probe`, 128 for the others), and a
+   value that looks like a credential is dropped. Without that line, the
+   newest log line that names `prove_delivery` and a failure (`fail`,
+   `error`, `timed out`, ...) is read, such as `prove_delivery fresh_command:
+   FAIL canary=codex-canary` or `prove_delivery probe=cursor_advanced failed
+   (scope=global)`.
+
+   **Operator step.** The host's rollout tooling (`roll.py` /
+   `fleet_roll`) is not in this repository. To get the probe reliably,
+   update it to print the `aq-rollout-failure:` line above when a
+   `prove_delivery` probe fails, set `supervisor_rollout_log` in the host
+   file, and install and restart `aq-host-control` from this release. Deploy
+   the server release first: an older server cannot read a receipt with a
+   `rollout` member and settles that operation as `host_timeout`.
 
    `health_url` is the server's loopback `/readyz` as the host reaches it. The
    host waits for `database: ok` and, for a deploy, `source_revision` equal to

@@ -1,0 +1,27 @@
+$ cargo fmt --all --check
+Exit: 0
+(no output)
+
+$ python3 scripts/check-test-targets.py
+Exit: 0
+All integration test entry points have Cargo targets.
+
+$ python3 scripts/migration_catalog.py
+Exit: 0
+302
+
+$ python3 scripts/renumber-migrations.py --root /tmp/verifier --check
+Exit: 0
+no renumbering needed: 0 new migration(s) already follow origin/main's newest (0302)
+
+$ cargo clippy --workspace --all-targets --locked -- -D warnings
+Exit: 0
+Completed; warnings denied.
+
+$ cargo clippy -p aq-server --locked --features recovery-test-support --lib --test it_server --test it_profiled -- -D warnings
+Exit: 0
+Completed; warnings denied.
+
+$ cargo clippy -p aq-updater --all-targets --locked --features test-verifier -- -D warnings
+Exit: 0
+Completed; warnings denied.

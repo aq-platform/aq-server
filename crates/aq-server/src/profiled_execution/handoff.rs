@@ -4,7 +4,9 @@
 //! the successor gets a fresh export of that commit, never the predecessor's
 //! export. The handoff note goes on the task thread once. Until that candidate
 //! is ready the task is held with a recorded reason; the successor never falls
-//! back to the original base.
+//! back to the original base. A predecessor proven never started has no saved
+//! work; its successor inherits an earlier retained result ([`nonstart`]).
+mod nonstart;
 use super::{replacement::Replacement, results::RecordedResult};
 use crate::{
     AppState,
@@ -17,6 +19,7 @@ use aq_machine_control::HandoffRow;
 use aq_role_settings::refusals::OfferRefusal;
 use aq_task_comments::{Author, Thread};
 use aq_worker_protocol::{ObjectAlgorithm, ObjectId};
+pub use nonstart::{SETTLEMENT as NONSTART_SETTLEMENT, settle as settle_nonstart, settled_by};
 use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 
@@ -52,7 +55,14 @@ pub async fn successor_base(
     };
     let saved = match saved_source(state, task, predecessor).await? {
         Ok(saved) => saved,
-        Err((why, project)) => return Err(hold(state, (task, project), predecessor, why).await),
+        Err(Unsaved::Held(why, project)) => {
+            return Err(hold(state, (task, project), predecessor, why).await);
+        }
+        // An owner settled the never-started predecessor: its export stands.
+        Err(Unsaved::OwnerSettled) => {
+            release_hold(state, task).await;
+            return Ok(None);
+        }
     };
     let operation = candidate_operation(predecessor);
     let request = saved
@@ -65,7 +75,8 @@ pub async fn successor_base(
             return Err(hold(state, (task, project), predecessor, why).await);
         }
     };
-    let note = handoff_note(state, &saved.record, predecessor, row).await;
+    nonstart::record_inherited(state, (task, predecessor), &saved, operation).await?;
+    let note = handoff_note(state, &saved, predecessor, row).await;
     let mut conn = state.store.pool.acquire().await.map_err(internal)?;
     aq_machine_control::set_handoff_candidate(
         &mut conn,
@@ -181,13 +192,23 @@ fn warn_missing_delivery(predecessor: Uuid) {
 struct SavedSource {
     record: RecordedResult,
     source: Uuid,
+    /// The earlier attempt whose result a never-started predecessor's
+    /// successor inherits; `None` for the predecessor's own result.
+    inherited_from: Option<Uuid>,
+}
+
+enum Unsaved {
+    /// Held with a reason, in the project when known.
+    Held(NotReady, Option<Uuid>),
+    /// An owner retry settled a never-started predecessor with nothing to inherit.
+    OwnerSettled,
 }
 
 async fn saved_source(
     state: &AppState,
     task: Uuid,
     predecessor: Uuid,
-) -> Result<Result<SavedSource, (NotReady, Option<Uuid>)>, AppError> {
+) -> Result<Result<SavedSource, Unsaved>, AppError> {
     let pool = &state.store.pool;
     let report: Option<Uuid> =
         sqlx::query_scalar("SELECT report_id FROM profiled_result_heads WHERE attempt_id=$1")
@@ -196,14 +217,26 @@ async fn saved_source(
             .await
             .map_err(internal)?;
     let Some(report) = report else {
-        let why = NotReady::new(
-            "predecessor_result_missing",
-            "aq-worker",
-            format!(
-                "The predecessor's worker records its result with the saved checkpoint. {START_OVER}"
+        use nonstart::Nonstart;
+        let why = match nonstart::resolve(state, task, predecessor).await? {
+            Nonstart::Inherit(saved) => return Ok(Ok(*saved)),
+            Nonstart::Settled => return Ok(Err(Unsaved::OwnerSettled)),
+            Nonstart::NothingEarlier => NotReady::new(
+                nonstart::NOT_STARTED,
+                "project owner",
+                format!(
+                    "Attempt {predecessor} never started and no earlier attempt of this task retained a result. Run task.retry on this task: AQ records that settlement and starts the successor from that attempt's retained source, which it never changed."
+                ),
             ),
-        );
-        return Ok(Err((why, None)));
+            Nonstart::Started => NotReady::new(
+                "predecessor_result_missing",
+                "aq-worker",
+                format!(
+                    "The predecessor's worker records its result with the saved checkpoint. {START_OVER}"
+                ),
+            ),
+        };
+        return Ok(Err(Unsaved::Held(why, None)));
     };
     let mut tx = pool.begin().await.map_err(internal)?;
     let record = super::results::load_locked(state, &mut tx, report).await?;
@@ -221,7 +254,7 @@ async fn saved_source(
             ),
         );
         // Not that task's project: the predecessor's offer names the task's.
-        return Ok(Err((why, None)));
+        return Ok(Err(Unsaved::Held(why, None)));
     }
     let Some(source) = source else {
         let why = NotReady::new(
@@ -231,12 +264,32 @@ async fn saved_source(
                 "The worker uploads the saved checkpoint and AQ confirms its central retention. {START_OVER}"
             ),
         );
-        return Ok(Err((why, project)));
+        return Ok(Err(Unsaved::Held(why, project)));
     };
-    Ok(Ok(SavedSource { record, source }))
+    Ok(Ok(SavedSource {
+        record,
+        source,
+        inherited_from: None,
+    }))
 }
 
 impl SavedSource {
+    fn commit_message(&self, task: Uuid, predecessor: Uuid) -> String {
+        let note = self.record.report.conclusion.as_str();
+        let message = aq_machine_control::handoff_commit_message(task, predecessor, note);
+        match self.inherited_from {
+            None => message,
+            Some(attempt) => message.replacen(
+                "\n\n",
+                &format!(
+                    "\n\nAttempt {predecessor} never started; this inherits result {} of attempt {attempt}.\n\n",
+                    self.record.report.report_id
+                ),
+                1,
+            ),
+        }
+    }
+
     async fn candidate_request(
         &self,
         delivery: &DeliveryService,
@@ -261,11 +314,7 @@ impl SavedSource {
                 CommitMetadata {
                     name: "AQ".into(),
                     email: "aq@aq.invalid".into(),
-                    message: aq_machine_control::handoff_commit_message(
-                        task,
-                        predecessor,
-                        self.record.report.conclusion.as_str(),
-                    ),
+                    message: self.commit_message(task, predecessor),
                 },
             ),
         };
@@ -338,10 +387,11 @@ async fn ready_candidate(
 
 async fn handoff_note(
     state: &AppState,
-    record: &RecordedResult,
+    saved: &SavedSource,
     predecessor: Uuid,
     row: HandoffRow,
 ) -> Option<Uuid> {
+    let record = &saved.record;
     // The conclusion is the worker's text, so the predecessor agent authors it.
     use aq_session_protocol::SessionIdentity::Remote;
     let (None, Remote { session_id, .. }) = (row.note_comment_id, &record.report.binding.session)
@@ -349,18 +399,26 @@ async fn handoff_note(
         return row.note_comment_id;
     };
     let id = aq_machine_control::handoff_note_operation(predecessor);
-    let body = aq_machine_control::handoff_note(
+    let mut body = aq_machine_control::handoff_note(
         predecessor,
         row.reason,
         record.report.conclusion.as_str(),
     );
+    // The inherited result's own attempt authors the worker text it quotes.
+    let author_attempt = saved.inherited_from.unwrap_or(predecessor);
+    if let Some(attempt) = saved.inherited_from {
+        body = format!(
+            "Attempt {predecessor} never started; its successor inherits result {} of attempt {attempt}. {body}",
+            record.report.report_id
+        );
+    }
     let thread = Thread {
         project_id: record.spec.source.project_id,
         task_id: record.spec.task.task_id,
     };
     let author = Author::Agent {
         session_id: *session_id,
-        attempt_id: predecessor,
+        attempt_id: author_attempt,
     };
     let pool = &state.store.pool;
     match aq_task_comments::add(pool, id, thread, &author, &body, (state.clock)()).await {

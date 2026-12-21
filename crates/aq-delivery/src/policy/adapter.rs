@@ -367,6 +367,25 @@ pub trait GitHubAdapter: Send + Sync {
         title: &str,
         body: &str,
     ) -> GitHubResult<PullRequest>;
+    /// Read any open PR for this branch, including one targeting another base.
+    async fn branch_open_pull_request(
+        &self,
+        _repo: &GitHubRepository,
+        _head: &str,
+    ) -> GitHubResult<Option<PullRequest>> {
+        Err(GitHubApiError::Unconfigured)
+    }
+    /// Recover a fresh opening by its operation marker, even if it has since
+    /// closed. Historical PRs belonging to other operations are never reused.
+    async fn open_fresh_or_find(
+        &self,
+        _operation: uuid::Uuid,
+        _repo: &GitHubRepository,
+        _branches: (&str, &str),
+        _text: (&str, &str),
+    ) -> GitHubResult<PullRequest> {
+        Err(GitHubApiError::Unconfigured)
+    }
     /// [`Self::open_or_find`], skipping the pull requests `retired` names:
     /// finished pull requests of earlier results of the same task branch
     /// (task 5e6ef613). A new result of the branch gets a new pull request.

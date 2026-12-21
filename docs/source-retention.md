@@ -103,10 +103,14 @@ max_age = 2592000 # seconds (30 days)
 
 The two byte limits are not file keys (a file that still has them does not
 load). They are the owner's Settings value `source-retention-limits`,
-`{"limits": {"max_staging_bytes": ..., "max_bundle_bytes": ...}, "revision"}`
-at `/api/settings/source-retention-limits`. The defaults are 64 GiB of staging
-and 1 GiB per bundle. Every reservation and upload reads the saved value, so a
-change applies to the next one without a restart. The owner and a supervisor
+`{"limits": {"max_staging_bytes": ..., "max_bundle_bytes": ...,
+"gc_socket_deadline_ms": ...}, "revision"}` at
+`/api/settings/source-retention-limits`. The defaults are 64 GiB of staging,
+1 GiB per bundle and a 5000 ms GC socket deadline (1000 to 300000 ms, the
+range of `git_deadline_ms`; a value saved before the field existed reads as
+5000). Every reservation and upload reads the saved value, and every GC sweep
+tick reads the deadline, so a change applies to the next one without a
+restart. The owner and a supervisor
 with the `settings` scope can save it (`PUT` with `expected_revision` and
 `operation_id`, as for the other limits).
 
@@ -328,9 +332,11 @@ refs, reason and operation UUID in `source_retention_releases`. Retries preserve
 that request after socket uncertainty. Only a matching confirmed release records
 `released_at` and the response.
 
-The inspection gives aq-git 5 s. The release gives aq-git 10 s, which is aq-git
-0.2.0's whole budget for `retention.release` (it caps longer requests). The
-sweep waits 5 s beyond either budget for aq-git's own answer. Releasing a
+The inspection gives aq-git the GC socket deadline (`gc_socket_deadline_ms`,
+5 s by default). The release gives aq-git 10 s, which is aq-git 0.2.0's whole
+budget for `retention.release` (it caps longer requests). The sweep waits the
+GC socket deadline beyond either budget for aq-git's own answer, so 10 s for an
+inspection and 15 s for a release by default. Releasing a
 transfer handle reads every record of aq-git's operation journal, so its cost
 grows with that journal, not with bundle size: about 1.6 s for 50,000 records
 and 6.4 s for 200,000 with aq-git 0.2.0 on a local disk. When a release
@@ -358,11 +364,18 @@ Every sweep tick gets a sweep UUID. The sweep logs on the target
 aq-git call (`retention.inspect`, `retention.release`) and one `checkpoint`
 event for each checkpoint it acts on. A failed task still logs
 `source retention GC deferred` with the same `sweep` and the task's `elapsed_ms`.
+That line also names the aq-git call that stopped the task: `operation`
+(`retention.inspect` or `retention.release`), `handle` (the retention handle
+UUID), `stage`, `cause` (the call's `outcome`, or `repository_held`),
+`call_elapsed_ms`, and `configured_deadline_ms` (the Setting in force).
+`retryable=true` with `error=Maintenance(..)` marks a transient deferral (a
+deadline or a held repository). The next tick retries every deferred task. A
+deadline is never reported as `Internal`. These fields are `-` when the task failed outside an aq-git call.
 Successful events are `INFO`; timeouts, failures and deferrals are `WARN`.
 The fields are UUIDs, fixed names, whole milliseconds and a reply byte count.
 Payloads, refs, object IDs, error text, credentials and paths are never logged.
 
-Join events on `sweep`, `task` and `transfer`. `operation_id` is the release
+Join events on `sweep`, `task`, `transfer` and `handle`. `operation_id` is the release
 operation UUID stored in `source_retention_releases`. `request_id` is the
 aq-git wire request ID, so aq-git logs that record it can be joined too. All
 `*_ms` values count from the start of that call or checkpoint. `-` means the
@@ -375,8 +388,9 @@ For `git_call`:
   aq-git) and `confirm` (checking the reply). The marks are `connected_ms`,
   `dispatched_ms`, `first_byte_ms` and `replied_ms`. `elapsed_ms` is the whole
   call, `deadline_ms` how long the server waits for the reply (the budget
-  plus 5000 ms) and `git_deadline_ms` the budget the request gave aq-git
-  (5000 ms for an inspection, 10000 ms for a release).
+  plus the GC socket deadline), `git_deadline_ms` the budget the request gave
+  aq-git (the GC socket deadline for an inspection, 10000 ms for a release)
+  and `configured_deadline_ms` the GC socket deadline Setting in force.
 - `reply` shows whether aq-git answered: `none` (no byte arrived), `partial`
   (bytes but no complete frame) or `complete`.
 - `outcome` is `confirmed`, `busy` (bulk capacity was full, so no call was
@@ -397,9 +411,15 @@ sweep recorded it and it is replayed unchanged, so there is no inspection). The
 marks are `inspected_ms`, `intent_recorded_ms`, `intent_confirmed_ms`,
 `authority_checked_ms`, `release_replied_ms` and `recorded_ms`. `step` names the
 step in flight when a `disposition=deferred` checkpoint stopped: `inspect`,
-`intent`, `intent_confirm`, `authority`, `release` or `record`. Released and
+`intent`, `intent_confirm`, `authority`, `release` or `record`, or `held`.
+aq-git serializes one repository's operations, so a maintenance hold there
+makes each call for that repository wait out the deadline. After one call
+for a repository times out, the tick defers that repository's later
+candidates without calling aq-git (`step=held`, `cause=repository_held`).
+Other repositories continue, and the next tick tries the held repository
+again. Released and
 protected checkpoints show `done`. The largest gap between consecutive marks,
 or between the last mark and `elapsed_ms`, shows which step used the time.
 
 This evidence records timings only. It does not identify a cause, and it does
-not change the budgets, authority checks, retries or the release records.
+not change the authority checks, retries or the release records.

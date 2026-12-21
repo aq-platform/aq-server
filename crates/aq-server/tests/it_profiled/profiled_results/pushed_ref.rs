@@ -249,6 +249,72 @@ async fn a_report_is_recorded_only_when_its_task_ref_is_at_the_reported_head() {
     check_closed_grant(&pool, report.binding.attempt_id, auth.id()).await;
 }
 
+/// Live 2026-12-20: a recovered worker reported an attempt whose task had
+/// meanwhile completed through another attempt, so the task ref had moved past
+/// its head. The 409 held the worker's slot for good. An attempt that no longer
+/// holds its task gets a settled receipt that records, checks and delivers
+/// nothing; one that still holds it keeps the 409.
+#[tokio::test]
+async fn a_stale_attempt_with_a_moved_task_ref_is_answered_as_settled() {
+    let (mut f, _, mut report) = prepare(true, true).await;
+    let auth = context(&f).await;
+    let pool = f.db.pool().await;
+    let served = task_ref(&mut f, &mut report).await;
+    let moved = "5".repeat(40);
+    *served.at.lock().unwrap() = Some(moved.clone());
+    let named = Pushed::At(PushedRef {
+        reference: served.task_ref.clone(),
+        head: "4".repeat(40),
+    });
+    let refused = results::record_pushed(&f.state, &auth, &report, &headers(&named)).await;
+    assert_eq!(refused.map_err(|e| e.status().as_u16()).err(), Some(409));
+    assert_eq!(*served.calls.lock().unwrap(), 1);
+
+    // Synthetic: the release guard wants an owner-verified release record.
+    let hold = async |holds: bool| {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL session_replication_role=replica")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE execution_attempts SET holds_task=$2 WHERE attempt_id=$1")
+            .bind(report.binding.attempt_id)
+            .bind(holds)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    };
+    hold(false).await;
+    let settled = results::record_pushed(&f.state, &auth, &report, &headers(&named))
+        .await
+        .unwrap();
+    settled.validate_for(&report).unwrap();
+    assert_eq!(*served.calls.lock().unwrap(), 1, "the head is not checked");
+    assert_eq!(*served.at.lock().unwrap(), Some(moved));
+    assert_eq!(record_count(&pool, report.report_id).await, 0);
+    let kept: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM delivery_pushed_results WHERE attempt_id=$1)
+               +(SELECT count(*) FROM delivery_result_facts WHERE report_id=$2)",
+    )
+    .bind(report.binding.attempt_id)
+    .bind(report.report_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(kept, 0, "nothing is retained or delivered");
+
+    // The settled receipt carries the owner pins a recorded one would, which
+    // the worker requires before it archives the attempt.
+    hold(true).await;
+    *served.at.lock().unwrap() = Some("4".repeat(40));
+    let recorded = results::record_pushed(&f.state, &auth, &report, &headers(&named))
+        .await
+        .unwrap();
+    assert_eq!(settled.expected_outcome, recorded.expected_outcome);
+    assert_eq!(settled.stopped_receipt, recorded.stopped_receipt);
+}
+
 #[tokio::test]
 async fn a_no_changes_report_does_not_record_the_prepared_checkout_as_its_head() {
     use aq_admission::Label;
@@ -773,3 +839,6 @@ mod lapsed;
 
 #[path = "pushed_ref/returned.rs"]
 mod returned;
+
+#[path = "pushed_ref/stopped_result.rs"]
+mod stopped_result;

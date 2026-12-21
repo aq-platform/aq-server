@@ -695,6 +695,22 @@ pub async fn push_given_up(
     end_push_owed(tx, at, now, "a retry re-runs it from its last pushed head").await
 }
 
+/// Ends `task`'s [`SOURCE_PUSH_OWED`] hold, in the caller's transaction: the worker stopped
+/// the attempt, so no push is awaited, and the server settled its source custody from aq-git.
+pub async fn push_settled(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    at: (Uuid, Uuid),
+    now: DateTime<Utc>,
+) -> Result<bool, Error> {
+    end_push_owed(
+        tx,
+        at,
+        now,
+        "AQ settled the stopped attempt's source custody from aq-git",
+    )
+    .await
+}
+
 async fn end_push_owed(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     (project, task): (Uuid, Uuid),

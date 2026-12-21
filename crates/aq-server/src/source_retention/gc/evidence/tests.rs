@@ -14,6 +14,7 @@ fn correlation() -> Correlation {
         sweep: Uuid::new_v4(),
         task: Uuid::new_v4(),
         transfer: Some(Uuid::new_v4()),
+        handle: Some(Uuid::new_v4()),
     }
 }
 
@@ -133,8 +134,8 @@ async fn silent_peer_times_out_waiting_for_a_reply_that_never_arrived() {
         .await
         .unwrap_err();
     assert!(
-        matches!(error, AppError::Internal),
-        "timeout error is unchanged"
+        matches!(&error, AppError::Maintenance(m) if m == "source retention aq-git deadline elapsed"),
+        "a timeout is a typed retryable deferral, not Internal: {error:?}"
     );
     assert_eq!(call.outcome, Some(Outcome::TimedOut));
     assert_eq!(call.stage, Stage::Reply);
@@ -250,7 +251,7 @@ async fn slow_release_of_a_saved_intent_completes_within_the_release_budget() {
     identity["deadline_ms"] = saved["deadline_ms"].clone();
     assert_eq!(identity, saved, "only the budget changes on replay");
     assert_eq!(request["deadline_ms"], 10_000);
-    let wait = reply_wait(&request);
+    let wait = reply_wait(&request, DEADLINE);
     assert_eq!(wait, Duration::from_secs(15));
 
     let slow = Duration::from_millis(6_000);
@@ -262,11 +263,12 @@ async fn slow_release_of_a_saved_intent_completes_within_the_release_budget() {
     assert_eq!(call.replied, ms(6_000));
     assert_eq!(call.git_deadline, ms(10_000));
 
-    // The former wait on the same slow peer: the opaque 5.0 s timeout.
+    // The former wait on the same slow peer: the 5.0 s timeout, now a typed
+    // retryable deferral instead of the opaque `Internal`.
     let stream = serve(Peer::Reply(slow, confirmed(&saved)));
     let mut old = GitCall::new(correlation(), &saved, DEADLINE);
     let error = old.call(connected(stream, Duration::ZERO), &saved).await;
-    assert!(matches!(error.unwrap_err(), AppError::Internal));
+    assert!(matches!(error.unwrap_err(), AppError::Maintenance(_)));
     assert_eq!(old.outcome, Some(Outcome::TimedOut));
     assert_eq!(old.elapsed, DEADLINE);
 }
@@ -282,7 +284,7 @@ async fn aq_git_overrun_answer_is_read_after_its_budget_and_is_not_a_release() {
         Duration::from_millis(11_400),
         deadline_exceeded(&request),
     ));
-    let mut call = GitCall::new(correlation(), &request, reply_wait(&request));
+    let mut call = GitCall::new(correlation(), &request, reply_wait(&request, DEADLINE));
     let error = call
         .call(connected(stream, Duration::ZERO), &request)
         .await
@@ -299,7 +301,7 @@ async fn aq_git_overrun_answer_is_read_after_its_budget_and_is_not_a_release() {
 
     // A peer that never answers is still bounded: budget plus grace.
     let stream = serve(Peer::Hold(Vec::new()));
-    let mut silent = GitCall::new(correlation(), &request, reply_wait(&request));
+    let mut silent = GitCall::new(correlation(), &request, reply_wait(&request, DEADLINE));
     assert!(
         silent
             .call(connected(stream, Duration::ZERO), &request)
@@ -315,13 +317,31 @@ fn reply_waits_are_bounded_by_the_release_budget() {
     let mut inspect = release();
     inspect["operation"] = json!("retention.inspect");
     inspect["deadline_ms"] = json!(5000);
-    assert_eq!(reply_wait(&inspect), Duration::from_secs(10));
+    assert_eq!(reply_wait(&inspect, DEADLINE), Duration::from_secs(10));
     inspect["deadline_ms"] = json!(u64::MAX);
-    assert_eq!(reply_wait(&inspect), Duration::from_secs(15));
+    assert_eq!(reply_wait(&inspect, DEADLINE), Duration::from_secs(15));
     inspect["deadline_ms"] = json!("5000");
-    assert_eq!(reply_wait(&inspect), Duration::from_secs(10));
+    assert_eq!(reply_wait(&inspect, DEADLINE), Duration::from_secs(10));
     inspect.as_object_mut().unwrap().remove("deadline_ms");
-    assert_eq!(reply_wait(&inspect), Duration::from_secs(10));
+    assert_eq!(reply_wait(&inspect, DEADLINE), Duration::from_secs(10));
+}
+
+/// The GC socket deadline Setting is the inspection budget and the grace past
+/// any budget; the release keeps aq-git's whole release budget.
+#[test]
+fn reply_waits_follow_the_configured_gc_socket_deadline() {
+    let second = Duration::from_secs(1);
+    let mut inspect = release();
+    inspect["operation"] = json!("retention.inspect");
+    inspect["deadline_ms"] = json!(1000);
+    assert_eq!(reply_wait(&inspect, second), Duration::from_secs(2));
+    let release = with_release_deadline(&release());
+    assert_eq!(reply_wait(&release, second), Duration::from_secs(11));
+    // A deadline above the release budget still bounds an inspection by itself.
+    let long = Duration::from_secs(30);
+    inspect["deadline_ms"] = json!(30_000);
+    assert_eq!(reply_wait(&inspect, long), Duration::from_secs(60));
+    assert_eq!(reply_wait(&release, long), Duration::from_secs(40));
 }
 
 #[derive(Clone, Default)]
@@ -364,6 +384,7 @@ async fn evidence_events_are_correlated_and_carry_no_payload_paths_or_credential
     let _guard = tracing::subscriber::set_default(subscriber);
 
     let mut call = GitCall::new(correlation, &request, DEADLINE);
+    call.configured_deadline = Some(DEADLINE);
     let stream = serve(Peer::Hold(
         format!("{{\"secret\":\"{secret}\"").into_bytes(),
     ));
@@ -399,6 +420,8 @@ async fn evidence_events_are_correlated_and_carry_no_payload_paths_or_credential
         ] {
             assert!(line.contains(&id), "{id} missing from {line}");
         }
+        let handle = format!("handle={}", correlation.handle.unwrap());
+        assert!(line.contains(&handle), "{handle} missing from {line}");
     }
     for field in [
         "event=\"git_call\"",
@@ -406,7 +429,7 @@ async fn evidence_events_are_correlated_and_carry_no_payload_paths_or_credential
         "stage=\"reply\"",
         "outcome=\"timed_out\"",
         "reply=\"partial\"",
-        "connected_ms=1 dispatched_ms=1 first_byte_ms=1 replied_ms=- elapsed_ms=5000 deadline_ms=5000 git_deadline_ms=5000",
+        "connected_ms=1 dispatched_ms=1 first_byte_ms=1 replied_ms=- elapsed_ms=5000 deadline_ms=5000 git_deadline_ms=5000 configured_deadline_ms=5000",
     ] {
         assert!(
             lines[0].contains(field),

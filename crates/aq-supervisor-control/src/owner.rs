@@ -45,6 +45,7 @@ pub async fn fence(
 mod activity;
 mod attempts;
 mod questions;
+mod results;
 mod sessions;
 
 pub const PREFIX: &str = "/v1/supervisor/owner";
@@ -123,6 +124,9 @@ async fn project_body(
     if questions::authorize(pool, project, method, uri, json.as_ref()).await? {
         return Ok(body);
     }
+    if results::authorize(pool, project, method, uri.path(), json.as_ref()).await? {
+        return Ok(body);
+    }
     if attempts::authorize(pool, project, method, uri.path()).await?
         || attempts::authorize_routes(pool, project, method, uri.path()).await?
         || activity::authorize(pool, project, method, uri.path()).await?
@@ -192,7 +196,7 @@ fn project_result_delivery(method: &Method, path: &str) -> bool {
             "revisions",
             _,
             "publication",
-            "reconcile" | "redispatch",
+            "reconcile" | "redispatch" | "open-pull-request",
         ] => method == Method::POST,
         [
             "",
@@ -629,6 +633,7 @@ mod tests {
             "publication",
             "publication/reconcile",
             "publication/redispatch",
+            "publication/open-pull-request",
             "integration/check",
             "delivery/ancestry",
             "delivery/merged",

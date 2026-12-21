@@ -15,6 +15,7 @@ use aq_host_control::{
     ErrorCode, Kind, Request, ancestry,
     guard::{self, Facts, Limits},
     protocol::{REQUEST_SCHEMA, valid_commit},
+    rollout::RolloutFailure,
     settle::{self, State},
     spool::Spool,
 };
@@ -65,7 +66,7 @@ pub fn routes() -> Router<AppState> {
         )
 }
 
-const COLUMNS: &str = "operation_id,kind,commit_sha,previous_commit,reason,requested_by,requested_via,requested_at_ms,deadline_ms,boot_id,state,error_code,detail,finished_at_ms,settled_boot_id,progress";
+const COLUMNS: &str = "operation_id,kind,commit_sha,previous_commit,reason,requested_by,requested_via,requested_at_ms,deadline_ms,boot_id,state,error_code,detail,finished_at_ms,settled_boot_id,progress,rollout";
 
 fn view(row: &PgRow) -> Value {
     json!({
@@ -85,11 +86,14 @@ fn view(row: &PgRow) -> Value {
         "finished_at_ms": row.get::<Option<i64>, _>("finished_at_ms"),
         "settled_boot_id": row.get::<Option<Uuid>, _>("settled_boot_id"),
         "progress": row.get::<Value, _>("progress"),
+        "rollout": row.get::<Option<Value>, _>("rollout"),
     })
 }
 
 /// An operation as `/api/status` shows it to a viewer and `server.deployment`
-/// to an agent: no reason, requester or detail.
+/// to an agent: no reason, requester or detail. A failed supervisor rollout's
+/// probe (and scope and canary) is kept, so it says why a deploy rolled back;
+/// the rollout log tail is the owner's only.
 fn brief(full: &Value) -> Value {
     let keep = [
         "operation_id",
@@ -102,11 +106,16 @@ fn brief(full: &Value) -> Value {
         "finished_at_ms",
         "progress",
     ];
-    Value::Object(
-        keep.iter()
-            .map(|k| ((*k).to_string(), full[*k].clone()))
-            .collect(),
-    )
+    let mut brief: serde_json::Map<String, Value> = keep
+        .iter()
+        .map(|k| ((*k).to_string(), full[*k].clone()))
+        .collect();
+    let mut rollout = full["rollout"].clone();
+    if let Some(r) = rollout.as_object_mut() {
+        r.remove("log_tail");
+    }
+    brief.insert("rollout".into(), rollout);
+    Value::Object(brief)
 }
 
 enum Failure {
@@ -415,6 +424,7 @@ async fn submit(state: &AppState, call: Call) -> Result<(StatusCode, Json<Value>
                 state: State::Failed,
                 error: Some(ErrorCode::HostUnavailable),
                 detail: message.clone(),
+                rollout: None,
             },
             now_ms,
             boot().id,
@@ -447,13 +457,15 @@ async fn end(
     now_ms: i64,
     boot_id: Uuid,
 ) -> Result<bool, sqlx::Error> {
-    let done = sqlx::query("UPDATE server_operations SET state=$2,error_code=$3,detail=$4,finished_at_ms=$5,settled_boot_id=$6 WHERE operation_id=$1 AND state='requested'")
+    let rollout = outcome.rollout.as_ref().map(|r| json!(r));
+    let done = sqlx::query("UPDATE server_operations SET state=$2,error_code=$3,detail=$4,finished_at_ms=$5,settled_boot_id=$6,rollout=$7 WHERE operation_id=$1 AND state='requested'")
         .bind(operation)
         .bind(outcome.state.as_str())
         .bind(outcome.error.map(ErrorCode::as_str))
         .bind(aq_host_control::protocol::bounded(&outcome.detail))
         .bind(now_ms)
         .bind(boot_id)
+        .bind(rollout)
         .execute(pool)
         .await?;
     Ok(done.rows_affected() == 1)
@@ -514,6 +526,64 @@ pub async fn settle_open(state: &AppState, boot: &Boot) -> Result<Option<Uuid>, 
     notify(state, pool, operation).await;
     Ok(Some(operation))
 }
+
+/// Corrects the newest deploy when the commit it reports as not deployed is the
+/// one this boot runs, and this boot started after the deploy was requested.
+/// The host's receipt says what its own steps did. Another path on the host can
+/// still start the commit, for example a deploy timer that follows `:main`
+/// (docs/operations/automated-deploy.md). When it does, the record follows what
+/// runs: the operation becomes `succeeded`, this boot becomes its
+/// `settled_boot_id`, and the detail keeps what the host reported. Returns the
+/// corrected operation's id. `revision` is this build's source revision.
+pub async fn reconcile_live(
+    state: &AppState,
+    boot: &Boot,
+    revision: &str,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    if !valid_commit(revision) {
+        return Ok(None);
+    }
+    let pool = &state.store.pool;
+    let row = sqlx::query("SELECT operation_id,commit_sha,requested_at_ms,state,error_code,detail FROM server_operations WHERE kind='deploy' AND state<>'refused' ORDER BY requested_at_ms DESC, operation_id LIMIT 1")
+        .fetch_optional(pool)
+        .await?;
+    let Some(row) = row else { return Ok(None) };
+    let reported: String = row.get("state");
+    let commit: Option<String> = row.get("commit_sha");
+    let mismatched = matches!(
+        State::parse(&reported),
+        Some(State::Failed | State::RolledBack | State::TimedOut)
+    );
+    if !mismatched
+        || commit.as_deref() != Some(revision)
+        || row.get::<i64, _>("requested_at_ms") >= boot.at_ms
+    {
+        return Ok(None);
+    }
+    let operation: Uuid = row.get("operation_id");
+    let error = row
+        .get::<Option<String>, _>("error_code")
+        .unwrap_or_default();
+    let detail = format!(
+        "{revision} booted live as boot {} although the host reported {reported} ({error}): {}",
+        boot.id,
+        row.get::<String, _>("detail"),
+    );
+    let done = sqlx::query("UPDATE server_operations SET state='succeeded',error_code=NULL,detail=$3,settled_boot_id=$4,rollout=NULL WHERE operation_id=$1 AND state=$2")
+        .bind(operation)
+        .bind(&reported)
+        .bind(aq_host_control::protocol::bounded(&detail))
+        .bind(boot.id)
+        .execute(pool)
+        .await?;
+    if done.rows_affected() != 1 {
+        return Ok(None);
+    }
+    tracing::warn!(%operation, reported, error, boot = %boot.id, "the deploy's commit runs although the host reported otherwise; recorded as succeeded");
+    notify(state, pool, operation).await;
+    Ok(Some(operation))
+}
+
 /// Copies the host's phases to the open operation.
 async fn record_progress(pool: &PgPool, spool: &Spool, operation: Uuid) -> Result<(), sqlx::Error> {
     let phases = match spool.progress(operation) {
@@ -560,18 +630,42 @@ async fn notify(state: &AppState, pool: &PgPool, operation: Uuid) {
         ),
         other => format!("{} ({})", other.replace('_', " "), text("error")),
     };
-    let body = format!(
+    let mut body = format!(
         "Tell the owner in the owner chat: {subject} {how}. Operation {operation}, asked by {} for: {}. {}",
         text("requested_via"),
         text("reason"),
         text("detail"),
     );
+    body.push_str(&rollout_notice(&v["rollout"]));
     let at = (state.clock)().timestamp_millis().max(1) as u64;
     if let Err(error) =
         crate::agent_access::supervisor_conversation::system_message(pool, None, &body, at).await
     {
         tracing::error!(%operation, "cannot notify the owner of a server operation: {error:?}");
     }
+}
+
+/// The notice's account of a failed supervisor rollout: the failing probe
+/// (or that none was identified) and the redacted rollout log tail.
+fn rollout_notice(rollout: &Value) -> String {
+    let Ok(rollout) = serde_json::from_value::<RolloutFailure>(rollout.clone()) else {
+        return String::new();
+    };
+    let cause = rollout.cause().map_or_else(
+        || {
+            "The supervisor rollout failed; no failing prove_delivery probe was identified."
+                .to_string()
+        },
+        |cause| format!("Cause: {cause}."),
+    );
+    let tail = match rollout.log_tail.is_empty() {
+        true => String::new(),
+        false => format!(
+            "\nSupervisor rollout log (last lines, redacted):\n{}",
+            rollout.log_tail
+        ),
+    };
+    format!("\n{cause}{tail}")
 }
 
 /// `/api/status`'s `control` member: this boot, the deployed commit, the
@@ -626,6 +720,10 @@ pub async fn run(state: AppState, mut stop: tokio::sync::watch::Receiver<bool>) 
         }
         if let Err(error) = settle_open(&state, boot()).await {
             tracing::warn!(%error, "cannot settle a server operation");
+        }
+        let revision = version_info().source_revision;
+        if let Err(error) = reconcile_live(&state, boot(), &revision).await {
+            tracing::warn!(%error, "cannot reconcile the last deploy with this boot");
         }
         if state
             .config
