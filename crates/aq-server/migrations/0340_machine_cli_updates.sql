@@ -11,4 +11,4 @@ CREATE TABLE machine_cli_updates (
     completed_at_ms BIGINT
 );
 CREATE INDEX machine_cli_updates_latest ON machine_cli_updates(machine_key, cli, request_seq DESC);
-UPDATE meta SET value='339' WHERE key='state_format_version';
+UPDATE meta SET value='340' WHERE key='state_format_version';

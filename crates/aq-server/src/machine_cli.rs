@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 #[cfg(feature = "test-support")]
-const MACHINE_CLI_FORMAT: u32 = 339;
+const MACHINE_CLI_FORMAT: u32 = 340;
 
 // Historical-store fixtures must keep their original control/read behavior.
 async fn available(conn: &mut PgConnection) -> Result<bool, AppError> {
