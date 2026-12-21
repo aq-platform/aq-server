@@ -15,6 +15,7 @@ import json
 import os
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 import subprocess
 import sys
 import tempfile
@@ -560,6 +561,60 @@ class ImageBackendTest(unittest.TestCase):
         configure = inspect.getsource(stack.ImageBackend.configure_execution)
         self.assertLess(configure.index('self.profiled("configure")'), configure.index("template_state_dir("))
         self.assertLess(configure.index("template_state_dir("), configure.index('self.profiled("apply")'))
+
+    def generated_native(self):
+        """native.json and inventory.json as profiled.py configure writes them (fixture inputs)."""
+        spec = importlib.util.spec_from_file_location("profiled_for_test", ROOT / "scripts/profiled.py")
+        profiled = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(profiled)
+        profiled.NODE = self.root / "node"
+
+        def artifact(name):
+            return {"id": name, "version": "1", "digest": profiled.sha(name)}
+        program = {"path": "/x", "artifact": artifact("program")}
+        node = SimpleNamespace(host=program, tmux=program, scope="fixture scope", template={"digest": "sha256:" + "c" * 64},
+                               worker={"docker_local": {"socket": "/run/s.sock", "templates": []}})
+        definition = SimpleNamespace(
+            runtime=artifact("aq.runtime"), qualification=artifact("aq.runtime-qualification"),
+            renderer=artifact("renderer"), adapter=artifact("adapter"), environment=artifact("environment"),
+            harness=artifact("harness"), composite={"schema_version": 1})
+        refresh = profiled.define_refresh(profiled.Builder(), node, definition)
+        files = profiled.node_config_files(node, definition, refresh, "d" * 64)
+        for name, text in files.items():
+            profiled.private_write(profiled.NODE / "config" / name, text)
+        return profiled.NODE / "config/native.json"
+
+    def test_presence_qualification_is_one_the_worker_accepts(self):
+        # The pinned aq-worker loads this qualification before each slot registers. profiled.py
+        # named it without the namespace suffix, so both slots faulted ("presence qualification
+        # identity"), never registered, and the server refused their telemetry with 403 (run 50694307060).
+        native = self.generated_native()
+        identifier = stack.presence_qualification(native)
+        self.assertTrue(identifier.startswith("aq.scoped-material-presence-qualification/"))
+        self.assertGreater(len(identifier), len(stack.PRESENCE_PREFIX))
+        if "AQ_STACK_INVENTORY_ID" not in os.environ:
+            spec = importlib.util.spec_from_file_location("repin_for_test", ROOT / "scripts/repin-template.py")
+            repin = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(repin)
+            self.assertEqual(repin.INVENTORY, identifier, "repin-template.py selects the generated qualification")
+        document = json.loads(native.read_text())
+
+        def broken(change, message):
+            changed = json.loads(json.dumps(document))
+            change(changed)
+            native.write_text(json.dumps(changed))
+            with self.assertRaisesRegex(hs.ScenarioError, message):
+                stack.presence_qualification(native)
+            native.write_text(json.dumps(document))
+        for bare in ("aq.scoped-material-presence-qualification", stack.PRESENCE_PREFIX):
+            broken(lambda d, bare=bare: d["inventory_reference"].update(id=bare), "namespace")
+        broken(lambda d: d["inventory_reference"].update(digest="0" * 64), "differs from its pin")
+        broken(lambda d: d.update(inventory_evidence=d["inventory_adapter"]), "another adapter or evidence")
+        broken(lambda d: d["runtime"].update(runtime=d["inventory_adapter"]), "another runtime")
+        broken(lambda d: d.update(inventory_ttl_ms=60000), "age or TTL")
+        configure = inspect.getsource(stack.ImageBackend.configure_execution)
+        self.assertLess(configure.index('self.profiled("configure")'), configure.index("presence_qualification("))
+        self.assertLess(configure.index("presence_qualification("), configure.index('self.profiled("apply")'))
 
     def test_pickup_timeout_names_the_node_registration(self):
         backend = stack.ImageBackend()

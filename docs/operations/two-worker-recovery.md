@@ -64,8 +64,13 @@ It does the following:
    that the generated native template names (`node/state` in the stack), as
    `scripts/node-run.py` does. Every node registration validates the enrolled
    template, and that check requires the directory before the service points
-   each slot at its own state. It imports a disposable login generated at run
-   time and passed only on stdin, which the fixture never uses.
+   each slot at its own state. It then checks the scoped-presence
+   qualification that the template names, the same way the pinned aq-worker
+   does before each slot registers. The check covers the
+   `aq.scoped-material-presence-qualification/<name>` id, the pinned body, and
+   the adapter, evidence, runtime and TTL that body names. It imports a
+   disposable login generated at run time and passed only on stdin, which the
+   fixture never uses.
 7. Enrolls two service machines (`aq-worker service enroll`, one node each,
    distinct machine keys, configuration, state and runtime roots) and runs
    them as processes on the runner.
@@ -154,8 +159,21 @@ enrolled native template names the state directory `node/state` in the stack,
 which nothing had created, so every registration failed validation. The node
 never registered, so it was never offered the task, and the server refused its
 transport observations (403, no registered boot). Setup step 6 now creates the
-directory. The pickup timeout also reports whether the node registered. Earlier
-driver fixes still apply. The stop waits out the `shutdown_grace_ms` that
+directory. The pickup timeout also reports whether the node registered.
+
+The fourth run (50694307060, group on main 66811b8b) got past that point and
+timed out the same way. Worker slots 1 and 2 failed every attempt with
+`presence qualification identity`, and the server refused their transport
+observations (403, `identity=claimed`). `profiled.py` named the node's
+scoped-presence qualification `aq.scoped-material-presence-qualification`
+with no suffix. The deployment-name rename had dropped its original suffix.
+aq-worker (`QualifiedPresenceProfile::from_definition`) and aq-server
+(presence `Loaded::load`) accept only an id in that namespace with a suffix,
+so no slot registered. `profiled.py` now generates
+`aq.scoped-material-presence-qualification/claude-docker-local-result-local-v1`,
+and `repin-template.py` selects that id by default. Setup step 6 fails
+straight away, naming the problem, if the generated qualification would be
+refused. Earlier driver fixes still apply. The stop waits out the `shutdown_grace_ms` that
 enrollment always writes, plus the stop margin. A timed-out wait names the
 missing evidence in a public annotation.
 Read the hosted run's

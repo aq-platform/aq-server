@@ -19,6 +19,7 @@ service, and read-only SQL for evidence. Nothing here adds or uses a server
 fault hook, and no credential leaves the disposable stack: the Claude-shaped
 fixture ignores the disposable login material the server leases.
 """
+import hashlib
 import importlib.util
 import json
 import os
@@ -59,6 +60,9 @@ SETTLE_S = 600
 DEFAULT_GRACE_MS = 120000
 STOP_MARGIN_S = 30
 POLL_S = 3
+# aq_admission::scoped_presence QUALIFICATION_PREFIX and MAX_TTL_MS.
+PRESENCE_PREFIX = "aq.scoped-material-presence-qualification/"
+PRESENCE_MAX_TTL_MS = 30000
 SYNC_EVERY_S = 15
 
 
@@ -159,6 +163,36 @@ def template_state_dir(native, base):
     if state.resolve() != state:
         raise hs.ScenarioError(f"the native template's state directory {state} is not a canonical path")
     return state
+
+
+def presence_qualification(native):
+    """Check the scoped-presence qualification the generated native template names, as the pinned
+    aq-worker does before each slot registers (NativeConfig::presence_profile and
+    QualifiedPresenceProfile::from_definition) and aq-server does for each inventory (presence
+    Loaded::load). A slot that fails it never registers, so the server refuses its transport
+    observations (403, identity=claimed) and the task is never offered. CI run 50694307060 failed
+    this way: profiled.py named the qualification without the namespace suffix."""
+    native = json.loads(Path(native).read_text())
+    reference = native.get("inventory_reference") or {}
+    raw = Path(native["inventory_definition"]).read_bytes()
+    if len(raw) > 8192 or hashlib.sha256(raw).hexdigest() != reference.get("digest"):
+        raise hs.ScenarioError("the native template's presence qualification definition differs from its pin")
+    body = json.loads(raw)
+    identifier = str(reference.get("id", ""))
+    if not identifier.startswith(PRESENCE_PREFIX) or identifier == PRESENCE_PREFIX:
+        raise hs.ScenarioError(f"the native template's presence qualification {identifier!r} is not in the "
+                               f"{PRESENCE_PREFIX}<name> namespace the worker and server require")
+    if (body.get("adapter"), body.get("adapter_qualification")) != (native.get("inventory_adapter"),
+                                                                    native.get("inventory_evidence")):
+        raise hs.ScenarioError("the presence qualification names another adapter or evidence than the native template")
+    runtime = native.get("runtime") or {}
+    if (body.get("runtime"), body.get("runtime_qualification")) != (runtime.get("runtime"), runtime.get("qualification")):
+        raise hs.ScenarioError("the presence qualification names another runtime than the native template")
+    age, ttl, inventory_ttl = body.get("maximum_age_ms"), body.get("maximum_ttl_ms"), native.get("inventory_ttl_ms")
+    if not (body.get("schema_version") == 1 and all(isinstance(v, int) for v in (age, ttl, inventory_ttl))
+            and 1000 <= ttl <= age <= PRESENCE_MAX_TTL_MS and 1000 <= inventory_ttl <= ttl):
+        raise hs.ScenarioError("the presence qualification's version, age or TTL bounds are invalid")
+    return identifier
 
 
 def export_base(request_bytes):
@@ -455,6 +489,7 @@ class ImageBackend:
         self.profiled("source")
         self.profiled("configure")
         self.ids["template_state_dir"] = str(template_state_dir(config / "native.json", self.base))
+        self.ids["presence_qualification"] = presence_qualification(config / "native.json")
         os.environ.update(AQ_DEV_INTELLIGENCE_FILE=str(self.base / "intelligence.toml"),
                           AQ_DEV_REPLACE_OPERATOR_SECTION="1")
         self.prepared = self.dev.prepare()

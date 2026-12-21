@@ -59,6 +59,8 @@ CLI_VERSION = "2.1.318"
 PROVIDER = "anthropic"
 MODEL = "claude-sonnet-5-5"
 PROFILE = "claude-docker-local-result-local-v1"
+# aq_admission::scoped_presence::QUALIFICATION_PREFIX
+PRESENCE_QUALIFICATION_PREFIX = "aq.scoped-material-presence-qualification/"
 CONTEXT_BYTES = 65536
 MAX_OUTPUT_TOKENS = 32000
 EXECUTION_MS = 900000
@@ -436,7 +438,9 @@ def define_refresh(b, node, definition):
                 "inventory_semantics": "provisionable_only_and_scoped_presence_v1",
                 "observation_protocol": "grant_issuance_bounded_boottime_v1", "maximum_age_ms": 30000,
                 "maximum_ttl_ms": 30000}
-    presence_ref = b.add("aq.scoped-material-presence-qualification", presence)
+    # aq-worker (QualifiedPresenceProfile::from_definition) and aq-server (presence Loaded::load)
+    # accept only an id in the aq.scoped-material-presence-qualification/ namespace with a suffix.
+    presence_ref = b.add(PRESENCE_QUALIFICATION_PREFIX + PROFILE, presence)
     material = b.add("aq.server-material", {
         "schema_version": 1, "server_source": "aq", "adapter": "aq.server-material", "version": 1,
         "scope": "authenticated exact-attempt private material owner; owner Claude login for the desktop node only"})
