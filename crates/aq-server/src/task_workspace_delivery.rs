@@ -86,6 +86,48 @@ async fn load(
     db: &mut Transaction<'_, Postgres>,
     result: &RecordedResult,
 ) -> Result<Option<Plan>, AppError> {
+    load_plan(state, db, result, false).await
+}
+
+/// A supervisor may accept verification work with no source delta. A missing
+/// pushed head is allowed only for the explicit no-change report; inherited
+/// edits are still compared with the original lineage base.
+pub(crate) async fn no_change_evidence(
+    state: &AppState,
+    db: &mut Transaction<'_, Postgres>,
+    result: &RecordedResult,
+) -> Result<Option<serde_json::Value>, AppError> {
+    if !matches!(
+        result.report.outcome,
+        aq_admission::transport::ProcessOutcome::Success
+    ) || !aq_delivery::git_grant::reports_no_changes(&result.report)
+    {
+        return Ok(None);
+    }
+    if !result.report.source_receipt_ids.is_empty()
+        && !matches!(
+            crate::profiled_execution::settlement::retained_bundle_head(db, result).await?,
+            Some((_, false))
+        )
+    {
+        return Ok(None);
+    }
+    let Some(plan) = load_plan(state, db, result, true).await? else {
+        return Ok(None);
+    };
+    if !plan.complete() || plan.sources.values().any(|source| source.changed) {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::json!({"kind":"no_change_workspace",
+        "inputs_digest":plan.digest()?,"sources":plan.sources})))
+}
+
+async fn load_plan(
+    state: &AppState,
+    db: &mut Transaction<'_, Postgres>,
+    result: &RecordedResult,
+    no_change: bool,
+) -> Result<Option<Plan>, AppError> {
     if !available(state) {
         return Ok(None);
     }
@@ -185,7 +227,10 @@ async fn load(
      .fetch_optional(&mut **db).await.map_err(crate::error::db)?;
     match home_result {
         Some(row) if row.get::<bool, _>("enrolled") => {
-            if let Some(head) = row.get::<Option<String>, _>("head") {
+            let head = row
+                .get::<Option<String>, _>("head")
+                .or_else(|| no_change.then(|| source.resolved_object.hex.clone()));
+            if let Some(head) = head {
                 let base =
                     aq_machine_control::lineage_base(db, task, &source.resolved_object.hex).await?;
                 let changed = base.as_deref() != Some(head.as_str());

@@ -27,10 +27,15 @@ impl Case {
     }
 
     async fn with(outcome: transport::ProcessOutcome) -> Self {
-        let mut held = Box::pin(granted_profiled(
+        Box::pin(Self::with_report(outcome, false)).await
+    }
+
+    async fn with_report(outcome: transport::ProcessOutcome, no_change: bool) -> Self {
+        let mut held = Box::pin(granted_report(
             fixture().await,
             outcome,
             Some(read_only_profile()),
+            no_change,
         ))
         .await;
         let pool = held.env.f.db.pool().await;
@@ -117,8 +122,8 @@ impl Case {
 
     async fn original(&self) -> (Vec<u8>, Value) {
         sqlx::query_as(
-            "SELECT r.report_bytes,to_jsonb(p) FROM profiled_result_reports r
-             JOIN delivery_pushed_results p USING(report_id) WHERE r.report_id=$1",
+            "SELECT r.report_bytes,COALESCE(to_jsonb(p),'null'::jsonb) FROM profiled_result_reports r
+             LEFT JOIN delivery_pushed_results p USING(report_id) WHERE r.report_id=$1",
         )
         .bind(self.held.env.report.report_id)
         .fetch_one(&self.pool)
@@ -1071,4 +1076,216 @@ async fn a_repair_merge_after_an_acceptance_change_settles_by_explicit_repin() {
     assert_eq!(replayed, accepted);
     assert_eq!(c.decisions().await, 1);
     assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+}
+
+async fn workspace_source(c: &Case, access: &str) -> Uuid {
+    let (home, sibling, repository) = (
+        c.subject["project_id"]
+            .as_str()
+            .unwrap()
+            .parse::<Uuid>()
+            .unwrap(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+    sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation)
+        VALUES($1,1,jsonb_build_object('enabled',true,'repository_id',$2::text,'repository_binding_generation',1),1,'{}')")
+        .bind(sibling).bind(repository.to_string()).execute(&c.pool).await.unwrap();
+    sqlx::query("INSERT INTO task_workspace_sources(home_project_id,task_id,target_project_id,project_revision,
+        repository_id,binding_generation,commit_oid,access,state) VALUES($1,$2,$3,1,$4,1,repeat('d',40),$5,'approved')")
+        .bind(home).bind(c.task).bind(sibling).bind(repository).bind(access).execute(&c.pool).await.unwrap();
+    sqlx::query("INSERT INTO task_workspace_git_grants(attempt_id,home_project_id,task_id,target_project_id,project_revision,
+        repository_id,binding_generation,commit_oid,access,task_ref,checkout_head)
+        VALUES($1,$2,$3,$4,1,$5,1,repeat('d',40),$7,$6,repeat('d',40))")
+        .bind(c.held.env.report.binding.attempt_id).bind(home).bind(c.task).bind(sibling).bind(repository)
+        .bind(format!("refs/heads/aq/{}", c.task)).bind(access).execute(&c.pool).await.unwrap();
+    sibling
+}
+
+fn no_change_decision(c: &Case, basis: &Value) -> Value {
+    let mut decision = c.decision(basis);
+    decision["no_change"] = json!(true);
+    decision["delivered_base"] = json!(MAIN);
+    decision["delivered_head"] = json!(MAIN);
+    decision["reason"] =
+        json!("The verification result fulfills every criterion without changing source.");
+    decision
+}
+
+#[tokio::test]
+async fn supervisor_accepts_no_change_read_share_and_completes_with_evidence() {
+    // Include the real failure shape: no retained pushed result head.
+    for missing_head in [false, true] {
+        let c = Box::pin(Case::with_report(transport::ProcessOutcome::Success, true)).await;
+        let sibling = workspace_source(&c, "read").await;
+        let env = &c.held.env;
+        super::super::replacement::seed_agent_binding(env, &read_only_profile()).await;
+        env.recovery.cas.store(true, Ordering::SeqCst);
+        if !missing_head {
+            sqlx::query(
+                "INSERT INTO delivery_pushed_results(report_id,attempt_id,task_ref,head)
+                VALUES($1,$2,$3,$4) ON CONFLICT(report_id) DO UPDATE SET head=EXCLUDED.head",
+            )
+            .bind(env.report.report_id)
+            .bind(env.report.binding.attempt_id)
+            .bind(format!("refs/heads/aq/{}", c.task))
+            .bind(&c.held.base)
+            .execute(&c.pool)
+            .await
+            .unwrap();
+        }
+        let original = c.original().await;
+        let basis = c.show().await["basis"].clone();
+        assert_eq!(basis["no_change"]["kind"], "no_change_workspace");
+        assert_eq!(
+            basis["no_change"]["sources"][sibling.to_string()]["changed"],
+            false
+        );
+        let decision = no_change_decision(&c, &basis);
+        let mut incomplete = decision.clone();
+        incomplete["acceptance"] = json!({});
+        c.refuses(incomplete, "criterion evidence").await;
+        for field in ["delivered_base", "delivered_head"] {
+            let mut changed_range = decision.clone();
+            changed_range[field] = json!(c.held.base);
+            c.refuses(changed_range, "three exact commit IDs").await;
+        }
+        let mut failing = decision.clone();
+        failing["commands"][0]["exit_code"] = json!(1);
+        c.refuses(failing, "every CI command").await;
+        let mut wrong_main = decision.clone();
+        wrong_main["published_head"] = json!("e".repeat(40));
+        wrong_main["delivered_base"] = wrong_main["published_head"].clone();
+        wrong_main["delivered_head"] = wrong_main["published_head"].clone();
+        c.refuses(wrong_main, "latest synced main").await;
+        let other =
+            common::supervisor::supervisor_token(&env.f.state, &c.pool, Some(sibling)).await;
+        let mut params = c.subject.clone();
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(decision.as_object().unwrap().clone());
+        let (status, refused) = common::supervisor::supervised(
+            &c.machine,
+            &other,
+            "result.delivery.independent.accept",
+            params,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+        let (status, accepted) = c.call(Some(decision.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{accepted}");
+        assert_eq!(
+            accepted["receipt"]["attempt_disposition"],
+            "accepted_no_change"
+        );
+        assert_eq!(accepted["receipt"]["reviewer"]["kind"], "supervisor");
+        assert_eq!(
+            accepted["receipt"]["provenance"]["change"],
+            basis["no_change"]
+        );
+        assert_eq!(accepted["receipt"]["acceptance"], decision["acceptance"]);
+        assert_eq!(accepted["settlement"]["disposition"], "confirmed");
+        assert_eq!(
+            accepted["settlement"]["evidence"]["report"],
+            accepted["receipt"]["original"]["report"]
+        );
+        assert_eq!(
+            accepted["settlement"]["evidence"]["independent_delivery"],
+            decision["operation_id"]
+        );
+        assert!(!env.holds_task().await);
+        assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+        assert_eq!(c.held.decision().await.as_deref(), Some("completed"));
+        assert_eq!(c.original().await, original);
+        assert_eq!(c.call(Some(decision)).await, (status, accepted));
+        assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+        let abandoned: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM profiled_stopped_dispositions WHERE attempt_id=$1",
+        )
+        .bind(env.report.binding.attempt_id)
+        .fetch_one(&c.pool)
+        .await
+        .unwrap();
+        assert_eq!(abandoned, 0);
+        assert!(!c.held.git.operations().contains(&"diff.patch".into()));
+    }
+}
+
+#[tokio::test]
+async fn no_change_accept_refuses_changed_home_failed_report_and_missing_workspace_input() {
+    for (outcome, no_change) in [
+        (transport::ProcessOutcome::Success, false),
+        (transport::ProcessOutcome::Failed, true),
+    ] {
+        let c = Box::pin(Case::with_report(outcome, no_change)).await;
+        workspace_source(&c, "read").await;
+        let basis = json!({"repository_id":admitted(&c.held.env).await.repository_id,
+            "attempt_id":c.held.env.report.binding.attempt_id,"assignment_generation":c.held.env.report.binding.assignment_generation,
+            "task_version":c.held.env.expected_version,"acceptance_criteria":[{"id":"criterion-1"}]});
+        c.refuses(
+            no_change_decision(&c, &basis),
+            "workspace delivery requires",
+        )
+        .await;
+    }
+
+    let c = Box::pin(Case::with_report(transport::ProcessOutcome::Success, true)).await;
+    let sibling = workspace_source(&c, "read").await;
+    let basis = c.show().await["basis"].clone();
+    let decision = no_change_decision(&c, &basis);
+    sqlx::query("UPDATE task_workspace_sources SET state='pending' WHERE target_project_id=$1")
+        .bind(sibling)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    c.refuses(decision.clone(), "workspace delivery requires")
+        .await;
+    sqlx::query("UPDATE task_workspace_sources SET state='approved' WHERE target_project_id=$1")
+        .bind(sibling)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO delivery_pushed_results(report_id,attempt_id,task_ref,head)
+        VALUES($1,$2,$3,repeat('4',40)) ON CONFLICT(report_id) DO UPDATE SET head=EXCLUDED.head",
+    )
+    .bind(c.held.env.report.report_id)
+    .bind(c.held.env.report.binding.attempt_id)
+    .bind(format!("refs/heads/aq/{}", c.task))
+    .execute(&c.pool)
+    .await
+    .unwrap();
+    c.refuses(decision, "workspace delivery requires").await;
+}
+
+#[tokio::test]
+async fn no_change_accept_rechecks_workspace_after_ci_and_refuses_changed_sibling() {
+    let c = Box::pin(Case::with_report(transport::ProcessOutcome::Success, true)).await;
+    let sibling = workspace_source(&c, "read").await;
+    let basis = c.show().await["basis"].clone();
+    let decision = no_change_decision(&c, &basis);
+    c.refuses_with_change(
+        decision.clone(),
+        &c.forge.pause_status,
+        async {
+            sqlx::query(
+                "UPDATE task_workspace_sources SET state='pending' WHERE target_project_id=$1",
+            )
+            .bind(sibling)
+            .execute(&c.pool)
+            .await
+            .unwrap();
+        },
+        "workspace delivery requires",
+    )
+    .await;
+    let c = Box::pin(Case::with_report(transport::ProcessOutcome::Success, true)).await;
+    let basis = c.show().await["basis"].clone();
+    let decision = no_change_decision(&c, &basis);
+    let sibling = workspace_source(&c, "write").await;
+    sqlx::query("INSERT INTO task_workspace_result_sources(attempt_id,target_project_id,result_head,status,recorded_at_ms)
+        VALUES($1,$2,repeat('e',40),'pushed',1)")
+        .bind(c.held.env.report.binding.attempt_id).bind(sibling).execute(&c.pool).await.unwrap();
+    c.refuses(decision, "workspace delivery requires").await;
 }
