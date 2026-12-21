@@ -415,7 +415,7 @@ async fn setup() -> Fixture {
             "repo.register",
             json!({"identity":format!("lfs-cold-start/{profile}"),
             "mode":"central","remote_url":remote.url(),"allowed_refs":refs,
-            "allowed_targets":["refs/heads/main"],"credential_profile":profile,
+            "allowed_targets":["refs/heads/main"],"allowed_target_prefixes":["refs/heads/aq/"],"credential_profile":profile,
             "feature_profile":"lfs_v1"}),
         )
         .await;
@@ -1025,4 +1025,213 @@ async fn lfs_cold_start_fetches_before_first_export_and_serves_offline() {
     for cause in causes {
         println!("LFS_COLD_START_REFUSAL {cause}");
     }
+}
+
+/// The branch must be independently readable before any PR or protected merge.
+/// A denied LFS upload cannot create it; losing the first successful push's
+/// reply and restarting aq-git must reconcile the same operation, without a
+/// second publication. Protected CI supplies the real Git/LFS/HTTPS peers.
+#[tokio::test]
+#[ignore = "qualification requires the pinned aq-git, Git, Git LFS and its HTTPS fixture"]
+async fn lfs_first_branch_publication_uploads_reverted_history_before_ref_and_recovers_lost_reply()
+{
+    use aq_delivery::commands::{
+        CheckpointCandidate, GitPort, GitTarget, RefPublication, SocketGit,
+    };
+    let Fixture {
+        case,
+        mut process,
+        socket,
+        root,
+        git: wrapper,
+        remotes,
+        facts: f,
+    } = setup().await;
+    let state = &case.env.env.state;
+    let repo = (f.primary, 1);
+    let second = retain(&socket, f.primary, "refs/heads/revision").await.1;
+    for (head, handle, reference) in [
+        (&f.history[2], f.main_handle, "refs/heads/main"),
+        (&f.history[1], second, "refs/heads/revision"),
+    ] {
+        aq_server::test_support::lfs_prepare(
+            state,
+            repo,
+            head,
+            handle,
+            Uuid::new_v4(),
+            Some(reference),
+        )
+        .await
+        .unwrap();
+    }
+    // Remove upstream bytes after custody: only the central publisher can
+    // supply them now, including revision 2 which is absent from the tip.
+    for bytes in [&f.asset, &f.revised] {
+        std::fs::remove_file(
+            remotes
+                .primary
+                .dir
+                .join("assets")
+                .join(Digest::of(bytes).as_str()),
+        )
+        .unwrap();
+    }
+    // aq-git uploads only for commits newly reachable from the published
+    // branch, excluding the upstream main. Upstream main therefore must not
+    // already hold the asset history: point it at the unrelated approved
+    // commit, so the asset, revision 2 and its revert are all new upstream.
+    git(
+        &remotes.primary.dir.join("repo.git"),
+        &["update-ref", "refs/heads/main", &f.approved],
+    )
+    .await;
+    let candidate = rpc(&socket, f.primary, "candidate.create", json!({
+        "base":{"algorithm":"sha1","hex":f.history[0]},
+        "sources":[{"oid":{"algorithm":"sha1","hex":f.history[2]},"retention_handle":f.main_handle}],
+        "merge_profile":"git-ort-v1","commit":{"name":"Fixture","email":"fixture@example.test","message":"publish asset history"}
+    })).await;
+    assert_eq!(candidate["state"], "ready");
+    let id: Uuid = serde_json::from_value(candidate["candidate_id"].clone()).unwrap();
+    let head = candidate["candidate"]["hex"].as_str().unwrap();
+    let target = GitTarget {
+        repository_id: f.primary,
+        binding_generation: 1,
+    };
+    let task = case.env.lineage.task_id;
+    let branch = aq_delivery::commands::task_branch(task);
+    let operation = Uuid::new_v4();
+    let central = SocketGit::new(&socket);
+    let pinned = CheckpointCandidate { id, head };
+    // Deny only the upstream object upload. Git access stays valid, so aq-git
+    // keeps the refused publication pending for replay under the same
+    // operation (a Git authentication failure would be terminal instead).
+    remotes.primary.mode("upload-denied");
+    let denied = central
+        .publish_checkpoint(operation, &target, &branch, None, pinned)
+        .await
+        .expect_err("a denied LFS upload must refuse the publication");
+    assert_eq!(denied.code, "lfs_remote_denied", "{denied:?}");
+    let remote_git = remotes.primary.dir.join("repo.git");
+    git(&remote_git, &["config", "core.logAllRefUpdates", "true"]).await;
+    let absent = tokio::process::Command::new(&wrapper)
+        .current_dir(&remote_git)
+        .args(["show-ref", "--verify", "--quiet", &branch])
+        .status()
+        .await
+        .unwrap();
+    assert!(!absent.success(), "denied upload created the task branch");
+    remotes.primary.mode("available");
+
+    // Forward the actual successful request to aq-git, consume its reply,
+    // then close without acknowledging it to the server's normal Git port.
+    let proxy = case.env.env._dir.path().join("lost-publication.sock");
+    let listener = tokio::net::UnixListener::bind(&proxy).unwrap();
+    let upstream = socket.clone();
+    let lost = tokio::spawn(async move {
+        let (downstream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(downstream);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        let mut peer = BufReader::new(tokio::net::UnixStream::connect(upstream).await.unwrap());
+        peer.get_mut().write_all(line.as_bytes()).await.unwrap();
+        let mut reply = String::new();
+        peer.read_line(&mut reply).await.unwrap();
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["result"]["outcome"], "applied");
+        // Drop downstream with the real reply retained only by aq-git.
+    });
+    assert!(
+        SocketGit::new(proxy)
+            .publish_checkpoint(operation, &target, &branch, None, pinned)
+            .await
+            .is_err()
+    );
+    lost.await.unwrap();
+    assert_eq!(git(&remote_git, &["rev-parse", &branch]).await, head);
+    for bytes in [&f.asset, &f.revised] {
+        let digest = Digest::of(bytes);
+        let published =
+            std::fs::read(remotes.primary.dir.join("assets").join(digest.as_str())).unwrap();
+        assert!(published == *bytes);
+        assert_eq!(Digest::of(&published), digest);
+    }
+    stop(&mut process).await;
+    process = serve(&root, &socket, &wrapper).await;
+    let central = SocketGit::new(&socket);
+    let proof = central
+        .inspect_checkpoint_publication(operation, &target, &branch, None, pinned)
+        .await
+        .unwrap();
+    assert_eq!(proof["published"], true);
+    assert!(
+        matches!(central.publish_checkpoint(operation, &target, &branch, None, pinned).await.unwrap(), RefPublication::Published { head: seen } if seen == head)
+    );
+
+    let updates = git(&remote_git, &["reflog", "show", "--format=%H", &branch]).await;
+    assert_eq!(
+        updates.lines().collect::<Vec<_>>(),
+        [head],
+        "branch updated more than once"
+    );
+
+    // A clean PR-head checkout has neither central nor worker object caches.
+    // It uses the real official LFS filter and only this fixture's authority.
+    let fresh = case.env.env._dir.path().join("fresh-pr-head");
+    let lfs = wrapper.with_file_name("git-lfs");
+    let access = std::fs::read_to_string(remotes.primary.dir.join("token")).unwrap();
+    let cloned = tokio::process::Command::new(&wrapper)
+        .env_clear()
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", wrapper.parent().unwrap().display()),
+        )
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_COUNT", "1")
+        // Scoped to the remote: the signed object origin refuses any
+        // request that carries the repository credential.
+        .env(
+            "GIT_CONFIG_KEY_0",
+            format!("http.{}.extraHeader", remotes.primary.url()),
+        )
+        .env(
+            "GIT_CONFIG_VALUE_0",
+            // The fixture accepts the token as GitHub-style Basic access.
+            format!(
+                "Authorization: Basic {}",
+                base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    format!("x-access-token:{}", access.trim()),
+                )
+            ),
+        )
+        .args([
+            "-c",
+            &format!("filter.lfs.process={} filter-process", lfs.display()),
+            "-c",
+            "filter.lfs.required=true",
+            "clone",
+            "--quiet",
+            "--branch",
+            &format!("aq/{task}"),
+            &remotes.primary.url(),
+        ])
+        .arg(&fresh)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        cloned.status.success(),
+        "fresh PR-head Git LFS checkout failed: {}",
+        String::from_utf8_lossy(&cloned.stderr)
+    );
+    let bytes = std::fs::read(fresh.join(ASSET)).unwrap();
+    assert!(bytes == f.asset);
+    assert_eq!(Digest::of(&bytes).as_str(), f.sha256);
+    let pointer = git(&fresh, &["show", &format!("HEAD:{ASSET}")]).await;
+    assert_eq!(format!("{pointer}\n"), native_offer::lfs_pointer(&bytes));
+    stop(&mut process).await;
 }

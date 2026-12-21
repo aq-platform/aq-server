@@ -1,0 +1,7 @@
+    Finished `test` profile [unoptimized] target(s) in 0.54s
+     Running tests/it_native/main.rs (/tmp/aq-target/debug/deps/it_native-45592b92ef4abd97)
+
+running 1 test
+test native_offers::ancestry::unpublished_fast_forward_sibling_race_can_retry_fresh_without_recreating_task ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 545 filtered out; finished in 9.18s

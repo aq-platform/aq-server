@@ -33,6 +33,8 @@ pub struct Receipt {
     pub reason: String,
     pub stop_receipt_digest: String,
     pub recorded_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_loss: Option<Value>,
 }
 
 fn db(error: sqlx::Error) -> AppError {
@@ -76,7 +78,7 @@ pub async fn abandon(
 ) -> Result<Receipt, AppError> {
     // Shared authorization and launch helpers also perform database I/O and can
     // return Internal. Keep their failures within this operation's refusal contract.
-    abandon_inner(state, actor, attempt, request, None)
+    abandon_inner(state, actor, attempt, request, None, None)
         .await
         .map_err(|error| {
             if matches!(error, AppError::Internal) {
@@ -90,6 +92,7 @@ pub async fn abandon(
         })
 }
 
+pub mod source_loss;
 pub(crate) mod source_unavailable;
 pub use source_unavailable::{SOURCE_RECONCILE_MS, expire_unavailable};
 
@@ -102,6 +105,7 @@ async fn abandon_inner(
     attempt: Uuid,
     request: &Request,
     source_cutoff: Option<i64>,
+    custody: Option<Uuid>,
 ) -> Result<Receipt, AppError> {
     if attempt.is_nil()
         || request.operation_id.is_nil()
@@ -154,6 +158,14 @@ async fn abandon_inner(
     .map_err(db)?;
     if !old.is_empty() {
         let receipt = replay(&old, attempt, request, actor.id())?;
+        if receipt
+            .source_loss
+            .as_ref()
+            .and_then(|v| v["custody_operation_id"].as_str())
+            != custody.as_ref().map(|id| id.to_string()).as_deref()
+        {
+            return Err(conflict());
+        }
         tx.commit().await.map_err(db)?;
         return Ok(receipt);
     }
@@ -198,6 +210,21 @@ async fn abandon_inner(
             None => conflict(),
         });
     }
+    let source_loss = if let Some(custody) = custody {
+        if !stopped {
+            return Err(conflict());
+        }
+        match source_loss::verify_locked(state, &mut tx, attempt, custody).await {
+            Ok(evidence) => Some(evidence),
+            Err(error) => {
+                // Reconciliation is independent of source disposition.
+                tx.commit().await.map_err(db)?;
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
     let recorded_at_ms = (state.clock)().timestamp_millis();
     if recorded_at_ms <= 0 {
         return Err(AppError::Internal);
@@ -211,6 +238,7 @@ async fn abandon_inner(
         reason: request.reason.clone(),
         stop_receipt_digest: stop.ok_or_else(conflict)?,
         recorded_at_ms,
+        source_loss,
     };
     sqlx::query("SELECT set_config('aq.stopped_disposition_owner','1',true)")
         .execute(&mut *tx)
@@ -275,6 +303,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route(
             "/api/execution/attempts/{id}/disposition",
             get(read).post(write),
+        )
+        .route(
+            "/api/execution/attempts/{id}/source-loss-disposition",
+            axum::routing::post(source_loss::write),
         )
         .route(
             "/api/execution/attempts/{id}/external-settlement",

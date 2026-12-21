@@ -36,12 +36,13 @@ FROM rust:1.96.1-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f
 WORKDIR /candidate
 ARG AQ_SOURCE_REVISION
 ARG AQ_WORKER_ARCHIVE_SHA256
-COPY vendor/aq-worker-source.tar.gz vendor/worker-candidate.sha256 vendor/worker-candidate.json ./
+COPY vendor/aq-worker-source.tar.gz vendor/worker-candidate.sha256 vendor/worker-candidate.json vendor/worker-native-sources.sha256 ./
 RUN sha256sum --check worker-candidate.sha256 \
     && test "$AQ_WORKER_ARCHIVE_SHA256" = "$(cut -d ' ' -f 1 worker-candidate.sha256)" \
     && test -n "$AQ_SOURCE_REVISION" \
     && grep -F "\"source_revision\": \"$AQ_SOURCE_REVISION\"" worker-candidate.json \
     && mkdir /build && tar -xzf aq-worker-source.tar.gz -C /build \
+    && (cd /build && sha256sum --check /candidate/worker-native-sources.sha256) \
     && pins=/build/packaging/native-runtime/pins.json \
     && if [ -f "$pins" ]; then cp "$pins" worker-native-pins.json; else printf '{}\n' > worker-native-pins.json; fi
 WORKDIR /build
@@ -90,6 +91,7 @@ COPY vendor/worker-candidate.json /usr/share/agent-q/worker-candidate.json
 # Product qualification compares it with the central candidate; an empty
 # object (a worker without the pin) fails as a stale worker source pin.
 COPY --from=build /candidate/worker-native-pins.json /usr/share/agent-q/worker-native-pins.json
+COPY --from=build /candidate/worker-native-sources.sha256 /usr/share/agent-q/worker-native-sources.sha256
 COPY --chmod=755 scripts/worker-init-volumes.sh /usr/local/bin/worker-init-volumes
 ENV XDG_CONFIG_HOME=/config HOME=/state LANG=C.UTF-8
 VOLUME /config /state

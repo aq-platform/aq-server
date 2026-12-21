@@ -2,7 +2,7 @@
 //! is no longer reachable through the hold. Instead of the bare
 //! `slot_not_reported_held`, show the attempt's last known evidence (its
 //! newest verified held-slot diagnosis, its stop and the server's settlement of
-//! a stopped attempt without a result) and the next action that applies.
+//! the stopped attempt) and the next action that applies.
 use super::*;
 
 /// What a supervisor or owner can read and do for the freed slot's attempt.
@@ -123,15 +123,20 @@ impl Facts {
                 "attempt.show",
                 "The worker no longer reports this slot held, but the attempt's stop is not proven. Read attempt.show and its recovery notice; a verified Stopped receipt or a lost-attempt release from the worker settles it.",
             )
-        } else if self.reported {
+        } else if self.reported && settlement.is_none() {
             (
                 "await_result_settlement",
-                "The attempt reported a result; its result settlement owns effects and source. Read attempt.show for replacement.blockers.",
+                "The attempt reported a result. Its result settlement owns effects and source; when that result names no pending effect, the server settles them from the operation ledger and aq-git on its next reconcile pass. Read attempt.show for replacement.blockers.",
             )
         } else if effects == Some("in_flight") {
             (
                 "await_operation_dispatch",
                 "An AQ operation of the attempt is still being dispatched; the server settles its effects once that operation is final.",
+            )
+        } else if source == Some("task_branch_missing") {
+            (
+                "attempt.show",
+                "The attempt's task branch is missing in aq-git and no merge into main or open pull request records its head. The server reads aq-git again on each pass; restore the branch or decide on the lineage.",
             )
         } else if source == Some("source_unavailable") {
             (
@@ -141,7 +146,7 @@ impl Facts {
         } else {
             (
                 "await_server_settlement",
-                "The worker freed the slot after a verified stop without reporting a result. The server settles the attempt's effects and source on its next reconcile pass; read attempt.show for stopped_settlement and replacement.blockers.",
+                "The worker freed the slot after a verified stop. The server settles the attempt's effects and source on its next reconcile pass; read attempt.show for stopped_settlement and replacement.blockers.",
             )
         }
     }

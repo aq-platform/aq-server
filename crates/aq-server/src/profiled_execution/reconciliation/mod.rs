@@ -11,7 +11,7 @@ use crate::{
     },
     worker_api::AuthenticatedNode,
 };
-pub use api::routes;
+pub use api::{RETIRED_RECEIPT_INVENTORY, ROUTE_RETIRED, routes};
 use aq_admission::{
     LaunchBinding, SessionIdentity,
     control::{FailureCode, ReconcileEntry, ReconcilePage, Versions},

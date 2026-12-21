@@ -157,3 +157,56 @@ async fn an_open_or_unreadable_pull_request_is_not_retired() {
     assert_eq!(found.pull_request.unwrap().number, 442);
     assert!(git.operations().is_empty());
 }
+
+#[tokio::test]
+async fn fresh_open_ignores_history_and_recovers_its_operation_even_after_close() {
+    let git = FakeGit::start(healthy);
+    let (delivery, mock) = delivery(&git).await;
+    let operation = Uuid::new_v4();
+    let marker = format!("<!-- aq-retained-pr:{operation} -->");
+    mock.reply(200, vec![], json!([merged_442()])); // Historical PR, another operation.
+    mock.reply(200, vec![], json!([])); // No open PR.
+    mock.reply(201, vec![], pull(443, json!({})));
+    let pr = delivery
+        .forge()
+        .open_fresh_or_find(
+            operation,
+            &target().github,
+            (&task_branch(TASK), "main"),
+            ("Task", "Result"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pr.number, 443);
+    assert!(mock.seen().iter().any(
+        |r| r.query.as_deref() == Some(format!("state=open&head=Acme%3Aaq%2F{TASK}").as_str())
+    ));
+    assert!(
+        mock.seen().last().unwrap().body["body"]
+            .as_str()
+            .unwrap()
+            .contains(&marker)
+    );
+    let closed = pull(443, json!({"body":marker,"state":"closed"}));
+    mock.reply(200, vec![], json!([closed.clone(), merged_442()]));
+    mock.reply(200, vec![], closed);
+    let replay = delivery
+        .forge()
+        .open_fresh_or_find(
+            operation,
+            &target().github,
+            (&task_branch(TASK), "main"),
+            ("Task", "Result"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.number, 443);
+    assert_eq!(replay.state, crate::PullRequestState::Closed);
+    assert_eq!(
+        paths(&mock)
+            .iter()
+            .filter(|(method, _)| method == "POST")
+            .count(),
+        1
+    );
+}

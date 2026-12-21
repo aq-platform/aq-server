@@ -1097,6 +1097,7 @@ fn publication_recovery_exposes_only_scoped_owner_routes_and_keeps_the_original_
         "result.publication.show",
         "result.publication.reconcile",
         "result.publication.redispatch",
+        "result.pull_request.open",
         "result.integration.check",
         "result.delivery.ancestry",
         "result.delivery.merged",
@@ -1189,6 +1190,7 @@ fn published_delivery_recovery_commands_match_the_scoped_registry() {
     let published: Value =
         serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json")).unwrap();
     for name in [
+        "result.pull_request.open",
         "result.delivery.merged",
         "result.delivery.overlap.show",
         "result.delivery.overlap.accept",
