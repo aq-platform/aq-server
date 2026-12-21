@@ -2,9 +2,10 @@
 
 `attempt.dispose_source_loss` is an owner/project-supervisor operation with
 `attempt_id`, `operation_id`, `reason`, and `custody_operation_id`. It ends the
-stopped attempt's lineage and permits fresh admission only when source absence
-and reconciled effects are established. Ordinary `attempt.abandon` retains its
-explicit, unguarded semantics.
+lineage of a stopped attempt with no result report and permits fresh admission
+only when source absence and reconciled effects are established. Attempts that
+already reported a result use result settlement. Ordinary `attempt.abandon`
+retains its explicit, unguarded semantics.
 
 The enrolled worker custodian first inventories **all** worktrees, sandbox and
 copy-back material, and local checkpoints belonging to the launch. It posts to
@@ -33,13 +34,21 @@ refuse disposal. Retained source, checkpoint transfers (including rejected
 transfers with staged material or dispatch intent), pushed results, linked input
 exports, protected owner decisions and pending publication also refuse. Finally,
 central aq-git must positively report the granted task ref absent; the original
-Git grant and configured central service are required. An unchanged
-input ref is still recoverable and an unavailable service proves nothing. No
-source files, refs or transfer records are deleted by this operation.
+Git grant and configured central service are required. This also checks any
+recorded try ref. A recorded push without a verified outcome refuses with
+`source_loss_git_push_unresolved` even when the ref has yet to appear. An
+unchanged input ref is still recoverable and an unavailable service proves
+nothing. No source files, refs or transfer records are deleted by this operation. Conflict
+responses distinguish local custody (`source_loss_local_custody_present`),
+central custody (`source_loss_central_custody_present` or
+`source_loss_source_retained`), in-flight transfers
+(`source_loss_transfer_in_flight`) and unresolved effects
+(`source_loss_effects_unresolved`).
 
 The existing immutable stopped-disposition receipt includes `source_loss`
 evidence naming the local observation, central ref absence and effect verdict.
 Its insertion and task claim release commit together. An exact retry replays the
 receipt without requiring still-live custody evidence; another operation or
 custody identity conflicts. The next admission sees a fresh lineage only after
-that transaction commits. This API does not complete the Graph task or publish.
+that transaction commits. The original stop receipt and assignment stay intact.
+This API does not complete the Graph task or publish.

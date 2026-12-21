@@ -199,16 +199,13 @@ impl Sweep {
 
 /// The attempt's task-branch custody, read from aq-git before any lock is
 /// taken (no SQL connection crosses remote I/O).
-pub(crate) struct Branch {
-    pub(crate) task_ref: String,
-    pub(crate) lease: Option<String>,
-    pub(crate) head: Result<Option<String>, &'static str>,
+struct Branch {
+    task_ref: String,
+    lease: Option<String>,
+    head: Result<Option<String>, &'static str>,
 }
 
-pub(crate) async fn read_branch(
-    state: &AppState,
-    attempt: Uuid,
-) -> Result<Option<Branch>, AppError> {
+async fn read_branch(state: &AppState, attempt: Uuid) -> Result<Option<Branch>, AppError> {
     let Some(row) = sqlx::query(
         "SELECT g.repository_id,g.task_ref,g.lease,
                 (l.execution_spec#>>'{source,repository_binding_generation}')::bigint AS generation
