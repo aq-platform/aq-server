@@ -260,6 +260,7 @@
     {"path": "/api/manual-agents/{id}/terminal/input", "class": "owner_admin", "note": "Scoped manual sessions, terminals and saved intelligence settings; existing owner/node guard."},
     {"path": "/api/manual-agents/{id}/terminal/live", "class": "owner_admin", "note": "Scoped manual sessions, terminals and saved intelligence settings; existing owner/node guard."},
     {"path": "/api/manual-agents/{id}/terminal/receipts/{operation}", "class": "owner_admin", "note": "Scoped manual sessions, terminals and saved intelligence settings; existing owner/node guard."},
+    {"path": "/api/v1/machines/{machine}/cli-update", "class": "owner_admin", "note": "Owner-only machine CLI bundle request; RequireOwner, dashboard CSRF and maintenance guards; durable operation_id receipt."},
     {"path": "/api/settings/providers", "class": "owner_admin", "note": "Owner-only provider membership; RequireOwner and existing CSRF guard."},
     {"path": "/api/settings/providers/operations/{id}", "class": "owner_admin", "note": "Owner-only actor-scoped provider settings save receipts."},
     {"path": "/api/settings/swarm", "class": "owner_admin", "note": "Owner-only swarm concurrency settings; RequireOwner and existing CSRF guard."},

@@ -150,7 +150,7 @@ async fn control(
     };
     let c = mc::control(&mut tx, &key).await.map_err(mapped)?;
     let handoff = mc::pending_handoffs(&mut tx, &key).await.map_err(mapped)?;
-    let (slots, limits, harnesses) = if req.schema_version >= 2 {
+    let (slots, limits, mut harnesses) = if req.schema_version >= 2 {
         let limits = aq_role_settings::node_limits(&mut tx)
             .await
             .map_err(crate::error::db)?
@@ -181,6 +181,11 @@ async fn control(
     } else {
         (None, None, None)
     };
+    if req.schema_version == aq_protocol::NODE_HARNESSES_SCHEMA_VERSION {
+        crate::machine_cli::acknowledge(&mut tx, &key, now.timestamp_millis(), &req.harnesses)
+            .await?;
+        crate::machine_cli::desired(&mut tx, &key, &mut harnesses).await?;
+    }
     // Legacy requests carry an empty report and invalidate earlier bundle evidence.
     harness_inventory::record(&mut tx, node.id, now.timestamp_millis(), &req.harnesses).await?;
     // Share the report with sibling slots for the provider-record placement diagnostics.
