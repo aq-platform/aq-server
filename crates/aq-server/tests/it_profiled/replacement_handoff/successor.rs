@@ -1,5 +1,31 @@
 use super::*;
 
+#[tokio::test]
+async fn missing_delivery_holds_the_handoff_instead_of_using_the_original_base() {
+    let mut h = handed(Some("owner_stop")).await;
+    let pool = h.env.f.db.pool().await;
+    let predecessor = h.env.report.binding.attempt_id;
+    let task = h.env.f.selection.lineage.task_id;
+    h.env.f.state.source_retention = None;
+    assert!(matches!(
+        handoff::successor_base(&h.env.f.state, task, &replacement_of(predecessor)).await,
+        Err(aq_server::error::AppError::Conflict(reason))
+            if reason.starts_with("offer_refused handoff_candidate_not_ready")
+    ));
+    let refusal: Value =
+        sqlx::query_scalar("SELECT refusal FROM task_offer_refusals WHERE task_id=$1")
+            .bind(task)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(refusal["reason"], "candidate_service_unavailable");
+    let shown = serde_json::from_value::<aq_role_settings::refusals::OfferRefusal>(refusal)
+        .unwrap()
+        .shown(1);
+    assert_eq!(shown["blocker_owner"], "aq_git");
+    assert_eq!(shown["wake_condition"], "candidate_service_restored");
+}
+
 // The successor's base from a legacy predecessor's bundle receipt.
 #[tokio::test]
 async fn handoff_successor_starts_from_saved_commit() {

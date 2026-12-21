@@ -24,7 +24,6 @@ use aq_role_settings::refusals::OfferRefusal;
 use aq_task_comments::{Author, Thread};
 use aq_worker_protocol::{ObjectAlgorithm, ObjectId};
 pub use nonstart::{SETTLEMENT as NONSTART_SETTLEMENT, settle as settle_nonstart, settled_by};
-use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 
 pub struct HandoffBase {
@@ -54,8 +53,17 @@ pub async fn successor_base(
         return Ok(None);
     };
     let Some(delivery) = state.delivery() else {
-        warn_missing_delivery(predecessor);
-        return Ok(None);
+        return Err(hold(
+            state,
+            (task, None),
+            predecessor,
+            NotReady::new(
+                "candidate_service_unavailable",
+                "aq-git",
+                "Configure and restore AQ's delivery service so it can build the saved-work candidate.",
+            ),
+        )
+        .await);
     };
     let saved = match saved_source(state, task, predecessor).await? {
         Ok(saved) => saved,
@@ -276,13 +284,6 @@ async fn predecessor_handoff(
         return Ok(None);
     }
     Ok(aq_machine_control::handoff_of(&mut conn, predecessor).await?)
-}
-
-fn warn_missing_delivery(predecessor: Uuid) {
-    static WARNED: AtomicBool = AtomicBool::new(false);
-    if !WARNED.swap(true, Ordering::Relaxed) {
-        tracing::warn!(%predecessor, "handoff successor needs aq-git delivery; using the original base");
-    }
 }
 
 struct SavedSource {

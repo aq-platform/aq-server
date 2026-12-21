@@ -661,6 +661,47 @@ async fn a_handoff_successor_is_held_until_its_candidate_is_ready_then_starts_on
     // The worker's checkpoint upload is not centrally confirmed yet.
     transfer("import_pending").await;
     let exports = count(EXPORTS).await;
+    // Model the earlier ordering: the stop and upload are known before the
+    // result head arrives. Restoring that head is the only clearing event.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let report: Uuid = sqlx::query_scalar(
+        "DELETE FROM profiled_result_heads WHERE attempt_id=$1 RETURNING report_id",
+    )
+    .bind(predecessor)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    refused_poll(&c).await;
+    let readiness = super::holds::work(&c, task).await;
+    let missing = readiness["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["code"] == "handoff_candidate_not_ready")
+        .unwrap_or_else(|| panic!("{readiness}"));
+    assert_eq!(missing["reason"], "predecessor_result_missing");
+    assert_eq!(missing["blocker_owner"], "aq_worker");
+    assert_eq!(missing["wake_condition"], "predecessor_result_recorded");
+    assert_eq!(count(ATTEMPTS).await, 1);
+    assert_eq!(count(EXPORTS).await, exports);
+    assert_eq!(count(CANDIDATES).await, 0);
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO profiled_result_heads(attempt_id,report_id) VALUES($1,$2)")
+        .bind(predecessor)
+        .bind(report)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
     refused_poll(&c).await;
     assert_eq!(count(ATTEMPTS).await, 1, "no attempt is spent");
     assert_eq!(
