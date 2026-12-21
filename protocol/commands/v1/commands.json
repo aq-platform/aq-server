@@ -9747,7 +9747,7 @@
       "principals": {
         "owner": {
           "body": "params",
-          "params_digest": "sha256:7568fed2e0019767b710685061beca1166b573bbaba25f0eed4cd41493693ecf",
+          "params_digest": "sha256:de90e94c5d0787e289fdf5bc6fee646e404849e9912d3e118786b3fbd8565484",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -9798,14 +9798,18 @@
                 "type": "array"
               },
               "delivered_base": {
-                "description": "The commit the delivered change applies to, a strict ancestor of delivered_head",
+                "description": "The change base, a strict ancestor of delivered_head, or published_head when no_change is true",
                 "pattern": "^[0-9a-f]{40}$",
                 "type": "string"
               },
               "delivered_head": {
-                "description": "The commit that carries the delivered change, in published_head's history",
+                "description": "The commit that carries the delivered change, in published_head's history, or published_head when no_change is true",
                 "pattern": "^[0-9a-f]{40}$",
                 "type": "string"
+              },
+              "no_change": {
+                "description": "Accept the successful no-change workspace result reported by independent.show; delivered_base and delivered_head must both equal published_head",
+                "type": "boolean"
               },
               "operation_id": {
                 "description": "Your ID for this decision; repeat the same request to replay it",
@@ -9886,7 +9890,7 @@
         },
         "supervisor": {
           "body": "params",
-          "params_digest": "sha256:7568fed2e0019767b710685061beca1166b573bbaba25f0eed4cd41493693ecf",
+          "params_digest": "sha256:de90e94c5d0787e289fdf5bc6fee646e404849e9912d3e118786b3fbd8565484",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -9937,14 +9941,18 @@
                 "type": "array"
               },
               "delivered_base": {
-                "description": "The commit the delivered change applies to, a strict ancestor of delivered_head",
+                "description": "The change base, a strict ancestor of delivered_head, or published_head when no_change is true",
                 "pattern": "^[0-9a-f]{40}$",
                 "type": "string"
               },
               "delivered_head": {
-                "description": "The commit that carries the delivered change, in published_head's history",
+                "description": "The commit that carries the delivered change, in published_head's history, or published_head when no_change is true",
                 "pattern": "^[0-9a-f]{40}$",
                 "type": "string"
+              },
+              "no_change": {
+                "description": "Accept the successful no-change workspace result reported by independent.show; delivered_base and delivered_head must both equal published_head",
+                "type": "boolean"
               },
               "operation_id": {
                 "description": "Your ID for this decision; repeat the same request to replay it",
@@ -10024,7 +10032,7 @@
           }
         }
       },
-      "summary": "Decide that independently delivered work on the latest synced protected main fulfills the task a stopped attempt still holds, whatever that attempt's outcome: AQ checks the claim and generation, gates, ancestry and survival of the delivered change, reconciles the attempt's effects, then records the attempt's disposition with the task's guarded Graph completion; the original report and source are kept and no replacement starts",
+      "summary": "Accept a successful unchanged workspace result with no_change=true and delivered_base=delivered_head=published_head, or decide that independently delivered work on the latest synced protected main fulfills the task a stopped attempt still holds, whatever that attempt's outcome: AQ checks the claim and generation, gates, ancestry and survival of the delivered change, reconciles the attempt's effects, then records the attempt's disposition with the task's guarded Graph completion; the original report and source are kept and no replacement starts",
       "target": {
         "rule": "own"
       }
@@ -10112,7 +10120,7 @@
           }
         }
       },
-      "summary": "Read what an independent delivery decision must name for a stopped attempt that still holds its task (exact attempt and generation, current task version, latest synced main, pinned criteria, whether its effects are reconciled; when the task's content changed since the attempt was pinned, acceptance_basis re-pins it at the current task version with its current criteria), or the recorded decision and its native settlement",
+      "summary": "Read what an independent delivery decision must name for a stopped attempt that still holds its task (exact attempt and generation, current task version, latest synced main, pinned criteria, no_change evidence for a complete unchanged workspace, whether its effects are reconciled; when the task's content changed since the attempt was pinned, acceptance_basis re-pins it at the current task version with its current criteria), or the recorded decision and its native settlement",
       "target": {
         "rule": "own"
       }
