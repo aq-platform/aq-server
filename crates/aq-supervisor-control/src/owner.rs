@@ -196,7 +196,7 @@ fn project_result_delivery(method: &Method, path: &str) -> bool {
             "revisions",
             _,
             "publication",
-            "reconcile" | "redispatch",
+            "reconcile" | "redispatch" | "open-pull-request",
         ] => method == Method::POST,
         [
             "",
@@ -633,6 +633,7 @@ mod tests {
             "publication",
             "publication/reconcile",
             "publication/redispatch",
+            "publication/open-pull-request",
             "integration/check",
             "delivery/ancestry",
             "delivery/merged",

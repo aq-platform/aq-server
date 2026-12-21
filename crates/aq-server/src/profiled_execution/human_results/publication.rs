@@ -1,4 +1,5 @@
-//! Owner/project-supervisor publication recovery. The only remote operation is a read.
+//! Owner/project-supervisor publication recovery: observations, redispatch
+//! authorizations and fresh pull requests for retained results.
 //! `redispatch` queues first publication or authorizes another push of the same
 //! exact commit under its lease.
 use super::*;
@@ -64,6 +65,10 @@ pub(super) async fn identity(s: &AppState, user: &User, key: &Key, repo: Uuid) -
 }
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
+        .route(
+            "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication/open-pull-request",
+            post(open_pull_request),
+        )
         .route(
             "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication",
             get(inspect),
@@ -178,6 +183,36 @@ async fn redispatch(
         q.operation_id,
         user.id,
         expected,
+    )
+    .await
+    .map_err(error)?;
+    Ok(Json(receipt))
+}
+
+async fn open_pull_request(
+    State(s): State<AppState>,
+    RequireOwner(user): RequireOwner,
+    Path(key): Path<Key>,
+    Extension(budget): Extension<Arc<Semaphore>>,
+    Json(q): Json<Redispatch>,
+) -> Result<Json<Value>> {
+    let _permit = budget.try_acquire().map_err(|_| AppError::Busy)?;
+    let id = identity(&s, &user, &key, q.repository_id).await?;
+    let operations = ServerDelivery::new(s.clone());
+    let target = operations
+        .target(key.0)
+        .await
+        .map_err(|_| AppError::Busy)?
+        .ok_or(AppError::Busy)?;
+    let delivery = operations.commands().await.ok_or(AppError::Busy)?;
+    let receipt = aq_delivery::commands::open_retained_pull_request(
+        &s.store.pool,
+        &delivery,
+        &target,
+        &id,
+        q.operation_id,
+        user.id,
+        chrono::Utc::now().timestamp_millis(),
     )
     .await
     .map_err(error)?;

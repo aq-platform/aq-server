@@ -502,6 +502,36 @@ finished pull request as above. `result.publication.redispatch` takes no
 branch name: delivery always publishes to the task branch `aq/<task>` and opens
 a new pull request for it, so a fresh branch name is not needed.
 
+## Open a fresh PR for an already published result
+
+The owner, global supervisor, or supervisor of the named project can run
+`result.pull_request.open` when the task's recorded PR merged or closed at
+another head and the retained result is already on its forge task branch:
+
+```sh
+aq run result.pull_request.open \
+  --param project_id="$project" --param report_id="$report" \
+  --param revision="$revision" --param repository_id="$repository" \
+  --param operation_id="$operation" --json
+```
+
+This command opens against the project's default branch, records the new PR
+number on the task, and clears only the `pull_request_closed` delivery hold.
+Ordinary delivery then resumes checks, merge queue admission and settlement.
+It never pushes or changes the retained head. Project supervisors can name
+only their own project; workers have no route.
+
+The receipt reports `state: refused` with `result_head_already_on_target`
+when the exact result is already an ancestor of the current target, or
+`open_pull_request_exists` when the branch already has an open PR (including
+one against another base). A task branch at another head is refused as
+`task_branch_head_differs_from_retained_result`. Inspect or settle an
+already delivered result through the existing delivery recovery commands.
+Replay the same operation ID and request for the same receipt, including
+refusals. If interrupted while creating the PR, replay that operation to
+recover its opening; another operation is refused as
+`pull_request_opening_pending` until the original finishes.
+
 ## Record a pull request merged outside delivery
 
 Migration 0228 (task d5ea8d9f). A supervisor or operator sometimes restores
