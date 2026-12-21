@@ -75,7 +75,8 @@ class FixtureRoot(unittest.TestCase):
         self.root = Path(self.temp.name)
         (self.root / 'vendor').mkdir()
         (self.root / 'scripts').mkdir()
-        for name in ('Dockerfile', 'Dockerfile.worker', 'scripts/Dockerfile.aq-git'):
+        for name in ('Dockerfile', 'Dockerfile.worker', 'scripts/Dockerfile.aq-git',
+                     'vendor/worker-native-sources.sha256'):
             shutil.copyfile(ROOT / name, self.root / name)
         self.manifest = json.loads((ROOT / 'vendor/git-candidate.json').read_text())
         git_release = self.root / 'vendor' / self.manifest['git']['archive']
@@ -188,6 +189,15 @@ class CandidateTests(FixtureRoot):
         self.assertEqual(sorted(REFRESH.write_stages(self.root, self.manifest)),
                          ['Dockerfile', 'Dockerfile.worker', 'scripts/Dockerfile.aq-git'])
         self.assertEqual(self.candidate()['git_lfs']['sha256'], '1' * 64)
+
+    def test_stages_check_covers_the_embedded_worker_native_sources(self):
+        inventory = self.root / 'vendor/worker-native-sources.sha256'
+        inventory.write_text('2' * 64 + '  crates/aq-worker/Cargo.toml\n')
+        with self.assertRaisesRegex(ValueError, 'stale: Dockerfile.worker'):
+            REFRESH.write_stages(self.root, self.manifest, check=True)
+        self.assertEqual(REFRESH.write_stages(self.root, self.manifest), ['Dockerfile.worker'])
+        self.assertIn("    '" + '2' * 64 + "  crates/aq-worker/Cargo.toml' \\\n",
+                      (self.root / 'Dockerfile.worker').read_text())
 
 
 @unittest.skipUnless(GIT, 'git is required for fetch fixtures')

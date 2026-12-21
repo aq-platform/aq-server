@@ -25,7 +25,7 @@ class TreeTests(unittest.TestCase):
         defects, summary = PREFLIGHT.preflight(ROOT)
         self.assertEqual(defects, [])
         worker = summary["dockerfiles"]["Dockerfile.worker"]["context_sources"]
-        self.assertIn("vendor/worker-native-sources.sha256", worker)
+        self.assertEqual(set(worker), PREFLIGHT.WORKER_RELEASE_CONTEXT)
         self.assertGreaterEqual(summary["dockerfiles"]["Dockerfile"]["checked_pins"], 2)
         self.assertRegex(summary["worker_source_revision"], "^[0-9a-f]{40}$")
 
@@ -63,10 +63,34 @@ class WorkerTreeTests(unittest.TestCase):
         self.assertEqual(self.worker_defects(), [])
 
     def test_a_missing_vendor_manifest_fails(self):
-        (self.root / "vendor/worker-native-sources.sha256").unlink()
+        (self.root / "vendor/worker-candidate.sha256").unlink()
         defects = self.worker_defects()
-        self.assertIn("Dockerfile.worker: COPY source vendor/worker-native-sources.sha256 is missing from the tree",
+        self.assertIn("Dockerfile.worker: COPY source vendor/worker-candidate.sha256 is missing from the tree",
                       defects)
+
+    def test_a_missing_native_source_inventory_fails(self):
+        (self.root / "vendor/worker-native-sources.sha256").unlink()
+        self.assertTrue(any(d.startswith("worker candidate:") and "worker-native-sources.sha256" in d
+                            for d in self.worker_defects()))
+
+    def test_a_context_file_the_host_build_lacks_fails(self):
+        # The #1008 regression: the worker build copied a file the host release
+        # adapter does not pass to it, so every deploy failed at the build stage.
+        dockerfile = self.root / "Dockerfile.worker"
+        text = dockerfile.read_text()
+        copy = "COPY vendor/aq-worker-source.tar.gz vendor/worker-candidate.sha256 vendor/worker-candidate.json ./\n"
+        self.assertIn(copy, text)
+        dockerfile.write_text(text.replace(copy, copy.replace(" ./", " vendor/worker-native-sources.sha256 ./")))
+        self.assertIn("Dockerfile.worker: COPY source vendor/worker-native-sources.sha256 is outside the host release "
+                      "build context (embed it in the Dockerfile, or update the host adapter before adding it)",
+                      self.worker_defects())
+
+    def test_a_stale_embedded_native_source_block_fails(self):
+        dockerfile = self.root / "Dockerfile.worker"
+        text = dockerfile.read_text()
+        digest = (self.root / "vendor/worker-native-sources.sha256").read_text()[:64]
+        dockerfile.write_text(text.replace(digest, "0" * 64, 1))
+        self.assertTrue(any("native source block is stale" in d for d in self.worker_defects()))
 
     def test_stale_native_source_digests_fail(self):
         path = self.root / "vendor/worker-native-sources.sha256"
@@ -87,8 +111,8 @@ class WorkerTreeTests(unittest.TestCase):
 
     def test_a_dockerignored_context_source_fails(self):
         with (self.root / ".dockerignore").open("a") as ignore:
-            ignore.write("vendor/worker-native-sources.sha256\n")
-        self.assertIn("Dockerfile.worker: COPY source vendor/worker-native-sources.sha256 is excluded by .dockerignore",
+            ignore.write("vendor/worker-candidate.sha256\n")
+        self.assertIn("Dockerfile.worker: COPY source vendor/worker-candidate.sha256 is excluded by .dockerignore",
                       self.worker_defects())
 
     def test_a_missing_target_fails(self):

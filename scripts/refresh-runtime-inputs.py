@@ -8,7 +8,8 @@ trusted build context; nothing is copied from a sibling checkout.
       Fetch `git archive --format=tar.gz REV` of aq-worker (REV must be on its
       protected branch), replace vendor/aq-worker-source.tar.gz, update
       vendor/worker-candidate.json and .sha256, and derive the shared session
-      and public contract sources and native source checksums from the archive.
+      and public contract sources and native source checksums from the archive
+      (vendor/worker-native-sources.sha256 and its copy in Dockerfile.worker).
       Contract dependency versions and manifests must already match upstream.
       The result must pass check-worker-candidate.py.
 
@@ -24,7 +25,9 @@ trusted build context; nothing is copied from a sibling checkout.
 
   refresh-runtime-inputs.py stages [--check]
       Regenerate (or check) scripts/Dockerfile.aq-git and the stages embedded
-      in Dockerfile and Dockerfile.worker from vendor/git-candidate.json.
+      in Dockerfile and Dockerfile.worker from vendor/git-candidate.json, and
+      the native source checksums embedded in Dockerfile.worker from
+      vendor/worker-native-sources.sha256.
 
   refresh-runtime-inputs.py verify
       Repeat-build check: refetch the pinned aq-git source, the Git LFS release
@@ -148,6 +151,8 @@ def refresh_worker(args, root):
         native = ''.join(f'{runtime_inputs.digest(tar.extractfile(name).read())}  {name}\n'
                          for name in WORKER.NATIVE_SOURCES)
     (root / 'vendor/worker-native-sources.sha256').write_text(native)
+    dockerfile = root / WORKER.NATIVE_DOCKERFILE
+    dockerfile.write_text(WORKER.with_native_sources(dockerfile.read_text(), native))
     set_roots(root)
     WORKER.candidate(official=True)
     return manifest
@@ -204,6 +209,9 @@ def write_stages(root, manifest, check=False):
         GIT.embedded_block(content, name)
         head, rest = content.split(GIT.BEGIN, 1)
         outputs[name] = head + GIT.BEGIN + builders + GIT.END + rest.split(GIT.END, 1)[1]
+    native = WORKER.NATIVE_DOCKERFILE
+    outputs[native] = WORKER.with_native_sources(outputs.get(native) or (root / native).read_text(),
+                                                 (root / 'vendor/worker-native-sources.sha256').read_text())
     stale = [name for name, text in outputs.items() if (root / name).read_text() != text]
     if check:
         if stale:

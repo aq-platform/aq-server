@@ -23,6 +23,14 @@ NATIVE_SOURCES = (
     'crates/aq-node-git/src/workspaces/sources.rs',
     'crates/aq-node-git/src/pin_update.rs',
 )
+# Dockerfile.worker embeds vendor/worker-native-sources.sha256 instead of copying
+# it: the host release build context lists the files it passes to the worker
+# build, and an added context file failed every deploy after X6r (#1008).
+NATIVE_DOCKERFILE = 'Dockerfile.worker'
+NATIVE_BEGIN = '# BEGIN PINNED WORKER NATIVE SOURCES\n'
+NATIVE_END = '# END PINNED WORKER NATIVE SOURCES\n'
+NATIVE_INVENTORY = '/candidate/worker-native-sources.sha256'
+NATIVE_LINE = re.compile(r'[0-9a-f]{64}  [A-Za-z0-9_./-]+')
 
 
 def verify_match(actual, expected, message):
@@ -32,6 +40,38 @@ def verify_match(actual, expected, message):
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def render_native_sources(inventory):
+    """The Dockerfile.worker block that writes `inventory` byte for byte."""
+    lines = inventory.splitlines()
+    if not lines or inventory != ''.join(line + '\n' for line in lines) \
+            or not all(NATIVE_LINE.fullmatch(line) for line in lines):
+        raise ValueError('vendor/worker-native-sources.sha256 is not a sha256sum inventory')
+    return (NATIVE_BEGIN
+            + '# Generated from vendor/worker-native-sources.sha256 by scripts/refresh-runtime-inputs.py; do not edit.\n'
+            + '# Written in-image so the worker build needs no extra context file.\n'
+            + "RUN printf '%s\\n' \\\n"
+            + ''.join(f"    '{line}' \\\n" for line in lines)
+            + f'    > {NATIVE_INVENTORY}\n'
+            + NATIVE_END)
+
+
+def with_native_sources(dockerfile, inventory):
+    """`dockerfile` with its embedded native source block replaced from `inventory`."""
+    if dockerfile.count(NATIVE_BEGIN) != 1 or dockerfile.count(NATIVE_END) != 1 \
+            or dockerfile.index(NATIVE_BEGIN) > dockerfile.index(NATIVE_END):
+        raise ValueError(f'{NATIVE_DOCKERFILE} lacks one embedded native source block')
+    head, rest = dockerfile.split(NATIVE_BEGIN, 1)
+    return head + render_native_sources(inventory) + rest.split(NATIVE_END, 1)[1]
+
+
+def verify_native_dockerfile():
+    path = ROOT / NATIVE_DOCKERFILE
+    text = path.read_text()
+    inventory = (ROOT / 'vendor/worker-native-sources.sha256').read_text()
+    verify_match(text, with_native_sources(text, inventory),
+                 f'{NATIVE_DOCKERFILE} native source block is stale; run refresh-runtime-inputs.py stages')
 
 
 def source_archive(manifest):
@@ -127,6 +167,7 @@ def candidate(official=False):
     archive = source_archive(manifest)
     contracts = json.loads((ROOT / "vendor/worker-contracts.json").read_text())
     verify_archive(archive, manifest, contracts)
+    verify_native_dockerfile()
     return manifest
 
 

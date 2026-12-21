@@ -36,7 +36,22 @@ FROM rust:1.96.1-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f
 WORKDIR /candidate
 ARG AQ_SOURCE_REVISION
 ARG AQ_WORKER_ARCHIVE_SHA256
-COPY vendor/aq-worker-source.tar.gz vendor/worker-candidate.sha256 vendor/worker-candidate.json vendor/worker-native-sources.sha256 ./
+COPY vendor/aq-worker-source.tar.gz vendor/worker-candidate.sha256 vendor/worker-candidate.json ./
+# BEGIN PINNED WORKER NATIVE SOURCES
+# Generated from vendor/worker-native-sources.sha256 by scripts/refresh-runtime-inputs.py; do not edit.
+# Written in-image so the worker build needs no extra context file.
+RUN printf '%s\n' \
+    '3b29a42c27839c5bdee7d34e69c826a618f4b326e67489cea4ed00d5a1d3ad4a  crates/aq-worker/Cargo.toml' \
+    'f6458b4f7f020a3b27de8f937109a81ee77924d6294d9ac2d25076bb5bcd1428  crates/aq-worker/src/native/hydration.rs' \
+    'c25ee39c78986b980e1bce999d33e1e6907c710e44d513d122fc10d4ad3a79ff  crates/aq-node-git/Cargo.toml' \
+    '7d0d884e279d99ca2ff6b93eaa36256a4173da7c0bfea7011622d673bdbf655f  crates/aq-node-git/src/lib.rs' \
+    '1bd2d713f247077549694f09315cfe1c538bc23d3846c7fa3c83d53100848906  crates/aq-node-git/src/transport/lfs.rs' \
+    '00d04c2804c1fcca3cbd5e3b61d3d832261c64ad601a4ff1f2f44b667f82929a  crates/aq-node-git/src/lfs/candidate.rs' \
+    '31f764e0e82c230acb41e457438775121a74b2807a957630acb4a71daf594391  crates/aq-node-git/src/workspaces.rs' \
+    'd0fcf4f12dc1eaf759a68e500f0959e511c6f64eb6748f37f578f5041cfbaebf  crates/aq-node-git/src/workspaces/sources.rs' \
+    'b0ac0e915a58497964db0930ac61b7b6bfbb3f47fddeba65b4f3fe7a89ddc6ea  crates/aq-node-git/src/pin_update.rs' \
+    > /candidate/worker-native-sources.sha256
+# END PINNED WORKER NATIVE SOURCES
 RUN sha256sum --check worker-candidate.sha256 \
     && test "$AQ_WORKER_ARCHIVE_SHA256" = "$(cut -d ' ' -f 1 worker-candidate.sha256)" \
     && test -n "$AQ_SOURCE_REVISION" \
