@@ -60,6 +60,9 @@ pub struct HostConfig {
     pub command_timeout_secs: u64,
     /// Builds or fetches `AQ_HOST_COMMIT`; the running build is untouched.
     pub build: Option<Vec<String>>,
+    /// Optional private build log. `{operation_id}` is replaced by the request
+    /// UUID. Only a failed build's fresh log is read, redacted and bounded.
+    pub build_log: Option<PathBuf>,
     /// Runs migrations for `AQ_HOST_COMMIT`. Omit it when the server migrates at boot.
     pub migrate: Option<Vec<String>>,
     /// Makes `AQ_HOST_COMMIT` the running build and restarts the service.
@@ -111,6 +114,9 @@ impl HostConfig {
         }
         if config.poll_secs == 0 || config.command_timeout_secs == 0 {
             return Err("poll_secs and command_timeout_secs must be above 0".into());
+        }
+        if config.build_log.as_ref().is_some_and(|p| !p.is_absolute()) {
+            return Err("build_log must be an absolute path".into());
         }
         Ok(config)
     }
@@ -220,7 +226,25 @@ impl CommandHost {
             ),
         };
         let Some(ending) = ending else { return Ok(()) };
-        let logs = self.logs(request, name).await;
+        // The release adapter may redirect all of its child's output to a
+        // private operation log and print only the path on stderr. Never read
+        // a path supplied by command output: the host operator chooses it.
+        let build_log = (name == "build")
+            .then_some(self.config.build_log.as_ref())
+            .flatten()
+            .and_then(|path| {
+                let path = PathBuf::from(
+                    path.to_string_lossy()
+                        .replace("{operation_id}", &request.operation_id.to_string()),
+                );
+                rollout::read_fresh_log(&path, started)
+            })
+            .map(|text| output::diagnostic_tail(&text, &self.secrets));
+        let mut logs = self.logs(request, name).await;
+        if let Some(tail) = build_log.filter(|text| !text.is_empty()) {
+            logs.push_str("\nbuild log (last lines):\n");
+            logs.push_str(&tail);
+        }
         let mut detail = output::failure(name, argv, &ending, &err, &out, &logs, &self.secrets);
         let log = self
             .config
@@ -507,6 +531,102 @@ mod tests {
         let error = HostConfig::from_toml("spool_dir='/x'\nhealth_url='u'\nbuild=[]").unwrap_err();
         assert!(error.contains("build is an empty command"), "{error}");
         assert!(HostConfig::from_toml("spool_dir='/x'\nhealth_url='u'\npoll_secs=0").is_err());
+        assert!(
+            HostConfig::from_toml("spool_dir='/x'\nhealth_url='u'\nbuild_log='relative.log'")
+                .unwrap_err()
+                .contains("build_log must be an absolute path")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_private_release_build_log_reaches_the_failed_receipt_and_settlement() {
+        use crate::executor::execute;
+        use crate::protocol::{DETAIL_MAX_BYTES, ErrorCode, Outcome};
+        use crate::settle::{State, from_receipt};
+        let dir = tempfile::tempdir().unwrap();
+        let req = request();
+        let operation_dir = dir
+            .path()
+            .join("operations")
+            .join(req.operation_id.to_string());
+        std::fs::create_dir_all(&operation_dir).unwrap();
+        let log = operation_dir.join("release-build.log");
+        let template = dir
+            .path()
+            .join("operations/{operation_id}/release-build.log");
+        let script = dir.path().join("prepare.sh");
+        std::fs::write(
+            &script,
+            r#"log="$1/operations/$AQ_HOST_OPERATION_ID/release-build.log"
+{
+    seq 1 5000
+    echo 'stage: release.py prepare / check-image'
+    echo "API_TOKEN=$2"
+    echo 'error: server image feature set mismatch'
+} > "$log"
+echo "Private host build diagnostics: operations/$AQ_HOST_OPERATION_ID/release-build.log" >&2
+exit 1
+"#,
+        )
+        .unwrap();
+        let secret = ["sk", "-", "test-value-for-private-build-log"].concat();
+        let h = host_at(
+            dir.path(),
+            &format!(
+                "build=['sh',{script:?},{root:?},{secret:?}]\nbuild_log={template:?}",
+                root = dir.path(),
+            ),
+        );
+        let receipt = execute(&h, &req, &|| 0).await;
+        assert_eq!(receipt.outcome, Outcome::Failed);
+        assert_eq!(receipt.error, Some(ErrorCode::BuildFailed));
+        assert!(receipt.well_formed() && receipt.detail.len() <= DETAIL_MAX_BYTES);
+        let spool = Spool::new(dir.path());
+        spool.write_receipt(&receipt).unwrap();
+        let persisted = spool.receipt(req.operation_id).unwrap().unwrap();
+        let settlement = from_receipt(req.kind, req.commit.as_deref(), &persisted);
+        assert_eq!(settlement.state, State::Failed);
+        let detail = &settlement.detail;
+        assert!(
+            detail.starts_with("build: ") && detail.contains("exit code 1"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("stage: release.py prepare / check-image\nAPI_TOKEN=[redacted]\nerror: server image feature set mismatch"),
+            "{detail}"
+        );
+        assert!(
+            !detail.contains(&secret) && !detail.contains("\n1\n"),
+            "{detail}"
+        );
+
+        // A stale file, a missing operation log, and another failing step must
+        // not attribute an earlier build's diagnostics to this failure.
+        let h = host_at(
+            dir.path(),
+            &format!("build=['false']\nrestart=['false']\nbuild_log={template:?}"),
+        );
+        let old = std::time::SystemTime::now() - Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&log)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let stale = h
+            .build(&req, req.commit.as_deref().unwrap())
+            .await
+            .unwrap_err();
+        assert!(!stale.contains("feature set mismatch"), "{stale}");
+        std::fs::remove_file(&log).unwrap();
+        let missing = h
+            .build(&req, req.commit.as_deref().unwrap())
+            .await
+            .unwrap_err();
+        assert!(!missing.contains("feature set mismatch"), "{missing}");
+        std::fs::write(&log, "error: server image feature set mismatch").unwrap();
+        let restart = h.restart(&req).await.unwrap_err();
+        assert!(!restart.contains("feature set mismatch"), "{restart}");
     }
 
     #[tokio::test]

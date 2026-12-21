@@ -505,6 +505,9 @@ fn build_worker_router_inner(
         ))
         .merge(profiled_execution::started::routes(state.clone()))
         .merge(profiled_execution::stopped::routes(state.clone()))
+        .merge(profiled_execution::disposition::source_loss::routes(
+            state.clone(),
+        ))
         .merge(profiled_execution::no_grant::routes(state.clone()))
         .merge(profiled_execution::terminal_retention::routes(
             state.clone(),
