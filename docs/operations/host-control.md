@@ -162,12 +162,44 @@ are active on the host. Disable the timer where host-control deploys.
    and the like), credential assignments, URL passwords, bearer tokens,
    provider keys and private key blocks are replaced by `[redacted]`, and the
    whole is at most 2048 bytes. `aq-host-control` logs the same text. It can
-   only show what the command writes to its own stdout and stderr. A command
+   show what the command writes to its own stdout and stderr. A command
    that wrote nothing is reported as `... wrote nothing to stdout or stderr`.
    So a `build` wrapper that keeps a log file should also `tee` it to its
    output, print a line naming each stage before it runs (for example
    `stage: pull release`, `stage: docker build`, `stage: migration check`,
    `stage: image tag`), and print why it exits non-zero.
+
+   **Private release build logs.** If the build adapter prints only
+   `Private host build diagnostics: operations/<operation>/release-build.log`,
+   set `build_log` in the host file to that log's absolute path, for example:
+
+   ```toml
+   build_log = "/var/lib/aq/host-control/operations/{operation_id}/release-build.log"
+   ```
+
+   Use the installed adapter's actual operations directory. The host replaces
+   `{operation_id}` with the request UUID; it never follows a path printed by
+   a command. After a failed `build`, it reads at most the final 64 KiB of a
+   log modified during that step (with one second of filesystem clock slack).
+   Missing, unreadable and stale logs leave the command diagnostics intact.
+   The log is redacted by the same rules, then limited to 40 lines and 8192
+   bytes before inclusion under `host logs`; the whole receipt detail still
+   fits in 2048 bytes, so fewer lines may fit. Keep step names and the final
+   error at the end of the adapter's log. The running release is untouched.
+   Install and restart the updated host daemon before adding this key; older
+   daemons reject unknown configuration keys. A server image update alone
+   does not install it. No server receipt schema update is required.
+
+   The local regression
+   `cargo test -p aq-host-control --locked --lib host::tests::a_private_release_build_log_reaches_the_failed_receipt_and_settlement`
+   exercises a preparation wrapper that redirects output and prints only the
+   private path. It proves receipt diagnostics and redaction, not the cause
+   of operation `56357a18-2140-416b-8eec-112595f0b502`. Reproducing that build
+   requires the installed host-owned `release.py`, its service environment
+   and retained log, which are not repository inputs. Inspect those before
+   changing release gates or claiming the build defect repaired. After the
+   host repair, a separately approved deploy must confirm
+   `server.status.deployed_commit` equals the qualified target commit.
 
    **A rollout script must put its failing probe and log tail in the
    receipt.** A step that sends a sub-command's output to a file (a supervisor
