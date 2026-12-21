@@ -10,4 +10,4 @@ ALTER TABLE stopped_source_custody
    AND report->>'boot_id' IS NOT DISTINCT FROM boot_id::TEXT
  );
 SET LOCAL lock_timeout TO DEFAULT;
-UPDATE meta SET value='339' WHERE key='state_format_version';
+UPDATE meta SET value='341' WHERE key='state_format_version';
