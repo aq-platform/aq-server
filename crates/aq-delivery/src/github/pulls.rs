@@ -57,6 +57,8 @@ struct WireGitObject {
 struct WirePull {
     number: u64,
     #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
     node_id: Option<String>,
     html_url: String,
     state: String,
@@ -219,6 +221,36 @@ impl<'a> Session<'a> {
             )),
         }
     }
+    async fn fresh_pull(
+        &self,
+        filter: &str,
+        head: &str,
+        base: &str,
+        marker: &str,
+    ) -> GitHubResult<Option<PullRequest>> {
+        for page in 1.. {
+            let pulls: Vec<WirePull> = self
+                .call(ApiRequest::new(Method::GET, "/pulls").query(&[
+                    ("state", "all"),
+                    ("head", filter),
+                    ("base", base),
+                    ("per_page", "100"),
+                    ("page", &page.to_string()),
+                ]))
+                .await?;
+            if let Some(pr) = pulls.iter().find(|pr| {
+                pr.head.name == head
+                    && pr.base.name == base
+                    && pr.body.as_deref().is_some_and(|body| body.contains(marker))
+            }) {
+                return Ok(Some(self.pull(pr.number).await?.pull()?));
+            }
+            if pulls.len() < GITHUB_MAX_PER_PAGE {
+                return Ok(None);
+            }
+        }
+        unreachable!()
+    }
     /// Every page of a list endpoint; `items` picks the page's entries.
     async fn pages(
         &self,
@@ -286,6 +318,67 @@ impl GitHubApp {
 
 #[async_trait::async_trait]
 impl GitHubAdapter for GitHubApp {
+    async fn branch_open_pull_request(
+        &self,
+        repo: &GitHubRepository,
+        head: &str,
+    ) -> GitHubResult<Option<PullRequest>> {
+        let head = short_branch(head)?;
+        let session = Session::new(self, repo).await?;
+        let filter = format!("{}:{head}", repo.owner);
+        let pulls: Vec<WirePull> = session
+            .call(
+                ApiRequest::new(Method::GET, "/pulls")
+                    .query(&[("state", "open"), ("head", &filter)]),
+            )
+            .await?;
+        match pulls.first() {
+            None => Ok(None),
+            Some(pr) if pr.head.name == head => Ok(Some(session.pull(pr.number).await?.pull()?)),
+            _ => Err(GitHubApiError::Protocol(
+                "open pull request branch differs".into(),
+            )),
+        }
+    }
+
+    async fn open_fresh_or_find(
+        &self,
+        operation: uuid::Uuid,
+        repo: &GitHubRepository,
+        (head, base): (&str, &str),
+        (title, body): (&str, &str),
+    ) -> GitHubResult<PullRequest> {
+        let head = short_branch(head)?;
+        let base = short_branch(base)?;
+        let session = Session::new(self, repo).await?;
+        let marker = format!("<!-- aq-retained-pr:{operation} -->");
+        let filter = format!("{}:{head}", repo.owner);
+        if let Some(pr) = session.fresh_pull(&filter, head, base, &marker).await? {
+            return Ok(pr);
+        }
+        if self.branch_open_pull_request(repo, head).await?.is_some() {
+            return Err(GitHubApiError::InvalidInput("open_pull_request_exists"));
+        }
+        let body = format!("{body}\n\n{marker}");
+        let body = json!({"head":head,"base":base,"title":title,"body":body});
+        match session
+            .call::<WirePull>(ApiRequest::new(Method::POST, "/pulls").json(&body))
+            .await
+        {
+            Ok(pr) => pr.pull(),
+            Err(error @ GitHubApiError::Invalid { .. }) => {
+                if let Some(pr) = session.fresh_pull(&filter, head, base, &marker).await? {
+                    Ok(pr)
+                } else if self.branch_open_pull_request(repo, head).await?.is_some() {
+                    Err(GitHubApiError::InvalidInput("open_pull_request_exists"))
+                } else {
+                    Err(error)
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     async fn repair_finding(
         &self,
         repo: &GitHubRepository,
