@@ -296,7 +296,7 @@ def failure_annotations(record):
                                     node.get("log_tail") or "no log"))
         if found.get("server_log_tail"):
             lines.append(annotation(f"{case['id']}: server log", found["server_log_tail"]))
-        state = {key: found[key] for key in ("handoffs", "refusals", "error") if found.get(key)}
+        state = {key: found[key] for key in ("handoffs", "refusals", "refusal_log", "error") if found.get(key)}
         if state or case.get("diagnostics_error"):
             lines.append(annotation(f"{case['id']}: handoffs and refusals",
                                     json.dumps({**state, "diagnostics_error": case.get("diagnostics_error")},

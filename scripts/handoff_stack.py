@@ -94,10 +94,25 @@ def verify_programs(identity, directory):
     return verified
 
 
-def node_document(socket, template_tag, template_id):
+def node_document(socket, image, digest):
     """What scripts/profiled.py reads as the node's docker-local settings (BASE/worker/node.json)."""
     return {"docker_local": {"socket": socket, "shared_root_fs": True,
-                             "templates": [{"image": template_tag, "digest": template_id}]}}
+                             "templates": [{"image": image, "digest": digest}]}}
+
+
+PINNED = re.compile(r"[a-z0-9][a-z0-9./:_-]*@(sha256:[0-9a-f]{64})")
+
+
+def pinned_template(repo_digests):
+    """The template's launch reference as the sandbox daemon holds it. aq-worker's docker-local
+    backend accepts only `name@sha256:<digest>` and resolves it through the image's RepoDigests
+    (DockerLocalConfig check_templates, holds_image); with a bare tag every slot reported no
+    launch template and every poll was refused (CI run 50830312841)."""
+    for reference in repo_digests or []:
+        found = PINNED.fullmatch(str(reference))
+        if found:
+            return reference, found[1]
+    raise hs.ScenarioError(f"the sandbox daemon reports no digest-pinned reference for the template: {repo_digests!r}")
 
 
 def shell_quote(text):
@@ -398,6 +413,9 @@ class ImageBackend:
                                                         "--version"), label="template-version").strip()
         if version != TEMPLATE_VERSION:
             raise hs.ScenarioError(f"the sandbox template reports {version!r}, not the handoff fixture")
+        digests = self.session.run(self.session.sandbox("image", "inspect", "--format", "{{json .RepoDigests}}",
+                                                        self.template["sandbox_image_id"]), label="template-digests")
+        self.template["launch_image"], self.template["launch_digest"] = pinned_template(json.loads(digests or "null"))
         self.ids["sandbox_template"] = self.template
         self.ids["handoff_fixture_sha256"] = sha_file(ROOT / "scripts/handoff-fixture-agent.py")
 
@@ -480,8 +498,8 @@ class ImageBackend:
         """scripts/profiled.py with the copied runtime, then import the disposable login."""
         worker = self.base / "worker"
         worker.mkdir(parents=True, exist_ok=True)
-        (worker / "node.json").write_text(json.dumps(node_document(self.socket, self.template_tag,
-                                                                   self.template["sandbox_image_id"])))
+        (worker / "node.json").write_text(json.dumps(node_document(self.socket, self.template["launch_image"],
+                                                                   self.template["launch_digest"])))
         config = self.base / "node/config"
         config.mkdir(parents=True, exist_ok=True)
         # Service machines are allowed through allow_enrolled_nodes; the seed node fills the list.
@@ -663,8 +681,24 @@ class ImageBackend:
             registered = self.rows("SELECT to_json(state -> 'identity' IS NOT NULL) FROM execution_nodes "
                                    "WHERE node_id = :'p0'", worker["node_id"], label="node-registered")
             raise hs.ScenarioError(f"attempts so far: {json.dumps(seen)}; offer refusals: {json.dumps(refusals)}; "
-                                   f"{worker['name']} registered: {json.dumps(registered[0] if registered else None)}")
+                                   f"{worker['name']} registered: {json.dumps(registered[0] if registered else None)}; "
+                                   f"inventory: {json.dumps(self.inventory(worker))}; "
+                                   f"admission: {json.dumps(self.admission(task))[:1500]}")
         return self.wait(f"task {task} running on {worker['name']}", running, RUNNING_S)
+
+    def inventory(self, worker):
+        """The node's committed inventory snapshot: a poll without a current one is refused."""
+        return self.rows("SELECT json_build_object('boot_id', boot_id, 'sequence', sequence, "
+                         "'expires_at_ms', snapshot -> 'expires_at_ms') FROM intelligence_node_snapshots "
+                         "WHERE node_id = :'p0'", worker["node_id"], label="node-inventory")
+
+    def admission(self, task):
+        """task.admission.inspect: the owner's read of why a task is or is not offered."""
+        try:
+            return self.http(f"{self.server}/api/human/projects/{self.dev.PROJECT}/tasks/{task}/admission",
+                             expected=None)
+        except OSError as error:
+            return f"unreadable: {error}"
 
     def eligible(self, task):
         _, ready = self.http(self.graph_url("/ready"), token=self.graph_token())
@@ -850,6 +884,11 @@ class ImageBackend:
                                                     label=f"server-log-{case}", check=False)[-6000:]
             found["handoffs"] = self.rows("SELECT row_to_json(h) FROM attempt_handoffs h", label="all-handoffs")
             found["refusals"] = self.rows("SELECT row_to_json(r) FROM task_offer_refusals r", label="all-refusals")
+            # The server's own refusal checks (target aq_refusal), from the owner's platform diagnostics ring.
+            _, platform = self.http(self.server + "/api/platform/diagnostics", expected=None)
+            lines = ((platform or {}).get("server_log") or {}).get("lines") or [] if isinstance(platform, dict) else []
+            found["refusal_log"] = sorted({line.get("text", "") for line in lines
+                                           if line.get("target") == "aq_refusal"})[:20]
         except (hs.ScenarioError, OSError, subprocess.SubprocessError, ValueError) as error:
             found["error"] = str(error)
         return found

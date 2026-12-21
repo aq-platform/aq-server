@@ -508,6 +508,12 @@ class ImageBackendTest(unittest.TestCase):
         document = stack.node_document("/run/user/1/aq-sandbox/podman.sock", "t:candidate", "sha256:" + "b" * 64)
         self.assertEqual(document["docker_local"]["templates"], [{"image": "t:candidate", "digest": "sha256:" + "b" * 64}])
         self.assertTrue(document["docker_local"]["shared_root_fs"])
+        # aq-worker accepts only a digest-pinned template and resolves it through RepoDigests.
+        pinned = "localhost/t@sha256:" + "c" * 64
+        self.assertEqual(stack.pinned_template(["t:candidate", pinned]), (pinned, "sha256:" + "c" * 64))
+        for digests in (None, [], ["t:candidate"], ["t@sha256:short"]):
+            with self.assertRaisesRegex(hs.ScenarioError, "no digest-pinned reference"):
+                stack.pinned_template(digests)
 
     def test_result_media_root_exists_before_the_server_restarts(self):
         # profiled.py configure writes [result_media]; the server opens that root at startup
@@ -621,9 +627,13 @@ class ImageBackendTest(unittest.TestCase):
         backend.wait = lambda title, check, seconds: check()
         backend.attempt_rows = lambda task: []
         node = {"name": "worker-one", "node_id": "worker-one-id"}
+        backend.admission = lambda task: (200, {"state": "excluded"})
+        inventory = [{"boot_id": "b", "sequence": 1, "expires_at_ms": 2}]
         for rows, shown in (([False], "false"), ([], "null")):
-            backend.rows = lambda query, *params, label="sql", rows=rows: rows if label == "node-registered" else []
-            with self.assertRaisesRegex(hs.ScenarioError, f"worker-one registered: {shown}$"):
+            backend.rows = lambda query, *params, label="sql", rows=rows: (
+                rows if label == "node-registered" else inventory if label == "node-inventory" else [])
+            with self.assertRaisesRegex(hs.ScenarioError, f"worker-one registered: {shown}; "
+                                        r'inventory: \[\{"boot_id": "b".*admission: \[200, \{"state": "excluded"\}\]$'):
                 backend.wait_running("task", node)
 
     def test_pickup_uses_durable_grant_for_a_fast_attempt(self):
@@ -654,6 +664,7 @@ class ImageBackendTest(unittest.TestCase):
         backend.wait = lambda title, check, seconds: check()
         node = {"name": "worker-one", "node_id": "worker-one-id"}
         backend.attempt_rows = lambda task: [{"attempt_id": "a1", "node": "other", "started": False, "base": None}]
+        backend.admission = lambda task: None
         backend.rows = lambda query, *params, label="sql": [{"code": "no_capacity"}] if label == "task-refusals" else []
         with self.assertRaisesRegex(hs.ScenarioError, r'"attempt_id": "a1".*"exported": false.*no_capacity'):
             backend.wait_running("task", node)
