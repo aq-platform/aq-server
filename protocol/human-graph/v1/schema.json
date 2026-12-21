@@ -4514,6 +4514,45 @@
               "recorded_at_ms"
             ],
             "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "description": "The task names retained result `result_id` (`git-result:<id>` label) as its verification input and AQ cannot pin that result's exact head from central aq-git for the attempt's Git history. `reason` is the server reason code and `action` the next action; nothing is published. `recorded_at_ms` is the last change.",
+            "properties": {
+              "code": {
+                "const": "verification_result_unavailable"
+              },
+              "result_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 96
+              },
+              "action": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "message": {
+                "type": "string",
+                "maxLength": 1024
+              },
+              "recorded_at_ms": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "code",
+              "result_id",
+              "reason",
+              "action",
+              "message",
+              "recorded_at_ms"
+            ],
+            "additionalProperties": false
           }
         ]
       },

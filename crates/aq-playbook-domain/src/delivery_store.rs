@@ -1580,6 +1580,8 @@ fn result_event_id(
 
 /// The last emitted event has a stable key even before its payload fans out.
 /// A missing row or a legacy acknowledgement uses the work.read history.
+/// A held event (`unknown`) is outstanding: a retry delivers it, so a
+/// second event for the same result would become a second run.
 async fn event_outstanding(
     db: &mut PgConnection,
     namespace: (Uuid, i64),
@@ -1587,11 +1589,10 @@ async fn event_outstanding(
 ) -> Result<Option<(bool, bool)>> {
     let status = sqlx::query_as::<_, (Option<bool>, bool)>(
         "SELECT CASE
-           WHEN status='pending' OR (status='engine_accepted' AND NOT fanout_complete) THEN TRUE
+           WHEN status IN ('pending','unknown') OR (status='engine_accepted' AND NOT fanout_complete) THEN TRUE
            WHEN status='engine_accepted' AND jsonb_typeof(engine_receipt->'runs')='array' THEN
              EXISTS (SELECT 1 FROM jsonb_array_elements_text(engine_receipt->'runs') AS r(id)
                      WHERE NOT playbook_run_finished($1,$2,r.id))
-           WHEN status='unknown' THEN FALSE
          END, fanout_complete
          FROM playbook_outbox
          WHERE namespace_id=$1 AND generation=$2 AND producer='aq.host.bridge@1' AND event_id=$3",

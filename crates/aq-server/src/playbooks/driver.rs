@@ -45,6 +45,8 @@ pub struct Driver {
     /// Rolling deletion: one bridge table per quantum, in turn.
     retention: aq_playbook_host::retention::Retention,
     pruned: std::sync::atomic::AtomicUsize,
+    /// The owner's reacquisition count the engine last recovered after.
+    recovered: std::sync::atomic::AtomicU64,
     /// Why the last quantum failed or skipped a source; `None` when clean.
     reason: Mutex<Option<String>>,
     automatic: std::sync::atomic::AtomicU8,
@@ -88,18 +90,22 @@ impl Driver {
         S: Storage + 'static,
         F: FnOnce() -> std::result::Result<S, aq_playbook_host::Error> + Send + 'static,
     {
+        let mut once = Some(factory);
+        let factory = move || (once.take().ok_or(aq_playbook_host::Error::Stopped)?)();
         let opened = Self::open(service, limits, factory).await;
         opened.map_err(|(error, _)| error)
     }
     /// [`Self::start`]; a failure comes with its cause in words (no secrets).
+    /// `factory` is called again to take the namespace on a new session when
+    /// the engine's session is lost ([`Owner::start_reacquiring`]).
     pub(super) async fn open<S, F>(
         service: Service,
         limits: Limits,
-        factory: F,
+        mut factory: F,
     ) -> std::result::Result<Self, (Error, String)>
     where
         S: Storage + 'static,
-        F: FnOnce() -> std::result::Result<S, aq_playbook_host::Error> + Send + 'static,
+        F: FnMut() -> std::result::Result<S, aq_playbook_host::Error> + Send + 'static,
     {
         let lost = |error: Error| (error, "the acquired runtime owner was lost".to_string());
         let settings = DriverSettings::new(&limits);
@@ -122,7 +128,7 @@ impl Driver {
             }
             Ok(store)
         };
-        let owner = Owner::start_registered(
+        let owner = Owner::start_reacquiring(
             aq_playbook_host::Registration::new(namespace, limits, service.registry().clone()),
             guarded_factory,
             move |acquired| {
@@ -179,6 +185,7 @@ impl Driver {
             tick_deadline: settings.tick_deadline,
             retention: settings.retention,
             pruned: Default::default(),
+            recovered: Default::default(),
             reason: Mutex::default(),
             automatic: std::sync::atomic::AtomicU8::new(0),
             stopped_ack: std::sync::atomic::AtomicBool::new(false),
