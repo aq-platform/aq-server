@@ -418,8 +418,9 @@ async fn inspect_replacement(
 /// without a result (`stopped_attempt_settlements`).
 pub const STOPPED_SETTLEMENT_FORMAT: u32 = 337;
 
-/// How the server settled a stopped attempt that reported no result: its
-/// trigger, the effects and source dispositions and their evidence.
+/// How the server settled a stopped attempt (no result, or a result naming no
+/// pending effect): its trigger, the effects and source dispositions and their
+/// evidence.
 pub async fn stopped_settlement(
     conn: &mut sqlx::PgConnection,
     attempt: uuid::Uuid,

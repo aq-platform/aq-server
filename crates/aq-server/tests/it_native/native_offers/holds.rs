@@ -300,8 +300,10 @@ async fn uncertain_effects_receive_due_recovery_without_restarting_the_worker() 
     check_attempt_recovery(state).await.unwrap();
     let readiness = work(&c, task).await;
     assert_eq!(readiness["state"], "held");
-    assert_eq!(readiness["recovery"]["owner"], "aq_worker");
-    assert_eq!(readiness["recovery"]["action"], "reconcile_worker_effects");
+    // Task 7d3c1e52: the server settles a stopped attempt's effects; no
+    // worker route takes an effects receipt.
+    assert_eq!(readiness["recovery"]["owner"], "aq_server");
+    assert_eq!(readiness["recovery"]["action"], "settle_stopped_effects");
     assert!(readiness["recovery"].get("owner_decision").is_none());
     assert_eq!(notices().await, 1);
     let first_due = chrono::DateTime::parse_from_rfc3339(

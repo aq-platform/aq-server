@@ -33,6 +33,8 @@ def load(name, path):
 
 CHECKER = load('git_candidate', 'scripts/check-git-candidate.py')
 CANDIDATE = json.loads((ROOT / 'vendor/git-candidate.json').read_text())
+WORKER = json.loads((ROOT / 'vendor/worker-candidate.json').read_text())
+NATIVE = (ROOT / 'vendor/worker-native-sources.sha256').read_bytes()
 FIXTURE_BINARY = 'a1' * 32
 
 
@@ -73,6 +75,8 @@ def observation(candidate=CANDIDATE):
         'path_git': checks.GIT, 'path_git_lfs': checks.GIT_LFS, 'path_aq_git': checks.AQ_GIT,
         'usr_bin_git': checks.GIT, 'usr_bin_git_lfs': checks.GIT_LFS,
         'candidate': b64(candidate), 'attestation': b64(attestation), 'worker_pins': b64(worker_pins(candidate)),
+        'worker_candidate': b64(WORKER), 'worker_version': f"aq-worker {WORKER['version']}+{WORKER['source_revision']}",
+        'worker_native_sources': base64.b64encode(NATIVE).decode(),
         'sha_aq_git': FIXTURE_BINARY, 'sha_git': 'b2' * 32, 'sha_git_lfs': 'c3' * 32,
         'git_version': 'git version ' + candidate['git']['version'],
         'capabilities': b64(capabilities(candidate['contract'])),
@@ -226,7 +230,8 @@ class ProductSmokeDriverTests(unittest.TestCase):
         self.snapshot = Path(self.temp.name) / 'source'
         (self.snapshot / 'vendor').mkdir(parents=True)
         shutil.copyfile(ROOT / 'vendor/git-candidate.json', self.snapshot / 'vendor/git-candidate.json')
-        self.fixture.record.update(git_candidate=CANDIDATE, worker_candidate={'source_revision': 'd' * 40},
+        (self.snapshot / 'vendor/worker-native-sources.sha256').write_bytes(NATIVE)
+        self.fixture.record.update(git_candidate=CANDIDATE, worker_candidate=WORKER,
                                    source_revision='e' * 40, images=[
                                        {'Id': 'sha256:' + '1' * 64, 'RepoTags': ['server:candidate'], 'RepoDigests': []},
                                        {'Id': 'sha256:' + '2' * 64, 'RepoTags': ['worker:candidate'], 'RepoDigests': []}])
@@ -258,6 +263,21 @@ class ProductSmokeDriverTests(unittest.TestCase):
         pins['inputs']['aq-git-source.tar.gz']['source_revision'] = 'f3660a89cbeac0e068105af2926dfdcb06a1daad'
         self.outputs['worker-git-runtime']['worker_pins'] = b64(pins)
         with self.assertRaisesRegex(ValueError, 'stale worker source pin'):
+            self.fixture.verify_git_images(self.snapshot, self.images())
+
+    def test_old_worker_executable_with_current_clients_is_refused(self):
+        self.outputs['worker-git-runtime']['worker_version'] = 'aq-worker 0.5.1+' + 'd' * 40
+        with self.assertRaisesRegex(ValueError, 'worker executable version differs'):
+            self.fixture.verify_git_images(self.snapshot, self.images())
+
+    def test_edited_worker_manifest_is_refused(self):
+        self.outputs['worker-git-runtime']['worker_candidate'] = b64(dict(WORKER, source_revision='d' * 40))
+        with self.assertRaisesRegex(ValueError, 'packaged worker candidate differs'):
+            self.fixture.verify_git_images(self.snapshot, self.images())
+
+    def test_native_source_evidence_is_required(self):
+        del self.outputs['worker-git-runtime']['worker_native_sources']
+        with self.assertRaisesRegex(ValueError, 'native source evidence differs'):
             self.fixture.verify_git_images(self.snapshot, self.images())
 
     def test_wrong_server_binary_fails(self):
