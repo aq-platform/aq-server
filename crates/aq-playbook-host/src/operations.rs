@@ -455,7 +455,8 @@ impl<S: Storage, H: DomainHost> Runtime<'_, S, H> {
         let event = {
             let mut event = event;
             if event.scope.starts_with("project:") {
-                let state = self.engine.snapshot().map_err(engine_error)?;
+                // A storage failure is unknown (delivered again), not a refusal (held).
+                let state = self.engine.snapshot().map_err(runner_error)?;
                 if crate::project_scopes::legacy_delivery(&state, producer, epoch, &event)
                     .map_err(engine_error)?
                 {
