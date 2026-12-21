@@ -542,6 +542,9 @@ impl Service {
         if !DELIVERY_COMMANDS.contains(&op.command.as_str()) {
             return Err(Error::Invalid);
         }
+        if op.command == "branch.publish" && !super::delivery_lfs::due(&op.request, self.now()?) {
+            return Ok(false);
+        }
         let completion = self
             .delivery_runs()?
             .dispatch(operation, &op.command, &op.request, || self.now())
@@ -549,6 +552,34 @@ impl Service {
         let Some(completion) = completion else {
             return Ok(false);
         };
+        if op.command == "branch.publish"
+            && op.request["result_ready"].is_object()
+            && completion.outcome == "refused"
+            && completion.output["reason"] == "unreachable"
+            && matches!(
+                completion.diagnostic,
+                Some("git_error" | "git_transport" | "git_protocol" | "reconciliation_required")
+            )
+            && let Some(runtime) = &self.ports()?.state.source_retention
+            && let Some(project) = op.request["project"].as_str().and_then(|s| s.parse().ok())
+            && let Some(target) = self.ports()?.delivery_ops.target(project).await?
+        {
+            let (limits, _) = aq_role_settings::delivery_limits(&self.pool)
+                .await
+                .map_err(|_| Error::Unknown)?;
+            if super::delivery_lfs::retain_wait(
+                &self.pool,
+                &runtime.config.git_socket,
+                &target,
+                delivery::FrozenCommand::new(operation, &op.command, &op.request),
+                self.now()?,
+                limits.github_poll_interval_ms,
+            )
+            .await?
+            {
+                return Ok(false);
+            }
+        }
         // Task 2c3d4e5f: each delivery decision is visible to supervisors
         // (`platform.diagnostics`), by command, outcome and diagnostic code only.
         tracing::info!(target: crate::platform_diagnostics::DISPATCH_TARGET,

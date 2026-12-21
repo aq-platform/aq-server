@@ -294,6 +294,14 @@ pub async fn collect(
          FROM command_audit WHERE command='gh' AND recorded_at_ms >= $1 \
          GROUP BY caller_id ORDER BY 3 DESC LIMIT $2"
     ).bind(now_ms - window).bind(rows).fetch_all(&mut *tx).await?;
+    let lfs_waits: Vec<(Uuid, Value)> = sqlx::query_as(
+        "SELECT operation_id,request->'lfs_publication_wait' FROM playbook_host_operations
+         WHERE command_name='branch.publish' AND status='running' AND request?'lfs_publication_wait'
+         ORDER BY observed_at_ms NULLS FIRST,operation_id LIMIT $1",
+    )
+    .bind(rows.min(16))
+    .fetch_all(&mut *tx)
+    .await?;
     tx.rollback().await?;
 
     let (lines, warnings, errors) = ring.recent(rows as usize);
@@ -316,6 +324,8 @@ pub async fn collect(
             "target": DISPATCH_TARGET,
             "ticks": ticks.into_iter().map(line).collect::<Vec<_>>(),
             "lines": dispatch.into_iter().map(line).collect::<Vec<_>>(),
+            "lfs_publication_waits": lfs_waits.iter().filter_map(|(operation, wait)|
+                crate::playbooks::host_adapters::delivery_lfs::diagnostic(*operation, wait)).collect::<Vec<_>>(),
         },
         "postgres": {
             "lock_waits": waits.into_iter().map(|(pid, kind, mode, relation, waiting_ms, blocked_by, query)| json!({
