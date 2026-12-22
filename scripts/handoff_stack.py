@@ -969,6 +969,18 @@ class ImageBackend:
         # revoked machine has this case's node only. worker.revoke takes no generation.
         self.machine_action(worker, "worker.revoke", payload={})
 
+    def remove_sandboxes(self, worker):
+        """A revoked node cannot be told to stop its agent, and a service stop leaves the agent
+        running for re-adoption (aq-worker P20). Nothing will re-adopt it, so remove the node's
+        sandboxes by the worker's own node label."""
+        sandbox = ["docker", "--host", "unix://" + self.socket]
+        owned = [*sandbox, "ps", "-aq", "--filter", "label=aq.node=" + worker["node_id"]]
+        left = self.run(owned, label="revoked-sandboxes").split()
+        if left:
+            self.run([*sandbox, "rm", "-f", *left], label="revoked-sandboxes-rm")
+        if self.run(owned, label="revoked-sandboxes-left").split():
+            raise hs.ScenarioError(f"{worker['name']} sandboxes remain after removal")
+
     def withhold_candidate(self):
         self.compose("stop", "aq-git", label="aq-git-stop")
 
