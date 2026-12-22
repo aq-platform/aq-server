@@ -350,6 +350,18 @@ only real overload, with the retryable 503/429 each route already used:
 
 Playbook inspection no longer also takes the playbook work budget (2).
 
+Terminal output uploads use four reserved database connections, a bounded admission
+queue, and a 3.75-second total request budget. Authentication and dispatch share
+the handler budget; output watermarks are committed together for a batch.
+`attempt.activity` and the project attempt-activity HTTP read expose the latest
+parsed ingress refusal as `activity.telemetry_ingress_refusal` (route, status,
+reason and timestamp). This process-local cache retains at most 256 attempts and
+clears on restart. UUIDs extracted from refused bodies are labelled
+`identity: "claimed"`; they are diagnostic context, never recovery authority.
+Refusals before body extraction cannot be attributed to an attempt and remain in
+platform ingress logs and counters. Recent ingress refusals hold the stall ladder
+while observation evidence is degraded, including pending nudges and notifications.
+
 ## Checkpoint recovery
 
 The checkpoint recovery sweep accepts a top-level vault `config.toml` key,

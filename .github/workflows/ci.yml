@@ -77,6 +77,8 @@ jobs:
           python3 scripts/test-worker-session-vendor.py
       - name: Verify the worker parser/catalog drift check
         run: python3 scripts/test-observation-parsers.py
+      - name: Verify recovery smoke restart comparisons (no Docker)
+        run: python3 scripts/test-recovery-smoke.py
       - name: Verify the pinned independent session contract
         run: python3 scripts/check-session-contract.py
       - name: Verify pinned aq-git sources and Docker build stages

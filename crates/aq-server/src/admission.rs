@@ -76,6 +76,7 @@ struct TelemetryRefusals {
     last: Option<Instant>,
     terminal_uploads: BTreeMap<&'static str, u64>,
     observation_quota: BTreeMap<Uuid, Instant>,
+    attempts: BTreeMap<Uuid, telemetry::Refusal>,
 }
 
 pub struct Admission {
@@ -652,7 +653,7 @@ pub async fn gate(
         None => gate_inner(State(admission.clone()), request, next).await,
     };
     if telemetry && (response.status().is_client_error() || response.status().is_server_error()) {
-        identity.refused(&path, &response);
+        identity.refused(&admission, &path, &response);
     }
     if let Some(kind) = upload
         && let Some(reason) = uploads::reason(&response)

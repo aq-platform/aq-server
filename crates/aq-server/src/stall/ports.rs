@@ -248,12 +248,13 @@ impl Ports for DbPorts {
             == super::freshness::State::Degraded;
         let explanation = if !transport_active {
             Some(Explanation::SignalMissing)
+        } else if degraded {
+            Some(Explanation::TelemetryIngressRefused)
         } else if unobserved
-            && !degraded
             && silence_since_ms.is_some_and(|at| now.saturating_sub(at) >= policy.grace_ms)
         {
             Some(Explanation::SessionSilent)
-        } else if degraded || blind || unobserved {
+        } else if blind || unobserved {
             Some(Explanation::ObservationsUnavailable)
         } else if input == InputState::HumanControlled {
             Some(Explanation::HumanControl)

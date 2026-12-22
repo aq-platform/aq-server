@@ -220,8 +220,10 @@ pub fn step(
     if blocker.is_some() {
         return (ep, None);
     }
-    if evidence.explanation == Some(Explanation::SignalMissing) {
-        let intent = explain(&mut ep, Explanation::SignalMissing, now);
+    if let Some(explanation @ (Explanation::SignalMissing | Explanation::TelemetryIngressRefused)) =
+        evidence.explanation
+    {
+        let intent = explain(&mut ep, explanation, now);
         return (ep, intent);
     }
     if !ep.rung.is_recovering()
@@ -591,6 +593,28 @@ mod tests {
         assert!(!early.iter().any(Intent::is_destructive));
         let stop = run(&mut ep, &ev, bound + 10 * MIN, bound + 10 * MIN);
         assert_eq!(stop, [Intent::SilenceStop { ordinal: 2 }]);
+    }
+
+    #[test]
+    fn ingress_refusal_holds_every_rung_even_with_an_old_silence_sample() {
+        for rung in [
+            Rung::Observing,
+            Rung::Suspected,
+            Rung::Nudging,
+            Rung::Notified,
+            Rung::Stopping,
+            Rung::Replacing,
+        ] {
+            let mut ep = fresh();
+            ep.rung = rung;
+            ep.stop_requested_ms = Some(0);
+            ep.blocked = Some("stop_uncertain".into());
+            let mut ev = silent_evidence();
+            ev.explanation = Some(Explanation::TelemetryIngressRefused);
+            let intents = run(&mut ep, &ev, 0, 3 * policy().silence_bound_ms);
+            assert_eq!(intents, [Intent::MonitoringIncident { ordinal: 1 }]);
+            assert_eq!(ep.rung, rung);
+        }
     }
 
     #[test]
