@@ -239,9 +239,10 @@ class ImageBackend(stack.ImageBackend):
         # The plain frozen source has the selector, but no tracked LFS asset.
         self.seed_base = self.upstream_base(BASE_FILES, "Plain LFS custody base")
 
-    def git_rpc(self, repository, operation, params, *, mutate=False):
+    def git_rpc(self, repository, operation, params, *, mutate=False, generation=1):
         request = {"protocol_version": 1, "request_id": str(uuid.uuid4()), "operation": operation,
-                   "repository_id": repository, "expected_binding_generation": 0 if operation == "repo.register" else 1,
+                   "repository_id": repository,
+                   "expected_binding_generation": 0 if operation == "repo.register" else generation,
                    "params": params, "deadline_ms": 60000}
         if mutate:
             request["operation_id"] = str(uuid.uuid4())
@@ -348,7 +349,8 @@ class ImageBackend(stack.ImageBackend):
             f"{prefix}/{source['repository_id']}/{source['sha256']}/object"
             f"?binding_generation={source['binding_generation']}&checkout_head={source['head']}&size={source['size']}")
         return {"primary_grant": granted, "secondary_checkpoint": read_only, "read": read,
-                "pointer_matches": self.blob(source["head"], asset.SECONDARY_PATH) == asset.pointer(asset.secondary_bytes()),
+                "pointer_matches": self.blob(source, source["head"], asset.SECONDARY_PATH)
+                == asset.pointer(asset.secondary_bytes()),
                 "materialized": asset.facts(content)}
 
     def backup_secondary(self, ctx, task, first, second):
@@ -552,32 +554,56 @@ class ImageBackend(stack.ImageBackend):
         _, grant = self.http(f"{self.worker_url}/v1/git/grants/{attempt['attempt_id']}", token=node.credential)
         return grant["repository_id"]
 
-    def blob(self, revision, path):
-        # Only disposable central repositories. Base64 preserves raw pointer
-        # bytes, including the final newline, across the command log interface.
-        script = '''set -eu
-for objects in $(find /var/lib/aq/git -type d -name objects -prune); do
-  dir=${objects%/objects}
-  if git --git-dir "$dir" cat-file -e "$1^{commit}" 2>/dev/null; then
-    git --git-dir "$dir" cat-file blob "$1:$2" | base64 -w0
-    exit 0
-  fi
-done
-exit 1
-'''
-        out = self.compose("exec", "-T", "aq-git", "sh", "-c", script, "blob", revision, path,
-                           label="lfs-pointer-" + revision)
-        return base64.b64decode(out.strip(), validate=True)
+    def blob(self, source, revision, path):
+        # Ask the same repository and generation as the corresponding LFS read.
+        result = self.git_rpc(source["repository_id"], "blob", {
+            "commit": {"algorithm": "sha1", "hex": revision}, "path": path, "max_bytes": 1024,
+        }, generation=source["binding_generation"])
+        content = base64.b64decode(result["content_base64"], validate=True)
+        if len(content) != result["size"] or len(content) > 1024:
+            raise hs.ScenarioError("Git LFS pointer response length differs")
+        return content
 
-    def restore_versions(self, worker, attempt, revisions):
-        """Cold client under worker two's current grant, never worker one's credential.
+    def retained_object(self, receipt, revision, expected):
+        repository, generation = receipt["repository_id"], receipt["binding_generation"]
+        commit = {"algorithm": "sha1", "hex": revision}
+        identity = {"repository_id": repository, "binding_generation": generation, "commit": commit}
+        inventory = self.git_rpc(repository, "lfs.inventory", {"commit": commit}, generation=generation)
+        if any(inventory.get(key) != value for key, value in identity.items()):
+            raise hs.ScenarioError("historical LFS inventory changed the exact source identity")
+        inventory_sha = inventory["inventory_sha256"]
+        request = {"protocol_version": 1, "request_id": str(uuid.uuid4()), "operation": "lfs.read",
+                   "repository_id": repository, "expected_binding_generation": generation, "deadline_ms": 60000,
+                   "params": {"commit": commit, "inventory_sha256": inventory_sha, **expected,
+                              "source": {"kind": "retention", "retention_handle": receipt["retention_handle"]}}}
+        # Same trusted raw stream as L9b's real-peer fixture. Keep object
+        # bytes out of the log and bound the read before returning them.
+        raw = self.compose("exec", "-T", "aq-git", "python3", "-c", '''import base64, socket, sys
+with socket.socket(socket.AF_UNIX) as peer:
+    peer.settimeout(60)
+    peer.connect("/run/aq-git/central.sock")
+    peer.sendall(sys.stdin.buffer.read())
+    peer.shutdown(socket.SHUT_WR)
+    with peer.makefile("rb") as reply:
+        header = reply.readline(65537)
+        if len(header) > 65536 or not header.endswith(b"\\n"):
+            raise SystemExit("invalid Git LFS reply frame")
+        sys.stdout.buffer.write(header)
+        sys.stdout.buffer.write(base64.b64encode(reply.read(int(sys.argv[1]) + 1)))
+''', str(expected["size"]), input=json.dumps(request) + "\n", secret=True, label="lfs-retained-read")
+        header, encoded = raw.split("\n", 1)
+        reply = json.loads(header)
+        result = {**identity, "inventory_sha256": inventory_sha, "encoding": "raw", **expected}
+        if reply.get("ok") is not True or reply.get("request_id") != request["request_id"] or reply.get("result") != result:
+            raise hs.ScenarioError("Git refused the historical LFS read under its exact retention handle")
+        return base64.b64decode(encoded, validate=True)
 
-        The native worker materializes its head itself. This separate restore
-        client verifies historical bytes with the same node's authorized range
-        reads, in a fresh directory, using the runtime's real Git executable.
-        """
+    def restore_versions(self, worker, attempt, revisions, receipt):
+        """Clone under the successor grant and read exact historical versions under the import handle."""
         node = self.nodes[worker["name"]]
         _, grant = self.http(f"{self.worker_url}/v1/git/grants/{attempt['attempt_id']}", token=node.credential)
+        if grant["repository_id"] != receipt["repository_id"] or attempt["base"] != receipt["source"]["hex"]:
+            raise hs.ScenarioError("successor grant does not select the retained checkout")
         root = node.home / "offline-restore"
         if root.exists():
             raise hs.ScenarioError("restore directory is not cold")
@@ -596,20 +622,15 @@ exit 1
         asset.verify_blobs(raw, revisions)
         restored = []
         for label, data in zip(("revision-1", "revision-2"), asset.versions(), strict=True):
-            expected = asset.facts(data)
-            url = (f"{self.worker_url}/v1/git/grants/{attempt['attempt_id']}/workspaces/lfs/"
-                   f"{grant['repository_id']}/{expected['sha256']}/object?binding_generation=1"
-                   f"&checkout_head={attempt['base']}&size={expected['size']}")
-            request = urllib.request.Request(url, headers={"Authorization": "Bearer " + node.credential})
-            with urllib.request.urlopen(request, timeout=60) as response:
-                content = response.read(expected["size"] + 1)
+            revision = revisions[label]
+            content = self.retained_object(receipt, revision, asset.facts(data))
             if content != data:
                 raise hs.ScenarioError(f"cold authorized {label} read differs from the independent fixture bytes")
             path = node.home / "restored" / label / asset.PATH
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(content)
-            restored.append({"revision": revisions[label], "repository_id": grant["repository_id"],
-                             "binding_generation": 1, **asset.facts(path.read_bytes())})
+            restored.append({"revision": revision, "repository_id": receipt["repository_id"],
+                             "binding_generation": receipt["binding_generation"], **asset.facts(path.read_bytes())})
         return restored
 
 
@@ -656,15 +677,18 @@ def unpublished_checkpoint(ctx):
         ctx.equal(receipt["base"]["hex"], row["base"], "receipt base revision")
         ctx.equal(receipt["source"]["hex"], row["head"], "receipt accepted revision")
     # Exact coverage comes from the actual peer receipt, not a simulated ack.
-    ctx.check(any(row["receipt"].get("lfs", {}).get("objects") == 2 for row in rows),
+    retained = next((row["receipt"] for row in rows if row["receipt"].get("lfs", {}).get("objects") == 2), None)
+    ctx.check(retained is not None,
               "accepted range includes both distinct objects after the revert")
     ctx.check(any(asset.facts(asset.versions()[1]) in row["missing"] for row in rows),
               "actual missing-object negotiation includes the reverted intermediate asset")
-    ctx.equal(asset.verify_blobs(b.blob, seen["revisions"]), seen["objects"], "raw pointer blobs")
+    ctx.equal(asset.verify_blobs(lambda revision, path: b.blob(retained, revision, path), seen["revisions"]),
+              seen["objects"], "raw pointer blobs")
     ctx.measure("imports", rows)
     pushes = b.http(b.peer_control)[1]["events"]
     accepted = [event for event in pushes if event["event"] == "task_ref_push" and event["accepted"]]
     ctx.equal(len(accepted), 1, "one accepted task-ref transition")
+    ctx.equal(accepted[0]["reference"], f"refs/heads/aq/{task}", "accepted transition names this task ref")
     ctx.equal(accepted[0]["new"], handoff["checkpoint_oid"], "accepted ref names the retained result")
     ctx.measure("accepted_ref_transitions", accepted)
     if b.crash_point != "none":
@@ -696,12 +720,12 @@ def unpublished_checkpoint(ctx):
     ctx.event("secondary_authority_checked", primary_grant=secondary["primary_grant"],
               secondary_checkpoint=secondary["secondary_checkpoint"], read=secondary["read"],
               pointer_matches=secondary["pointer_matches"], object_identity=secondary["materialized"])
-    restored = b.restore_versions(second, successor, seen["revisions"])
+    restored = b.restore_versions(second, successor, seen["revisions"], retained)
     ctx.equal([{key: row[key] for key in ("sha256", "size")} for row in restored], seen["objects"],
-              "both retained versions restored through worker two's authorized handles")
+              "both retained versions restored in worker two's cold store under the import handle")
     ctx.event("cold_versions_restored", versions=restored)
     b.backup_secondary(ctx, task, first, second)
-    ctx.measure("limits", ["Historical restore uses a separate client under worker two's current grant",
+    ctx.measure("limits", ["Historical restore clones under worker two's grant and reads through the trusted Git retention handle",
                            "Interrupted upload and authority corruption reuse protected real-peer selectors"])
 
 

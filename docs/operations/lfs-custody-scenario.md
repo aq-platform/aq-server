@@ -46,12 +46,15 @@ mutated to force collection. Secondary backup restores assert the repository,
 binding generation, exact Git revision and object identity together.
 
 The cold native worker materializes its head with worker one stopped and the
-disposable upstream offline. A separate restore client under worker two's
-current grant clones history using the runtime's Git, compares raw pointer
-blobs including their final newline, and reads both versions through the
-authorized workspaces object endpoint into fresh files. It compares their
-length, raw bytes and independently computed SHA-256. This historical restore
-client is not an additional native worker checkpoint or upload path.
+disposable upstream offline. A separate restore client clones history under
+worker two's current grant using the runtime's Git and compares raw pointer
+blobs including their final newline. It uses the import receipt's Git retention
+handle to request each exact historical revision from the trusted disposable
+peer, following the real-peer L9b fixture. It writes the verified bytes into
+fresh files in worker two's store and compares the length, raw bytes and
+independently computed SHA-256. The worker workspace object route serves the
+checkout's manifest. The reverted intermediate object requires its own exact
+revision under the retention handle.
 
 ## Reproduce
 
@@ -493,5 +496,32 @@ python3 scripts/refresh-runtime-inputs.py --git /opt/git/bin/git worker \
 
 Upstream worker runs 51090978904 and 51090978867 succeeded on that merge,
 including the tests, packaged native Git workspaces and worker image jobs.
+The L9c exchange and candidate source hashes, M8r hydration source hash and M9a
+pin transport source hash match the preceding archive. The worker and central
+Git pins also match.
 The server's four image cases still require a successful run with the new
 package to prove L9 custody and cold recovery.
+
+The driver now uses the existing trusted Git historical read protocol for both
+retained versions. A registered peer's worker object route explicitly refuses
+objects outside that checkout's manifest. The retained receipt and the
+successor grant must name the same repository and checkout. The restore then
+reads both exact historical commits under the import's retention handle.
+`test_historical_read_uses_exact_revision_under_import_handle` checks the
+request and refuses changed repository, generation or revision in the reply.
+
+On the prepared AQ tree with main `96205a9ac324cbc52d30836c4798808e8998b834`,
+`python3 scripts/test-lfs-custody.py --download-lfs` passed 27 tests with zero
+failures or skips. It uses Git 2.56.0 and Git LFS 3.8.1 for the Unix channel
+fixture. `python3 scripts/test-handoff-smoke.py` passed 35,
+`python3 scripts/test-checkpoint-runtime.py` passed 32, and
+`python3 scripts/test-ci-scope.py` passed 8, all with zero failures or skips.
+`python3 scripts/test-observation-parsers.py` passed 15.
+`python3 scripts/refresh-runtime-inputs.py --git /opt/git/bin/git verify`
+reproduced the pinned worker, aq-git, and Git LFS archive digests.
+
+The local image preflight refused because Docker and `AQ_SANDBOX_SOCKET` were
+unavailable. AQ checks run `run-000000000010b534` completed with `outcome: limit`
+and null output. The supervisor received a request to arrange protected
+CI on the delivered head and merged candidate (message
+`fbaf78e3-a60b-4600-8f15-2c97c41bdaff`).

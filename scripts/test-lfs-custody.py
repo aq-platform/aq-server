@@ -5,6 +5,7 @@ These are fixture results, never native-worker/image results. --download-lfs
 downloads only the manifest-pinned public archive to a temporary directory.
 """
 import argparse
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
@@ -443,6 +444,39 @@ class DriverTests(unittest.TestCase):
             self.assertEqual([call.args for call in profiled.call_args_list],
                              [("observe",), ("observe",), ("observe",)])
 
+    def test_historical_read_uses_exact_revision_under_import_handle(self):
+        backend = driver.ImageBackend(env={})
+        receipt = {"repository_id": "repository", "binding_generation": 7, "retention_handle": "import-handle"}
+        revision = "2" * 40
+        content = asset.versions()[1]
+        expected = asset.facts(content)
+        identity = {"repository_id": "repository", "binding_generation": 7,
+                    "commit": {"algorithm": "sha1", "hex": revision}}
+        inventory = {**identity, "inventory_sha256": "a" * 64}
+        backend.git_rpc = lambda *_args, **_kwargs: inventory
+
+        def reply(*args, input, secret, change=None, **_kwargs):
+            compile(args[-2], "<trusted Git reader>", "exec")
+            request = json.loads(input)
+            self.assertEqual((request["operation"], request["expected_binding_generation"]), ("lfs.read", 7))
+            self.assertEqual(request["repository_id"], identity["repository_id"])
+            self.assertEqual(request["params"], {"commit": identity["commit"], "inventory_sha256": "a" * 64,
+                                                 "source": {"kind": "retention", "retention_handle": "import-handle"},
+                                                 **expected})
+            self.assertEqual(args[-1], str(expected["size"]))
+            self.assertTrue(secret)
+            header = {"ok": True, "request_id": request["request_id"],
+                      "result": {**inventory, **expected, "encoding": "raw", **(change or {})}}
+            return json.dumps(header) + "\n" + base64.b64encode(content).decode()
+
+        backend.compose = reply
+        self.assertEqual(backend.retained_object(receipt, revision, expected), content)
+        for change in ({"repository_id": "other"}, {"binding_generation": 8}, {"commit": {"hex": "3" * 40}}):
+            with self.subTest(change=change):
+                backend.compose = lambda *args, **kwargs: reply(*args, change=change, **kwargs)
+                with self.assertRaisesRegex(hs.ScenarioError, "exact retention handle"):
+                    backend.retained_object(receipt, revision, expected)
+
     def test_enrolled_workers_get_different_git_stores(self):
         from types import SimpleNamespace
         with tempfile.TemporaryDirectory() as directory:
@@ -566,11 +600,12 @@ class DriverTests(unittest.TestCase):
             def backup_secondary(self, ctx, *_):
                 ctx.check(fault != "lost_secondary_backup", "final secondary backup")
 
-            def blob(self, revision, _):
+            def blob(self, source, revision, path):
                 return b"bad pointer" if fault == "bad_pointer" else asset.pointer(asset.versions()[revision == "2" * 40])
 
             def http(self, _):
-                event = {"event": "task_ref_push", "accepted": True, "new": "d" * 40}
+                event = {"event": "task_ref_push", "accepted": True, "new": "d" * 40,
+                         "reference": "refs/heads/aq/other" if fault == "wrong_ref" else "refs/heads/aq/task"}
                 return 200, {"events": [event] * (2 if fault == "duplicate_ref_transition" else 1)}
 
             def upstream(self, *_, **__):
@@ -582,7 +617,7 @@ class DriverTests(unittest.TestCase):
             def restore_upstream(self):
                 self.actions.append("upstream online")
 
-            def restore_versions(self, worker, attempt, revisions):
+            def restore_versions(self, worker, attempt, revisions, receipt):
                 return [{"revision": revisions[label], **asset.facts(data)} for label, data in
                         zip(("revision-1", "revision-2"), asset.versions(), strict=True)]
 
@@ -604,13 +639,13 @@ class DriverTests(unittest.TestCase):
                 self.assertEqual(backend.actions[-4:], ["stop worker-two", "stop worker-one", "retired", "removed"])
                 cold = next(event for event in record["cases"][0]["timeline"] if event["event"] == "cold_head_materialized")
                 self.assertEqual(cold["asset_identity"], asset.facts(asset.versions()[0]))
-                self.assertIn("Historical restore uses a separate client under worker two's current grant",
+                self.assertIn("Historical restore clones under worker two's grant and reads through the trusted Git retention handle",
                               record["cases"][0]["measurements"]["limits"])
 
     def test_driver_refuses_contract_failures_and_always_cleans_up(self):
         for fault in ("shared_identity", "shared_store", "shared_repositories", "wrong_grant", "missing_exchange",
                       "duplicate_receipt", "wrong_generation", "missing_intermediate", "no_negotiation", "bad_pointer",
-                      "duplicate_ref_transition", "upstream_publication", "wrong_successor_base", "cold_pointer",
+                      "duplicate_ref_transition", "wrong_ref", "upstream_publication", "wrong_successor_base", "cold_pointer",
                       "lost_operation", "premature_receipt", "wrong_repository", "wrong_receipt_revision",
                       "secondary_expired_grant", "secondary_write", "secondary_unreadable", "secondary_corrupt", "secondary_pointer",
                       "lost_secondary_backup"):
