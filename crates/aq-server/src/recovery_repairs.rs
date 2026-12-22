@@ -151,7 +151,7 @@ async fn observe_stalled_holds(pool: &PgPool, now: i64, limits: &SupervisorLimit
 }
 
 async fn candidates(pool: &PgPool, now: i64, limits: &SupervisorLimits) -> Result<Vec<String>> {
-    Ok(sqlx::query_scalar(CANDIDATES)
+    sqlx::query_scalar(CANDIDATES)
         .bind(
             now - limits
                 .repair_failure_window_ms
@@ -164,7 +164,7 @@ async fn candidates(pool: &PgPool, now: i64, limits: &SupervisorLimits) -> Resul
         .bind(limits.repair_tasks_per_tick as i64)
         .fetch_all(pool)
         .await
-        .map_err(db)?)
+        .map_err(db)
 }
 
 pub(crate) async fn tick(state: &AppState) -> Result<()> {

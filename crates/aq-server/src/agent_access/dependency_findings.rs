@@ -67,12 +67,12 @@ async fn report(
         if q.api_version != 1 || q.findings.is_empty() {
             return Err(invalid());
         }
-        let binding = |key| id(&p.binding, key).map_err(IntoResponse::into_response);
+        let binding = |key| id(&p.binding, key);
         let scope = Scope {
-            workspace: binding("workspace_id")?,
-            project: binding("project_id")?,
-            task: binding("task_id")?,
-            attempt: binding("attempt_id")?,
+            workspace: binding("workspace_id").map_err(IntoResponse::into_response)?,
+            project: binding("project_id").map_err(IntoResponse::into_response)?,
+            task: binding("task_id").map_err(IntoResponse::into_response)?,
+            attempt: binding("attempt_id").map_err(IntoResponse::into_response)?,
         };
         let mut tx = s
             .store
