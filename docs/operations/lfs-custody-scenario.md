@@ -158,8 +158,8 @@ CARGO_HOME=/tmp/aq-cargo CARGO_BUILD_JOBS=1 \
   native_offers::git_grant::source_inventories::lfs_ -- --nocapture
 ```
 
-The selected worker is `3ebb6195dfdad3dc28ed1b837798f93e3d0ee4e8`
-(archive `80cf1aaed5497a1a014ae5e2bb6062e2e0464183ec690e8ed61132a729a90034`),
+The selected worker is `4202926a713e2e1fc6b579e317b33a08ea593485`
+(archive `96f0df41f7df3465c7d538be07374e4e06d381d252dd47daf2c4c615108b2171`),
 and the Git service is `71a9f7bd3edf807403d548492361b75c4c70a89e`
 (archive `711d850f9fd1b60f2f65351f369ca15dfeac2b8a27af5e245e28813bfc979225`).
 The image evidence must supply actual runtime program and image digests;
