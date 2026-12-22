@@ -465,7 +465,7 @@ async fn mapped_child_bundle_survives_offline_parent_and_rechecks_read_share() {
     stop_git(&mut f.process).await;
 }
 
-async fn stop_git(process: &mut tokio::process::Child) {
+pub(super) async fn stop_git(process: &mut tokio::process::Child) {
     use nix::{
         sys::signal::{Signal, kill},
         unistd::Pid,
