@@ -3,7 +3,7 @@ use common::supervisor::{supervised, supervisor_token};
 
 #[tokio::test]
 async fn project_supervisor_reads_immutable_attempt_build_and_foreign_project_is_refused() {
-    let f = common::profiled::fixture().await;
+    let mut f = common::profiled::fixture().await;
     let pool = f.db.pool().await;
     let version = "0.5.1+abcdef012345";
     sqlx::query("UPDATE nodes SET worker_version=$2 WHERE id=$1")
@@ -12,11 +12,38 @@ async fn project_supervisor_reads_immutable_attempt_build_and_foreign_project_is
         .execute(&pool)
         .await
         .unwrap();
-    let attempt = common::profiled::insert(&f).await;
+    // Supervisor authorization reads the sealed lifecycle project binding.
+    // Use a typed launch rather than the scope-free authority-only fixture.
+    let object = aq_admission::ObjectId {
+        format: aq_admission::ObjectFormat::Sha1,
+        hex: f.profiled.source.base.hex.clone(),
+    };
+    let admission = aq_admission::SourceAdmission {
+        schema_version: 1,
+        project_id: f.selection.lineage.project_id,
+        project_revision: 1,
+        repository_id: f.profiled.source.repository_id,
+        repository_binding_generation: 1,
+        policy: common::profiled::artifact("synthetic-source-policy", b"immutable-base-policy"),
+        selection: aq_admission::SourceSelection::Immutable {
+            object: object.clone(),
+        },
+        resolved_object: object,
+        observed_at_ms: common::profiled::NOW,
+        expires_at_ms: common::profiled::NOW + 30000,
+    };
+    let source = f.profiled.offer.manifest.bindings.source.clone();
+    let spec = common::source_exports::typed_spec(&mut f, &admission, &source);
+    let attempt = common::profiled::insert_typed(&f, &spec).await;
+    let hot = aq_server::execution::authority::hot::HotState::from_compat(&f.profiled).unwrap();
+    sqlx::query("INSERT INTO profiled_authority_hot(attempt_id,state,record_revision,authority_revision,grant_revision) VALUES($1,$2,1,1,0)")
+        .bind(attempt).bind(json!(hot)).execute(&pool).await.unwrap();
     let x = setup_graph(f).await;
     let project = x.f.selection.lineage.project_id;
     let held = x.held();
-    x.put_context(held, alone(&task(held, x.w(), "Held", "active")));
+    let record = task(held, x.w(), "Held", "active");
+    x.put_context(held, alone(&record));
+    x.graph.nodes.lock().unwrap().insert(held, record);
     let expected = json!({"worker_version":version,"worker_commit":"abcdef012345"});
     let work = x.work(held).await;
     assert_eq!(work["execution"]["worker_build"], expected);

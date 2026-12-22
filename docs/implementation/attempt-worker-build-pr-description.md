@@ -34,5 +34,31 @@ Regression tests in `human_work::worker_build`:
   attestation of the capture guard.
 
 The existing `supervisor_turns::owner::project_supervisor_is_refused_outside_its_project`
-test is extended, and the global supervisor inventory read test includes
-`worker.list`. Validation counts are reported in the handoff.
+test is extended, and
+`supervisor_turns::owner::supervisor_reads_swarm_and_supervisor_list_through_the_owner_mount`
+also reads `worker.list`.
+
+Validation used PostgreSQL 17.12 with `CARGO_HOME=/tmp/aq-cargo`,
+`CARGO_TARGET_DIR=/tmp/aq-target` and `CARGO_INCREMENTAL=1`:
+
+- `cargo test -p aq-server --test it_dashboard -- human_work::worker_build::project_supervisor_reads_immutable_attempt_build_and_foreign_project_is_refused --exact --nocapture`:
+  1 passed, 0 failed, 0 ignored.
+- `cargo test -p aq-server --test it_dashboard -- human_work:: supervisor_turns::owner:: dashboard_swarm::`:
+  137 passed, 0 failed, 0 ignored. Includes all three new tests above, the
+  updated refusal test and the owner/global inventory and swarm regressions.
+- `cargo test -p aq-human-work -p aq-command-registry`:
+  aq-human-work 94 passed, aq-command-registry 58 passed; both 0 failed,
+  0 ignored. Both doctest suites contain 0 tests and pass.
+- `cargo clippy -p aq-server -p aq-human-work -p aq-command-registry --lib --test it_dashboard -- -D warnings`:
+  passed with no warnings, including the final test fixture.
+- `cargo fmt --all --check`: passed.
+- `python3 scripts/check-test-targets.py`: passed.
+- `python3 scripts/migration_catalog.py`: passed (342).
+- `python3 scripts/renumber-migrations.py --root /tmp/aq-integration --check`:
+  passed; the new migration follows main's 0341 with no renumbering needed.
+
+Latest fetched main is b7965ede197299b979181189cba5431397bd5cd0, already an
+ancestor of the supplied task base. The integration checkout reports already
+up to date; no conflicts or unresolved paths. Migration 0342 is provisional
+until AQ delivery. Publication and hosted checks remain with AQ; the sandbox
+has no `aq` CLI to start the hosted checks playbook.
