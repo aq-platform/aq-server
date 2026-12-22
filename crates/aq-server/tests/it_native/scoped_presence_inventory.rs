@@ -471,7 +471,11 @@ async fn snapshot_row_lock_timeout_is_retryable_not_internal() {
             .await
             .unwrap_err();
         assert_eq!(error.status(), 503, "{code}: {error:?}");
-        assert_eq!(error.to_api_error().error, "overloaded", "{code}: {error:?}");
+        assert_eq!(
+            error.to_api_error().error,
+            "overloaded",
+            "{code}: {error:?}"
+        );
         sqlx::raw_sql(
             "DROP TRIGGER zz_fixture_snapshot_refuses ON intelligence_node_snapshots; DROP FUNCTION fixture_snapshot_refuses();",
         )
@@ -966,5 +970,29 @@ async fn inventory_commits_while_retention_backfill_yields_and_retry_relists() {
         .unwrap();
     aq_server::row_retention::collect(&env.pool, &Tasks, common::profiled::NOW as i64, 2)
         .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn inventory_pool_exhaustion_is_typed_retryable_and_recovers() {
+    use axum::response::IntoResponse;
+    let c = setup().await;
+    let authenticated = auth(&c).await;
+    let pool = c.c.env.env.state.store.presence_pool_for_testing();
+    let mut held = Vec::new();
+    for _ in 0..pool.options().get_max_connections() {
+        held.push(pool.acquire().await.unwrap());
+    }
+    let error = inventory::record(&c.c.env.env.state, &authenticated, &c.request)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_api_error().error, "overloaded");
+    let response = error.into_response();
+    assert_eq!(response.status(), 503);
+    assert_eq!(response.headers()["retry-after"], "1");
+    drop(held);
+    record(&c, &c.request)
+        .await
+        .validate_for(&c.request)
         .unwrap();
 }

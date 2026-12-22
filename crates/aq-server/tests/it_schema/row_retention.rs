@@ -350,7 +350,7 @@ async fn observation_retention_does_not_block_terminal_relay_node_locks() {
 async fn discovery_advances_in_bounded_pages_and_wraps_for_new_ids() {
     let e = Env::new().await;
     // Existing discovery scopes must not cause an ever-growing history scan.
-    for id in 1..=7u128 {
+    for id in 2..=8u128 {
         let attempt = Uuid::from_u128(id);
         sqlx::query("INSERT INTO execution_attempts(attempt_id,task_id,node_id,offer_id,session_id,holds_task,state) VALUES($1,$2,$3,$4,$5,false,'{\"status\":\"finished\"}')")
             .bind(attempt).bind(Uuid::from_u128(id)).bind(e.node)
@@ -359,9 +359,9 @@ async fn discovery_advances_in_bounded_pages_and_wraps_for_new_ids() {
             .bind(attempt).bind(e.node).bind(json!({"workspace_id":e.workspace}))
             .execute(&e.pool).await.unwrap();
     }
-    for (tick, last) in [(0, 2u128), (1, 4), (2, 6)] {
+    for (tick, last) in [(0, 3u128), (1, 5), (2, 7)] {
         e.collect(START + tick).await;
-        assert_eq!(e.count("retention_tasks").await, last as i64);
+        assert_eq!(e.count("retention_tasks").await, last as i64 - 1);
         let cursor: Option<Uuid> = sqlx::query_scalar(
             "SELECT after_id FROM retention_discovery WHERE source='agent_launch_bindings'",
         )
@@ -373,15 +373,19 @@ async fn discovery_advances_in_bounded_pages_and_wraps_for_new_ids() {
     e.collect(START + 3).await;
     assert_eq!(e.count("retention_tasks").await, 8);
     e.collect(START + 4).await; // empty page resets the cursor
-    sqlx::query("DELETE FROM retention_tasks WHERE task_id=$1")
-        .bind(Uuid::from_u128(1))
-        .execute(&e.pool)
-        .await
-        .unwrap();
+    // An insertion whose random UUID sorts behind the old cursor is picked up
+    // after wrap, even though every row from the previous traversal is known.
+    let earlier = Uuid::from_u128(1);
+    sqlx::query("INSERT INTO execution_attempts(attempt_id,task_id,node_id,offer_id,session_id,holds_task,state) VALUES($1,$1,$2,$3,$4,false,'{\"status\":\"finished\"}')")
+        .bind(earlier).bind(e.node).bind(Uuid::new_v4()).bind(Uuid::new_v4())
+        .execute(&e.pool).await.unwrap();
+    sqlx::query("INSERT INTO agent_launch_bindings(attempt_id,node_id,binding,profile,context) VALUES($1,$2,$3,'{}','{}')")
+        .bind(earlier).bind(e.node).bind(json!({"workspace_id":e.workspace}))
+        .execute(&e.pool).await.unwrap();
     e.collect(START + 5).await;
     assert_eq!(
         e.count("retention_tasks").await,
-        8,
-        "wrapped page rediscovers earlier IDs"
+        9,
+        "wrapped page discovers earlier IDs"
     );
 }

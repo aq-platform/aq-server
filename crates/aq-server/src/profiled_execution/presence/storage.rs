@@ -28,8 +28,7 @@ pub(super) fn db(e: sqlx::Error) -> AppError {
     tracing::warn!(error = %e, sqlstate = ?e.as_database_error().and_then(|e| e.code()), "scoped presence database refusal");
     if aq_machine_control::is_contention(&e) || crate::error::is_saturation(&e) {
         AppError::Busy
-    } else if (e.as_database_error())
-        .is_some_and(|e| matches!(e.code().as_deref(), Some("54000")))
+    } else if (e.as_database_error()).is_some_and(|e| matches!(e.code().as_deref(), Some("54000")))
     {
         unavailable()
     } else {

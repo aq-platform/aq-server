@@ -31,6 +31,7 @@ backoff for at most 10 seconds and refreshes again when inventory is due. We
 rely on retry to restore fresh placement evidence, rather than extending expired
 inventory. Refusal logs include node, boot, operation, stage and handler/deadline
 cause; database refusals include SQLSTATE in the same inventory request span.
+Pool acquisition refusals include wait time, pool size and idle connections.
 
 Graph is the task-state owner. `retention_tasks` records the first observation
 of a settled task with **all** its attempts released (`holds_task = false`)

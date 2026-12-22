@@ -108,6 +108,11 @@ struct InventoryAttempt<'a> {
 
 impl InventoryAttempt<'_> {
     fn reject(&self, stage: &'static str, cause: &'static str, error: &AppError) {
+        let cause = if cause == "handler_error" && matches!(error, AppError::Busy) {
+            "database_contention_or_saturation"
+        } else {
+            cause
+        };
         let status = error.status().as_u16();
         let code = error.to_api_error().error;
         tracing::warn!(
