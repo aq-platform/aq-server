@@ -29,6 +29,7 @@ mod labels;
 mod list_states;
 mod offer_waits;
 mod routing_decisions;
+mod worker_build;
 
 #[derive(Clone, Default)]
 struct Graph {
