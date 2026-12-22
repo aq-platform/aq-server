@@ -126,6 +126,33 @@ async fn rerun_held_delivery(state: &AppState, task: Uuid) -> Result<Option<Uuid
     .map_err(crate::error::db)
 }
 
+/// Only source conflicts verified for the retained report bypass delivery.
+async fn held_conflict_needs_worker(state: &AppState, task: Uuid) -> Result<bool> {
+    let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
+    let Some(result) = aq_delivery::git_grant::held_report(&mut *conn, task)
+        .await
+        .map_err(crate::error::db)?
+    else {
+        return Ok(false);
+    };
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM playbook_host_operations o
+         JOIN delivery_pushed_results p ON p.report_id=$2
+         JOIN profiled_result_heads h ON h.report_id=p.report_id
+         WHERE o.subject_id=$1::uuid::text
+           AND o.request#>>'{result_ready,result_id}'=p.report_id::text
+           AND o.request#>>'{result_ready,attempt_id}'=h.attempt_id::text
+           AND COALESCE(o.request->>'result_head',o.request->>'expected_head_sha')=p.head
+           AND o.command_name IN ('pull_request.await_checks','pull_request.merge')
+           AND o.status='conflict')",
+    )
+    .bind(task)
+    .bind(result)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(crate::error::db)
+}
+
 /// A disposition ends the lineage. The boolean identifies an expired result
 /// whose prior retry hold also needs an owner release receipt.
 async fn abandoned_attempt(
@@ -676,9 +703,22 @@ async fn execute(
         {
             return Ok(stale_or_overridden(task, prior_override));
         }
-        // A result delivery holds goes back to delivery, which decides again
-        // from its current facts. No agent starts (self-repair P25).
+        // Conflicts need a worker; rerunnable holds stay with delivery.
+        let now = now(state)?;
+        let mut assessment =
+            replacement::assess_task_for_revision(state, task, now, revision).await?;
+        let exhausted = if explicit_reason(request) {
+            holds::current(&state.store.pool, p.project_id, task)
+                .await
+                .map_err(|_| AppError::Internal)?
+                .is_some_and(|h| h.reason == "lineage_retry_budget_exhausted")
+                || assessment.blocked() == Some("lineage_retry_budget_exhausted")
+        } else {
+            false
+        };
+        let worker_repair = held_conflict_needs_worker(state, task).await? || exhausted;
         if !p.fresh
+            && !worker_repair
             && let Some(result) = rerun_held_delivery(state, task).await?
         {
             return Ok(Outcome::confirmed(
@@ -688,9 +728,6 @@ async fn execute(
         }
         let owner_operation = anchor.as_ref().map(|_| p.operation_id);
         // B4 checks stop, source and effects for the same predecessor as the scheduler.
-        let now = now(state)?;
-        let mut assessment =
-            replacement::assess_task_for_revision(state, task, now, revision).await?;
         let held = assessment.blocked();
         if held == Some(replacement::OWNER_QUESTION_PENDING) {
             return Ok(Outcome::refused(replacement::OWNER_QUESTION_PENDING));
