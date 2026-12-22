@@ -733,10 +733,6 @@ jobs:
       - name: Start the dedicated rootless sandbox daemon
         run: scripts/ci-sandbox-socket
       - name: scripts/handoff-smoke --case checkpoint-handoff
-        # shortcut: not yet required. The successor's result is settled away before its push
-        # (worker slot report race, aq-worker fix/report-finishing-slots); remove this line once
-        # the server pins the fixed worker.
-        continue-on-error: true
         env:
           AQ_HANDOFF_EVIDENCE_DIR: ${{ runner.temp }}/two-worker-recovery
         run: scripts/handoff-smoke --case checkpoint-handoff
