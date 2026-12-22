@@ -2721,3 +2721,44 @@ fn workspace_request_operation_ids_are_command_metadata() {
             .contains("operation_id")
     );
 }
+
+#[cfg(feature = "supervisor_full_access")]
+#[test]
+fn binding_reapproval_publishes_owner_and_supervisor_routes_only() {
+    let registry = Registry::new(&actions()).unwrap();
+    let command = registry.get("workspace.binding.reapprove").unwrap();
+    assert!(command.agent.is_none());
+    assert_eq!(
+        command.owner.unwrap().path,
+        "/api/workspace-bindings/reapprove"
+    );
+    assert_eq!(
+        command.supervisor.unwrap().path,
+        "/v1/supervisor/owner/api/workspace-bindings/reapprove"
+    );
+    let generated = document(&registry, &BTreeMap::new());
+    let expected = generated["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == command.name)
+        .unwrap();
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../protocol/commands/v1/commands.json"
+    );
+    let mut published: Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    if std::env::var_os("AQ_REGENERATE_COMMANDS").is_some() {
+        let entries = published["commands"].as_array_mut().unwrap();
+        entries.retain(|c| c["name"] != command.name);
+        entries.push(expected.clone());
+        entries.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        std::fs::write(
+            path,
+            format!("{}\n", serde_json::to_string_pretty(&published).unwrap()),
+        )
+        .unwrap();
+    }
+    assert!(published["commands"].as_array().unwrap().contains(expected));
+}

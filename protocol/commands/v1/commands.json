@@ -20173,6 +20173,129 @@
       "target": {
         "rule": "subject"
       }
+    },
+    {
+      "cli": [
+        "workspace",
+        "binding",
+        "reapprove"
+      ],
+      "grant": "project.admin",
+      "kind": "mutation",
+      "name": "workspace.binding.reapprove",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:ed99f2abdbddb056ea8dedf6abe8b3a163b7a6182ee8395ac3888e14dded4f94",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "access": {
+                "enum": [
+                  "read",
+                  "write"
+                ]
+              },
+              "decision_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "decision_revision": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "home_project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "target_project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "workspace_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "decision_id",
+              "decision_revision",
+              "home_project_id",
+              "task_id",
+              "workspace_id",
+              "target_project_id",
+              "access"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/workspace-bindings/reapprove"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:ed99f2abdbddb056ea8dedf6abe8b3a163b7a6182ee8395ac3888e14dded4f94",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "access": {
+                "enum": [
+                  "read",
+                  "write"
+                ]
+              },
+              "decision_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "decision_revision": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "home_project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "target_project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "workspace_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "decision_id",
+              "decision_revision",
+              "home_project_id",
+              "task_id",
+              "workspace_id",
+              "target_project_id",
+              "access"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/workspace-bindings/reapprove"
+          }
+        }
+      },
+      "summary": "Reapprove a stale retained binding using an answered owner decision; answer JSON must name action workspace.binding.reapprove and the exact home_project_id, task_id, workspace_id, target_project_id and access",
+      "target": {
+        "rule": "own"
+      }
     }
   ],
   "contract": "commands-1",
