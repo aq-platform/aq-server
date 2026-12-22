@@ -146,31 +146,40 @@ the `tests` aggregate and `FULL_ONLY` in `scripts/ci-scope.py`, and uploads the
 
 ## Status
 
-**Not green (2026-12-21). Blocked by the sandbox daemon's copy-back.** The
-fixture harness (owner decision 2026-12-21) cleared the bundle blocker. Locally,
-with the server `fixture-harness` branch and the worker re-pinned to aq-worker
-`fixture-harness` (aa3a4c2e), worker one launches the fixture, the fixture
-records its checkpoint, the owner stop records an `owner_stop` handoff, and
-successor_base builds a candidate. Worker two then starts from that candidate.
+**Not green (2026-12-22). Blocked by a server/worker race at attempt end.**
 
-The candidate does not hold the saved edit. The node commits the stopped
-attempt's work ("Retained execution checkpoint") on top of the agent's
-checkpoint, and that commit restores the base: it deletes
-`notes/checkpoint.txt` and reverts `value.txt`. The work is still in the
-stopped sandbox. The copy-back reads it with `GET /containers/{id}/archive?path=/aq/work`.
-On the rootless Podman sandbox daemon (5.8.8 locally; CI's
-`scripts/ci-sandbox-socket` also uses Podman), a running container's archive
-names its members `work/...`, as Docker does, and aq-worker strips `work/`. A
-stopped container's archive names them `/`, `/notes/checkpoint.txt`, ...
-(the `/aq/work` volume read directly). Every copy-back after a stop then
-loses the tree (worker one) or is refused as "tree archive malformed or unsafe"
-(worker two). This affects every attempt's end and every handoff, not only
-this case. Owner decision: fixed in aq-worker as a product bug (branch
-`fix/podman-stopped-copy-back`); the job keeps rootless Podman. The live
-sandbox daemon is the same Podman 5.8.8 and names stopped members the same
-way, but the deployed worker (c4f7411b) does not require the root name, so
-live copy-backs were not refused. aq-worker main since f4cce4aa (2026-12-20) refuses
-every stopped copy-back on Podman until the fix lands.
+Hosted run https://github.com/aq-platform/aq-server/actions/runs/50941337944
+(head 16e9d673b; aq-worker pinned at 54aa2f7a with the fixture harness and the
+Podman copy-back fix) got through the handoff. Worker one ran the fixture, which
+saved its checkpoint. The owner stop recorded an `owner_stop` handoff with
+candidate 3ba29831, and that candidate descends from the saved checkpoint. The
+successor started on worker two from 3ba29831. It made its edit and its agent
+commit, then exited. Worker two's copy-back from the stopped Podman container
+succeeded.
+
+The successor never reported a result. At 01:24:50 the server's stopped-attempt
+settlement (aq-server 55f9b988, 2026-12-20) settled it: "effects terminal, source
+retained". This was one second after its stop receipt and before the worker's
+source push. At 01:24:51 the worker's push was refused with `409 Conflict`, and
+worker two held its slot as `result_source_retention_failed`. The server then
+admitted a replacement attempt. The case timed out after 600 s waiting for the
+result.
+
+The settlement owner reads "a fresh slot report that does not list the slot" as
+"slot freed". aq-worker's slot report lists only slots held for recovery, and a
+slot that is still finishing its attempt is not one of them. In this run the
+stop receipt came before the source push and the result, and a settlement sweep
+fell in between. The end of an attempt changed in aq-worker after the deployed
+c4f7411b (3756b642 and 44149ca6, 2026-12-20). The live server's settlements of
+c4f7411b attempts show `result=true`, so the result reached them first. That
+points to production meeting this race once a worker built from current
+aq-worker main is rolled out (inferred, not reproduced on a live node). The fix
+is a product change, outside X7.
+
+Earlier blocker, fixed: a stopped Podman container's archive names its members
+`/...` rather than `work/...`, and aq-worker main since f4cce4aa refused every
+such copy-back. Fixed in aq-worker #364 (54aa2f7a); the hosted run above
+copied back from worker two's stopped Podman container.
 
 Seen on the way, and handled in the driver:
 
