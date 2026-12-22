@@ -434,14 +434,20 @@ class DriverTests(unittest.TestCase):
                 home.mkdir()
                 config = home / "config"
                 config.mkdir()
-                (config / "native.json").write_text(json.dumps({"node_git": {"repositories": "/shared"}}))
+                (config / "native.json").write_text(json.dumps({
+                    "node_git": {"repositories": "/shared"},
+                    "executor": {"settings": {"host": {"docker_local": {}}}}}))
                 backend.nodes[name] = SimpleNamespace(home=home, config_dir=config)
             with patch.object(driver.stack.ImageBackend, "worker", side_effect=lambda name: {"name": name}):
                 first, second = backend.worker("worker-one"), backend.worker("worker-two")
             self.assertNotEqual(first["repositories"], second["repositories"])
             for worker in (first, second):
                 path = backend.nodes[worker["name"]].config_dir / "native.json"
-                self.assertEqual(json.loads(path.read_text())["node_git"]["repositories"], worker["repositories"])
+                document = json.loads(path.read_text())
+                self.assertEqual(document["node_git"]["repositories"], worker["repositories"])
+                home = str(backend.nodes[worker["name"]].home)
+                self.assertEqual(document["executor"]["settings"]["host"]["docker_local"]["workspace_bind_paths"],
+                                 {"worker_root": home, "daemon_root": home})
 
     def run_case(self, directory, fault=None, crash_point="none"):
         class Recorded:

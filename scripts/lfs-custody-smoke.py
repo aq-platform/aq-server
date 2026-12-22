@@ -467,6 +467,11 @@ class ImageBackend(stack.ImageBackend):
         path = node.config_dir / "native.json"
         document = json.loads(path.read_text())
         document["node_git"]["repositories"] = str(node.home / "repositories")
+        # The worker advertises workspace expansion (needed for the read-only
+        # secondary) only when its state maps onto the sandbox daemon. Run-native
+        # workers share the host with the rootless daemon: an identity mapping.
+        docker = document["executor"]["settings"]["host"]["docker_local"]
+        docker["workspace_bind_paths"] = {"worker_root": str(node.home), "daemon_root": str(node.home)}
         path.write_text(json.dumps(document))
         worker["repositories"] = document["node_git"]["repositories"]
         return worker

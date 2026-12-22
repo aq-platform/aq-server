@@ -536,11 +536,7 @@ jobs:
   # run (and fail) when a shard fails or is skipped, instead of being skipped.
   tests:
     name: tests
-<<<<<<< HEAD
-    needs: [postgres-only, tests-build, tests-shard-1, tests-shard-2, tests-shard-3, tests-shard-4, tests-shard-5, tests-shard-6, tests-extra, tests-release-features, tests-scoped-playbooks, tests-doc, smoke, execution-smoke, recovery-smoke, update-lifecycle, checkpoint-runtime, checkpoint-handoff, lfs-custody, musl]
-=======
-    needs: [postgres-only, tests-build, tests-shard-1, tests-shard-2, tests-shard-3, tests-shard-4, tests-shard-5, tests-shard-6, tests-extra, tests-release-features, tests-scoped-playbooks, tests-doc, smoke, execution-smoke, recovery-smoke, update-lifecycle, checkpoint-runtime, checkpoint-handoff, musl, git-qualification, git-rollout]
->>>>>>> refs/remotes/central/main
+    needs: [postgres-only, tests-build, tests-shard-1, tests-shard-2, tests-shard-3, tests-shard-4, tests-shard-5, tests-shard-6, tests-extra, tests-release-features, tests-scoped-playbooks, tests-doc, smoke, execution-smoke, recovery-smoke, update-lifecycle, checkpoint-runtime, checkpoint-handoff, lfs-custody, musl, git-qualification, git-rollout]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -815,11 +811,7 @@ jobs:
           persist-credentials: false
       - name: Start the dedicated rootless sandbox daemon
         run: scripts/ci-sandbox-socket
-<<<<<<< HEAD
-      - name: scripts/handoff-smoke --case checkpoint-handoff
-=======
       - name: scripts/handoff-smoke --require-all
->>>>>>> refs/remotes/central/main
         env:
           AQ_HANDOFF_EVIDENCE_DIR: ${{ runner.temp }}/two-worker-recovery
         run: scripts/handoff-smoke --require-all
