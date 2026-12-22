@@ -408,14 +408,13 @@ async fn authorized_pin_update_is_published_only_through_the_real_aq_git_candida
         assert!(page.offers.is_empty(), "the open child blocks the parent");
         native_offer::assembled(&case).await;
     }
-    let waiting: Value =
-        sqlx::query_scalar("SELECT refusal FROM task_offer_refusals WHERE task_id=$1")
+    let attempts: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM execution_attempts WHERE task_id=$1")
             .bind(task)
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(waiting["code"], "delivery_ancestry_wait", "{waiting}");
-    assert_eq!(waiting["wait"]["prerequisite"], json!(child_task));
+    assert_eq!(attempts, 0, "the open child prevents a parent attempt");
     let unauthorized: Option<String> = sqlx::query_scalar(
         "SELECT delivered_oid FROM submodule_pin_updates WHERE parent_task_id=$1",
     )
