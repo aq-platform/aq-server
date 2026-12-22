@@ -97,6 +97,10 @@ impl Identity {
         };
     }
 
+    pub(crate) fn node(&self) -> Option<Uuid> {
+        self.0.lock().unwrap().node
+    }
+
     pub(crate) fn refused(&self, admission: &super::Admission, route: &str, response: &Response) {
         let metadata = self.0.lock().unwrap();
         let (node_id, boot_id) = (metadata.node, metadata.boot);

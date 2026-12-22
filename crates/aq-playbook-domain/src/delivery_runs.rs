@@ -807,7 +807,15 @@ impl DeliveryRuns<'_> {
                 .as_str()
                 .or_else(|| request["expected_head_sha"].as_str());
             let merge = if command == "pull_request.merge" {
-                if let Some(number) = request["pull_request"].as_u64()
+                // Task 5b1f3e0e: a result whose completion Graph refused is
+                // held for its owner. No merge lands it on the target, however
+                // the run reached this step (a re-announcement after its
+                // facts moved, a replayed or recovered run).
+                if let Some(reason) =
+                    delivery_decisions::settlement_conflict(db, origin.result_id).await?
+                {
+                    MergeReadiness::Held(reason)
+                } else if let Some(number) = request["pull_request"].as_u64()
                     && aq_delivery::pull_request_interventions::enqueue_blocked(
                         db,
                         project,
@@ -834,6 +842,21 @@ impl DeliveryRuns<'_> {
                 MergeReadiness::Proceed => {}
                 MergeReadiness::PendingEvidence => return Ok(None),
                 MergeReadiness::Held(reason) => {
+                    // Task 5b1f3e0e: a hold that appears after this operation
+                    // enqueued the pull request must take it back out, or the
+                    // forge's merge queue lands the held result anyway. Until
+                    // the forge confirms, the merge stays pending.
+                    if reason != "supervisor_dequeued"
+                        && request["queue_enqueue"].is_object()
+                        && let Some(pr) = request["pull_request"].as_u64()
+                    {
+                        let (Some(target), Some(commands)) = (&target, &commands) else {
+                            return Ok(None);
+                        };
+                        if commands.withdraw_from_queue(target, pr).await.is_err() {
+                            return Ok(None);
+                        }
+                    }
                     delivery_decisions::record(
                         db,
                         &delivery_decisions::Decision {
