@@ -837,11 +837,7 @@ jobs:
           persist-credentials: false
       - name: Start the dedicated rootless sandbox daemon
         run: scripts/ci-sandbox-socket
-<<<<<<< HEAD
-      - name: scripts/handoff-smoke --case checkpoint-handoff
-=======
       - name: scripts/handoff-smoke --require-all
->>>>>>> refs/remotes/central/main
         env:
           AQ_HANDOFF_EVIDENCE_DIR: ${{ runner.temp }}/two-worker-recovery
         run: scripts/handoff-smoke --require-all
