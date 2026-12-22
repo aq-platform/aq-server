@@ -450,6 +450,16 @@ async fn replay(count: usize) {
                 .bind(child.project).bind(&share).execute(&env.pool).await.unwrap();
             std::fs::remove_file(&object).unwrap();
             assert!(!get(url.clone()).await.unwrap().status().is_success());
+            // The missing asset blocks only that read: the parent source and
+            // the other children stay available under the same assignment.
+            assert_eq!(download(&prepared, "bundle").await, parent_bytes);
+            for other in &children[1..] {
+                let route = format!(
+                    "/v1/git/workspaces/{}/{}/aq-source-bundle?offset=0",
+                    other.project, other.repository
+                );
+                assert_eq!(get(route).await.unwrap().status(), 200);
+            }
             std::fs::write(&object, &asset).unwrap();
             assert_eq!(get(url).await.unwrap().status(), 200);
         } else {
