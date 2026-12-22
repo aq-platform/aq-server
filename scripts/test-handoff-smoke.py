@@ -238,11 +238,9 @@ class RecordedBackend:
         state = self.tasks[task]
         if "duplicate_attempt_on_hold" in self.faults:
             state["attempts"].append(str(uuid.uuid4()))
-        hold = {"code": "handoff_candidate_not_ready", "reason": "candidate_service_unavailable",
-                "service": "aq-git", "action": "Restore the central aq-git service",
-                "predecessor": state["predecessor"]["attempt_id"]}
+        hold = {"code": "source_observation", "stage": "initial composition", "reason": "git_service_unavailable"}
         if "hold_without_diagnostic" in self.faults:
-            hold.pop("action")
+            hold.pop("reason")
         return hold
 
     def transfers(self, task):
@@ -462,6 +460,26 @@ class ImageBackendTest(unittest.TestCase):
 
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def test_only_started_attempts_count_toward_duplicates(self):
+        # X7e wrong-grant: two attempts lost the offer race with 409 at proposal and accept.
+        backend = stack.ImageBackend.__new__(stack.ImageBackend)
+        backend.seen = {}
+        rows = [{"attempt_id": "lost-at-proposal", "started": False},
+                {"attempt_id": "lost-at-accept", "started": False},
+                {"attempt_id": "launched", "started": True}]
+        backend.attempt_rows = lambda task: rows
+        self.assertEqual(backend.attempts("task"), ["launched"])
+        rows.append({"attempt_id": "second", "started": True})
+        self.assertEqual(backend.attempts("task"), ["launched", "second"])
+
+    def test_socket_paths_are_checked_before_enrollment(self):
+        # X7e revoked-grant: aq-worker-revoked's terminal socket was 105 bytes.
+        root = "/tmp/aqh-t3phyzag"
+        for name in ("worker-one", "worker-two", "worker-revoked"):
+            stack.check_socket_paths(root, stack.Node(name, "/h", root).profile)
+        with self.assertRaisesRegex(hs.ScenarioError, "over the 103-byte limit: shorten"):
+            stack.check_socket_paths(root, "aq-worker-revoked")
 
     def test_copied_programs_must_match_the_runtime_identity(self):
         rows = []
@@ -724,7 +742,7 @@ class ImageBackendTest(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         job = workflow.split("\n  checkpoint-handoff:\n", 1)[1].split("\n\n  ", 1)[0]
         self.assertIn("scripts/ci-sandbox-socket", job)
-        self.assertIn("run: scripts/handoff-smoke --case checkpoint-handoff", job)
+        self.assertIn("run: scripts/handoff-smoke --require-all", job)
         self.assertIn("checkpoint-handoff", workflow.split("\n  tests:\n", 1)[1].split("\n\n  ", 1)[0])
         self.assertIn("name: two-worker recovery", job)
 

@@ -66,6 +66,19 @@ SETTLE_S = 600
 # which the service forces its slots, and the margin its unit allows beyond it (STOP_MARGIN).
 DEFAULT_GRACE_MS = 120000
 STOP_MARGIN_S = 30
+# A Unix socket path holds at most 103 bytes (sun_path less its NUL); aq-worker refuses longer
+# ones ("socket path ... exceeds 103 bytes; shorten runtime_root"). Its deepest socket under the
+# runtime root, with the widest slot directory and a session UUID:
+SOCKET_PATH_MAX = 103
+DEEPEST_SOCKET = "/aq/{profile}/99-99/host/00000000-0000-0000-0000-000000000000/terminal-reader.sock"
+
+
+def check_socket_paths(runtime_root, profile):
+    """Fail before enrollment when the node's deepest socket path cannot fit."""
+    path = str(runtime_root) + DEEPEST_SOCKET.format(profile=profile)
+    if len(path.encode()) > SOCKET_PATH_MAX:
+        raise hs.ScenarioError(f"socket path {path} is {len(path.encode())} bytes, over the "
+                               f"{SOCKET_PATH_MAX}-byte limit: shorten the runtime root or the profile name")
 POLL_S = 3
 # aq_admission::scoped_presence QUALIFICATION_PREFIX and MAX_TTL_MS.
 PRESENCE_PREFIX = "aq.scoped-material-presence-qualification/"
@@ -276,7 +289,8 @@ class Node:
         self.name = name
         self.home = Path(home)
         self.runtime_root = Path(runtime_root)
-        self.profile = "aq-" + name
+        # Short: the profile names a directory on every socket path (worker-revoked overflowed).
+        self.profile = "aq-" + name.removeprefix("worker-")
         self.process = None
         self.log = None
         self.peak_rss = 0
@@ -685,6 +699,7 @@ class ImageBackend:
         self.runtime_roots.append(runtime_root)
         home.mkdir(parents=True, mode=0o700)
         node = Node(name, home, runtime_root)
+        check_socket_paths(runtime_root, node.profile)
         code = self.http(self.server + "/api/enrollments", {})[1]["code"]
         runtime = self.base / "runtime"
         self.run([str(runtime / "aq-worker"), "service", "enroll", "--profile", node.profile, "--server",
@@ -743,16 +758,20 @@ class ImageBackend:
     def attempt_rows(self, task):
         return self.rows("SELECT json_build_object('attempt_id', a.attempt_id, 'node', a.node_id, "
                          "'started', EXISTS(SELECT 1 FROM profiled_phase_execution_grants g "
-                         "WHERE g.attempt_id = a.attempt_id), 'base', (SELECT convert_from(e.request_bytes, 'UTF8') "
+                         "WHERE g.attempt_id = a.attempt_id) OR EXISTS(SELECT 1 FROM profiled_started_receipts r "
+                         "WHERE r.attempt_id = a.attempt_id), 'base', (SELECT convert_from(e.request_bytes, 'UTF8') "
                          "FROM profiled_launch_source_exports l JOIN profiled_source_exports e USING (operation_id) "
                          "WHERE l.attempt_id = a.attempt_id)) FROM execution_attempts a WHERE a.task_id = :'p0'",
                          task, label="attempts")
 
     def observe_attempts(self, task):
+        """Records the task's started attempts in the order they were first seen. An attempt that
+        lost the offer race at proposal or accept (409) never started: the server arbitrated it,
+        it is not a duplicate."""
         rows = self.attempt_rows(task)
         known = self.seen.setdefault(task, [])
         for row in rows:
-            if row["attempt_id"] not in known:
+            if row["started"] and row["attempt_id"] not in known:
                 known.append(row["attempt_id"])
         return rows
 
@@ -954,9 +973,12 @@ class ImageBackend:
         self.compose("start", "aq-git", label="aq-git-start")
 
     def wait_hold(self, task):
+        """The task's offer refusal while central aq-git is down: the initial composition hold
+        (source_observation, git_service_unavailable) or the X7b handoff hold."""
         def held():
             rows = self.rows("SELECT refusal FROM task_offer_refusals WHERE task_id = :'p0'", task, label="hold")
-            return rows[0] if rows and rows[0].get("code") == "handoff_candidate_not_ready" else None
+            return next((r for r in rows if r.get("code") in ("source_observation", "handoff_candidate_not_ready")),
+                        None)
         return self.wait(f"the handoff hold of task {task}", held, HANDOFF_S)
 
     # Measurements --------------------------------------------------------
