@@ -443,9 +443,20 @@ class ImageBackend(stack.ImageBackend):
         return result
 
     def refresh_sources(self):
-        # Immutable source; never bootstrap LFS or refresh from the upstream
-        # while demonstrating central custody with that upstream offline.
-        return None
+        # The Git sources stay frozen, including while the upstreams are
+        # offline. The provider availability observation has its own 30 s
+        # admission age limit and must still be refreshed across both workers.
+        if not self.configured:
+            return
+        now = time.monotonic()
+        if now - self.last_sync < stack.SYNC_EVERY_S:
+            return
+        try:
+            self.profiled("observe")
+        except hs.ScenarioError:
+            # Retry on the next poll if the disposable server is restarting.
+            return
+        self.last_sync = now
 
     def block_upstream(self):
         super().block_upstream()

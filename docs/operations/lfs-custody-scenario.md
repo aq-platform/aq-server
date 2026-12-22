@@ -134,7 +134,7 @@ its executable SHA-256 is
 These are local fixture results. There is no Docker socket or Docker binary
 in this coding sandbox, so no full image outcome is claimed here.
 
-The selected worker is version `0.5.1` at `3ebb6195dfdad3dc28ed1b837798f93e3d0ee4e8`
+These runs selected worker version `0.5.1` at `3ebb6195dfdad3dc28ed1b837798f93e3d0ee4e8`
 (archive `80cf1aaed5497a1a014ae5e2bb6062e2e0464183ec690e8ed61132a729a90034`),
 and the Git service is version `0.2.0` at `71a9f7bd3edf807403d548492361b75c4c70a89e`
 (archive `711d850f9fd1b60f2f65351f369ca15dfeac2b8a27af5e245e28813bfc979225`).
@@ -444,3 +444,54 @@ The existing native database tests and driver fixtures do not replace those
 results. AQ must publish the final retained tree, including the helper scope
 correction, and run the four required image boundaries; the checks playbook's
 `limit` outcome prevents that validation from this session.
+
+## Hosted run 51148853118
+
+The selected PR matrix on head `27889c638cced8c4e111adcadb945ccdf3e65127`
+tested merge revision `51b792b74e43cb5bf61846973c86a083e9ae00ee`.
+All four cases failed before checkpointing and all four completed teardown with
+zero remaining fixture processes. The artifacts contain the exact case commands,
+program digests and per-job image identities.
+
+| Boundary | Artifact | First observed failure |
+| --- | --- | --- |
+| `none` | `17586779271` | Prepare refused after its availability observation aged 33.758 s |
+| `pre-acceptance` | `17588705599` | Prepare refused after 35.608 s |
+| `git-accepted` | `17587576724` | Preparation issued a grant, then the worker refused result-channel initialization |
+| `receipt-recorded` | `17589000296` | Prepare refused after 35.333 s |
+
+For the three preparation refusals, compare `logs/profiled-lfs-observe.log` with
+the first `/profiled-v2/prepare` refusal in `logs/node-worker-one.log` and the
+matching `phase_execution/current.rs:377` debug entry in the server log. The
+fixture selection policy accepts availability observations up to 30 s old.
+The LFS override disabled the periodic availability observation when it disabled
+upstream Git synchronization. The LFS driver now refreshes the disposable
+availability observation every 15 s during its existing polls and retries a
+refusal on the next poll. Both Git upstreams can stay offline. The
+`test_availability_refresh_continues_with_upstream_offline` regression checks
+the command, cadence and retry with a synthetic clock.
+
+The `git-accepted` artifact's first worker reserved 1,048,596 bytes of LFS
+cache capacity, then reported `result original execution/source association`.
+The pinned worker's result channel initialized its scope with the total disk
+reservation (base plus LFS), and its journal validated that scope against the
+base reservation. The worker repository already fixed this comparison in
+`0ff3f4ccb0db47b691bc034146fa67b04370262f`; its regression extends
+`lfs_capacity_reservation_survives_restart_without_becoming_authority`.
+The server package now uses the first protected merge containing that fix,
+`4202926a713e2e1fc6b579e317b33a08ea593485` (worker 0.5.1), with archive SHA-256
+`96f0df41f7df3465c7d538be07374e4e06d381d252dd47daf2c4c615108b2171`.
+The worker lockfile, journal format, execution protocol and central Git pins
+are unchanged. The runtime archive is a straight upstream rebuild input.
+
+```sh
+python3 scripts/refresh-runtime-inputs.py --git /opt/git/bin/git worker \
+  --revision 4202926a713e2e1fc6b579e317b33a08ea593485 \
+  --protected-check https://github.com/aq-platform/aq-worker/actions/runs/51090978904 \
+  --protected-check https://github.com/aq-platform/aq-worker/actions/runs/51090978867
+```
+
+Upstream worker runs 51090978904 and 51090978867 succeeded on that merge,
+including the tests, packaged native Git workspaces and worker image jobs.
+The server's four image cases still require a successful run with the new
+package to prove L9 custody and cold recovery.

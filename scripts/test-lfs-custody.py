@@ -425,6 +425,24 @@ class DriverTests(unittest.TestCase):
                 self.assertTrue(playbooks.read_text().startswith(original))
                 self.assertTrue(tomllib.loads(playbooks.read_text())["playbooks"]["enabled"])
 
+    def test_availability_refresh_continues_with_upstream_offline(self):
+        backend = driver.ImageBackend(env={})
+        # No Git service is available during this check. Only the disposable
+        # server's availability observation endpoint can be used.
+        with patch.object(backend, "profiled") as profiled, \
+                patch.object(driver.time, "monotonic", side_effect=[100, 114, 115, 118]):
+            backend.refresh_sources()
+            profiled.assert_not_called()
+            backend.configured = True
+            backend.refresh_sources()
+            backend.refresh_sources()
+            profiled.assert_called_once_with("observe")
+            profiled.side_effect = [hs.ScenarioError("server restarting"), None]
+            backend.refresh_sources()
+            backend.refresh_sources()
+            self.assertEqual([call.args for call in profiled.call_args_list],
+                             [("observe",), ("observe",), ("observe",)])
+
     def test_enrolled_workers_get_different_git_stores(self):
         from types import SimpleNamespace
         with tempfile.TemporaryDirectory() as directory:
