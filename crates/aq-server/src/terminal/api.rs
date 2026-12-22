@@ -174,21 +174,26 @@ impl Endpoint {
                   SafeJson(request): SafeJson<Q>| {
                 let dispatch = dispatch.clone();
                 async move {
+                    // Authentication also acquires SQL connections. Give it and
+                    // dispatch one budget rather than starting the clock after it.
                     let handled = async {
                         let node = super::peer::authenticate(&state, &headers)
                             .await
                             .map_err(|e| refusal(relay_failure(e, self.failure_code)))?;
-                        let deadline = Duration::from_secs(self.timeout_secs);
-                        tokio::time::timeout(deadline, dispatch(state, node, request))
+                        dispatch(state, node, request)
                             .await
-                            .map_err(|_| {
-                                let error =
-                                    AppError::IdentityUnavailable(self.deadline_error.into());
-                                (error, "handler_deadline")
-                            })?
                             .map_err(|e| refusal(relay_failure(e, self.failure_code)))
                     };
-                    match handled.await {
+                    let result =
+                        tokio::time::timeout(Duration::from_secs(self.timeout_secs), handled)
+                            .await
+                            .unwrap_or_else(|_| {
+                                Err((
+                                    AppError::IdentityUnavailable(self.deadline_error.into()),
+                                    "handler_deadline",
+                                ))
+                            });
+                    match result {
                         Ok(reply) => Json(reply).into_response(),
                         // The typed reason names a server-side refusal in the admission
                         // counter and the telemetry ingress log; client errors keep

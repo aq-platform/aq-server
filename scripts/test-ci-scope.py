@@ -1,5 +1,6 @@
 """Regression checks for merge queue selection and protected-main coverage."""
 import os
+import re
 import runpy
 import subprocess
 import sys
@@ -92,6 +93,21 @@ class Selection(unittest.TestCase):
         # Without a token nothing is asked and nothing is skipped.
         os.environ.pop("GH_TOKEN", None)
         self.assertIsNone(module["queue_run_left"](sha))
+
+    def test_image_jobs_are_full_only_and_in_the_aggregate(self):
+        module = runpy.run_path(SCRIPT)
+        workflow = (Path(SCRIPT).resolve().parents[1] / ".github/workflows/ci.yml").read_text()
+        jobs = {"smoke": "smoke (built images)", "execution-smoke": "real daemon and standalone synthetic worker",
+                "recovery-smoke": "distributed recovery failure matrix", "update-lifecycle": "update lifecycle suite",
+                "checkpoint-runtime": "native checkpoint test runtime", "checkpoint-handoff": "two-worker recovery"}
+        self.assertEqual(module["FULL_ONLY"], set(jobs.values()))
+        needs = re.search(r"\n  tests:\n.*?\n    needs: \[([^\]]*)\]", workflow, re.S)[1].split(", ")
+        for job, name in jobs.items():
+            with self.subTest(job=job):
+                self.assertIn(f"\n  {job}:\n", workflow)
+                self.assertIn(f"\n    name: {name}\n", workflow)
+                self.assertIn(job, needs)
+                self.assertIn(f'"{job}"', re.search(r'expected\.update\((\["smoke".*?\])\)', workflow, re.S)[1])
 
     def test_queue_predecessor_and_deleted_files(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -712,6 +712,25 @@ ID and `reviewed_paths` mapping each listed path to the evidence. Keep the
 actual delivery range. AQ records both patch hashes and the path evidence.
 Reverts, removed files and unreadable changes cannot use this review.
 
+### Accept a finished no-change workspace verification
+
+A successful verifier with a read-share checkout can finish without a source
+change or a retained delivery head. Use `result.delivery.independent.show`.
+When `basis.no_change` is present, AQ has a complete workspace plan with no
+changed source, including Home against the task's original lineage base.
+Call `result.delivery.independent.accept` with `no_change: true`, and set
+both `delivered_base` and `delivered_head` to the shown `published_head`.
+Supply the usual exact attempt and task identities, passing CI commands,
+criterion evidence and reason. The owning project's supervisor can make this
+decision unless the task requires human owner review.
+
+AQ records `accepted_no_change`, the unchanged checkout set, the original
+result and the acceptance evidence with the guarded task completion. The
+claim is released only after Graph confirms completion. No abandonment or
+separate `task.complete` is needed. A changed Home, changed writable sibling,
+missing input, pending owner decision or failed report cannot use this mode.
+The existing delivery routes still require target acceptance for changes.
+
 ### A repair pull request merged the change after the task changed
 
 This route also settles a successful result whose own pull request never

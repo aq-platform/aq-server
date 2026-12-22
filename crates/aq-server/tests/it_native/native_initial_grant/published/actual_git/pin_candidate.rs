@@ -20,6 +20,25 @@ use aq_delivery::{
 };
 
 const PATH: &str = "deps/shared";
+/// M10: the child tracks an LFS asset; the task's delivery C changes it.
+const ASSET: &str = "design/brand logo.bin";
+
+/// The tracked child asset at A; revision 2 (the task's change) appends bytes.
+fn asset(revision2: bool) -> Vec<u8> {
+    let mut bytes: Vec<u8> = (0..4096).flat_map(|_| 0u8..=255).collect();
+    if revision2 {
+        bytes.extend_from_slice(b"revision 2");
+    }
+    bytes
+}
+
+fn pointer(bytes: &[u8]) -> String {
+    format!(
+        "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize {}\n",
+        Digest::of(bytes).as_str(),
+        bytes.len()
+    )
+}
 
 struct ChildCommits {
     upstream: tempfile::TempDir,
@@ -37,13 +56,24 @@ async fn commit_file(dir: &Path, name: &str, text: &str, message: &str) -> Strin
 }
 
 /// A child remote: main A -> B -> C, where C squashes the task tip T onto B.
+/// A tracks the LFS asset at revision 1; T (so C) changes it to revision 2.
 async fn child_remote() -> ChildCommits {
     let upstream = tempfile::tempdir().unwrap();
     let dir = upstream.path();
     git(dir, &["init", "-q", "-b", "main"]).await;
+    std::fs::create_dir(dir.join("design")).unwrap();
+    std::fs::write(
+        dir.join("design/.gitattributes"),
+        "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join(ASSET), pointer(&asset(false))).unwrap();
+    git(dir, &["add", "design"]).await;
     let a = commit_file(dir, "shared.txt", "child A\n", "A").await;
     let b = commit_file(dir, "shared.txt", "child main B\n", "B").await;
     git(dir, &["switch", "-q", "-c", "task"]).await;
+    std::fs::write(dir.join(ASSET), pointer(&asset(true))).unwrap();
+    git(dir, &["add", "design"]).await;
     let t = commit_file(dir, "shared.txt", "child task T\n", "T").await;
     git(dir, &["switch", "-q", "main"]).await;
     git(dir, &["merge", "-q", "--squash", "task"]).await;
@@ -240,9 +270,29 @@ async fn authorized_pin_update_is_published_only_through_the_real_aq_git_candida
     let (child_project, child_repository) = (Uuid::new_v4(), Uuid::new_v4());
     rpc(&socket, child_repository, "repo.register", json!({
         "identity":"pin-update-child-fixture","mode":"central","remote_url":child.upstream.path(),
-        "allow_file_transport":true,"allowed_refs":["refs/heads/main"]
+        "allow_file_transport":true,"allowed_refs":["refs/heads/main"],"feature_profile":"lfs_v1"
     }))
     .await;
+    // Seed verified central LFS bytes for both revisions, as the custody
+    // fixtures do; the cold reads below never reach the upstream.
+    let child_pool = root
+        .join("repositories")
+        .join(child_repository.to_string())
+        .join("objects.git");
+    let lfs_object = |bytes: &[u8]| {
+        let sha = Digest::of(bytes);
+        let sha = sha.as_str();
+        child_pool
+            .join("lfs/objects")
+            .join(&sha[..2])
+            .join(&sha[2..4])
+            .join(sha)
+    };
+    for bytes in [asset(false), asset(true)] {
+        let object = lfs_object(&bytes);
+        std::fs::create_dir_all(object.parent().unwrap()).unwrap();
+        std::fs::write(&object, &bytes).unwrap();
+    }
     let main = rpc(
         &socket,
         child_repository,
@@ -282,12 +332,10 @@ async fn authorized_pin_update_is_published_only_through_the_real_aq_git_candida
         .bind(mapping).bind(home).bind(PATH).bind(declaration.as_str()).bind(child_project)
         .bind(child_repository).execute(&pool).await.unwrap();
 
-    // The writable child task is complete and squash-delivered as C.
+    // The writable child task is squash-delivered as C; its Graph task is
+    // still open, so the blocked parent must wait for it.
     let child_task = Uuid::new_v4();
-    case.blockers
-        .lock()
-        .unwrap()
-        .push((child_task, "completed"));
+    case.blockers.lock().unwrap().push((child_task, "active"));
     let merge_receipt = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO delivery_merge_evidence(operation_id,project_id,task_id,pull_request,target,
@@ -333,8 +381,58 @@ async fn authorized_pin_update_is_published_only_through_the_real_aq_git_candida
             ..Default::default()
         });
 
-    // A real offer seals A -> C and retains C for this parent commit.
+    // M10: the open Graph dependency keeps the parent unavailable and
+    // authorizes nothing, before any source is prepared.
     let app = aq_server::build_worker_router(case.env.env.state.clone());
+    let poll_page = |app: axum::Router, case: &Case| {
+        let request = axum::http::Request::post("/v1/worker/profiled/poll")
+            .header(
+                "authorization",
+                format!("Bearer {}", case.env.env.credential),
+            )
+            .header("aq-workspace-expansion", "1")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&case.request).unwrap(),
+            ))
+            .unwrap();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), 200);
+            response.into_body().collect().await.unwrap().to_bytes()
+        }
+    };
+    for _ in 0..2 {
+        let bytes = poll_page(app.clone(), &case).await;
+        let page = aq_profiled_state::git_author::decode_poll_reply(&bytes, &case.request).unwrap();
+        assert!(page.offers.is_empty(), "the open child blocks the parent");
+        native_offer::assembled(&case).await;
+    }
+    let waiting: Value =
+        sqlx::query_scalar("SELECT refusal FROM task_offer_refusals WHERE task_id=$1")
+            .bind(task)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(waiting["code"], "delivery_ancestry_wait", "{waiting}");
+    assert_eq!(waiting["wait"]["prerequisite"], json!(child_task));
+    let unauthorized: Option<String> = sqlx::query_scalar(
+        "SELECT delivered_oid FROM submodule_pin_updates WHERE parent_task_id=$1",
+    )
+    .bind(task)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(unauthorized, None);
+    // The child completes. Then the child upstream disappears and aq-git
+    // restarts: only central custody can supply C and its asset.
+    case.blockers.lock().unwrap()[0].1 = "completed";
+    aq_machine_control::skip_memo::forget(task);
+    std::fs::remove_dir_all(child.upstream.path()).unwrap();
+    stop(&mut process).await;
+    process = spawn_git(&root, &socket).await;
+
+    // A real offer seals A -> C and retains C for this parent commit.
     let mut offered = None;
     for _ in 0..4 {
         let response = app
@@ -410,6 +508,92 @@ async fn authorized_pin_update_is_published_only_through_the_real_aq_git_candida
         envelope["payload"]["delivery_receipt_id"],
         json!(merge_receipt)
     );
+
+    // M10 cold restore of the delivered revision C under the child's own read
+    // grant: a fresh receiver gets C's bytes from central custody (the
+    // upstream is gone), and the asset at revision 2 is served exactly.
+    let mounted = &workspaces["workspaces"][0];
+    assert_eq!(mounted["project_id"], json!(child_project));
+    assert_eq!(mounted["access"], "read");
+    assert_eq!(mounted["submodule_v1"]["gitlink_oid"], child.a);
+    let get = |path: String| {
+        app.clone().oneshot(
+            axum::http::Request::get(path)
+                .header("authorization", format!("Bearer {}", env.credential))
+                .header("aq-attempt", attempt.to_string())
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+    };
+    let child_route =
+        format!("/v1/git/workspaces/{child_project}/{child_repository}/aq-source-bundle?offset=0");
+    let response = get(child_route.clone()).await.unwrap();
+    assert_eq!(response.status(), 200);
+    let bundle_sha = response.headers()["aq-workspace-bundle-sha256"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let bundle = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(Digest::of(&bundle).as_str(), bundle_sha);
+    let receiver = tempfile::tempdir().unwrap();
+    std::fs::write(receiver.path().join("c.bundle"), &bundle).unwrap();
+    git(receiver.path(), &["init", "-q"]).await;
+    git(receiver.path(), &["bundle", "unbundle", "c.bundle"]).await;
+    git(receiver.path(), &["checkout", "-q", "--detach", &child.c]).await;
+    assert_eq!(
+        std::fs::read(receiver.path().join("shared.txt")).unwrap(),
+        b"child task T\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(receiver.path().join(ASSET)).unwrap(),
+        pointer(&asset(true)),
+        "the Git blob stays the revision 2 pointer"
+    );
+    let lfs = &mounted["lfs_v1"];
+    assert_eq!(lfs["checkout_head"], child.c);
+    let list = format!("/v1/git/grants/{attempt}/workspaces");
+    let response = get(format!(
+        "{list}/lfs/{child_repository}/{}",
+        lfs["manifest_sha256"].as_str().unwrap()
+    ))
+    .await
+    .unwrap();
+    assert_eq!(response.status(), 200);
+    let manifest: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let revision2 = asset(true);
+    let revision2_sha = Digest::of(&revision2);
+    assert_eq!(manifest["entries"][0]["path"], ASSET);
+    assert_eq!(manifest["entries"][0]["sha256"], revision2_sha.as_str());
+    assert_eq!(manifest["entries"][0]["size"], revision2.len());
+    let object_url = format!(
+        "{list}/lfs/{child_repository}/{}/object?binding_generation=1&checkout_head={}&size={}",
+        revision2_sha.as_str(),
+        child.c,
+        revision2.len()
+    );
+    let response = get(object_url.clone()).await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        &response.into_body().collect().await.unwrap().to_bytes()[..],
+        &revision2[..]
+    );
+    // A revoked share or missing bytes block this assignment's child asset
+    // (and its workspace listing, 409) but not the child's Git objects.
+    // Repair recovers the same reads under the same assignment.
+    sqlx::query("UPDATE project_execution_bindings SET binding=jsonb_set(binding,'{ceilings,permissions}','[]') WHERE project_id=$1")
+        .bind(child_project).execute(&pool).await.unwrap();
+    assert_eq!(get(object_url.clone()).await.unwrap().status(), 403);
+    sqlx::query("UPDATE project_execution_bindings SET binding=jsonb_set(binding,'{ceilings,permissions}',$2) WHERE project_id=$1")
+        .bind(child_project).bind(&share).execute(&pool).await.unwrap();
+    std::fs::remove_file(lfs_object(&revision2)).unwrap();
+    assert!(!get(object_url.clone()).await.unwrap().status().is_success());
+    assert_eq!(get(list.clone()).await.unwrap().status(), 409);
+    assert_eq!(get(child_route.clone()).await.unwrap().status(), 200);
+    std::fs::write(lfs_object(&revision2), &revision2).unwrap();
+    assert_eq!(get(object_url).await.unwrap().status(), 200);
+    assert_eq!(get(list).await.unwrap().status(), 200);
+    assert_eq!(get(child_route).await.unwrap().status(), 200);
 
     // The retention handle aq-git trusts is the child's completed
     // repo.retain_commit for C, distinct from the delivery proof.
@@ -693,7 +877,7 @@ async fn authorized_pin_update_is_published_only_through_the_real_aq_git_candida
 
     // Protected task-branch publication of the candidate, a lost
     // publication answer, and a fresh tree from the remote.
-    let publish = Uuid::new_v4();
+    let task_publish = Uuid::new_v4();
     // The publication reads the recorded result's identity: its candidate.
     let candidate = CheckpointCandidate {
         id: identity.pin_candidate.unwrap(),
@@ -702,7 +886,7 @@ async fn authorized_pin_update_is_published_only_through_the_real_aq_git_candida
     for _ in 0..2 {
         assert_eq!(
             git_port
-                .publish_checkpoint(publish, &target, &task_ref, None, candidate)
+                .publish_checkpoint(task_publish, &target, &task_ref, None, candidate)
                 .await
                 .unwrap(),
             RefPublication::Published { head: head.clone() }
@@ -738,6 +922,68 @@ async fn authorized_pin_update_is_published_only_through_the_real_aq_git_candida
         git(&fresh, &["show", "HEAD:.gitmodules"]).await,
         git(&seed, &["show", &format!("{base}:.gitmodules")]).await
     );
+    // The parent checkpoint holds the gitlink only: no expanded child files.
+    let tracked = git(&fresh, &["ls-tree", "-r", "--name-only", "HEAD"]).await;
+    assert!(
+        !tracked.lines().any(|p| p.starts_with("deps/shared/")),
+        "{tracked}"
+    );
+
+    // M10 parent restart: a fresh server over the same database, and a
+    // restarted aq-git, replay the recorded result and the publication.
+    // Nothing of the child is republished and the pin is authorized once.
+    let child_refs = || {
+        git(
+            &child_pool,
+            &["for-each-ref", "--format=%(refname) %(objectname)"],
+        )
+    };
+    let counts = || {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM delivery_intents WHERE repository_id=$1),
+                    (SELECT count(*) FROM submodule_pin_updates WHERE child_task_id=$2),
+                    (SELECT count(*) FROM submodule_pin_candidates WHERE attempt_id=$3)",
+        )
+        .bind(child_repository)
+        .bind(child_task)
+        .bind(attempt)
+        .fetch_one(&pool)
+    };
+    let (refs_before, counts_before) = (child_refs().await, counts().await.unwrap());
+    assert_eq!(counts_before.0, 0, "the parent never publishes the child");
+    assert_eq!(counts_before.1, 1);
+    stop(&mut process).await;
+    process = spawn_git(&root, &socket).await;
+    let mut restarted = state.clone();
+    restarted.internal_work = Default::default();
+    with_stop_evidence(&prepared.case, async {
+        aq_server::profiled_execution::results::record_pushed(
+            &restarted,
+            &node_auth,
+            &real_report,
+            &pushed_headers,
+        )
+        .await
+        .unwrap();
+    })
+    .await;
+    assert_eq!(
+        aq_server::test_support::pin_candidate(&restarted, attempt, report, Some(&edit))
+            .await
+            .unwrap()
+            .unwrap(),
+        (candidate_id, edit.clone(), head.clone())
+    );
+    assert_eq!(
+        git_port
+            .publish_checkpoint(task_publish, &target, &task_ref, None, candidate)
+            .await
+            .unwrap(),
+        RefPublication::Published { head: head.clone() }
+    );
+    assert_eq!(git(&seed, &["rev-parse", &task_ref]).await, head);
+    assert_eq!(child_refs().await, refs_before, "no child republish");
+    assert_eq!(counts().await.unwrap(), counts_before);
 
     // Central automatic candidate path: the same transition, frozen with
     // the delivery intent, and its publication under one operation.
@@ -949,6 +1195,16 @@ async fn authorized_pin_update_is_published_only_through_the_real_aq_git_candida
         Some(edit.clone())
     );
     assert_eq!(git(&seed, &["rev-parse", &task_ref]).await, head);
+    println!(
+        "{}",
+        json!({"evidence":"m10-child-first","child_task":child_task,"parent_task":task,
+            "child_delivery_receipts":1,"parent_task_ref_publications":1,
+            "child_republished":false,"old_pin_a":child.a,"child_main_b":child.b,
+            "task_tip_t":child.t,"delivered_c":child.c,"parent_candidate":head,
+            "asset_path":ASSET,"asset_a_sha256":Digest::of(&asset(false)).as_str(),
+            "asset_c_sha256":revision2_sha.as_str(),"asset_c_size":revision2.len(),
+            "child_bundle_c_sha256":bundle_sha})
+    );
     println!(
         "M9B_PIN_CANDIDATE parent={base} edit={edit} candidate={head} pin_only={} automatic={} child_a={} child_b={} child_t={} child_c={} retention_receipt={retention_receipt} delivery_receipt={merge_receipt} export={export}",
         pin_only.2, automatic.hex, child.a, child.b, child.t, child.c
