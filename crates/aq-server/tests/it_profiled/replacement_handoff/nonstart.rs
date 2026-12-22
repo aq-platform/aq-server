@@ -181,6 +181,19 @@ async fn never_started_predecessor_without_earlier_result_is_settled_by_owner_re
     let action = held["action"].as_str().unwrap();
     assert!(action.contains("task.retry"), "{action}");
     assert!(action.contains(&predecessor.to_string()), "{action}");
+    let shown = serde_json::from_value::<aq_role_settings::refusals::OfferRefusal>(held)
+        .unwrap()
+        .shown(1);
+    assert_eq!(shown["blocker_owner"], "project_owner", "{shown}");
+    assert_eq!(shown["wake_condition"], "owner_retry_authorized", "{shown}");
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(
+        !handoff::saved_work_unavailable(&mut conn, task, predecessor)
+            .await
+            .unwrap(),
+        "the existing nonstart settlement remains available without a fresh retry"
+    );
+    drop(conn);
 
     // The owner retry's recovery (task.retry calls this for the predecessor).
     let operation = Uuid::new_v4();

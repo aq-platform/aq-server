@@ -981,7 +981,7 @@ async fn record_try(pool: &PgPool, attempt: Uuid, repository: Uuid) -> Result<()
         "INSERT INTO environment_try_refs(attempt_id,repository_id,binding_generation) \
          SELECT a.attempt_id,$2,(l.execution_spec#>>'{source,repository_binding_generation}')::bigint \
          FROM execution_attempts a JOIN profiled_launches l USING(attempt_id) \
-         WHERE a.attempt_id=$1 AND a.holds_task \
+         WHERE a.attempt_id=$1 AND a.holds_task FOR SHARE OF a \
          ON CONFLICT(attempt_id) DO UPDATE SET pushed_at=now()",
     )
     .bind(attempt)
@@ -1012,10 +1012,10 @@ async fn pushed_heads(pool: &PgPool, attempt: Uuid) -> Result<Vec<String>, Refus
 /// its task, like [`record_try`].
 async fn record_head(pool: &PgPool, attempt: Uuid, new: &str) -> Result<(), Refusal> {
     let recorded = sqlx::query(
-        "UPDATE delivery_git_grants g \
+        "WITH held AS (SELECT attempt_id FROM execution_attempts WHERE attempt_id=$1 AND holds_task FOR SHARE) \
+         UPDATE delivery_git_grants g \
          SET pushed_heads=array_append(array_remove(g.pushed_heads,$2),$2) \
-         FROM execution_attempts a WHERE a.attempt_id=g.attempt_id AND g.attempt_id=$1 \
-         AND a.holds_task",
+         FROM held WHERE g.attempt_id=held.attempt_id",
     )
     .bind(attempt)
     .bind(new)

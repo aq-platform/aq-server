@@ -13,7 +13,7 @@ pub async fn holding_executions(
         return Ok(Vec::new());
     }
     let rows = sqlx::query(
-        "SELECT e.task_id,e.attempt_id,e.session_id,e.node_id,COALESCE(h.state->>'status',e.state->>'status','unknown') AS status, \
+        "SELECT e.task_id,e.attempt_id,e.session_id,e.node_id,e.worker_build,COALESCE(h.state->>'status',e.state->>'status','unknown') AS status, \
          COALESCE((e.state#>>'{offer,binding,assignment_generation}')::BIGINT,(e.state#>>'{offer,attempt,generation}')::BIGINT) AS assignment_generation, \
          (SELECT max(o.recorded_at_ms) FROM observation_events o WHERE o.attempt_id=e.attempt_id) AS last_event_at_ms, \
          CASE WHEN q.reason='harness_silence' THEN q.held || jsonb_build_object( \
@@ -46,6 +46,7 @@ pub async fn holding_executions(
             let mut execution = json!({
                 "task_id": row.try_get::<Uuid, _>("task_id")?,
                 "attempt_id": attempt,
+                "worker_build": row.try_get::<Option<Value>, _>("worker_build")?,
                 "session_id": row.try_get::<Uuid, _>("session_id")?,
                 "status": row.try_get::<String, _>("status")?,
                 // Where the attempt runs and when the server last recorded any event of it (null:
@@ -211,6 +212,12 @@ pub fn task_hold(attempt_id: Uuid, status: &str, code: &str, phrase: &str) -> Va
         reason["wake_condition"] = json!("owner_retry_authorized");
         reason["message"] = json!(format!(
             "{message} The project owner can authorize a retry."
+        ));
+    } else if code == aq_machine_control::fresh::HANDOFF_HOLD {
+        reason["blocker_owner"] = json!("project_owner");
+        reason["wake_condition"] = json!("owner_retry_authorized");
+        reason["message"] = json!(format!(
+            "{message} The project owner can retry it with fresh=true; its next attempt then starts from the project's current source."
         ));
     }
     reason
