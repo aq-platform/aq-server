@@ -499,6 +499,15 @@ async fn partial_result_raises_the_next_attempt_one_route_step() {
 
     // Delivery reworks the result and the scheduler releases the old claim.
     super::holds::record_delivery_return_settlement(pool, prior, result).await;
+    sqlx::query(
+        "INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms,update_from_main)
+         VALUES($1,$2,'returned','checks_failed',1000,false)",
+    )
+    .bind(result)
+    .bind(task)
+    .execute(pool)
+    .await
+    .unwrap();
     fail_and_release(&c, prior).await;
     assert_eq!(offered_on(&c).await, LEVEL);
     let routes = history(&c).await;

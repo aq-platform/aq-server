@@ -36,10 +36,11 @@ async fn an_agent_finding_reaches_the_project_supervisor_and_explains_edge_remov
     let params = json!({"findings":[{"kind":"needed_nothing","blocker_id":blocker}]});
     let (status, first) = invoke(&e, "task.dependency.report", params.clone()).await;
     assert_eq!(status, StatusCode::OK, "{first}");
-    let finding = id(&first["data"]["finding_ids"][0]);
+    let finding: Uuid = serde_json::from_value(first["finding_ids"][0].clone())
+        .unwrap_or_else(|error| panic!("{error}: {first}"));
     let (status, replay) = invoke(&e, "task.dependency.report", params).await;
     assert_eq!(status, StatusCode::OK, "{replay}");
-    assert_eq!(replay["data"]["finding_ids"], json!([finding]));
+    assert_eq!(replay["finding_ids"], json!([finding]));
     let messages: Vec<(Option<Uuid>, String)> = sqlx::query_as(
         "SELECT i.project_id,m.body FROM mailbox_messages m
          JOIN supervisor_conversation_ids i ON i.inbox_id=m.thread_id
