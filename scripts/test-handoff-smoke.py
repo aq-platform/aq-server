@@ -461,6 +461,28 @@ class ImageBackendTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
+    def test_teardown_names_leftover_sandbox_and_records_cleanup_evidence(self):
+        backend = stack.ImageBackend()
+        backend.work = self.root / "work"
+        backend.work.mkdir()
+        report = {"sandbox_containers_remaining": 1,
+                  "sandbox_container_ids_remaining": ["eae699fcdd63"]}
+        backend.session = SimpleNamespace(cleanup=lambda: report, commands=[])
+        record = []
+        self.assertFalse(hs.run_teardown([("sandbox cleanup", backend.teardown)], record))
+        self.assertIn("1 sandbox containers remain: eae699fcdd63", record[0]["error"])
+        self.assertEqual(backend.identities()["cleanup"], report)
+        self.assertFalse(backend.work.exists(), "local teardown still completes")
+
+    def test_teardown_does_not_pass_when_sandbox_inventory_fails(self):
+        backend = stack.ImageBackend()
+        backend.work = self.root / "work"
+        backend.work.mkdir()
+        backend.session = SimpleNamespace(cleanup=lambda: {"sandbox_cleanup_error": "inventory failed"})
+        with self.assertRaisesRegex(hs.ScenarioError, "inventory failed"):
+            backend.teardown()
+        self.assertFalse(backend.work.exists())
+
     def test_only_started_attempts_count_toward_duplicates(self):
         # X7e wrong-grant: two attempts lost the offer race with 409 at proposal and accept.
         backend = stack.ImageBackend.__new__(stack.ImageBackend)

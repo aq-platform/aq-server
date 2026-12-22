@@ -46,6 +46,18 @@ these situations:
 - A case makes no assertion.
 - A teardown action fails. Teardown runs in reverse order on success and on error.
 
+CI run 51068388492 passed all four cases (34 assertions) but left sandbox
+container `eae699fcdd63`. The cleanup gap was in `checkpoint-runtime.py`:
+`Session.cleanup` removed sandbox images and counted containers, but never
+removed sandbox containers. Stopping a worker service does not guarantee
+agent removal because it can leave agents for re-adoption. Teardown now
+force-removes running and stopped containers selected by the session's
+loaded template images before removing those images. It retries removal
+three times, with one-second waits and fresh inventories to handle concurrent
+automatic removal. Remaining container IDs and inventory failures are recorded
+in cleanup evidence and fail the handoff run. Containers using unrelated
+templates are reported if present on the dedicated daemon, but never removed.
+
 ## Image backend
 
 `scripts/handoff_stack.py` needs Docker with BuildKit and the dedicated
