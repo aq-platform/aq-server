@@ -236,6 +236,7 @@ class ReplayTest(unittest.TestCase):
                                     if name == "proof" or name == hs.LFS_PATH:
                                         hashes[prefix.removeprefix("work/") + "/" + name] = hs.sha256(path.read_bytes())
                         files["work/source"] = b"actual source bytes\nparent edit\n"
+                        files["work/.gitmodules"] = (Path(mounts[0]["Source"]) / ".gitmodules").read_bytes()
                         files["work/out/hashes.txt"] = ("" if corrupt else "".join(
                             f"{digest}  {name}\n" for name, digest in sorted(hashes.items()))).encode()
                         files["work/out/shell-peak-rss.txt"] = b"VmHWM: 123 kB\n"

@@ -220,6 +220,7 @@ class DockerReplay:
             expected = "".join(f"{digest}  {path}\n" for path, digest in sorted(hashes.items()))
             ctx.equal(outputs["out/hashes.txt"].decode(), expected, "build read exact retained child bytes")
             ctx.equal(outputs["source"], b"actual source bytes\nparent edit\n", "only parent source edited")
+            ctx.equal(outputs[".gitmodules"], (primary / ".gitmodules").read_bytes(), "exported metadata unchanged")
             ctx.check(bool(outputs["out/shell-peak-rss.txt"]), "record shell peak RSS")
             for child in fixture["children"]:
                 grant = child["grant"]
