@@ -56,16 +56,12 @@ async fn replay(count: usize) {
         git(dir, &["add", "."]).await;
         git(dir, &["commit", "-m", "A"]).await;
         let a = git(dir, &["rev-parse", "HEAD"]).await;
-        std::fs::write(dir.join("proof"), format!("private child {i} revision B\n")).unwrap();
-        git(dir, &["commit", "-am", "B"]).await;
-        let b = git(dir, &["rev-parse", "HEAD"]).await;
-        assert_ne!(a, b);
         children.push(Child {
             upstream,
             project: Uuid::new_v4(),
             repository: Uuid::new_v4(),
             a,
-            b,
+            b: String::new(),
             proof,
             path: if i == 0 {
                 "deps/shared".into()
@@ -115,7 +111,7 @@ async fn replay(count: usize) {
             json!({"ref":"refs/heads/main"}),
         )
         .await;
-        assert_eq!(held["head"]["hex"], child.b);
+        assert_eq!(held["head"]["hex"], child.a);
         let mut binding: Value = sqlx::query_scalar(
             "SELECT binding FROM project_execution_bindings WHERE project_id=$1",
         )
@@ -132,7 +128,7 @@ async fn replay(count: usize) {
         let handle: Uuid = serde_json::from_value(held["retention_handle"].clone()).unwrap();
         sqlx::query("INSERT INTO profiled_main_syncs (project_id,repository_id,binding_generation,reference,
             retention_handle,head,synced_at_ms,recorded_at_ms) VALUES ($1,$2,1,'refs/heads/main',$3,$4,1,1)")
-            .bind(child.project).bind(child.repository).bind(handle).bind(&child.b).execute(pool).await.unwrap();
+            .bind(child.project).bind(child.repository).bind(handle).bind(&child.a).execute(pool).await.unwrap();
         let declaration = Digest::of(
             &serde_json::to_vec(&json!({"name":name,"path":child.path,"keys":{"url":url}}))
                 .unwrap(),
@@ -163,6 +159,27 @@ async fn replay(count: usize) {
     .await;
     f.base = git(&f.seed, &["rev-parse", "HEAD"]).await;
     let modules_blob = git(&f.seed, &["rev-parse", "HEAD:.gitmodules"]).await;
+    // P exists at A before any child branch advances to B.
+    for (i, child) in children.iter_mut().enumerate() {
+        let dir = child.upstream.path();
+        std::fs::write(dir.join("proof"), format!("private child {i} revision B\n")).unwrap();
+        git(dir, &["commit", "-am", "B"]).await;
+        child.b = git(dir, &["rev-parse", "HEAD"]).await;
+        assert_ne!(child.a, child.b);
+        let advanced = rpc(
+            &f.socket,
+            child.repository,
+            "repo.retain_ref",
+            json!({"ref":"refs/heads/main"}),
+        )
+        .await;
+        assert_eq!(advanced["head"]["hex"], child.b);
+        let handle: Uuid = serde_json::from_value(advanced["retention_handle"].clone()).unwrap();
+        let changed = sqlx::query("UPDATE profiled_main_syncs SET retention_handle=$3,head=$4
+            WHERE project_id=$1 AND repository_id=$2 AND binding_generation=1 AND reference='refs/heads/main'")
+            .bind(child.project).bind(child.repository).bind(handle).bind(&child.b).execute(pool).await.unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+    }
     let held = rpc(
         &f.socket,
         parent_repository,

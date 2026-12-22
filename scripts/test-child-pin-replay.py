@@ -27,17 +27,15 @@ def fixture(root, count):
         if i == 0:
             files.update({"design/.gitattributes": hs.LFS_ATTRIBUTES, hs.LFS_PATH: hs.lfs_pointer(asset)})
         a = hs.commit(child, "A", files)
-        b = hs.commit(child, "B", {"proof": f"private child {i} revision B\n"})
         path = "deps/shared" if i == 0 else f"deps/child{i}"
         modules.append(f'[submodule "child{i}"]\n path = {path}\n url = ../child{i}\n')
         hs.git(parent, "update-index", "--add", "--cacheinfo", f"160000,{a},{path}")
         bundle = f"child-{i}.bundle"
-        hs.git(child, "bundle", "create", str((root / bundle).resolve()), "main")
         grant = {"project_id": f"project-{i}", "repository_id": f"repo-{i}", "binding_generation": 1,
                  "access": "read", "base": a, "checkout_head": a,
                  "submodule_v1": {"path": path, "gitlink_oid": a, "parent_repository_id": "parent"}}
-        entry = {"grant": grant, "bundle": bundle, "bundle_sha256": hs.sha256((root / bundle).read_bytes()),
-                 "current_main": b, "files": {"proof": hs.sha256(files["proof"].encode())}}
+        entry = {"grant": grant, "bundle": bundle, "bundle_sha256": None,
+                 "current_main": None, "files": {"proof": hs.sha256(files["proof"].encode())}}
         if i == 0:
             (root / "asset.bin").write_bytes(asset)
             grant["lfs_v1"] = {"repository_id": grant["repository_id"], "binding_generation": 1, "checkout_head": a}
@@ -45,9 +43,14 @@ def fixture(root, count):
                 "blob_oid": hs.git(child, "rev-parse", f"{a}:{hs.LFS_PATH}"),
                 "sha256": hs.sha256(asset), "size": len(asset)}}
         children.append(entry)
-        shutil.rmtree(child)
     head = hs.commit(parent, "P", {"source": "actual source bytes\n", ".gitmodules": "".join(modules)})
     blob = hs.git(parent, "rev-parse", "HEAD:.gitmodules")
+    for i, entry in enumerate(children):
+        child = root / f"source-{i}"
+        entry["current_main"] = hs.commit(child, "B", {"proof": f"private child {i} revision B\n"})
+        hs.git(child, "bundle", "create", str((root / entry["bundle"]).resolve()), "main")
+        entry["bundle_sha256"] = hs.sha256((root / entry["bundle"]).read_bytes())
+        shutil.rmtree(child)
     for child in children:
         child["grant"]["submodule_v1"].update(parent_commit=head, modules_blob_oid=blob)
     hs.git(parent, "bundle", "create", str((root / "parent.bundle").resolve()), "main")
