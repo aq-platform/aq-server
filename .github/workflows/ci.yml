@@ -701,6 +701,12 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+      - name: Install Rust for the pinned worker regression tests
+        run: |
+          toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$toolchain" --profile minimal --component rustfmt
+      - name: Verify merge checkpoints against the pinned worker
+        run: python3 scripts/test-worker-merge-checkpoint.py
       - name: Start the dedicated rootless sandbox daemon
         run: scripts/ci-sandbox-socket
       - name: scripts/checkpoint-runtime.py ci
