@@ -705,6 +705,13 @@ jobs:
         run: |
           toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
           rustup toolchain install "$toolchain" --profile minimal --component rustfmt
+      - name: Export the pinned Git runtime for the worker regression tests
+        run: |
+          docker build --target git-build -f Dockerfile.worker -t aq-checkpoint-test-git .
+          container=$(docker create aq-checkpoint-test-git)
+          trap 'docker rm -f "$container"; docker image rm aq-checkpoint-test-git' EXIT
+          docker cp "$container:/opt/aq-git-runtime" "$RUNNER_TEMP/checkpoint-git"
+          sudo ln -s "$RUNNER_TEMP/checkpoint-git" /opt/aq-git-runtime
       - name: Verify merge checkpoints against the pinned worker
         run: python3 scripts/test-worker-merge-checkpoint.py
       - name: Start the dedicated rootless sandbox daemon
