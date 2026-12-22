@@ -1,0 +1,9 @@
+[
+  {"case":"pending","state":"held","reason":{"code":"awaiting_checks","valid_until_ms":1800000060000}},
+  {"case":"running","state":"held","reason":{"code":"awaiting_checks","valid_until_ms":1800000060000}},
+  {"case":"enqueued","state":"held","reason":{"code":"merge_queued","valid_until_ms":1800000060000}},
+  {"case":"failed","state":"held","reason":{"code":"task_held","hold_reason":"checks_failed"}},
+  {"case":"closed","state":"held","reason":{"code":"task_held"}},
+  {"case":"stale","state":"held","reason":{"code":"task_held"}},
+  {"case":"missing","state":"held","reason":null}
+]
