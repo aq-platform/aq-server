@@ -485,6 +485,9 @@ class DriverTests(unittest.TestCase):
             def task(self, *_, **__):
                 return "task"
 
+            def request_secondary(self, _):
+                self.actions.append("secondary requested")
+
             def start(self, worker):
                 self.started.append(worker["name"])
 

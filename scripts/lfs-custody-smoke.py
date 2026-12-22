@@ -321,9 +321,12 @@ class ImageBackend(stack.ImageBackend):
         self.mutate("lfs-project-" + task, "scope the disposable source request", [{
             "op": "update_node", "id": task, "expected_version": node["version"],
             "patch": {"metadata": {**node.get("metadata", {}), "aq:project_id": self.dev.PROJECT}}}])
+        return task
+
+    def request_secondary(self, task):
+        """The read-only secondary, requested for the successor's grant."""
         self.http(f"{self.server}/api/projects/{self.dev.PROJECT}/tasks/{task}/workspace",
                   {"target_project_id": self.secondary["project_id"], "access": "read"})
-        return task
 
     def object_request(self, worker, url):
         node = self.nodes[worker["name"]]
@@ -678,6 +681,10 @@ def unpublished_checkpoint(ctx):
     b.block_upstream()
     ctx.defer("restore upstream", b.restore_upstream)
     ctx.event("upstream_and_worker_one_offline")
+    # Requested after worker one's handoff: the first attempt starts from the
+    # plain base with no LFS object to hydrate; the cold successor's grant
+    # carries both the primary history and the read-only secondary.
+    b.request_secondary(task)
     b.start(second)
     successor = b.wait_running(task, second)
     cold = b.observation("lfs-successor")
