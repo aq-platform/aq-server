@@ -93,6 +93,10 @@ def checkpoint_handoff(ctx):
     # The node's result commit (the handoff's work and note) is built on the agent's checkpoint.
     ctx.check(b.descends(handoff.get("checkpoint_oid"), saved["oid"]),
               "the predecessor's retained result builds on the saved checkpoint")
+    with hs.measured(ctx, "reader_restart"):
+        b.restart_readers()
+    ctx.equal(b.handoff(attempt).get("checkpoint_oid"), handoff.get("checkpoint_oid"),
+              "reader restart preserves the handoff checkpoint")
     b.start(second)
     ctx.defer("stop worker-two", lambda: b.stop(second))
     with hs.measured(ctx, "successor_pickup"):
@@ -199,19 +203,27 @@ def failed_handoff(ctx):
     ctx.defer("restore candidate service", b.restore_candidate)
     b.start(second)
     ctx.defer("stop worker-two", lambda: b.stop(second))
-    hold = b.wait_hold(task)
-    ctx.event("handoff_held", code=hold.get("code"), reason=hold.get("reason"))
+    with hs.measured(ctx, "handoff_wait"):
+        hold = b.wait_hold(task)
+    ctx.event("handoff_held", task=task, source_commit=handoff.get("checkpoint_oid"),
+              code=hold.get("code"), reason=hold.get("reason"), service="central aq-git",
+              next_action="restore the source service and recheck the handoff",
+              last_changed_ms=hold.get("recorded_at_ms"))
+    ctx.check(type(hold.get("recorded_at_ms")) is int and hold["recorded_at_ms"] > 0,
+              "the refusal carries its recorded change time")
     ctx.check((hold.get("code"), hold.get("reason")) == AQ_GIT_DOWN_HOLD
               or (hold.get("code") == "handoff_candidate_not_ready" and bool(hold.get("reason"))),
               "the successor is held with a diagnosable reason while aq-git is down")
     ctx.equal(b.attempts(task), [attempt["attempt_id"]], "a held handoff starts no attempt from the original base")
     b.restore_candidate()
-    successor = b.wait_running(task, second)
+    with hs.measured(ctx, "recovery_pickup"):
+        successor = b.wait_running(task, second)
     row = b.handoff(attempt)
     ctx.equal(successor["base"], row.get("candidate_oid"), "recovery starts the successor from the candidate")
     ctx.check(successor["base"] != attempt["base"], "the successor never starts from the original base")
     ctx.equal(len(b.attempts(task)), 2, "exactly one successor after recovery")
     b.finish(successor)
+    record_costs(ctx, b, task, (first, second))
 
 
 def record_costs(ctx, backend, task, workers):

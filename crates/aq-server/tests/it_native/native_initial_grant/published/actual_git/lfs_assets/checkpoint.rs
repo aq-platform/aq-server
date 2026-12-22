@@ -9,6 +9,7 @@
 //! involved. CI runs this case by name in
 //! `tests/check-child-source-custody.sh` and fails if none ran.
 use super::*;
+use aq_delivery::source_checks::Repository;
 
 const EXCHANGE: &str = include_str!("../../../../../contracts/lfs-checkpoint-exchange.json");
 
@@ -20,6 +21,187 @@ fn revision_two(asset: &[u8]) -> Vec<u8> {
 
 fn object(bytes: &[u8]) -> Value {
     json!({"sha256":Digest::of(bytes).as_str(),"size":bytes.len()})
+}
+
+/// An independent child consumer in the same database and central store as
+/// the LFS range. Main advances to B while both parent consumers keep A.
+struct PinnedChild {
+    parent: Repository,
+    parent_head: String,
+    project: Uuid,
+    consumer: Uuid,
+    a: String,
+    b: String,
+    receipts: Vec<Value>,
+}
+
+impl PinnedChild {
+    async fn retain(f: &Lfs, state: &aq_server::AppState) -> Self {
+        let upstream = tempfile::tempdir().unwrap();
+        let child = upstream.path().join("child");
+        let parent_path = upstream.path().join("parent");
+        for path in [&child, &parent_path] {
+            std::fs::create_dir(path).unwrap();
+            git(path, &["init", "-b", "main"]).await;
+        }
+        std::fs::write(child.join("proof"), b"child A\n").unwrap();
+        git(&child, &["add", "proof"]).await;
+        git(&child, &["commit", "-m", "child A"]).await;
+        let a = git(&child, &["rev-parse", "HEAD"]).await;
+        std::fs::write(child.join("proof"), b"child B\n").unwrap();
+        git(&child, &["commit", "-am", "child B"]).await;
+        let b = git(&child, &["rev-parse", "HEAD"]).await;
+        std::fs::write(
+            parent_path.join(".gitmodules"),
+            b"[submodule \"shared\"]\n\tpath = deps/shared\n\turl = ../child\n",
+        )
+        .unwrap();
+        git(&parent_path, &["add", ".gitmodules"]).await;
+        git(
+            &parent_path,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{a},deps/shared"),
+            ],
+        )
+        .await;
+        git(&parent_path, &["commit", "-m", "pin child A"]).await;
+        let parent_head = git(&parent_path, &["rev-parse", "HEAD"]).await;
+        let parent = Repository {
+            id: Uuid::new_v4(),
+            generation: 1,
+        };
+        let child_repo = Uuid::new_v4();
+        let socket = &f.actual.socket;
+        for (id, path, identity) in [
+            (parent.id, parent_path, "range-parent"),
+            (child_repo, child, "range-child"),
+        ] {
+            rpc(
+                socket,
+                id,
+                "repo.register",
+                json!({"identity":identity,"mode":"central",
+                "remote_url":path,"allow_file_transport":true,"allowed_refs":["refs/heads/main"],
+                "feature_profile":"no_attributes_v1"}),
+            )
+            .await;
+        }
+        rpc(
+            socket,
+            parent.id,
+            "repo.retain_ref",
+            json!({"ref":"refs/heads/main"}),
+        )
+        .await;
+        let observed = rpc(
+            socket,
+            child_repo,
+            "repo.retain_ref",
+            json!({"ref":"refs/heads/main"}),
+        )
+        .await;
+        assert_eq!(observed["head"]["hex"], b);
+        let handle: Uuid = serde_json::from_value(observed["retention_handle"].clone()).unwrap();
+        let project = f.actual.prepared.case.env.lineage.project_id;
+        let child_project = Uuid::new_v4();
+        let pool = &f.actual.prepared.case.env.env.pool;
+        sqlx::query("INSERT INTO profiled_main_syncs (project_id,repository_id,binding_generation,reference,
+            retention_handle,head,synced_at_ms,recorded_at_ms) VALUES ($1,$2,1,'refs/heads/main',$3,$4,1,1)")
+            .bind(child_project).bind(child_repo).bind(handle).bind(&b).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO project_execution_bindings
+            (project_id,revision,binding,validated_at_ms,binding_observation) VALUES($1,1,$2,1,'{}')")
+            .bind(child_project).bind(json!({"enabled":true,"project_id":child_project,"repository_id":child_repo,
+                "repository_binding_generation":1,"ceilings":{"permissions":[
+                    {"operation":"workspace.share.read","scope_reference":format!("project:{project}")}]}}))
+            .execute(pool).await.unwrap();
+        let declaration = Digest::of(
+            &serde_json::to_vec(&json!({
+                "name":"shared","path":"deps/shared","keys":{"url":"../child"}
+            }))
+            .unwrap(),
+        );
+        sqlx::query("INSERT INTO project_submodule_mappings (mapping_id,parent_project_id,path,
+            declaration_sha256,child_project_id,child_repository_id,child_binding_generation,configured_at_ms)
+            VALUES($1,$2,'deps/shared',$3,$4,$5,1,1)")
+            .bind(Uuid::new_v4()).bind(project).bind(declaration.as_str()).bind(child_project).bind(child_repo)
+            .execute(pool).await.unwrap();
+
+        let (consumer, settled_consumer) = (Uuid::new_v4(), Uuid::new_v4());
+        let retain = |owner| {
+            aq_server::test_support::checkpoint_child_receipts(
+                state,
+                project,
+                owner,
+                parent,
+                &parent_head,
+                true,
+            )
+        };
+        let receipts = retain(consumer).await.unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0]["submodule_v1"]["gitlink_oid"], a);
+        assert_eq!(retain(settled_consumer).await.unwrap(), receipts);
+        aq_server::test_support::release_settled_child_receipts(state, settled_consumer)
+            .await
+            .unwrap();
+        let live_consumers: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM source_child_dependencies WHERE parent_repository_id=$1",
+        )
+        .bind(parent.id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(live_consumers, 1);
+        upstream.close().unwrap();
+        Self {
+            parent,
+            parent_head,
+            project,
+            consumer,
+            a,
+            b,
+            receipts,
+        }
+    }
+
+    async fn verify(&self, f: &Lfs, state: &aq_server::AppState, dir: &Path) {
+        let receipts = aq_server::test_support::checkpoint_child_receipts(
+            state,
+            self.project,
+            self.consumer,
+            self.parent,
+            &self.parent_head,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(receipts, self.receipts);
+        let receipt = &receipts[0]["receipt"];
+        let bundle = f
+            .root
+            .join("artifacts")
+            .join(receipt["retention_handle"].as_str().unwrap())
+            .join("objects.bundle");
+        std::fs::create_dir_all(dir).unwrap();
+        git(dir, &["init"]).await;
+        git(dir, &["bundle", "unbundle", bundle.to_str().unwrap()]).await;
+        git(dir, &["checkout", "--detach", &self.a]).await;
+        assert_eq!(git(dir, &["rev-parse", "HEAD"]).await, self.a);
+        let bytes = std::fs::read(dir.join("proof")).unwrap();
+        assert_eq!(bytes, b"child A\n");
+        println!(
+            "git_backup_child repository={} generation={} pin={} advanced_main={} file_sha256={} bundle_sha256={} reused_handles=1",
+            receipts[0]["repository_id"],
+            receipts[0]["binding_generation"],
+            self.a,
+            self.b,
+            Digest::of(&bytes).as_str(),
+            receipt["bundle_sha256"]
+        );
+    }
 }
 
 /// A Git command whose failure the test inspects.
@@ -478,6 +660,21 @@ async fn lfs_checkpoint_range_is_staged_verified_pushed_and_restored_offline() {
     .await
     .unwrap();
 
+    // Pause enrollment for new pilot tasks with the existing delivery
+    // allowlist. Keep the Git reader and the persisted grant on this attempt.
+    let mut state = state;
+    let config = Arc::make_mut(&mut state.config);
+    let delivery = config.delivery.as_mut().unwrap();
+    delivery.task_allowlist = Some(Default::default());
+    assert!(delivery.git_http_socket.is_some());
+    f.actual.prepared.case.env.env.state = state.clone();
+    let (status, _, after_pause) = f.get(&format!("/v1/git/grants/{attempt}"), true).await;
+    assert_eq!(status, 200, "paused enrollment lost the in-flight grant");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&after_pause).unwrap(),
+        grant
+    );
+
     // A clean second client restores both revisions with the upstream and
     // the worker gone: Git history through the node's endpoint, the asset
     // bytes of each revision from central custody under the transfer.
@@ -585,8 +782,8 @@ async fn lfs_checkpoint_range_is_staged_verified_pushed_and_restored_offline() {
         (&json!(base), &json!(head), &json!(objects))
     );
 
-    // The receipt finishes; the backup alone keeps the transfer and
-    // restores both revisions' bytes across an aq-git restart.
+    // The receipt finishes; the backup alone keeps the range transfer.
+    let child = PinnedChild::retain(&f, &state).await;
     sqlx::query("UPDATE lfs_source_receipts SET released_at_ms=$2 WHERE task_id=$1")
         .bind(task)
         .bind(now)
@@ -595,7 +792,15 @@ async fn lfs_checkpoint_range_is_staged_verified_pushed_and_restored_offline() {
         .unwrap();
     aq_server::test_support::lfs_collect(&state).await.unwrap();
     assert_eq!(f.handle_state(transfer).await, "active");
-    f.restart_git().await;
+    std::fs::remove_dir_all(&successor).unwrap();
+    f.stop_git().await;
+    let (db, metrics) =
+        crate::common::git_backup::restore_backup(&f.actual.prepared.case.env.env._db, &f.root)
+            .await;
+    state.store = db.store().await;
+    let pool = db.pool().await;
+    f.actual.prepared.case.env.env.state = state.clone();
+    f.actual.process = spawn_git(&f.root, &f.actual.socket).await;
     let restore = format!("{backups}/{backup}/restore");
     let (status, restored) = f.owner(&restore, json!({})).await;
     assert_eq!(status, 200, "{restored}");
@@ -606,10 +811,33 @@ async fn lfs_checkpoint_range_is_staged_verified_pushed_and_restored_offline() {
             .iter()
             .any(|r| r["kind"] == "checkpoint" && r["objects"] == json!(objects))
     );
-    // The final reference ends: the sweep releases the transfer once, and a
-    // repeat changes nothing.
-    let release = format!("{backups}/{backup}/release");
-    assert_eq!(f.owner(&release, json!({})).await.0, 200);
+    // A fresh checkout reads the exact Git range and both sets of bytes
+    // using only the restored central source and its backup transfer.
+    let cold = tempfile::tempdir().unwrap();
+    git(cold.path(), &["init"]).await;
+    let central = f
+        .root
+        .join("repositories")
+        .join(f.repo.to_string())
+        .join("objects.git");
+    git(cold.path(), &["fetch", central.to_str().unwrap(), &head]).await;
+    git(cold.path(), &["checkout", "--detach", "FETCH_HEAD"]).await;
+    assert_eq!(git(cold.path(), &["rev-parse", "HEAD"]).await, head);
+    for (commit, bytes) in [(&intermediate, &second), (&head, &f.asset)] {
+        let pointer = git(cold.path(), &["show", &format!("{commit}:{ASSET}")]).await;
+        assert_eq!(format!("{pointer}\n"), native_offer::lfs_pointer(bytes));
+        let restored = f.read_retained(commit, transfer, &object(bytes)).await;
+        assert_eq!(&restored, bytes);
+    }
+    child
+        .verify(&f, &state, &cold.path().join("deps/shared"))
+        .await;
+
+    // The final reference expires, releasing this transfer while the
+    // independent source handle on the base still keeps its own bytes.
+    let expired = started + chrono::Duration::hours(2);
+    state.clock = Arc::new(move || expired);
+    f.actual.prepared.case.env.env.state = state.clone();
     aq_server::test_support::lfs_collect(&state).await.unwrap();
     assert_eq!(f.handle_state(transfer).await, "released");
     let released: Option<i64> = sqlx::query_scalar(
@@ -620,12 +848,31 @@ async fn lfs_checkpoint_range_is_staged_verified_pushed_and_restored_offline() {
     .await
     .unwrap();
     assert!(released.is_some());
+    assert_eq!(f.handle_state(f.handle).await, "active");
+    assert_eq!(
+        f.read_retained(&base, f.handle, &object(&f.asset)).await,
+        f.asset
+    );
+    let after_expiry = tempfile::tempdir().unwrap();
+    child.verify(&f, &state, after_expiry.path()).await;
     aq_server::test_support::lfs_collect(&state).await.unwrap();
-    assert_eq!(f.owner(&release, json!({})).await.0, 200);
     let (status, refused) = f.owner(&restore, json!({})).await;
     assert_eq!(status, 404, "{refused}");
 
     f.stop_git().await;
+    crate::common::git_backup::record(
+        "reverted-range-and-child",
+        metrics,
+        json!({
+            "repository_id":f.repo, "binding_generation":1,
+            "base":base, "intermediate":intermediate, "head":head,
+            "intermediate_sha256":Digest::of(&second).as_str(), "head_sha256":f.sha256,
+            "transfer":transfer, "operation":operation, "backup_id":backup, "transfer_released":true,
+            "objects":receipt["lfs"]["objects"], "revisions":receipt["lfs"]["revisions"],
+            "child":child.receipts[0], "child_main_after":child.b,
+            "child_file_sha256":Digest::of(b"child A\n").as_str(), "reused_child_pins":1,
+        }),
+    );
     println!(
         "LFS_REAL_CHECKPOINT_BACKUP backup={backup} references={} transfer_released=true",
         recorded.len()

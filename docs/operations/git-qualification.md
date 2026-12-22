@@ -38,6 +38,7 @@ digest. Writes are atomic.
   "updated_at": "2026-12-22T12:00:00Z",
   "stages": {
     "<stage>": {
+      "subject": {"candidate": {"digest": "sha256:<64 hex>", "commit": "<40 hex>"}, "mode": "trusted", "stage": "<stage>"},
       "status": "pass | fail | pending",
       "outcome": "passed | <code below>",
       "prerequisite": "<name> | null",
@@ -59,6 +60,9 @@ Rules for consumers (X9):
 - Stages are independent. Gate each rollout stage only on the qualification stages it needs.
 - The driver refuses to merge a run into a report whose `schema`, `candidate` or `mode` differs, so a replayed report cannot pass as another candidate.
 - A stage absent from `stages` has never been checked. Treat it as pending.
+- Stage subjects bind observations to the report candidate, mode and stage.
+  Earlier observations without a subject are rechecked. See the
+  [staged rollout runbook](git-workspace-rollout.md).
 
 ### Outcomes
 
@@ -100,6 +104,11 @@ trusted report in the directory.
 ## Safety
 
 - Tokens come from a private (`0700`, owner-only) directory and never from argv or the report. `mint-tokens` signs an App JWT with `openssl` and mints two kinds of installation token per owner: one read token scoped to the read-only fixtures (`contents: read`), and one write token scoped to the approved disposable repositories only (`contents: write`). If an owner has no installation, it is recorded as missing.
+- If GitHub refuses an owner's repository list, minting checks each
+  requested repository individually. The driver records a missing grant
+  against that repository and keeps other scopes available. The checkpoint
+  scenario can read `<owner>.write.<repository>` for a narrowly scoped
+  fixture token, or `<owner>.write` when the full approved list is available.
 - Git runs with `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, no credential helper and no terminal prompt, so host credentials cannot turn a missing grant into a pass. Read-only clones get an unusable push URL.
 - Writes and cleanup check `fixture_not_disposable` first. Cleanup deletes only the run branch, and only on the disposable repository.
 - Before a report is written, it is scanned for every token and for common secret shapes (`gh*_`, `github_pat_`, `Authorization:`, `x-access-token:`, PEM keys). If any is found, the run is refused and nothing is written. Scenario evidence is scanned the same way.
@@ -144,7 +153,17 @@ numeric `id` and its `private` flag.
 
 ## Seams for in-progress work
 
-- **Checkpoint scenario (M10, task 2730928f).** Child-first delivery and recovery is not on main yet. `AQ_QUAL_CHECKPOINT_SCENARIO` names an executable that is called as `<exe> --candidate D --commit C --parent P --child C --evidence FILE`, with `AQ_QUAL_TOKEN_DIR` in its environment. It writes a JSON object with these keys: `build_node`, `restore_node` (must differ), `server_restarted` (true), `child_commit`, `child_main_after` (must differ from `child_commit`), `restored_child_commit`, `parent_commit`, `restored_parent_commit`, `files` and `restored_files` (path to SHA-256, must be equal), `child_squash` (non-empty), `parent_retry` (true), `runtime` (`docker_desktop` or `linux_simulation`) and `measurements`.
+- **Checkpoint scenario (M10, task 2730928f).** `AQ_QUAL_CHECKPOINT_SCENARIO`
+  names an executable called with `--candidate D --commit C --parent P --child C --evidence FILE`
+  and `AQ_QUAL_TOKEN_DIR` in its environment. The driver checks both private
+  repository IDs using their scoped write tokens before starting the scenario.
+  The JSON evidence includes `candidate` with the exact `digest` and `commit`,
+  distinct `build_node` and `restore_node`, `server_restarted` set to true,
+  `child_commit`, `child_main_after`, `restored_child_commit`, `parent_commit`,
+  `restored_parent_commit`, equal `files` and `restored_files` SHA-256 maps,
+  a nonempty `child_squash`, `parent_retry` set to true, `runtime` and
+  `measurements`. A `linux_simulation` result remains pending for Desktop
+  verification. A `docker_desktop` result also requires a Desktop daemon.
 - **Central Git LFS read probe.** `pinned_logo` hydrates through `AQ_QUAL_CENTRAL_LFS_URL`, which points at the packaged aq-git's protected read endpoint for the candidate. Until that is set, the stage stays pending with `central_git_lfs`.
 
 ## Commands

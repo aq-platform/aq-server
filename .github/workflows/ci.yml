@@ -392,7 +392,18 @@ jobs:
           | test(/^profiled_results::auto_settlement56::playbook::/)'
       - name: Qualify retained parent and child source custody
         if: needs.postgres-only.outputs.scope != 'domains' || contains(needs.postgres-only.outputs.domains, 'it_native') || contains(needs.postgres-only.outputs.domains, 'it_profiled')
+        env:
+          AQ_TEST_POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+          AQ_GIT_CUSTODY_EVIDENCE_DIR: ${{ runner.temp }}/git-custody
         run: bash crates/aq-server/tests/check-child-source-custody.sh
+      - name: Retain disposable Git custody evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: git-custody-fixture
+          path: ${{ runner.temp }}/git-custody
+          if-no-files-found: ignore
+          retention-days: 7
       # One aq-server build with the research loops flag (epic research-loops).
       - name: Research loops
         run: python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-server --features research_loops --test it_schema --test it_native --test it_playbook -E 'test(/^research_batch::/) | test(/^research_loop::/) | test(/^research_loops_migration::/) | test(/^native_offers::ancestry::/) | test(/^native_offers::project_execution::/) | test(/^playbook_authoring::registration::a_source_may_register_research_commands_and_the_round_event$/)'
@@ -598,7 +609,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Driver and negative-path tests (fake GitHub, Docker and scenario)
-        run: python3 -W error::ResourceWarning scripts/test-git-qualification.py -v
+        run: |
+          python3 -W error::ResourceWarning scripts/test-git-qualification.py -v
+          python3 -W error::ResourceWarning scripts/test-git-rollout.py -v
       - name: Fixture run of every stage (real git, git-lfs and Linux Docker)
         run: python3 scripts/git-qualification.py fixture-run --report-dir "$RUNNER_TEMP/git-qualification"
       - name: Retain the fixture report

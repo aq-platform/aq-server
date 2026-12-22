@@ -43,7 +43,7 @@ jobs:
   qualify:
     name: qualify packaged candidate
     if: >-
-      github.repository == 'aq-platform/aq-server' && github.ref == 'refs/heads/main' &&
+      github.repository == 'aq-platform/aq-server' && github.ref == 'refs/heads/main' && github.ref_protected &&
       (github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.head_repository.full_name == github.repository))
@@ -59,7 +59,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/git-qualification
-          key: git-qualification-${{ github.run_id }}
+          key: git-qualification-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: git-qualification-
 
       - name: Resolve the packaged candidate from its signed release receipt
@@ -68,6 +68,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           COMMIT: ${{ github.event.workflow_run.head_sha || inputs.commit }}
         run: |
+          if [ -z "$COMMIT" ] && [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            COMMIT=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/server-image.yml/runs?branch=main&event=push&status=success&per_page=1" \
+              --jq '.workflow_runs[0].head_sha // ""')
+          fi
           [ -n "$COMMIT" ] || COMMIT=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
           features=$(sed -n 's/^  CARGO_FEATURES: //p' .github/workflows/server-image.yml)
           # The verified receipt names the immutable digests; no image is pulled.
@@ -77,7 +81,7 @@ jobs:
           print(json.dumps(m.load_receipt(sys.argv[1], sys.argv[2])))'
           if python3 -I -c "$receipt" "$COMMIT" "$features" > "$RUNNER_TEMP/release.json"; then
             digest=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["server_digest"])' "$RUNNER_TEMP/release.json")
-            printf 'commit=%s\ndigest=%s\n' "$COMMIT" "$digest" >> "$GITHUB_OUTPUT"
+            printf 'commit=%s\ndigest=%s\nfeatures=%s\n' "$COMMIT" "$digest" "$features" >> "$GITHUB_OUTPUT"
           elif [ "$GITHUB_EVENT_NAME" = schedule ]; then
             echo "::notice::main's head $COMMIT has no packaged candidate yet; rechecking earlier candidates only"
           else
@@ -122,18 +126,38 @@ jobs:
         if: always()
         run: rm -rf "$RUNNER_TEMP/tokens" "$RUNNER_TEMP/bindings.json" "$RUNNER_TEMP/app.pem"
 
+      - name: Summarize staged Git readiness for the exact candidate
+        if: always() && steps.candidate.outputs.digest != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ steps.candidate.outputs.digest }}
+          COMMIT: ${{ steps.candidate.outputs.commit }}
+          FEATURES: ${{ steps.candidate.outputs.features }}
+        run: |
+          python3 -IB scripts/git-rollout.py --commit "$COMMIT" --digest "$DIGEST" --features "$FEATURES" \
+            --report-dir "$RUNNER_TEMP/git-qualification" --output "$RUNNER_TEMP/git-rollout/readiness.json"
+
       - name: Keep the reports for the next recheck
         if: always()
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/git-qualification
-          key: git-qualification-${{ github.run_id }}
+          key: git-qualification-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Retain the reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: git-qualification-${{ github.run_id }}
+          name: git-qualification-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/git-qualification
+          if-no-files-found: ignore
+          retention-days: 90
+
+      - name: Retain staged readiness
+        if: always() && steps.candidate.outputs.digest != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: git-rollout-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/git-rollout/readiness.json
           if-no-files-found: ignore
           retention-days: 90

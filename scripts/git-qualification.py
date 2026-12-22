@@ -158,18 +158,25 @@ class Context:
             value = value[key]
         return value
 
-    def token(self, owner, access):
+    def token(self, owner, access, repository=None):
         if self.token_dir is None:
             raise pending("missing_credentials", "github_app_token", "no GitHub App token directory was supplied")
         meta = self.token_dir.lstat() if self.token_dir.exists() else None
         if meta is None or not stat.S_ISDIR(meta.st_mode) or meta.st_mode & 0o077 or meta.st_uid != os.geteuid():
             raise pending("missing_credentials", "github_app_token",
                           "the token directory is missing or not private to this user")
-        missing = json.loads(self._read_optional("installations.json") or "{}").get("missing", [])
-        if owner in missing:
+        installations = json.loads(self._read_optional("installations.json") or "{}")
+        if owner in installations.get("missing", []):
             raise pending("missing_installation", f"github_app_installation:{owner}",
                           f"the GitHub App is not installed for {owner}")
         path = self.token_dir / f"{owner}.{access}"
+        if repository:
+            if repository in installations.get("denied", {}).get(access, []):
+                raise pending("missing_grant", f"grant:{repository}",
+                              f"the GitHub App could not mint a {access} token for {repository}")
+            scoped = self.token_dir / f"{owner}.{access}.{repository.rsplit('/', 1)[-1]}"
+            if scoped.is_file():
+                path = scoped
         if not path.is_file() or path.stat().st_mode & 0o077:
             raise pending("missing_credentials", f"github_app_token:{owner}.{access}",
                           f"no private {access} token for {owner}")
@@ -194,7 +201,8 @@ class Context:
         tokens = sorted(p.name for p in self.token_dir.iterdir()) if self.token_dir and self.token_dir.is_dir() else []
         docker = docker_os() if shutil.which("docker") else None
         state = {"bindings": sha256_bytes(json.dumps(self.bindings, sort_keys=True).encode()) if self.bindings else None,
-                 "tokens": tokens, "central_lfs": bool(self.central_lfs_url), "scenario": bool(self.scenario),
+                 "tokens": tokens, "central_lfs": sha256_bytes(self.central_lfs_url.encode()) if self.central_lfs_url else None,
+                 "scenario": sha256_file(self.scenario) if self.scenario and Path(self.scenario).is_file() else None,
                  "docker": docker, "tools": [t for t in ("git", "git-lfs", "docker") if shutil.which(t)]}
         return "sha256:" + sha256_bytes(json.dumps(state, sort_keys=True).encode())
 
@@ -202,7 +210,7 @@ class Context:
     def repo_meta(self, full, access):
         """Check the repository's ID and visibility against the approved binding."""
         expected = self.binding("repositories", full)
-        token = self.token(full.split("/")[0], access)
+        token = self.token(full.split("/")[0], access, full)
         request = urllib.request.Request(f"{self.api_base}/repos/{full}", headers={
             "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"})
         try:
@@ -227,13 +235,8 @@ class Context:
 
     def disposable(self, full):
         """Writes and cleanup only touch an approved, prefixed, private, non-read-only repository."""
-        read_only = {f["repository"] for f in self.config["read_only"].values()}
-        read_only |= {p.get("repository") for p in (self.bindings or {}).get("pins", {}).values()}
-        owner_name = full.split("/")
-        if (full in read_only or len(owner_name) != 2
-                or not owner_name[1].startswith(self.config["disposable_prefix"])
-                or not self.binding("repositories", full).get("disposable")
-                or self.binding("repositories", full).get("private") is not True):
+        if (not disposable_name(self.config, self.bindings or {}, full)
+                or not disposable_metadata(self.binding("repositories", full))):
             raise failed("fixture_not_disposable",
                          f"{full} is not an approved private disposable fixture; refusing to write")
         return full
@@ -453,8 +456,11 @@ def stage_private_publication(ctx):
             raise failed("metadata_changed", "the code-only commit unexpectedly carries LFS objects")
     finally:
         if pushed:
-            subprocess.run(["git", "-C", str(repo), "push", "-q", "origin", "--delete", branch],
-                           env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            # A failed push may have moved the ref before the response was lost.
+            # Check the exact branch before deleting, and surface cleanup errors.
+            ref = f"refs/heads/{branch}"
+            if ctx.git(repo, "ls-remote", "--refs", "origin", ref, env=env):
+                ctx.git(repo, "push", "-q", "origin", "--delete", branch, env=env)
     return {"repository": full, "repository_id": repo_id, "branch": branch, "commits": commits,
             "downloads": downloads, "cleanup": "run branch deleted",
             "measurements": {"publish_secs": publish_secs, "peak_rss_kib": peak_rss_kib()}}
@@ -469,6 +475,8 @@ def stage_submodule_checkpoint(ctx):
     cmd = ctx.scenario_cmd()
     parent = ctx.disposable(ctx.binding("disposable", "submodule_parent"))
     child = ctx.disposable(ctx.binding("disposable", "submodule_child"))
+    _, parent_id = ctx.repo_meta(parent, "write")
+    _, child_id = ctx.repo_meta(child, "write")
     out = ctx.work / "scenario.json"
     env = {k: v for k, v in os.environ.items() if not k.startswith("AQ_QUAL_")}
     if ctx.token_dir:
@@ -503,7 +511,16 @@ def stage_submodule_checkpoint(ctx):
         raise failed("wrong_hash", "restored file hashes differ from the checkpoint's")
     if ev["parent_retry"] is not True or not ev["child_squash"]:
         raise failed("invalid_evidence", "child squash and parent retry were not exercised")
-    return {**ev, "parent": parent, "child": child}
+    if ev.get("candidate") != {"digest": ctx.candidate, "commit": ctx.commit}:
+        raise failed("invalid_evidence", "the checkpoint scenario reported a different candidate")
+    evidence = {**ev, "parent": parent, "parent_repository_id": parent_id, "child": child,
+                "child_repository_id": child_id}
+    if ev["runtime"] == "linux_simulation":
+        raise pending("docker_desktop_absent", "docker_desktop", "the cold handoff ran as a Linux simulation",
+                      {"linux_simulation": evidence})
+    if not shutil.which("docker") or docker_os() != "Docker Desktop":
+        raise pending("docker_desktop_absent", "docker_desktop", "the runner did not verify Docker Desktop")
+    return evidence
 
 
 def docker_os():
@@ -581,6 +598,16 @@ def stage_docker_desktop_copyback(ctx):
     return {**evidence, "cold_handoff": {k: handoff["evidence"][k] for k in ("build_node", "restore_node", "child_commit")}}
 
 
+def copyback_needs_recheck(previous, checkpoint):
+    if not previous:
+        return False
+    if previous["status"] != "pass":
+        return previous["outcome"] == "missing_scenario" and checkpoint.get("status") == "pass"
+    expected = previous["evidence"].get("cold_handoff", {})
+    actual = checkpoint.get("evidence", {})
+    return checkpoint.get("status") != "pass" or any(actual.get(key) != value for key, value in expected.items())
+
+
 STAGE_FUNCS = {"pinned_logo": stage_pinned_logo, "six_pins": stage_six_pins,
                "private_publication": stage_private_publication,
                "submodule_checkpoint": stage_submodule_checkpoint,
@@ -631,7 +658,16 @@ def run_stages(ctx, report_dir, stages=STAGES, force=False, at=None):
     ctx.results = report["stages"]
     for name in STAGES:
         previous = report["stages"].get(name)
-        if name not in stages or not due(ctx, previous, fingerprint, at, force):
+        subject = {"candidate": report["candidate"], "mode": ctx.mode, "stage": name}
+        if previous and "subject" not in previous:
+            # Re-observe old records before they can supply rollout evidence.
+            previous = None
+            del report["stages"][name]
+        elif previous and previous["subject"] != subject:
+            raise Refused("a stage belongs to another candidate, mode or stage")
+        recheck = name == "docker_desktop_copyback" and copyback_needs_recheck(
+            previous, report["stages"].get("submodule_checkpoint", {}))
+        if name not in stages or not due(ctx, previous, fingerprint, at, force or recheck):
             continue
         stage_work = ctx.work / name
         shutil.rmtree(stage_work, ignore_errors=True)
@@ -646,6 +682,7 @@ def run_stages(ctx, report_dir, stages=STAGES, force=False, at=None):
             shutil.rmtree(stage_work, ignore_errors=True)
         checks, next_at = revisit(ctx, previous, outcome.status, at)
         report["stages"][name] = {
+            "subject": subject,
             "status": outcome.status, "outcome": outcome.outcome, "prerequisite": outcome.prerequisite,
             "detail": ctx.redact(outcome.detail), "evidence": outcome.evidence,
             "checked_at": iso(at), "checks": checks, "next_check_at": next_at, "fingerprint": fingerprint}
@@ -696,18 +733,47 @@ def api_call(url, token, scheme="Bearer", body=None):
         return json.load(response)
 
 
+def disposable_name(config, bindings, full):
+    read_only = {f["repository"] for f in config["read_only"].values()}
+    read_only |= {p.get("repository") for p in bindings.get("pins", {}).values()}
+    parts = full.split("/")
+    return full not in read_only and len(parts) == 2 and parts[1].startswith(config["disposable_prefix"])
+
+
+def disposable_metadata(repo):
+    return repo.get("disposable") is True and repo.get("private") is True
+
+
 def mint_tokens(app_id, key_file, token_dir, config, bindings, api_base):
     """Mint one read and one write installation token per owner, each scoped to its repositories."""
     jwt = app_jwt(app_id, key_file)
     read = {f["repository"] for f in config["read_only"].values()}
     read |= {p["repository"] for p in bindings.get("pins", {}).values()}
-    write = set(bindings.get("disposable", {}).values())
+    write = {full for full in bindings.get("disposable", {}).values()
+             if disposable_name(config, bindings, full)
+             and disposable_metadata(bindings.get("repositories", {}).get(full, {}))}
     installations = {i["account"]["login"]: i["id"] for i in api_call(f"{api_base}/app/installations", jwt)}
     token_dir = Path(token_dir)
     token_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     token_dir.chmod(0o700)
     minted, missing = [], []
-    for access, repos, permission in (("read", read, "read"), ("write", write, "write")):
+    denied = {"read": [], "write": []}
+
+    def mint(owner, access, names, filename):
+        try:
+            token = api_call(f"{api_base}/app/installations/{installations[owner]}/access_tokens", jwt, body={
+                "repositories": sorted(names), "permissions": {"contents": access, "metadata": "read"}})["token"]
+        except urllib.error.HTTPError as error:
+            if error.code not in (403, 404, 422):
+                raise
+            error.close()
+            return False
+        fd = os.open(token_dir / filename, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(token)
+        minted.append(filename)
+        return True
+    for access, repos in (("read", read), ("write", write)):
         owners = {}
         for full in repos:
             owners.setdefault(full.split("/")[0], []).append(full.split("/")[1])
@@ -715,13 +781,16 @@ def mint_tokens(app_id, key_file, token_dir, config, bindings, api_base):
             if owner not in installations:
                 missing.append(owner)
                 continue
-            token = api_call(f"{api_base}/app/installations/{installations[owner]}/access_tokens", jwt, body={
-                "repositories": sorted(names), "permissions": {"contents": permission, "metadata": "read"}})["token"]
-            fd = os.open(token_dir / f"{owner}.{access}", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w") as f:
-                f.write(token)
-            minted.append(f"{owner}.{access}")
-    (token_dir / "installations.json").write_text(json.dumps({"missing": sorted(set(missing))}))
+            scope = f"{owner}.{access}"
+            if mint(owner, access, names, scope):
+                continue
+            # An incomplete installation can reject an entire scoped list.
+            # Preserve access to the other fixtures and record exactly which
+            # repositories could not get a grant.
+            for name in sorted(names):
+                if len(names) == 1 or not mint(owner, access, [name], f"{scope}.{name}"):
+                    denied[access].append(f"{owner}/{name}")
+    (token_dir / "installations.json").write_text(json.dumps({"missing": sorted(set(missing)), "denied": denied}))
     return minted, sorted(set(missing))
 
 
@@ -732,6 +801,7 @@ class FakeGitHub:
 
     def __init__(self):
         self.repos, self.tokens, self.calls = {}, set(), []
+        self.denied_grants = set()
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -761,6 +831,8 @@ class FakeGitHub:
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 fake.calls.append(("POST", self.path, body))
+                if fake.denied_grants.intersection(body["repositories"]):
+                    return self.reply(422, {"message": "Repository access denied"})
                 token = f"ghs_fixture{len(fake.calls):04d}{random.getrandbits(64):016x}"
                 fake.tokens.add(token)
                 self.reply(201, {"token": token})
@@ -884,10 +956,10 @@ def preflight(ctx):
     logo, parent = ctx.config["read_only"]["logo"]["repository"], ctx.config["read_only"]["parent"]["repository"]
     checks = {
         "pinned_logo": [lambda: ctx.tool("git"), lambda: ctx.tool("git-lfs"),
-                        lambda: ctx.binding("repositories", logo), lambda: ctx.token(logo.split("/")[0], "read"),
+                        lambda: ctx.binding("repositories", logo), lambda: ctx.token(logo.split("/")[0], "read", logo),
                         lambda: require(ctx.central_lfs_url, "missing_runtime", "central_git_lfs",
                                         "no packaged central Git LFS read probe endpoint")],
-        "six_pins": [lambda: ctx.tool("git"), lambda: ctx.token(parent.split("/")[0], "read")] + [
+        "six_pins": [lambda: ctx.tool("git"), lambda: ctx.token(parent.split("/")[0], "read", parent)] + [
             lambda p=p: ctx.binding("pins", p) for p in ctx.config["read_only"]["parent"]["pins"]],
         "private_publication": [lambda: ctx.tool("git-lfs"),
                                 lambda: ctx.disposable(ctx.binding("disposable", "publication"))],

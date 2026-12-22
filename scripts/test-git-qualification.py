@@ -72,7 +72,8 @@ FAKE_SCENARIO = textwrap.dedent('''\
 
 
 def scenario_evidence(**changes):
-    ev = {"build_node": "node-a", "restore_node": "node-b", "server_restarted": True,
+    ev = {"candidate": {"digest": CANDIDATE, "commit": COMMIT},
+          "build_node": "node-a", "restore_node": "node-b", "server_restarted": True,
           "child_commit": "1" * 40, "child_main_after": "2" * 40, "restored_child_commit": "1" * 40,
           "parent_commit": "3" * 40, "restored_parent_commit": "3" * 40,
           "files": {"child/asset.bin": "a" * 64}, "restored_files": {"child/asset.bin": "a" * 64},
@@ -105,7 +106,7 @@ class Fixture(unittest.TestCase):
         self.reports = self.case / "reports"
         path = f"{self.bin}:{os.environ['PATH']}"
         self.env = mock.patch.dict(os.environ, {"PATH": path, "FAKE_DOCKER_ROOT": str(self.case / "docker"),
-                                                "FAKE_DOCKER_OS": "Ubuntu 24.04 LTS",
+                                                "FAKE_DOCKER_OS": "Docker Desktop",
                                                 "FAKE_SCENARIO": scenario_evidence()})
         self.env.start()
         self.addCleanup(self.env.stop)
@@ -148,7 +149,9 @@ class CompleteDriver(Fixture):
         self.assertEqual(next(self.reports.glob("*.json")).name, CANDIDATE.replace(":", "-") + ".json")
 
     def test_linux_daemon_is_never_a_desktop_pass(self):
+        os.environ["FAKE_DOCKER_OS"] = "Ubuntu 24.04 LTS"
         stages = self.run_ctx(self.ctx(scenario=str(self.bin / "scenario")))
+        self.assertOutcome(stages["submodule_checkpoint"], "pending", "docker_desktop_absent")
         stage = stages["docker_desktop_copyback"]
         self.assertOutcome(stage, "pending", "docker_desktop_absent", "docker_desktop")
         self.assertEqual(stage["evidence"]["linux_simulation"]["runtime"], "linux_simulation")
@@ -158,14 +161,28 @@ class CompleteDriver(Fixture):
         os.environ["FAKE_DOCKER_OS"] = "Docker Desktop"
         os.environ["FAKE_SCENARIO"] = scenario_evidence(runtime="linux_simulation")
         stages = self.run_ctx(self.ctx(scenario=str(self.bin / "scenario")))
-        self.assertOutcome(stages["submodule_checkpoint"], "pass", "passed")
+        self.assertOutcome(stages["submodule_checkpoint"], "pending", "docker_desktop_absent")
         self.assertOutcome(stages["docker_desktop_copyback"], "pending", "missing_scenario")
         self.assertIn("docker_desktop", stages["docker_desktop_copyback"]["evidence"])
+
+        os.environ["FAKE_SCENARIO"] = scenario_evidence()
+        stages = self.run_ctx(self.ctx(scenario=str(self.bin / "scenario")), at=AT + dt.timedelta(hours=1))
+        self.assertOutcome(stages["submodule_checkpoint"], "pass", "passed")
+        self.assertOutcome(stages["docker_desktop_copyback"], "pass", "passed")
 
     def test_copyback_corruption_fails(self):
         os.environ["FAKE_DOCKER_CORRUPT"] = "1"
         stage = self.run_ctx(self.ctx(), ("docker_desktop_copyback",))["docker_desktop_copyback"]
         self.assertOutcome(stage, "fail", "copyback_mismatch")
+
+    def test_copyback_rechecks_when_checkpoint_changes(self):
+        ctx = self.ctx(scenario=str(self.bin / "scenario"))
+        self.run_ctx(ctx)
+        os.environ["FAKE_SCENARIO"] = scenario_evidence(restore_node="node-c")
+        self.run_ctx(ctx, ("submodule_checkpoint",), force=True)
+        stages = self.run_ctx(ctx)
+        self.assertEqual(stages["docker_desktop_copyback"]["checks"], 2)
+        self.assertEqual(stages["docker_desktop_copyback"]["evidence"]["cold_handoff"]["restore_node"], "node-c")
 
     def test_publication_writes_only_a_run_branch_and_cleans_it_up(self):
         bare = Path(self.git_base.removeprefix("file://")) / "aq-platform/aq-qual-publication.git"
@@ -321,6 +338,11 @@ class NegativePaths(Fixture):
                              force=True)["submodule_checkpoint"]
         self.assertOutcome(stage, "fail", "invalid_evidence")
 
+    def test_scenario_from_another_candidate_is_refused(self):
+        os.environ["FAKE_SCENARIO"] = scenario_evidence(candidate={"digest": "sha256:" + "0" * 64, "commit": COMMIT})
+        stage = self.run_ctx(self.ctx(scenario=str(self.bin / "scenario")), ("submodule_checkpoint",))
+        self.assertOutcome(stage["submodule_checkpoint"], "fail", "invalid_evidence")
+
     def test_a_leaked_secret_refuses_the_whole_report(self):
         token = (self.token_dir / "aq-platform.read").read_text()
         ctx = self.ctx(scenario=str(self.bin / "scenario"))
@@ -418,6 +440,30 @@ class ReportLifecycle(Fixture):
 
 
 class TokenMinting(Fixture):
+    def test_partial_installation_does_not_block_other_stages_and_rechecks_when_restored(self):
+        self.fake.denied_grants.add("aq-qual-publication")
+        self.addCleanup(self.fake.denied_grants.clear)
+        key = self.case / "app.pem"
+        subprocess.run(["openssl", "genrsa", "-out", str(key), "2048"], check=True, stderr=subprocess.DEVNULL)
+        key.chmod(0o600)
+        partial = self.case / "partial"
+        minted, _ = gq.mint_tokens(42, str(key), partial, self.config, self.bindings, self.fake.url)
+        self.assertIn("aq-platform.write.aq-qual-parent", minted)
+        self.assertNotIn("aq-platform.write", minted)
+        scenario = str(self.bin / "scenario")
+        stages = self.run_ctx(self.ctx(token_dir=partial, scenario=scenario))
+        self.assertOutcome(stages["private_publication"], "pending", "missing_grant",
+                           "grant:aq-platform/aq-qual-publication")
+        self.assertOutcome(stages["six_pins"], "pass", "passed")
+        self.assertOutcome(stages["submodule_checkpoint"], "pass", "passed")
+        self.fake.denied_grants.clear()
+        restored = self.case / "restored"
+        gq.mint_tokens(42, str(key), restored, self.config, self.bindings, self.fake.url)
+        stages = self.run_ctx(self.ctx(token_dir=restored, scenario=scenario), at=AT + dt.timedelta(minutes=1))
+        self.assertOutcome(stages["private_publication"], "pass", "passed")
+        self.assertEqual(stages["private_publication"]["checks"], 2)
+        self.assertEqual(stages["submodule_checkpoint"]["checks"], 1)
+
     def test_tokens_are_scoped_private_and_installations_reported(self):
         key = self.case / "app.pem"
         subprocess.run(["openssl", "genrsa", "-out", str(key), "2048"], check=True, stderr=subprocess.DEVNULL)
@@ -425,6 +471,9 @@ class TokenMinting(Fixture):
         bindings = copy.deepcopy(self.bindings)
         bindings["repositories"]["other-owner/aq-qual-x"] = {"id": 7, "private": True, "disposable": True}
         bindings["disposable"]["submodule_child"] = "other-owner/aq-qual-x"
+        bindings["disposable"]["read_only_repository"] = self.config["read_only"]["logo"]["repository"]
+        bindings["disposable"]["unapproved_repository"] = "aq-platform/aq-qual-public"
+        bindings["repositories"]["aq-platform/aq-qual-public"] = {"id": 8, "private": False, "disposable": True}
         tokens = self.case / "minted"
         start = len(self.fake.calls)
         minted, missing = gq.mint_tokens(42, str(key), tokens, self.config, bindings, self.fake.url)

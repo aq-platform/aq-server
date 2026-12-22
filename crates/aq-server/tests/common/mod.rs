@@ -150,6 +150,7 @@ pub mod native_offer;
 pub mod closure;
 pub mod retry;
 
+pub mod git_backup;
 /// Shared source-only presence fixture; independent of phase protocol profile.
 pub mod presence;
 /// Spec 0008 relational-only seeding for sealed history counting tests.

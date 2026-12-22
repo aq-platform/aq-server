@@ -975,11 +975,17 @@ class ImageBackend:
     def restore_candidate(self):
         self.compose("start", "aq-git", label="aq-git-start")
 
+    def restart_readers(self):
+        self.compose("stop", "server", "aq-git", label="stop-handoff-readers")
+        self.compose("up", "-d", "--no-build", "--wait", "--wait-timeout", "300", "aq-git", "server",
+                     label="start-handoff-readers")
+
     def wait_hold(self, task):
         """The task's offer refusal while central aq-git is down: the initial composition hold
         (source_observation, git_service_unavailable) or the X7b handoff hold."""
         def held():
-            rows = self.rows("SELECT refusal FROM task_offer_refusals WHERE task_id = :'p0'", task, label="hold")
+            rows = self.rows("SELECT refusal || jsonb_build_object('recorded_at_ms', recorded_at_ms) "
+                             "FROM task_offer_refusals WHERE task_id = :'p0'", task, label="hold")
             return next((r for r in rows if r.get("code") in ("source_observation", "handoff_candidate_not_ready")),
                         None)
         return self.wait(f"the handoff hold of task {task}", held, HANDOFF_S)

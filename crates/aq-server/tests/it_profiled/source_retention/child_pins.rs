@@ -283,25 +283,6 @@ async fn parent_restore_requires_exact_child_receipt_and_asset_after_restart() {
         .join("git/artifacts")
         .join(export.to_string())
         .join("objects.bundle");
-    let fresh = tempfile::tempdir().unwrap();
-    git_fixture::git_cmd(fresh.path(), &["init"]).await;
-    git_fixture::git_cmd(
-        fresh.path(),
-        &["bundle", "unbundle", child_bundle.to_str().unwrap()],
-    )
-    .await;
-    git_fixture::git_cmd(fresh.path(), &["checkout", "--detach", &a]).await;
-    let child_file = tokio::fs::read(fresh.path().join("proof")).await.unwrap();
-    assert_eq!(child_file, b"child A\n");
-    let asset_receipt = child["receipt"]["lfs"]["coverage_sha256"].as_str().unwrap();
-    println!(
-        "parent_receipt={} parent={} child_a={a} child_b={b} child_receipt={export} child_file_sha256={} bundle_sha256={} asset_sha256={asset} coverage_sha256={asset_receipt}",
-        parent_receipt["receipt"]["receipt_id"],
-        h.manifest.checkpoint.hex,
-        hash(&child_file),
-        child["receipt"]["bundle_sha256"]
-    );
-
     let saved_pins: Value =
         sqlx::query_scalar("SELECT jsonb_agg(to_jsonb(p)) FROM source_child_pins p")
             .fetch_one(&h.pool)
@@ -330,24 +311,38 @@ async fn parent_restore_requires_exact_child_receipt_and_asset_after_restart() {
     upstream.close().unwrap();
     git.stop().await;
     let root = h.dir.path().join("git");
-    let backup = h.dir.path().join("git-backup");
-    assert!(
-        std::process::Command::new("cp")
-            .arg("-a")
-            .arg(&root)
-            .arg(&backup)
-            .status()
-            .unwrap()
-            .success()
-    );
-    tokio::fs::remove_dir_all(&root).await.unwrap();
-    tokio::fs::rename(&backup, &root).await.unwrap();
+    let (restored_db, metrics) = crate::common::git_backup::restore_backup(&h.db, &root).await;
+    let restored_state = harness::source_state(restored_db.store().await, h.dir.path());
+    let admin = aq_server::build_admin_router(restored_state);
     let (_, git) = start_real_import(&h).await;
-    let (status, restored) = call(&h.admin, &route, None, "owner@localhost").await;
+    let (status, restored) = call(&admin, &route, None, "owner@localhost").await;
     assert_eq!(status, StatusCode::OK, "{restored}");
     assert_eq!(
         restored["child_source_receipts"],
         before["child_source_receipts"]
+    );
+    let fresh = tempfile::tempdir().unwrap();
+    git_fixture::git_cmd(fresh.path(), &["init"]).await;
+    git_fixture::git_cmd(
+        fresh.path(),
+        &["bundle", "unbundle", child_bundle.to_str().unwrap()],
+    )
+    .await;
+    git_fixture::git_cmd(fresh.path(), &["checkout", "--detach", &a]).await;
+    assert_eq!(
+        git_fixture::git_cmd(fresh.path(), &["rev-parse", "HEAD"]).await,
+        a
+    );
+    let child_file = tokio::fs::read(fresh.path().join("proof")).await.unwrap();
+    assert_eq!(child_file, b"child A\n");
+    assert_eq!(hash(&tokio::fs::read(&asset_path).await.unwrap()), asset);
+    println!(
+        "parent_receipt={} parent={} child_a={a} child_b={b} child_receipt={export} child_file_sha256={} bundle_sha256={} asset_sha256={asset} coverage_sha256={}",
+        parent_receipt["receipt"]["receipt_id"],
+        h.manifest.checkpoint.hex,
+        hash(&child_file),
+        child["receipt"]["bundle_sha256"],
+        child["receipt"]["lfs"]["coverage_sha256"]
     );
     let parent_pool = root
         .join("repositories")
@@ -360,7 +355,7 @@ async fn parent_restore_requires_exact_child_receipt_and_asset_after_restart() {
     );
 
     tokio::fs::remove_file(&asset_path).await.unwrap();
-    let (status, missing) = call(&h.admin, &route, None, "owner@localhost").await;
+    let (status, missing) = call(&admin, &route, None, "owner@localhost").await;
     assert_ne!(status, StatusCode::OK, "{missing}");
     tokio::fs::write(&asset_path, ASSET).await.unwrap();
 
@@ -368,9 +363,18 @@ async fn parent_restore_requires_exact_child_receipt_and_asset_after_restart() {
     // an absent dependency handle.
     let handle = root.join("retention").join(format!("{export}.json"));
     tokio::fs::remove_file(handle).await.unwrap();
-    let (status, missing) = call(&h.admin, &route, None, "owner@localhost").await;
+    let (status, missing) = call(&admin, &route, None, "owner@localhost").await;
     assert_ne!(status, StatusCode::OK, "{missing}");
     git.stop().await;
+    crate::common::git_backup::record(
+        "parent-and-child-assets",
+        metrics,
+        json!({
+            "parent_receipt":parent_receipt["receipt"]["receipt_id"], "parent":h.manifest.checkpoint.hex,
+            "child":child, "child_main_after":b, "child_file_sha256":hash(&child_file),
+            "child_asset_sha256":asset, "reused_child_pins":1,
+        }),
+    );
 }
 
 async fn register(socket: &Path, repo: Uuid, identity: &str, path: &Path, profile: &str) {

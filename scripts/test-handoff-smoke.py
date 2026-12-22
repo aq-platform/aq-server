@@ -162,6 +162,10 @@ class RecordedBackend:
     def handoff(self, attempt):
         return dict(self.handoffs.get(attempt["attempt_id"], {}))
 
+    def restart_readers(self):
+        if "restart_loses_checkpoint" in self.faults:
+            self.handoffs.clear()
+
     def descends(self, oid, ancestor):
         return subprocess.run(["git", "merge-base", "--is-ancestor", ancestor, oid], cwd=self.repo.checkout,
                               capture_output=True).returncode == 0
@@ -238,7 +242,8 @@ class RecordedBackend:
         state = self.tasks[task]
         if "duplicate_attempt_on_hold" in self.faults:
             state["attempts"].append(str(uuid.uuid4()))
-        hold = {"code": "source_observation", "stage": "initial composition", "reason": "git_service_unavailable"}
+        hold = {"code": "source_observation", "stage": "initial composition", "reason": "git_service_unavailable",
+                "recorded_at_ms": self.clock}
         if "hold_without_diagnostic" in self.faults:
             hold.pop("reason")
         return hold
@@ -298,6 +303,7 @@ class DriverTest(unittest.TestCase):
                             ("shared_store", "checkpoint-handoff"), ("shared_identity", "checkpoint-handoff"),
                             ("wrong_handoff_reason", "checkpoint-handoff"),
                             ("wrong_retained_checkpoint", "checkpoint-handoff"),
+                            ("restart_loses_checkpoint", "checkpoint-handoff"),
                             ("predecessor_settlement", "checkpoint-handoff"),
                             ("duplicate_attempt", "checkpoint-handoff"),
                             ("successor_from_base", "failed-handoff"),
