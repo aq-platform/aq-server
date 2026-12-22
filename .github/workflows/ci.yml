@@ -736,10 +736,10 @@ jobs:
           persist-credentials: false
       - name: Start the dedicated rootless sandbox daemon
         run: scripts/ci-sandbox-socket
-      - name: scripts/handoff-smoke --case checkpoint-handoff
+      - name: scripts/handoff-smoke --require-all
         env:
           AQ_HANDOFF_EVIDENCE_DIR: ${{ runner.temp }}/two-worker-recovery
-        run: scripts/handoff-smoke --case checkpoint-handoff
+        run: scripts/handoff-smoke --require-all
       - name: Retain two-worker recovery evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
