@@ -12,6 +12,27 @@ transaction; a large backlog drains over successive ticks. The job logs
 `rows_deleted` and `table` for every covered table, including zero counts.
 Errors retain remaining rows for a later tick. Tests lower the limit to two.
 
+Task-scope discovery reads at most 512 source rows from each of
+`agent_launch_bindings`, `profiled_launches` and `mailbox_messages` per pass,
+before joining or deduplicating them. `retention_discovery` persists a separate
+primary-key cursor for each source. Empty pages wrap; inserts behind a cursor
+are discovered on a later traversal, and pages containing only known scopes or
+non-task mail still advance. Each page and its cursor commit atomically.
+Discovery uses a 500 ms statement timeout and a 50 ms lock timeout; contention
+rolls back the page and leaves its cursor for the next tick. Concurrent collectors
+skip a cursor another collector holds. This replaces an output-only LIMIT after
+an unbounded UNION/DISTINCT scan of all retained histories.
+
+Inventory-v2 uses its existing independent admission lane and reserved pool.
+A refused inventory transaction rolls back without replacing the last accepted
+snapshot or boot template registration. Its 503 `overloaded` response carries
+`Retry-After: 1`; the pinned worker (3ebb6195) resends the same operation with
+backoff for at most 10 seconds and refreshes again when inventory is due. We
+rely on retry to restore fresh placement evidence, rather than extending expired
+inventory. Refusal logs include node, boot, operation, stage and handler/deadline
+cause; database refusals include SQLSTATE in the same inventory request span.
+Pool acquisition refusals include wait time, pool size and idle connections.
+
 Graph is the task-state owner. `retention_tasks` records the first observation
 of a settled task with **all** its attempts released (`holds_task = false`)
 and in `finished`, `declined` or `never_granted` state. A task is settled when
