@@ -514,6 +514,17 @@ class ImageBackend(stack.ImageBackend):
                              attempt["attempt_id"], label="lfs-handoff")
             return rows[0] if rows else None
         found = self.wait("the pushed result and owner-stop handoff", recorded, stack.HANDOFF_S)
+
+        # After a server loss the worker reports its slot free only once its
+        # recovery retry lands. Stopping it before then leaves the server's
+        # stopped-attempt settlement waiting on a slot no live worker reports.
+        def released():
+            rows = self.rows("SELECT json_build_object('attempt_id', a.attempt_id) FROM execution_attempts a "
+                             "WHERE a.attempt_id=:'p0' AND (NOT a.holds_task OR EXISTS (SELECT 1 FROM "
+                             "stopped_attempt_settlements s WHERE s.attempt_id=a.attempt_id))",
+                             attempt["attempt_id"], label="lfs-released")
+            return rows[0] if rows else None
+        self.wait("the predecessor's released or settled claim", released, stack.HANDOFF_S)
         self.stop(worker)
         return found
 
