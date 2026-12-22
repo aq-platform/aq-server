@@ -302,14 +302,30 @@ async fn inspect(
     let mut conn = super::authority::snapshot(pool)
         .await
         .map_err(crate::error::db)?;
+    // Read only the attempt's immutable build snapshot, never live node details.
+    let worker_build = sqlx::query_scalar::<_, Option<serde_json::Value>>(
+        "SELECT worker_build FROM execution_attempts WHERE attempt_id=$1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(crate::error::db)?
+    .flatten();
     let Some(mut view) = aq_profiled_state::replacement_sql::inspect(&mut conn, id, now)
         .await
         .map_err(|_| AppError::Internal)?
     else {
         conn.commit().await.map_err(crate::error::db)?;
         let legacy = state.store.execution_get(id).await;
-        return Ok(legacy.map(Json).into_response());
+        return Ok(legacy
+            .map(|attempt| {
+                let mut view = serde_json::to_value(attempt).expect("serializable attempt");
+                view["worker_build"] = serde_json::json!(worker_build);
+                Json(view)
+            })
+            .into_response());
     };
+    view["worker_build"] = serde_json::json!(worker_build);
     if scope.is_none() {
         let task = serde_json::from_value(view["task_id"].clone()).unwrap_or_default();
         let assess = crate::profiled_execution::replacement::assess_task_in;

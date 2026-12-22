@@ -184,7 +184,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     task(
         "task.work",
         "/api/human/projects/{project}/tasks/{node}/work",
-        "A task's attempts and work",
+        "A task's attempts and work; execution.worker_build captures the node's registered worker_version and worker_commit when offered (null for older attempts); see HumanWorkerBuild in protocol/human-graph/v1/schema.json",
     ),
     task(
         "task.admission.inspect",

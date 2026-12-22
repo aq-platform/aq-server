@@ -1517,6 +1517,9 @@
           },
           "service_provisioning": {
             "$ref": "#/components/schemas/HumanServiceProvisioning"
+          },
+          "worker_build": {
+            "$ref": "#/components/schemas/HumanWorkerBuild"
           }
         },
         "required": [
@@ -2394,18 +2397,43 @@
           "delivery_holds": {
             "type": "array",
             "minItems": 1,
-            "items": { "$ref": "#/components/schemas/HumanDeliveryHold" }
+            "items": {
+              "$ref": "#/components/schemas/HumanDeliveryHold"
+            }
           },
           "last_closure": {
             "description": "The latest of the task's attempts that ended before its agent's first turn, and how: a no-grant closure (offer_expired, preparation_expired, cancelled, or worker_declined with the worker's stage and error as detail) or launch_failed (it stopped with no agent turn and no change; the worker's stop text is the detail). Neither is charged to the retry budget.",
             "type": "object",
             "additionalProperties": false,
-            "required": ["attempt_id", "reason", "detail", "at_ms"],
+            "required": [
+              "attempt_id",
+              "reason",
+              "detail",
+              "at_ms"
+            ],
             "properties": {
-              "attempt_id": { "type": "string", "format": "uuid" },
-              "reason": { "enum": ["offer_expired", "preparation_expired", "cancelled", "worker_declined", "launch_failed"] },
-              "detail": { "type": ["string", "null"] },
-              "at_ms": { "type": "integer" }
+              "attempt_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "reason": {
+                "enum": [
+                  "offer_expired",
+                  "preparation_expired",
+                  "cancelled",
+                  "worker_declined",
+                  "launch_failed"
+                ]
+              },
+              "detail": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "at_ms": {
+                "type": "integer"
+              }
             }
           },
           "pull_request_interventions": {
@@ -2624,6 +2652,9 @@
                 },
                 "service_provisioning": {
                   "$ref": "#/components/schemas/HumanServiceProvisioning"
+                },
+                "worker_build": {
+                  "$ref": "#/components/schemas/HumanWorkerBuild"
                 }
               },
               "required": [
@@ -3118,12 +3149,18 @@
                   "required_harnesses": {
                     "type": "array",
                     "maxItems": 16,
-                    "items": { "type": "string", "maxLength": 128 }
+                    "items": {
+                      "type": "string",
+                      "maxLength": 128
+                    }
                   },
                   "required_providers": {
                     "type": "array",
                     "maxItems": 16,
-                    "items": { "type": "string", "maxLength": 128 }
+                    "items": {
+                      "type": "string",
+                      "maxLength": 128
+                    }
                   },
                   "prefer_harnesses": {
                     "type": "array",
@@ -3158,16 +3195,36 @@
                       "qualification": {
                         "type": "object",
                         "properties": {
-                          "risk": { "enum": ["low", "medium", "high", "very_high"] },
-                          "locality": { "enum": ["balanced", "prefer_local", "local_only"] },
+                          "risk": {
+                            "enum": [
+                              "low",
+                              "medium",
+                              "high",
+                              "very_high"
+                            ]
+                          },
+                          "locality": {
+                            "enum": [
+                              "balanced",
+                              "prefer_local",
+                              "local_only"
+                            ]
+                          },
                           "capabilities": {
                             "type": "array",
                             "maxItems": 12,
                             "uniqueItems": true,
-                            "items": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$" }
+                            "items": {
+                              "type": "string",
+                              "pattern": "^[a-z][a-z0-9_]{0,31}$"
+                            }
                           }
                         },
-                        "required": ["risk", "locality", "capabilities"],
+                        "required": [
+                          "risk",
+                          "locality",
+                          "capabilities"
+                        ],
                         "additionalProperties": false
                       },
                       "required_harnesses": {
@@ -3595,74 +3652,231 @@
       "HumanDeliveryHoldActor": {
         "type": "object",
         "properties": {
-          "kind": { "enum": ["owner", "supervisor"] },
-          "id": { "type": "string", "format": "uuid" },
-          "owner_id": { "type": "string", "format": "uuid" }
+          "kind": {
+            "enum": [
+              "owner",
+              "supervisor"
+            ]
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "owner_id": {
+            "type": "string",
+            "format": "uuid"
+          }
         },
-        "required": ["kind", "id"],
+        "required": [
+          "kind",
+          "id"
+        ],
         "additionalProperties": false
       },
       "HumanDeliveryHoldRevision": {
         "type": "object",
         "properties": {
-          "result_id": { "type": ["string", "null"], "format": "uuid" },
-          "pull_request": { "type": ["integer", "null"], "minimum": 1 },
-          "published_head": { "type": ["string", "null"], "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$" }
+          "result_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "pull_request": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          },
+          "published_head": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$"
+          }
         },
-        "required": ["result_id", "pull_request", "published_head"],
+        "required": [
+          "result_id",
+          "pull_request",
+          "published_head"
+        ],
         "additionalProperties": false
       },
       "HumanDeliveryHoldRelease": {
         "type": "object",
         "properties": {
-          "operation_id": { "type": "string", "format": "uuid" },
-          "hold_id": { "type": "string", "format": "uuid" },
-          "result_id": { "type": "string", "format": "uuid" },
-          "pull_request": { "type": ["integer", "null"], "minimum": 1 },
-          "published_head": { "type": ["string", "null"], "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$" },
-          "evidence": { "type": "string", "minLength": 1, "maxLength": 2048 },
-          "actor": { "$ref": "#/components/schemas/HumanDeliveryHoldActor" },
-          "recorded_at_ms": { "type": "integer", "minimum": 1 }
+          "operation_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "hold_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "result_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "pull_request": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          },
+          "published_head": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$"
+          },
+          "evidence": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          },
+          "actor": {
+            "$ref": "#/components/schemas/HumanDeliveryHoldActor"
+          },
+          "recorded_at_ms": {
+            "type": "integer",
+            "minimum": 1
+          }
         },
-        "required": ["operation_id", "hold_id", "result_id", "pull_request", "published_head", "evidence", "actor", "recorded_at_ms"],
+        "required": [
+          "operation_id",
+          "hold_id",
+          "result_id",
+          "pull_request",
+          "published_head",
+          "evidence",
+          "actor",
+          "recorded_at_ms"
+        ],
         "additionalProperties": false
       },
       "HumanDeliveryHold": {
         "type": "object",
         "properties": {
-          "hold_id": { "type": "string", "format": "uuid" },
-          "project_id": { "type": "string", "format": "uuid" },
-          "task_id": { "type": "string", "format": "uuid" },
-          "mode": { "enum": ["publish", "queue"] },
-          "reason": { "type": "string", "minLength": 1, "maxLength": 2048 },
-          "release_condition": { "type": "string", "minLength": 1, "maxLength": 512 },
-          "owner": { "$ref": "#/components/schemas/HumanDeliveryHoldActor" },
-          "activation": { "$ref": "#/components/schemas/HumanDeliveryHoldRevision" },
-          "recorded_at_ms": { "type": "integer", "minimum": 1 },
-          "active": { "type": "boolean" },
-          "current_revision": { "$ref": "#/components/schemas/HumanDeliveryHoldRevision" },
+          "hold_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "project_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "task_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "mode": {
+            "enum": [
+              "publish",
+              "queue"
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          },
+          "release_condition": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "owner": {
+            "$ref": "#/components/schemas/HumanDeliveryHoldActor"
+          },
+          "activation": {
+            "$ref": "#/components/schemas/HumanDeliveryHoldRevision"
+          },
+          "recorded_at_ms": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "active": {
+            "type": "boolean"
+          },
+          "current_revision": {
+            "$ref": "#/components/schemas/HumanDeliveryHoldRevision"
+          },
           "release": {
             "anyOf": [
-              { "type": "null" },
-              { "$ref": "#/components/schemas/HumanDeliveryHoldRelease" }
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/HumanDeliveryHoldRelease"
+              }
             ]
           }
         },
-        "required": ["hold_id", "project_id", "task_id", "mode", "reason", "release_condition", "owner", "activation", "recorded_at_ms", "active", "current_revision", "release"],
+        "required": [
+          "hold_id",
+          "project_id",
+          "task_id",
+          "mode",
+          "reason",
+          "release_condition",
+          "owner",
+          "activation",
+          "recorded_at_ms",
+          "active",
+          "current_revision",
+          "release"
+        ],
         "additionalProperties": false
       },
       "HumanDeliveryHoldReason": {
         "type": "object",
         "properties": {
-          "code": { "const": "delivery_admission_held" },
-          "hold_id": { "type": "string", "format": "uuid" },
-          "mode": { "enum": ["publish", "queue"] },
-          "result_id": { "type": "string", "format": "uuid", "description": "The current result this hold retains or keeps out of the merge queue" },
-          "message": { "type": "string", "minLength": 1, "maxLength": 2048 },
-          "blocker_owner": { "$ref": "#/components/schemas/HumanDeliveryHoldActor" },
-          "wake_condition": { "type": "string", "minLength": 1, "maxLength": 512 }
+          "code": {
+            "const": "delivery_admission_held"
+          },
+          "hold_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "mode": {
+            "enum": [
+              "publish",
+              "queue"
+            ]
+          },
+          "result_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The current result this hold retains or keeps out of the merge queue"
+          },
+          "message": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          },
+          "blocker_owner": {
+            "$ref": "#/components/schemas/HumanDeliveryHoldActor"
+          },
+          "wake_condition": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          }
         },
-        "required": ["code", "hold_id", "mode", "result_id", "message", "blocker_owner", "wake_condition"],
+        "required": [
+          "code",
+          "hold_id",
+          "mode",
+          "result_id",
+          "message",
+          "blocker_owner",
+          "wake_condition"
+        ],
         "additionalProperties": false
       },
       "HumanResultHoldReason": {
@@ -4241,35 +4455,87 @@
           {
             "type": "object",
             "properties": {
-              "code": { "const": "route_approval_missing" },
-              "message": { "type": "string", "maxLength": 512 },
-              "recorded_at_ms": { "type": "integer" }
+              "code": {
+                "const": "route_approval_missing"
+              },
+              "message": {
+                "type": "string",
+                "maxLength": 512
+              },
+              "recorded_at_ms": {
+                "type": "integer"
+              }
             },
-            "required": ["code", "message", "recorded_at_ms"],
+            "required": [
+              "code",
+              "message",
+              "recorded_at_ms"
+            ],
             "additionalProperties": false
           },
           {
             "type": "object",
             "properties": {
-              "code": { "const": "route_tool_unavailable" },
-              "tool": { "enum": ["checkout_write", "git_history", "postgres_17", "browser"] },
-              "message": { "type": "string", "maxLength": 512 },
-              "recorded_at_ms": { "type": "integer" }
+              "code": {
+                "const": "route_tool_unavailable"
+              },
+              "tool": {
+                "enum": [
+                  "checkout_write",
+                  "git_history",
+                  "postgres_17",
+                  "browser"
+                ]
+              },
+              "message": {
+                "type": "string",
+                "maxLength": 512
+              },
+              "recorded_at_ms": {
+                "type": "integer"
+              }
             },
-            "required": ["code", "tool", "message", "recorded_at_ms"],
+            "required": [
+              "code",
+              "tool",
+              "message",
+              "recorded_at_ms"
+            ],
             "additionalProperties": false
           },
           {
             "type": "object",
             "properties": {
-              "code": { "const": "node_opencode_route_unavailable" },
-              "node_id": { "type": "string", "format": "uuid" },
-              "provider": { "type": "string", "minLength": 1 },
-              "model": { "type": "string", "minLength": 1 },
-              "message": { "type": "string" },
-              "recorded_at_ms": { "type": "integer" }
+              "code": {
+                "const": "node_opencode_route_unavailable"
+              },
+              "node_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "provider": {
+                "type": "string",
+                "minLength": 1
+              },
+              "model": {
+                "type": "string",
+                "minLength": 1
+              },
+              "message": {
+                "type": "string"
+              },
+              "recorded_at_ms": {
+                "type": "integer"
+              }
             },
-            "required": ["code", "node_id", "provider", "model", "message", "recorded_at_ms"],
+            "required": [
+              "code",
+              "node_id",
+              "provider",
+              "model",
+              "message",
+              "recorded_at_ms"
+            ],
             "additionalProperties": false
           },
           {
@@ -4614,6 +4880,30 @@
         },
         "required": [
           "code"
+        ],
+        "additionalProperties": false
+      },
+      "HumanWorkerBuild": {
+        "description": "Immutable node registration captured when the attempt was offered. Null for attempts before capture was introduced. The commit is the registered version's 8-40 hexadecimal suffix after +, and is null for builds without one. It may be an abbreviated commit, not a full source revision.",
+        "type": [
+          "object",
+          "null"
+        ],
+        "properties": {
+          "worker_version": {
+            "type": "string"
+          },
+          "worker_commit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9a-f]{8,40}$"
+          }
+        },
+        "required": [
+          "worker_version",
+          "worker_commit"
         ],
         "additionalProperties": false
       }
