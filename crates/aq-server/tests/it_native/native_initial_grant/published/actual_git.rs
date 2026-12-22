@@ -576,3 +576,6 @@ mod lfs_cold_start;
 
 #[path = "actual_git/returned_checkouts.rs"]
 mod returned_checkouts;
+
+#[path = "actual_git/child_replay.rs"]
+mod child_replay;
