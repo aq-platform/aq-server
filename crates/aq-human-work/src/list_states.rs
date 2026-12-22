@@ -70,6 +70,9 @@ pub fn reason(readiness: &Value) -> Option<Value> {
         "held" if readiness["merge_queued_until_ms"].is_i64() => Some(json!({
             "code":"merge_queued", "valid_until_ms":readiness["merge_queued_until_ms"]
         })),
+        "held" if readiness["awaiting_checks_until_ms"].is_i64() => Some(json!({
+            "code":"awaiting_checks", "valid_until_ms":readiness["awaiting_checks_until_ms"]
+        })),
         "held" | "running" => first_reason(),
         _ => None,
     }
