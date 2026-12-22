@@ -8,6 +8,7 @@ not a run-native handoff, a Graph dependency or protected settlement result.
 import argparse
 import io
 import json
+import os
 from pathlib import Path, PurePosixPath
 import shlex
 import shutil
@@ -200,6 +201,7 @@ class DockerReplay:
             ctx.defer("remove " + name, lambda n=name: self.command("docker", "rm", "-f", n))
             args = ["docker", "create", "--pull=never", "--name", name, "--network=none", "--cap-drop=ALL",
                     "--security-opt=no-new-privileges", "--memory=128m", "--entrypoint=/bin/sh",
+                    "--user", f"{os.getuid()}:{os.getgid()}",
                     "--mount", f"type=bind,src={work},dst=/aq/work"]
             for path, checkout in mounts:
                 args += ["--mount", f"type=bind,src={checkout},dst=/aq/work/{path},readonly"]

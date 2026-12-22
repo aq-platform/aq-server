@@ -41,8 +41,9 @@ bash crates/aq-server/tests/check-child-source-custody.sh
 The Python driver independently validates the fixture before creating any
 container. It restores both receivers from bundles, verifies staged pins and
 metadata, materializes the asset from the authenticated object bytes, and
-exposes expanded child trees through Docker read-only bind mounts. Both
-containers exist concurrently. Their builds hash every proof and asset,
+exposes expanded child trees through Docker read-only bind mounts. Containers
+run with the caller's UID and GID so they can write the parent bind mount on
+Linux without extra capabilities. Both containers exist concurrently. Their builds hash every proof and asset,
 reject writes to child files, and write output and a source edit only in the
 parent. Receiver one's store is removed before receiver two runs. Evidence
 includes Docker runtime/version and image identity, inspected mounts, exported
