@@ -252,7 +252,6 @@ class DriverTests(unittest.TestCase):
     """Recorded backend judgements, explicitly not image execution."""
 
     def test_secondary_backup_releases_only_its_consumer_and_restores_after_restart(self):
-        from types import SimpleNamespace
         backend = driver.ImageBackend(env={})
         source = {"repository_id": "secondary", "binding_generation": 1, "head": "c" * 40,
                   "upstream": "/disposable/upstream", **asset.facts(asset.secondary_bytes())}
@@ -299,7 +298,8 @@ class DriverTests(unittest.TestCase):
         backend.run = lambda *args, **kwargs: events.append(kwargs["label"])
         backend.quiesce = lambda worker: events.append("quiesced " + worker["name"])
         ctx = hs.Context(driver.CASES[0], backend, time.monotonic)
-        workers = [{"name": name, "repositories": "/absent-fixture/" + name} for name in ("one", "two")]
+        workers = [{"name": name, "repositories": "/absent-fixture/" + name,
+                    "store": "/absent-fixture/" + name + "/native"} for name in ("one", "two")]
         try:
             backend.backup_secondary(ctx, "task", *workers)
             self.assertEqual(len(captured), 2)

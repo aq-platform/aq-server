@@ -380,7 +380,10 @@ class ImageBackend(stack.ImageBackend):
             self.quiesce(worker)
             # The services and their sandbox descendants have stopped. Delete
             # only their isolated fixture cache; retained central state stays.
-            self.run(["rm", "-rf", "--", worker["repositories"]], label="secondary-cold-" + worker["name"])
+            self.run(["rm", "-rf", "--", worker["repositories"], self.store(worker)],
+                     label="secondary-cold-" + worker["name"])
+            ctx.equal(hs.directory_bytes(worker["repositories"]), 0, "worker Git cache removed")
+            ctx.equal(hs.directory_bytes(self.store(worker)), 0, "worker native cache removed")
         self.compose("exec", "-T", "aq-git", "rm", "-rf", "--", source["upstream"],
                      label="secondary-upstream-offline")
         keep = {p["handle"] for p in pins}
