@@ -151,6 +151,14 @@ merge. The CI conflict is resolved by retaining LFS custody and main's
 `merge-base --is-ancestor main requested/aq/7fd372a2-d030-5c0c-9f60-833e72cbe1e5`
 returned 0. The earlier attempt's merge-record failure is superseded.
 
+The final fetch advanced main to `c21d9e68e338033d69dc532e4b8d1eadf86c57f4`.
+Its sandbox-container teardown retries and playbook-effect retention change
+were merged cleanly, preserving both sides of the runtime fixture additions.
+AQ recorded that merge as `7578208c6cd655e8337ddb415c4ae0129f1973b4`;
+the same fresh-task-ref ancestry command returns 0 for this newer main.
+No conflict paths remain. The post-merge driver counts below include main's
+new teardown failure and retry tests.
+
 The supplied task snapshot predates the owner's `f97cc75e5` and `a9650088e`
 changes. Those exact two source changes were recovered from public revision
 `a9650088e20ac277a2e5bc5b4e0bd496b7b03a2f`: each worker's isolated state has an
@@ -163,14 +171,14 @@ No worker source or runtime pin was changed.
 successful full merge-group results and checks that failed, skipped, cancelled
 or missing LFS, X7 and Git qualification results reject the run. All 7 tests
 pass. `python3 scripts/test-lfs-custody.py --download-lfs` passes 25 tests;
-`python3 scripts/test-handoff-smoke.py` passes 33; and
-`python3 scripts/test-checkpoint-runtime.py` passes 28. Each has zero failures
+`python3 scripts/test-handoff-smoke.py` passes 35; and
+`python3 scripts/test-checkpoint-runtime.py` passes 32. Each has zero failures
 and zero skips. Runtime input checks pass: `python3 scripts/checkpoint-runtime.py
 inputs`, `python3 scripts/refresh-runtime-inputs.py stages --check` (no
 regeneration), and `python3 scripts/check-worker-candidate.py`.
 `CARGO_HOME=/tmp/aq-cargo CARGO_TARGET_DIR=/tmp/aq-target cargo fmt --all --check`
-passes. `python3 scripts/migration_catalog.py` passes with 343 migrations;
-main supplies 0343 and this task adds none.
+passes. `python3 scripts/migration_catalog.py` passes with 344 migrations;
+main supplies 0343 and 0344 and this task adds none.
 `python3 scripts/renumber-migrations.py --root /tmp/aq-integrate --base
 origin/main --check` passes after the resolved temporary merge is committed:
 zero new migrations and no renumbering. `python3 scripts/test-observation-parsers.py`
@@ -193,7 +201,7 @@ CARGO_HOME=/tmp/aq-cargo CARGO_BUILD_JOBS=2 \
   > /tmp/aq-lfs-rust-tests.log 2>&1
 ```
 
-Clippy exits 0 with warnings denied using the same target and profile settings
+The initial Clippy run exits 0 with warnings denied using the same target and profile settings
 (15m 49s reported, including the wait for the test build's Cargo lock):
 
 ```sh
@@ -204,6 +212,14 @@ CARGO_HOME=/tmp/aq-cargo CARGO_BUILD_JOBS=2 \
   > /tmp/aq-lfs-clippy.log 2>&1
 ```
 
+After merging final main `c21d9e68`, the same focused Rust command was rerun
+with output `/tmp/aq-lfs-rust-tests-integrated.log`: 14 passed, zero failures,
+zero ignored, 541 filtered out. The rebuild took 8m 10s and the tests took
+70.74s on PostgreSQL 17.12. Post-merge formatting and all four affected
+Python driver suites also pass with the counts above.
+The same Clippy command also exits 0 after this merge, with output
+`/tmp/aq-lfs-clippy-integrated.log` (11m 17s including the Cargo-lock wait).
+
 The local image command `python3 scripts/lfs-custody-smoke.py --require-all
 --evidence-dir /tmp/lfs-custody-preflight` exits 1 with the required explicit
 missing-Docker and missing-sandbox-socket refusal; it executes no image case.
@@ -211,7 +227,9 @@ missing-Docker and missing-sandbox-socket refusal; it executes no image case.
 The public CI run `51040636228` on owner revision `a9650088e` is green, but its
 four LFS image cases and X7 image job are skipped (pull-request selection).
 That run does not qualify any native-worker process-loss case. AQ checks run
-`run-000000000010a48e` was requested after recording the resolved tree;
+`run-000000000010a48e` was requested after recording the initial resolved tree.
+After the final main merge, a new checks run `run-000000000010a595` was
+requested against the recorded integrated source (`7578208c6`);
 exact-candidate protected and merged-candidate image evidence remains required.
 The actual runtime image/program digests are pending those image runs. Archive
 pins and local fixture digests above must not substitute for them.
