@@ -601,6 +601,22 @@ jobs:
         run: python3 -W error::ResourceWarning scripts/test-git-qualification.py -v
       - name: Fixture run of every stage (real git, git-lfs and Linux Docker)
         run: python3 scripts/git-qualification.py fixture-run --report-dir "$RUNNER_TEMP/git-qualification"
+      - name: The X9 gate reads the fixture report as synthetic only
+        run: |
+          python3 - "$RUNNER_TEMP/git-qualification" <<'PYTHON'
+          import json, pathlib, subprocess, sys
+          reports = pathlib.Path(sys.argv[1])
+          (report,) = reports.glob("sha256-*.json")
+          digest = "sha256:" + report.stem.split("-", 1)[1]
+          out = subprocess.run([sys.executable, "scripts/git-rollout.py", "gate", "--candidate", digest,
+                                "--report-dir", str(reports)], capture_output=True, text=True, check=True).stdout
+          doc = json.loads(out)
+          decisions = {s["stage"]: s["decision"] for s in doc["stages"]}
+          assert doc["real"] == {} and doc["synthetic"] and doc["report"]["mode"] == "fixture", doc
+          assert decisions.pop("ordinary") == "enable" and set(decisions.values()) == {"pending"}, decisions
+          (reports / "x9-gate.json").write_text(out)
+          print(json.dumps(decisions))
+          PYTHON
       - name: Retain the fixture report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
