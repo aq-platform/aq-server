@@ -1515,6 +1515,9 @@
           "ran_with": {
             "$ref": "#/components/schemas/HumanRanWith"
           },
+          "worker_build": {
+            "$ref": "#/components/schemas/HumanWorkerBuild"
+          },
           "service_provisioning": {
             "$ref": "#/components/schemas/HumanServiceProvisioning"
           }
@@ -2575,6 +2578,9 @@
                 },
                 "ran_with": {
                   "$ref": "#/components/schemas/HumanRanWith"
+                },
+                "worker_build": {
+                  "$ref": "#/components/schemas/HumanWorkerBuild"
                 },
                 "started_by": {
                   "type": "object",
@@ -4633,6 +4639,31 @@
         },
         "required": [
           "code"
+        ],
+        "additionalProperties": false
+      },
+      "HumanWorkerBuild": {
+        "description": "Immutable node registration captured when the attempt was offered. Null for attempts before capture was introduced. The commit is the registered version's 8-40 hexadecimal suffix after +, and is null for builds without one. It may be an abbreviated commit, not a full source revision.",
+        "type": [
+          "object",
+          "null"
+        ],
+        "properties": {
+          "worker_version": {
+            "type": "string"
+          },
+          "worker_commit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 8,
+            "maxLength": 40
+          }
+        },
+        "required": [
+          "worker_version",
+          "worker_commit"
         ],
         "additionalProperties": false
       }
