@@ -1,0 +1,781 @@
+#!/usr/bin/env python3
+"""Mocked driver tests for the two-worker recovery test.
+
+These run the real cases of scripts/handoff-smoke.py against an in-memory
+backend whose repositories, checkpoints and worker stores are real Git and
+real directories, then inject faults (lost edits, duplicate settlement, extra
+attempts, shared stores, missing diagnostics, failed teardown) that each case
+must catch. They are not image results: the image backend is exercised only
+where a packaged native runtime exists (see scripts/handoff-smoke.py).
+"""
+import importlib.util
+import inspect
+import io
+import json
+import os
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+import subprocess
+import sys
+import tempfile
+import unittest
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import handoff_scenarios as hs  # noqa: E402
+
+spec = importlib.util.spec_from_file_location("handoff_smoke", ROOT / "scripts/handoff-smoke.py")
+smoke = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(smoke)
+import handoff_stack as stack  # noqa: E402
+
+
+class RecordedBackend:
+    """In-memory server and two worker stores; Git objects and files are real."""
+    kind = "recorded"
+
+    def __init__(self, root, faults=()):
+        self.root = Path(root)
+        self.faults = set(faults)
+        self.calls = []
+        self.workers = {}
+        self.tasks = {}
+        self.running = {}
+        self.handoffs = {}
+        self.clock = 1_000
+        self.setup_done = False
+        self.torn_down = False
+        self.withheld = False
+        self.upstream_blocked = False
+        self.unpublished = {}
+        self.revoked = set()
+
+    # lifecycle
+    def setup(self, defer):
+        self.setup_done = True
+        defer(("backend teardown", self.teardown))
+
+    def teardown(self):
+        if "teardown_fails" in self.faults:
+            raise RuntimeError("could not remove disposable volume")
+        self.torn_down = True
+
+    def identities(self):
+        return {"server": "sha256:" + "1" * 64, "workers": sorted(w["node_id"] for w in self.workers.values())}
+
+    def diagnostics(self, case):
+        return {"case": case, "calls": self.calls[-5:]}
+
+    # fixtures
+    def repository(self, kind):
+        self.repo = hs.plain_parent(self.root / ("repo-" + uuid.uuid4().hex[:6]), kind)
+        return self.repo
+
+    def worker(self, name):
+        store = self.root / ("store-shared" if "shared_store" in self.faults else "store-" + name)
+        store.mkdir(exist_ok=True)
+        node = "11111111-1111-4111-8111-111111111111" if "shared_identity" in self.faults else str(uuid.uuid4())
+        self.workers[name] = {"name": name, "node_id": node, "store": store, "online": False}
+        return self.workers[name]
+
+    def store(self, worker):
+        return worker["store"]
+
+    def task(self, repo, title, blocked_by=None):
+        task = str(uuid.uuid4())
+        self.tasks[task] = {"title": title, "blocked_by": blocked_by, "attempts": [], "settlements": [],
+                            "predecessor": None}
+        return task
+
+    # workers
+    def start(self, worker):
+        worker["online"] = True
+        self.calls.append(("start", worker["name"]))
+
+    def stop(self, worker):
+        worker["online"] = False
+
+    def eligible(self, task):
+        blocker = self.tasks[task]["blocked_by"]
+        return blocker is None or bool(self.tasks[blocker]["settlements"])
+
+    def _attempt(self, task, worker, base):
+        attempt = {"attempt_id": str(uuid.uuid4()), "node": worker["node_id"], "base": base, "task": task}
+        self.tasks[task]["attempts"].append(attempt["attempt_id"])
+        self.running[task] = (attempt, worker["name"])
+        (worker["store"] / attempt["attempt_id"]).write_bytes(b"x" * 128)
+        return attempt
+
+    def _candidate(self, task):
+        predecessor = self.tasks[task]["predecessor"]
+        if predecessor is None:
+            return None
+        row = self.handoffs[predecessor["attempt_id"]]
+        if not row["candidate_oid"]:
+            if self.withheld:
+                return None
+            row["candidate_oid"] = hs.commit(self.repo.checkout, "AQ: handoff", {"handoff.txt": predecessor["attempt_id"]})
+        return row["candidate_oid"]
+
+    def wait_running(self, task, worker):
+        state = self.tasks[task]
+        if task in self.running and self.running[task][1] == worker["name"]:
+            return self.running[task][0]
+        if not self.eligible(task):
+            raise RuntimeError("timed out waiting for an ineligible task")
+        blocker = state["blocked_by"]
+        base = self.repo.commits["base"]
+        if blocker and "dependent_from_base" not in self.faults:
+            base = self.tasks[blocker]["settlements"][0]["oid"]
+        elif state["predecessor"] is not None:
+            candidate = self._candidate(task)
+            if candidate is None:
+                raise RuntimeError("timed out: the successor is held")
+            if "successor_from_base" not in self.faults:
+                base = candidate
+        attempt = self._attempt(task, worker, base)
+        if "duplicate_attempt" in self.faults and state["predecessor"] is not None:
+            state["attempts"].append(str(uuid.uuid4()))
+        return attempt
+
+    def checkpoint(self, attempt, files):
+        checkout = self.repo.checkout
+        hs.git(checkout, "checkout", "--quiet", "--detach", attempt["base"])
+        edits = dict(files)
+        if "lost_edit" in self.faults:
+            edits.pop(next(iter(edits)))
+        self.saved = hs.commit(checkout, "Managed checkpoint", edits)
+        return {"oid": self.saved}
+
+    def graceful_stop(self, worker, attempt):
+        worker["online"] = False
+        self.running.pop(attempt["task"], None)
+        self.tasks[attempt["task"]]["predecessor"] = attempt
+        reason = "restart" if "wrong_handoff_reason" in self.faults else "owner_stop"
+        checkpoint = attempt["base"] if "wrong_retained_checkpoint" in self.faults else self.saved
+        self.handoffs[attempt["attempt_id"]] = {"reason": reason, "node_id": worker["node_id"],
+                                                "candidate_oid": None, "checkpoint_oid": checkpoint}
+        return dict(self.handoffs[attempt["attempt_id"]])
+
+    def handoff(self, attempt):
+        return dict(self.handoffs.get(attempt["attempt_id"], {}))
+
+    def descends(self, oid, ancestor):
+        return subprocess.run(["git", "merge-base", "--is-ancestor", ancestor, oid], cwd=self.repo.checkout,
+                              capture_output=True).returncode == 0
+
+    def workspace_digest(self, attempt, files):
+        found = {}
+        for name in files:
+            try:
+                found[name] = hs.git(self.repo.checkout, "show", f"{attempt['base']}:{name}") + "\n"
+            except hs.ScenarioError:
+                found[name] = ""
+        return hs.tree_digest(found)
+
+    def finish(self, attempt, published=True):
+        task = attempt["task"]
+        self.running.pop(task, None)
+        if self.upstream_blocked:
+            self.unpublished[task] = attempt
+            return
+        self._settle(task, attempt)
+
+    def _settle(self, task, attempt):
+        state = self.tasks[task]
+        if not state["settlements"] or "duplicate_settlement" in self.faults:
+            owner = state["attempts"][0] if "predecessor_settlement" in self.faults else attempt["attempt_id"]
+            state["settlements"].append({"oid": hs.commit(self.repo.checkout, "settled " + task),
+                                         "attempt_id": owner})
+            if "duplicate_settlement" in self.faults:
+                state["settlements"].append(dict(state["settlements"][-1]))
+
+    def settlements(self, task):
+        return list(self.tasks[task]["settlements"])
+
+    def attempts(self, task):
+        return list(self.tasks[task]["attempts"])
+
+    def block_upstream(self):
+        self.upstream_blocked = True
+
+    def restore_upstream(self):
+        self.upstream_blocked = False
+
+    def reconcile_publication(self, attempt):
+        if self.upstream_blocked:
+            return
+        task = attempt["task"]
+        if task in self.unpublished or "duplicate_settlement" in self.faults:
+            self.unpublished.pop(task, None)
+            self._settle(task, attempt)
+
+    def grant(self, attempt, worker):
+        if "grant_accepted" in self.faults or (attempt["attempt_id"] in self.tasks[attempt["task"]]["attempts"]
+                                               and worker["node_id"] == attempt["node"]
+                                               and worker["node_id"] not in self.revoked):
+            return {"status": 200}
+        if "refusal_without_diagnostic" in self.faults:
+            return {"status": 404}
+        return {"status": 404, "code": "not_found", "diagnostic": {"attempt_id": attempt["attempt_id"]}}
+
+    def revoke(self, worker):
+        self.revoked.add(worker["node_id"])
+
+    def retire_task(self, task):
+        self.running.pop(task, None)
+        self.tasks[task]["retired"] = True
+
+    def withhold_candidate(self):
+        self.withheld = True
+
+    def restore_candidate(self):
+        self.withheld = False
+
+    def wait_hold(self, task):
+        state = self.tasks[task]
+        if "duplicate_attempt_on_hold" in self.faults:
+            state["attempts"].append(str(uuid.uuid4()))
+        hold = {"code": "handoff_candidate_not_ready", "reason": "candidate_service_unavailable",
+                "service": "aq-git", "action": "Restore the central aq-git service",
+                "predecessor": state["predecessor"]["attempt_id"]}
+        if "hold_without_diagnostic" in self.faults:
+            hold.pop("action")
+        return hold
+
+    def transfers(self, task):
+        return {"bundles": 1, "bytes": 1024}
+
+    def receipts(self, task):
+        return len(self.tasks[task]["attempts"])
+
+    def store_bytes(self, worker):
+        return hs.directory_bytes(worker["store"])
+
+    def peak_memory(self, worker):
+        return 64 << 20
+
+
+def run(directory, args, faults=(), backend_class=RecordedBackend, **kwargs):
+    backend = backend_class(directory, faults)
+    evidence = Path(directory) / "evidence"
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        status = smoke.main(["handoff-smoke", "--evidence-dir", str(evidence), *args], backend=backend, **kwargs)
+    record = json.loads((evidence / "evidence.json").read_text()) if (evidence / "evidence.json").exists() else None
+    return status, record, backend, out.getvalue() + err.getvalue()
+
+
+class DriverTest(unittest.TestCase):
+    def setUp(self):
+        self.directory = self.enterContext(tempfile.TemporaryDirectory())
+
+    def test_every_required_case_passes_against_a_correct_backend(self):
+        status, record, backend, _ = run(self.directory, ["--require-all"])
+        self.assertEqual(status, 0, record.get("error"))
+        self.assertEqual(record["outcome"], "passed")
+        self.assertEqual(record["selected"], [case.name for case in smoke.CASES if case.required])
+        self.assertNotIn("interrupted-publication", record["selected"], "a blocked case is never reported as a pass")
+        self.assertTrue(all(case["status"] == "passed" and case["assertions"] > 0 for case in record["cases"]))
+        self.assertGreaterEqual(record["assertions"], 29)
+        self.assertTrue(backend.torn_down)
+        self.assertIn("worker-candidate.json", record["release"])
+        self.assertIn("git-candidate.json", record["release"])
+        self.assertIn("--require-all", record["reproduce"])
+        handoff = record["cases"][0]
+        self.assertEqual([e["event"] for e in handoff["timeline"]],
+                         ["running", "checkpoint", "handed_off", "resumed", "dependent_picked_up"])
+        self.assertIn("graceful_stop_ms", handoff["measurements"])
+        self.assertIn("worker-one_store_bytes", handoff["measurements"])
+        self.assertIn("checkpoint_ms", handoff["measurements"])
+        self.assertEqual([t["outcome"] for t in handoff["teardown"]], ["done", "done"])
+
+    def test_case_faults_fail_the_run(self):
+        for fault, case in [("lost_edit", "checkpoint-handoff"), ("successor_from_base", "checkpoint-handoff"),
+                            ("duplicate_settlement", "interrupted-publication"),
+                            ("duplicate_settlement", "checkpoint-handoff"),
+                            ("dependent_from_base", "checkpoint-handoff"),
+                            ("shared_store", "checkpoint-handoff"), ("shared_identity", "checkpoint-handoff"),
+                            ("wrong_handoff_reason", "checkpoint-handoff"),
+                            ("wrong_retained_checkpoint", "checkpoint-handoff"),
+                            ("predecessor_settlement", "checkpoint-handoff"),
+                            ("duplicate_attempt", "checkpoint-handoff"),
+                            ("successor_from_base", "failed-handoff"),
+                            ("duplicate_attempt", "failed-handoff"),
+                            ("grant_accepted", "wrong-grant"), ("grant_accepted", "revoked-grant"),
+                            ("refusal_without_diagnostic", "wrong-grant"),
+                            ("hold_without_diagnostic", "failed-handoff"),
+                            ("duplicate_attempt_on_hold", "failed-handoff")]:
+            with self.subTest(fault=fault, case=case), tempfile.TemporaryDirectory() as directory:
+                status, record, backend, _ = run(directory, ["--case", case], faults=[fault])
+                self.assertEqual(status, 1)
+                self.assertEqual(record["outcome"], "failed")
+                self.assertEqual(record["cases"][0]["status"], "failed")
+                self.assertIn("diagnostics", record["cases"][0])
+                self.assertTrue(backend.torn_down, "teardown runs on error")
+
+    def test_failed_case_does_not_stop_later_cases_or_teardown(self):
+        status, record, backend, _ = run(self.directory, ["--case", "checkpoint-handoff", "--case", "wrong-grant"],
+                                         faults=["lost_edit"])
+        self.assertEqual(status, 1)
+        self.assertEqual([c["status"] for c in record["cases"]], ["failed", "passed"])
+        self.assertEqual(record["error"], "failed cases: checkpoint-handoff")
+        self.assertTrue(backend.torn_down)
+        self.assertTrue(all(t["outcome"] == "done" for t in record["cases"][0]["teardown"]))
+
+    def test_skipped_required_cases_fail_in_ci_mode(self):
+        status, record, backend, output = run(self.directory, ["--require-all", "--case", "checkpoint-handoff"])
+        self.assertEqual(status, 1)
+        self.assertIn("required cases skipped: wrong-grant, revoked-grant, failed-handoff", record["error"])
+        self.assertFalse(backend.setup_done, "no resource is created")
+        self.assertIn("handoff: failed", output)
+
+    def test_unknown_and_empty_selection_fail(self):
+        status, record, backend, _ = run(self.directory, ["--case", "no-such-case"])
+        self.assertEqual((status, record["error"]), (1, "unknown cases: no-such-case"))
+        self.assertFalse(backend.setup_done)
+        with tempfile.TemporaryDirectory() as directory:
+            status, record, backend, _ = run(directory, [], cases=[])
+            self.assertEqual((status, record["error"]), (1, "empty test selection"))
+            self.assertFalse(backend.setup_done)
+
+    def test_missing_fixture_fails_before_setup(self):
+        fixtures = {**smoke.common_fixtures(), "plain-parent": hs.Fixture("plain-parent", lambda: "remote unavailable")}
+        status, record, backend, _ = run(self.directory, ["--case", "wrong-grant"], fixtures=fixtures)
+        self.assertEqual(status, 1)
+        self.assertIn("missing fixtures: wrong-grant: plain-parent (remote unavailable)", record["error"])
+        self.assertFalse(backend.setup_done)
+        fixtures = {"git": fixtures["git"]}
+        with tempfile.TemporaryDirectory() as directory:
+            status, record, _, _ = run(directory, ["--case", "wrong-grant"], fixtures=fixtures)
+            self.assertIn("plain-parent (no such fixture is registered)", record["error"])
+
+    def test_case_without_assertions_fails(self):
+        cases = [hs.Case("empty", lambda ctx: ctx.event("nothing"))]
+        status, record, _, _ = run(self.directory, [], cases=cases, fixtures={})
+        self.assertEqual(status, 1)
+        self.assertEqual(record["cases"][0]["error"], "empty: made no assertions")
+        self.assertEqual(record["assertions"], 0)
+
+    def test_teardown_failure_fails_a_passing_run_and_is_recorded(self):
+        status, record, _, _ = run(self.directory, ["--case", "wrong-grant"], faults=["teardown_fails"])
+        self.assertEqual(status, 1)
+        self.assertEqual(record["outcome"], "failed")
+        self.assertEqual(record["error"], "teardown failed")
+        self.assertEqual(record["teardown"][0]["outcome"], "failed")
+
+    def test_case_teardown_runs_in_reverse_order_even_when_one_fails(self):
+        order = []
+
+        def body(ctx):
+            ctx.defer("first", lambda: order.append("first"))
+            ctx.defer("broken", lambda: (_ for _ in ()).throw(OSError("busy")))
+            ctx.defer("last", lambda: order.append("last"))
+            ctx.check(True, "ran")
+        status, record, _, _ = run(self.directory, [], cases=[hs.Case("order", body)], fixtures={})
+        self.assertEqual(status, 1)
+        self.assertEqual(order, ["last", "first"])
+        self.assertEqual([t["outcome"] for t in record["cases"][0]["teardown"]], ["done", "failed", "done"])
+
+    def test_backend_setup_error_still_tears_down_and_records(self):
+        class Broken(RecordedBackend):
+            def setup(self, defer):
+                defer(("partial", self.teardown))
+                raise OSError("network create failed")
+        status, record, backend, _ = run(self.directory, ["--case", "wrong-grant"], backend_class=Broken)
+        self.assertEqual(status, 1)
+        self.assertEqual(record["error"], "network create failed")
+        self.assertTrue(backend.torn_down)
+        self.assertIn("traceback", record)
+
+    def test_evidence_is_sanitized(self):
+        token = "aq" + "n_" + "Z" * 24
+
+        def body(ctx):
+            ctx.event("seen", authorization="Bearer " + token, note="credential " + token)
+            ctx.check(True, "ran")
+        status, record, _, _ = run(self.directory, [], cases=[hs.Case("secret", body)], fixtures={})
+        self.assertEqual(status, 0)
+        text = json.dumps(record)
+        self.assertNotIn(token, text)
+        self.assertEqual(record["cases"][0]["timeline"][0]["authorization"], hs.REDACTED)
+        login = "aq-handoff-disposable-" + "0f" * 24
+        self.assertEqual(hs.sanitize(f"server read {login} once"), f"server read {hs.REDACTED} once")
+
+    def test_failed_ci_run_states_its_cause_in_public_annotations(self):
+        saved = os.environ.get("GITHUB_ACTIONS")
+        os.environ["GITHUB_ACTIONS"] = "true"
+        try:
+            status, record, _, output = run(self.directory, ["--case", "checkpoint-handoff"], faults=["lost_edit"])
+            with tempfile.TemporaryDirectory() as directory:
+                passed, _, _, quiet = run(directory, ["--case", "wrong-grant"])
+        finally:
+            os.environ.pop("GITHUB_ACTIONS") if saved is None else os.environ.update(GITHUB_ACTIONS=saved)
+        self.assertEqual((status, passed), (1, 0))
+        self.assertNotIn("::error", quiet, "a passing run adds no annotation")
+        lines = [line for line in output.splitlines() if line.startswith("::error ")]
+        self.assertTrue(lines[0].startswith("::error title=checkpoint-handoff failed::"), lines)
+        self.assertIn(record["cases"][0]["error"].replace("\n", "%0A"), lines[0])
+        self.assertIn("events: running, checkpoint, handed_off", lines[0])
+        record = {"outcome": "failed", "cases": [{
+            "id": "checkpoint-handoff", "status": "failed", "error": "timed out: 100% stuck\nnext",
+            "timeline": [], "diagnostics": {
+                "nodes": {"worker-one": {"running": True, "log_tail": "x" * 9000 + "\nend"}},
+                "server_log_tail": "server, line: 1", "handoffs": [{"reason": "service_stop"}]}}],
+            "backend_identities": {"commands": [{"label": "sql", "exit_code": 2}]}}
+        lines = smoke.failure_annotations(record)
+        self.assertEqual(len(lines), 4)
+        self.assertIn("timed out: 100%25 stuck%0Anext", lines[0])
+        self.assertIn("failed commands: sql exited 2", lines[0])
+        self.assertTrue(lines[1].startswith("::error title=checkpoint-handoff%3A node worker-one (running=True)::..."))
+        self.assertLess(len(lines[1]), smoke.ANNOTATION_BYTES + 200)
+        self.assertTrue(all("\n" not in line for line in lines))
+        self.assertEqual(smoke.failure_annotations({"outcome": "failed", "cases": [], "error": "setup failed"}),
+                         ["::error title=handoff run failed::setup failed%0A"])
+
+    def test_list_and_image_backend_preflight(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(smoke.main(["handoff-smoke", "--list"]), 0)
+        self.assertEqual(out.getvalue().splitlines(),
+                         [case.name + ("" if case.required else " (optional)") for case in smoke.CASES])
+        evidence = Path(self.directory) / "image"
+        saved = os.environ.pop("AQ_SANDBOX_SOCKET", None)
+        try:
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                status = smoke.main(["handoff-smoke", "--require-all", "--evidence-dir", str(evidence)])
+        finally:
+            if saved is not None:
+                os.environ["AQ_SANDBOX_SOCKET"] = saved
+        record = json.loads((evidence / "evidence.json").read_text())
+        self.assertEqual(status, 1)
+        self.assertEqual(record["backend"], "images")
+        self.assertIn("sandbox-socket (AQ_SANDBOX_SOCKET is unset", record["error"])
+        self.assertEqual(record["cases"], [])
+        self.assertFalse((evidence / "logs").exists(), "preflight creates nothing")
+
+
+class ImageBackendTest(unittest.TestCase):
+    """The image backend's pure parts; the stack itself runs only in CI."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def test_copied_programs_must_match_the_runtime_identity(self):
+        rows = []
+        for name, relative_path in stack.COPIED_PROGRAMS.items():
+            program = self.root / relative_path
+            program.parent.mkdir(parents=True, exist_ok=True)
+            program.write_bytes(name.encode())
+            rows.append({"name": name, "sha256": hs.sha256(name.encode())})
+        identity = {"programs": rows}
+        self.assertEqual(set(stack.verify_programs(identity, self.root)), set(stack.COPIED_PROGRAMS))
+        (self.root / stack.COPIED_PROGRAMS["git-lfs"]).write_bytes(b"altered")
+        with self.assertRaisesRegex(hs.ScenarioError, "git-lfs copied from the runtime differs"):
+            stack.verify_programs(identity, self.root)
+        (self.root / stack.COPIED_PROGRAMS["git-lfs"]).write_bytes(b"git-lfs")
+        (self.root / "aq-worker").write_bytes(b"altered")
+        with self.assertRaisesRegex(hs.ScenarioError, "aq-worker copied from the runtime differs"):
+            stack.verify_programs(identity, self.root)
+        (self.root / "aq-worker").write_bytes(b"aq-worker")
+        with self.assertRaisesRegex(hs.ScenarioError, "records no tmux"):
+            stack.verify_programs({"programs": [r for r in rows if r["name"] != "tmux"]}, self.root)
+
+    def test_upstream_base_script_replaces_main(self):
+        remote = self.root / "remotes/handoff.git"
+        saved = stack.UPSTREAM
+        stack.UPSTREAM = str(remote)
+        try:
+            def apply(files, create=False):
+                out = subprocess.run(["sh", "-s"], input=stack.base_script(files, "base", create=create), text=True,
+                                     capture_output=True, cwd=self.root, env={**os.environ, **hs.GIT_ENV})
+                self.assertEqual(out.returncode, 0, out.stderr)
+                return out.stdout.strip().splitlines()[-1]
+            first = apply(hs.BASES["plain"], create=True)
+            tree = hs.git(self.root, "--git-dir", str(remote), "ls-tree", "-r", "--name-only", "main")
+            self.assertEqual(tree.split(), sorted(hs.BASES["plain"]))
+            second = apply(hs.BASES["settled"])
+            self.assertEqual(hs.git(self.root, "--git-dir", str(remote), "rev-parse", "main^"), first)
+            self.assertEqual(hs.git(self.root, "--git-dir", str(remote), "rev-parse", "main"), second)
+            self.assertEqual(hs.git(self.root, "--git-dir", str(remote), "show", "main:notes/checkpoint.txt") + "\n",
+                             hs.PLAIN_EDIT["notes/checkpoint.txt"])
+            apply(hs.BASES["plain"])
+            tree = hs.git(self.root, "--git-dir", str(remote), "ls-tree", "-r", "--name-only", "main")
+            self.assertEqual(tree.split(), sorted(hs.BASES["plain"]), "a later base drops earlier files")
+            self.assertFalse(Path(str(remote) + ".work").exists())
+        finally:
+            stack.UPSTREAM = saved
+
+    def test_export_base_and_node_document(self):
+        self.assertEqual(stack.export_base(json.dumps({"base": {"algorithm": "sha1", "hex": "a" * 40}})), "a" * 40)
+        self.assertIsNone(stack.export_base("{}"))
+        document = stack.node_document("/run/user/1/aq-sandbox/podman.sock", "t:candidate", "sha256:" + "b" * 64)
+        self.assertEqual(document["docker_local"]["templates"], [{"image": "t:candidate", "digest": "sha256:" + "b" * 64}])
+        self.assertTrue(document["docker_local"]["shared_root_fs"])
+        # aq-worker accepts only a digest-pinned template and resolves it through RepoDigests.
+        pinned = "localhost/t@sha256:" + "c" * 64
+        self.assertEqual(stack.pinned_template(["t:candidate", pinned]), (pinned, "sha256:" + "c" * 64))
+        for digests in (None, [], ["t:candidate"], ["t@sha256:short"]):
+            with self.assertRaisesRegex(hs.ScenarioError, "no digest-pinned reference"):
+                stack.pinned_template(digests)
+
+    def test_stack_builds_the_graph_the_server_contract_names(self):
+        manifest = json.loads((ROOT / stack.GRAPH_MANIFEST).read_text())
+        source, revision = stack.graph_source((ROOT / "compose.dev.yaml").read_text(), manifest)
+        self.assertRegex(source, r"^https://github\.com/.+/aq-graph\.git$")
+        self.assertEqual(revision, manifest["source_revision"])
+        with self.assertRaisesRegex(hs.ScenarioError, "no single aq-graph source"):
+            stack.graph_source("services: {}\n", manifest)
+        with self.assertRaisesRegex(hs.ScenarioError, "no single aq-graph source"):
+            stack.graph_source((ROOT / "compose.dev.yaml").read_text(), {**manifest, "source_revision": "main"})
+
+    def test_fixture_documents_apply_to_the_servers_default_documents(self):
+        # The driver copies the server's shipped documents; a changed default must fail here, not in CI.
+        folders = {"execution-profiles": "execution", "roles": "roles", "intelligence-profiles": "intelligence"}
+        for kind, source, (target, edits) in stack.FIXTURE_DOCUMENTS:
+            text = (ROOT / "crates/aq-profiles/defaults" / folders[kind] / f"{source}.md").read_text()
+            for old, new in edits:
+                self.assertIn(old, text, f"{kind}/{source}")
+                text = text.replace(old, new)
+            self.assertIn(f"id: {target}\n", text)
+            self.assertNotIn("claude |", text.split("## Candidates")[-1] if kind == "intelligence-profiles" else "")
+        self.assertEqual(stack.FIXTURE_ENVIRONMENT["AQ_STACK_HARNESS"], "fixture")
+
+    def test_result_media_root_exists_before_the_server_restarts(self):
+        # profiled.py configure writes [result_media]; the server opens that root at startup
+        # and never creates it, so the driver makes it first (the 2026-12-20 CI failure).
+        generated = (ROOT / "scripts/profiled.py").read_text()
+        self.assertIn('toml += \'root = "/var/lib/aq/result-media"\\n\'', generated)
+        section = self.root / "intelligence.toml"
+        section.write_text('[intelligence]\nrevision = 1\n[result_media]\nroot = "/var/lib/aq/result-media"\n')
+        self.assertEqual(stack.media_root(section), "/var/lib/aq/result-media")
+        for root in ("", "/tmp/media", "/var/lib/aq/../media"):
+            section.write_text(f'[result_media]\nroot = "{root}"\n')
+            with self.assertRaisesRegex(hs.ScenarioError, "not on the server's /var/lib/aq volume"):
+                stack.media_root(section)
+        target = self.root / "var lib/aq/result-media"
+        for existing in (False, True):
+            if existing:
+                target.chmod(0o755)
+            done = subprocess.run(["sh", "-eu"], input=stack.media_root_script(str(target)), text=True,
+                                  capture_output=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o700)
+        configure = inspect.getsource(stack.ImageBackend.configure_execution)
+        self.assertLess(configure.index('label="result-media-root"'), configure.index('label="server-with-execution"'))
+
+    def test_template_state_dir_exists_before_the_nodes_register(self):
+        # Each node registration validates the enrolled native template: its state_dir must be an
+        # existing private 0700 directory. Only node-run.py made it, so in CI (runs 50662773108
+        # and 50672101443) neither service node registered and the task was never offered.
+        generated = (ROOT / "scripts/profiled.py").read_text()
+        self.assertIn('state_dir = NODE / "state"', generated)
+        base = (self.root / "stack").resolve()
+        native = self.root / "native.json"
+        state = base / "node/state"
+        native.write_text(json.dumps({"schema_version": 1, "state_dir": str(state)}))
+        for existing in (False, True):
+            if existing:
+                state.chmod(0o755)
+            self.assertEqual(stack.template_state_dir(native, base), state)
+            self.assertTrue(state.is_dir())
+            self.assertEqual(state.stat().st_mode & 0o7777, 0o700)
+            self.assertEqual(state.stat().st_uid, os.geteuid())
+        for outside in ("relative/state", str(self.root / "elsewhere"), str(base / "node/../../escape")):
+            native.write_text(json.dumps({"state_dir": outside}))
+            with self.assertRaisesRegex(hs.ScenarioError, "is not inside the stack"):
+                stack.template_state_dir(native, base)
+        (self.root / "real").mkdir()
+        (base / "link").symlink_to(self.root / "real")
+        native.write_text(json.dumps({"state_dir": str(base / "link/state")}))
+        with self.assertRaisesRegex(hs.ScenarioError, "not a canonical path"):
+            stack.template_state_dir(native, base)
+        configure = inspect.getsource(stack.ImageBackend.configure_execution)
+        self.assertLess(configure.index('self.profiled("configure")'), configure.index("template_state_dir("))
+        self.assertLess(configure.index("template_state_dir("), configure.index('self.profiled("apply")'))
+
+    def generated_native(self):
+        """native.json and inventory.json as profiled.py configure writes them (fixture inputs)."""
+        spec = importlib.util.spec_from_file_location("profiled_for_test", ROOT / "scripts/profiled.py")
+        profiled = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(profiled)
+        profiled.NODE = self.root / "node"
+
+        def artifact(name):
+            return {"id": name, "version": "1", "digest": profiled.sha(name)}
+        program = {"path": "/x", "artifact": artifact("program")}
+        node = SimpleNamespace(host=program, tmux=program, scope="fixture scope", template={"digest": "sha256:" + "c" * 64},
+                               worker={"docker_local": {"socket": "/run/s.sock", "templates": []}})
+        definition = SimpleNamespace(
+            runtime=artifact("aq.runtime"), qualification=artifact("aq.runtime-qualification"),
+            renderer=artifact("renderer"), adapter=artifact("adapter"), environment=artifact("environment"),
+            harness=artifact("harness"), composite={"schema_version": 1})
+        refresh = profiled.define_refresh(profiled.Builder(), node, definition)
+        files = profiled.node_config_files(node, definition, refresh, "d" * 64)
+        for name, text in files.items():
+            profiled.private_write(profiled.NODE / "config" / name, text)
+        return profiled.NODE / "config/native.json"
+
+    def test_presence_qualification_is_one_the_worker_accepts(self):
+        # The pinned aq-worker loads this qualification before each slot registers. profiled.py
+        # named it without the namespace suffix, so both slots faulted ("presence qualification
+        # identity"), never registered, and the server refused their telemetry with 403 (run 50694307060).
+        native = self.generated_native()
+        identifier = stack.presence_qualification(native)
+        self.assertTrue(identifier.startswith("aq.scoped-material-presence-qualification/"))
+        self.assertGreater(len(identifier), len(stack.PRESENCE_PREFIX))
+        if "AQ_STACK_INVENTORY_ID" not in os.environ:
+            spec = importlib.util.spec_from_file_location("repin_for_test", ROOT / "scripts/repin-template.py")
+            repin = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(repin)
+            self.assertEqual(repin.INVENTORY, identifier, "repin-template.py selects the generated qualification")
+        document = json.loads(native.read_text())
+
+        def broken(change, message):
+            changed = json.loads(json.dumps(document))
+            change(changed)
+            native.write_text(json.dumps(changed))
+            with self.assertRaisesRegex(hs.ScenarioError, message):
+                stack.presence_qualification(native)
+            native.write_text(json.dumps(document))
+        for bare in ("aq.scoped-material-presence-qualification", stack.PRESENCE_PREFIX):
+            broken(lambda d, bare=bare: d["inventory_reference"].update(id=bare), "namespace")
+        broken(lambda d: d["inventory_reference"].update(digest="0" * 64), "differs from its pin")
+        broken(lambda d: d.update(inventory_evidence=d["inventory_adapter"]), "another adapter or evidence")
+        broken(lambda d: d["runtime"].update(runtime=d["inventory_adapter"]), "another runtime")
+        broken(lambda d: d.update(inventory_ttl_ms=60000), "age or TTL")
+        configure = inspect.getsource(stack.ImageBackend.configure_execution)
+        self.assertLess(configure.index('self.profiled("configure")'), configure.index("presence_qualification("))
+        self.assertLess(configure.index("presence_qualification("), configure.index('self.profiled("apply")'))
+
+    def test_pickup_timeout_names_the_node_registration(self):
+        backend = stack.ImageBackend()
+        backend.wait = lambda title, check, seconds: check()
+        backend.attempt_rows = lambda task: []
+        node = {"name": "worker-one", "node_id": "worker-one-id"}
+        backend.admission = lambda task: (200, {"state": "excluded"})
+        inventory = [{"boot_id": "b", "sequence": 1, "expires_at_ms": 2}]
+        for rows, shown in (([False], "false"), ([], "null")):
+            backend.rows = lambda query, *params, label="sql", rows=rows: (
+                rows if label == "node-registered" else inventory if label == "node-inventory" else [])
+            with self.assertRaisesRegex(hs.ScenarioError, f"worker-one registered: {shown}; "
+                                        r'inventory: \[\{"boot_id": "b".*admission: \[200, \{"state": "excluded"\}\]$'):
+                backend.wait_running("task", node)
+
+    def test_pickup_uses_durable_grant_for_a_fast_attempt(self):
+        backend = stack.ImageBackend()
+        node = {"name": "worker-two", "node_id": "worker-two-id"}
+        source = json.dumps({"base": {"hex": "a" * 40}})
+        offered = {"attempt_id": "offer-only", "node": node["node_id"], "started": False, "base": source}
+        started = {**offered, "attempt_id": "executed", "started": True, "holds_task": False}
+        backend.attempt_rows = lambda task: [offered, started]
+        backend.wait = lambda title, check, seconds: check()
+        self.assertEqual(backend.wait_running("task", node)["attempt_id"], "executed")
+
+    def test_stop_waits_out_the_grace_enrollment_writes(self):
+        # aq-worker service enroll always writes shutdown_grace_ms (120000); the driver once
+        # meant to lower it only when absent, so it waited 120 s for a 120 s grace.
+        enrolled = ('schema_version = 1\nprofile = "aq-worker-one"\nshutdown_grace_ms = 120000\n'
+                    '[aq_git]\nbinary = "/x/aq-git"\n')
+        self.assertEqual(stack.service_grace_ms(enrolled), 120000)
+        self.assertEqual(stack.service_grace_ms('profile = "p"\n'), stack.DEFAULT_GRACE_MS)
+        with self.assertRaisesRegex(hs.ScenarioError, "no usable shutdown_grace_ms"):
+            stack.service_grace_ms("shutdown_grace_ms = 0\n")
+        self.assertGreater(stack.stop_wait_s(120000), 120 + stack.STOP_MARGIN_S)
+        self.assertNotIn("write_text", inspect.getsource(stack.ImageBackend.worker),
+                         "the driver leaves the enrolled service.toml as written")
+
+    def test_timed_out_waits_name_the_missing_evidence(self):
+        backend = stack.ImageBackend()
+        backend.wait = lambda title, check, seconds: check()
+        node = {"name": "worker-one", "node_id": "worker-one-id"}
+        backend.attempt_rows = lambda task: [{"attempt_id": "a1", "node": "other", "started": False, "base": None}]
+        backend.admission = lambda task: None
+        backend.rows = lambda query, *params, label="sql": [{"code": "no_capacity"}] if label == "task-refusals" else []
+        with self.assertRaisesRegex(hs.ScenarioError, r'"attempt_id": "a1".*"exported": false.*no_capacity'):
+            backend.wait_running("task", node)
+        state = {"handoff": None, "result_head": "r1", "transfers": []}
+        backend.stop = lambda worker: None
+        backend.machine_action = lambda worker, kind: None
+        backend.rows = lambda query, *params, label="sql": [state] if label == "handoff-state" else []
+        with self.assertRaisesRegex(hs.ScenarioError, r'handoff evidence so far: .*"handoff": null.*"result_head": "r1"'):
+            backend.graceful_stop(node, {"attempt_id": "a1"})
+        backend.sandbox_observation = lambda: {"phase": "first"}
+        with self.assertRaisesRegex(hs.ScenarioError, r'fixture observation so far: \{"phase": "first"\}'):
+            backend.checkpoint({"attempt_id": "a1"}, hs.PLAIN_EDIT)
+
+    def test_fixture_agent_makes_the_edit_the_cases_expect(self):
+        spec = importlib.util.spec_from_file_location("handoff_fixture_agent", ROOT / "scripts/handoff-fixture-agent.py")
+        agent = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(agent)
+        self.assertEqual(agent.EDIT, hs.PLAIN_EDIT)
+        self.assertEqual(agent.digest(agent.EDIT), hs.tree_digest(hs.PLAIN_EDIT))
+        self.assertEqual(agent.VERSION, stack.TEMPLATE_VERSION)
+        self.assertTrue(set(hs.PLAIN_EDIT) <= set(hs.BASES["settled"]))
+        self.assertFalse(set(hs.PLAIN_EDIT) - {"value.txt"} & set(hs.BASES["plain"]))
+
+    def test_template_and_ci_wiring(self):
+        dockerfile = (ROOT / "Dockerfile.worker").read_text()
+        stage = dockerfile.split("FROM checkpoint-template AS handoff-template\n", 1)[1]
+        self.assertIn("COPY --chmod=755 scripts/handoff-fixture-agent.py /opt/aq/bin/claude", stage)
+        self.assertIn(stack.TEMPLATE_VERSION, stage)
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        job = workflow.split("\n  checkpoint-handoff:\n", 1)[1].split("\n\n  ", 1)[0]
+        self.assertIn("scripts/ci-sandbox-socket", job)
+        self.assertIn("run: scripts/handoff-smoke --case checkpoint-handoff", job)
+        self.assertIn("checkpoint-handoff", workflow.split("\n  tests:\n", 1)[1].split("\n\n  ", 1)[0])
+        self.assertIn("name: two-worker recovery", job)
+
+
+class RepositoryFixtureTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def test_plain_parent_is_reproducible(self):
+        one, two = hs.plain_parent(self.root / "a"), hs.plain_parent(self.root / "b")
+        self.assertEqual(one.commits["base"], two.commits["base"])
+        self.assertEqual(hs.git(one.checkout, "ls-remote", str(one.remote), "refs/heads/main").split()[0],
+                         one.commits["base"])
+
+    def test_lfs_fixture_pointer_and_history(self):
+        repo = hs.lfs_fixture(self.root)
+        data = bytes(range(256)) * 4096
+        pointer = hs.git(repo.checkout, "show", f"{repo.commits['revision-1']}:{hs.LFS_PATH}")
+        import hashlib
+        digest = hashlib.sha256(data).hexdigest()
+        self.assertEqual(pointer, f"version https://git-lfs.github.com/spec/v1\noid sha256:{digest}\nsize {len(data)}")
+        self.assertEqual(len(data), 1048576)
+        self.assertEqual(repo.facts["objects"]["revision-1"], {"sha256": digest, "size": 1048576})
+        self.assertEqual(repo.facts["objects"]["revision-2"]["size"], 1048576 + len(b"revision 2"))
+        stored = repo.checkout / ".git/lfs/objects" / digest[:2] / digest[2:4] / digest
+        self.assertEqual(stored.read_bytes(), data)
+        self.assertEqual(hs.git(repo.checkout, "show", f"{repo.commits['revert']}:{hs.LFS_PATH}"), pointer)
+        self.assertEqual(hs.git(repo.checkout, "show", "HEAD:design/.gitattributes"),
+                         "*.bin filter=lfs diff=lfs merge=lfs -text")
+        self.assertEqual(repo.facts["blob_oid"], hs.git(repo.checkout, "hash-object", "--stdin",
+                                                        input=(pointer + "\n").encode()))
+
+    def test_submodule_fixture_pins_child_a_after_child_advances(self):
+        repo = hs.submodule_fixture(self.root)
+        tree = hs.git(repo.checkout, "ls-tree", repo.commits["parent"], hs.SUBMODULE_PATH)
+        self.assertEqual(tree, f"160000 commit {repo.commits['child-a']}\t{hs.SUBMODULE_PATH}")
+        child_main = hs.git(repo.checkout, "ls-remote", str(repo.facts["child_remote"]), "refs/heads/main").split()[0]
+        self.assertEqual(child_main, repo.commits["child-b"])
+        self.assertNotEqual(repo.commits["child-a"], repo.commits["child-b"])
+        modules = hs.git(repo.checkout, "show", f"{repo.commits['parent']}:.gitmodules")
+        self.assertIn(f"path = {hs.SUBMODULE_PATH}", modules)
+
+    def test_grant_mutations(self):
+        grant = {"binding": {"attempt_id": str(uuid.uuid4())}, "checkout_head": "a" * 40, "expires_at_ms": 9_000}
+        wrong = hs.wrong_grant(grant)
+        self.assertNotEqual(wrong["binding"]["attempt_id"], grant["binding"]["attempt_id"])
+        self.assertEqual(wrong["checkout_head"], "0" * 40)
+        self.assertEqual(grant["checkout_head"], "a" * 40, "the original is unchanged")
+        revoked = hs.revoked_grant(grant, 5_000)
+        self.assertEqual((revoked["expires_at_ms"], revoked["revoked"]), (5_000, True))
+
+
+if __name__ == "__main__":
+    unittest.main()
