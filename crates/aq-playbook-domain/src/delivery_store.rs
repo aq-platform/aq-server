@@ -1314,7 +1314,7 @@ pub async fn held_pr_evidence(db: &mut PgConnection, result: Uuid) -> Result<Opt
             " AQ verified that this held result qualifies for repair through task.retry.",
         );
         if status == "conflict" {
-            evidence.push_str(" A replacement can integrate current main if the retained task ref and repository binding still match.");
+            evidence.push_str(" task.retry releases a replacement from the retained task branch head to integrate current main if the retained task ref and repository binding still match; it does not rerun delivery.");
         }
     }
     Ok(Some(evidence))

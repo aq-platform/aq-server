@@ -205,6 +205,53 @@ async fn graph_conflict_reconciles_and_the_original_owner_retry_can_replace_it()
     );
 }
 
+#[tokio::test]
+async fn owner_retry_of_conflict_and_exhausted_lineage_releases_retained_source() {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let h = RetryHistory::new().await;
+    let project = h.env.f.selection.lineage.project_id;
+    super::super::replacement::seed_native_offer_clock(&h.pool, h.attempt).await;
+    h.seed_pinned_export(project).await;
+    sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'held','policy',$3)")
+        .bind(h.result).bind(h.task).bind(NOW as i64).execute(&h.pool).await.unwrap();
+    sqlx::query("INSERT INTO task_holds(comment_id,task_id,attempts,project_id,reason,attempt_id,comment_body,held_at) VALUES($1,$2,1,$3,'lineage_retry_budget_exhausted',$4,'held for owner',now())")
+        .bind(Uuid::new_v4()).bind(h.task).bind(project).bind(h.attempt).execute(&h.pool).await.unwrap();
+    h.record("pull_request.await_checks", "conflict", h.result)
+        .await;
+    assert!(h.env.holds_task().await);
+    let operation = Uuid::new_v4();
+    let version = h.env.expected_version.to_string();
+    let action = json!({"operation_id":operation,"kind":"task.retry","reason":"Repair the retained branch conflict",
+        "subject":{"type":"task","id":h.task,"revision":version},"expected_versions":{"task":version},
+        "payload":{"operation_id":operation,"project_id":project,"expected_version":version}});
+    let response = aq_server::build_admin_router(h.env.f.state.clone())
+        .oneshot(
+            axum::http::Request::post("/api/v1/actions")
+                .header("x-aq-dev-email", "owner@localhost")
+                .header("x-aq-request", "1")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(action.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
+    assert!(body.to_string().contains("replacement_release"), "{body}");
+    assert!(!body.to_string().contains("delivery_rerun"), "{body}");
+    assert!(!h.env.holds_task().await);
+    let retained: String = sqlx::query_scalar(
+        "SELECT state#>>'{retention,kind}' FROM profiled_authority_hot WHERE attempt_id=$1",
+    )
+    .bind(h.attempt)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(retained, "retained");
+}
+
 struct RetryHistory {
     env: AutoEnv,
     pool: sqlx::PgPool,
