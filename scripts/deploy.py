@@ -3,6 +3,7 @@
 
   deploy.py [--config FILE] apply [--image REF] [--retry-failed]
   deploy.py [--config FILE] status
+  deploy.py [--config FILE] restart
   deploy.py [--config FILE] rollback [--restore-backup]
   deploy.py [--config FILE] ack
 
@@ -679,6 +680,12 @@ class Deployer:
         state["current"], state["previous"] = previous, None
         self.save(state)
 
+    def restart(self):
+        state = self.load()
+        if state["in_flight"] or state["needs_operator"]:
+            raise Deferred("a server deployment still needs to settle before restarting")
+        self.host.compose("restart", SERVICE)
+
     def ack(self):
         state = self.load()
         state["needs_operator"] = None
@@ -698,6 +705,7 @@ def main(argv=None):
     apply.add_argument("--host-request", action="store_true", help="deploy the exact published AQ_HOST_COMMIT")
     apply.add_argument("--retry-failed", action="store_true")
     sub.add_parser("status")
+    sub.add_parser("restart")
     rollback = sub.add_parser("rollback")
     rollback.add_argument("--restore-backup", action="store_true")
     sub.add_parser("ack")
@@ -727,6 +735,8 @@ def main(argv=None):
                 deployer.apply(image, args.retry_failed, revision)
             elif args.command == "status":
                 print(json.dumps(deployer.status(), indent=2))
+            elif args.command == "restart":
+                deployer.restart()
             elif args.command == "rollback":
                 deployer.rollback(args.restore_backup)
             else:

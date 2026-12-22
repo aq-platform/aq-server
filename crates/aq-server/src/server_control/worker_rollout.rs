@@ -5,7 +5,7 @@ use super::*;
 use aq_host_control::{Outcome, protocol::WorkerTarget};
 use axum::extract::Path;
 use serde::Serialize;
-use sqlx::{FromRow, Postgres, Transaction, types::Json as DbJson};
+use sqlx::{Postgres, Transaction, types::Json as DbJson};
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
@@ -52,7 +52,7 @@ struct Proof {
     recorded_at_ms: i64,
 }
 
-#[derive(FromRow, Serialize)]
+#[derive(Deserialize, Serialize)]
 struct Rollout {
     operation_id: Uuid,
     revision: String,
@@ -75,13 +75,15 @@ async fn show(
     RequireOwner(_): RequireOwner,
     Path(operation): Path<Uuid>,
 ) -> Result<Json<Rollout>, AppError> {
-    sqlx::query_as("SELECT * FROM worker_rollouts WHERE operation_id=$1")
-        .bind(operation)
-        .fetch_optional(&state.store.pool)
-        .await
-        .map_err(internal)?
-        .map(Json)
-        .ok_or_else(|| AppError::NotFound("worker rollout not found".into()))
+    sqlx::query_scalar::<_, DbJson<Rollout>>(
+        "SELECT to_jsonb(worker_rollouts) FROM worker_rollouts WHERE operation_id=$1",
+    )
+    .bind(operation)
+    .fetch_optional(&state.store.pool)
+    .await
+    .map_err(internal)?
+    .map(|rollout| Json(rollout.0))
+    .ok_or_else(|| AppError::NotFound("worker rollout not found".into()))
 }
 
 fn internal(error: sqlx::Error) -> AppError {
@@ -115,13 +117,14 @@ async fn start(
         .execute(&mut *tx)
         .await
         .map_err(internal)?;
-    let previous: Option<Rollout> =
-        sqlx::query_as("SELECT * FROM worker_rollouts WHERE operation_id=$1")
-            .bind(body.operation_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(internal)?;
-    if let Some(previous) = previous {
+    let previous: Option<DbJson<Rollout>> = sqlx::query_scalar(
+        "SELECT to_jsonb(worker_rollouts) FROM worker_rollouts WHERE operation_id=$1",
+    )
+    .bind(body.operation_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(internal)?;
+    if let Some(DbJson(previous)) = previous {
         if previous.revision == body.revision
             && previous.canary_node_id == body.canary_node_id
             && previous.requested_by == user.id
@@ -196,9 +199,9 @@ async fn start(
             });
         }
     }
-    let rollout = sqlx::query_as(
+    let DbJson(rollout) = sqlx::query_scalar::<_, DbJson<Rollout>>(
         "INSERT INTO worker_rollouts (operation_id,revision,canary_node_id,reason,requested_by,requested_via,requested_at_ms,step_timeout_ms,state,targets) \
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'canary',$9) RETURNING *",
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'canary',$9) RETURNING to_jsonb(worker_rollouts)",
     ).bind(body.operation_id).bind(&body.revision).bind(body.canary_node_id).bind(reason)
         .bind(user.id).bind(via(&parts)).bind((state.clock)().timestamp_millis())
         .bind(settings.server_control_timeout_ms as i64).bind(DbJson(targets))
@@ -214,8 +217,8 @@ pub(super) async fn tick(state: &AppState) -> Result<(), sqlx::Error> {
     let spool = Spool::new(&host.spool_dir);
     let now = (state.clock)().timestamp_millis();
     let mut tx = state.store.pool.begin().await?;
-    let Some(mut rollout): Option<Rollout> = sqlx::query_as(
-        "SELECT * FROM worker_rollouts WHERE finished_at_ms IS NULL FOR UPDATE SKIP LOCKED",
+    let Some(DbJson(mut rollout)) = sqlx::query_scalar::<_, DbJson<Rollout>>(
+        "SELECT to_jsonb(worker_rollouts) FROM worker_rollouts WHERE finished_at_ms IS NULL FOR UPDATE SKIP LOCKED",
     )
     .fetch_optional(&mut *tx)
     .await?

@@ -60,7 +60,8 @@ pub struct HostConfig {
     pub command_timeout_secs: u64,
     /// Builds or fetches `AQ_HOST_COMMIT`; the running build is untouched.
     pub build: Option<Vec<String>>,
-    /// Runs the published server image deployment tool, including readiness and rollback.
+    /// Argument prefix for deploy.py. The host appends either
+    /// `apply --host-request` or `restart`, which share the deployment lock.
     pub image_deploy: Option<Vec<String>>,
     /// Runs the published worker image installer via an enrolled receiver.
     pub worker_update: Option<Vec<String>>,
@@ -310,7 +311,8 @@ impl CommandHost {
 #[async_trait]
 impl Steps for CommandHost {
     async fn deploy_image(&self, request: &Request) -> Option<Result<(), String>> {
-        self.config.image_deploy.as_ref()?;
+        let mut command = self.config.image_deploy.clone()?;
+        command.extend(["apply".into(), "--host-request".into()]);
         let progress = Mark {
             phase: protocol::Phase::Activate,
             at_ms: std::time::SystemTime::now()
@@ -321,7 +323,7 @@ impl Steps for CommandHost {
         Some(
             self.run(
                 "image_deploy",
-                &self.config.image_deploy,
+                &Some(command),
                 request,
                 request.commit.as_deref(),
             )
@@ -370,6 +372,10 @@ impl Steps for CommandHost {
         result
     }
     async fn restart(&self, request: &Request) -> Result<(), String> {
+        if let Some(mut command) = self.config.image_deploy.clone() {
+            command.push("restart".into());
+            return self.run("restart", &Some(command), request, None).await;
+        }
         self.run("restart", &self.config.restart, request, None)
             .await
     }

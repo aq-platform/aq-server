@@ -20,10 +20,13 @@ CREATE INDEX task_dependency_finding_attempt ON task_dependency_finding_attempts
 CREATE INDEX task_dependency_findings_unsent ON task_dependency_findings(reported_at_ms, finding_id)
     WHERE graph_operation_id IS NULL AND global_message_id IS NULL;
 
+ALTER TABLE dashboard_graph_intents ADD COLUMN dependency_finding_id UUID
+    REFERENCES task_dependency_findings(finding_id);
+
 -- Graph's cross-workspace dependency API has no description field.
 CREATE TABLE cross_project_dependency_reasons (
     edge_id UUID PRIMARY KEY,
     why TEXT NOT NULL CHECK (length(trim(why)) > 0)
 );
 
-UPDATE meta SET value='351' WHERE key='state_format_version';
+UPDATE meta SET value='347' WHERE key='state_format_version';

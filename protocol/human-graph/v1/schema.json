@@ -2075,6 +2075,13 @@
                         "boolean",
                         "null"
                       ]
+                    },
+                    "why": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "The dependency's purpose. Legacy edges with no description show unspecified. Null when the aggregate named a blocker whose edge was unavailable."
                     }
                   },
                   "required": [
@@ -2370,6 +2377,24 @@
               "reasons"
             ],
             "additionalProperties": false
+          },
+          "recovery_evidence": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "node_id": { "type": ["string", "null"], "format": "uuid" },
+                "slot": { "type": ["integer", "null"], "minimum": 1 },
+                "attempt_id": { "type": ["string", "null"], "format": "uuid" },
+                "archive_id": { "type": ["string", "null"], "format": "uuid" },
+                "task_id": { "type": ["string", "null"], "format": "uuid" },
+                "hold_code": { "type": "string" },
+                "journal_cause": { "type": "string" },
+                "first_seen_ms": { "type": "integer" }
+              },
+              "required": ["node_id", "slot", "attempt_id", "archive_id", "task_id", "hold_code", "journal_cause", "first_seen_ms"],
+              "additionalProperties": false
+            }
           },
           "hold_observation": {
             "$ref": "#/components/schemas/HumanHoldObservation"

@@ -17,4 +17,4 @@ CREATE TABLE worker_rollouts (
 );
 CREATE UNIQUE INDEX worker_rollouts_one_open ON worker_rollouts ((TRUE)) WHERE finished_at_ms IS NULL;
 
-UPDATE meta SET value='350' WHERE key='state_format_version';
+UPDATE meta SET value='346' WHERE key='state_format_version';

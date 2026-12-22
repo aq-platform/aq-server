@@ -250,6 +250,20 @@ def test_host_request_rolls_back_after_failed_exact_image_verification(cfg):
     assert state(cfg)["in_flight"] is None
 
 
+def test_restart_checks_the_deploy_journal_after_an_interruption(cfg, monkeypatch):
+    d, host = deployer(cfg)
+    calls = []
+    monkeypatch.setattr(host, "compose", lambda *argv: calls.append(argv), raising=False)
+    previous = d.load()
+    d.save({**previous, "in_flight": {"target": NEW_REF}})
+    with pytest.raises(deploy.Deferred, match="still needs to settle"):
+        d.restart()
+    assert calls == []
+    d.save(previous)
+    d.restart()
+    assert calls == [("restart", "server")]
+
+
 @pytest.mark.parametrize("fault", ["unavailable", "missing", "stale", "boot", "expired"])
 def test_invalid_allocation_defers_before_touching_admission_or_server(cfg, fault):
     d, host = deployer(cfg)

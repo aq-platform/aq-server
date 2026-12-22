@@ -254,9 +254,11 @@ impl GraphPayload for DependencyRemove {
         !self.edge_id.is_nil()
             && version(&self.edge_version).is_some()
             && self.finding_id.is_none_or(|id| !id.is_nil())
+            && aq_human_work::dependency::valid(self.replacement_why.as_deref())
     }
-    fn dependency_finding(&self) -> Option<(Uuid, Uuid)> {
-        Some((self.finding_id?, self.edge_id))
+    fn reviewed_dependency(&self) -> Option<(Uuid, Option<Uuid>, Option<&str>)> {
+        let why = self.replacement_why.as_deref();
+        (self.finding_id.is_some() || why.is_some()).then_some((self.edge_id, self.finding_id, why))
     }
     fn operations(&self, _: &Current<'_>) -> ApiResult<Vec<Value>> {
         let v = version(&self.edge_version).ok_or_else(ApiError::invalid)?;

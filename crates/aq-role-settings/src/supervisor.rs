@@ -89,6 +89,8 @@ limits! {
     repair_no_progress_ms: 1_800_000, SECOND_MS, WEEK_MS;
     /// Maximum number of new repair tasks prepared per supervisor tick.
     repair_tasks_per_tick: 8, 1, 1000;
+    /// Number of recovery observations included in a repair task view.
+    repair_evidence_rows: 12, 1, 12;
     /// How long an operation may run before the digest reports it.
     digest_operation_running_ms: 900_000, SECOND_MS, WEEK_MS;
     /// The window over which the digest compares throughput.

@@ -123,3 +123,35 @@ fn timestamp(value: &Value) -> Option<i64> {
             .timestamp_millis(),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_open_edges_show_their_reason_and_recent_or_completed_edges_do_not() {
+        let (project, task, open, completed, recent) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
+        let date = "2026-01-01T00:00:00Z";
+        let later = "2026-01-01T01:00:00Z";
+        let node = |id, state, updated| json!({"id":id,"deleted":false,"task_state":state,"updated_at":updated});
+        let edge = |source| {
+            json!({"id":Uuid::new_v4(),"edge_type":"blocks","source":source,"target":task,
+                "deleted":false,"description":"Public events API","created_at":date})
+        };
+        let context = json!({
+            "nodes":[node(open,"active",date),node(completed,"completed",date),node(recent,"active",later)],
+            "edges":[edge(open),edge(completed),edge(recent)]
+        });
+        let since = timestamp(&json!(date)).unwrap();
+        let waits: Vec<_> = waits_in_context(&context, (project, task), since, since + 1).collect();
+        assert_eq!(waits.len(), 1);
+        assert_eq!(waits[0].blocker, open);
+        assert_eq!(waits[0].why, "Public events API");
+    }
+}

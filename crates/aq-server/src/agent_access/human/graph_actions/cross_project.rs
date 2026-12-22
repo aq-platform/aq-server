@@ -148,6 +148,7 @@ pub(super) async fn execute(
             service: &service,
             body: &bytes,
             recovery: None,
+            finding: None,
             workspace: &[],
             #[cfg(feature = "project_environments")]
             needs_task: None,

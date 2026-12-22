@@ -489,7 +489,10 @@ digest before changing the stack. It records and verifies a database backup,
 checks the running release and its worker listener, and restores the preceding
 server image and database state on failed verification. The AQ operation stays
 open until the host reports an outcome. A separate `server.restart` request is
-refused while a deployment is open.
+refused while a deployment is open. After an interruption, the restart path
+takes the same host lock and refuses to restart while the deployment journal
+still records an unfinished switch. A new `server.deploy` request reconciles
+that journal before it can start another deployment.
 
 Install `worker-rollout.py` and the existing `ms1-worker-deploy.py` on the host.
 Set the host daemon's `worker_update` command and the server's

@@ -134,9 +134,13 @@ impl<P: GraphPayload> Dispatch<'_, P> {
             return Ok(Outcome::refused(reason));
         }
         let edge = async {
-            let operations:Vec<_>=self.action.guards.iter().map(|(id,version)|json!({"op":"update_node","id":id,"expected_version":version,"patch":{}})).chain(mutations).collect();
+            let mut operations:Vec<_>=self.action.guards.iter().map(|(id,version)|json!({"op":"update_node","id":id,"expected_version":version,"patch":{}})).chain(mutations).collect();
             let id = self.payload.operation_id();
-            let bytes = self.body(graph, &subject, id, &operations).await?;
+            let finding = self
+                .payload
+                .reviewed_dependency()
+                .and_then(|(_, finding, _)| finding);
+            let bytes = self.body(graph, &subject, id, &mut operations).await?;
             let service = settlement_service_identity(graph, subject.workspace)?;
             let workspace = match creation::prepare(
                 self.state,
@@ -170,6 +174,7 @@ impl<P: GraphPayload> Dispatch<'_, P> {
                 service: &service,
                 body: &bytes,
                 recovery,
+                finding,
                 workspace: &workspace,
                 #[cfg(feature = "project_environments")]
                 needs_task: (P::KIND == needs::ACTION).then_some((
@@ -193,7 +198,7 @@ impl<P: GraphPayload> Dispatch<'_, P> {
                 _ => Outcome::unknown(),
             };
             if outcome.disposition == Disposition::Confirmed
-                && let Some((finding, _)) = self.payload.dependency_finding()
+                && let Some(finding) = finding
             {
                 super::super::super::dependency_findings::resolved(
                     &self.state.store.pool,
@@ -311,14 +316,14 @@ impl<P: GraphPayload> Dispatch<'_, P> {
         graph: &Runtime,
         subject: &Subject,
         id: Uuid,
-        operations: &[Value],
+        operations: &mut Vec<Value>,
     ) -> Result<Vec<u8>> {
         let mut reason = self
             .request
             .reason
             .clone()
             .unwrap_or_else(|| format!("AQ dashboard action {} {id}", P::KIND));
-        if let Some((finding, edge_id)) = self.payload.dependency_finding() {
+        if let Some((edge_id, finding, replacement_why)) = self.payload.reviewed_dependency() {
             let context =
                 crate::agent_access::dependency_context(graph, subject.workspace, subject.id)
                     .await?;
@@ -349,18 +354,28 @@ impl<P: GraphPayload> Dispatch<'_, P> {
                     .ok_or_else(invalid)?,
                 None => return Err(invalid()),
             };
-            use super::super::super::dependency_findings;
-            let cited = dependency_findings::removal_reason(
-                &self.state.store.pool,
-                (subject.workspace, self.payload.project_id(), subject.id),
-                &edge,
-                finding,
-            )
-            .await?;
-            reason = match self.request.reason.as_deref() {
-                Some(note) => format!("{cited}: {note}"),
-                None => cited,
-            };
+            if edge["target"] != json!(subject.id) {
+                return Err(invalid());
+            }
+            if let Some(finding) = finding {
+                use super::super::super::dependency_findings;
+                let cited = dependency_findings::removal_reason(
+                    &self.state.store.pool,
+                    (subject.workspace, self.payload.project_id(), subject.id),
+                    &edge,
+                    finding,
+                )
+                .await?;
+                reason = match self.request.reason.as_deref() {
+                    Some(note) => format!("{cited}: {note}"),
+                    None => cited,
+                };
+            }
+            if let Some(why) = replacement_why {
+                operations.push(json!({"op":"add_edge","id":id,"source":edge["source"],
+                    "target":subject.id,"edge_type":"blocks","description":why.trim(),
+                    "source_revision":null,"target_revision":null}));
+            }
         }
         let body = json!({"idempotency_key":format!("aq-dashboard-action:{id}"),"reason":reason,"operations":operations});
         if !contract::upstream_valid("MutationRequest", &body) {

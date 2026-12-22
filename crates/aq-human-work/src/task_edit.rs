@@ -207,6 +207,10 @@ pub struct DependencyRemove {
     /// An agent finding to record in the Graph history as the reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finding_id: Option<Uuid>,
+    /// Replace the edge atomically with a new why, keeping both endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 4096))]
+    pub replacement_why: Option<String>,
 }
 
 /// `task.parent.set`: set, replace or clear the parent of an existing task.

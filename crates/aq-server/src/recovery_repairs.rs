@@ -33,13 +33,6 @@ ON CONFLICT (episode) DO UPDATE SET last_seen_ms=GREATEST(recovery_failure_evide
     archive_id=COALESCE(EXCLUDED.archive_id,recovery_failure_evidence.archive_id),
     repair_task_id=COALESCE(recovery_failure_evidence.repair_task_id, EXCLUDED.repair_task_id)";
 
-#[derive(sqlx::FromRow)]
-struct Report {
-    node_id: Uuid,
-    received_at_ms: i64,
-    availability: Value,
-}
-
 fn normalize(cause: &str) -> String {
     let cause = aq_delivery::github::redact_credentials(cause);
     // The pass counter and attempt identity describe the episode, not its cause.
@@ -55,7 +48,7 @@ fn normalize(cause: &str) -> String {
 }
 
 async fn observe(pool: &PgPool, now: i64) -> Result<()> {
-    let reports = sqlx::query_as::<_, Report>(
+    let reports = sqlx::query_as::<_, (Uuid, i64, Value)>(
         "SELECT r.node_id,r.received_at_ms,r.report->'slot_availability' AS availability
          FROM node_machine_reports r JOIN nodes n ON n.id=r.node_id
          LEFT JOIN execution_nodes e ON e.node_id=n.id LEFT JOIN delegated_node_boots d ON d.node_id=n.id
@@ -67,13 +60,13 @@ async fn observe(pool: &PgPool, now: i64) -> Result<()> {
     .fetch_all(pool)
     .await
     .map_err(db)?;
-    for report in reports {
+    for (node_id, received_at_ms, snapshot) in reports {
         let Ok(availability) =
-            serde_json::from_value::<aq_dashboard_contract::SlotAvailabilityReport>(report.availability)
+            serde_json::from_value::<aq_dashboard_contract::SlotAvailabilityReport>(snapshot)
         else {
             continue;
         };
-        if availability.node_id != report.node_id || !availability.validate() {
+        if availability.node_id != node_id || !availability.validate() {
             continue;
         }
         for incident in availability.recovery_incidents {
@@ -88,27 +81,27 @@ async fn observe(pool: &PgPool, now: i64) -> Result<()> {
             let identity = if let Some(attempt) = incident.attempt_id {
                 format!("attempt:{attempt}:{signature}")
             } else if let Some(archive) = incident.archive_id {
-                format!("archive:{}:{archive}", report.node_id)
+                format!("archive:{}:{archive}", node_id)
             } else if let Some(held) = held {
-                format!("slot:{}:{}:{}:{}:{signature}", report.node_id, availability.boot_id, held.slot, held.since_ms)
+                format!("slot:{}:{}:{}:{}:{signature}", node_id, availability.boot_id, held.slot, held.since_ms)
             } else {
                 continue;
             };
-            let since = held.map_or(report.received_at_ms, |held| {
+            let since = held.map_or(received_at_ms, |held| {
                 let elapsed = availability.observed_at_ms.saturating_sub(held.since_ms);
-                report.received_at_ms.saturating_sub(elapsed as i64)
+                received_at_ms.saturating_sub(i64::try_from(elapsed).unwrap_or(i64::MAX)).max(0)
             });
             sqlx::query(OBSERVE)
                 .bind(identity)
                 .bind(signature)
-                .bind(report.node_id)
+                .bind(node_id)
                 .bind(incident.slot as i32)
                 .bind(incident.attempt_id)
                 .bind(incident.archive_id)
                 .bind(incident.code)
                 .bind(cause)
                 .bind(since)
-                .bind(report.received_at_ms)
+                .bind(received_at_ms)
                 .execute(pool)
                 .await
                 .map_err(db)?;
@@ -217,7 +210,7 @@ async fn prepare(
          FROM recovery_failure_evidence WHERE signature=$1 ORDER BY last_seen_ms DESC,episode LIMIT $2",
     )
     .bind(signature)
-    .bind(limits.repair_failure_count.min(16) as i64)
+    .bind(limits.repair_evidence_rows as i64)
     .fetch_all(pool)
     .await
     .map_err(db)?;
@@ -239,6 +232,21 @@ async fn prepare(
         .bind(signature).bind(task_id).execute(&mut *tx).await.map_err(db)?;
     tx.commit().await.map_err(db)?;
     dispatch(pool, graph, project, workspace, task_id, body).await
+}
+
+pub(crate) async fn evidence(pool: &PgPool, project: Uuid, task: Uuid) -> Result<Vec<Value>> {
+    let (limits, _) = aq_role_settings::supervisor_limits(pool)
+        .await
+        .map_err(|_| AppError::Internal)?;
+    sqlx::query_scalar(
+        "SELECT jsonb_build_object('node_id',e.node_id,'slot',e.slot,'attempt_id',e.attempt_id,
+           'archive_id',e.archive_id,'task_id',e.task_id,'hold_code',e.code,'journal_cause',e.cause,
+           'first_seen_ms',e.first_seen_ms)
+         FROM recovery_failure_evidence e JOIN recovery_repairs r ON r.task_id=e.repair_task_id
+         WHERE r.task_id=$1 AND r.project_id=$2 ORDER BY e.first_seen_ms,e.episode LIMIT $3",
+    )
+    .bind(task).bind(project).bind(limits.repair_evidence_rows as i64)
+    .fetch_all(pool).await.map_err(db)
 }
 
 fn mutation(project: Uuid, task_id: Uuid, signature: &str, evidence: &[Value]) -> Value {
