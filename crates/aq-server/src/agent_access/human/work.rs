@@ -771,16 +771,17 @@ pub(super) async fn list_readiness(
         held.extend(subject);
     }
     if !held.is_empty() {
-        let query =
-            sqlx::query_as::<_, (Uuid, Uuid, Uuid, i64)>(include_str!("work/merge_queue.sql"))
-                .bind(Value::Array(held))
-                .bind(stamp(s))
-                .fetch_all(pool);
+        let query = sqlx::query_as::<_, (Uuid, Uuid, Uuid, i64, String)>(include_str!(
+            "work/merge_queue.sql"
+        ))
+        .bind(Value::Array(held))
+        .bind(stamp(s))
+        .fetch_all(pool);
         if let Ok(result) = tokio::time::timeout(Duration::from_millis(500), query).await
             && let Ok(entries) = result
                 .inspect_err(|error| tracing::debug!(%error,"Work queue observations unavailable"))
         {
-            for (task, attempt, report, until) in entries {
+            for (task, attempt, report, until, code) in entries {
                 if let Some((readiness, _)) = found.get_mut(&task)
                     && let Some(reasons) = readiness["reasons"].as_array()
                     && aq_human_work::hold_observation::workspace_approval(
@@ -790,7 +791,12 @@ pub(super) async fn list_readiness(
                     )
                     .is_none()
                 {
-                    readiness["merge_queued_until_ms"] = json!(until);
+                    let field = if code == "merge_queued" {
+                        "merge_queued_until_ms"
+                    } else {
+                        "awaiting_checks_until_ms"
+                    };
+                    readiness[field] = json!(until);
                 }
             }
         }

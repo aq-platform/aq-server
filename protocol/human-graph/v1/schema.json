@@ -4628,7 +4628,7 @@
             "minimum": 1
           },
           "valid_until_ms": {
-            "description": "Exclusive UTC epoch millisecond expiry of the merge_queued observation.",
+            "description": "Exclusive UTC epoch millisecond expiry of the merge_queued or awaiting_checks observation.",
             "type": "integer",
             "minimum": 1
           },

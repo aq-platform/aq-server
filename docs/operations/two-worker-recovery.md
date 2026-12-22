@@ -19,8 +19,8 @@ server's defaults: the `fixture-sandbox` execution profile, the
 | --- | --- |
 | `checkpoint-handoff` | Worker one's attempt saves a checkpoint. The owner then stops worker one's machine (the `worker.stop` action, `POST /api/v1/actions`). The server records an `attempt_handoffs` row with reason `owner_stop`, the node stops the agent and records the attempt's result with the saved work, and its service then stops gracefully (SIGTERM to `aq-worker run --service-config`). A SIGTERM alone hands nothing off: since aq-worker #333 (P20) a service stop leaves a running agent for re-adoption. Worker two continues from the candidate that `successor_base` (`crates/aq-server/src/profiled_execution/handoff.rs`) builds from that result, and finds the same edits. The parent settles once, and then the dependent is picked up from the settled commit. |
 | `interrupted-publication` | **Not part of X7; a known product gap (owner decision 2026-12-21).** Optional and never selected by default. The intent: the disposable upstream is taken offline during protected delivery; once it is restored, the existing `result.publication.reconcile` command settles exactly once and unblocks the dependent, with no duplicate attempt. See "Known gap: interrupted publication" below. |
-| `wrong-grant`, `revoked-grant` | `GET /v1/git/grants/{attempt}` is refused in three situations: with another node's credential, for an attempt that does not exist, and after the owning node is revoked. Each refusal carries a status, a code and a diagnostic. No attempt is added. The managed handoff path itself fetches no grant. |
-| `failed-handoff` | The predecessor's result is recorded, but central aq-git is unavailable, so the successor's candidate cannot be built. The task is held with the X7b refusal `handoff_candidate_not_ready`, which names its reason, the service, the next action and the predecessor. No attempt starts from the original base. Once aq-git is back, exactly one successor starts from the candidate. |
+| `wrong-grant`, `revoked-grant` | `GET /v1/git/grants/{attempt}` is refused in three situations: with another node's credential, for an attempt that does not exist, and after the owning node is revoked. Each refusal carries a status, a code and a diagnostic. No second attempt starts. An attempt that loses the offer race at proposal or accept (`409`) never starts; the server arbitrated it, so it is not counted as a duplicate (owner decision, X7e). The managed handoff path itself fetches no grant. |
+| `failed-handoff` | The predecessor's result is recorded, but central aq-git is unavailable. The server holds the successor at initial composition (`source_observation`, reason `git_service_unavailable`), before its candidate step; the X7b refusal `handoff_candidate_not_ready` with a reason is accepted too (owner decision, X7e). No attempt starts from the original base. Once aq-git is back, exactly one successor starts from the candidate. |
 
 Out of scope (owner decision c2c9edf8, option c1):
 - a successor after a node disconnects;
@@ -32,7 +32,7 @@ These product gaps are tracked as separate tickets.
 
 ```sh
 scripts/handoff-smoke --list
-scripts/handoff-smoke --case checkpoint-handoff  # the plain handoff only
+scripts/handoff-smoke --case checkpoint-handoff  # one case only
 scripts/handoff-smoke --require-all              # every required case (interrupted-publication is optional)
 python3 scripts/test-handoff-smoke.py            # driver tests (recorded backend)
 ```
@@ -45,6 +45,18 @@ these situations:
 - A fixture is missing. Preflight checks every fixture before any resource is created.
 - A case makes no assertion.
 - A teardown action fails. Teardown runs in reverse order on success and on error.
+
+CI run 51068388492 passed all four cases (34 assertions) but left sandbox
+container `eae699fcdd63`. The cleanup gap was in `checkpoint-runtime.py`:
+`Session.cleanup` removed sandbox images and counted containers, but never
+removed sandbox containers. Stopping a worker service does not guarantee
+agent removal because it can leave agents for re-adoption. Teardown now
+force-removes running and stopped containers selected by the session's
+loaded template images before removing those images. It retries removal
+three times, with one-second waits and fresh inventories to handle concurrent
+automatic removal. Remaining container IDs and inventory failures are recorded
+in cleanup evidence and fail the handoff run. Containers using unrelated
+templates are reported if present on the dedicated daemon, but never removed.
 
 ## Image backend
 
@@ -139,7 +151,7 @@ The driver stops a node with SIGTERM and waits for the `shutdown_grace_ms`
 that enrollment wrote to its `service.toml` (120 s by default), plus the
 service's 30 s stop margin and 30 s of slack. Only then does it kill the node.
 
-CI runs `scripts/handoff-smoke --case checkpoint-handoff` in the `two-worker recovery`
+CI runs `scripts/handoff-smoke --require-all` in the `two-worker recovery`
 job (`checkpoint-handoff` in `.github/workflows/ci.yml`). That job is part of
 the `tests` aggregate and `FULL_ONLY` in `scripts/ci-scope.py`, and uploads the
 `two-worker-recovery` artifact.
