@@ -266,7 +266,10 @@ async fn machine(
     if let Some(availability) = report.slot_availability.as_mut() {
         for evidence in &mut availability.recovery_incidents {
             evidence.cause = aq_delivery::github::redact_credentials(&evidence.cause)
-                .chars().filter(|c| !c.is_control()).take(512).collect();
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(512)
+                .collect();
         }
     }
     aq_swarm::machine::record(&state.store.pool, node.id, &report, now)

@@ -157,20 +157,23 @@ async fn start(
     ).bind(body.canary_node_id).fetch_optional(&mut *tx).await.map_err(internal)? else {
         return Err(AppError::BadRequest("the canary node must belong to a registered machine that accepts work".into()));
     };
-    let rows: Vec<(String, Uuid, Option<String>, i64)> = sqlx::query_as(
-        "WITH hosts AS ( \
+    let rows: Vec<(String, Option<Uuid>, Option<String>, i64)> = sqlx::query_as(
+        "WITH receivers AS ( \
             SELECT DISTINCT ON (n.machine_key) n.machine_key, n.id \
             FROM nodes n JOIN worker_diagnostic_receivers r ON r.node_id=n.id \
             WHERE n.revoked_at IS NULL AND n.machine_key IS NOT NULL AND r.features ? 'receiver_update_v1' \
             ORDER BY n.machine_key, r.seen_at_ms DESC, n.id \
          ) \
-         SELECT h.machine_key,h.id,min(substring(n.worker_version FROM '\\+([0-9a-f]{40})$')), \
+         SELECT n.machine_key,r.id,min(substring(n.worker_version FROM '\\+([0-9a-f]{40})$')), \
                 count(DISTINCT COALESCE(substring(n.worker_version FROM '\\+([0-9a-f]{40})$'),'')) \
-         FROM hosts h JOIN nodes n USING (machine_key) LEFT JOIN machine_controls c USING (machine_key) \
-         WHERE n.revoked_at IS NULL AND COALESCE(c.desired,'running') <> 'stopped' \
-         GROUP BY h.machine_key,h.id ORDER BY (h.machine_key=$1) DESC,h.machine_key",
+         FROM nodes n LEFT JOIN receivers r USING (machine_key) LEFT JOIN machine_controls c USING (machine_key) \
+         WHERE n.revoked_at IS NULL AND n.machine_key IS NOT NULL AND COALESCE(c.desired,'running') <> 'stopped' \
+         GROUP BY n.machine_key,r.id ORDER BY (n.machine_key=$1) DESC,n.machine_key",
     ).bind(&canary).fetch_all(&mut *tx).await.map_err(internal)?;
-    if rows.first().is_none_or(|row| row.0 != canary) {
+    if rows
+        .first()
+        .is_none_or(|row| row.0 != canary || row.1.is_none())
+    {
         return Err(AppError::BadRequest(
             "the canary machine requires a hosted update receiver".into(),
         ));
@@ -188,6 +191,11 @@ async fn start(
             ));
         }
         if previous_revision != body.revision {
+            let Some(receiver_node_id) = receiver_node_id else {
+                return Err(AppError::Conflict(format!(
+                    "{machine} needs a hosted update receiver before it can be rolled"
+                )));
+            };
             targets.push(Target {
                 worker: WorkerTarget {
                     machine,

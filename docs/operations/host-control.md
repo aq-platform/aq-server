@@ -506,7 +506,8 @@ The owner or global supervisor starts the worker rollout with
 `canary_node_id`, `operation_id` and a reason. Reuse the operation ID on a
 retry. The node must be on a registered machine accepting work and equipped
 with a hosted update receiver. The playbook takes a fleet snapshot of
-registered, non-stopped machines with hosted update receivers. A worker
+registered, non-stopped machines and requires an update receiver on each
+machine still running an older revision. A worker
 release must have a published image for both the target and the currently
 installed revision. The host extracts the worker binary from the image and
 checks its reported version before staging the receiver installer.
@@ -522,3 +523,18 @@ remaining machines one at a time. Each host step and the proof window use
 compensating receiver update to each affected machine's own prior revision.
 An idle canary with no new result before the deadline also rolls back.
 Inspect `worker.rollout.show` for the outcome of every update and rollback.
+
+### Recovery repair tasks
+
+Set `supervisor.repair_project` to the AQ project that should own recovery
+repairs. Set `supervisor.repair_workspace_projects` to the AQ sibling projects
+the repair agent needs to write. Each source workspace must have a
+preauthorized write policy for the repair project. AQ reserves one repair
+task per signature and attaches later observations to it. The failure count,
+lookback, and no-progress threshold come from `repair_failure_count`,
+`repair_failure_window_ms`, and `repair_no_progress_ms` in supervisor Settings.
+
+After the fixed revision rolls out, `worker.slot.recover` queues a retained
+reconciliation archive on its original node and slot. Pass the node ID, slot,
+and archive ID from the repair evidence. The worker picks up the archive when
+the slot is idle.
