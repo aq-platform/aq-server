@@ -165,56 +165,36 @@ and the Git service is `71a9f7bd3edf807403d548492361b75c4c70a89e`
 The image evidence must supply actual runtime program and image digests;
 source archive identities alone do not prove a tested runtime.
 
-## Follow-up sandbox verification (PostgreSQL 17)
+## Hosted image runs (2026-12-22)
 
-The follow-up sandbox exposes PostgreSQL 17.12. Local driver tests include
-LFS runtime/harness qualification before definition pinning, source-policy
-revision advancement without changing retained definitions,
-secondary backup cleanup and restart ordering, missing/incorrect secondary
-repository, generation, revision and object rejection, and orchestration
-refusal of secondary edits, expired primary grants, incorrect pointers, read
-failures, corrupt bytes and lost backups.
-`python3 scripts/test-lfs-custody.py --download-lfs` passed 25 tests. The four
-boundary entries remain service scenarios pending protected CI; the recorded
-backend and local proxy/channel results are not full service outcomes.
+No `lfs-custody` matrix entry has passed yet, so criteria 1, 2, 3 and 5 are
+not proven by an image run. Each hosted run moved the scenario one step
+further. These are the fixes it needed:
 
-The resolved working tree includes main `47bb31768cad345c15ebecad765a3c22be023f7d`,
-including its worker finishing-slot fix and required X7 plain image job. The
-temporary Git merge is clean and has main as an ancestor; no conflict paths
-remain in that resolved tree. AQ's request to record the merge returned HTTP
-502 with `commit_failed`, `effect: unknown`, including identical-snapshot
-retries. A fresh fetch of the task branch still returned `5718696131fe8f9bfcc230f641f6a2a2508d3981`;
-`git -c safe.directory=/aq/git-source --git-dir=/aq/git-source merge-base
---is-ancestor main requested/aq/7fd372a2-d030-5c0c-9f60-833e72cbe1e5`
-returned 1. AQ must record the actual main merge before publication. A supervisor message requests
-that confirmation. Copying the resolved files alone does not establish branch
-ancestry.
+| Run | Stopped at | Fix |
+| --- | --- | --- |
+| [51034401492](https://github.com/aq-platform/aq-server/actions/runs/51034401492) | LFS task never offered (`workspace_expansion_worker_unsupported`) | The driver maps worker paths onto the daemon (`docker_local.workspace_bind_paths`) |
+| [51048338529](https://github.com/aq-platform/aq-server/actions/runs/51048338529) | Worker refused the 200 LFS manifest | Server: the worker LFS routes now send `aq-source-api-version: 1` and `cache-control: no-store`, which the worker transport requires (`git_grant/workspaces.rs`, asserted in `primary_only_large_manifest_prepares_renews_replays_and_survives_router_restart`) |
+| [51055953653](https://github.com/aq-platform/aq-server/actions/runs/51055953653) | Prepare refused: stale availability health | The driver refreshes the 30 s owner observation without syncing the upstream |
+| [51065032103](https://github.com/aq-platform/aq-server/actions/runs/51065032103) | Worker rejected its own result history after LFS hydration (`result original execution/source association`) | Worker bug: result creation records the LFS-inclusive disk charge, and validation compared it with the reservation alone. Fixed in [aq-worker#371](https://github.com/aq-platform/aq-worker/pull/371) (unmerged). The driver also requests the read-only secondary only for the successor. |
+| [51072648744](https://github.com/aq-platform/aq-server/actions/runs/51072648744) (worker fix pinned on the probe branch `l9e-worker-probe`) | First attempt ran, pushed and imported both objects; the pre-acceptance boundary replayed to an accepted receipt. The successor was never offered: worker one was stopped before the server settled its stopped attempt (`slot_still_held`) | The driver waits for the predecessor's claim to be released or settled before stopping worker one |
+| [51083036154](https://github.com/aq-platform/aq-server/actions/runs/51083036154) (probe) | The predecessor settled ("effects terminal, source retained") and a replacement was admitted. The successor offer was then refused on every poll: `pre-offer source export unavailable or inconsistent` (`source_retention/profiled_base.rs`), with no aq-git refusal logged | Open. The refusal comes from export verification and its cause is not yet identified |
 
-Post-integration checks passed: `python3 scripts/test-lfs-custody.py
---download-lfs` (25), `python3 scripts/test-handoff-smoke.py` (31), `python3
-scripts/test-checkpoint-runtime.py` (28), `python3 scripts/test-ci-scope.py` (6),
-`python3 scripts/test-observation-parsers.py` (15), `python3
-scripts/check-worker-candidate.py`, `python3 scripts/checkpoint-runtime.py
-inputs`, and `python3 scripts/refresh-runtime-inputs.py stages --check` (no
-regeneration). These input checks select the new `3ebb6195` worker above.
-`CARGO_HOME=/tmp/aq-cargo CARGO_TARGET_DIR=/tmp/aq-target cargo fmt --all
---check` and `CARGO_HOME=/tmp/aq-cargo CARGO_TARGET_DIR=/tmp/aq-target python3
-scripts/check-test-targets.py` passed. `python3 scripts/renumber-migrations.py
---root /tmp/aq-integrate --base origin/main --check` reported zero new
-migrations and no renumbering; `python3 scripts/migration_catalog.py` returned
-342. Numbers remain provisional until delivery.
+The LFS jobs on the PR branch itself cannot pass until aq-worker#371 is
+merged and pinned. The probe branch pins an unmerged worker build, so its
+runs are diagnostics, not evidence.
 
-The focused Rust command above also passed after applying main `47bb3176`:
-14 passed, 0 failed, 0 ignored (539 filtered out), in 65.33s after a 12m 14s
-rebuild. The main integration adds migration 0342; no task migration was added.
-The four full image cases and their exact image/program digest artifacts remain
-pending protected CI on the integrated candidate. The coding sandbox preflight
-correctly refuses missing Docker and the dedicated sandbox socket.
+The X7 `two-worker recovery` job failed teardown in two runs ("1 sandbox
+containers remain") with all four of its cases passing, and passed in two
+others. It is the same as main's X7 code; this branch does not change it.
 
-After the document updates were set aside, AQ also failed to record the exact
-resolved merge snapshot (`commit_failed`, HTTP 502, unknown effect). A subsequent
-fresh task-branch fetch still returned `57186961`, so that retry did not establish
-main ancestry on the remote branch. Final evidence updates are restored in this
-working tree for AQ delivery; they must be recorded separately after the real
-main merge. No hosted run of the unintegrated branch is counted as verification
-of this candidate.
+Local checks on the merged head: `python3 scripts/test-lfs-custody.py
+--download-lfs` (25 OK), `python3 scripts/test-handoff-smoke.py`, `python3
+scripts/test-ci-scope.py`, `python3 scripts/check-worker-candidate.py`,
+`python3 scripts/check-test-targets.py`, `cargo fmt --all --check`, `cargo
+clippy --locked -p aq-server --all-targets -- -D warnings`, and the focused
+command `cargo nextest run --locked -p aq-server --test it_native -E
+'test(/^native_offers::git_grant::source_inventories::lfs_/) |
+test(/primary_only_large_manifest_prepares_renews_replays_and_survives_router_restart/)'`
+(15 passed). `python3 scripts/renumber-migrations.py --check` reports no new
+migration.
