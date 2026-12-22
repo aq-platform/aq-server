@@ -236,6 +236,51 @@ class GateTests(unittest.TestCase):
 class DriverTests(unittest.TestCase):
     """Recorded backend judgements, explicitly not image execution."""
 
+    def test_cleanup_reaps_disposable_processes_by_private_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / "guard.py"
+            ready = root / "child"
+            script.write_text("import pathlib,subprocess,sys\n"
+                              "child=subprocess.Popen([sys.executable,'-c','import signal; signal.pause()'])\n"
+                              f"pathlib.Path({str(ready)!r}).write_text(str(child.pid))\n"
+                              "sys.stdin.buffer.read()\n")
+            process = subprocess.Popen([sys.executable, str(script)], stdin=subprocess.PIPE, start_new_session=True)
+            try:
+                deadline = time.monotonic() + 5
+                while not ready.exists() and time.monotonic() < deadline:
+                    threading.Event().wait(.005)
+                child = int(ready.read_text())
+                self.assertIn(process.pid, [pid for pid, _ in driver.scoped_processes([root])])
+                self.assertIn(child, [pid for pid, _ in driver.scoped_processes([root])])
+                retained = driver.scoped_processes([root])
+                # The guard dies first; its child no longer has a scoped
+                # ancestor or path. The retained identity still ends it.
+                process.kill()
+                process.wait()
+                report = driver.reap_fixture_processes([root], retained)
+                self.assertEqual(report, {"forced_fixture_processes": 1, "remaining": 0})
+                self.assertLess(process.wait(), 0)
+                self.assertNotIn(os.getpid(), [pid for pid, _ in driver.scoped_processes([root])])
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+                process.stdin.close()
+
+    def test_teardown_owner_stops_a_live_agent_before_the_service(self):
+        from types import SimpleNamespace
+        backend = driver.ImageBackend(env={})
+        backend.nodes["worker-two"] = SimpleNamespace(process=SimpleNamespace(poll=lambda: None))
+        backend.socket = "/fixture/sandbox.sock"
+        events = []
+        backend.machine_action = lambda worker, kind: events.append(kind)
+        backend.wait = lambda _, check, seconds: self.assertTrue(check())
+        backend.run = lambda *args, **kwargs: events.append("sandbox stopped") or ""
+        backend.stop = lambda worker: events.append("service stopped")
+        backend.quiesce({"name": "worker-two"})
+        self.assertEqual(events, ["worker.stop", "sandbox stopped", "service stopped"])
+
     def test_disposable_delivery_configuration_survives_prepare_replay(self):
         import tomllib
         with tempfile.TemporaryDirectory() as directory:
@@ -316,6 +361,9 @@ class DriverTests(unittest.TestCase):
             def stop(self, worker):
                 self.actions.append("stop " + worker["name"])
 
+            def quiesce(self, worker):
+                self.stop(worker)
+
             def retire_task(self, _):
                 self.actions.append("retired")
 
@@ -325,6 +373,9 @@ class DriverTests(unittest.TestCase):
 
             def grant(self, *_):
                 return {"status": 403 if fault == "wrong_grant" else 200}
+
+            def repository_identity(self, *_):
+                return "repository"
 
             def observation(self, phase):
                 materialized = asset.facts(asset.versions()[0])
@@ -345,8 +396,14 @@ class DriverTests(unittest.TestCase):
                     return []
                 return [{"state": "accepted", "custody_receipts": 2 if fault == "duplicate_receipt" else 1,
                          "import_operation_id": "other" if fault == "lost_operation" else "import-1",
-                         "binding_generation": 2 if fault == "wrong_generation" else 1, "repository_id": "repository",
-                         "receipt": {"lfs": {"objects": 1 if fault == "missing_intermediate" else 2}},
+                         "base": "a" * 40, "head": "d" * 40,
+                         "binding_generation": 2 if fault == "wrong_generation" else 1,
+                         "repository_id": "other" if fault == "wrong_repository" else "repository",
+                         "receipt": {"operation_id": "other" if fault == "lost_operation" else "import-1",
+                                     "repository_id": "repository", "binding_generation": 1,
+                                     "base": {"hex": "a" * 40},
+                                     "source": {"hex": "e" * 40 if fault == "wrong_receipt_revision" else "d" * 40},
+                                     "lfs": {"objects": 1 if fault == "missing_intermediate" else 2}},
                          "missing": [] if fault == "no_negotiation" else [asset.facts(asset.versions()[1])]}]
 
             def blob(self, revision, _):
@@ -384,7 +441,9 @@ class DriverTests(unittest.TestCase):
                 status, record, backend = self.run_case(directory, crash_point=point)
                 self.assertEqual(status, 0, record)
                 self.assertGreater(record["assertions"], 20)
-                self.assertEqual(backend.actions[-4:], ["retired", "stop worker-two", "stop worker-one", "removed"])
+                self.assertEqual(backend.actions[-4:], ["stop worker-two", "stop worker-one", "retired", "removed"])
+                cold = next(event for event in record["cases"][0]["timeline"] if event["event"] == "cold_head_materialized")
+                self.assertEqual(cold["asset_identity"], asset.facts(asset.versions()[0]))
                 self.assertIn("Historical restore uses a separate client under worker two's current grant",
                               record["cases"][0]["measurements"]["limits"])
 
@@ -392,7 +451,7 @@ class DriverTests(unittest.TestCase):
         for fault in ("shared_identity", "shared_store", "shared_repositories", "wrong_grant", "missing_exchange",
                       "duplicate_receipt", "wrong_generation", "missing_intermediate", "no_negotiation", "bad_pointer",
                       "duplicate_ref_transition", "upstream_publication", "wrong_successor_base", "cold_pointer",
-                      "lost_operation", "premature_receipt"):
+                      "lost_operation", "premature_receipt", "wrong_repository", "wrong_receipt_revision"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
                 status, record, backend = self.run_case(directory, fault, "git-accepted")
                 self.assertEqual(status, 1, record)

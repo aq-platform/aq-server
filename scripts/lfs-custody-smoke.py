@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 
@@ -22,6 +23,59 @@ import lfs_custody_fixture as asset
 
 smoke = stack.load("handoff_smoke", "handoff-smoke.py")
 BASE_FILES = {**hs.PLAIN_BASE, asset.MARKER: "Unpublished LFS custody fixture.\n"}
+
+
+def scoped_processes(roots):
+    """Live fixture processes by private executable/argument paths, never by name."""
+    prefixes = tuple(str(Path(root)) + "/" for root in roots)
+    processes = {}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+            continue
+        try:
+            fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+            if fields[0] == "Z":
+                continue
+            paths = [os.readlink(entry / "exe"), *(entry / "cmdline").read_bytes().decode(errors="replace").split("\0")]
+            processes[int(entry.name)] = (int(fields[1]), fields[19], any(path.startswith(prefixes) for path in paths))
+        except (FileNotFoundError, PermissionError, ProcessLookupError):
+            continue
+    owned = {pid for pid, (_, _, matches) in processes.items() if matches}
+    while True:
+        children = {pid for pid, (parent, _, _) in processes.items() if parent in owned} - owned
+        if not children:
+            return [(pid, processes[pid][1]) for pid in sorted(owned)]
+        owned.update(children)
+
+
+def reap_fixture_processes(roots, retained=()):
+    """After service/sandbox teardown, end any retained Git/session guards too."""
+    found = set(retained) | set(scoped_processes(roots))
+    killed = 0
+    for pid, incarnation in found:
+        try:
+            current = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+            if current == incarnation:
+                os.kill(pid, signal.SIGKILL)
+                killed += 1
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+    deadline = time.monotonic() + 10
+    def retained_live():
+        for pid, incarnation in found:
+            try:
+                fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+                if fields[0] != "Z" and fields[19] == incarnation:
+                    return True
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+        return False
+
+    while scoped_processes(roots) or retained_live():
+        if time.monotonic() >= deadline:
+            raise hs.ScenarioError("fixture descendants remain after process cleanup")
+        time.sleep(.01)
+    return {"forced_fixture_processes": killed, "remaining": 0}
 
 
 def native_config(document, runtime, repositories):
@@ -109,12 +163,18 @@ class ImageBackend(stack.ImageBackend):
             raise hs.ScenarioError("boundary controller is not ready") from error
 
     def teardown(self):
+        roots = [root for root in (self.work, *self.runtime_roots) if root is not None]
+        retained = scoped_processes(roots)
         try:
             super().teardown()
         finally:
             if self.worker_gate and self.worker_gate.poll() is None:
                 os.killpg(self.worker_gate.pid, signal.SIGTERM)
                 self.worker_gate.wait()
+            self.ids["fixture_process_cleanup"] = reap_fixture_processes(roots, retained)
+            for node in self.nodes.values():
+                if node.process:
+                    node.process.wait()
 
     def interrupt_server(self, attempt):
         control = self.worker_control if self.crash_point == "receipt-recorded" else self.peer_control
@@ -201,6 +261,18 @@ class ImageBackend(stack.ImageBackend):
         self.stop(worker)
         return found
 
+    def quiesce(self, worker):
+        node = self.nodes.get(worker["name"])
+        if node and node.process and node.process.poll() is None:
+            # P20 deliberately preserves active agents across a service stop.
+            # End the attempt through owner control before removing its store.
+            self.machine_action(worker, "worker.stop")
+            sandbox = ["docker", "--host", "unix://" + self.socket]
+            self.wait("the owner-stopped sandbox before service teardown",
+                      lambda: not self.run([*sandbox, "ps", "-q"], label="lfs-quiesce", quiet=True).strip(),
+                      stack.HANDOFF_S)
+        self.stop(worker)
+
     def observation(self, phase):
         def found():
             seen = self.sandbox_observation()
@@ -218,6 +290,11 @@ class ImageBackend(stack.ImageBackend):
                          "WHERE r.candidate_receipt_id=i.import_operation_id)) "
                          "FROM lfs_checkpoint_imports i WHERE i.attempt_id=:'p0' ORDER BY i.created_at",
                          attempt["attempt_id"], label="lfs-imports")
+
+    def repository_identity(self, attempt, worker):
+        node = self.nodes[worker["name"]]
+        _, grant = self.http(f"{self.worker_url}/v1/git/grants/{attempt['attempt_id']}", token=node.credential)
+        return grant["repository_id"]
 
     def blob(self, revision, path):
         # Only disposable central repositories. Base64 preserves raw pointer
@@ -289,18 +366,21 @@ def unpublished_checkpoint(ctx):
     ctx.check(first["repositories"] != second["repositories"], "isolated Git object stores")
     ctx.equal(hs.directory_bytes(second["repositories"]), 0, "second worker starts without cached objects")
     task = b.task(repo, title="Unpublished LFS history custody")
-    ctx.defer("stop worker-one", lambda: b.stop(first))
-    ctx.defer("stop worker-two", lambda: b.stop(second))
-    # Retire before either worker stops: no external publication or settlement.
+    # Stop active agents while their grants remain current; retiring first
+    # could revoke the authority needed to retain a stopped result.
     ctx.defer("retire fixture task", lambda: b.retire_task(task))
+    ctx.defer("stop worker-one", lambda: b.quiesce(first))
+    ctx.defer("stop worker-two", lambda: b.quiesce(second))
     b.start(first)
     attempt = b.wait_running(task, first)
     ctx.equal(attempt["base"], repo.commits["base"], "plain frozen base")
     ctx.equal(b.grant(attempt, first)["status"], 200, "actual writable Git grant")
+    repository = b.repository_identity(attempt, first)
     seen = b.observation("lfs-first")
     ctx.equal(seen["objects"], [asset.facts(data) for data in asset.versions()], "independent object identities")
     ctx.equal(seen["materialized"], asset.facts(asset.versions()[0]), "tip reverted to revision one")
-    ctx.event("unpublished_history", **seen)
+    ctx.event("unpublished_history", revisions=seen["revisions"], objects=seen["objects"],
+              head_asset=seen["materialized"])
     b.arm()
     handoff = b.graceful_stop(first, attempt)
     ctx.equal(handoff.get("reason"), smoke.HANDOFF_REASON, "graceful predecessor handoff")
@@ -310,7 +390,15 @@ def unpublished_checkpoint(ctx):
         ctx.equal(row["state"], "accepted", "range accepted")
         ctx.equal(row["custody_receipts"], 1, "one custody receipt per import")
         ctx.equal(row["binding_generation"], 1, "binding generation retained beside repository and revision")
-        ctx.check(bool(row["repository_id"]), "repository identity recorded")
+        ctx.equal(row["repository_id"], repository, "import belongs to the granted repository")
+        ctx.equal(row["base"], repo.commits["base"], "import starts at the plain frozen base")
+        ctx.equal(row["head"], handoff["checkpoint_oid"], "import ends at the accepted result")
+        receipt = row["receipt"]
+        ctx.equal(receipt["operation_id"], row["import_operation_id"], "exact import receipt operation")
+        ctx.equal(receipt["repository_id"], repository, "receipt repository identity")
+        ctx.equal(receipt["binding_generation"], 1, "receipt binding generation")
+        ctx.equal(receipt["base"]["hex"], row["base"], "receipt base revision")
+        ctx.equal(receipt["source"]["hex"], row["head"], "receipt accepted revision")
     # Exact coverage comes from the actual peer receipt, not a simulated ack.
     ctx.check(any(row["receipt"].get("lfs", {}).get("objects") == 2 for row in rows),
               "accepted range includes both distinct objects after the revert")
@@ -342,7 +430,7 @@ def unpublished_checkpoint(ctx):
     cold = b.observation("lfs-successor")
     ctx.equal(cold["materialized"], asset.facts(asset.versions()[0]), "cold successor materialized the head")
     ctx.equal(successor["base"], handoff["checkpoint_oid"], "successor starts from retained task ref")
-    ctx.event("cold_head_materialized", attempt=successor["attempt_id"], **cold)
+    ctx.event("cold_head_materialized", attempt=successor["attempt_id"], asset_identity=cold["materialized"])
     restored = b.restore_versions(second, successor, seen["revisions"])
     ctx.equal([{key: row[key] for key in ("sha256", "size")} for row in restored], seen["objects"],
               "both retained versions restored through worker two's authorized handles")
