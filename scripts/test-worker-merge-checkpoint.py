@@ -12,6 +12,7 @@ from pathlib import Path
 import subprocess
 import tarfile
 import tempfile
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('worker_candidate', ROOT / 'scripts/check-worker-candidate.py')
@@ -34,6 +35,9 @@ def main():
     env = os.environ.copy()
     env.setdefault('CARGO_HOME', '/tmp/aq-cargo')
     env.setdefault('CARGO_TARGET_DIR', '/tmp/aq-worker-checkpoint-target')
+    # The extraction is outside the checkout, where rustup cannot find its pin.
+    toolchain = tomllib.loads((ROOT / 'rust-toolchain.toml').read_text())['toolchain']['channel']
+    env.setdefault('RUSTUP_TOOLCHAIN', toolchain)
     with tempfile.TemporaryDirectory(prefix='aq-server-worker-checkpoint-') as directory:
         source = Path(directory)
         with tarfile.open(ROOT / 'vendor' / candidate['archive']) as archive:
