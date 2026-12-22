@@ -89,7 +89,7 @@ async fn retain_rows(state: &crate::AppState) {
                 tracing::info!(table, rows_deleted, "row retention completed");
             }
         }
-        Err(_) => tracing::warn!("row retention deferred; retained rows will retry"),
+        Err(error) => tracing::warn!(%error, "row retention deferred; retained rows will retry"),
     }
     match presence_operations(
         &state.store.pool,
