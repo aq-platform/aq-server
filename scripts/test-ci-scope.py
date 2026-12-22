@@ -112,12 +112,26 @@ class Selection(unittest.TestCase):
                 self.assertIn(job, needs)
                 self.assertIn(f'"{job}"', re.search(r'expected\.update\((\["smoke".*?\])\)', workflow, re.S)[1])
         self.assertIn("lfs-custody", needs)
-        self.assertIn('"lfs-custody"', re.search(r'expected\.update\((\["smoke".*?\])\)', workflow, re.S)[1])
         section = workflow.split("\n  lfs-custody:\n", 1)[1].split("\n  recovery-smoke:", 1)[0]
         self.assertIn("boundary: [none, pre-acceptance, git-accepted, receipt-recorded]", section)
         self.assertNotIn("continue-on-error", section)
         self.assertIn("--require-all", section)
         self.assertIn("if-no-files-found: error", section)
+
+    def test_lfs_matrix_is_selected_for_full_pull_requests(self):
+        workflow = (SCRIPT.parents[1] / ".github/workflows/ci.yml").read_text()
+        section = workflow.split("\n  lfs-custody:\n", 1)[1].split("\n  recovery-smoke:", 1)[0]
+        condition = re.search(r"^    if: (.+)$", section, re.M)[1]
+        for event in ("pull_request", "merge_group", "push", "workflow_dispatch"):
+            for scope in ("full", "rust", "domains", "docs"):
+                for images in ("true", "false"):
+                    with self.subTest(event=event, scope=scope, images=images):
+                        expression = condition.replace("github.event_name", repr(event))
+                        expression = expression.replace("needs.postgres-only.outputs.scope", repr(scope))
+                        expression = expression.replace("needs.postgres-only.outputs.images", repr(images))
+                        expression = expression.replace("&&", " and ").replace("||", " or ")
+                        self.assertEqual(eval(expression, {"__builtins__": {}}),
+                                         scope == "full" or images == "true")
 
     def test_aggregate_requires_lfs_matrix_and_main_qualification_results(self):
         import json
@@ -129,9 +143,9 @@ class Selection(unittest.TestCase):
         jobs["postgres-only"]["outputs"] = {"scope": "full", "images": "true"}
         jobs["tests-build"]["outputs"] = {"partitions": "6"}
 
-        def check(states):
+        def check(states, event="merge_group"):
             return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
-                                  env={**os.environ, "EVENT": "merge_group", "JOBS": json.dumps(states)})
+                                  env={**os.environ, "EVENT": event, "JOBS": json.dumps(states)})
 
         self.assertEqual(check(jobs).returncode, 0)
         for job in ("lfs-custody", "checkpoint-handoff", "git-qualification", "git-rollout"):
@@ -145,6 +159,33 @@ class Selection(unittest.TestCase):
                     result = check(changed)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(job, result.stderr)
+
+        # PRs keep the fast Rust gate, but must run every LFS boundary when
+        # the diff selects full coverage. A green aggregate cannot hide a skip.
+        for scope in ("full", "rust", "domains", "docs"):
+            for images in ("true", "false"):
+                selected = {"postgres-only", "tests-release-features"}
+                if scope in {"full", "rust"}:
+                    selected.add("musl")
+                if scope != "docs":
+                    selected.update({"git-qualification", "git-rollout"})
+                if scope == "full" or images == "true":
+                    selected.add("lfs-custody")
+                states = {name: {"result": "success" if name in selected else "skipped", "outputs": {}}
+                          for name in needs}
+                states["postgres-only"]["outputs"] = {"scope": scope, "images": images}
+                with self.subTest(scope=scope, images=images):
+                    self.assertEqual(check(states, "pull_request").returncode, 0)
+                    for state in ("failure", "cancelled", "skipped", None):
+                        changed = {name: dict(value) for name, value in states.items()}
+                        if state is None:
+                            changed.pop("lfs-custody")
+                        else:
+                            changed["lfs-custody"]["result"] = state
+                        if "lfs-custody" in selected:
+                            result = check(changed, "pull_request")
+                            self.assertNotEqual(result.returncode, 0)
+                            self.assertIn("lfs-custody", result.stderr)
 
     def test_queue_predecessor_and_deleted_files(self):
         with tempfile.TemporaryDirectory() as tmp:

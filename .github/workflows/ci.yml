@@ -90,15 +90,11 @@ jobs:
           python3 scripts/test-git-candidate.py
           python3 scripts/test-git-image-checks.py
       - name: Two-worker recovery driver tests (recorded backend; not image results)
-<<<<<<< HEAD
-        run: python3 scripts/test-handoff-smoke.py
-      - name: LFS custody driver, boundary and real Git LFS channel fixture tests
-        run: python3 scripts/test-lfs-custody.py --download-lfs
-=======
         run: |
           python3 scripts/test-handoff-smoke.py
           python3 scripts/test-child-pin-replay.py
->>>>>>> refs/remotes/central/main
+      - name: LFS custody driver, boundary and real Git LFS channel fixture tests
+        run: python3 scripts/test-lfs-custody.py --download-lfs
       - name: Verify the pinned dashboard release and server image wiring
         run: |
           python3 scripts/check-dashboard-candidate.py
@@ -577,6 +573,8 @@ jobs:
               expected.add("tests-release-features")
           if scope != "docs":
               expected.update(["git-qualification", "git-rollout"])
+          if scope == "full" or jobs["postgres-only"]["outputs"].get("images") == "true":
+              expected.add("lfs-custody")
           if os.environ["EVENT"] != "pull_request":
               if scope != "docs":
                   expected.update(["tests-build", "tests-extra", "tests-scoped-playbooks"])
@@ -585,7 +583,7 @@ jobs:
                   expected.add("tests-doc")
               if scope == "full" or jobs["postgres-only"]["outputs"].get("images") == "true":
                   expected.update(["smoke", "execution-smoke", "recovery-smoke", "update-lifecycle",
-                                   "checkpoint-runtime", "checkpoint-handoff", "lfs-custody"])
+                                   "checkpoint-runtime", "checkpoint-handoff"])
           missing = (expected | shards) - jobs.keys()
           if missing:
               raise SystemExit(f"Missing CI results: {sorted(missing)}")
@@ -846,7 +844,7 @@ jobs:
   lfs-custody:
     needs: postgres-only
     name: LFS checkpoint custody (${{ matrix.boundary }})
-    if: github.event_name != 'pull_request' && (needs.postgres-only.outputs.scope == 'full' || needs.postgres-only.outputs.images == 'true')
+    if: needs.postgres-only.outputs.scope == 'full' || needs.postgres-only.outputs.images == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
