@@ -894,7 +894,8 @@ def preflight(ctx):
         "submodule_checkpoint": [ctx.scenario_cmd],
         "docker_desktop_copyback": [lambda: ctx.tool("docker"),
                                     lambda: require(docker_os() == "Docker Desktop", "docker_desktop_absent",
-                                                    "docker_desktop", "the Docker daemon is not Docker Desktop")],
+                                                    "docker_desktop", "the Docker daemon is not Docker Desktop"),
+                                    ctx.scenario_cmd],
     }
     result = {}
     for stage, items in checks.items():
@@ -903,7 +904,8 @@ def preflight(ctx):
             try:
                 check()
             except Outcome as o:
-                missing.append({"outcome": o.outcome, "prerequisite": o.prerequisite, "detail": ctx.redact(o.detail)})
+                if all(m["prerequisite"] != o.prerequisite for m in missing):
+                    missing.append({"outcome": o.outcome, "prerequisite": o.prerequisite, "detail": ctx.redact(o.detail)})
         result[stage] = {"ready": not missing, "missing": missing}
     return result
 

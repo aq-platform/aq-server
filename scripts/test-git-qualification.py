@@ -413,7 +413,8 @@ class ReportLifecycle(Fixture):
         self.assertEqual(missing, {"approved_bindings", "github_app_token", "central_git_lfs"})
         self.assertFalse(result["docker_desktop_copyback"]["ready"])
         os.environ["FAKE_DOCKER_OS"] = "Docker Desktop"
-        self.assertTrue(gq.preflight(self.ctx())["docker_desktop_copyback"]["ready"])
+        self.assertFalse(gq.preflight(self.ctx())["docker_desktop_copyback"]["ready"])
+        self.assertTrue(gq.preflight(self.ctx(scenario=str(self.bin / "scenario")))["docker_desktop_copyback"]["ready"])
 
 
 class TokenMinting(Fixture):
