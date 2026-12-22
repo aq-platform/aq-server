@@ -61,8 +61,11 @@ checks the legacy cancellation/inspection response difference, reloads the
 store and router, and checks complete inspection equality and unchanged stored
 authority. This is a store reload test, not a substitute for real process recovery.
 
-Latest fetched main is `62fcfb965bd4469f7dfb89aecdb10e4feb287427`, already an
-ancestor of AQ's supplied `prepared` tree. No conflicts or unresolved paths.
+Latest fetched main is `d6a78e9da0b90bfeb713010d0027b0c5cbaa971b`.
+It merged cleanly in the temporary checkout and AQ recorded the complete merged
+tree as `2390046fa32b4270e811b617bed544efc9218973` with `merge: main`.
+Both workflow additions are preserved: this PR's recovery comparison tests and
+main's two-worker recovery checks. No conflicts or unresolved paths.
 Migration 0342 remains provisional until AQ delivery. Publication and hosted
 checks remain with AQ; this sandbox has no `aq` CLI or Docker executable.
 `scripts/recovery-smoke --case daemon-restart` cannot start on either current
@@ -101,17 +104,28 @@ Completed rework checks (this attempt):
 - `cargo test --config /tmp/aq-low-memory.toml -p aq-human-work -p aq-command-registry --features aq-command-registry/supervisor_full_access`:
   94 human-work and 58 registry tests passed, 0 failed, 0 ignored; both doctest
   suites passed with 0 tests.
-- `cargo test --config /tmp/aq-low-memory.toml -p aq-server --features recovery-test-support --test it_server -- execution:: readiness::`:
-  39 passed, 0 failed, 0 ignored (182 filtered out), including the new store
-  reload regression and all six readiness tests, including real CLI/listener
-  probes. The direct compiler preserves Cargo's normal executable environment.
-- `cargo test --config /tmp/aq-low-memory.toml -p aq-server --features recovery-test-support --test it_dashboard -- human_work:: supervisor_turns::owner:: dashboard_swarm::`:
-  137 passed, 0 failed, 0 ignored (274 filtered out), including all three
-  worker-build regressions, the updated existing refusal test, and unchanged
-  owner/global inventory and swarm tests.
+- `cargo test --config /tmp/aq-low-memory.toml -p aq-server --features recovery-test-support --test it_dashboard --test it_server -- human_work:: supervisor_turns::owner:: dashboard_swarm:: execution:: readiness::`:
+  repeated after merging current main; 137 dashboard and 39 execution/readiness
+  tests passed, 0 failed, 0 ignored (274 and 182 filtered out respectively).
+  Includes all three worker-build regressions, the updated existing refusal
+  test, unchanged owner/global inventory and swarm tests, the new store-reload
+  regression and all six readiness tests with real CLI/listener probes.
+- `cargo clippy --config /tmp/aq-low-memory.toml -p aq-server -p aq-human-work -p aq-command-registry --features aq-server/recovery-test-support --lib --test it_dashboard --test it_server -- -D warnings`:
+  passed, no warnings.
 - `cargo fmt --all --check`: passed.
 - `python3 scripts/check-test-targets.py`: passed.
 - `python3 scripts/migration_catalog.py`: passed (342).
 - `python3 scripts/renumber-migrations.py --root /tmp/aq-integration --check`:
   passed; 0342 follows main's 0341 without renumbering. The temporary checkout
-  contains AQ's prepared merge; its migration files match the working tree.
+  contains the recorded main merge; its migration files match the working tree.
+- Post-merge workflow checks: `python3 scripts/test-ci-scope.py` passed 6 tests;
+  `python3 scripts/test-handoff-smoke.py` passed 31 tests, with no failures or
+  skipped tests.
+- `python3 scripts/test-checkpoint-runtime.py`: 27 passed, 1 failed, 0 skipped.
+  The existing `Inputs.test_product_stages_only_add_native_source_verification`
+  compares with the frozen startup `/aq/main`, whose Dockerfile predates the
+  newly integrated main. This task does not change that test or Dockerfile.
+  `python3 /tmp/aq-checkpoint-current-main.py` passed all 28 tests, 0 failed,
+  0 skipped. This temporary helper loads the unchanged test module and remaps
+  only its `Path('/aq/main')` comparison directory to `/tmp/aq-current-main`,
+  populated with `git show main:Dockerfile.worker` from `/aq/git-source`.
