@@ -534,7 +534,7 @@ jobs:
   # run (and fail) when a shard fails or is skipped, instead of being skipped.
   tests:
     name: tests
-    needs: [postgres-only, tests-build, tests-shard-1, tests-shard-2, tests-shard-3, tests-shard-4, tests-shard-5, tests-shard-6, tests-extra, tests-release-features, tests-scoped-playbooks, tests-doc, smoke, execution-smoke, recovery-smoke, update-lifecycle, checkpoint-runtime, checkpoint-handoff, musl]
+    needs: [postgres-only, tests-build, tests-shard-1, tests-shard-2, tests-shard-3, tests-shard-4, tests-shard-5, tests-shard-6, tests-extra, tests-release-features, tests-scoped-playbooks, tests-doc, smoke, execution-smoke, recovery-smoke, update-lifecycle, checkpoint-runtime, checkpoint-handoff, musl, git-qualification]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -556,6 +556,8 @@ jobs:
               expected.add("musl")
           if os.environ["EVENT"] in {"pull_request", "merge_group"} or scope != "docs":
               expected.add("tests-release-features")
+          if scope != "docs":
+              expected.add("git-qualification")
           if os.environ["EVENT"] != "pull_request":
               if scope != "docs":
                   expected.update(["tests-build", "tests-extra", "tests-scoped-playbooks"])
@@ -579,6 +581,34 @@ jobs:
               if state["result"] != wanted:
                   raise SystemExit(f"{job}: expected {wanted}, got {state['result']}")
           PYTHON
+
+  # Git workspaces X8 qualification driver (docs/operations/git-qualification.md).
+  # Hermetic: generated file:// fixtures, a local GitHub API stub and fake
+  # tokens. The fixture run uses this runner's Linux Docker, so its Docker
+  # stage is linux_simulation and stays pending. Nothing here is GitHub or
+  # Docker Desktop evidence; trusted runs are git-qualification.yml.
+  git-qualification:
+    needs: postgres-only
+    if: needs.postgres-only.outputs.scope != 'docs'
+    name: git qualification driver (fixtures)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Driver and negative-path tests (fake GitHub, Docker and scenario)
+        run: python3 -W error::ResourceWarning scripts/test-git-qualification.py -v
+      - name: Fixture run of every stage (real git, git-lfs and Linux Docker)
+        run: python3 scripts/git-qualification.py fixture-run --report-dir "$RUNNER_TEMP/git-qualification"
+      - name: Retain the fixture report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: git-qualification-fixture
+          path: ${{ runner.temp }}/git-qualification
+          if-no-files-found: ignore
+          retention-days: 7
 
   # The static updater and v2 CLI that release.yml ships, built the same way,
   # so musl breakage shows up here rather than at tag time.
