@@ -517,7 +517,9 @@ class DriverTests(unittest.TestCase):
                                      "lfs": {"objects": 1 if fault == "missing_intermediate" else 2}},
                          "missing": [] if fault == "no_negotiation" else [asset.facts(asset.versions()[1])]}]
 
-            def secondary_access(self, *_):
+            def secondary_access(self, worker, attempt, primary):
+                if worker["name"] != "worker-two" or len(self.started) != 2:
+                    raise hs.ScenarioError("secondary authority must use the active successor, not a retired grant")
                 return {"primary_grant": 403 if fault == "secondary_expired_grant" else 200,
                         "secondary_checkpoint": 200 if fault == "secondary_write" else 403,
                         "read": 403 if fault == "secondary_unreadable" else 200,

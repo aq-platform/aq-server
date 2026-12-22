@@ -24,7 +24,8 @@ ref's saved lease, rather than X7's managed `successor_base` candidate.
 The secondary asset is a distinct generated repository and project. Its tracked
 pointer is seeded using L9a’s real `workspace.checkpoint` fixture and a local
 checkout cache. This bootstrap is confined to the secondary source. A supported
-workspace request grants read access to the parent task. Under the cold successor’s active writable primary grant, the scenario refuses
+workspace request grants read access to the parent task. Under the cold
+successor’s active writable primary grant, the scenario refuses
 a checkpoint range on the read-only secondary. Its authorized offline read
 checks raw Git pointer bytes, content length and independent SHA-256. The exact
 secondary-object refusal on the parent upload route reuses the named real-peer
@@ -32,8 +33,8 @@ checkpoint test; a retired predecessor’s expired grant is not used to claim
 that scope check.
 
 After recovery, two owner backups retain the secondary inventory. The scenario
-checks capture replay, distinct Git handles, removes both worker Git caches,
-disconnects the secondary upstream, and releases all other secondary source
+checks capture replay, distinct Git handles, removes both worker Git caches and
+native stores, keeps the secondary upstream offline, and releases all other source
 handles through Git. Releasing the first backup twice waits for the normal
 server cleanup loop’s durable handle release; the second must restore across a
 clean Git service restart with only its backup handles active. Every backup
