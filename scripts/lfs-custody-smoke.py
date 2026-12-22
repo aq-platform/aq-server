@@ -444,8 +444,16 @@ class ImageBackend(stack.ImageBackend):
 
     def refresh_sources(self):
         # Immutable source; never bootstrap LFS or refresh from the upstream
-        # while demonstrating central custody with that upstream offline.
-        return None
+        # while demonstrating central custody with that upstream offline. The
+        # owner availability observation still expires after 30 s, and phase
+        # preparation refuses stale health (CI run 51055953653).
+        if not self.configured or time.monotonic() - self.last_sync < stack.SYNC_EVERY_S:
+            return
+        self.last_sync = time.monotonic()
+        try:
+            self.profiled("observe")
+        except hs.ScenarioError:
+            pass
 
     def block_upstream(self):
         super().block_upstream()
