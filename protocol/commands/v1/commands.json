@@ -655,7 +655,7 @@
           }
         }
       },
-      "summary": "One execution attempt's state",
+      "summary": "One execution attempt's state, including worker_build: the node's registered worker_version captured when offered and worker_commit (the 8-40 hex commit suffix after +, or null when unavailable); null for attempts predating build capture",
       "target": {
         "rule": "own"
       }
@@ -18408,7 +18408,7 @@
           }
         }
       },
-      "summary": "A task's attempts and work",
+      "summary": "A task's attempts and work; execution.worker_build captures the node's registered worker_version and worker_commit when offered (null for older attempts); see HumanWorkerBuild in protocol/human-graph/v1/schema.json",
       "target": {
         "param": "task_id",
         "rule": "task"

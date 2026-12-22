@@ -77,6 +77,8 @@ jobs:
           python3 scripts/test-worker-session-vendor.py
       - name: Verify the worker parser/catalog drift check
         run: python3 scripts/test-observation-parsers.py
+      - name: Verify recovery smoke restart comparisons (no Docker)
+        run: python3 scripts/test-recovery-smoke.py
       - name: Verify the pinned independent session contract
         run: python3 scripts/check-session-contract.py
       - name: Verify pinned aq-git sources and Docker build stages
@@ -735,10 +737,6 @@ jobs:
       - name: Start the dedicated rootless sandbox daemon
         run: scripts/ci-sandbox-socket
       - name: scripts/handoff-smoke --case checkpoint-handoff
-        # shortcut: not yet required. The successor's result is settled away before its push
-        # (worker slot report race, aq-worker fix/report-finishing-slots); remove this line once
-        # the server pins the fixed worker.
-        continue-on-error: true
         env:
           AQ_HANDOFF_EVIDENCE_DIR: ${{ runner.temp }}/two-worker-recovery
         run: scripts/handoff-smoke --case checkpoint-handoff

@@ -147,8 +147,7 @@ the sandbox socket, as required. It did not run an image case.
 
 The focused command below passed 14 tests, with 0 failures and 0 ignored,
 using PostgreSQL 17.12. The first build completed in 24m 56s; the tests ran in
-102.68s. Unlike the previous attempt's SIGKILL, this one-job build completed.
-The fixtures use real private PostgreSQL state and a peer double; they are not
+102.68s. The fixtures use real private PostgreSQL state and a peer double; they are not
 full service process-loss evidence. Build output and caches stayed in `/tmp`.
 
 ```sh
@@ -159,8 +158,8 @@ CARGO_HOME=/tmp/aq-cargo CARGO_BUILD_JOBS=1 \
   native_offers::git_grant::source_inventories::lfs_ -- --nocapture
 ```
 
-The selected worker is `54aa2f7a0177022cefc1e148b818ae77cd5afbae`
-(archive `515489ba995877aa050babe9bd1fabad26f9acce9e21d79ab374e6ea519e5e6b`),
+The selected worker is `3ebb6195dfdad3dc28ed1b837798f93e3d0ee4e8`
+(archive `80cf1aaed5497a1a014ae5e2bb6062e2e0464183ec690e8ed61132a729a90034`),
 and the Git service is `71a9f7bd3edf807403d548492361b75c4c70a89e`
 (archive `711d850f9fd1b60f2f65351f369ca15dfeac2b8a27af5e245e28813bfc979225`).
 The image evidence must supply actual runtime program and image digests;
@@ -178,3 +177,44 @@ failures, corrupt bytes and lost backups.
 `python3 scripts/test-lfs-custody.py --download-lfs` passed 25 tests. The four
 boundary entries remain service scenarios pending protected CI; the recorded
 backend and local proxy/channel results are not full service outcomes.
+
+The resolved working tree includes main `47bb31768cad345c15ebecad765a3c22be023f7d`,
+including its worker finishing-slot fix and required X7 plain image job. The
+temporary Git merge is clean and has main as an ancestor; no conflict paths
+remain in that resolved tree. AQ's request to record the merge returned HTTP
+502 with `commit_failed`, `effect: unknown`, including identical-snapshot
+retries. A fresh fetch of the task branch still returned `5718696131fe8f9bfcc230f641f6a2a2508d3981`;
+`git -c safe.directory=/aq/git-source --git-dir=/aq/git-source merge-base
+--is-ancestor main requested/aq/7fd372a2-d030-5c0c-9f60-833e72cbe1e5`
+returned 1. AQ must record the actual main merge before publication. A supervisor message requests
+that confirmation. Copying the resolved files alone does not establish branch
+ancestry.
+
+Post-integration checks passed: `python3 scripts/test-lfs-custody.py
+--download-lfs` (25), `python3 scripts/test-handoff-smoke.py` (31), `python3
+scripts/test-checkpoint-runtime.py` (28), `python3 scripts/test-ci-scope.py` (6),
+`python3 scripts/test-observation-parsers.py` (15), `python3
+scripts/check-worker-candidate.py`, `python3 scripts/checkpoint-runtime.py
+inputs`, and `python3 scripts/refresh-runtime-inputs.py stages --check` (no
+regeneration). These input checks select the new `3ebb6195` worker above.
+`CARGO_HOME=/tmp/aq-cargo CARGO_TARGET_DIR=/tmp/aq-target cargo fmt --all
+--check` and `CARGO_HOME=/tmp/aq-cargo CARGO_TARGET_DIR=/tmp/aq-target python3
+scripts/check-test-targets.py` passed. `python3 scripts/renumber-migrations.py
+--root /tmp/aq-integrate --base origin/main --check` reported zero new
+migrations and no renumbering; `python3 scripts/migration_catalog.py` returned
+342. Numbers remain provisional until delivery.
+
+The focused Rust command above also passed after applying main `47bb3176`:
+14 passed, 0 failed, 0 ignored (539 filtered out), in 65.33s after a 12m 14s
+rebuild. The main integration adds migration 0342; no task migration was added.
+The four full image cases and their exact image/program digest artifacts remain
+pending protected CI on the integrated candidate. The coding sandbox preflight
+correctly refuses missing Docker and the dedicated sandbox socket.
+
+After the document updates were set aside, AQ also failed to record the exact
+resolved merge snapshot (`commit_failed`, HTTP 502, unknown effect). A subsequent
+fresh task-branch fetch still returned `57186961`, so that retry did not establish
+main ancestry on the remote branch. Final evidence updates are restored in this
+working tree for AQ delivery; they must be recorded separately after the real
+main merge. No hosted run of the unintegrated branch is counted as verification
+of this candidate.
