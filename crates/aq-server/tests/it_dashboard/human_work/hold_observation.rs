@@ -844,13 +844,31 @@ async fn lists_classify_awaiting_checks_only_with_current_finished_result_eviden
         ("missing", "", false),
         ("pending", "", true),
         ("running", "", true),
-        ("failed", "UPDATE delivery_pull_requests SET checks_state='failure'", false),
-        ("closed", "UPDATE delivery_pull_requests SET state='closed'", false),
-        ("stale", "UPDATE work_delivery_observations SET stale=true", false),
-        ("expired", "UPDATE work_delivery_observations SET valid_until_ms=1", false),
+        (
+            "failed",
+            "UPDATE delivery_pull_requests SET checks_state='failed'",
+            false,
+        ),
+        (
+            "closed",
+            "UPDATE delivery_pull_requests SET state='closed'",
+            false,
+        ),
+        (
+            "stale",
+            "UPDATE work_delivery_observations SET stale=true",
+            false,
+        ),
+        (
+            "expired",
+            "UPDATE work_delivery_observations SET valid_until_ms=1",
+            false,
+        ),
     ] {
         sqlx::query("UPDATE delivery_pull_requests SET state='open',checks_state='pending'")
-            .execute(&pool).await.unwrap();
+            .execute(&pool)
+            .await
+            .unwrap();
         if label != "missing" {
             forge(&x, report, Forge::Checks, READ + 50).await;
         }
@@ -860,7 +878,11 @@ async fn lists_classify_awaiting_checks_only_with_current_finished_result_eviden
         for all in [false, true] {
             let rows = x.rows(all, "state=held").await;
             assert_eq!(rows.len(), 1, "{label}: {rows:?}");
-            assert_eq!(rows[0]["reason"]["code"] == "awaiting_checks", expected, "{label}: {rows:?}");
+            assert_eq!(
+                rows[0]["reason"]["code"] == "awaiting_checks",
+                expected,
+                "{label}: {rows:?}"
+            );
             if expected {
                 assert_eq!(rows[0]["reason"]["valid_until_ms"], READ + 1050);
             }

@@ -182,6 +182,19 @@ mod tests {
     }
 
     #[test]
+    fn awaiting_checks_reason_and_queue_precedence() {
+        let mut readiness = json!({"state":"held","reasons":[],"awaiting_checks_until_ms":60000});
+        assert_eq!(
+            reason(&readiness),
+            Some(json!({"code":"awaiting_checks","valid_until_ms":60000}))
+        );
+        readiness["merge_queued_until_ms"] = json!(70000);
+        assert_eq!(reason(&readiness).unwrap()["code"], "merge_queued");
+        readiness["state"] = json!("running");
+        assert_eq!(reason(&readiness), None);
+    }
+
+    #[test]
     fn reason_names_prerequisites_hierarchy_and_holds() {
         let waiting = json!({"state":"waiting","blockers":[
             {"satisfied":false},{"satisfied":true},{"satisfied":null}],"reasons":[]});

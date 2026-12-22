@@ -539,6 +539,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repository_build_wrapper_keeps_stage_and_errors_in_the_receipt() {
+        use crate::executor::execute;
+        use crate::protocol::{DETAIL_MAX_BYTES, ErrorCode};
+        use crate::settle::from_receipt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("release.sh");
+        let secret = ["private", "value"].join("-");
+        std::fs::write(
+            &script,
+            format!("echo 'stage: native overlay'\necho 'command: docker build --network=none .'\nseq 1 5000\necho 'password={secret}'\necho 'error: native composition failed' >&2\nexit 7\n"),
+        )
+        .unwrap();
+        let wrapper = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/log-build.py");
+        let logs = dir.path().join("operations");
+        let h = host_at(
+            dir.path(),
+            &format!("build=['python3',{wrapper:?},'--log-dir',{logs:?},'--','sh',{script:?}]"),
+        );
+        let req = request();
+        let receipt = execute(&h, &req, &|| 0).await;
+        assert_eq!(receipt.error, Some(ErrorCode::BuildFailed));
+        assert!(receipt.well_formed());
+        let spool = Spool::new(dir.path());
+        spool.write_receipt(&receipt).unwrap();
+        let persisted = spool.receipt(req.operation_id).unwrap().unwrap();
+        let detail = from_receipt(req.kind, req.commit.as_deref(), &persisted).detail;
+        for expected in [
+            "stage: native overlay",
+            "command: docker build --network=none .",
+            "exit code: 7",
+            "error: native composition failed",
+            "password=[redacted]",
+        ] {
+            assert!(detail.contains(expected), "{detail}");
+        }
+        assert!(detail.len() <= DETAIL_MAX_BYTES);
+        assert!(!detail.contains(&secret), "{detail}");
+        assert!(
+            logs.join(req.operation_id.to_string())
+                .join("release-build.log")
+                .is_file()
+        );
+    }
+
+    #[tokio::test]
     async fn a_private_release_build_log_reaches_the_failed_receipt_and_settlement() {
         use crate::executor::execute;
         use crate::protocol::{DETAIL_MAX_BYTES, ErrorCode, Outcome};
