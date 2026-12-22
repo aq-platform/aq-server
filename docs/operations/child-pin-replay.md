@@ -7,8 +7,8 @@ with a 1,048,576-byte LFS asset. They reuse the two-worker suite's scenario
 runner (`handoff_scenarios.Runner`), release identities, assertion accounting,
 sanitization and teardown. They do **not** qualify two run-native workers,
 Graph child-first delivery, squash settlement or lost publication responses.
-The packaged handoff's existing attempt-end race remains documented in
-[two-worker-recovery.md](two-worker-recovery.md).
+The packaged plain handoff is green after the worker's finishing-slot fix;
+[two-worker-recovery.md](two-worker-recovery.md) records that result.
 
 The real-peer tests are explicitly selected (zero selected tests fails):
 
