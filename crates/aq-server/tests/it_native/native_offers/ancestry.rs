@@ -2277,8 +2277,33 @@ async fn retained_binding_recovery(conflicting: bool) {
         // admission, as in the production failure. It must never be overwritten.
         sqlx::query("INSERT INTO retained_local_integration_attempts(operation_id,attempt_id) VALUES($1,$2)")
             .bind(operation).bind(predecessor).execute(&pool).await.unwrap();
+        // A sequence survives rollback and proves publication reached the
+        // conflicting insert before moving on to the sibling.
+        sqlx::raw_sql(
+            "CREATE SEQUENCE retained_binding_insert_calls;
+             CREATE FUNCTION observe_retained_binding() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+               PERFORM nextval('retained_binding_insert_calls');
+               RETURN NEW;
+             END $$;
+             CREATE TRIGGER observe_retained_binding BEFORE INSERT
+             ON retained_local_integration_attempts FOR EACH ROW
+             EXECUTE FUNCTION observe_retained_binding();",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         let other = f.offer().await;
         assert_eq!(other.offered.lifecycle_binding.task_id, f.case.second_task);
+        let reached_insert: bool =
+            sqlx::query_scalar("SELECT is_called FROM retained_binding_insert_calls")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(
+            reached_insert,
+            "publication must encounter the conflicting identity"
+        );
         assembled(&f.case).await;
         assert!(aq_machine_control::offer_assembly::current(project, task).is_none());
         let attempts: i64 =

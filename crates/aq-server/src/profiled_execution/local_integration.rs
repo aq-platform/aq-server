@@ -281,12 +281,12 @@ mod tests {
         .execute(&mut conn)
         .await
         .unwrap();
-        sqlx::raw_sql(include_str!(
-            "../../migrations/0217_retained_local_integrations.sql"
-        ))
-        .execute(&mut conn)
-        .await
-        .unwrap();
+        let version = crate::test_support::migration("retained_local_integrations");
+        let (_, migration) = crate::migration_catalog::MIGRATIONS
+            .iter()
+            .find(|(number, _)| *number as u32 == version)
+            .unwrap();
+        sqlx::raw_sql(migration).execute(&mut conn).await.unwrap();
         let operations = [Uuid::new_v4(), Uuid::new_v4()];
         let attempts = [Uuid::new_v4(), Uuid::new_v4()];
         for (operation, attempt) in operations.into_iter().zip(attempts) {
