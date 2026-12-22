@@ -513,6 +513,8 @@ struct ReapprovalFixture {
 impl ReapprovalFixture {
     async fn new() -> Self {
         let fixture = setup(Some("workspace.share.read")).await;
+        fixture.c.metadata.lock().unwrap()["aq:project_id"] =
+            json!(fixture.c.env.lineage.project_id);
         assert_eq!(request(&fixture, "read").await.0, 200);
         let state = &fixture.c.env.env.state;
         let pool = &fixture.c.env.env.pool;
@@ -633,6 +635,13 @@ async fn binding_reapproval_refuses_scope_mismatch() {
         f.answer(&answer).await;
         let (status, response) = f.apply(f.params.clone()).await;
         assert_eq!(status, 403, "{field}: {response}");
+        assert!(
+            response["message"]
+                .as_str()
+                .unwrap()
+                .contains("matching answered owner decision required"),
+            "{response}"
+        );
         f.unchanged().await;
     }
     f.answer(&f.approval).await;
@@ -651,6 +660,13 @@ async fn binding_reapproval_refuses_missing_answer() {
         params["decision_revision"] = json!(revision);
         let (status, response) = f.apply(params).await;
         assert_eq!(status, 403, "{response}");
+        assert!(
+            response["message"]
+                .as_str()
+                .unwrap()
+                .contains("matching answered owner decision required"),
+            "{response}"
+        );
         f.unchanged().await;
     }
     let mut missing = f.params.clone();
