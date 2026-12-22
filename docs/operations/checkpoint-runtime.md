@@ -12,7 +12,7 @@ Every input is pinned, and the driver refuses a mismatch before anything is buil
 
 | Input | Identity |
 | --- | --- |
-| Worker source | aq-worker `54aa2f7a0177022cefc1e148b818ae77cd5afbae` (0.5.1), `vendor/aq-worker-source.tar.gz` SHA-256 `515489ba995877aa050babe9bd1fabad26f9acce9e21d79ab374e6ea519e5e6b` |
+| Worker source | aq-worker `3ebb6195dfdad3dc28ed1b837798f93e3d0ee4e8` (0.5.1), `vendor/aq-worker-source.tar.gz` SHA-256 `80cf1aaed5497a1a014ae5e2bb6062e2e0464183ec690e8ed61132a729a90034` |
 | aq-git | 0.2.0 at `71a9f7bd3edf807403d548492361b75c4c70a89e`, source archive `711d850f9fd1b60f2f65351f369ca15dfeac2b8a27af5e245e28813bfc979225`, built by worker-base's `aq-git-build` stage (attestation `/usr/share/agent-q/aq-git-build.json`) |
 | Git / Git LFS | 2.56.0 (`26c56c296b38c0695b26fa95f475f1d01704d2d38e73465ca30b0b2f5dc789d3`) / official 3.8.1 (`e72cf723a4a660438862282e8aecf3885fc8123e88bfcad534cf6b941a354b75`), from worker-base |
 | tmux | 3.4 (`551ab8dea0bf505c0ad6b7bb35ef567cdde0ccb84357df142c254f35a23e19aa`) with the worker's `packaging/tmux/tmux-3.4-vs16-padding.patch` (`2d87c9026274d8d024114eea34524c9edab7d7e1f640c852d98a38e6cd4dabf4`) |
@@ -73,8 +73,8 @@ holding only the files in `CONTEXT_FILES`:
 
 ```sh
 docker build -f Dockerfile.worker --target checkpoint-runtime \
-  --build-arg AQ_SOURCE_REVISION=54aa2f7a0177022cefc1e148b818ae77cd5afbae \
-  --build-arg AQ_WORKER_ARCHIVE_SHA256=515489ba995877aa050babe9bd1fabad26f9acce9e21d79ab374e6ea519e5e6b \
+  --build-arg AQ_SOURCE_REVISION=3ebb6195dfdad3dc28ed1b837798f93e3d0ee4e8 \
+  --build-arg AQ_WORKER_ARCHIVE_SHA256=80cf1aaed5497a1a014ae5e2bb6062e2e0464183ec690e8ed61132a729a90034 \
   --build-arg AQ_VERSION=0.5.1 --build-arg CARGO_PROFILE=ci-image -t aq-checkpoint-runtime:local .
 ```
 
