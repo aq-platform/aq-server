@@ -7,6 +7,7 @@ service and discard the held reply. Control is only for isolated CI fixtures.
 No headers or arbitrary bodies are retained in the event log.
 """
 import argparse
+import collections
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -35,6 +36,8 @@ class Coordinator:
         self.lock = threading.Lock()
         self.rule = None
         self.events = []
+        # Diagnostics only: method, path without query, status. Never headers or bodies.
+        self.requests = collections.deque(maxlen=400)
         self.release = threading.Event()
         self.aborted = False
 
@@ -106,9 +109,15 @@ class Coordinator:
             self.events.append({"event": "task_ref_push", "old": old, "new": new,
                                 "reference": reference, "accepted": accepted})
 
+    def outcome(self, method, path, status):
+        path = urlsplit(path).path
+        if not path.endswith("/profiled/poll"):
+            with self.lock:
+                self.requests.append({"method": method, "path": path, "status": status})
+
     def snapshot(self):
         with self.lock:
-            return {"armed": self.rule, "events": list(self.events)}
+            return {"armed": self.rule, "events": list(self.events), "requests": list(self.requests)}
 
 
 class Proxy(BaseHTTPRequestHandler):
@@ -167,6 +176,7 @@ class Proxy(BaseHTTPRequestHandler):
                 if not gate.boundary("response", self.command, self.path, self.headers, response.status, data):
                     self.close_connection = True
                     return
+                gate.outcome(self.command, self.path, response.status)
                 self.send_response(response.status)
                 for key, value in response.getheaders():
                     if key.lower() not in HOP:
@@ -180,6 +190,7 @@ class Proxy(BaseHTTPRequestHandler):
                 peer.close()
         except (OSError, ValueError, RuntimeError, http.client.HTTPException):
             self.close_connection = True
+            self.server.coordinator.outcome(self.command, self.path, 502)
             # No arbitrary peer exception text (it may contain a credential).
             try:
                 self.send_error(502, "disposable boundary proxy failed")
