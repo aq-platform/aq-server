@@ -1,0 +1,599 @@
+diff --git a/crates/aq-agent-channel/src/channel.rs b/crates/aq-agent-channel/src/channel.rs
+index bb6b9ccf..bcb9c4ff 100644
+--- a/crates/aq-agent-channel/src/channel.rs
++++ b/crates/aq-agent-channel/src/channel.rs
+@@ -159,7 +159,7 @@ impl Credentials for Shared {
+             return Some(Box::pin(async { Err(crate::CheckpointError::Busy) }));
+         };
+         Some(Box::pin(async move {
+-            let late = Err(crate::CheckpointError::PushFailed);
++            let late = Err(crate::CheckpointError::TimedOut);
+             let pushed = push(crate::CheckpointGuard(guard), record);
+             tokio::time::timeout(REQUEST_TIMEOUT, pushed)
+                 .await
+@@ -175,7 +175,7 @@ impl Credentials for Shared {
+             return Some(Box::pin(async { Err(crate::CheckpointError::Busy) }));
+         };
+         Some(Box::pin(async move {
+-            let late = Err(crate::CheckpointError::PushFailed);
++            let late = Err(crate::CheckpointError::TimedOut);
+             let fetched = fetch(crate::CheckpointGuard(guard), reference);
+             tokio::time::timeout(REQUEST_TIMEOUT, fetched)
+                 .await
+@@ -542,6 +542,7 @@ fn remove(directory: &Path) -> Result<()> {
+ 
+ async fn handle(shared: Arc<Shared>, mut stream: UnixStream) {
+     let started = Instant::now();
++    let request_id = Uuid::new_v4();
+     let mut seen = Seen::default();
+     let rules = Rules {
+         host: None,
+@@ -559,13 +560,13 @@ async fn handle(shared: Arc<Shared>, mut stream: UnixStream) {
+     )
+     .await
+     .unwrap_or(Err(Failure::Upstream));
+-    let done = outcome.unwrap_or_else(|failure| failure_response(failure, &seen.path));
++    let done = outcome.unwrap_or_else(|failure| failure_response(failure, &seen.path, request_id));
+     let status = done.status;
+     let _ = tokio::time::timeout(Duration::from_secs(5), stream.write_all(&done.response)).await;
+     let _ = stream.shutdown().await;
+     drain_refused_input(&mut stream).await;
+     tracing::info!(target: "aq_agent_channel", attempt_id = %shared.attempt_id,
+-        method = %seen.method, path = %seen.path, status,
++        request_id = %request_id, method = %seen.method, path = %seen.path, status,
+         duration_ms = started.elapsed().as_millis() as u64, "agent channel request");
+     match done.refused.as_deref() {
+         // The server has revoked the verifier (cancel, closure, disposition).
+@@ -598,7 +599,25 @@ async fn drain_refused_input(stream: &mut UnixStream) {
+     .await;
+ }
+ 
+-fn failure_response(failure: Failure, path: &str) -> crate::forward::Forwarded {
++fn failure_response(failure: Failure, path: &str, request_id: Uuid) -> crate::forward::Forwarded {
++    let cause = match &failure {
++        #[cfg(feature = "environment-try")]
++        Failure::Record(error) | Failure::Checkpoint(error) | Failure::Fetch(error) => {
++            match error {
++                crate::CheckpointError::Refused => "content_refused",
++                crate::CheckpointError::PushFailed => "node_checkpoint_failed",
++                crate::CheckpointError::Failed(cause) => cause,
++                crate::CheckpointError::TimedOut => "checkpoint_timeout",
++                crate::CheckpointError::InvalidCommit => "invalid_commit_id",
++                crate::CheckpointError::Busy => "checkpoint_busy",
++                crate::CheckpointError::MergeRefused(_) => "merge_validation_refused",
++                crate::CheckpointError::FetchRefused(_) => "branch_fetch_refused",
++            }
++        }
++        Failure::Refused(_) => "request_refused",
++        Failure::Framing => "invalid_request_framing",
++        Failure::Upstream => "channel_request_unconfirmed",
++    };
+     let (status, code, message, effect) = match &failure {
+         Failure::Refused(why) => (403, "channel_refused", *why, "not_applied"),
+         #[cfg(feature = "environment-try")]
+@@ -639,7 +658,11 @@ fn failure_response(failure: Failure, path: &str) -> crate::forward::Forwarded {
+         ),
+         #[cfg(feature = "environment-try")]
+         Failure::Checkpoint(
+-            crate::CheckpointError::PushFailed | crate::CheckpointError::FetchRefused(_),
++            crate::CheckpointError::PushFailed
++            | crate::CheckpointError::FetchRefused(_)
++            | crate::CheckpointError::Failed(_)
++            | crate::CheckpointError::TimedOut
++            | crate::CheckpointError::InvalidCommit,
+         ) => (
+             502,
+             "checkpoint_push_failed",
+@@ -662,7 +685,11 @@ fn failure_response(failure: Failure, path: &str) -> crate::forward::Forwarded {
+         ),
+         #[cfg(feature = "environment-try")]
+         Failure::Record(
+-            crate::CheckpointError::PushFailed | crate::CheckpointError::FetchRefused(_),
++            crate::CheckpointError::PushFailed
++            | crate::CheckpointError::FetchRefused(_)
++            | crate::CheckpointError::Failed(_)
++            | crate::CheckpointError::TimedOut
++            | crate::CheckpointError::InvalidCommit,
+         ) => (
+             502,
+             "commit_failed",
+@@ -692,6 +719,10 @@ fn failure_response(failure: Failure, path: &str) -> crate::forward::Forwarded {
+         body["held"] = serde_json::json!([]);
+         body["request_id"] = serde_json::Value::Null;
+     }
++    if path == "/v1/agent/workspace/commits" {
++        body["request_id"] = serde_json::json!(request_id);
++        body["cause_code"] = serde_json::json!(cause);
++    }
+     let body = body.to_string();
+     let head = format!(
+         "HTTP/1.1 {status} Channel\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+diff --git a/crates/aq-agent-channel/src/checkpoint.rs b/crates/aq-agent-channel/src/checkpoint.rs
+index 53ad13d5..93ecab6f 100644
+--- a/crates/aq-agent-channel/src/checkpoint.rs
++++ b/crates/aq-agent-channel/src/checkpoint.rs
+@@ -27,6 +27,12 @@ pub enum CheckpointError {
+     Refused,
+     /// The snapshot, commit or push failed, or outran the request timeout.
+     PushFailed,
++    /// A known node stage failed; the cause is a fixed code, never raw Git output.
++    Failed(&'static str),
++    /// The request stopped waiting while node work may still be running.
++    TimedOut,
++    /// The node returned something other than a full object ID.
++    InvalidCommit,
+     /// Another try of this attempt still holds its [`CheckpointGuard`].
+     Busy,
+     /// The trusted node refused to merge this snapshot before recording any commit.
+@@ -117,7 +123,7 @@ pub(crate) async fn record(
+         ))?;
+     let commit = recorded.await.map_err(Failure::Record)?;
+     if !object_id(&commit) {
+-        return Err(Failure::Record(CheckpointError::PushFailed));
++        return Err(Failure::Record(CheckpointError::InvalidCommit));
+     }
+     Ok(applied(
+         serde_json::json!({"commit": commit, "effect": "applied"}),
+diff --git a/crates/aq-agent-channel/src/tests/checkpoint.rs b/crates/aq-agent-channel/src/tests/checkpoint.rs
+index 6c02d66b..0496f54a 100644
+--- a/crates/aq-agent-channel/src/tests/checkpoint.rs
++++ b/crates/aq-agent-channel/src/tests/checkpoint.rs
+@@ -519,7 +519,11 @@ async fn a_commit_request_is_refused_without_a_node_or_with_a_bad_message() {
+         (r#"{"message":"m","commit":"x"}"#, 400),
+         ("[1]", 400),
+     ] {
+-        assert_eq!(send(&socket, "POST", path, body).await.0, status, "{body}");
++        let (got, answer) = send(&socket, "POST", path, body).await;
++        assert_eq!(got, status, "{body}");
++        let answer = json(answer.as_bytes());
++        Uuid::parse_str(answer["request_id"].as_str().unwrap()).unwrap();
++        assert!(!answer["cause_code"].as_str().unwrap().is_empty());
+     }
+     assert_eq!(calls.load(Ordering::SeqCst), 0, "no snapshot ran");
+     for (outcome, status, code, effect) in [
+@@ -535,11 +539,31 @@ async fn a_commit_request_is_refused_without_a_node_or_with_a_bad_message() {
+             "commit_failed",
+             "unknown",
+         ),
++        (
++            Err(CheckpointError::TimedOut),
++            502,
++            "commit_failed",
++            "unknown",
++        ),
++        (
++            Err(CheckpointError::Failed("merge_tree_failed")),
++            502,
++            "commit_failed",
++            "unknown",
++        ),
++        (
++            Err(CheckpointError::Busy),
++            502,
++            "commit_failed",
++            "not_applied",
++        ),
+         (Ok("HEAD"), 502, "commit_failed", "unknown"),
+     ] {
+         channel.set_checkpoint(fake(outcome).0);
+         let (got, answer) = send(&socket, "POST", path, r#"{"message":"m"}"#).await;
+         let answer = json(answer.as_bytes());
++        Uuid::parse_str(answer["request_id"].as_str().unwrap()).unwrap();
++        assert!(!answer["cause_code"].as_str().unwrap().is_empty());
+         assert_eq!(
+             (got, answer["code"].as_str(), answer["effect"].as_str()),
+             (status, Some(code), Some(effect))
+@@ -659,3 +683,171 @@ fn a_fetch_request_moves_main_to_central_main_and_reports_refusals() {
+     assert!(note.contains(crate::FETCH_PATH) && note.contains(socket));
+     assert!(aq_node_git::COMMIT_NOTE.contains(crate::COMMIT_PATH));
+ }
++
++/// A task behind main supplies the complete clean merge, including new migrations.
++#[test]
++fn clean_merge_checkpoint_includes_migrations_and_both_parents() {
++    clean_merge_checkpoint(false);
++}
++
++#[test]
++fn effect_unknown_merge_rereads_task_ref_and_retries_without_duplicate_commit() {
++    clean_merge_checkpoint(true);
++}
++
++fn clean_merge_checkpoint(lose_reply: bool) {
++    use aq_node_git::test_support::{self as git, Central};
++    let central = Central::start();
++    let initial = central.head("refs/heads/main").unwrap();
++    let base = central.commit(
++        "refs/heads/main",
++        &initial,
++        "a.txt",
++        "first\n\nsecond\n\nthird\n",
++    );
++    let task = central.commit(
++        "refs/heads/aq/merge-clean",
++        &base,
++        "a.txt",
++        "task\n\nsecond\n\nthird\n",
++    );
++    std::fs::create_dir_all(central.dir.path().join("seed/migrations")).unwrap();
++    let migration = "migrations/0001_new.sql";
++    let main = central.commit("refs/heads/main", &base, migration, "SELECT 1;\n");
++    let main = central.commit(
++        "refs/heads/main",
++        &main,
++        "a.txt",
++        "first\n\nsecond\n\nmain\n",
++    );
++    let state = tempfile::tempdir().unwrap();
++    git::node(state.path())
++        .seed(&git::remote(&central), Uuid::from_u128(7), &|| false)
++        .unwrap();
++    let node = Arc::new(git::config(state.path()).node(git::remote(&central)));
++    let path = git::at(state.path(), 103);
++    let runtime = tokio::runtime::Runtime::new().unwrap();
++    runtime.block_on(async {
++        let mut grant = central.grant("merge-clean", Some(task.clone()));
++        grant.base = base;
++        grant.allow_merge = true;
++        node.start(Uuid::from_u128(103), path.clone(), grant)
++            .await
++            .unwrap();
++        let (origin, seen) = recorder().await;
++        let root = tempfile::tempdir().unwrap();
++        let channel = open(&origin, root.path()).await;
++        let (snapshot, at) = (node.clone(), path.clone());
++        let calls = Arc::new(AtomicU64::new(0));
++        channel.set_checkpoint(Arc::new(move |guard, record| {
++            let (node, at) = (snapshot.clone(), at.clone());
++            let lose_reply = lose_reply && calls.fetch_add(1, Ordering::SeqCst) == 0;
++            Box::pin(async move {
++                let commit = node
++                    .checkpoint(
++                        at,
++                        record.map(|r| (r.message, r.merge)),
++                        None,
++                        move |tree| {
++                            std::fs::create_dir_all(tree.join("migrations"))?;
++                            std::fs::write(tree.join(migration), "SELECT 1;\n")?;
++                            std::fs::write(tree.join("a.txt"), "task\n\nsecond\n\nmain\n")?;
++                            Ok(())
++                        },
++                        guard,
++                    )
++                    .await
++                    .map_err(|error| {
++                        eprintln!("checkpoint error: {error:#}");
++                        CheckpointError::Failed("git_record_failed")
++                    })?;
++                if lose_reply {
++                    Err(CheckpointError::Failed("commit_confirmation_lost"))
++                } else {
++                    Ok(commit)
++                }
++            })
++        }));
++        let body = r#"{"message":"Merge main","merge":"main"}"#;
++        if lose_reply {
++            let (status, answer) =
++                send(&channel.socket_path(), "POST", crate::COMMIT_PATH, body).await;
++            let answer = json(answer.as_bytes());
++            assert_eq!(status, 502);
++            assert_eq!(answer["effect"], "unknown");
++            assert_eq!(answer["cause_code"], "commit_confirmation_lost");
++            Uuid::parse_str(answer["request_id"].as_str().unwrap()).unwrap();
++            node.pushed(&path).await;
++            let (fetcher, at) = (node.clone(), path.clone());
++            channel.set_fetcher(Arc::new(move |guard, reference| {
++                let (node, path) = (fetcher.clone(), at.clone());
++                Box::pin(async move {
++                    node.fetch(path, reference, |_, _| Ok(()), guard)
++                        .await
++                        .map_err(|_| CheckpointError::Failed("branch_fetch_failed"))
++                })
++            }));
++            // Re-read through the same channel available to the agent, rather
++            // than treating an unknown effect as proof nothing was recorded.
++            let (status, answer) = send(
++                &channel.socket_path(),
++                "POST",
++                crate::FETCH_PATH,
++                r#"{"ref":"aq/merge-clean"}"#,
++            )
++            .await;
++            assert_eq!(status, 200, "{answer}");
++            let landed = json(answer.as_bytes())["commit"]
++                .as_str()
++                .unwrap()
++                .to_owned();
++            assert_ne!(
++                landed, task,
++                "the merge landed despite the lost confirmation"
++            );
++            let (status, answer) =
++                send(&channel.socket_path(), "POST", crate::COMMIT_PATH, body).await;
++            assert_eq!(status, 200, "{answer}");
++            assert_eq!(
++                json(answer.as_bytes())["commit"],
++                landed,
++                "same snapshot is idempotent"
++            );
++            assert_eq!(
++                git::git(
++                    &path,
++                    &[
++                        "rev-list",
++                        "--count",
++                        &format!("{task}..HEAD"),
++                        &format!("^{main}")
++                    ]
++                ),
++                "1"
++            );
++        }
++        let (status, answer) = send(&channel.socket_path(), "POST", crate::COMMIT_PATH, body).await;
++        assert_eq!(status, 200, "{answer}");
++        let answer = json(answer.as_bytes());
++        let commit = answer["commit"].as_str().unwrap();
++        node.pushed(&path).await;
++        assert_eq!(
++            central.head("refs/heads/aq/merge-clean").as_deref(),
++            Some(commit)
++        );
++        assert_eq!(
++            git::git(&path, &["show", "-s", "--format=%P", commit]),
++            format!("{task} {main}")
++        );
++        assert_eq!(
++            git::git(&path, &["show", &format!("{commit}:{migration}")]),
++            "SELECT 1;"
++        );
++        assert_eq!(
++            git::git(&path, &["show", &format!("{commit}:a.txt")]),
++            "task\n\nsecond\n\nmain"
++        );
++        assert!(seen.lock().unwrap().is_empty());
++        channel.stop().await.unwrap();
++    });
++}
+diff --git a/crates/aq-node-git/src/lib.rs b/crates/aq-node-git/src/lib.rs
+index 50a445bd..b0566003 100644
+--- a/crates/aq-node-git/src/lib.rs
++++ b/crates/aq-node-git/src/lib.rs
+@@ -877,7 +877,20 @@ impl Node {
+             let author = author.as_ref().map(GitAuthor::identity);
+             match record {
+                 Some((message, merge)) => {
+-                    git.record_snapshot(&worktree, &message, merge.as_deref(), author, fill)
++                    let via = git.via(
++                        &worktree.repository,
++                        &remote,
++                        Scope::Attempt(worktree.attempt),
++                        &worktree.grant.endpoint,
++                    )?;
++                    git.record_snapshot(
++                        &worktree,
++                        &message,
++                        merge.as_deref(),
++                        author,
++                        Some(via),
++                        fill,
++                    )
+                 }
+                 None => {
+                     let message = format!("AQ attempt {}", worktree.attempt);
+@@ -1676,7 +1689,7 @@ impl NodeGit {
+         author: Option<(&str, &str)>,
+         fill: impl FnOnce(&Path) -> Result<()>,
+     ) -> Result<String> {
+-        self.record_snapshot(worktree, message, None, author, fill)
++        self.record_snapshot(worktree, message, None, author, None, fill)
+     }
+ 
+     #[cfg(feature = "environment-try")]
+@@ -1686,6 +1699,7 @@ impl NodeGit {
+         message: &str,
+         merge: Option<&str>,
+         author: Option<(&str, &str)>,
++        via: Option<Via>,
+         fill: impl FnOnce(&Path) -> Result<()>,
+     ) -> Result<String> {
+         let target = merge
+@@ -1697,9 +1711,14 @@ impl NodeGit {
+             .transpose()?;
+         self.snapshot(worktree, message, author, fill, |head, commit| {
+             let commit = match target {
+-                Some(target) => {
+-                    self.merged_snapshot(&worktree.path, head, target, &commit, message, author)?
+-                }
++                Some(target) => self.merged_snapshot(
++                    &worktree.path,
++                    (head, target),
++                    &commit,
++                    message,
++                    author,
++                    via,
++                )?,
+                 None => commit,
+             };
+             if commit != head {
+diff --git a/crates/aq-node-git/src/record_merge.rs b/crates/aq-node-git/src/record_merge.rs
+index 664f712f..798310ee 100644
+--- a/crates/aq-node-git/src/record_merge.rs
++++ b/crates/aq-node-git/src/record_merge.rs
+@@ -15,12 +15,13 @@ impl NodeGit {
+     pub(super) fn merged_snapshot(
+         &self,
+         path: &Path,
+-        head: &str,
+-        target: &str,
++        parents: (&str, &str),
+         snapshot: &str,
+         message: &str,
+         author: Option<(&str, &str)>,
++        via: Option<Via>,
+     ) -> Result<String> {
++        let (head, target) = parents;
+         // The first call can succeed before the channel loses its reply.
+         let ancestor = self.run(path, &["merge-base", "--is-ancestor", target, head], None)?;
+         if ancestor.ok {
+@@ -33,6 +34,8 @@ impl NodeGit {
+             return Ok(head.to_owned());
+         }
+         ensure!(ancestor.code == Some(1), "could not verify merge ancestry");
++        // Seeded caches omit historical blobs. Content merges must fetch them
++        // through the same attempt-scoped promisor connection as checkout.
+         let plan = self.run(
+             path,
+             &[
+@@ -44,8 +47,13 @@ impl NodeGit {
+                 head,
+                 target,
+             ],
+-            None,
++            via,
+         )?;
++        ensure!(
++            plan.code == Some(0) || plan.code == Some(1),
++            "{}",
++            failure("merge-tree", &plan, via)
++        );
+         let mut records = plan.stdout.split_terminator('\0');
+         let expected = records.next().context("missing merge tree")?;
+         let conflicts: Vec<_> = records.collect();
+@@ -70,7 +78,7 @@ impl NodeGit {
+             "--",
+         ];
+         diff.extend(omit.iter().map(String::as_str));
+-        let changed = self.run(path, &diff, None)?;
++        let changed = self.run(path, &diff, via)?;
+         if changed.code == Some(1) {
+             return Err(MergeRefused(format!("Copy the resolved merge to /aq/work and commit other edits separately. Unexpected changes in {}",changed.stdout.trim_end())).into());
+         }
+@@ -87,7 +95,7 @@ impl NodeGit {
+                     head,
+                     snapshot,
+                 ],
+-                None,
++                via,
+             )?;
+             if !markers.ok {
+                 return Err(MergeRefused(format!(
+diff --git a/crates/aq-node-git/src/tests.rs b/crates/aq-node-git/src/tests.rs
+index aab70764..3cafa25c 100644
+--- a/crates/aq-node-git/src/tests.rs
++++ b/crates/aq-node-git/src/tests.rs
+@@ -1944,7 +1944,7 @@ fn recorded_merge_is_pinned_and_preserves_both_parents() {
+     let main = wt.main.clone().unwrap();
+     let original = wt.start.clone();
+     let request = |wt: &Worktree, alias: &str, text: &str| {
+-        node.record_snapshot(wt, "merge", Some(alias), None, |tree| {
++        node.record_snapshot(wt, "merge", Some(alias), None, None, |tree| {
+             Ok(std::fs::write(tree.join("a.txt"), text)?)
+         })
+     };
+@@ -2024,7 +2024,7 @@ fn recorded_merge_requires_resolution_and_keeps_ancestry_for_an_unchanged_tree()
+     node.add_main_view(&remote, &mut wt).unwrap();
+     assert!(commit_note(&path).unwrap().contains("Merge main"));
+     let err = node
+-        .record_snapshot(&wt, "Merge", Some("main"), None, |tree| {
++        .record_snapshot(&wt, "Merge", Some("main"), None, None, |tree| {
+             Ok(std::fs::write(
+                 tree.join("a.txt"),
+                 "<<<<<<< HEAD\nbranch\n=======\nmain\n>>>>>>> main\n",
+@@ -2034,7 +2034,9 @@ fn recorded_merge_requires_resolution_and_keeps_ancestry_for_an_unchanged_tree()
+     assert!(err.to_string().contains("a.txt"), "{err:#}");
+     assert_eq!(git(&path, &["rev-parse", "HEAD"]), wt.start);
+     let commit = node
+-        .record_snapshot(&wt, "Keep our resolution", Some("main"), None, |_| Ok(()))
++        .record_snapshot(&wt, "Keep our resolution", Some("main"), None, None, |_| {
++            Ok(())
++        })
+         .unwrap();
+     assert_ne!(commit, wt.start);
+     assert_eq!(
+@@ -2074,7 +2076,7 @@ fn retained_branch_is_fetched_verified_and_merged_by_exact_alias() {
+     wt.grant.allow_merge = true;
+     assert!(wt.merge_target("feature/topic").is_none());
+     assert_eq!(wt.merge_target(alias), Some(tip.as_str()));
+-    node.record_snapshot(&wt, "integrate", Some(alias), None, |snapshot| {
++    node.record_snapshot(&wt, "integrate", Some(alias), None, None, |snapshot| {
+         std::fs::write(snapshot.join("feature.txt"), "feature\n")?;
+         Ok(())
+     })
+@@ -2146,7 +2148,7 @@ fn a_fetch_of_main_or_a_task_branch_becomes_the_merge_parent() {
+     let wt = NodeGit::open(&path).unwrap();
+     assert_eq!(wt.merge_target("main"), Some(moved.as_str()));
+     let merged = node
+-        .record_snapshot(&wt, "Merge main", Some("main"), None, |tree| {
++        .record_snapshot(&wt, "Merge main", Some("main"), None, None, |tree| {
+             std::fs::write(tree.join("a.txt"), "main\n")?;
+             Ok(std::fs::write(tree.join("c.txt"), "later main\n")?)
+         })
+diff --git a/crates/aq-worker/src/native/launch/claude_docker.rs b/crates/aq-worker/src/native/launch/claude_docker.rs
+index cc74d6a8..3f11a94e 100644
+--- a/crates/aq-worker/src/native/launch/claude_docker.rs
++++ b/crates/aq-worker/src/native/launch/claude_docker.rs
+@@ -306,7 +306,7 @@ fn try_checkpoint(
+ ) -> aq_agent_channel::Checkpoint {
+     use crate::backend::{PlacementBackend as _, SandboxState, docker_local as dl};
+     use aq_agent_channel::{
+-        CheckpointError::{PushFailed, Refused},
++        CheckpointError::{Failed, Refused},
+         CommitRecord,
+     };
+     let docker = profile.config.docker_local.clone();
+@@ -347,12 +347,16 @@ fn try_checkpoint(
+                 );
+                 anyhow::Ok(entries)
+             };
+-            let failed = |error: anyhow::Error| {
++            let failed = |cause: &'static str, error: anyhow::Error| {
+                 tracing::warn!(attempt_id = %owner.attempt_id, error = %format!("{error:#}"), "workspace snapshot failed");
+-                PushFailed
++                Failed(cause)
+             };
+-            let entries = read.await.map_err(failed)?;
+-            if aq_sandbox_archive::workspace::try_credential_shaped(&entries).map_err(failed)? {
++            let entries = read
++                .await
++                .map_err(|error| failed("snapshot_read_failed", error))?;
++            if aq_sandbox_archive::workspace::try_credential_shaped(&entries)
++                .map_err(|error| failed("snapshot_scan_failed", error))?
++            {
+                 return Err(Refused);
+             }
+             // A running sandbox's archive returns a read-only child's mounted
+@@ -364,12 +368,13 @@ fn try_checkpoint(
+                         if aq_sandbox_archive::workspace::refusal_code(&error).is_some() {
+                             Refused
+                         } else {
+-                            failed(error)
++                            failed("snapshot_children_failed", error)
+                         }
+                     })?;
+             // Read-only children never consume the independent managed source
+             // allowance on return. The legacy worker copy setting is ignored.
+-            aq_sandbox_archive::projects::after_tree(source_profile, &entries).map_err(failed)?;
++            aq_sandbox_archive::projects::after_tree(source_profile, &entries)
++                .map_err(|error| failed("snapshot_bound_exceeded", error))?;
+             match source {
+                 SnapshotSource::Worktree(node) => {
+                     let fill = move |tree: &Path| {
+@@ -388,7 +393,7 @@ fn try_checkpoint(
+                             Some(reason) => {
+                                 aq_agent_channel::CheckpointError::MergeRefused(reason.to_string())
+                             }
+-                            None => failed(error),
++                            None => failed("git_record_failed", error),
+                         }
+                     })
+                 }
+@@ -404,7 +409,7 @@ fn try_checkpoint(
+                         if error.is::<managed::Refused>() {
+                             Refused
+                         } else {
+-                            failed(error)
++                            failed("managed_record_failed", error)
+                         }
+                     }),
+             }
