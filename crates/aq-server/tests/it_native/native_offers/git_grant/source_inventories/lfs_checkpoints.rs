@@ -200,6 +200,7 @@ impl Fixture {
             )
             .await
             .unwrap();
+        super::assert_lfs_response_policy(&response);
         let status = response.status().as_u16();
         let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
         (

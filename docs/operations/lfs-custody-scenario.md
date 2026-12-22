@@ -233,3 +233,164 @@ requested against the recorded integrated source (`7578208c6`);
 exact-candidate protected and merged-candidate image evidence remains required.
 The actual runtime image/program digests are pending those image runs. Archive
 pins and local fixture digests above must not substitute for them.
+
+## PR selection repair (2026-12-22, follow-up attempt)
+
+The prepared merge includes main `1c2999fd853adab165074bc8fee235b35c864dc2`.
+Its workflow conflict is resolved with both main's child-pin replay driver
+checks and the LFS custody driver checks retained. The owner-provided
+`workspace_bind_paths` mapping and its two-worker assertion remain intact.
+AQ recorded the resolved tree as `93ea2e961d46ebe3f8d8152458d2f90d98309526`.
+After a fresh main and task-ref fetch, the following command exits 0:
+
+```sh
+git -c safe.directory=/aq/git-source --git-dir=/aq/git-source \
+  merge-base --is-ancestor main \
+  requested/aq/7fd372a2-d030-5c0c-9f60-833e72cbe1e5
+```
+
+The missing PR coverage was caused by `github.event_name != 'pull_request'`
+on the LFS matrix and an aggregate that expected all image jobs to be skipped
+on PRs. Full-scope PRs now select all four LFS boundaries, and the aggregate
+requires their success. Other image jobs retain their existing selection.
+Documentation-only and domain-only PRs still skip this matrix. No scope
+classifier change is needed: the workflow and scenario script paths already
+classify as full coverage.
+
+`test_lfs_matrix_is_selected_for_full_pull_requests` evaluates the actual
+workflow condition across four event types, four scopes and both image flags.
+`test_aggregate_requires_lfs_matrix_and_main_qualification_results` executes
+the actual aggregate for PR selections and rejects failed, cancelled, skipped
+or absent required LFS results. Before the repair, `python3
+scripts/test-ci-scope.py` ran 8 tests and failed with 10 subtest failures;
+afterward all 8 pass, with zero failures or skips.
+
+Local checks in this attempt:
+
+- `python3 scripts/test-lfs-custody.py --download-lfs`: 25 passed, zero
+  failures/skips, including the real Unix channel fixture, local Git 2.56.0
+  and Git LFS 3.8.1 (executable digest unchanged from above).
+- `python3 scripts/test-handoff-smoke.py`: 35 passed, zero failures/skips.
+- `python3 scripts/test-checkpoint-runtime.py`: 32 passed, zero failures/skips.
+- `python3 scripts/test-child-pin-replay.py`: 9 passed, zero failures/skips;
+  its printed missing-fixture failure is an asserted negative case.
+- `PYTHONPATH=/tmp/aq-python python3 scripts/check-workflow-keys.py`: passed.
+  PyYAML 6.0.3 was extracted under `/tmp` from its public source archive after
+  checking its PyPI SHA-256; the sandbox has neither pip nor ensurepip.
+- `CARGO_HOME=/tmp/aq-cargo CARGO_TARGET_DIR=/tmp/aq-target cargo fmt --all
+  --check`: passed. The initial invocation without `CARGO_HOME` failed because
+  this sandbox has no `HOME`; the explicit cache path fixes the invocation.
+- `CARGO_HOME=/tmp/aq-cargo CARGO_TARGET_DIR=/tmp/aq-target python3
+  scripts/check-test-targets.py`: passed.
+- `python3 scripts/checkpoint-runtime.py inputs`, `python3
+  scripts/refresh-runtime-inputs.py stages --check`, and `python3
+  scripts/check-worker-candidate.py`: passed with unchanged pins.
+- `python3 scripts/migration_catalog.py`: passed, 344 migrations; none added.
+- `python3 scripts/lfs-custody-smoke.py --require-all --evidence-dir
+  /tmp/lfs-custody-preflight`: exits 1, explicitly refusing missing Docker
+  and `AQ_SANDBOX_SOCKET`. No image case ran locally.
+
+The earlier AQ run `run-000000000010a595` reports `completed/passed`; that
+summary supplies no runtime artifacts and does not qualify the current head.
+AQ checks run `run-000000000010a8ac` was started for `93ea2e961` through the
+agent channel's `playbook.run.start` command (the sandbox has no `aq` CLI).
+Native-worker outcomes and actual image/program digests remain unverified
+until the selected hosted matrix runs, including on the merged candidate.
+
+Public GitHub CI run `51137905195` on `93ea2e961` confirms all four
+`LFS checkpoint custody` jobs are `in_progress`, each in the actual
+`Unpublished checkpoint, process loss and cold head restore` step
+(observed 2026-12-22 18:41 UTC through the public jobs API). This proves
+selection on a PR; it does not yet prove a successful scenario.
+
+The current integrated PostgreSQL command below exits 0: 14 passed, zero
+failed, zero ignored, 544 filtered out, 111.63s test runtime after a 13m 54s
+cold build. PostgreSQL reports `17.12 (Debian 17.12-1.pgdg12+1)`.
+This reruns every named cancellation/terminal/read-only/ordinary reuse case
+in the mapping above. As before, these are database and peer-double tests,
+not native-worker process-loss qualification.
+
+```sh
+export CARGO_TARGET_DIR=/tmp/aq-target
+CARGO_HOME=/tmp/aq-cargo CARGO_BUILD_JOBS=2 \
+  CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+  cargo test --locked -p aq-server --test it_native \
+  native_offers::git_grant::source_inventories::lfs_ -- --nocapture \
+  > /tmp/aq-lfs-rust-tests-current.log 2>&1
+```
+
+Clippy also exits 0 with warnings denied (18m 10s reported, including its
+wait for the test build's Cargo lock):
+
+```sh
+export CARGO_TARGET_DIR=/tmp/aq-target
+CARGO_HOME=/tmp/aq-cargo CARGO_BUILD_JOBS=2 \
+  CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+  cargo clippy --locked -p aq-server --test it_native -- -D warnings \
+  > /tmp/aq-lfs-clippy-current.log 2>&1
+```
+
+A second authorized main fetch still returns `1c2999fd8`, and the ancestry
+check still exits 0. There are no unresolved conflict paths or new migrations.
+
+## First selected hosted run: confirmed source response gap
+
+Run `51137905195` actually selected the four PR jobs. Its baseline,
+`git-accepted`, and `receipt-recorded` artifacts report one failed case each:
+`timed out after 600s waiting for the grant-backed native attempt`. No crash
+boundary was reached. The first worker log records the earlier cause:
+`failed at preparation: authenticated LFS manifest transfer failed`, then
+`worker_declined`. Later poll 409s are subsequent failures, not evidence that
+no offer was ever issued. Each downloaded artifact records successful stack
+teardown and zero remaining fixture processes.
+
+The public `lfs-custody-git-accepted` artifact is `17584185487` (117693 bytes),
+from PR head `93ea2e961` and GitHub's tested merge revision
+`262c3a857b757a6ccd09ac42797cf3b1cb91e907`. The baseline artifact is
+`17582762999`; the receipt-recorded artifact is `17584270522`.
+These are failure evidence, not successful custody qualification.
+
+The pinned worker's `crates/aq-node-git/src/transport/lfs.rs::Remote::lfs_call`
+requires `aq-source-api-version: 1` and `Cache-Control: no-store` on every
+successful source exchange response. `LfsTransport::fetch` wraps a refusal of
+that policy as the manifest-transfer failure above. The server's manifest
+response supplied `Cache-Control` but omitted the version; object reads did
+too, and checkpoint responses lacked the common source response policy.
+
+The server now applies that policy to the LFS manifest, object, bundle staging,
+object upload and negotiation routes, including their application refusals.
+Ordinary Git routes and all existing authority checks are unchanged. Neither
+worker code nor pins change. The regression
+`native_offers::git_grant::source_inventories::lfs_reads_negotiate_the_pinned_worker_response_policy`
+checks actual authorized manifest and object replies. Shared route helpers
+also assert the policy on the existing checkpoint and refusal cases. Before
+the fix, this command exits 101: zero passed, one failed, zero ignored, with
+`no entry found for key "aq-source-api-version"`:
+
+```sh
+export CARGO_TARGET_DIR=/tmp/aq-target
+CARGO_HOME=/tmp/aq-cargo CARGO_BUILD_JOBS=2 \
+  CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+  cargo test --locked -p aq-server --test it_native \
+  native_offers::git_grant::source_inventories::lfs_reads_negotiate_the_pinned_worker_response_policy \
+  -- --exact --nocapture > /tmp/aq-lfs-response-before.log 2>&1
+```
+
+The failed Git-accepted run nevertheless supplies actual runtime identities
+for reproducing that failure (SHA-256):
+
+| Runtime | Digest |
+| --- | --- |
+| checkpoint-runtime image | `69843fd7bd9c77bd96077082834887cac82c9e5f8af3e8627c1a463b019a2e53` |
+| handoff-template image | `0e03d9b0cc5206efe3969e3b838d887929f2b996ef15680e649768bc7fa2d692` |
+| server/Git-service image | `c41c2b780233e2223348cd7f06e80746103591617a7a0ff1831170986902e085` |
+| aq-worker 0.5.1 | `b26fe44d27236fad5ea33321a2dab4875ab1ddd28dd2635eca1d2dd788cfa0d0` |
+| aq-git 0.2.0 | `4940df401044675c922f58d16db4ea933a87d18270da5d727caf51715cf18f92` |
+| aq-session-host | `bdf6b6170abf6572c09197b3f7277c26a0ef6c8d70308c5afb26332014c3ef61` |
+| aq-agent | `7a40e95721537754cc2c1a00bba261e22b01e540f443f64f2974cf32514de750` |
+| Git 2.56.0 | `7c0d4454dd24953ae608b461312b0db1c021644df3c074262b147d7ab0327241` |
+| Git LFS 3.8.1 | `8bf08ae98ff83773430ce8f45b9156dcf7699ee1de65ae4a388e746e9dd7597c` |
+
+Successful scenarios with the response fix and merged-candidate CI remain
+required. The table identifies tested bytes without claiming that the failed
+preparation proved process interruption or cold restoration.
