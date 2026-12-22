@@ -130,8 +130,8 @@ class Inputs(unittest.TestCase):
         text = (ROOT / driver.DOCKERFILE).read_text()
         for old, new, message in [
             ("551ab8dea0bf505c0ad6b7bb35ef567cdde0ccb84357df142c254f35a23e19aa", "0" * 64, "tmux source"),
-            ("--features aq-worker/project_environments \\\n       -p aq-worker --bin aq-worker -p aq-session-host",
-             "-p aq-worker --bin aq-worker -p aq-session-host", "native runtime's worker build"),
+            ("-p aq-worker --bin aq-worker --features project_environments",
+             "--features aq-worker/project_environments -p aq-worker --bin aq-worker", "native runtime's worker build"),
             ("FROM worker-base AS checkpoint-runtime", "FROM debian AS checkpoint-runtime", "extend worker-base"),
         ]:
             with self.subTest(message=message):

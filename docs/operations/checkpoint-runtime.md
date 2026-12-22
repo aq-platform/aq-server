@@ -32,9 +32,12 @@ when it is built, and every CI run retains them as evidence (see below).
 - `checkpoint-inputs` verifies the archive again and extracts only the
   fixture, the native pins and the tmux patch.
 - `checkpoint-tmux` builds patched tmux 3.4 with libevent linked statically.
-- `checkpoint-build` is `FROM build`. It builds `aq-worker` (with
-  `aq-worker/project_environments`), `aq-session-host` and `aq-agent` from the
-  same verified source, as `packaging/native-runtime/Dockerfile` does.
+- `checkpoint-build` is `FROM build`. It builds `aq-worker` with
+  `-p aq-worker --features project_environments`, then `aq-session-host` and
+  `aq-agent`, from the same verified source. It does not copy
+  `packaging/native-runtime/Dockerfile`'s `--features aq-worker/project_environments`:
+  aq-worker's self dev-dependency takes that name, so Cargo enables nothing and
+  the agent channel has no checkpoint route.
 - `checkpoint-runtime` is `FROM worker-base`.
 - `checkpoint-template` is the matching Docker-local template.
 
