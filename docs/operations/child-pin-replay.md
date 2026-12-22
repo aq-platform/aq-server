@@ -89,7 +89,9 @@ The protected custody script also explicitly selects these M10 server cases:
 
 They extend the existing real-peer candidate/publication test with a mixed
 child. A holds the canonical asset above; C holds those bytes plus `revision 2`.
-The child task tip T and squash C differ. The six-child case adds five distinct
+The child task tip T and squash C differ. A subsequent main commit reverts the
+asset change, so even its surviving main tree cannot substitute for C. The
+six-child case adds five distinct
 projects whose main advances to B, while their pins remain at A. Only the mixed
 child changes in the parent candidate. After all child upstreams disappear and
 central Git restarts, fresh receivers verify the A/C bundles, pointer blobs,

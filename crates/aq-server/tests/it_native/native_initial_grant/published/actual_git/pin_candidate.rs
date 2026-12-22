@@ -30,6 +30,7 @@ struct ChildCommits {
     b: String,
     t: String,
     c: String,
+    latest: String,
 }
 
 async fn commit_file(dir: &Path, name: &str, text: &str, message: &str) -> String {
@@ -64,12 +65,17 @@ async fn child_remote(mixed: bool) -> ChildCommits {
         c != t && c != b,
         "the protected delivery is neither B nor T"
     );
+    if mixed {
+        git(dir, &["revert", "--no-edit", &c]).await;
+    }
+    let latest = git(dir, &["rev-parse", "HEAD"]).await;
     ChildCommits {
         upstream,
         a,
         b,
         t,
         c,
+        latest,
     }
 }
 
@@ -280,7 +286,8 @@ async fn qualify_pin_update(mixed: bool, count: usize) {
     let modules = git(&seed, &["rev-parse", "HEAD:.gitmodules"]).await;
     let pool = case.env.env.pool.clone();
 
-    // The approved child repository: main is at C in central aq-git.
+    // The approved child repository. In the mixed history main has reverted
+    // the asset change after C, but the authorized delivered pin is still C.
     let (child_project, child_repository) = (Uuid::new_v4(), Uuid::new_v4());
     rpc(&socket, child_repository, "repo.register", json!({
         "identity":"pin-update-child-fixture","mode":"central","remote_url":child.upstream.path(),
@@ -295,7 +302,7 @@ async fn qualify_pin_update(mixed: bool, count: usize) {
         json!({"ref":"refs/heads/main"}),
     )
     .await;
-    assert_eq!(main["head"]["hex"], child.c);
+    assert_eq!(main["head"]["hex"], child.latest);
     if mixed {
         // Qualify the retained-source join, separately from upstream fetching.
         for delivered in [false, true] {
@@ -318,7 +325,7 @@ async fn qualify_pin_update(mixed: bool, count: usize) {
         VALUES ($1,1,$2,1,'{}')").bind(child_project).bind(binding).execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO profiled_main_syncs (project_id,repository_id,binding_generation,reference,
         retention_handle,head,synced_at_ms,recorded_at_ms) VALUES ($1,$2,1,'refs/heads/main',$3,$4,1,1)")
-        .bind(child_project).bind(child_repository).bind(main_handle).bind(&child.c)
+        .bind(child_project).bind(child_repository).bind(main_handle).bind(&child.latest)
         .execute(&pool).await.unwrap();
     let declaration = aq_admission::Digest::of(
         &serde_json::to_vec(&json!({
