@@ -68,7 +68,7 @@ pub const TABLES: [(&str, &str); 9] = [
     // (handle and subject) not yet final and copied.
     //
     // A pass skips the newest keep_finished finished effects in the index
-    // (migration 0343), takes the next delete_batch, newest first, and
+    // (migration 0344), takes the next delete_batch, newest first, and
     // deletes those of them that nothing above keeps. It reads about
     // keep_finished index entries and checks at most delete_batch effects,
     // however many are kept or wait to be deleted. It used to check every

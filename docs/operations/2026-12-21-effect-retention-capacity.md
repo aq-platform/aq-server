@@ -29,7 +29,7 @@ Backlog: 50,000 stranded effects (runs not in history) and 10,200 finished effec
 | Pass | Time | Rows read | Notes |
 | --- | --- | --- | --- |
 | old, main's schema | 1,415–1,640 ms (4 runs) | every effect (50,000 removed by filter), 60,200 host operations | JIT 517–660 ms of it (plan cost 529,613 passes `jit_above_cost`) |
-| new (migration 0343) | 14–16 ms | 10,001 index entries, 500 effects, 200 host operation lookups | no JIT (plan cost 12,965) |
+| new (migration 0344) | 14–16 ms | 10,001 index entries, 500 effects, 200 host operation lookups | no JIT (plan cost 12,965) |
 
 Backlog: 60,000 finished effects, all deletable.
 
@@ -83,7 +83,7 @@ A delivery host command that the bridge refuses for capacity is a rejected effec
 
 ## Fix
 
-- Migration 0343 adds `playbook_effects_retention` on `(namespace_id, generation, created_at_ms DESC, intent_id DESC) WHERE status<>'pending'`. It is built in place, as 0314 was: migrations run in one transaction, which rules out `CREATE INDEX CONCURRENTLY`, and the table holds tens of thousands of rows per namespace.
+- Migration 0344 adds `playbook_effects_retention` on `(namespace_id, generation, created_at_ms DESC, intent_id DESC) WHERE status<>'pending'`. It is built in place, as 0314 was: migrations run in one transaction, which rules out `CREATE INDEX CONCURRENTLY`, and the table holds tens of thousands of rows per namespace.
 - The effect statement finds the `keep_finished`-th newest finished effect through that index, then takes the next `delete_batch`, newest first. It deletes those that no running host operation, unfinished run or unanswered review decision keeps. A pass reads about `keep_finished` index entries and checks at most `delete_batch` effects. The exclusions are unchanged. A kept effect among the newest `keep_finished` now counts towards them, as for host operations (0314).
 - The drive runs a deletion pass after each quantum, once the driver gate is released, one pass at a time on its own gate (`Driver::retain`). A pass's failure is reported and never makes the quantum `playbook_capacity_exhausted`.
 - `Service::prune` checks the runtime fence with a plain read of the namespace row, not `FOR UPDATE`. A pass deletes only rows nothing can make live again (finished runs, settled events, expired grants, final decisions), so it needs no order with other bridge writes. A pass that waits can no longer hold a host command past its lock timeout.
