@@ -18,4 +18,4 @@ CREATE INDEX playbook_effects_retention ON playbook_effects
  (namespace_id,generation,created_at_ms DESC,intent_id DESC)
  WHERE status<>'pending';
 SET LOCAL lock_timeout TO DEFAULT;
-UPDATE meta SET value='341' WHERE key='state_format_version';
+UPDATE meta SET value='343' WHERE key='state_format_version';
