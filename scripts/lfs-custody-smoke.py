@@ -2,8 +2,8 @@
 """Pre-publication LFS checkpoint case on X7's disposable native-worker stack.
 
 This case exercises unpublished history, coordinated server process loss and a
-cold successor's head materialization. It does not claim multi-consumer coverage.
-Evidence deliberately names that limit; L9's full matrix remains separate.
+cold successor's head materialization, and a separately authorized read-only
+asset retained by two independent backups.
 """
 import base64
 import json
@@ -14,8 +14,10 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import urllib.error
 import urllib.request
+import uuid
 
 import handoff_scenarios as hs
 import handoff_stack as stack
@@ -90,6 +92,20 @@ def native_config(document, runtime, repositories):
     return document
 
 
+def secondary_policy(text, policy):
+    """Keep generated definitions, bump the source-policy owner revision."""
+    profiled = stack.load("lfs_profiled", "profiled.py")
+    config = tomllib.loads(text)["profiled_execution"]
+    previous = "projects = " + profiled.toml_value(config["projects"])
+    if text.count(previous) != 1:
+        raise hs.ScenarioError("generated profiled projects changed shape")
+    old = f"[profiled_execution]\nrevision = {config['revision']}\n"
+    if text.count(old) != 1:
+        raise hs.ScenarioError("generated profiled revision changed shape")
+    return text.replace(previous, "projects = " + profiled.toml_value([*config["projects"], policy])).replace(
+        old, f"[profiled_execution]\nrevision = {config['revision'] + 1}\n")
+
+
 class ImageBackend(stack.ImageBackend):
     def __init__(self, crash_point="none", **kwargs):
         super().__init__(**kwargs)
@@ -127,6 +143,18 @@ class ImageBackend(stack.ImageBackend):
         return {**super().identities(), "scenario": "lfs-custody/v1", "crash_point": self.crash_point,
                 "scenario_sources": {name: stack.sha_file(hs.ROOT / "scripts" / name) for name in
                                      ("lfs-custody-smoke.py", "lfs_custody_fixture.py", "lfs_custody_gate.py")}}
+
+    def diagnostics(self, case):
+        found = super().diagnostics(case)
+        found["process_loss"] = self.crash_evidence
+        for name in ("peer_control", "worker_control"):
+            control = getattr(self, name, None)
+            if control:
+                try:
+                    found[name] = self.http(control)[1]
+                except (hs.ScenarioError, OSError):
+                    found[name] = {"unavailable": True}
+        return found
 
     def start_stack(self):
         super().start_stack()
@@ -204,6 +232,198 @@ class ImageBackend(stack.ImageBackend):
         super().seed()
         # The plain frozen source has the selector, but no tracked LFS asset.
         self.seed_base = self.upstream_base(BASE_FILES, "Plain LFS custody base")
+
+    def git_rpc(self, repository, operation, params, *, mutate=False):
+        request = {"protocol_version": 1, "request_id": str(uuid.uuid4()), "operation": operation,
+                   "repository_id": repository, "expected_binding_generation": 0 if operation == "repo.register" else 1,
+                   "params": params, "deadline_ms": 60000}
+        if mutate:
+            request["operation_id"] = str(uuid.uuid4())
+        raw = self.compose("exec", "-T", "aq-git", "aq-git", "--socket", "/run/aq-git/central.sock",
+                           "--input", "-", "--json", "request", input=json.dumps(request) + "\n",
+                           label="secondary-" + operation)
+        reply = json.loads(raw)
+        if reply.get("ok") is not True or reply.get("request_id") != request["request_id"]:
+            raise hs.ScenarioError("disposable Git refused " + operation)
+        return reply["result"]
+
+    def configure_execution(self):
+        super().configure_execution()
+        self.secondary = self.seed_read_only()
+
+    def seed_read_only(self):
+        """The shipped real-peer checkpoint fixture, scoped to a new repository.
+
+        Only this independent source is bootstrapped here. Parent delivery
+        bytes must still enter through the worker's verified-range exchange.
+        """
+        repository, project = str(uuid.uuid4()), str(uuid.uuid4())
+        upstream = "/var/lib/aq/remotes/secondary.git"
+        script = stack.base_script({"design/.gitattributes": asset.ATTRIBUTES,
+                                    asset.SECONDARY_PATH: asset.pointer(asset.secondary_bytes()).decode()},
+                                   "Read-only secondary asset", create=True).replace(stack.UPSTREAM, upstream)
+        head = self.compose("exec", "-T", "aq-git", "sh", "-s", input=script,
+                            label="secondary-upstream").strip().splitlines()[-1]
+        self.git_rpc(repository, "repo.register", {"binding": {
+            "identity": "lfs-secondary-" + repository, "mode": "central", "remote_url": upstream,
+            "allow_file_transport": True, "allowed_refs": ["refs/heads/main"],
+            "allowed_targets": ["refs/heads/main"]}}, mutate=True)
+        self.git_rpc(repository, "repo.sync", {"refs": ["refs/heads/main"]}, mutate=True)
+        oid = {"algorithm": "sha1", "hex": head}
+        workspace = self.git_rpc(repository, "workspace.create", {"base": oid}, mutate=True)
+        # workspace.checkpoint ingests the checkout's real LFS cache, exactly
+        # as L9a's setup_lfs fixture does. It verifies the bytes itself.
+        content = asset.secondary_bytes()
+        sha = asset.facts(content)["sha256"]
+        cached = str(Path(workspace["path"]) / ".git/lfs/objects" / sha[:2] / sha[2:4] / sha)
+        self.compose("exec", "-T", "aq-git", "python3", "-c",
+                     "import base64,pathlib,sys; p=pathlib.Path(sys.argv[1]); "
+                     "p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(base64.b64decode(sys.stdin.buffer.read()))",
+                     cached, input=base64.b64encode(content).decode(), label="secondary-checkpoint-cache")
+        saved = self.git_rpc(repository, "workspace.checkpoint", {
+            "workspace_id": workspace["workspace_id"], "expected_generation": 1,
+            "expected_head": oid, "quiescent": True, "mode": "head"}, mutate=True)
+        if saved["source"] != oid:
+            raise hs.ScenarioError("secondary checkpoint changed the selected revision")
+        self.git_rpc(repository, "workspace.retire", {
+            "workspace_id": workspace["workspace_id"], "expected_generation": saved["workspace_generation"],
+            "expected_head": oid, "quiescent": True}, mutate=True)
+        _, current = self.http(self.server + "/api/projects/" + self.dev.PROJECT)
+        binding = json.loads(json.dumps(current["binding"]))
+        binding.update(project_id=project, repository_id=repository, name="Read-only LFS fixture")
+        binding["ceilings"]["permissions"].append({"operation": "workspace.share.read",
+                                                   "scope_reference": "project:" + self.dev.PROJECT})
+        self.http(self.server + "/api/projects/" + project, {
+            "operation_id": str(uuid.uuid4()), "expected_revision": 0, "binding": binding})
+        path = self.base / "intelligence.toml"
+        path.write_text(secondary_policy(path.read_text(), {
+                         "project_id": project, "enabled": True, "priority": 0,
+                         "source": {"kind": "immutable", "object": {"format": "sha1", "hex": head}},
+                         "retention_handle": saved["retention_handle"]}))
+        self.prepared = self.dev.prepare()
+        self.compose("up", "-d", "--no-build", "--force-recreate", "--wait", "--wait-timeout", "300", "server",
+                     label="server-with-secondary")
+        # Remove the secondary remote too when the parent upstream is blocked.
+        return {"repository_id": repository, "project_id": project, "head": head, "upstream": upstream,
+                "binding_generation": 1, **asset.facts(content)}
+
+    def task(self, repo, title, blocked_by=None):
+        task = super().task(repo, title, blocked_by)
+        # Graph's explicit task project is required by the workspace owner API.
+        _, node = self.http(self.graph_url("/nodes/" + task), token=self.graph_token())
+        node = node.get("node", node)
+        self.mutate("lfs-project-" + task, "scope the disposable source request", [{
+            "op": "update_node", "id": task, "expected_version": node["version"],
+            "patch": {"metadata": {**node.get("metadata", {}), "aq:project_id": self.dev.PROJECT}}}])
+        self.http(f"{self.server}/api/projects/{self.dev.PROJECT}/tasks/{task}/workspace",
+                  {"target_project_id": self.secondary["project_id"], "access": "read"})
+        return task
+
+    def object_request(self, worker, url, *, method="GET", data=None):
+        node = self.nodes[worker["name"]]
+        request = urllib.request.Request(self.worker_url + url, data=data, method=method,
+                                         headers={"Authorization": "Bearer " + node.credential,
+                                                  "Content-Type": "application/octet-stream"})
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                return response.status, response.read(len(asset.secondary_bytes()) + 4096)
+        except urllib.error.HTTPError as error:
+            return error.code, error.read(4096)
+
+    def secondary_access(self, worker, attempt, primary):
+        source = self.secondary
+        prefix = f"/v1/git/grants/{attempt['attempt_id']}/workspaces/lfs"
+        query = (f"operation_id={primary['operation_id']}&binding_generation=1"
+                 f"&base={primary['base']}&head={primary['head']}&size={source['size']}")
+        status, _ = self.object_request(worker,
+            f"{prefix}/{primary['repository_id']}/checkpoint/{source['sha256']}?{query}",
+            method="PUT", data=asset.secondary_bytes())
+        node = self.nodes[worker["name"]]
+        read_only, _ = self.http(self.worker_url + f"{prefix}/{source['repository_id']}/checkpoint", {
+            "operation_id": str(uuid.uuid4()), "binding_generation": source["binding_generation"],
+            "base": source["head"], "head": primary["head"]}, token=node.credential, expected=None)
+        read, content = self.object_request(worker,
+            f"{prefix}/{source['repository_id']}/{source['sha256']}/object"
+            f"?binding_generation={source['binding_generation']}&checkout_head={source['head']}&size={source['size']}")
+        return {"parent_upload": status, "secondary_checkpoint": read_only, "read": read,
+                "materialized": asset.facts(content)}
+
+    def backup_secondary(self, ctx, task, first, second):
+        """Drop caches and all non-backup secondary handles, using Git owners.
+
+        Two backup pins alone must serve the secondary object, and releasing
+        either backup repeatedly must leave the other pin usable. The normal
+        server sweep owns releasing backup pins; no SQL or clock is mutated.
+        """
+        source = self.secondary
+        endpoint = self.server + "/api/source-retention/lfs-backups"
+        backups = [str(uuid.uuid4()), str(uuid.uuid4())]
+        for backup in backups:
+            ctx.defer("release secondary backup " + backup,
+                      lambda backup=backup: self.http(f"{endpoint}/{backup}/release", {}))
+            request = {"backup_id": backup, "operation_id": str(uuid.uuid4()), "task_id": task,
+                       "expires_at_ms": int(time.time() * 1000) + 3_600_000}
+            _, captured = self.http(endpoint, request)
+            ctx.equal(self.http(endpoint, request)[1], captured, "backup capture replay is exact")
+            references = [r for r in captured["references"] if r["repository_id"] == source["repository_id"]]
+            ctx.check(bool(references), "backup captures the read-only secondary source")
+            for reference in references:
+                ctx.equal(reference["objects"], [{key: source[key] for key in ("sha256", "size")}],
+                          "backup retains exact secondary bytes")
+        pins = self.rows("SELECT json_build_object('backup',backup_id,'handle',pin_handle) "
+                         "FROM lfs_backup_references WHERE task_id=:'p0' AND repository_id=:'p1'",
+                         task, source["repository_id"], label="secondary-backup-pins")
+        ctx.equal({p["backup"] for p in pins}, set(backups), "two independent secondary backup consumers")
+        ctx.equal(len({p["handle"] for p in pins}), len(pins), "backup consumers have distinct handles")
+        ctx.check(all(p["handle"] for p in pins), "real Git backup handles")
+        for worker in (first, second):
+            self.quiesce(worker)
+            # The services and their sandbox descendants have stopped. Delete
+            # only their isolated fixture cache; retained central state stays.
+            self.run(["rm", "-rf", "--", worker["repositories"]], label="secondary-cold-" + worker["name"])
+        self.compose("exec", "-T", "aq-git", "rm", "-rf", "--", source["upstream"],
+                     label="secondary-upstream-offline")
+        keep = {p["handle"] for p in pins}
+        handles = self.git_rpc(source["repository_id"], "retention.inspect", {"limit": 1000})
+        ctx.equal(handles.get("next_after"), None, "all secondary consumer handles enumerated")
+        released = []
+        for handle in handles["handles"]:
+            if handle["state"] == "active" and handle["id"] not in keep:
+                self.git_rpc(source["repository_id"], "retention.release", {
+                    "handle_id": handle["id"], "expected_generation": handle["generation"],
+                    "refs": handle["refs"], "reason": "disposable secondary consumer ended"}, mutate=True)
+                released.append(handle["id"])
+        ctx.check(bool(released), "original secondary source consumers released")
+        for backup in backups:
+            _, restored = self.http(f"{endpoint}/{backup}/restore", {})
+            self.verify_secondary_backup(ctx, restored)
+        for _ in range(2):
+            self.http(f"{endpoint}/{backups[0]}/release", {})
+        # Wait on durable state from the real periodic cleanup loop, rather
+        # than guessing its schedule or invoking a test-only collection API.
+        self.wait("first secondary backup pin released by cleanup",
+                  lambda: all(self.git_rpc(source["repository_id"], "retention.inspect", {"handle_id": p["handle"]})
+                              ["state"] == "released" for p in pins if p["backup"] == backups[0]), stack.HANDOFF_S)
+        self.compose("stop", "aq-git", label="secondary-git-clean-stop")
+        self.compose("up", "-d", "--no-build", "--wait", "--wait-timeout", "300", "aq-git",
+                     label="secondary-git-restart")
+        _, restored = self.http(f"{endpoint}/{backups[1]}/restore", {})
+        self.verify_secondary_backup(ctx, restored)
+        final = self.git_rpc(source["repository_id"], "retention.inspect", {"limit": 1000})
+        ctx.equal({h["id"] for h in final["handles"] if h["state"] == "active"},
+                  {p["handle"] for p in pins if p["backup"] == backups[1]},
+                  "only the final secondary backup consumer remains")
+        ctx.event("secondary_final_backup_restored", source=source, backup_id=backups[1],
+                  released_consumers=released, cache_bytes=[hs.directory_bytes(w["repositories"]) for w in (first, second)])
+
+    def verify_secondary_backup(self, ctx, restored):
+        references = [r for r in restored["restored"] if r["repository_id"] == self.secondary["repository_id"]]
+        ctx.check(bool(references), "backup restores the secondary source after cache loss")
+        for reference in references:
+            ctx.equal(reference["binding_generation"], self.secondary["binding_generation"], "secondary backup generation")
+            ctx.equal(reference["head"], self.secondary["head"], "secondary backup exact Git revision")
+            ctx.equal(reference["objects"], [{key: self.secondary[key] for key in ("sha256", "size")}],
+                      "server independently verifies secondary length and SHA-256 on restore")
 
     def profiled(self, command):
         result = super().profiled(command)
@@ -406,6 +626,14 @@ def unpublished_checkpoint(ctx):
               "actual missing-object negotiation includes the reverted intermediate asset")
     ctx.equal(asset.verify_blobs(b.blob, seen["revisions"]), seen["objects"], "raw pointer blobs")
     ctx.measure("imports", rows)
+    secondary = b.secondary_access(first, attempt, rows[0])
+    ctx.equal(secondary["parent_upload"], 403, "read-only asset cannot be uploaded as a parent edit")
+    ctx.equal(secondary["secondary_checkpoint"], 403, "read-only source cannot submit a checkpoint range")
+    ctx.equal(secondary["read"], 200, "separate authorized read-only source remains readable")
+    ctx.equal(secondary["materialized"], asset.facts(asset.secondary_bytes()), "independent secondary bytes")
+    ctx.event("secondary_authority_checked", parent_upload=secondary["parent_upload"],
+              secondary_checkpoint=secondary["secondary_checkpoint"], read=secondary["read"],
+              object_identity=secondary["materialized"])
     pushes = b.http(b.peer_control)[1]["events"]
     accepted = [event for event in pushes if event["event"] == "task_ref_push" and event["accepted"]]
     ctx.equal(len(accepted), 1, "one accepted task-ref transition")
@@ -435,8 +663,9 @@ def unpublished_checkpoint(ctx):
     ctx.equal([{key: row[key] for key in ("sha256", "size")} for row in restored], seen["objects"],
               "both retained versions restored through worker two's authorized handles")
     ctx.event("cold_versions_restored", versions=restored)
+    b.backup_secondary(ctx, task, first, second)
     ctx.measure("limits", ["Historical restore uses a separate client under worker two's current grant",
-                           "Multi-consumer and final-backup coverage is not exercised by this image case"])
+                           "Interrupted upload and authority corruption reuse protected real-peer selectors"])
 
 
 CASES = [hs.Case("unpublished-lfs-checkpoint", unpublished_checkpoint,

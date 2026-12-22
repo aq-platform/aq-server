@@ -108,6 +108,21 @@ class FixtureTests(unittest.TestCase):
         with self.assertRaisesRegex(hs.ScenarioError, "unchanged X7"):
             driver.native_config(got, Path("/runtime"), Path("/elsewhere"))
 
+    def test_secondary_policy_advances_revision_and_keeps_other_tables_and_definitions(self):
+        import tomllib
+        text = ('[intelligence]\nrevision = 2\n[profiled_execution]\nrevision = 1\n'
+                'projects = [{"project_id" = "parent"}]\n'
+                'definition_bodies = [{"id" = "retained"}]\n[result_media]\nroot = "/var/lib/aq/media"\n')
+        policy = {"project_id": "secondary", "retention_handle": "handle"}
+        got = tomllib.loads(driver.secondary_policy(text, policy))
+        self.assertEqual(got["profiled_execution"]["revision"], 2)
+        self.assertEqual(got["profiled_execution"]["projects"], [{"project_id": "parent"}, policy])
+        self.assertEqual(got["profiled_execution"]["definition_bodies"], [{"id": "retained"}])
+        self.assertEqual(got["intelligence"], {"revision": 2})
+        self.assertEqual(got["result_media"], {"root": "/var/lib/aq/media"})
+        with self.assertRaisesRegex(hs.ScenarioError, "revision changed shape"):
+            driver.secondary_policy(text.replace("[profiled_execution]\nrevision", "[profiled_execution]\n\nrevision"), policy)
+
     def test_fixture_is_in_the_snapshotted_template(self):
         runtime = load("checkpoint_runtime", "checkpoint-runtime.py")
         self.assertIn("scripts/lfs_custody_fixture.py", runtime.CONTEXT_FILES)
@@ -235,6 +250,79 @@ class GateTests(unittest.TestCase):
 
 class DriverTests(unittest.TestCase):
     """Recorded backend judgements, explicitly not image execution."""
+
+    def test_secondary_backup_releases_only_its_consumer_and_restores_after_restart(self):
+        from types import SimpleNamespace
+        backend = driver.ImageBackend(env={})
+        source = {"repository_id": "secondary", "binding_generation": 1, "head": "c" * 40,
+                  "upstream": "/disposable/upstream", **asset.facts(asset.secondary_bytes())}
+        backend.secondary = source
+        backend.server = "http://fixture.invalid"
+        events, captured, handles, pins = [], {}, {}, []
+        handles["source"] = {"id": "source", "generation": 1, "state": "active", "refs": []}
+        references = [{"repository_id": source["repository_id"], "binding_generation": 1,
+                       "head": source["head"], "objects": [asset.facts(asset.secondary_bytes())]}]
+
+        def http(url, body):
+            events.append(url.rsplit("/", 1)[-1])
+            if url.endswith("lfs-backups"):
+                backup = body["backup_id"]
+                if backup not in captured:
+                    captured[backup] = body.copy()
+                    pin = "pin-" + backup
+                    handles[pin] = {"id": pin, "generation": 1, "state": "active", "refs": []}
+                    pins.append({"backup": backup, "handle": pin})
+                self.assertEqual(captured[backup], body)
+                return 200, {"references": references}
+            backup = url.rsplit("/", 2)[-2]
+            if url.endswith("/restore"):
+                self.assertEqual(handles["pin-" + backup]["state"], "active")
+                return 200, {"restored": references}
+            handles["pin-" + backup]["state"] = "released"
+            return 200, {"released": 1}
+
+        def rpc(repository, operation, params, **_):
+            self.assertEqual(repository, "secondary")
+            if operation == "retention.release":
+                self.assertEqual(params["handle_id"], "source")
+                handles["source"]["state"] = "released"
+                return {}
+            if "handle_id" in params:
+                return handles[params["handle_id"]]
+            return {"next_after": None, "handles": list(handles.values())}
+
+        backend.http = http
+        backend.git_rpc = rpc
+        backend.rows = lambda *args, **kwargs: pins
+        backend.wait = lambda _, check, seconds: self.assertTrue(check())
+        backend.compose = lambda *args, **kwargs: events.append(kwargs["label"])
+        backend.run = lambda *args, **kwargs: events.append(kwargs["label"])
+        backend.quiesce = lambda worker: events.append("quiesced " + worker["name"])
+        ctx = hs.Context(driver.CASES[0], backend, time.monotonic)
+        workers = [{"name": name, "repositories": "/absent-fixture/" + name} for name in ("one", "two")]
+        try:
+            backend.backup_secondary(ctx, "task", *workers)
+            self.assertEqual(len(captured), 2)
+            self.assertEqual(sum(h["state"] == "active" for h in handles.values()), 1)
+            self.assertEqual(events.count("release"), 2)
+            self.assertLess(events.index("quiesced two"), events.index("secondary-cold-two"))
+            self.assertLess(events.index("secondary-git-restart"), len(events) - 1)
+            self.assertEqual(ctx.timeline[-1]["event"], "secondary_final_backup_restored")
+        finally:
+            hs.run_teardown(ctx.teardown, [])
+
+    def test_secondary_backup_verification_rejects_missing_wrong_revision_and_corrupt_object(self):
+        backend = driver.ImageBackend(env={})
+        backend.secondary = {"repository_id": "secondary", "binding_generation": 1, "head": "c" * 40,
+                             **asset.facts(asset.secondary_bytes())}
+        reference = {"repository_id": "secondary", "binding_generation": 1, "head": "c" * 40,
+                     "objects": [asset.facts(asset.secondary_bytes())]}
+        for wrong in ([], [{**reference, "repository_id": "parent"}], [{**reference, "objects": []}],
+                      [{**reference, "binding_generation": 2}], [{**reference, "head": "d" * 40}]):
+            with self.subTest(wrong=wrong):
+                ctx = hs.Context(driver.CASES[0], backend, time.monotonic)
+                with self.assertRaises(AssertionError):
+                    backend.verify_secondary_backup(ctx, {"restored": wrong})
 
     def test_cleanup_reaps_disposable_processes_by_private_paths(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -406,6 +494,15 @@ class DriverTests(unittest.TestCase):
                                      "lfs": {"objects": 1 if fault == "missing_intermediate" else 2}},
                          "missing": [] if fault == "no_negotiation" else [asset.facts(asset.versions()[1])]}]
 
+            def secondary_access(self, *_):
+                return {"parent_upload": 200 if fault == "secondary_parent_edit" else 403,
+                        "secondary_checkpoint": 200 if fault == "secondary_write" else 403,
+                        "read": 403 if fault == "secondary_unreadable" else 200,
+                        "materialized": {} if fault == "secondary_corrupt" else asset.facts(asset.secondary_bytes())}
+
+            def backup_secondary(self, ctx, *_):
+                ctx.check(fault != "lost_secondary_backup", "final secondary backup")
+
             def blob(self, revision, _):
                 return b"bad pointer" if fault == "bad_pointer" else asset.pointer(asset.versions()[revision == "2" * 40])
 
@@ -451,7 +548,9 @@ class DriverTests(unittest.TestCase):
         for fault in ("shared_identity", "shared_store", "shared_repositories", "wrong_grant", "missing_exchange",
                       "duplicate_receipt", "wrong_generation", "missing_intermediate", "no_negotiation", "bad_pointer",
                       "duplicate_ref_transition", "upstream_publication", "wrong_successor_base", "cold_pointer",
-                      "lost_operation", "premature_receipt", "wrong_repository", "wrong_receipt_revision"):
+                      "lost_operation", "premature_receipt", "wrong_repository", "wrong_receipt_revision",
+                      "secondary_parent_edit", "secondary_write", "secondary_unreadable", "secondary_corrupt",
+                      "lost_secondary_backup"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
                 status, record, backend = self.run_case(directory, fault, "git-accepted")
                 self.assertEqual(status, 1, record)

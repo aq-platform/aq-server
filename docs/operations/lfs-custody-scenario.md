@@ -21,6 +21,23 @@ runtime's Git and separate repository directories for each service. It queries
 queries cannot prove this path. A grant-backed successor starts from the task
 ref's saved lease, rather than X7's managed `successor_base` candidate.
 
+The secondary asset is a distinct generated repository and project. Its tracked
+pointer is seeded using L9a’s real `workspace.checkpoint` fixture and a local
+checkout cache. This bootstrap is confined to the secondary source. A supported
+workspace request grants read access to the parent task. The scenario refuses
+both uploading the secondary object as a parent edit and negotiating a writable
+range on the secondary. Its authorized read checks independent bytes, length
+and SHA-256.
+
+After recovery, two owner backups retain the secondary inventory. The scenario
+checks capture replay, distinct Git handles, removes both worker Git caches,
+disconnects the secondary upstream, and releases all other secondary source
+handles through Git. Releasing the first backup twice waits for the normal
+server cleanup loop’s durable handle release; the second must restore across a
+clean Git service restart with only its backup handles active. Every backup
+registers cleanup before capture, including failure paths. No SQL or clock is
+mutated to force collection.
+
 The cold native worker materializes its head with worker one stopped and the
 disposable upstream offline. A separate restore client under worker two's
 current grant clones history using the runtime's Git, compares raw pointer
@@ -91,7 +108,7 @@ Do not describe its peer tests as native worker runs.
 | --- | --- | --- |
 | 1. Unpublished intermediate bytes, authority and retained custody | New image case asserts the real missing-object list includes revision 2, accepted coverage has two objects, one receipt per import, exact raw pointers, unchanged upstream. Reuse `native_initial_grant::published::actual_git::lfs_assets::checkpoint::lfs_checkpoint_range_is_staged_verified_pushed_and_restored_offline` for corrupt/short/out-of-range uploads, generation and bundle authority refusals. | New image case pending protected CI; existing real-peer command is registered, not run in the coding sandbox. |
 | 2. Process loss, replay, cold restoration | Three boundary matrix entries SIGKILL/restart the real server; assert SQL absence/durability, original import identity and one accepted ref transition. Baseline and fault entries check a cold native head plus a separate authorized historical restore client. | Full service runs pending protected CI. The local real proxy process and Unix channel fixtures pass; neither is a worker qualification. |
-| 3. Shared consumers, interrupted uploads, secondary read-only asset and final backup | Reuse the real-peer checkpoint test above for interrupted uploads/replay and `native_initial_grant::published::actual_git::lfs_assets::lfs_backups_keep_exact_bytes_until_the_final_reference_across_restart` for two independent backup consumers and repeated cleanup. `native_offers::git_grant::source_inventories::lfs_recovery::{read_only_secondary_asset_is_never_a_parent_edit,backup_custody_keeps_secondary_bytes_until_the_final_reference_expires}` covers the secondary authority/backup contract with a peer double in the ordinary native suite. | **Not complete:** the image case does not yet seed or exercise the separate authorized read-only secondary asset. Peer-double secondary results do not qualify that real-service requirement. |
+| 3. Shared consumers, interrupted uploads, secondary read-only asset and final backup | Reuse the real-peer checkpoint test above for interrupted uploads/replay and `native_initial_grant::published::actual_git::lfs_assets::lfs_backups_keep_exact_bytes_until_the_final_reference_across_restart` for two independent backup consumers and repeated cleanup. The image case adds `secondary_authority_checked` and `secondary_final_backup_restored`: real secondary workspace sharing, edit refusals, two backup pins, cache loss, repeated release, cleanup and restart. The ordinary native suite also runs `native_offers::git_grant::source_inventories::lfs_recovery::{read_only_secondary_asset_is_never_a_parent_edit,backup_custody_keeps_secondary_bytes_until_the_final_reference_expires}`; those are peer-double results. | Secondary image automation present; full service outcome pending CI. Local driver backup/negative tests are fixture results and do not qualify the service requirement. |
 | 4. Cancellation, terminal reports, read-only sources, ordinary checkpoints | Reuse ordinary protected native tests: `lfs_checkpoints::{first_lfs_addition_on_a_plain_branch_and_ordinary_results,cancelled_attempts_cannot_checkpoint_or_acknowledge,read_only_sources_never_name_a_checkpoint_range}` and `lfs_recovery::terminal_results_follow_cancellation_ordinary_and_read_only_paths`, under `native_offers::git_grant::source_inventories`. X7's plain image selector remains unchanged. | Reuse recorded. The local focused Rust command failed during compilation with SIGKILL; no Rust tests ran. |
 | 5. Required CI, exact identities, reproducible sanitized evidence | New `lfs-custody` matrix, `tests` aggregate, `ci-scope.py`, and `scripts/test-lfs-custody.py` selection/negative/cleanup checks. | CI integration present; hosted and merged-candidate outcomes pending. This is not evidence that all five criteria are met. |
 
@@ -111,7 +128,7 @@ These are local fixture results. There is no Docker socket or Docker binary
 in this coding sandbox, so no full image outcome is claimed here.
 
 Local outcomes: `python3 scripts/test-lfs-custody.py --download-lfs` passed
-20 tests (including the verified download and the real channel fixture);
+23 tests (including the verified download and the real channel fixture);
 `python3 scripts/test-handoff-smoke.py` passed 31; `python3
 scripts/test-checkpoint-runtime.py` passed 28; `python3 scripts/test-ci-scope.py`
 passed 6. `python3 scripts/checkpoint-runtime.py inputs` and `python3
@@ -121,7 +138,7 @@ scripts/refresh-runtime-inputs.py stages --check` passed. Formatting passed with
 /tmp/lfs-custody-preflight` exited 1 at preflight, naming missing Docker and
 the sandbox socket, as required. It did not run an image case.
 
-The additional focused command below exited 101: rustc compiling `aq-server`
+The previous attempt’s focused command below exited 101: rustc compiling `aq-server`
 received signal 9 (SIGKILL). No Rust test outcome is claimed and no build was
 stopped by the agent. Build output and caches stayed under `/tmp`.
 
@@ -138,3 +155,14 @@ and the Git service is `71a9f7bd3edf807403d548492361b75c4c70a89e`
 (archive `711d850f9fd1b60f2f65351f369ca15dfeac2b8a27af5e245e28813bfc979225`).
 The image evidence must supply actual runtime program and image digests;
 source archive identities alone do not prove a tested runtime.
+
+## Follow-up sandbox verification (PostgreSQL 17)
+
+The follow-up sandbox exposes PostgreSQL 17.12. Local driver tests include
+source-policy revision advancement without changing retained definitions,
+secondary backup cleanup and restart ordering, missing/incorrect secondary
+repository, generation, revision and object rejection, and orchestration
+refusal of secondary edits, read failures, corrupt bytes and lost backups.
+`python3 scripts/test-lfs-custody.py --download-lfs` passed 23 tests. The four
+boundary entries remain service scenarios pending protected CI; the recorded
+backend and local proxy/channel results are not full service outcomes.

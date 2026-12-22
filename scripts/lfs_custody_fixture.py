@@ -9,12 +9,17 @@ from pathlib import Path
 PATH = "design/brand logo.bin"
 ATTRIBUTES = "*.bin filter=lfs diff=lfs merge=lfs -text\n"
 MARKER = "notes/lfs-custody-fixture.txt"
+SECONDARY_PATH = "design/reference.bin"
 MESSAGES = ("LFS custody: first asset", "LFS custody: revision 2", "LFS custody: revert revision 2")
 
 
 def versions():
     first = bytes(range(256)) * 4096
     return first, first + b"revision 2"
+
+
+def secondary_bytes():
+    return b"read-only reference\n" + bytes(reversed(range(256))) * 4096
 
 
 def facts(data):
