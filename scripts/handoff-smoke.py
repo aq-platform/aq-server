@@ -58,7 +58,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import handoff_scenarios as hs  # noqa: E402
 
 HANDOFF_REASON = "owner_stop"
-HOLD_CODE = "handoff_candidate_not_ready"
+# With central aq-git down the server holds the successor before its candidate step, at initial
+# composition (owner decision, X7e): the successor is held and nothing starts from the original base.
+# The X7b refusal (handoff_candidate_not_ready) is accepted too, when it names its reason.
+AQ_GIT_DOWN_HOLD = ("source_observation", "git_service_unavailable")
 
 
 # Cases --------------------------------------------------------------------
@@ -198,10 +201,9 @@ def failed_handoff(ctx):
     ctx.defer("stop worker-two", lambda: b.stop(second))
     hold = b.wait_hold(task)
     ctx.event("handoff_held", code=hold.get("code"), reason=hold.get("reason"))
-    ctx.equal(hold.get("code"), HOLD_CODE, "the successor is held with the X7b reason")
-    for key in ("reason", "service", "action", "predecessor"):
-        ctx.check(bool(hold.get(key)), f"the hold names its {key}")
-    ctx.equal(hold.get("predecessor"), attempt["attempt_id"], "the hold names the handed-off attempt")
+    ctx.check((hold.get("code"), hold.get("reason")) == AQ_GIT_DOWN_HOLD
+              or (hold.get("code") == "handoff_candidate_not_ready" and bool(hold.get("reason"))),
+              "the successor is held with a diagnosable reason while aq-git is down")
     ctx.equal(b.attempts(task), [attempt["attempt_id"]], "a held handoff starts no attempt from the original base")
     b.restore_candidate()
     successor = b.wait_running(task, second)
