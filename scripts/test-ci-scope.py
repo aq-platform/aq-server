@@ -5,6 +5,7 @@ import runpy
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -117,6 +118,33 @@ class Selection(unittest.TestCase):
         self.assertNotIn("continue-on-error", section)
         self.assertIn("--require-all", section)
         self.assertIn("if-no-files-found: error", section)
+
+    def test_aggregate_requires_lfs_matrix_and_main_qualification_results(self):
+        import json
+        workflow = (SCRIPT.parents[1] / ".github/workflows/ci.yml").read_text()
+        aggregate = workflow.split("\n  tests:\n", 1)[1].split("\n  git-qualification:", 1)[0]
+        needs = re.search(r"needs: \[([^\]]*)\]", aggregate)[1].split(", ")
+        code = textwrap.dedent(aggregate.split("<<'PYTHON'\n", 1)[1].split("          PYTHON", 1)[0])
+        jobs = {name: {"result": "success", "outputs": {}} for name in needs}
+        jobs["postgres-only"]["outputs"] = {"scope": "full", "images": "true"}
+        jobs["tests-build"]["outputs"] = {"partitions": "6"}
+
+        def check(states):
+            return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                                  env={**os.environ, "EVENT": "merge_group", "JOBS": json.dumps(states)})
+
+        self.assertEqual(check(jobs).returncode, 0)
+        for job in ("lfs-custody", "checkpoint-handoff", "git-qualification", "git-rollout"):
+            for state in ("failure", "skipped", "cancelled", None):
+                with self.subTest(job=job, state=state):
+                    changed = {name: dict(value) for name, value in jobs.items()}
+                    if state is None:
+                        changed.pop(job)
+                    else:
+                        changed[job]["result"] = state
+                    result = check(changed)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(job, result.stderr)
 
     def test_queue_predecessor_and_deleted_files(self):
         with tempfile.TemporaryDirectory() as tmp:

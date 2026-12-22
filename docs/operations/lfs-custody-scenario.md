@@ -178,43 +178,46 @@ failures, corrupt bytes and lost backups.
 boundary entries remain service scenarios pending protected CI; the recorded
 backend and local proxy/channel results are not full service outcomes.
 
-The resolved working tree includes main `47bb31768cad345c15ebecad765a3c22be023f7d`,
-including its worker finishing-slot fix and required X7 plain image job. The
-temporary Git merge is clean and has main as an ancestor; no conflict paths
-remain in that resolved tree. AQ's request to record the merge returned HTTP
-502 with `commit_failed`, `effect: unknown`, including identical-snapshot
-retries. A fresh fetch of the task branch still returned `5718696131fe8f9bfcc230f641f6a2a2508d3981`;
-`git -c safe.directory=/aq/git-source --git-dir=/aq/git-source merge-base
---is-ancestor main requested/aq/7fd372a2-d030-5c0c-9f60-833e72cbe1e5`
-returned 1. AQ must record the actual main merge before publication. A supervisor message requests
-that confirmation. Copying the resolved files alone does not establish branch
-ancestry.
+## Current integration and verification (2026-12-22)
 
-Post-integration checks passed: `python3 scripts/test-lfs-custody.py
---download-lfs` (25), `python3 scripts/test-handoff-smoke.py` (31), `python3
-scripts/test-checkpoint-runtime.py` (28), `python3 scripts/test-ci-scope.py` (6),
-`python3 scripts/test-observation-parsers.py` (15), `python3
-scripts/check-worker-candidate.py`, `python3 scripts/checkpoint-runtime.py
-inputs`, and `python3 scripts/refresh-runtime-inputs.py stages --check` (no
-regeneration). These input checks select the new `3ebb6195` worker above.
-`CARGO_HOME=/tmp/aq-cargo CARGO_TARGET_DIR=/tmp/aq-target cargo fmt --all
---check` and `CARGO_HOME=/tmp/aq-cargo CARGO_TARGET_DIR=/tmp/aq-target python3
-scripts/check-test-targets.py` passed. `python3 scripts/renumber-migrations.py
---root /tmp/aq-integrate --base origin/main --check` reported zero new
-migrations and no renumbering; `python3 scripts/migration_catalog.py` returned
-342. Numbers remain provisional until delivery.
+AQ supplied main `e84368058d3ae7058cc7a52a00114b1ee732f8ff` in its prepared
+merge. The CI conflict is resolved by retaining LFS custody and main's
+`git-qualification` and `git-rollout` aggregate dependencies, and X7's
+`--require-all` invocation. AQ recorded the resolved tree as
+`380eadb2d9a79fa20bb4791e7e882b39bdcf8dc9`; a fresh task-ref fetch and
+`merge-base --is-ancestor main requested/aq/7fd372a2-d030-5c0c-9f60-833e72cbe1e5`
+returned 0. The former merge-record failure above is superseded.
 
-The focused Rust command above also passed after applying main `47bb3176`:
-14 passed, 0 failed, 0 ignored (539 filtered out), in 65.33s after a 12m 14s
-rebuild. The main integration adds migration 0342; no task migration was added.
-The four full image cases and their exact image/program digest artifacts remain
-pending protected CI on the integrated candidate. The coding sandbox preflight
-correctly refuses missing Docker and the dedicated sandbox socket.
+The supplied task snapshot predates the owner's `f97cc75e5` and `a9650088e`
+changes. Those exact two source changes were recovered from public revision
+`a9650088e20ac277a2e5bc5b4e0bd496b7b03a2f`: each worker's isolated state has an
+identity `workspace_bind_paths` mapping onto the sandbox daemon, and the driver
+test checks both mappings. Their content is preserved in the AQ-recorded tree;
+AQ must preserve the original owner commits when reconciling GitHub PR #1029.
+No worker source or runtime pin was changed.
 
-After the document updates were set aside, AQ also failed to record the exact
-resolved merge snapshot (`commit_failed`, HTTP 502, unknown effect). A subsequent
-fresh task-branch fetch still returned `57186961`, so that retry did not establish
-main ancestry on the remote branch. Final evidence updates are restored in this
-working tree for AQ delivery; they must be recorded separately after the real
-main merge. No hosted run of the unintegrated branch is counted as verification
-of this candidate.
+`python3 scripts/test-ci-scope.py` now runs the actual aggregate script with
+successful full merge-group results and checks that failed, skipped, cancelled
+or missing LFS, X7 and Git qualification results reject the run. All 7 tests
+pass. `python3 scripts/test-lfs-custody.py --download-lfs` passes 25 tests;
+`python3 scripts/test-handoff-smoke.py` passes 33; and
+`python3 scripts/test-checkpoint-runtime.py` passes 28. Each has zero failures
+and zero skips. Runtime input checks pass: `python3 scripts/checkpoint-runtime.py
+inputs`, `python3 scripts/refresh-runtime-inputs.py stages --check` (no
+regeneration), and `python3 scripts/check-worker-candidate.py`.
+`CARGO_HOME=/tmp/aq-cargo CARGO_TARGET_DIR=/tmp/aq-target cargo fmt --all --check`
+passes. `python3 scripts/migration_catalog.py` passes with 343 migrations;
+main supplies 0343 and this task adds none.
+
+PostgreSQL reports `17.12 (Debian 17.12-1.pgdg12+1)`.
+The local image command `python3 scripts/lfs-custody-smoke.py --require-all
+--evidence-dir /tmp/lfs-custody-preflight` exits 1 with the required explicit
+missing-Docker and missing-sandbox-socket refusal; it executes no image case.
+
+The public CI run `51040636228` on owner revision `a9650088e` is green, but its
+four LFS image cases and X7 image job are skipped (pull-request selection).
+That run does not qualify any native-worker process-loss case. AQ checks run
+`run-000000000010a48e` was requested after recording the resolved tree;
+exact-candidate protected and merged-candidate image evidence remains required.
+The actual runtime image/program digests are pending those image runs. Archive
+pins and local fixture digests above must not substitute for them.
