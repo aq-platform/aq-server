@@ -322,6 +322,18 @@ impl Service {
             self.now()?,
         )
         .await?;
+        use crate::routing::result_reviews::{NOT_MET, PARTIAL, record};
+        let reason = text(&intent.input, "reason")?;
+        if matches!(reason, PARTIAL | NOT_MET) {
+            record(
+                &mut tx,
+                latest.result_id,
+                reason,
+                self.operation(intent)?,
+                self.now()?,
+            )
+            .await?;
+        }
         (self.settle_fresh(tx, command.retained(&identity), decisions::held())).await
     }
 

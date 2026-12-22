@@ -55,6 +55,7 @@ pub mod results_feedback;
 pub mod reviews;
 mod role_settings;
 pub mod routing;
+mod recovery_repairs;
 pub mod row_retention;
 pub mod server_control;
 pub mod session_access;

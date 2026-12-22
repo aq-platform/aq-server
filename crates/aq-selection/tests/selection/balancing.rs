@@ -20,8 +20,39 @@ fn measured() -> (Fx, SelectionInputs) {
                 ..Default::default()
             })
             .collect(),
+        ..Default::default()
     });
     (fx, input)
+}
+
+#[test]
+fn partial_success_reviews_reduce_the_exact_compositions_score() {
+    let (fx, mut input) = measured();
+    let original = select(&fx, &input).unwrap();
+    let first = original.resolved.unwrap().choice;
+    input.balancing.as_mut().unwrap().result_quality = vec![ResultQuality {
+        provider: first.provider.clone(),
+        harness: first.harness,
+        model: first.model,
+        native_reasoning: first.native_reasoning,
+        reviewed: 4,
+        partial: 2,
+    }];
+    let revised = select(&fx, &input).unwrap();
+    assert_ne!(revised.resolved.unwrap().choice.provider, first.provider);
+    let previous = revised
+        .traces
+        .iter()
+        .find_map(|trace| {
+            trace
+                .balancing
+                .as_ref()
+                .filter(|b| b.result_quality.is_some())
+        })
+        .unwrap();
+    assert_eq!(previous.score, 2.0 / 3.0);
+    let evidence = previous.result_quality.as_ref().unwrap();
+    assert_eq!((evidence.reviewed, evidence.partial), (4, 2));
 }
 fn launch(fx: &Fx, input: &mut SelectionInputs) -> usize {
     let outcome = select(fx, input).unwrap();

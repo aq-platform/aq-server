@@ -63,6 +63,9 @@ pub(crate) trait GraphPayload:
     fn reopen_unretained(&self) -> Option<Uuid> {
         None
     }
+    fn dependency_finding(&self) -> Option<(Uuid, Uuid)> {
+        None
+    }
     /// Whether no attempt may hold the task. A holding attempt would keep
     /// running, and its result could no longer be settled.
     fn not_held() -> bool {

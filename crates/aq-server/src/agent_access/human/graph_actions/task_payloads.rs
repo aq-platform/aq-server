@@ -223,7 +223,7 @@ impl GraphPayload for DependencyAdd {
         aq_agent_grants::op::TASK_EDIT
     );
     fn valid(&self) -> bool {
-        !self.blocker_id.is_nil()
+        !self.blocker_id.is_nil() && aq_human_work::dependency::valid(self.why.as_deref())
     }
     fn tasks(&self) -> Vec<Uuid> {
         vec![self.blocker_id]
@@ -237,7 +237,9 @@ impl GraphPayload for DependencyAdd {
         }
         // Structural edges reject revision pins; a duplicate link is a Graph no-op.
         Ok(vec![
-            json!({"op":"add_edge","id":self.operation_id,"source":self.blocker_id,"target":c.subject,"edge_type":"blocks","source_revision":null,"target_revision":null}),
+            json!({"op":"add_edge","id":self.operation_id,"source":self.blocker_id,"target":c.subject,
+                "edge_type":"blocks","description":aq_human_work::dependency::stated(self.why.as_deref()),
+                "source_revision":null,"target_revision":null}),
         ])
     }
 }
@@ -249,7 +251,12 @@ impl GraphPayload for DependencyRemove {
         aq_agent_grants::op::TASK_EDIT
     );
     fn valid(&self) -> bool {
-        !self.edge_id.is_nil() && version(&self.edge_version).is_some()
+        !self.edge_id.is_nil()
+            && version(&self.edge_version).is_some()
+            && self.finding_id.is_none_or(|id| !id.is_nil())
+    }
+    fn dependency_finding(&self) -> Option<(Uuid, Uuid)> {
+        Some((self.finding_id?, self.edge_id))
     }
     fn operations(&self, _: &Current<'_>) -> ApiResult<Vec<Value>> {
         let v = version(&self.edge_version).ok_or_else(ApiError::invalid)?;

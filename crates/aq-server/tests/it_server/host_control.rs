@@ -992,6 +992,35 @@ async fn an_operation_the_host_never_answers_times_out_and_is_withdrawn() {
 }
 
 #[tokio::test]
+async fn a_claimed_deploy_keeps_its_restart_guard_after_the_request_deadline() {
+    let f = started().await;
+    f.settings(true, true, 0).await;
+    let operation = Uuid::new_v4();
+    assert_eq!(f.deploy(operation, &f.main).await.0, StatusCode::ACCEPTED);
+    let request = f.request_of(operation);
+    assert!(f.spool().claim(operation).unwrap());
+    f.now.store(T0 + 1_800_001, Ordering::SeqCst);
+    let boot = restarted();
+    assert_eq!(
+        server_control::settle_open(&f.state, &boot).await.unwrap(),
+        None
+    );
+    let (status, refusal) = f.restart(Uuid::new_v4(), "independent restart").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
+    assert_eq!(refusal["error"], "in_progress");
+    let receipt = Receipt::new(&request, Outcome::Failed, Some(ErrorCode::BuildFailed));
+    f.spool().write_receipt(&receipt).unwrap();
+    assert_eq!(
+        server_control::settle_open(&f.state, &boot).await.unwrap(),
+        Some(operation)
+    );
+    assert_eq!(
+        f.restart(Uuid::new_v4(), "deploy settled").await.0,
+        StatusCode::ACCEPTED
+    );
+}
+
+#[tokio::test]
 async fn every_outcome_is_told_to_the_global_supervisor_for_the_owner() {
     let f = started().await;
     f.settings(true, false, 0).await;

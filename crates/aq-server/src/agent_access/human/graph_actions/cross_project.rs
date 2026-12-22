@@ -11,6 +11,9 @@ pub(crate) struct Add {
     pub expected_version: String,
     pub blocker_project_id: Uuid,
     pub blocker_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 4096))]
+    pub why: Option<String>,
     /// Replace a resumable limit hold with a wait on the blocker.
     #[serde(default)]
     pub resume_held: bool,
@@ -34,6 +37,7 @@ impl GraphPayload for Add {
         !self.blocker_id.is_nil()
             && !self.blocker_project_id.is_nil()
             && self.blocker_project_id != self.project_id
+            && aq_human_work::dependency::valid(self.why.as_deref())
     }
     fn cross_dependency(&self) -> Option<Edit> {
         Some(Edit::Add {
@@ -41,6 +45,7 @@ impl GraphPayload for Add {
             expected_version: self.expected_version.clone(),
             blocker_project_id: self.blocker_project_id,
             blocker_id: self.blocker_id,
+            why: self.why.clone(),
         })
     }
     fn resume_held(&self) -> Option<Uuid> {
@@ -161,8 +166,28 @@ pub(super) async fn execute(
     } else {
         send.await?
     };
+    retain_why(&mut tx, &outcome, edit.why()).await?;
     tx.commit().await.map_err(|_| unavailable())?;
     Ok(outcome)
+}
+
+async fn retain_why(
+    tx: &mut sqlx::PgConnection,
+    outcome: &Outcome,
+    why: Option<&str>,
+) -> Result<()> {
+    if outcome.disposition == Disposition::Confirmed
+        && let Some(why) = why
+    {
+        let edge = outcome
+            .affected_entities
+            .iter()
+            .find(|entity| entity.entity_type == "graph_edge")
+            .and_then(|entity| entity.id.parse().ok())
+            .ok_or_else(unavailable)?;
+        Edit::retain_why(tx, edge, why).await.map_err(mapped)?;
+    }
+    Ok(())
 }
 
 async fn post(graph: &Runtime, workspace: Uuid, body: &Value, replay: bool) -> Result<Outcome> {
@@ -240,7 +265,7 @@ pub(super) async fn reconcile(
     let request: ActionRequest =
         serde_json::from_value(raw["request"].clone()).map_err(|_| unavailable())?;
     let send = post(graph, intent.workspace, &raw["dependency"], true);
-    if request.payload["resume_held"] == true {
+    let outcome = if request.payload["resume_held"] == true {
         let task = request.subject.id.parse().map_err(|_| unavailable())?;
         let blocker = request.payload["blocker_id"]
             .as_str()
@@ -251,8 +276,25 @@ pub(super) async fn reconcile(
             (record, intent.workspace, task, blocker),
             send,
         )
-        .await
+        .await?
     } else {
-        send.await
+        send.await?
+    };
+    if request.kind == "task.dependency.cross_project.add" {
+        let mut conn = state
+            .store
+            .pool
+            .acquire()
+            .await
+            .map_err(|_| unavailable())?;
+        retain_why(
+            &mut conn,
+            &outcome,
+            Some(aq_human_work::dependency::stated(
+                request.payload["why"].as_str(),
+            )),
+        )
+        .await?;
     }
+    Ok(outcome)
 }

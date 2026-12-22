@@ -136,7 +136,7 @@ impl<P: GraphPayload> Dispatch<'_, P> {
         let edge = async {
             let operations:Vec<_>=self.action.guards.iter().map(|(id,version)|json!({"op":"update_node","id":id,"expected_version":version,"patch":{}})).chain(mutations).collect();
             let id = self.payload.operation_id();
-            let bytes = self.body(id, &operations)?;
+            let bytes = self.body(graph, &subject, id, &operations).await?;
             let service = settlement_service_identity(graph, subject.workspace)?;
             let workspace = match creation::prepare(
                 self.state,
@@ -192,6 +192,16 @@ impl<P: GraphPayload> Dispatch<'_, P> {
                 Ok(Ok(response)) => subject.outcome::<P>(graph, response, &operations).await,
                 _ => Outcome::unknown(),
             };
+            if outcome.disposition == Disposition::Confirmed
+                && let Some((finding, _)) = self.payload.dependency_finding()
+            {
+                super::super::super::dependency_findings::resolved(
+                    &self.state.store.pool,
+                    finding,
+                    id,
+                )
+                .await?;
+            }
             if !workspace.is_empty() {
                 return journal::settle_workspace(
                     self.state,
@@ -296,12 +306,62 @@ impl<P: GraphPayload> Dispatch<'_, P> {
         }
         Ok(None)
     }
-    fn body(&self, id: Uuid, operations: &[Value]) -> Result<Vec<u8>> {
-        let reason = self
+    async fn body(
+        &self,
+        graph: &Runtime,
+        subject: &Subject,
+        id: Uuid,
+        operations: &[Value],
+    ) -> Result<Vec<u8>> {
+        let mut reason = self
             .request
             .reason
             .clone()
             .unwrap_or_else(|| format!("AQ dashboard action {} {id}", P::KIND));
+        if let Some((finding, edge_id)) = self.payload.dependency_finding() {
+            let context =
+                crate::agent_access::dependency_context(graph, subject.workspace, subject.id)
+                    .await?;
+            let matches = |edge: &&Value| {
+                edge["id"] == json!(edge_id)
+                    && edge["edge_type"] == "blocks"
+                    && edge["deleted"] == false
+            };
+            let edge = match context["edges"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(matches)
+            {
+                Some(edge) => edge.clone(),
+                None if context["truncated"] == true => graph
+                    .block_edges(
+                        subject.workspace,
+                        subject.id,
+                        false,
+                        self.state.clock.as_ref(),
+                    )
+                    .await
+                    .map_err(|_| unavailable())?
+                    .iter()
+                    .find(matches)
+                    .cloned()
+                    .ok_or_else(invalid)?,
+                None => return Err(invalid()),
+            };
+            use super::super::super::dependency_findings;
+            let cited = dependency_findings::removal_reason(
+                &self.state.store.pool,
+                (subject.workspace, self.payload.project_id(), subject.id),
+                &edge,
+                finding,
+            )
+            .await?;
+            reason = match self.request.reason.as_deref() {
+                Some(note) => format!("{cited}: {note}"),
+                None => cited,
+            };
+        }
         let body = json!({"idempotency_key":format!("aq-dashboard-action:{id}"),"reason":reason,"operations":operations});
         if !contract::upstream_valid("MutationRequest", &body) {
             return Err(invalid());

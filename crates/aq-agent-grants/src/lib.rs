@@ -516,6 +516,11 @@ pub const AGENT_ROUTE_GRANTS: [(&str, &str, &str);
     ("/v1/agent/waits/show", "wait.show", op::WAIT_READ),
     ("/v1/agent/results/present", "result.present", op::TASK_READ),
     (
+        "/v1/agent/tasks/dependencies/report",
+        "task.dependency.report",
+        op::TASK_READ,
+    ),
+    (
         "/v1/agent/results/list",
         "result.review.list",
         op::RESULT_READ,
@@ -558,7 +563,7 @@ pub fn route_grant(
             project: holder.project,
             relation,
         }
-    } else if *grant == op::WORKSPACE_REQUEST {
+    } else if *grant == op::WORKSPACE_REQUEST || *command == "task.dependency.report" {
         Target::AttemptTask(holder.project)
     } else if *grant == op::RESULT_READ || grant.starts_with("environment.") {
         // Results are read, and environments tried, by project:

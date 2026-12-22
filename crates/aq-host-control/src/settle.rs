@@ -111,6 +111,7 @@ mod tests {
             requested_at_ms: 0,
             expires_at_ms: 1,
             reason: String::new(),
+            worker: None,
         };
         Receipt {
             commit: commit.map(str::to_string),

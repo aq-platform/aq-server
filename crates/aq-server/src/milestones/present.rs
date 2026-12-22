@@ -1,4 +1,6 @@
 use super::{Limits, policy};
+use crate::agent_access::dependency_findings;
+pub use crate::agent_access::dependency_findings::Finding as DependencyFinding;
 use crate::{AppState, error::AppError};
 use aq_result_media as media;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -25,6 +27,8 @@ pub struct Present {
     pub demo_url: Option<String>,
     #[serde(default)]
     pub files: Vec<File>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependency_findings: Vec<DependencyFinding>,
 }
 fn invalid(message: impl Into<String>) -> AppError {
     AppError::BadRequest(message.into())
@@ -133,10 +137,37 @@ pub async fn store(
             .await
             .map_err(crate::error::db)?;
     let capture_policy = match previous {
-        Some(p) => serde_json::from_value(p).map_err(|_| AppError::Internal)?,
-        None => policy(&state.store.pool, project, task)
-            .await?
-            .ok_or_else(|| invalid("task is not a milestone"))?,
+        Some(p) => Some(serde_json::from_value(p).map_err(|_| AppError::Internal)?),
+        None => policy(&state.store.pool, project, task).await?,
+    };
+    let now = (state.clock)().timestamp_millis();
+    let finding_ids = if q.dependency_findings.is_empty() {
+        Vec::new()
+    } else {
+        let workspace = serde_json::from_value(spec["task"]["workspace_id"].clone())
+            .map_err(|_| AppError::Internal)?;
+        dependency_findings::record(
+            &mut tx,
+            dependency_findings::Scope {
+                workspace,
+                project,
+                task,
+                attempt,
+            },
+            now,
+            q.dependency_findings,
+        )
+        .await?
+    };
+    let Some(capture_policy) = capture_policy else {
+        if finding_ids.is_empty() || q.demo_url.is_some() || !q.files.is_empty() {
+            return Err(invalid("task is not a milestone"));
+        }
+        tx.commit().await.map_err(crate::error::db)?;
+        return Ok(
+            json!({"api_version":1,"attempt_id":attempt,"artifact_ids":[],
+            "media_count":0,"dependency_finding_ids":finding_ids}),
+        );
     };
     let count: i64 =
         sqlx::query_scalar("SELECT count(*) FROM result_presentation_files WHERE attempt_id=$1")
@@ -195,9 +226,12 @@ pub async fn store(
         ids.push(id);
     }
     tx.commit().await.map_err(crate::error::db)?;
-    Ok(
-        json!({"api_version":1,"attempt_id":attempt,"artifact_ids":ids,"media_count":count+ids.len() as i64}),
-    )
+    let mut result = json!({"api_version":1,"attempt_id":attempt,"artifact_ids":ids,
+        "media_count":count+ids.len() as i64});
+    if !finding_ids.is_empty() {
+        result["dependency_finding_ids"] = json!(finding_ids);
+    }
+    Ok(result)
 }
 
 /// Use the same PNG/MP4 processors at admission and at media retention.

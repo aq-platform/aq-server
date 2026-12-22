@@ -65,7 +65,11 @@ pub(super) fn rank(
                     .unwrap_or_default(),
                 ..Default::default()
             });
-        let trace = measurement.trace(scoring, now);
+        let mut trace = measurement.trace(scoring, now);
+        trace.result_quality = snapshot
+            .zip(row.choice.as_ref())
+            .and_then(|(s, choice)| s.result_quality.iter().find(|q| q.matches(choice)))
+            .cloned();
         let permits =
             |p: &BalancingPolicy| p.allows_composition(&row.trace.harness, &row.trace.provider);
         let required = permits(policy) && installation.is_none_or(permits);
@@ -136,7 +140,12 @@ pub(super) fn rank(
             }
             None => availability,
         };
-        t.score = weighted / (f64::from(t.measurement.provider_running) + 1.0);
+        let partial_rate = t
+            .result_quality
+            .as_ref()
+            .map_or(0.0, ResultQuality::partial_rate);
+        t.score =
+            weighted / ((f64::from(t.measurement.provider_running) + 1.0) * (1.0 + partial_rate));
     }
     let preferred = route.map_or(&[][..], |r| r.preferred_harnesses.as_slice());
     let harness_order = |row: &EvaluatedRow| {
