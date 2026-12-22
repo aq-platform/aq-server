@@ -42,12 +42,13 @@ class DaemonRestartTest(unittest.TestCase):
         self.assertEqual(fixture.case_data["before_restart"], fixture.case_data["after_restart"])
 
     def test_restart_still_rejects_authority_grant_or_build_changes(self):
-        for change in [
-            lambda view: view.update(cancellation_id="changed"),
-            lambda view: view["grant"].update(expires_at_ms=60000),
-            lambda view: view["worker_build"].update(worker_version="changed"),
+        for field, change in [
+            ("cancellation", lambda view: view.update(cancellation_id="changed")),
+            ("grant expiry", lambda view: view["grant"].update(expires_at_ms=60000)),
+            ("version", lambda view: view["worker_build"].update(worker_version="changed")),
+            ("commit", lambda view: view["worker_build"].update(worker_commit="012345abcdef")),
         ]:
-            with self.subTest(change=change):
+            with self.subTest(field=field):
                 fixture = self.fixture(change)
                 with self.assertRaisesRegex(AssertionError, "restart changed persisted"):
                     recovery.RecoveryFixture.case_daemon_restart(fixture)
