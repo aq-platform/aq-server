@@ -836,7 +836,7 @@ class ImageBackend:
             raise hs.ScenarioError("the fixture checkpointed another edit than the test expects")
         return {"oid": seen["checkpoint"]}
 
-    def machine_action(self, worker, kind):
+    def machine_action(self, worker, kind, payload=None):
         """An owner action (POST /api/v1/actions) on the node's machine. `worker.stop` makes the
         server record an `owner_stop` handoff for each attempt the machine runs; the node's next
         control reply carries it, and the node stops the agent and reports the attempt's result."""
@@ -845,7 +845,8 @@ class ImageBackend:
         _, body = self.http(f"{self.server}/api/v1/actions", {
             "operation_id": operation, "kind": kind, "expected_versions": {},
             "subject": {"type": "machine", "id": machine},
-            "payload": {"operation_id": operation, "machine": machine, "expected_generation": str(generation)}},
+            "payload": {"operation_id": operation, "machine": machine,
+                        **({"expected_generation": str(generation)} if payload is None else payload)}},
             expected=(200, 201, 202))
         self.generations[machine] = generation + 1
         return body
@@ -964,7 +965,9 @@ class ImageBackend:
                 "diagnostic": body.get("message") or body.get("detail") or body}
 
     def revoke(self, worker):
-        self.http(f"{self.server}/api/workers/{worker['node_id']}/revoke", {}, expected=(200, 204))
+        # A service machine's node is revoked with its machine (409 machine_node otherwise); the
+        # revoked machine has this case's node only. worker.revoke takes no generation.
+        self.machine_action(worker, "worker.revoke", payload={})
 
     def withhold_candidate(self):
         self.compose("stop", "aq-git", label="aq-git-stop")
