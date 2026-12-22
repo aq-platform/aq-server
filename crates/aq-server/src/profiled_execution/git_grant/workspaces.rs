@@ -137,8 +137,7 @@ impl Frozen {
 }
 
 pub(super) fn routes() -> Router<AppState> {
-    Router::new()
-        .route("/v1/git/grants/{attempt}/workspaces", get(list))
+    let lfs = Router::new()
         .route(
             "/v1/git/grants/{attempt}/workspaces/lfs/{repository}/{digest}",
             get(extensions::transfer),
@@ -147,11 +146,28 @@ pub(super) fn routes() -> Router<AppState> {
             "/v1/git/grants/{attempt}/workspaces/lfs/{repository}/{digest}/object",
             get(extensions::transfer_object),
         )
+        .merge(extensions::checkpoint::routes())
+        .layer(axum::middleware::map_response(lfs_source_policy));
+    Router::new()
+        .route("/v1/git/grants/{attempt}/workspaces", get(list))
         .route(
             "/v1/git/workspaces/{project}/{repository}/{*path}",
             any(proxy),
         )
-        .merge(extensions::checkpoint::routes())
+        .merge(lfs)
+}
+
+/// The worker's LFS exchange (aq-node-git `transport/lfs.rs`) refuses any
+/// reply, success or refusal, without the source API version and `no-store`.
+async fn lfs_source_policy(mut response: axum::response::Response) -> axum::response::Response {
+    use axum::http::{HeaderValue, header};
+    let headers = response.headers_mut();
+    headers.insert(
+        crate::profiled_execution::source_api::VERSION_HEADER,
+        HeaderValue::from_static("1"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 async fn attempt_locked(

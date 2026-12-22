@@ -77,6 +77,12 @@ pub(super) async fn get(case: &Case, path: &str) -> (u16, Vec<u8>) {
             .to_vec(),
     )
 }
+/// The pinned worker refuses an LFS reply, success or refusal, without these.
+fn assert_worker_lfs_policy(response: &axum::response::Response) {
+    let headers = response.headers();
+    assert_eq!(headers["aq-source-api-version"], "1");
+    assert_eq!(headers["cache-control"], "no-store");
+}
 async fn request_object(case: &Case, path: &str) -> axum::response::Response {
     aq_server::build_worker_router(case.env.env.state.clone())
         .oneshot(
@@ -313,6 +319,7 @@ async fn primary_only_large_manifest_prepares_renews_replays_and_survives_router
         Digest::of(&manifest).as_str(),
         descriptor["manifest_sha256"].as_str().unwrap()
     );
+    assert_worker_lfs_policy(&request_object(&c.case, &transfer).await);
     let initial = grant(&c).await.unwrap();
     let request = renewal_request(&c, &initial);
     let renewed = renewal::renew(
@@ -368,6 +375,7 @@ async fn primary_only_large_manifest_prepares_renews_replays_and_survives_router
         .is_err()
     );
     assert_eq!(get(&c.case, &transfer).await.0, 409);
+    assert_worker_lfs_policy(&request_object(&c.case, &transfer).await);
 }
 #[tokio::test]
 async fn incompatible_runtime_receives_no_partial_primary_or_workspace_grant() {
