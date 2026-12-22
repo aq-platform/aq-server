@@ -254,6 +254,7 @@ fn route_contracts_publish_the_grant_each_route_checks() {
         "task.workspace.targets",
         "task.workspace.withdraw",
         "result.present",
+        "task.dependency.report",
     ] {
         let command = commands["commands"]
             .as_array()
