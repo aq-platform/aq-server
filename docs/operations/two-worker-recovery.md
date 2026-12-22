@@ -146,35 +146,34 @@ the `tests` aggregate and `FULL_ONLY` in `scripts/ci-scope.py`, and uploads the
 
 ## Status
 
-**Not green (2026-12-22). Blocked by a server/worker race at attempt end.**
+**`checkpoint-handoff` is green (2026-12-22).** Hosted run
+https://github.com/aq-platform/aq-server/actions/runs/50958993523 (branch
+`pin-worker-finishing-slots`, aq-worker pinned at 3ebb6195) passed with 18
+assertions. Measurements: checkpoint 3.1 s, owner stop to handoff 28.0 s,
+successor pickup 21.7 s, 2 source exports, 2 receipts.
 
-Hosted run https://github.com/aq-platform/aq-server/actions/runs/50941337944
-(head 16e9d673b; aq-worker pinned at 54aa2f7a with the fixture harness and the
-Podman copy-back fix) got through the handoff. Worker one ran the fixture, which
-saved its checkpoint. The owner stop recorded an `owner_stop` handoff with
-candidate 3ba29831, and that candidate descends from the saved checkpoint. The
-successor started on worker two from 3ba29831. It made its edit and its agent
-commit, then exited. Worker two's copy-back from the stopped Podman container
-succeeded.
+The race that blocked it is fixed in aq-worker #367. In run 50941337944 the
+server settled the successor as "stopped, slot freed" one second after its stop
+receipt and before its source push and result. The push got `409 Conflict`
+and the result was lost to a replacement attempt. The worker now lists a slot
+as `finishing_attempt` from its attempt's stop until the attempt settles, and
+waits for the server to accept that listing before it reports the stop.
 
-The successor never reported a result. At 01:24:50 the server's stopped-attempt
-settlement (aq-server 55f9b988, 2026-12-20) settled it: "effects terminal, source
-retained". This was one second after its stop receipt and before the worker's
-source push. At 01:24:51 the worker's push was refused with `409 Conflict`, and
-worker two held its slot as `result_source_retention_failed`. The server then
-admitted a replacement attempt. The case timed out after 600 s waiting for the
-result.
+Not yet passing:
 
-The settlement owner reads "a fresh slot report that does not list the slot" as
-"slot freed". aq-worker's slot report lists only slots held for recovery, and a
-slot that is still finishing its attempt is not one of them. In this run the
-stop receipt came before the source push and the result, and a settlement sweep
-fell in between. The end of an attempt changed in aq-worker after the deployed
-c4f7411b (3756b642 and 44149ca6, 2026-12-20). The live server's settlements of
-c4f7411b attempts show `result=true`, so the result reached them first. That
-points to production meeting this race once a worker built from current
-aq-worker main is rolled out (inferred, not reproduced on a live node). The fix
-is a product change, outside X7.
+- `wrong-grant` and `revoked-grant` (run 50947119668, before the race fix).
+  - `wrong-grant`: both refusals were recorded. The "no duplicate attempt"
+    check failed because the task also had two attempts on worker one's slot 2
+    that failed at preparation (`409 Conflict` on `/v1/worker/profiled-v2/proposal`
+    and `/accept`) and never started.
+  - `revoked-grant`: `worker-revoked` never registered. Its runtime path is
+    longer than the other workers' and exceeds the 103-byte socket limit
+    ("socket path … exceeds 103 bytes; shorten runtime_root").
+- `failed-handoff` (run 50961742448). The owner stop recorded its handoff.
+  The driver withholds the candidate by stopping the aq-git container, and the
+  server then holds the task earlier, at initial composition
+  (`source_observation`, `git_service_unavailable`), never reaching the handoff
+  candidate step that records `handoff_candidate_not_ready`.
 
 Earlier blocker, fixed: a stopped Podman container's archive names its members
 `/...` rather than `work/...`, and aq-worker main since f4cce4aa refused every
