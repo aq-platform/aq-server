@@ -5,6 +5,59 @@ use super::*;
 const ASSET_PATH: &str = "design/brand logo.bin";
 
 #[tokio::test]
+async fn replay_source_revision_requires_installation_before_poll() {
+    let mut case = native_offer::setup_source_features().await;
+    let config = Arc::make_mut(&mut case.env.env.state.config);
+    Arc::make_mut(config.profiled_execution.as_mut().unwrap()).revision += 1;
+
+    // Match the replay's change of source configuration after initial setup.
+    // The registered worker is still valid, but dispatch must fence the new
+    // configuration until startup installs it. This used to stop both real
+    // one/six-child cases at Poll, before they reached any custody assertion.
+    let (status, _) = native_offer::poll(&case).await;
+    assert_eq!(status, 409);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM execution_attempts")
+            .fetch_one(&case.env.env.pool)
+            .await
+            .unwrap(),
+        0
+    );
+    let policy = case
+        .env
+        .env
+        .state
+        .config
+        .profiled_execution
+        .as_ref()
+        .unwrap()
+        .projects[0]
+        .clone();
+    let aq_admission::SourceSelection::Immutable { object } = policy.source else {
+        panic!("replay requires an exact parent commit")
+    };
+    select_parent_source(&mut case, &object.hex, policy.retention_handle).await;
+    let (status, body) = native_offer::poll_offered(&case).await;
+    assert_eq!(status, 200, "{body}");
+    let ControlReply::Poll(page) = decode_reply(&serde_json::to_vec(&body).unwrap()).unwrap()
+    else {
+        panic!("{body}")
+    };
+    assert_eq!(page.offers.len(), 1);
+    page.validate_for(&case.request).unwrap();
+    let (status, replayed) = native_offer::poll_offered(&case).await;
+    assert_eq!(status, 200, "{replayed}");
+    assert_eq!(replayed["body"]["offers"], body["body"]["offers"]);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM execution_attempts")
+            .fetch_one(&case.env.env.pool)
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
 #[ignore = "qualification requires the protected aq-git executable"]
 async fn one_private_child_exports_exact_offline_replay() {
     replay(1).await;
@@ -24,6 +77,25 @@ struct Child {
     b: String,
     proof: Vec<u8>,
     path: String,
+}
+
+/// Use the same startup-owned policy path after changing the retained tree as
+/// initial setup uses. Updating only the vault leaves the registered worker
+/// fenced against the previously installed configuration at Poll.
+async fn select_parent_source(case: &mut Case, head: &str, handle: Uuid) {
+    let config = Arc::make_mut(&mut case.env.env.state.config);
+    let profiled = Arc::make_mut(config.profiled_execution.as_mut().unwrap());
+    profiled.revision += 1;
+    profiled.projects[0].retention_handle = handle;
+    profiled.projects[0].source = aq_admission::SourceSelection::Immutable {
+        object: aq_admission::ObjectId {
+            format: aq_admission::ObjectFormat::Sha1,
+            hex: head.into(),
+        },
+    };
+    aq_server::profiled_execution::policies::install(&case.env.env.state)
+        .await
+        .unwrap();
 }
 
 async fn replay(count: usize) {
@@ -194,17 +266,13 @@ async fn replay(count: usize) {
             task_allowlist: Some(Default::default()),
             ..Default::default()
         });
-        let profiled = Arc::make_mut(config.profiled_execution.as_mut().unwrap());
-        profiled.revision += 1;
-        profiled.projects[0].retention_handle =
-            serde_json::from_value(held["retention_handle"].clone()).unwrap();
-        profiled.projects[0].source = aq_admission::SourceSelection::Immutable {
-            object: aq_admission::ObjectId {
-                format: aq_admission::ObjectFormat::Sha1,
-                hex: f.base.clone(),
-            },
-        };
     }
+    select_parent_source(
+        &mut f.case,
+        &f.base,
+        serde_json::from_value(held["retention_handle"].clone()).unwrap(),
+    )
+    .await;
     // Lose all original upstreams, then restart the central service before
     // preparing the first assignment. Only central custody can supply A.
     for child in &children {
