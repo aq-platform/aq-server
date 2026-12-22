@@ -719,6 +719,30 @@ fn pinned_work_observations_match_the_owner_contract() {
     }
 }
 
+#[test]
+fn pinned_awaiting_checks_list_reasons_match_the_schema() {
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../../../protocol/human-graph/v1/schema.json"
+    ))
+    .unwrap();
+    let fixtures: Value = serde_json::from_str(include_str!(
+        "../../../../../protocol/human-graph/v1/examples/awaiting-checks.json"
+    ))
+    .unwrap();
+    for fixture in fixtures.as_array().unwrap() {
+        if !fixture["reason"].is_null() {
+            assert!(
+                aq_agent_api::check(
+                    &schema,
+                    &schema["components"]["schemas"]["HumanListReason"],
+                    &fixture["reason"]
+                ),
+                "{fixture}"
+            );
+        }
+    }
+}
+
 async fn assert_queued(x: &Fixture, expiry: Option<i64>) {
     for all in [true, false] {
         let rows = x.rows(all, "state=held").await;

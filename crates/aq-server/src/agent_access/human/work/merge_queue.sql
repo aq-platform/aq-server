@@ -1,4 +1,4 @@
--- Batch the queue subset of hold_observation.sql for the two list reads.
+-- Batch the queue/checks subset of hold_observation.sql for the two list reads.
 -- Restrict expensive result/approval checks to fresh observations of these attempts.
 SELECT t.task, t.attempt, h.report_id, f.valid_until_ms, f.code
 FROM jsonb_to_recordset($1) t(task uuid,attempt uuid,project uuid,workspace uuid,
