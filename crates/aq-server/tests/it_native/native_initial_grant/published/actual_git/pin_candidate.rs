@@ -21,6 +21,9 @@ use aq_delivery::{
 
 const PATH: &str = "deps/shared";
 
+#[path = "pin_candidate/mixed_custody.rs"]
+mod mixed_custody;
+
 struct ChildCommits {
     upstream: tempfile::TempDir,
     a: String,
@@ -37,13 +40,21 @@ async fn commit_file(dir: &Path, name: &str, text: &str, message: &str) -> Strin
 }
 
 /// A child remote: main A -> B -> C, where C squashes the task tip T onto B.
-async fn child_remote() -> ChildCommits {
+async fn child_remote(mixed: bool) -> ChildCommits {
     let upstream = tempfile::tempdir().unwrap();
     let dir = upstream.path();
     git(dir, &["init", "-q", "-b", "main"]).await;
+    if mixed {
+        mixed_custody::write_pointer(dir, &mixed_custody::asset(false));
+        git(dir, &["add", "design"]).await;
+    }
     let a = commit_file(dir, "shared.txt", "child A\n", "A").await;
     let b = commit_file(dir, "shared.txt", "child main B\n", "B").await;
     git(dir, &["switch", "-q", "-c", "task"]).await;
+    if mixed {
+        mixed_custody::write_pointer(dir, &mixed_custody::asset(true));
+        git(dir, &["add", "design"]).await;
+    }
     let t = commit_file(dir, "shared.txt", "child task T\n", "T").await;
     git(dir, &["switch", "-q", "main"]).await;
     git(dir, &["merge", "-q", "--squash", "task"]).await;
@@ -217,18 +228,51 @@ fn sha1(hex: &str) -> aq_worker_protocol::ObjectId {
 #[tokio::test]
 #[ignore = "qualification requires the exact protected aq-git executable"]
 async fn authorized_pin_update_is_published_only_through_the_real_aq_git_candidate() {
-    let child = child_remote().await;
+    qualify_pin_update(false, 1).await;
+}
+
+#[tokio::test]
+#[ignore = "qualification requires the protected aq-git and Git LFS executables"]
+async fn delivered_mixed_child_restores_a_and_c_offline_under_independent_custody() {
+    qualify_pin_update(true, 1).await;
+}
+
+#[tokio::test]
+#[ignore = "qualification requires the protected aq-git and Git LFS executables"]
+async fn six_children_keep_other_pins_while_delivered_mixed_child_restores_a_and_c_offline() {
+    qualify_pin_update(true, 6).await;
+}
+
+async fn qualify_pin_update(mixed: bool, count: usize) {
+    let child = child_remote(mixed).await;
     let Unpublished {
         mut case,
         mut process,
         socket,
         seed,
-        base,
+        mut base,
     } = setup_actual_project(true, Some(&child.a)).await;
     let home = case.env.lineage.project_id;
     let task = case.env.lineage.task_id;
     let parent_repository = case.env.frozen.project.binding.repository_id;
     let root = case.env.env._dir.path().join("actual-git");
+    let others = mixed_custody::additional_children(&case, &socket, &seed, count - 1).await;
+    if !others.is_empty() {
+        base = git(&seed, &["rev-parse", "HEAD"]).await;
+        let held = rpc(
+            &socket,
+            parent_repository,
+            "repo.retain_ref",
+            json!({"ref":"refs/heads/main"}),
+        )
+        .await;
+        child_replay::select_parent_source(
+            &mut case,
+            &base,
+            serde_json::from_value(held["retention_handle"].clone()).unwrap(),
+        )
+        .await;
+    }
     let parent_pool = root
         .join("repositories")
         .join(parent_repository.to_string())
@@ -240,7 +284,8 @@ async fn authorized_pin_update_is_published_only_through_the_real_aq_git_candida
     let (child_project, child_repository) = (Uuid::new_v4(), Uuid::new_v4());
     rpc(&socket, child_repository, "repo.register", json!({
         "identity":"pin-update-child-fixture","mode":"central","remote_url":child.upstream.path(),
-        "allow_file_transport":true,"allowed_refs":["refs/heads/main"]
+        "allow_file_transport":true,"allowed_refs":["refs/heads/main"],
+        "feature_profile":if mixed {"lfs_v1"} else {"no_attributes_v1"}
     }))
     .await;
     let main = rpc(
@@ -251,6 +296,12 @@ async fn authorized_pin_update_is_published_only_through_the_real_aq_git_candida
     )
     .await;
     assert_eq!(main["head"]["hex"], child.c);
+    if mixed {
+        // Qualify the retained-source join, separately from upstream fetching.
+        for delivered in [false, true] {
+            mixed_custody::store_asset(&root, child_repository, delivered);
+        }
+    }
     let main_handle: Uuid = serde_json::from_value(main["retention_handle"].clone()).unwrap();
     let mut binding: Value =
         sqlx::query_scalar("SELECT binding FROM project_execution_bindings WHERE project_id=$1")
@@ -401,7 +452,15 @@ async fn authorized_pin_update_is_published_only_through_the_real_aq_git_candida
     let workspaces: Value =
         serde_json::from_slice(&workspaces.into_body().collect().await.unwrap().to_bytes())
             .unwrap();
-    assert_eq!(workspaces["workspaces"][0]["checkout_head"], child.c);
+    let workspaces_list = workspaces["workspaces"].as_array().unwrap();
+    assert_eq!(workspaces_list.len(), count);
+    assert_eq!(
+        workspaces_list
+            .iter()
+            .find(|w| w["repository_id"] == json!(child_repository))
+            .unwrap()["checkout_head"],
+        child.c
+    );
     let envelope = &workspaces["submodule_pin_update_v1"];
     assert_eq!(envelope["payload"]["parent_commit"], base);
     assert_eq!(envelope["payload"]["old_oid"], child.a);
@@ -434,6 +493,20 @@ async fn authorized_pin_update_is_published_only_through_the_real_aq_git_candida
     assert_eq!(journal["status"], "complete");
     assert_eq!(journal["payload"]["operation"], "repo.retain_commit");
     assert_eq!(journal["result"]["commit"]["hex"], child.c);
+
+    if mixed {
+        mixed_custody::restore(
+            &prepared,
+            &child,
+            child_project,
+            child_repository,
+            &root,
+            &socket,
+            &mut process,
+            &others,
+        )
+        .await;
+    }
 
     // Ordinary Git HTTP: a pushed pin change is refused, even A -> C; an
     // edit that keeps A is accepted on the task ref.
@@ -796,6 +869,18 @@ async fn authorized_pin_update_is_published_only_through_the_real_aq_git_candida
         }
     }
     assert_eq!(git(&seed, &["rev-parse", &branch]).await, automatic.hex);
+
+    if mixed {
+        mixed_custody::after_publication(
+            &prepared,
+            &child,
+            child_repository,
+            &root,
+            &socket,
+            &mut process,
+        )
+        .await;
+    }
 
     // Main moved safely (an edit keeping A): the transition is rebuilt on it.
     git(&seed, &["switch", "-q", "main"]).await;

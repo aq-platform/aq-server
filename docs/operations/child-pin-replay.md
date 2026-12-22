@@ -43,9 +43,11 @@ container. It restores both receivers from bundles, verifies staged pins and
 metadata, materializes the asset from the authenticated object bytes, and
 exposes expanded child trees through Docker read-only bind mounts. Containers
 run with the caller's UID and GID so they can write the parent bind mount on
-Linux without extra capabilities. Both containers exist concurrently. Their builds hash every proof and asset,
+Linux without extra capabilities. Both builds reach a start barrier, and the
+driver checks that both containers are running before releasing either.
+It checks each container's exit status as well as its output. Their builds hash every proof and asset,
 reject writes to child files, and write output and a source edit only in the
-parent. Receiver one's store is removed before receiver two runs. Evidence
+parent. Receiver one's store is removed before receiver two's export is read. Evidence
 includes Docker runtime/version and image identity, inspected mounts, exported
 archive digest and mounted entries, file hashes, storage bytes, shell peak RSS
 (the shell process only), assertion counts and teardown results.
@@ -80,10 +82,38 @@ assets, duplicate child identities, unsafe/overlapping paths, changed staged
 pins, archive shapes, empty/unknown/partial selection and teardown on command
 failure. They are fixture results, not evidence that a real peer or Docker ran.
 
+The protected custody script also explicitly selects these M10 server cases:
+
+- `native_initial_grant::published::actual_git::pin_candidate::delivered_mixed_child_restores_a_and_c_offline_under_independent_custody`
+- `native_initial_grant::published::actual_git::pin_candidate::six_children_keep_other_pins_while_delivered_mixed_child_restores_a_and_c_offline`
+
+They extend the existing real-peer candidate/publication test with a mixed
+child. A holds the canonical asset above; C holds those bytes plus `revision 2`.
+The child task tip T and squash C differ. The six-child case adds five distinct
+projects whose main advances to B, while their pins remain at A. Only the mixed
+child changes in the parent candidate. After all child upstreams disappear and
+central Git restarts, fresh receivers verify the A/C bundles, pointer blobs,
+inventories and independently hashed raw LFS reads under their separate durable
+receipts. The current assignment can read C but cannot substitute A. Revocation
+and missing C bytes deny its read; restoring them reuses the same assignment
+without another pickup. A remains readable under its own receipt while C's bytes
+are missing. After parent candidate publication and another Git restart, both
+receipts still cover their exact asset bytes.
+
+These cases use the existing synthetic Graph peer and seed its child completion
+and verified delivery evidence, as the M9b fixture does. The child squash is a
+real Git commit; the parent candidate, authenticated source push and repeated
+publication use the real pinned service. They do not prove a Graph-driven child
+publication, an actual server process restart, native-worker execution or
+automatic settlement. Their output distinguishes child delivery **proof counts**
+from settlement counts. LFS custody is seeded, so this does not replace the cold
+upstream-fetch qualification. Both names are selected separately from the old
+plain M9b case, with `--no-tests=fail`.
+
 Remaining M10 work: wire these assertions through two actual native worker
 assignments and protected publication, exercise the Graph dependency through
 actual child squash C, interrupt and restart the parent update without child
-republish, verify cold recovery at both A and C, and demonstrate exactly one
+republish, verify packaged-worker cold recovery at both A and C, and demonstrate exactly one
 child and parent settlement. The existing real-peer pin-candidate, source
 retention and Graph integration cases remain in place; passing them separately
 does not establish that full joined scenario. Hosted results for the new
