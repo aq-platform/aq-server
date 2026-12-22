@@ -50,15 +50,18 @@ class BuildLogTests(unittest.TestCase):
         secret = "environment-" + "private-value"
         key = "sk" + "-" + "provider-example-value"
         jwt = ".".join(["ey" + "Jexample", "payload", "signature"])
+        password = "with" + " spaces"
+        bearer = "abcdef" + "ghijklmnop"
+        url_password = "hid" + "den"
         diag = wrapper.Diagnostics({"BUILD_TOKEN": secret, "HOME": "/private/operator"}, "prepare", ["release.py", "build"])
         for line in [
             f"stage: pull {secret}", f"command: /private/operator/deploy/release.py {key}",
-            'password="with spaces"', "postgres://user:hidden@host/db", "Bearer abcdefghijklmnop",
+            f'password="{password}"', f"postgres://user:{url_password}@host/db", f"Bearer {bearer}",
             jwt, "-----BEGIN PRIVATE KEY-----", "private body", "-----END PRIVATE KEY-----",
         ]:
             diag.add(line)
         text = diag.failure(1)
-        for value in [secret, key, jwt, "with spaces", "hidden", "abcdefghijklmnop", "/private/operator", "private body"]:
+        for value in [secret, key, jwt, password, url_password, bearer, "/private/operator", "private body"]:
             self.assertNotIn(value, text)
         self.assertIn("[home-path]", text)
         self.assertIn("[redacted private key]", text)

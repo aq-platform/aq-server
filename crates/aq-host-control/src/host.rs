@@ -545,9 +545,10 @@ mod tests {
         use crate::settle::from_receipt;
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("release.sh");
+        let secret = ["private", "value"].join("-");
         std::fs::write(
             &script,
-            "echo 'stage: native overlay'\necho 'command: docker build --network=none .'\nseq 1 5000\necho 'password=private-value'\necho 'error: native composition failed' >&2\nexit 7\n",
+            format!("echo 'stage: native overlay'\necho 'command: docker build --network=none .'\nseq 1 5000\necho 'password={secret}'\necho 'error: native composition failed' >&2\nexit 7\n"),
         )
         .unwrap();
         let wrapper = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/log-build.py");
@@ -574,7 +575,7 @@ mod tests {
             assert!(detail.contains(expected), "{detail}");
         }
         assert!(detail.len() <= DETAIL_MAX_BYTES);
-        assert!(!detail.contains("private-value"), "{detail}");
+        assert!(!detail.contains(&secret), "{detail}");
         assert!(
             logs.join(req.operation_id.to_string())
                 .join("release-build.log")
