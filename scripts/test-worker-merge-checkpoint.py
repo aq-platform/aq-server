@@ -34,12 +34,12 @@ def main():
     print(f'worker checkpoint tests: {candidate["source_revision"]}', flush=True)
     env = os.environ.copy()
     env.setdefault('CARGO_HOME', '/tmp/aq-cargo')
-    env.setdefault('CARGO_TARGET_DIR', '/tmp/aq-worker-checkpoint-target')
     # The extraction is outside the checkout, where rustup cannot find its pin.
     toolchain = tomllib.loads((ROOT / 'rust-toolchain.toml').read_text())['toolchain']['channel']
     env.setdefault('RUSTUP_TOOLCHAIN', toolchain)
     with tempfile.TemporaryDirectory(prefix='aq-server-worker-checkpoint-') as directory:
         source = Path(directory)
+        env.setdefault('CARGO_TARGET_DIR', str(source / 'target'))
         with tarfile.open(ROOT / 'vendor' / candidate['archive']) as archive:
             # candidate() checks every member, including paths and links.
             safe = {'filter': 'data'} if hasattr(tarfile, 'data_filter') else {}
@@ -48,7 +48,7 @@ def main():
         fixture = (ROOT / 'scripts/fixtures/worker-merge-checkpoint.rs').read_text()
         with tests.open('a') as output:
             output.write('\nmod aq_server {\nuse super::*;\n' + fixture + '\n}\n')
-        subprocess.run(['rustfmt', '--edition', '2024', str(tests)], check=True)
+        subprocess.run(['rustfmt', '--edition', '2024', str(tests)], env=env, check=True)
 
         def cargo(*arguments, capture=False):
             command = ['cargo', *arguments]
