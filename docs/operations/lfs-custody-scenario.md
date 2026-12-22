@@ -1,0 +1,125 @@
+# Unpublished LFS custody scenario (L9e)
+
+`scripts/lfs-custody-smoke.py` is the pre-publication sibling of X7's plain
+`scripts/handoff-smoke --case checkpoint-handoff`. Its evidence schema is
+`lfs-custody/v1` in `backend_identities.scenario`. It uses X7's disposable
+PostgreSQL, Graph, server, trusted Git service, deterministic agent and two
+separately enrolled native worker services. It does not publish LFS to an
+external remote or change a live environment. X7's plain case remains separate.
+
+The base has ordinary files and a fixture selector, with no tracked asset.
+The agent writes `design/.gitattributes` and `design/brand logo.bin` with
+`bytes(range(256)) * 4096`, records through its real attempt channel, appends
+`b'revision 2'`, records, restores the original bytes in another commit, and
+records again. An unchanged retry must return the same commit. The fixture
+never writes a pointer or uploads an object: the pinned worker owns cleaning,
+staging, exchange and publication to its internal task ref.
+
+The sibling explicitly enables delivery enrollment and `node_git`, using the
+runtime's Git and separate repository directories for each service. It queries
+`delivery_git_grants` and `delivery_pushed_results`; X7's managed source-transfer
+queries cannot prove this path. A grant-backed successor starts from the task
+ref's saved lease, rather than X7's managed `successor_base` candidate.
+
+The cold native worker materializes its head with worker one stopped and the
+disposable upstream offline. A separate restore client under worker two's
+current grant clones history using the runtime's Git, compares raw pointer
+blobs including their final newline, and reads both versions through the
+authorized workspaces object endpoint into fresh files. It compares their
+length, raw bytes and independently computed SHA-256. This historical restore
+client is not an additional native worker checkpoint or upload path.
+
+## Reproduce
+
+Local driver/negative tests need Python, Git and curl. The optional real LFS
+channel fixture requires an explicitly selected Git LFS binary; the CI command
+downloads the public manifest-pinned archive into a temporary directory and
+verifies its SHA-256 before extracting that one executable:
+
+```sh
+python3 scripts/test-lfs-custody.py --download-lfs
+python3 scripts/test-handoff-smoke.py
+python3 scripts/test-checkpoint-runtime.py
+python3 scripts/test-ci-scope.py
+```
+
+The protected `lfs-custody` job runs the following command with each value of
+`boundary`: `none`, `pre-acceptance`, `git-accepted`, `receipt-recorded`.
+It requires the existing dedicated rootless sandbox daemon; it is not runnable
+in a coding sandbox without Docker. Missing tools or fixtures, empty/partial
+required selection, assertions or teardown failure fail the job. The required
+`tests` aggregate and `ci-scope.py` include all four matrix entries.
+
+```sh
+scripts/ci-sandbox-socket
+AQ_HANDOFF_EVIDENCE_DIR=/tmp/lfs-custody \
+  python3 scripts/lfs-custody-smoke.py --require-all --crash-point "$boundary"
+```
+
+Two disposable proxies coordinate actual boundaries. One forwards the server's
+Git HTTP Unix socket; one forwards the worker HTTP origin. The controller waits
+for a matched request or an accepted reply, reads the durable SQL state, sends
+SIGKILL to the disposable server, discards the held response, and restarts the
+server with retained volumes. There are no server hooks, production failure
+switches or sleeps guessing when to crash. Normal readiness polling is bounded.
+The same operation must replay to one custody receipt and one accepted task-ref
+transition. Evidence distinguishes no receipt before acceptance from an import
+already accepted by Git, and from a SQL receipt persisted before response.
+Compose teardown removes the sidecar, services and volumes; X7 removes native
+services, templates and sandboxes; the driver also reaps its local proxy.
+
+Evidence includes the original command including boundary selection, pinned
+source and archive identities, actual image/program digests from X7's runtime
+verification, scenario source hashes, SQL range/import identities, sanitized
+boundary events, exact accepted ref update, raw pointer assertions and restored
+lengths/digests. Headers carrying credentials and arbitrary bodies never enter
+the boundary event log. An artifact is required even on failure.
+
+## L9 criterion mapping and remaining coverage
+
+The image commands above select `unpublished-lfs-checkpoint`. The existing
+protected source-custody command is
+`bash crates/aq-server/tests/check-child-source-custody.sh`. It runs named
+ignored tests with the selected Git peer, Git and Git LFS and `--no-tests=fail`.
+Do not describe its peer tests as native worker runs.
+
+| L9 criterion | Tests and assertions | Evidence status |
+| --- | --- | --- |
+| 1. Unpublished intermediate bytes, authority and retained custody | New image case asserts the real missing-object list includes revision 2, accepted coverage has two objects, one receipt per import, exact raw pointers, unchanged upstream. Reuse `native_initial_grant::published::actual_git::lfs_assets::checkpoint::lfs_checkpoint_range_is_staged_verified_pushed_and_restored_offline` for corrupt/short/out-of-range uploads, generation and bundle authority refusals. | New image case pending protected CI; existing real-peer command is registered, not run in the coding sandbox. |
+| 2. Process loss, replay, cold restoration | Three boundary matrix entries SIGKILL/restart the real server; assert SQL absence/durability, original import identity and one accepted ref transition. Baseline and fault entries check a cold native head plus a separate authorized historical restore client. | Full service runs pending protected CI. The local real proxy process and Unix channel fixtures pass; neither is a worker qualification. |
+| 3. Shared consumers, interrupted uploads, secondary read-only asset and final backup | Reuse the real-peer checkpoint test above for interrupted uploads/replay and `native_initial_grant::published::actual_git::lfs_assets::lfs_backups_keep_exact_bytes_until_the_final_reference_across_restart` for two independent backup consumers and repeated cleanup. `native_offers::git_grant::source_inventories::lfs_recovery::{read_only_secondary_asset_is_never_a_parent_edit,backup_custody_keeps_secondary_bytes_until_the_final_reference_expires}` covers the secondary authority/backup contract with a peer double in the ordinary native suite. | **Not complete:** the image case does not yet seed or exercise the separate authorized read-only secondary asset. Peer-double secondary results do not qualify that real-service requirement. |
+| 4. Cancellation, terminal reports, read-only sources, ordinary checkpoints | Reuse ordinary protected native tests: `lfs_checkpoints::{first_lfs_addition_on_a_plain_branch_and_ordinary_results,cancelled_attempts_cannot_checkpoint_or_acknowledge,read_only_sources_never_name_a_checkpoint_range}` and `lfs_recovery::terminal_results_follow_cancellation_ordinary_and_read_only_paths`, under `native_offers::git_grant::source_inventories`. X7's plain image selector remains unchanged. | Reuse recorded; these Rust cases were not run locally for this automation-only change. |
+| 5. Required CI, exact identities, reproducible sanitized evidence | New `lfs-custody` matrix, `tests` aggregate, `ci-scope.py`, and `scripts/test-lfs-custody.py` selection/negative/cleanup checks. | CI integration present; hosted and merged-candidate outcomes pending. This is not evidence that all five criteria are met. |
+
+No publication, PR or rollout coverage is included here. L11 can reuse the
+scenario and event format without counting the above gaps as passes.
+
+## Local evidence
+
+On this sandbox, `python3 scripts/test-lfs-custody.py --git-lfs
+/tmp/git-lfs-3.8.1/git-lfs` exercises the driver, a real disposable proxy process
+and a Unix checkpoint channel backed by real Git 2.56.0 and Git LFS 3.8.1.
+The selected Git LFS archive SHA-256 is
+`e72cf723a4a660438862282e8aecf3885fc8123e88bfcad534cf6b941a354b75`;
+its executable SHA-256 is
+`8bf08ae98ff83773430ce8f45b9156dcf7699ee1de65ae4a388e746e9dd7597c`.
+These are local fixture results. There is no Docker socket or Docker binary
+in this coding sandbox, so no full image outcome is claimed here.
+
+Local outcomes: `python3 scripts/test-lfs-custody.py --download-lfs` passed
+18 tests (including the verified download and the real channel fixture);
+`python3 scripts/test-handoff-smoke.py` passed 31; `python3
+scripts/test-checkpoint-runtime.py` passed 28; `python3 scripts/test-ci-scope.py`
+passed 6. `python3 scripts/checkpoint-runtime.py inputs` and `python3
+scripts/refresh-runtime-inputs.py stages --check` passed. Formatting passed with
+`CARGO_HOME=/tmp/aq-cargo CARGO_TARGET_DIR=/tmp/aq-target cargo fmt --all --check`.
+`python3 scripts/lfs-custody-smoke.py --require-all --evidence-dir
+/tmp/lfs-custody-preflight` exited 1 at preflight, naming missing Docker and
+the sandbox socket, as required. It did not run an image case.
+
+The selected worker is `54aa2f7a0177022cefc1e148b818ae77cd5afbae`
+(archive `515489ba995877aa050babe9bd1fabad26f9acce9e21d79ab374e6ea519e5e6b`),
+and the Git service is `71a9f7bd3edf807403d548492361b75c4c70a89e`
+(archive `711d850f9fd1b60f2f65351f369ca15dfeac2b8a27af5e245e28813bfc979225`).
+The image evidence must supply actual runtime program and image digests;
+source archive identities alone do not prove a tested runtime.

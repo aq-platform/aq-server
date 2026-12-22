@@ -318,7 +318,7 @@ def failure_annotations(record):
     return lines[:8]
 
 
-def main(argv=None, backend=None, fixtures=None, cases=None):
+def main(argv=None, backend=None, fixtures=None, cases=None, evidence_argv=None):
     argv = sys.argv if argv is None else argv
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--case", action="append", default=[], help="run only this case (repeatable)")
@@ -339,7 +339,8 @@ def main(argv=None, backend=None, fixtures=None, cases=None):
         cases = [hs.Case(c.name, c.run, c.required, (*IMAGE_FIXTURE_NAMES, *c.fixtures), c.description) for c in cases]
     else:
         registered = fixtures if fixtures is not None else common_fixtures()
-    runner = hs.Runner(cases, registered, backend, evidence, require_all=args.require_all, argv=argv)
+    runner = hs.Runner(cases, registered, backend, evidence, require_all=args.require_all,
+                       argv=argv if evidence_argv is None else evidence_argv)
     status = runner.run(args.case)
     record = runner.record
     print(f"handoff: {record['outcome']}" + (f": {record['error']}" if record.get("error") else ""),

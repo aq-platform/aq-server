@@ -100,7 +100,9 @@ class Selection(unittest.TestCase):
         jobs = {"smoke": "smoke (built images)", "execution-smoke": "real daemon and standalone synthetic worker",
                 "recovery-smoke": "distributed recovery failure matrix", "update-lifecycle": "update lifecycle suite",
                 "checkpoint-runtime": "native checkpoint test runtime", "checkpoint-handoff": "two-worker recovery"}
-        self.assertEqual(module["FULL_ONLY"], set(jobs.values()))
+        lfs = {f"LFS checkpoint custody ({point})" for point in
+               ("none", "pre-acceptance", "git-accepted", "receipt-recorded")}
+        self.assertEqual(module["FULL_ONLY"], set(jobs.values()) | lfs)
         needs = re.search(r"\n  tests:\n.*?\n    needs: \[([^\]]*)\]", workflow, re.S)[1].split(", ")
         for job, name in jobs.items():
             with self.subTest(job=job):
@@ -108,6 +110,13 @@ class Selection(unittest.TestCase):
                 self.assertIn(f"\n    name: {name}\n", workflow)
                 self.assertIn(job, needs)
                 self.assertIn(f'"{job}"', re.search(r'expected\.update\((\["smoke".*?\])\)', workflow, re.S)[1])
+        self.assertIn("lfs-custody", needs)
+        self.assertIn('"lfs-custody"', re.search(r'expected\.update\((\["smoke".*?\])\)', workflow, re.S)[1])
+        section = workflow.split("\n  lfs-custody:\n", 1)[1].split("\n  recovery-smoke:", 1)[0]
+        self.assertIn("boundary: [none, pre-acceptance, git-accepted, receipt-recorded]", section)
+        self.assertNotIn("continue-on-error", section)
+        self.assertIn("--require-all", section)
+        self.assertIn("if-no-files-found: error", section)
 
     def test_queue_predecessor_and_deleted_files(self):
         with tempfile.TemporaryDirectory() as tmp:
