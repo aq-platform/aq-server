@@ -1000,3 +1000,128 @@ async fn other_projects_and_manual_sessions(c: &Case) {
     assert_eq!(attempts[0]["attempt_id"], json!(foreign));
     assert!(!body.to_string().contains(&c.project.to_string()));
 }
+
+#[tokio::test]
+async fn refused_ingress_with_a_live_peer_and_fresh_output_holds_the_stall_ladder() {
+    use aq_server::stall::{
+        engine::{self, Ports, Target, Tick},
+        evidence::Explanation,
+        ladder::Intent,
+        policy::ExecutionPolicy,
+        ports::DbPorts,
+    };
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let mut c = case().await;
+    let policy = ExecutionPolicy::v1();
+    let now = NOW + 2 * policy.silence_bound_ms;
+    heartbeat(&c, now).await;
+    c.token = common::supervisor::supervisor_token(&c.f.state, &c.pool, Some(c.project)).await;
+    c.terminal(now, now).await;
+    let upload_pool = c.f.state.store.terminal_upload_pool_for_testing();
+    let mut held = Vec::new();
+    for _ in 0..upload_pool.options().get_max_connections() {
+        held.push(upload_pool.acquire().await.unwrap());
+    }
+    // Body extraction happens before authentication's bounded pool acquisition.
+    let request = json!({
+        "version":1,"capability":"terminal-relay-v1", "exchange_id":Uuid::new_v4(),"cursor":0,
+        "peer":{"kind":"remote","node_id":c.f.node.node_id,"boot_id":c.f.node.boot_id},
+        "receipts":[],"epoch_receipts":[],"resize_receipts":[],"fence_acks":[],"frames":[],"snapshots":[],
+        "gaps":[{"terminal":{"terminal_id":Uuid::new_v4(),"epoch":1,
+            "session":{"kind":"remote","node_id":c.f.node.node_id,"boot_id":c.f.node.boot_id,
+                "attempt_id":c.attempt,"session_id":c.session,"assignment_generation":1}},
+            "first_missing":1,"last_missing":1}]
+    });
+    let response = c
+        .machine
+        .clone()
+        .oneshot(
+            Request::post("/v1/terminal-relay/upload")
+                .header("authorization", format!("Bearer {}", c.f.credential))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&request).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    drop(held);
+    let activity = c.own().await;
+    assert_eq!(activity["activity"]["peer_live"], true);
+    assert_eq!(activity["activity"]["output_age_ms"], 0);
+    assert_eq!(activity["activity"]["reason"], "telemetry_ingress_refused");
+    assert_eq!(
+        activity["activity"]["telemetry_ingress_refusal"]["reason"],
+        "database_busy"
+    );
+    assert_eq!(
+        activity["activity"]["telemetry_ingress_refusal"]["identity"],
+        "claimed"
+    );
+
+    let target = Target {
+        attempt_id: c.attempt,
+        session_id: c.session,
+        task_id: c.task,
+        project_id: c.project,
+        workspace_id: c.f.selection.lineage.workspace_id,
+        generation: 1,
+    };
+    let ports = DbPorts {
+        state: c.f.state.clone(),
+    };
+    let evidence = ports.evidence(&target, &policy, now).await.unwrap();
+    assert_eq!(
+        evidence.explanation,
+        Some(Explanation::TelemetryIngressRefused)
+    );
+    for time in [
+        now,
+        now + policy.evidence_window_ms,
+        now + 2 * policy.evidence_window_ms,
+    ] {
+        heartbeat(&c, time).await;
+        c.terminal(time, time).await;
+        let intent = engine::tick(&c.pool, &ports, &target, Tick::new(&policy, time))
+            .await
+            .unwrap();
+        assert!(intent.is_none() || matches!(intent, Some(Intent::MonitoringIncident { .. })));
+    }
+    let rung: String = sqlx::query_scalar("SELECT rung FROM stall_episodes WHERE attempt_id=$1")
+        .bind(c.attempt)
+        .fetch_one(&c.pool)
+        .await
+        .unwrap();
+    assert_eq!(rung, "observing");
+
+    // A crash may have left a nudge intent pending before the refusal arrived.
+    // Resuming it must not advance the ladder while ingress is unavailable.
+    let time = now + 2 * policy.evidence_window_ms;
+    let ep = aq_server::stall::store::open(&c.pool, &target, &policy, time)
+        .await
+        .unwrap();
+    let nudge = Intent::Nudge {
+        ordinal: 1,
+        defer: false,
+    };
+    let action = engine::Action::new(Uuid::new_v4(), &nudge);
+    assert!(
+        aq_server::stall::store::commit(&c.pool, (&ep, ep.revision), Some(action), time)
+            .await
+            .unwrap()
+    );
+    assert!(
+        engine::tick(&c.pool, &ports, &target, Tick::new(&policy, time))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        aq_server::stall::store::pending(&c.pool, ep.episode_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}

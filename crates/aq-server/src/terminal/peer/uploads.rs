@@ -48,9 +48,7 @@ async fn upload_in(
         retirements.extend(upload.apply(terminal).await?);
     }
     let dropped_output = upload.output()?;
-    for terminal in terminals.values() {
-        upload.observe_output(terminal).await?;
-    }
+    upload.observe_output(&terminals).await?;
     let ack = UploadAck {
         version: 1,
         capability: r.capability.clone(),
@@ -160,31 +158,48 @@ impl Upload<'_> {
         }
         Ok(dropped_output)
     }
-    async fn observe_output(&self, t: &TerminalIdentity) -> Result<()> {
+    async fn observe_output(&self, terminals: &BTreeMap<Uuid, TerminalIdentity>) -> Result<()> {
         let (state, node, r) = (self.state, self.node, self.request);
-        let last = r
+        let mut output = BTreeMap::new();
+        for (t, sequence) in r
             .frames
             .iter()
-            .filter(|f| f.terminal == *t)
-            .map(|f| f.sequence)
+            .map(|f| (&f.terminal, f.sequence))
             .chain(
                 r.snapshots
                     .iter()
-                    .filter(|s| s.terminal == *t)
-                    .map(|s| s.through_sequence),
+                    .map(|s| (&s.terminal, s.through_sequence)),
             )
-            // A gap covers produced output even when its bytes cannot be replayed.
-            .chain(
-                r.gaps
-                    .iter()
-                    .filter(|g| g.terminal == *t)
-                    .map(|g| g.last_missing),
-            )
-            .max();
-        if let Some(last) = last {
-            let mut tx = super::persistence::begin(state).await?;
+            // Gaps cover produced output even when its bytes cannot be replayed.
+            .chain(r.gaps.iter().map(|g| (&g.terminal, g.last_missing)))
+        {
+            let last = output.entry(t.terminal_id).or_insert(0);
+            *last = (*last).max(sequence);
+        }
+        if output.is_empty() {
+            return Ok(());
+        }
+        // One pool acquisition for the batch, instead of another acquisition
+        // and commit per terminal. Lock attempts in the observation batch order.
+        let mut ordered: Vec<_> = terminals
+            .values()
+            .filter(|t| output.contains_key(&t.terminal_id))
+            .collect();
+        ordered.sort_by_key(|t| {
+            let attempt = match t.session {
+                aq_session_protocol::SessionIdentity::Remote { attempt_id, .. } => attempt_id,
+                _ => Uuid::nil(),
+            };
+            (attempt, t.terminal_id)
+        });
+        let mut tx = super::persistence::begin(state).await?;
+        for t in &ordered {
             authority::load_locked(state, &mut tx, &t.session, Policy::TerminalHistorical).await?;
-            peer_rows(&mut tx, node, &r.peer, Rows::Snapshot).await?;
+        }
+        // Recheck credentials under the common authority locks, as in apply().
+        // A revocation cannot race between this check and the watermark writes.
+        peer_rows(&mut tx, node, &r.peer, Rows::Snapshot).await?;
+        for t in ordered {
             sqlx::query(
                 "UPDATE terminal_sessions \
                  SET last_output_at_ms=GREATEST(last_output_at_ms,$2),last_output_sequence=$3 \
@@ -192,12 +207,12 @@ impl Upload<'_> {
             )
             .bind(t.terminal_id)
             .bind(dbtime(now(state))?)
-            .bind(dbtime(last)?)
+            .bind(dbtime(output[&t.terminal_id])?)
             .execute(&mut *tx)
             .await
-            .map_err(|_| AppError::Internal)?;
-            tx.commit().await.map_err(|_| AppError::Internal)?;
+            .map_err(crate::error::db)?;
         }
+        tx.commit().await.map_err(crate::error::db)?;
         Ok(())
     }
 }
