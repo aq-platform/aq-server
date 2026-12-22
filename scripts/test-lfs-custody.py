@@ -324,6 +324,29 @@ class DriverTests(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     backend.verify_secondary_backup(ctx, {"restored": wrong})
 
+    def test_secondary_backup_cleanup_is_registered_before_capture_or_verification_can_fail(self):
+        for failure in ("capture", "coverage"):
+            with self.subTest(failure=failure):
+                backend = driver.ImageBackend(env={})
+                backend.server = "http://fixture.invalid"
+                backend.secondary = {"repository_id": "secondary"}
+                released = []
+
+                def http(url, body):
+                    if url.endswith("/release"):
+                        released.append(url)
+                        return 200, {}
+                    if failure == "capture":
+                        raise hs.ScenarioError("capture reply lost")
+                    return 200, {"references": []}
+
+                backend.http = http
+                ctx = hs.Context(driver.CASES[0], backend, time.monotonic)
+                with self.assertRaises((hs.ScenarioError, AssertionError)):
+                    backend.backup_secondary(ctx, "task", {}, {})
+                self.assertTrue(hs.run_teardown(ctx.teardown, []))
+                self.assertEqual(len(released), 1)
+
     def test_cleanup_reaps_disposable_processes_by_private_paths(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

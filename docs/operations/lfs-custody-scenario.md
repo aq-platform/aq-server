@@ -36,7 +36,8 @@ handles through Git. Releasing the first backup twice waits for the normal
 server cleanup loop’s durable handle release; the second must restore across a
 clean Git service restart with only its backup handles active. Every backup
 registers cleanup before capture, including failure paths. No SQL or clock is
-mutated to force collection.
+mutated to force collection. Secondary backup restores assert the repository,
+binding generation, exact Git revision and object identity together.
 
 The cold native worker materializes its head with worker one stopped and the
 disposable upstream offline. A separate restore client under worker two's
@@ -128,7 +129,7 @@ These are local fixture results. There is no Docker socket or Docker binary
 in this coding sandbox, so no full image outcome is claimed here.
 
 Local outcomes: `python3 scripts/test-lfs-custody.py --download-lfs` passed
-23 tests (including the verified download and the real channel fixture);
+24 tests (including the verified download and the real channel fixture);
 `python3 scripts/test-handoff-smoke.py` passed 31; `python3
 scripts/test-checkpoint-runtime.py` passed 28; `python3 scripts/test-ci-scope.py`
 passed 6. `python3 scripts/checkpoint-runtime.py inputs` and `python3
@@ -163,6 +164,6 @@ source-policy revision advancement without changing retained definitions,
 secondary backup cleanup and restart ordering, missing/incorrect secondary
 repository, generation, revision and object rejection, and orchestration
 refusal of secondary edits, read failures, corrupt bytes and lost backups.
-`python3 scripts/test-lfs-custody.py --download-lfs` passed 23 tests. The four
+`python3 scripts/test-lfs-custody.py --download-lfs` passed 24 tests. The four
 boundary entries remain service scenarios pending protected CI; the recorded
 backend and local proxy/channel results are not full service outcomes.
