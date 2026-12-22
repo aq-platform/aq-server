@@ -6,7 +6,7 @@ Every input is selected by an exact protected identity:
 
 | Input | Pin | Where |
 | --- | --- | --- |
-| aq-worker source | `24dd8c02e92da5a3b0e6947e03c88669a6f73d36` on aq-worker `main`, archive `c2aa3056…` | `vendor/worker-candidate.json`, vendored archive |
+| aq-worker source | `54aa2f7a0177022cefc1e148b818ae77cd5afbae` on aq-worker `main`, archive `515489ba…` | `vendor/worker-candidate.json`, vendored archive |
 | aq-git source | `71a9f7bd3edf807403d548492361b75c4c70a89e` on aq-git `main`, archive `711d850f…` | `vendor/git-candidate.json`, fetched in the build |
 | aq-git executable | built per image from that source; identity in its attestation | `/usr/share/agent-q/aq-git-build.json` |
 | Git | 2.56.0 source release `26c56c29…` | vendored `vendor/aq-git-0.2.0/git-2.56.0.tar.xz` |
