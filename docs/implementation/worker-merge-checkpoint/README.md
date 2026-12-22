@@ -49,6 +49,8 @@ individual causes. Their exact original task tree was not replayed.
 ## Proposed change
 
 [proposed.patch](proposed.patch) is a unified diff against the pinned worker.
+It uses zero context (`--unidiff-zero` when applying) so blank patch context
+lines do not trigger the containing repository's trailing-whitespace checks.
 It passes the trusted `Via` from `Node::checkpoint` through snapshot recording
 into merge planning and diff checks. It checks the merge command's exit status
 before parsing its output, retaining a redacted Git diagnostic in node errors.
@@ -78,7 +80,8 @@ mkdir -p /tmp/aq-worker-investigation
 tar -xzf vendor/aq-worker-source.tar.gz -C /tmp/aq-worker-investigation
 ```
 
-Apply the unified diff in that extracted workspace, then run the commands
+Apply the unified diff with `git apply --unidiff-zero proposed.patch` in that
+extracted workspace, then run the commands
 below from `/aq/work`. To reproduce the red test, apply only the test-file
 hunk adding `clean_merge_checkpoint_includes_migrations_and_both_parents` and
 its helper, replacing any new error variants with `PushFailed` on the baseline.
@@ -124,7 +127,7 @@ exports above):
 | `python3 scripts/check-test-targets.py` | aq-server checkout: passed, all integration entry points have targets. |
 | `python3 scripts/worker_session_vendor.py` | Passed: shared sources still match the immutable worker pin. |
 | `git -C /tmp/aq-worker-upstream diff --check` | Passed. |
-| `git -C /tmp/aq-worker-upstream apply --reverse --check /aq/work/docs/implementation/worker-merge-checkpoint/proposed.patch` | Passed; retained unified diff matches the tested seven source files. |
+| `git -C /tmp/aq-worker-upstream apply --reverse --check --unidiff-zero /aq/work/docs/implementation/worker-merge-checkpoint/proposed.patch` | Passed; retained unified diff matches the tested seven source files. |
 
 Intermediate local checks found a refusal-shape regression, a missed private
 call-site argument and a Clippy argument-count warning. These were corrected;
