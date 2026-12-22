@@ -2720,6 +2720,7 @@ mod delivery {
     mod decisions;
     mod judgment;
     mod publication_fixture;
+    mod retention_stall;
 
     #[tokio::test]
     async fn a_stopped_result_is_announced_once_and_again_after_the_decision_repeat_setting() {
