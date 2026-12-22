@@ -394,3 +394,53 @@ for reproducing that failure (SHA-256):
 Successful scenarios with the response fix and merged-candidate CI remain
 required. The table identifies tested bytes without claiming that the failed
 preparation proved process interruption or cold restoration.
+
+AQ recorded the response fix and regression as
+`8bd59fceb0acbae5793c0c3331563266f3e27228`. A fresh task-ref fetch confirms
+that revision, and a subsequent main fetch still returns `1c2999fd8`.
+Checks run `run-000000000010aa6b` completed with `outcome: limit` and null
+output. It did not produce a hosted validation of the fix; PR #1029 still
+pointed to `93ea2e961` when checked. The supervisor request to arrange
+corrected-revision CI was queued as message
+`6df2ea54-cab6-4064-ba6c-153dd230c4d4` (operation
+`b7b61950-b0ff-4108-8dc3-6ad84a857694`). This requires AQ publication/checks,
+not a product decision or credentials in the sandbox.
+
+The fourth original job, `pre-acceptance`, also finished failed, with the same
+600s preparation wait; its artifact is `17584126381`. Thus the original image
+matrix has zero successful cases, four failed cases, and zero skipped cases.
+All four artifacts record stack teardown done and zero remaining fixture
+processes. Runtime digests from that run are failure reproduction identities.
+
+The first broad post-fix module run reached the new read regression
+successfully but finished 36 passed, one failed, zero ignored: the shared
+checkpoint test helper also sends ordinary workspace discovery, on which it
+incorrectly asserted the LFS-only policy. The helper now checks only paths
+containing `/workspaces/lfs/`, matching the scope of the server fix.
+Clippy with `-D warnings` exits 0 after this correction (9m 33s including the
+build-lock wait), using the same environment and target flags as above, with
+output `/tmp/aq-lfs-response-clippy.log`.
+
+Final local verification after narrowing the assertion passes the complete
+source-inventory module: 37 passed, zero failed, zero ignored, 522 filtered
+out, 143.98s test runtime. This includes the new response-policy regression,
+writable-sibling isolation, manifest/object authority checks, staged uploads,
+all 14 LFS reuse cases, and ordinary source scheduling/returned checkouts.
+PostgreSQL remains `17.12 (Debian 17.12-1.pgdg12+1)`.
+
+```sh
+export CARGO_TARGET_DIR=/tmp/aq-target
+CARGO_HOME=/tmp/aq-cargo CARGO_BUILD_JOBS=2 \
+  CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+  cargo test --locked -p aq-server --test it_native \
+  native_offers::git_grant::source_inventories:: -- --nocapture \
+  > /tmp/aq-lfs-response-final.log 2>&1
+```
+
+Final formatting and workflow duplicate-key checks pass. No new migration or
+runtime pin was introduced. The remaining acceptance gap is successful real
+native-worker image outcomes on the corrected revision and merged candidate.
+The existing native database tests and driver fixtures do not replace those
+results. AQ must publish the final retained tree, including the helper scope
+correction, and run the four required image boundaries; the checks playbook's
+`limit` outcome prevents that validation from this session.
