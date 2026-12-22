@@ -134,49 +134,12 @@ its executable SHA-256 is
 These are local fixture results. There is no Docker socket or Docker binary
 in this coding sandbox, so no full image outcome is claimed here.
 
-Local outcomes: `python3 scripts/test-lfs-custody.py --download-lfs` passed
-25 tests (including the verified download and the real channel fixture);
-`python3 scripts/test-handoff-smoke.py` passed 31; `python3
-scripts/test-checkpoint-runtime.py` passed 28; `python3 scripts/test-ci-scope.py`
-passed 6. `python3 scripts/checkpoint-runtime.py inputs` and `python3
-scripts/refresh-runtime-inputs.py stages --check` passed. Formatting passed with
-`CARGO_HOME=/tmp/aq-cargo CARGO_TARGET_DIR=/tmp/aq-target cargo fmt --all --check`.
-`python3 scripts/lfs-custody-smoke.py --require-all --evidence-dir
-/tmp/lfs-custody-preflight` exited 1 at preflight, naming missing Docker and
-the sandbox socket, as required. It did not run an image case.
-
-The focused command below passed 14 tests, with 0 failures and 0 ignored,
-using PostgreSQL 17.12. The first build completed in 24m 56s; the tests ran in
-102.68s. The fixtures use real private PostgreSQL state and a peer double; they are not
-full service process-loss evidence. Build output and caches stayed in `/tmp`.
-
-```sh
-export CARGO_TARGET_DIR=/tmp/aq-target
-CARGO_HOME=/tmp/aq-cargo CARGO_BUILD_JOBS=1 \
-  CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
-  cargo test --locked -p aq-server --test it_native \
-  native_offers::git_grant::source_inventories::lfs_ -- --nocapture
-```
-
-The selected worker is `3ebb6195dfdad3dc28ed1b837798f93e3d0ee4e8`
+The selected worker is version `0.5.1` at `3ebb6195dfdad3dc28ed1b837798f93e3d0ee4e8`
 (archive `80cf1aaed5497a1a014ae5e2bb6062e2e0464183ec690e8ed61132a729a90034`),
-and the Git service is `71a9f7bd3edf807403d548492361b75c4c70a89e`
+and the Git service is version `0.2.0` at `71a9f7bd3edf807403d548492361b75c4c70a89e`
 (archive `711d850f9fd1b60f2f65351f369ca15dfeac2b8a27af5e245e28813bfc979225`).
 The image evidence must supply actual runtime program and image digests;
 source archive identities alone do not prove a tested runtime.
-
-## Follow-up sandbox verification (PostgreSQL 17)
-
-The follow-up sandbox exposes PostgreSQL 17.12. Local driver tests include
-LFS runtime/harness qualification before definition pinning, source-policy
-revision advancement without changing retained definitions,
-secondary backup cleanup and restart ordering, missing/incorrect secondary
-repository, generation, revision and object rejection, and orchestration
-refusal of secondary edits, expired primary grants, incorrect pointers, read
-failures, corrupt bytes and lost backups.
-`python3 scripts/test-lfs-custody.py --download-lfs` passed 25 tests. The four
-boundary entries remain service scenarios pending protected CI; the recorded
-backend and local proxy/channel results are not full service outcomes.
 
 ## Current integration and verification (2026-12-22)
 
@@ -186,7 +149,7 @@ merge. The CI conflict is resolved by retaining LFS custody and main's
 `--require-all` invocation. AQ recorded the resolved tree as
 `380eadb2d9a79fa20bb4791e7e882b39bdcf8dc9`; a fresh task-ref fetch and
 `merge-base --is-ancestor main requested/aq/7fd372a2-d030-5c0c-9f60-833e72cbe1e5`
-returned 0. The former merge-record failure above is superseded.
+returned 0. The earlier attempt's merge-record failure is superseded.
 
 The supplied task snapshot predates the owner's `f97cc75e5` and `a9650088e`
 changes. Those exact two source changes were recovered from public revision
@@ -208,8 +171,39 @@ regeneration), and `python3 scripts/check-worker-candidate.py`.
 `CARGO_HOME=/tmp/aq-cargo CARGO_TARGET_DIR=/tmp/aq-target cargo fmt --all --check`
 passes. `python3 scripts/migration_catalog.py` passes with 343 migrations;
 main supplies 0343 and this task adds none.
+`python3 scripts/renumber-migrations.py --root /tmp/aq-integrate --base
+origin/main --check` passes after the resolved temporary merge is committed:
+zero new migrations and no renumbering. `python3 scripts/test-observation-parsers.py`
+passes 15 tests (zero failures/skips), and `CARGO_HOME=/tmp/aq-cargo
+CARGO_TARGET_DIR=/tmp/aq-target python3 scripts/check-test-targets.py` passes.
 
-PostgreSQL reports `17.12 (Debian 17.12-1.pgdg12+1)`.
+The focused Rust command passes 14 tests, with zero failures and zero ignored
+(541 filtered out), on PostgreSQL `17.12 (Debian 17.12-1.pgdg12+1)`.
+The first build took 12m 14s and the tests took 121.79s. These tests use
+real private PostgreSQL state and peer doubles, not native-worker image runs.
+All build output and downloaded dependencies are under `/tmp`.
+The compiler and Cargo both report version `1.96.1`.
+
+```sh
+export CARGO_TARGET_DIR=/tmp/aq-target
+CARGO_HOME=/tmp/aq-cargo CARGO_BUILD_JOBS=2 \
+  CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+  cargo test --locked -p aq-server --test it_native \
+  native_offers::git_grant::source_inventories::lfs_ -- --nocapture \
+  > /tmp/aq-lfs-rust-tests.log 2>&1
+```
+
+Clippy exits 0 with warnings denied using the same target and profile settings
+(15m 49s reported, including the wait for the test build's Cargo lock):
+
+```sh
+export CARGO_TARGET_DIR=/tmp/aq-target
+CARGO_HOME=/tmp/aq-cargo CARGO_BUILD_JOBS=2 \
+  CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+  cargo clippy --locked -p aq-server --test it_native -- -D warnings \
+  > /tmp/aq-lfs-clippy.log 2>&1
+```
+
 The local image command `python3 scripts/lfs-custody-smoke.py --require-all
 --evidence-dir /tmp/lfs-custody-preflight` exits 1 with the required explicit
 missing-Docker and missing-sandbox-socket refusal; it executes no image case.
