@@ -25,6 +25,12 @@ import lfs_custody_fixture as asset
 
 smoke = stack.load("handoff_smoke", "handoff-smoke.py")
 BASE_FILES = {**hs.PLAIN_BASE, asset.MARKER: "Unpublished LFS custody fixture.\n"}
+# Qualify this sibling's environment and harness for LFS before generating any
+# content-addressed definition. The worker still advertises only features its
+# own installed-runtime probe proves; X7's ordinary configuration is unchanged.
+PROFILED_LFS = ("import json,sys; sys.path.insert(0,sys.argv[1]); import profiled; "
+                "profiled.CAPABILITIES.append({'id':'lfs_v1','version':1}); "
+                "print(json.dumps(getattr(profiled,sys.argv[2])()))")
 
 
 def scoped_processes(roots):
@@ -426,7 +432,9 @@ class ImageBackend(stack.ImageBackend):
                       "server independently verifies secondary length and SHA-256 on restore")
 
     def profiled(self, command):
-        result = super().profiled(command)
+        raw = self.run([sys.executable, "-c", PROFILED_LFS, str(hs.ROOT / "scripts"), command],
+                       label="profiled-lfs-" + command)
+        result = json.loads(raw)
         if command == "configure":
             path = self.base / "node/config/native.json"
             document = native_config(json.loads(path.read_text()), self.base / "runtime",

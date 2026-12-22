@@ -11,12 +11,15 @@ The base has ordinary files and a fixture selector, with no tracked asset.
 The agent writes `design/.gitattributes` and `design/brand logo.bin` with
 `bytes(range(256)) * 4096`, records through its real attempt channel, appends
 `b'revision 2'`, records, restores the original bytes in another commit, and
-records again. An unchanged retry must return the same commit. The fixture
+records again. An unchanged retry must return the same commit. The agent
 never writes a pointer or uploads an object: the pinned worker owns cleaning,
 staging, exchange and publication to its internal task ref.
 
 The sibling explicitly enables delivery enrollment and `node_git`, using the
-runtime's Git and separate repository directories for each service. It queries
+runtime's Git and separate repository directories for each service. It qualifies
+its generated runtime and harness for `lfs_v1` before computing definition
+hashes; the ordinary X7 generator is unchanged. The pinned worker still
+independently probes the installed runtime before advertising that capability. It queries
 `delivery_git_grants` and `delivery_pushed_results`; X7's managed source-transfer
 queries cannot prove this path. A grant-backed successor starts from the task
 ref's saved lease, rather than X7's managed `successor_base` candidate.
@@ -132,7 +135,7 @@ These are local fixture results. There is no Docker socket or Docker binary
 in this coding sandbox, so no full image outcome is claimed here.
 
 Local outcomes: `python3 scripts/test-lfs-custody.py --download-lfs` passed
-24 tests (including the verified download and the real channel fixture);
+25 tests (including the verified download and the real channel fixture);
 `python3 scripts/test-handoff-smoke.py` passed 31; `python3
 scripts/test-checkpoint-runtime.py` passed 28; `python3 scripts/test-ci-scope.py`
 passed 6. `python3 scripts/checkpoint-runtime.py inputs` and `python3
@@ -163,11 +166,12 @@ source archive identities alone do not prove a tested runtime.
 ## Follow-up sandbox verification (PostgreSQL 17)
 
 The follow-up sandbox exposes PostgreSQL 17.12. Local driver tests include
-source-policy revision advancement without changing retained definitions,
+LFS runtime/harness qualification before definition pinning, source-policy
+revision advancement without changing retained definitions,
 secondary backup cleanup and restart ordering, missing/incorrect secondary
 repository, generation, revision and object rejection, and orchestration
 refusal of secondary edits, expired primary grants, incorrect pointers, read
 failures, corrupt bytes and lost backups.
-`python3 scripts/test-lfs-custody.py --download-lfs` passed 24 tests. The four
+`python3 scripts/test-lfs-custody.py --download-lfs` passed 25 tests. The four
 boundary entries remain service scenarios pending protected CI; the recorded
 backend and local proxy/channel results are not full service outcomes.

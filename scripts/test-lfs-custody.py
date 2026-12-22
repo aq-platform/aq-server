@@ -123,6 +123,19 @@ class FixtureTests(unittest.TestCase):
         with self.assertRaisesRegex(hs.ScenarioError, "revision changed shape"):
             driver.secondary_policy(text.replace("[profiled_execution]\nrevision", "[profiled_execution]\n\nrevision"), policy)
 
+    def test_lfs_profile_generation_qualifies_the_runtime_and_harness_before_pinning(self):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "profiled.py").write_text(
+                "CAPABILITIES=[{'id':'ordinary','version':1}]\n"
+                "def configure(): return {'runtime':CAPABILITIES,'harness':CAPABILITIES}\n")
+            raw = subprocess.check_output([sys.executable, "-c", driver.PROFILED_LFS, directory, "configure"], text=True)
+            got = json.loads(raw)
+            expected = [{"id": "ordinary", "version": 1}, {"id": "lfs_v1", "version": 1}]
+            self.assertEqual(got, {"runtime": expected, "harness": expected})
+            # The ordinary generator remains opt-in free for X7 and normal repos.
+            ordinary = load("ordinary_profiled", "profiled.py")
+            self.assertNotIn({"id": "lfs_v1", "version": 1}, ordinary.CAPABILITIES)
+
     def test_fixture_is_in_the_snapshotted_template(self):
         runtime = load("checkpoint_runtime", "checkpoint-runtime.py")
         self.assertIn("scripts/lfs_custody_fixture.py", runtime.CONTEXT_FILES)
