@@ -474,6 +474,28 @@ async fn lfs_checkpoint_range_is_staged_verified_pushed_and_restored_offline() {
     .await
     .unwrap();
 
+    // A successor leases the task ref. This delivery records no source
+    // transfer: the accepted import's transfer is the head's local custody,
+    // and preparation finds every tracked object there without an upstream.
+    let lineage = &f.actual.prepared.case.env.lineage;
+    let repository = aq_delivery::source_checks::Repository {
+        id: f.repo,
+        generation: 1,
+    };
+    let leased = aq_server::test_support::lfs_parent_handle(
+        &state,
+        lineage.project_id,
+        lineage.task_id,
+        repository,
+        &head,
+    )
+    .await
+    .expect("the leased head's custody handle");
+    assert_eq!(leased, transfer);
+    aq_server::test_support::lfs_prepare(&state, (f.repo, 1), &head, leased, Uuid::new_v4(), None)
+        .await
+        .unwrap();
+
     // A clean second client restores both revisions with the upstream and
     // the worker gone: Git history through the node's endpoint, the asset
     // bytes of each revision from central custody under the transfer.
