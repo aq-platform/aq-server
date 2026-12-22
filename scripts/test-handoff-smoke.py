@@ -51,6 +51,7 @@ class RecordedBackend:
         self.upstream_blocked = False
         self.unpublished = {}
         self.revoked = set()
+        self.removed = []
 
     # lifecycle
     def setup(self, defer):
@@ -224,6 +225,9 @@ class RecordedBackend:
     def revoke(self, worker):
         self.revoked.add(worker["node_id"])
 
+    def remove_sandboxes(self, worker):
+        self.removed.append(worker["name"])
+
     def retire_task(self, task):
         self.running.pop(task, None)
         self.tasks[task]["retired"] = True
@@ -289,6 +293,11 @@ class DriverTest(unittest.TestCase):
         self.assertIn("worker-one_store_bytes", handoff["measurements"])
         self.assertIn("checkpoint_ms", handoff["measurements"])
         self.assertEqual([t["outcome"] for t in handoff["teardown"]], ["done", "done"])
+        revoked = next(case for case in record["cases"] if case["id"] == "revoked-grant")
+        # The revoked node's sandbox is removed after its service stops, never before.
+        self.assertEqual([t["name"] for t in revoked["teardown"]],
+                         ["retire the held task", "stop worker-revoked", "remove the revoked node's sandboxes"])
+        self.assertEqual(backend.removed, ["worker-revoked"])
 
     def test_case_faults_fail_the_run(self):
         for fault, case in [("lost_edit", "checkpoint-handoff"), ("successor_from_base", "checkpoint-handoff"),
