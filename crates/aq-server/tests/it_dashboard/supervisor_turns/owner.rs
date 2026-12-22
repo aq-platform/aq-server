@@ -650,13 +650,17 @@ async fn project_supervisor_is_refused_outside_its_project() {
         // Inventory remains refused even for our own project: build evidence
         // is attached to authorized attempts through attempt.show/task.work.
         ("worker.list", json!({})),
-        ("worker.list", json!({"params":{"project_id":o.project}})),
         ("playbook.source.list", json!({})),
     ] {
         let (status, out) = o.command(name, request).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{name}: {out}");
         assert_eq!(out["message"], REFUSAL, "{name}: {out}");
     }
+    // Supplying our own project to the inventory route cannot widen access.
+    let path = format!("/api/workers?project_id={}", o.project);
+    let (status, out) = o.supervisor("GET", &path, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
+    assert_eq!(out["message"], REFUSAL, "{out}");
     assert!(o.graph.posts.lock().unwrap().is_empty(), "nothing written");
 }
 

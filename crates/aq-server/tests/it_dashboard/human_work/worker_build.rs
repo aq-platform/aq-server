@@ -62,6 +62,7 @@ async fn project_supervisor_reads_immutable_attempt_build_and_foreign_project_is
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{view}");
+        assert_eq!(view["node_id"], json!(x.f.node.node_id), "{view}");
         assert_eq!(view["worker_build"], expected, "{view}");
         assert_eq!(view["worker_build"].as_object().unwrap().len(), 2);
     }
@@ -73,7 +74,10 @@ async fn project_supervisor_reads_immutable_attempt_build_and_foreign_project_is
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{view}");
-    assert_eq!(view["data"]["execution"]["worker_build"], expected, "{view}");
+    assert_eq!(
+        view["data"]["execution"]["worker_build"], expected,
+        "{view}"
+    );
     for (name, params) in [
         ("attempt.show", json!({"attempt_id":attempt})),
         ("task.work", json!({"project_id":project,"task_id":held})),
@@ -114,14 +118,25 @@ async fn migration_keeps_historical_build_unknown_and_captures_new_attempts() {
     migrate_profile(&pool, capture_format).await.unwrap();
     let new = insert().await.unwrap();
     let build = |attempt| {
-        sqlx::query_scalar::<_, Option<Value>>("SELECT worker_build FROM execution_attempts WHERE attempt_id=$1")
-            .bind(attempt).fetch_one(&pool)
+        sqlx::query_scalar::<_, Option<Value>>(
+            "SELECT worker_build FROM execution_attempts WHERE attempt_id=$1",
+        )
+        .bind(attempt)
+        .fetch_one(&pool)
     };
     assert_eq!(build(old).await.unwrap(), None);
-    assert_eq!(build(new).await.unwrap(),
-        Some(json!({"worker_version":"0.5.1+abcdef012345","worker_commit":"abcdef012345"})));
+    assert_eq!(
+        build(new).await.unwrap(),
+        Some(json!({"worker_version":"0.5.1+abcdef012345","worker_commit":"abcdef012345"}))
+    );
     // Ordinary state transitions do not recapture a build.
     sqlx::query("UPDATE execution_attempts SET state=jsonb_build_object('status','finished') WHERE attempt_id=$1")
         .bind(new).execute(&pool).await.unwrap();
     assert!(build(new).await.unwrap().is_some());
+    // Startup must reject a missing/disabled snapshot guard too.
+    sqlx::query("ALTER TABLE execution_attempts DISABLE TRIGGER attempt_worker_build_capture")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(migrate_profile(&pool, capture_format).await.is_err());
 }
