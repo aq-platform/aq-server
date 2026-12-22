@@ -250,6 +250,23 @@ async fn owner_retry_of_conflict_and_exhausted_lineage_releases_retained_source(
     .await
     .unwrap();
     assert_eq!(retained, "retained");
+    let pushed = aq_delivery::git_grant::pushed_of(&h.pool, h.result)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pushed.head, "4".repeat(40));
+    assert_ne!(pushed.head, h.env.f.profiled.source.base.hex);
+    let mut fact = serde_json::to_value(pushed).unwrap();
+    fact.sort_all_objects();
+    let digest = aq_admission::Digest::of(&serde_json::to_vec(&fact).unwrap());
+    let released_digest: String = sqlx::query_scalar(
+        "SELECT retained_source_receipt_digest FROM profiled_replacement_releases WHERE attempt_id=$1"
+    ).bind(h.attempt).fetch_one(&h.pool).await.unwrap();
+    assert_eq!(
+        released_digest,
+        digest.as_str(),
+        "release pins the retained task head, not the original base"
+    );
 }
 
 struct RetryHistory {

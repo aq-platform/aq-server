@@ -139,7 +139,7 @@ async fn held_conflict_needs_worker(state: &AppState, task: Uuid) -> Result<bool
         "SELECT EXISTS(SELECT 1 FROM playbook_host_operations o
          JOIN delivery_pushed_results p ON p.report_id=$2
          JOIN profiled_result_heads h ON h.report_id=p.report_id
-         WHERE o.subject_id=$1::text
+         WHERE o.subject_id=$1::uuid::text
            AND o.request#>>'{result_ready,result_id}'=p.report_id::text
            AND o.request#>>'{result_ready,attempt_id}'=h.attempt_id::text
            AND COALESCE(o.request->>'result_head',o.request->>'expected_head_sha')=p.head
