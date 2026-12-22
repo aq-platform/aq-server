@@ -1,0 +1,90 @@
+# Child source custody and portable container replay
+
+The M10 additions to `check-child-source-custody.sh` qualify a specific part
+of the parent/child path: one and six registered projects, exact historical
+pins after main advances, authenticated retained bundles, and a mixed child
+with a 1,048,576-byte LFS asset. They reuse the two-worker suite's scenario
+runner (`handoff_scenarios.Runner`), release identities, assertion accounting,
+sanitization and teardown. They do **not** qualify two run-native workers,
+Graph child-first delivery, squash settlement or lost publication responses.
+The packaged handoff's existing attempt-end race remains documented in
+[two-worker-recovery.md](two-worker-recovery.md).
+
+The real-peer tests are explicitly selected (zero selected tests fails):
+
+- `native_initial_grant::published::actual_git::child_replay::one_private_child_exports_exact_offline_replay`
+- `native_initial_grant::published::actual_git::child_replay::six_private_children_export_exact_offline_replay`
+
+Each uses disposable PostgreSQL, the pinned central Git service and distinct
+child repository/project identities. Parent P records A, each child main
+advances to B, all upstreams disappear, and central Git restarts **before**
+the server prepares the assignment. Authenticated grants bind repository,
+generation, exact child revision, parent commit, modules blob and literal
+path. Fresh bundle receivers verify the child files. The mixed child verifies
+the independently computed digest, pointer blob, size and object read;
+revocation or missing bytes denies the read, and repair restores it under the
+same assignment. The fixture seeds central LFS custody; it is not a claim
+about cold upstream fetching (the existing L9d case covers that path).
+
+Set `AQ_TEST_CHILD_REPLAY_ROOT` to retain the authenticated bundles and
+`replay.json` documents. The protected feature job does this and retains the
+`child-pin-replay` artifact, including Docker evidence. To run the registered
+qualification in an environment with the provisioned tools and database:
+
+```sh
+export CARGO_TARGET_DIR=/tmp/aq-target
+export AQ_TEST_CHILD_REPLAY_ROOT=/tmp/child-pin-replay/fixtures
+export AQ_TEST_CHILD_REPLAY_EVIDENCE=/tmp/child-pin-replay/evidence
+bash crates/aq-server/tests/check-child-source-custody.sh
+```
+
+The Python driver independently validates the fixture before creating any
+container. It restores both receivers from bundles, verifies staged pins and
+metadata, materializes the asset from the authenticated object bytes, and
+exposes expanded child trees through Docker read-only bind mounts. Both
+containers exist concurrently. Their builds hash every proof and asset,
+reject writes to child files, and write output and a source edit only in the
+parent. Receiver one's store is removed before receiver two runs. Evidence
+includes Docker runtime/version and image identity, inspected mounts, exported
+archive digest and mounted entries, file hashes, storage bytes, shell peak RSS
+(the shell process only), assertion counts and teardown results.
+
+The portable inputs can be downloaded from that artifact and replayed with
+Docker Desktop, with the fixture and temporary directories on a shared host
+filesystem. The daemon must resolve the same host paths as the CLI:
+
+```sh
+docker pull ubuntu@sha256:008173c23f95b170204355c12626cb5a965d779a7e1283b09e9cffbb1bf33ca3
+python3 scripts/child_pin_replay.py --fixture-root /tmp/child-pin-replay/fixtures \
+  --evidence-dir /tmp/child-pin-replay/desktop-evidence \
+  --case pins-1 --case pins-6 --require-all
+```
+
+The manifest is a test replay record, not an authorization credential. The
+server independently issues and checks the actual grants in the real-peer
+producer. The driver never imports archive entries into a task checkout.
+Local archive-shape tests compare parent outputs with mounted entries present
+and absent; those tests do not claim to exercise the worker's copy-back code.
+The pinned worker's existing `submodule_docker` tests own that behavior.
+
+Local checks require Git and Python only:
+
+```sh
+python3 scripts/test-child-pin-replay.py
+python3 scripts/test-handoff-smoke.py
+```
+
+These include wrong pin, parent, metadata and generation, corrupt/missing
+assets, duplicate child identities, unsafe/overlapping paths, changed staged
+pins, archive shapes, empty/unknown/partial selection and teardown on command
+failure. They are fixture results, not evidence that a real peer or Docker ran.
+
+Remaining M10 work: wire these assertions through two actual native worker
+assignments and protected publication, exercise the Graph dependency through
+actual child squash C, interrupt and restart the parent update without child
+republish, verify cold recovery at both A and C, and demonstrate exactly one
+child and parent settlement. The existing real-peer pin-candidate, source
+retention and Graph integration cases remain in place; passing them separately
+does not establish that full joined scenario. Hosted results for the new
+real-peer and container replay cases must be reported separately from local
+fixture results.

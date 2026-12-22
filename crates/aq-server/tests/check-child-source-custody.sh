@@ -75,3 +75,20 @@ python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-
      | test(/^native_initial_grant::published::actual_git::returned_checkouts::returned_branch_takes_mains_new_direct_child_pin$/)
      | test(/^native_initial_grant::published::actual_git::returned_checkouts::returned_branch_takes_mains_new_asset_and_direct_child_together$/)
      | test(/^native_initial_grant::published::actual_git::returned_checkouts::conflicting_return_moves_nothing_and_an_old_peer_command_is_refused$/)'
+
+# M10: export authenticated one/six-child bundles after upstream loss and a
+# service restart. The mixed child is read under its independent LFS grant.
+# Keep portable inputs when CI supplies a directory; otherwise teardown owns them.
+export AQ_TEST_CHILD_REPLAY_ROOT="${AQ_TEST_CHILD_REPLAY_ROOT:-$scratch/child-replay}"
+python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-server \
+    --features project_environments --test it_native --run-ignored only --no-tests=fail \
+    --success-output immediate \
+    -E 'test(/^native_initial_grant::published::actual_git::child_replay::one_private_child_exports_exact_offline_replay$/)
+     | test(/^native_initial_grant::published::actual_git::child_replay::six_private_children_export_exact_offline_replay$/)'
+
+# A real Docker mount/export replay, not a run-native or settlement claim.
+# The same command and retained fixtures work against Docker Desktop.
+docker pull ubuntu@sha256:008173c23f95b170204355c12626cb5a965d779a7e1283b09e9cffbb1bf33ca3
+python3 scripts/child_pin_replay.py --fixture-root "$AQ_TEST_CHILD_REPLAY_ROOT" \
+    --evidence-dir "${AQ_TEST_CHILD_REPLAY_EVIDENCE:-$scratch/child-replay-evidence}" \
+    --case pins-1 --case pins-6 --require-all
