@@ -518,9 +518,10 @@ class DriverTests(unittest.TestCase):
                          "missing": [] if fault == "no_negotiation" else [asset.facts(asset.versions()[1])]}]
 
             def secondary_access(self, *_):
-                return {"parent_upload": 200 if fault == "secondary_parent_edit" else 403,
+                return {"primary_grant": 403 if fault == "secondary_expired_grant" else 200,
                         "secondary_checkpoint": 200 if fault == "secondary_write" else 403,
                         "read": 403 if fault == "secondary_unreadable" else 200,
+                        "pointer_matches": fault != "secondary_pointer",
                         "materialized": {} if fault == "secondary_corrupt" else asset.facts(asset.secondary_bytes())}
 
             def backup_secondary(self, ctx, *_):
@@ -572,7 +573,7 @@ class DriverTests(unittest.TestCase):
                       "duplicate_receipt", "wrong_generation", "missing_intermediate", "no_negotiation", "bad_pointer",
                       "duplicate_ref_transition", "upstream_publication", "wrong_successor_base", "cold_pointer",
                       "lost_operation", "premature_receipt", "wrong_repository", "wrong_receipt_revision",
-                      "secondary_parent_edit", "secondary_write", "secondary_unreadable", "secondary_corrupt",
+                      "secondary_expired_grant", "secondary_write", "secondary_unreadable", "secondary_corrupt", "secondary_pointer",
                       "lost_secondary_backup"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
                 status, record, backend = self.run_case(directory, fault, "git-accepted")

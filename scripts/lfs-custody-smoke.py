@@ -319,11 +319,10 @@ class ImageBackend(stack.ImageBackend):
                   {"target_project_id": self.secondary["project_id"], "access": "read"})
         return task
 
-    def object_request(self, worker, url, *, method="GET", data=None):
+    def object_request(self, worker, url):
         node = self.nodes[worker["name"]]
-        request = urllib.request.Request(self.worker_url + url, data=data, method=method,
-                                         headers={"Authorization": "Bearer " + node.credential,
-                                                  "Content-Type": "application/octet-stream"})
+        request = urllib.request.Request(self.worker_url + url,
+                                         headers={"Authorization": "Bearer " + node.credential})
         try:
             with urllib.request.urlopen(request, timeout=60) as response:
                 return response.status, response.read(len(asset.secondary_bytes()) + 4096)
@@ -333,19 +332,17 @@ class ImageBackend(stack.ImageBackend):
     def secondary_access(self, worker, attempt, primary):
         source = self.secondary
         prefix = f"/v1/git/grants/{attempt['attempt_id']}/workspaces/lfs"
-        query = (f"operation_id={primary['operation_id']}&binding_generation=1"
-                 f"&base={primary['base']}&head={primary['head']}&size={source['size']}")
-        status, _ = self.object_request(worker,
-            f"{prefix}/{primary['repository_id']}/checkpoint/{source['sha256']}?{query}",
-            method="PUT", data=asset.secondary_bytes())
         node = self.nodes[worker["name"]]
+        granted, _ = self.http(f"{self.worker_url}/v1/git/grants/{attempt['attempt_id']}",
+                               token=node.credential, expected=None)
         read_only, _ = self.http(self.worker_url + f"{prefix}/{source['repository_id']}/checkpoint", {
             "operation_id": str(uuid.uuid4()), "binding_generation": source["binding_generation"],
             "base": source["head"], "head": primary["head"]}, token=node.credential, expected=None)
         read, content = self.object_request(worker,
             f"{prefix}/{source['repository_id']}/{source['sha256']}/object"
             f"?binding_generation={source['binding_generation']}&checkout_head={source['head']}&size={source['size']}")
-        return {"parent_upload": status, "secondary_checkpoint": read_only, "read": read,
+        return {"primary_grant": granted, "secondary_checkpoint": read_only, "read": read,
+                "pointer_matches": self.blob(source["head"], asset.SECONDARY_PATH) == asset.pointer(asset.secondary_bytes()),
                 "materialized": asset.facts(content)}
 
     def backup_secondary(self, ctx, task, first, second):
@@ -384,7 +381,7 @@ class ImageBackend(stack.ImageBackend):
                      label="secondary-cold-" + worker["name"])
             ctx.equal(hs.directory_bytes(worker["repositories"]), 0, "worker Git cache removed")
             ctx.equal(hs.directory_bytes(self.store(worker)), 0, "worker native cache removed")
-        self.compose("exec", "-T", "aq-git", "rm", "-rf", "--", source["upstream"],
+        self.compose("exec", "-T", "aq-git", "rm", "-rf", "--", source["upstream"], source["upstream"] + ".offline",
                      label="secondary-upstream-offline")
         keep = {p["handle"] for p in pins}
         handles = self.git_rpc(source["repository_id"], "retention.inspect", {"limit": 1000})
@@ -441,6 +438,18 @@ class ImageBackend(stack.ImageBackend):
         # Immutable source; never bootstrap LFS or refresh from the upstream
         # while demonstrating central custody with that upstream offline.
         return None
+
+    def block_upstream(self):
+        super().block_upstream()
+        upstream = self.secondary["upstream"]
+        self.compose("exec", "-T", "aq-git", "sh", "-ec",
+                     f'test -d {upstream}.offline || mv {upstream} {upstream}.offline', label="secondary-offline")
+
+    def restore_upstream(self):
+        super().restore_upstream()
+        upstream = self.secondary["upstream"]
+        self.compose("exec", "-T", "aq-git", "sh", "-ec",
+                     f'test ! -d {upstream}.offline || mv {upstream}.offline {upstream}', label="secondary-online")
 
     def worker(self, name):
         worker = super().worker(name)
@@ -629,14 +638,6 @@ def unpublished_checkpoint(ctx):
               "actual missing-object negotiation includes the reverted intermediate asset")
     ctx.equal(asset.verify_blobs(b.blob, seen["revisions"]), seen["objects"], "raw pointer blobs")
     ctx.measure("imports", rows)
-    secondary = b.secondary_access(first, attempt, rows[0])
-    ctx.equal(secondary["parent_upload"], 403, "read-only asset cannot be uploaded as a parent edit")
-    ctx.equal(secondary["secondary_checkpoint"], 403, "read-only source cannot submit a checkpoint range")
-    ctx.equal(secondary["read"], 200, "separate authorized read-only source remains readable")
-    ctx.equal(secondary["materialized"], asset.facts(asset.secondary_bytes()), "independent secondary bytes")
-    ctx.event("secondary_authority_checked", parent_upload=secondary["parent_upload"],
-              secondary_checkpoint=secondary["secondary_checkpoint"], read=secondary["read"],
-              object_identity=secondary["materialized"])
     pushes = b.http(b.peer_control)[1]["events"]
     accepted = [event for event in pushes if event["event"] == "task_ref_push" and event["accepted"]]
     ctx.equal(len(accepted), 1, "one accepted task-ref transition")
@@ -662,6 +663,15 @@ def unpublished_checkpoint(ctx):
     ctx.equal(cold["materialized"], asset.facts(asset.versions()[0]), "cold successor materialized the head")
     ctx.equal(successor["base"], handoff["checkpoint_oid"], "successor starts from retained task ref")
     ctx.event("cold_head_materialized", attempt=successor["attempt_id"], asset_identity=cold["materialized"])
+    secondary = b.secondary_access(second, successor, rows[0])
+    ctx.equal(secondary["primary_grant"], 200, "secondary refusal is checked under an active primary grant")
+    ctx.equal(secondary["secondary_checkpoint"], 403, "read-only source cannot submit a parent checkpoint range")
+    ctx.equal(secondary["read"], 200, "separate authorized read-only source remains readable offline")
+    ctx.check(secondary["pointer_matches"], "secondary raw Git pointer matches independent bytes")
+    ctx.equal(secondary["materialized"], asset.facts(asset.secondary_bytes()), "independent secondary bytes")
+    ctx.event("secondary_authority_checked", primary_grant=secondary["primary_grant"],
+              secondary_checkpoint=secondary["secondary_checkpoint"], read=secondary["read"],
+              pointer_matches=secondary["pointer_matches"], object_identity=secondary["materialized"])
     restored = b.restore_versions(second, successor, seen["revisions"])
     ctx.equal([{key: row[key] for key in ("sha256", "size")} for row in restored], seen["objects"],
               "both retained versions restored through worker two's authorized handles")

@@ -24,10 +24,12 @@ ref's saved lease, rather than X7's managed `successor_base` candidate.
 The secondary asset is a distinct generated repository and project. Its tracked
 pointer is seeded using L9a’s real `workspace.checkpoint` fixture and a local
 checkout cache. This bootstrap is confined to the secondary source. A supported
-workspace request grants read access to the parent task. The scenario refuses
-both uploading the secondary object as a parent edit and negotiating a writable
-range on the secondary. Its authorized read checks independent bytes, length
-and SHA-256.
+workspace request grants read access to the parent task. Under the cold successor’s active writable primary grant, the scenario refuses
+a checkpoint range on the read-only secondary. Its authorized offline read
+checks raw Git pointer bytes, content length and independent SHA-256. The exact
+secondary-object refusal on the parent upload route reuses the named real-peer
+checkpoint test; a retired predecessor’s expired grant is not used to claim
+that scope check.
 
 After recovery, two owner backups retain the secondary inventory. The scenario
 checks capture replay, distinct Git handles, removes both worker Git caches,
@@ -118,9 +120,9 @@ scenario and event format without counting the above gaps as passes.
 
 ## Local evidence
 
-On this sandbox, `python3 scripts/test-lfs-custody.py --git-lfs
-/tmp/git-lfs-3.8.1/git-lfs` exercises the driver, a real disposable proxy process
-and a Unix checkpoint channel backed by real Git 2.56.0 and Git LFS 3.8.1.
+The local `python3 scripts/test-lfs-custody.py --download-lfs` run exercises
+the driver, a real disposable proxy process and a Unix checkpoint channel
+backed by real Git 2.56.0 and Git LFS 3.8.1.
 The selected Git LFS archive SHA-256 is
 `e72cf723a4a660438862282e8aecf3885fc8123e88bfcad534cf6b941a354b75`;
 its executable SHA-256 is
@@ -163,7 +165,8 @@ The follow-up sandbox exposes PostgreSQL 17.12. Local driver tests include
 source-policy revision advancement without changing retained definitions,
 secondary backup cleanup and restart ordering, missing/incorrect secondary
 repository, generation, revision and object rejection, and orchestration
-refusal of secondary edits, read failures, corrupt bytes and lost backups.
+refusal of secondary edits, expired primary grants, incorrect pointers, read
+failures, corrupt bytes and lost backups.
 `python3 scripts/test-lfs-custody.py --download-lfs` passed 24 tests. The four
 boundary entries remain service scenarios pending protected CI; the recorded
 backend and local proxy/channel results are not full service outcomes.
