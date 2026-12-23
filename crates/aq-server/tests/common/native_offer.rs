@@ -116,6 +116,47 @@ impl ExportJournal {
     }
 }
 
+/// Graph's answer about a [`Case::dependents`] edge: the relationship pages of
+/// either end and each dependent's readiness. `None` for any other request.
+fn dependency_page(
+    uri: &axum::http::Uri,
+    (workspace, task): (Uuid, Uuid),
+    dependents: &[Uuid],
+    mode: u8,
+) -> Option<Value> {
+    if dependents.is_empty() {
+        return None;
+    }
+    let path = uri.path();
+    let outgoing = uri.query().is_some_and(|q| q.contains("direction=outgoing"));
+    let edge = |dependent: &Uuid| {
+        json!({"id":Uuid::new_v5(dependent, b"aq.test.dependent"),"workspace_id":workspace,
+            "source":task,"target":dependent,"edge_type":"blocks","source_revision":null,
+            "target_revision":null,"version":1,"deleted":false,
+            "created_at":"2026-01-01T00:00:00Z","description":null})
+    };
+    let page = |items: Vec<Value>| json!({"total":items.len(),"items":items,"next_cursor":null});
+    if path.ends_with(&format!("/nodes/{task}/relationships")) {
+        return Some(page(if outgoing {
+            dependents.iter().map(edge).collect()
+        } else {
+            vec![]
+        }));
+    }
+    let dependent = dependents
+        .iter()
+        .find(|d| path.contains(&format!("/nodes/{d}/")))?;
+    if path.ends_with("/relationships") {
+        return Some(page(if outgoing { vec![] } else { vec![edge(dependent)] }));
+    }
+    // The task completes only in mode 10; until then it blocks its dependents.
+    let open: Vec<Uuid> = (mode != 10).then_some(task).into_iter().collect();
+    path.ends_with("/readiness").then(|| {
+        json!({"ready":open.is_empty(),"total_blockers":1,"satisfied_blockers":1-open.len(),
+            "unsatisfied_blocker_ids":open,"unsatisfied_blockers_truncated":false})
+    })
+}
+
 fn take_fault(counter: &AtomicU8) -> bool {
     counter
         .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -154,6 +195,11 @@ pub struct Case {
     pub blockers: Arc<std::sync::Mutex<Vec<(Uuid, &'static str)>>>,
     /// Cross-project prerequisites appear in the aggregate, outside local Context.
     pub remote_blockers: Arc<std::sync::Mutex<Vec<(Uuid, &'static str)>>>,
+    /// Tasks that wait on the task (Graph `blocks` edges from it), for example
+    /// [`Case::second_task`]. Empty by default; when set, Graph answers both
+    /// ends' relationship pages and reports each one unready until the task
+    /// completes (mode 10).
+    pub dependents: Arc<std::sync::Mutex<Vec<Uuid>>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -545,6 +591,8 @@ async fn setup_with(
     let peer_blockers = blockers.clone();
     let remote_blockers = Arc::new(std::sync::Mutex::new(Vec::<(Uuid, &'static str)>::new()));
     let peer_remote_blockers = remote_blockers.clone();
+    let dependents = Arc::new(std::sync::Mutex::new(Vec::<Uuid>::new()));
+    let peer_dependents = dependents.clone();
     let mutations = axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
         let mut node = updated.clone();
         let op = &body["operations"][0];
@@ -566,6 +614,7 @@ async fn setup_with(
     let app = axum::Router::new().fallback(axum::routing::get(move |uri: axum::http::Uri| {
         let listed_blockers = peer_blockers.lock().unwrap().clone();
         let remote_blockers = peer_remote_blockers.lock().unwrap().clone();
+        let dependents = peer_dependents.lock().unwrap().clone();
         let mut node = node.clone();
         let other = other.clone();
         node["metadata"] = peer_metadata.lock().unwrap().clone();
@@ -635,6 +684,8 @@ async fn setup_with(
                     None
                 };
                 json!({"items":item.into_iter().collect::<Vec<_>>(),"next_cursor":null})
+            } else if let Some(page) = dependency_page(&uri, (workspace, task), &dependents, mode) {
+                page
             } else if uri.path().ends_with("/context")
                 && uri.path().contains(&second_task.to_string())
             {
@@ -1340,6 +1391,7 @@ async fn setup_with(
         source_inventories,
         blockers,
         remote_blockers,
+        dependents,
         lfs_manifests,
         lfs_peer,
         second_task,

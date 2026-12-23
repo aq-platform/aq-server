@@ -9,6 +9,8 @@ use serde_json::json;
 
 #[path = "node_slots/available_diagnosis.rs"]
 mod available_diagnosis;
+#[path = "node_slots/recovery_drill.rs"]
+mod recovery_drill;
 #[path = "node_slots/stopped_settlement.rs"]
 mod stopped_settlement;
 
