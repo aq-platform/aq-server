@@ -318,6 +318,30 @@ class Drill(unittest.TestCase):
         self.assertEqual(decisions(record["gate"])["single_child"], "enable")
 
 
+class Storage(unittest.TestCase):
+    def test_disappearing_git_lock_does_not_abort_measurement(self):
+        for when in ("before_stat", "after_stat"):
+            with self.subTest(when=when), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                stored = root / "stored"
+                stored.write_bytes(b"retained bytes")
+                (root / "link").symlink_to(stored)
+                lock = root / "maintenance.lock"
+                lock.touch()
+                original = Path.lstat
+
+                def disappearing(path):
+                    if path == lock and when == "before_stat":
+                        lock.unlink()
+                    entry = original(path)
+                    if path == lock and when == "after_stat":
+                        lock.unlink()
+                    return entry
+
+                with mock.patch.object(Path, "lstat", disappearing):
+                    self.assertEqual(gr.directory_bytes(root), len(b"retained bytes"))
+
+
 class Summary(unittest.TestCase):
     def test_rows_from_each_telemetry_source_keep_real_and_synthetic_apart(self):
         with tempfile.TemporaryDirectory() as d:
