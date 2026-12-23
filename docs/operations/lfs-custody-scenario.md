@@ -521,7 +521,58 @@ fixture. `python3 scripts/test-handoff-smoke.py` passed 35,
 reproduced the pinned worker, aq-git, and Git LFS archive digests.
 
 The local image preflight refused because Docker and `AQ_SANDBOX_SOCKET` were
-unavailable. AQ checks run `run-000000000010b534` completed with `outcome: limit`
-and null output. The supervisor received a request to arrange protected
-CI on the delivered head and merged candidate (message
+unavailable. AQ checks runs `run-000000000010b534` and `run-000000000010b5f0`
+completed with `outcome: limit` and null output. The supervisor received a
+request to arrange protected CI on the delivered head and merged candidate (message
 `fbaf78e3-a60b-4600-8f15-2c97c41bdaff`).
+
+The source-inventory selector completed with 37 passed, zero failed, zero
+ignored and 522 filtered out on PostgreSQL 17.12 (Debian 17.12-1.pgdg12+1).
+It includes the cancellation, terminal, read-only and ordinary cases mapped
+above, plus the worker response-policy regression. It uses database and
+peer fixtures.
+
+```sh
+export CARGO_TARGET_DIR=/tmp/aq-target
+CARGO_HOME=/tmp/aq-cargo CARGO_BUILD_JOBS=3 \
+  CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+  cargo test --locked -p aq-server --test it_native \
+  native_offers::git_grant::source_inventories:: -- --nocapture
+```
+
+The local real-peer selector on the same PostgreSQL version completed with
+3 passed, zero failed, zero ignored and 556 filtered out. It ran
+`lfs_checkpoint_range_is_staged_verified_pushed_and_restored_offline`,
+`lfs_asset_reaches_node_exactly_offline_and_refuses_wrong_scope` and
+`lfs_backups_keep_exact_bytes_until_the_final_reference_across_restart`.
+These are the L9a/L9b selectors reused by the protected
+`crates/aq-server/tests/check-child-source-custody.sh` run. The local run used
+default server features. It proves the Git peer and custody contracts with a
+disposable peer process and simulated worker requests.
+
+The peer was built with
+`cargo build --locked --release -p aq-git-cli --manifest-path /tmp/aq-lfs-peer/source/Cargo.toml --target-dir /tmp/aq-lfs-peer/git-target`
+from the checksum-verified aq-git archive at
+`71a9f7bd3edf807403d548492361b75c4c70a89e`. The local program digests were
+`8bfbaf66c7b99b7720f7707e82ca5bf4a3d6d6c56cce84038420b412b10ce44c`
+for aq-git 0.2.0,
+`19eb3422593d82ccc1404badfd901ec3ababb70f07d4ca5ff4bbfdbb284cbeb1`
+for Git 2.56.0, and
+`8bf08ae98ff83773430ce8f45b9156dcf7699ee1de65ae4a388e746e9dd7597c`
+for Git LFS 3.8.1.
+
+```sh
+export CARGO_TARGET_DIR=/tmp/aq-target CARGO_HOME=/tmp/aq-cargo CARGO_BUILD_JOBS=2
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+export AQ_TEST_GIT_EXECUTABLE=/tmp/aq-lfs-peer/runtime/git
+export AQ_TEST_GIT_CANDIDATE=/tmp/aq-lfs-peer/git-target/release/aq-git
+export AQ_TEST_GIT_CANDIDATE_SHA256=8bfbaf66c7b99b7720f7707e82ca5bf4a3d6d6c56cce84038420b412b10ce44c
+cargo test --locked -p aq-server --test it_native \
+  native_initial_grant::published::actual_git::lfs_assets:: -- --ignored --nocapture
+cargo clippy --locked -p aq-server --test it_native -- -D warnings
+```
+
+Clippy, `cargo fmt --all --check`, `python3 scripts/check-test-targets.py`
+and `python3 scripts/migration_catalog.py` passed. The migration catalog has
+344 entries. AQ's final authorized main fetch still returned
+`96205a9ac324cbc52d30836c4798808e8998b834`, an ancestor of the prepared tree.
