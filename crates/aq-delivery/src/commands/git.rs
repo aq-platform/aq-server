@@ -547,11 +547,14 @@ impl SocketGit {
             _ => return Err(GitFailure::protocol()),
         };
         // Unknown historical/future phases stay unrecorded rather than exposing text.
-        // `intent` is aq-git's durable pre-dispatch phase: the push was not yet sent.
+        // `intent` and `lfs_range_validated` (its Git LFS range is checked, the
+        // upload may have failed) are aq-git's durable pre-dispatch phases: the
+        // push was not yet sent. It journals `dispatched` before any push.
         let phase = result["phase"].as_str().filter(|s| {
             matches!(
                 *s,
                 "intent"
+                    | "lfs_range_validated"
                     | "queued"
                     | "prepared"
                     | "dispatched"

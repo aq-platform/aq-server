@@ -778,6 +778,7 @@ async fn a_pre_dispatch_intent_and_an_absent_journal_are_inspected_as_such_witho
     let intent = Uuid::from_u128(9);
     let absent = Uuid::from_u128(10);
     let unreachable = Uuid::from_u128(11);
+    let uploading = Uuid::from_u128(12);
     let git = FakeGit::start(move |r| {
         if r["operation"] == "capabilities" {
             return json!({});
@@ -790,7 +791,11 @@ async fn a_pre_dispatch_intent_and_an_absent_journal_are_inspected_as_such_witho
             return json!({"error":{"code":"remote_unreachable","message":"private text"}});
         }
         let mut reply = journal_reply(id, "pending", Value::Null);
-        reply["phase"] = json!("intent");
+        reply["phase"] = json!(if id == uploading {
+            "lfs_range_validated"
+        } else {
+            "intent"
+        });
         reply
     });
     let (delivery, mock) = delivery(&git).await;
@@ -804,6 +809,13 @@ async fn a_pre_dispatch_intent_and_an_absent_journal_are_inspected_as_such_witho
     assert!(journal["expected_old"].is_null());
     assert!(crate::retained_publication::resume::pre_dispatch_intent(
         &journal
+    ));
+    let upload = delivery
+        .inspect_publication(&target(), uploading, TASK, None, &sha('a'))
+        .await;
+    assert_eq!(upload["phase"], "lfs_range_validated");
+    assert!(crate::retained_publication::resume::pre_dispatch_intent(
+        &upload
     ));
     // Observation alone never resolves an intent: it was never dispatched.
     assert_eq!(

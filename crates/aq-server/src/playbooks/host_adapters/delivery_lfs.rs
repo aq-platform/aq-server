@@ -7,7 +7,7 @@ use aq_delivery::commands::{
 };
 use std::path::Path;
 
-use aq_delivery::retained_publication::LFS_WAIT as WAIT;
+use aq_delivery::retained_publication::{LFS_WAIT as WAIT, pre_dispatch_intent};
 
 pub(super) fn due(request: &Value, now: i64) -> bool {
     request[WAIT]["next_check_at_ms"]
@@ -58,10 +58,8 @@ fn undispatched(journal: &Value, bound: &Value) -> bool {
         || !journal["result"].is_null()
         || journal["payload_hash"] != bound["payload_hash"]
         || journal["generation"] != bound["generation"]
-        || journal["status"] != "pending"
-        || journal["phase"] != "intent"
-        || bound["status"] != "pending"
-        || bound["phase"] != "intent")
+        || !pre_dispatch_intent(journal)
+        || !pre_dispatch_intent(bound))
 }
 
 async fn postpone(pool: &sqlx::PgPool, frozen: FrozenCommand<'_>, next: i64) -> Result<bool> {
@@ -221,7 +219,7 @@ mod tests {
 
     #[test]
     fn only_bound_pre_dispatch_lfs_failures_are_recoverable() {
-        let bound = json!({"operation_id":Uuid::from_u128(1),"payload_hash":"a".repeat(64),"generation":2,"status":"pending","phase":"intent"});
+        let bound = json!({"operation_id":Uuid::from_u128(1),"payload_hash":"a".repeat(64),"generation":2,"status":"pending","phase":"lfs_range_validated"});
         let mut journal = bound.clone();
         journal["version"] = json!(1);
         journal["id"] = bound["operation_id"].clone();

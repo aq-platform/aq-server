@@ -53,8 +53,9 @@ impl Publication {
         }
     }
 
-    /// aq-git keeps an upload failure pending and journals no error for it: only
-    /// the failed `publish` reply carries the code.
+    /// The journal aq-git 71a9f7bd3 keeps after a failed upload: pending at
+    /// `lfs_range_validated`, with no error. Only the failed `publish` reply
+    /// carries the code.
     fn journal(&self) -> Value {
         let target = default_target();
         let branch = aq_delivery::commands::task_branch(
@@ -66,7 +67,7 @@ impl Publication {
             "expected_old":{"algorithm":"sha1","hex":"0".repeat(40)}}});
         payload.sort_all_objects();
         let digest = aq_admission::Digest::of(&serde_json::to_vec(&payload).unwrap());
-        json!({"version":1,"id":self.operation,"generation":2,"status":"pending","phase":"intent",
+        json!({"version":1,"id":self.operation,"generation":2,"status":"pending","phase":"lfs_range_validated",
             "payload_hash":digest.as_str(),"payload":payload,"result":null,
             "error":null,"metadata":{}})
     }
