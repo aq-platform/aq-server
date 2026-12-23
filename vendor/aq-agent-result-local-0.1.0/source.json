@@ -1,6 +1,6 @@
 {
-  "repository": "https://github.com/ElectricJack/aq-worker",
-  "commit": "56bf1fba78730f2ab8131a911f253daf2fb55826",
+  "repository": "https://github.com/aq-platform/aq-worker",
+  "commit": "a14e90613a43fd0da76ed7a18aea721ff64c935c",
   "path": "crates/aq-agent-result-local",
   "version": "0.1.0",
   "note": "Copied with git archive; Cargo.toml.upstream is the original manifest. Refresh by copying the crate again at a new commit.",
@@ -9,6 +9,7 @@
     "README.md": "e3386c62c3f581279da2d85b0ec55e9ac70cfda6bcbc011bf60024a3303d7609",
     "artifacts/contract.json": "4fe711c405ead85b55a54de2d7446b2c106c4b8809b16bc57497ba2af1d35ef9",
     "artifacts/startup.md": "667d48a537baa35335fb3da1e589846e9d294a2bc24a8df58cf682181b15229a",
-    "src/lib.rs": "dfc6b685c5ce0ba8615618d2113f9bc7fe15c30e9144634086bf321baceeb566"
+    "src/lib.rs": "910a1b579d3ee295974b56825fb289d9a839c3576b3399ec1050e6cd35d92026",
+    "src/permission_plans.rs": "cfb2da600d6d4709ecf76df1884e50b953e07cbe743d9b3da5352de318a57e43"
   }
 }
