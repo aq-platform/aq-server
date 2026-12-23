@@ -8701,7 +8701,7 @@
         },
         "owner": {
           "body": "params",
-          "params_digest": "sha256:e382283fe62fd5e14a3093ec41d55eaec883e35b90fa26d4fc825925fd78027f",
+          "params_digest": "sha256:fe7befc9760a0cea45aef0f03121c465a3ec7936ba79ead597f353d82b10c696",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -8755,6 +8755,60 @@
                 "maxLength": 120,
                 "minLength": 1,
                 "type": "string"
+              },
+              "workspace_approval": {
+                "additionalProperties": false,
+                "description": "Bind one owner choice (c1..c10 in display order) to exact read-only workspace.binding.reapprove scope before presentation. Requires task_id; use question.answer option_id, then reapprove with the answered decision revision.",
+                "properties": {
+                  "option_id": {
+                    "pattern": "^c([1-9]|10)$",
+                    "type": "string"
+                  },
+                  "scope": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "access": {
+                        "enum": [
+                          "read"
+                        ]
+                      },
+                      "home_project_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "target_project_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "target_project_revision": {
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "task_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "workspace_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "home_project_id",
+                      "task_id",
+                      "workspace_id",
+                      "target_project_id",
+                      "target_project_revision",
+                      "access"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "option_id",
+                  "scope"
+                ],
+                "type": "object"
               }
             },
             "required": [
@@ -8773,7 +8827,7 @@
         },
         "supervisor": {
           "body": "params",
-          "params_digest": "sha256:e382283fe62fd5e14a3093ec41d55eaec883e35b90fa26d4fc825925fd78027f",
+          "params_digest": "sha256:fe7befc9760a0cea45aef0f03121c465a3ec7936ba79ead597f353d82b10c696",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -8827,6 +8881,60 @@
                 "maxLength": 120,
                 "minLength": 1,
                 "type": "string"
+              },
+              "workspace_approval": {
+                "additionalProperties": false,
+                "description": "Bind one owner choice (c1..c10 in display order) to exact read-only workspace.binding.reapprove scope before presentation. Requires task_id; use question.answer option_id, then reapprove with the answered decision revision.",
+                "properties": {
+                  "option_id": {
+                    "pattern": "^c([1-9]|10)$",
+                    "type": "string"
+                  },
+                  "scope": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "access": {
+                        "enum": [
+                          "read"
+                        ]
+                      },
+                      "home_project_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "target_project_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "target_project_revision": {
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "task_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "workspace_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "home_project_id",
+                      "task_id",
+                      "workspace_id",
+                      "target_project_id",
+                      "target_project_revision",
+                      "access"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "option_id",
+                  "scope"
+                ],
+                "type": "object"
               }
             },
             "required": [
@@ -20492,7 +20600,7 @@
           }
         }
       },
-      "summary": "Reapprove a stale retained binding using an answered owner decision; answer JSON must name action workspace.binding.reapprove and the exact home_project_id, task_id, workspace_id, target_project_id and access",
+      "summary": "Reapprove a stale retained binding using an answered owner decision; use an owner-selected question.ask workspace_approval choice at its answered revision, or answer JSON naming action workspace.binding.reapprove and the exact home_project_id, task_id, workspace_id, target_project_id and access",
       "target": {
         "rule": "own"
       }
