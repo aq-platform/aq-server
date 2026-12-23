@@ -462,7 +462,10 @@ mod tests {
             .connect_lazy("postgresql://localhost/unused")
             .unwrap();
         for (method, path) in [
-            (Method::POST, "/api/worker-nodes/capabilities/refresh".to_owned()),
+            (
+                Method::POST,
+                "/api/worker-nodes/capabilities/refresh".to_owned(),
+            ),
             (
                 Method::GET,
                 format!("/api/worker-nodes/capabilities/refreshes/{Q}"),
@@ -470,14 +473,10 @@ mod tests {
         ] {
             assert!(!names_only(P, &method, &path, None));
             let mut uri = path.parse().unwrap();
-            let refused = super::project_body(
-                &pool,
-                P,
-                (&method, &mut uri),
-                axum::body::Body::empty(),
-            )
-            .await
-            .unwrap_err();
+            let refused =
+                super::project_body(&pool, P, (&method, &mut uri), axum::body::Body::empty())
+                    .await
+                    .unwrap_err();
             assert_eq!(refused.status(), axum::http::StatusCode::FORBIDDEN);
             let body = axum::body::to_bytes(refused.into_body(), 4096)
                 .await

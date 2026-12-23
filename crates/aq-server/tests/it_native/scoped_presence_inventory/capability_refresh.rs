@@ -10,7 +10,13 @@ const SHOW: &str = "/api/v1/commands/worker.capabilities.refresh.show";
 
 async fn owner(c: &Case, path: &str, params: Value) -> (StatusCode, Value) {
     let app = aq_server::build_admin_router(c.c.env.env.state.clone());
-    common::selection::call(&app, path, Some(json!({"params": params})), "owner@localhost").await
+    common::selection::call(
+        &app,
+        path,
+        Some(json!({"params": params})),
+        "owner@localhost",
+    )
+    .await
 }
 fn node(c: &Case) -> Uuid {
     c.request.identity.node_id
@@ -216,9 +222,7 @@ async fn global_supervisor_may_refresh_and_a_project_supervisor_may_not() {
         state.clone(),
         aq_server::build_admin_router(state.clone()),
     );
-    let params = |operation: Uuid| {
-        json!({"operation_id": operation, "node_id": node(&c), "reason": "fixture", "wait_ms": 0})
-    };
+    let params = |operation: Uuid| json!({"operation_id": operation, "node_id": node(&c), "reason": "fixture", "wait_ms": 0});
     let project = c.c.env.frozen.project.binding.project_id;
     let local = common::supervisor::supervisor_token(state, pool, Some(project)).await;
     let (status, body) = common::supervisor::supervised(

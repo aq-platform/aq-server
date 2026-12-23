@@ -19791,6 +19791,179 @@
     {
       "cli": [
         "worker",
+        "capabilities",
+        "refresh"
+      ],
+      "grant": "worker.control",
+      "kind": "mutation",
+      "name": "worker.capabilities.refresh",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:9933c6e33c04cf73c8e33dc6184c7b0f3ec9464cc99b095757604f06bd878f99",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "boot_id": {
+                "description": "The boot you expect the node to be on; omit for its current boot",
+                "format": "uuid",
+                "type": "string"
+              },
+              "node_id": {
+                "description": "The worker node (worker.list)",
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "description": "Your ID for this refresh; repeat it to retry safely and read the original receipt",
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "description": "Why; recorded in the audit receipt",
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "wait_ms": {
+                "description": "How long to wait for the node's next inventory commit (default 35000)",
+                "maximum": 35000,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "operation_id",
+              "node_id",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/worker-nodes/capabilities/refresh"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:9933c6e33c04cf73c8e33dc6184c7b0f3ec9464cc99b095757604f06bd878f99",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "boot_id": {
+                "description": "The boot you expect the node to be on; omit for its current boot",
+                "format": "uuid",
+                "type": "string"
+              },
+              "node_id": {
+                "description": "The worker node (worker.list)",
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "description": "Your ID for this refresh; repeat it to retry safely and read the original receipt",
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "description": "Why; recorded in the audit receipt",
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "wait_ms": {
+                "description": "How long to wait for the node's next inventory commit (default 35000)",
+                "maximum": 35000,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "operation_id",
+              "node_id",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/worker-nodes/capabilities/refresh"
+          }
+        }
+      },
+      "summary": "Get a fresh capability inventory from one online worker node on its current boot, without stopping, draining or handing off its running attempts. Refuses with node_offline, boot_mismatch (boot_id names another boot), observation_quota_full or node_not_registered, then waits up to wait_ms for the node's next inventory commit and answers the newer inventory_revision, or no_new_inventory. Give a reason for the audit receipt (worker.capabilities.refresh.show). Retry with the same operation_id (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "worker",
+        "capabilities",
+        "refresh",
+        "show"
+      ],
+      "grant": "worker.control",
+      "kind": "read",
+      "name": "worker.capabilities.refresh.show",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:c81df1ad002a361f6875dd1242c165266f0094ef4786713e6f5eca6739fd5624",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "operation_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/worker-nodes/capabilities/refreshes/{operation_id}"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:c81df1ad002a361f6875dd1242c165266f0094ef4786713e6f5eca6739fd5624",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "operation_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/worker-nodes/capabilities/refreshes/{operation_id}"
+          }
+        }
+      },
+      "summary": "The audit receipt of one worker.capabilities.refresh by its operation_id: who asked, the node and boot, the reason, the outcome and the inventory revisions (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "worker",
         "drain"
       ],
       "grant": "worker.control",

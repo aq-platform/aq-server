@@ -110,8 +110,9 @@ async fn refresh(
             "invalid capability refresh: operation_id and node_id are required, reason is 1-{REASON_CHARS} characters, wait_ms at most {MAX_WAIT_MS}"
         )));
     }
-    let digest = aq_profiles::digest(&json!({"kind":"worker.capabilities.refresh","request":request}))
-        .map_err(|_| AppError::BadRequest("invalid capability refresh".into()))?;
+    let digest =
+        aq_profiles::digest(&json!({"kind":"worker.capabilities.refresh","request":request}))
+            .map_err(|_| AppError::BadRequest("invalid capability refresh".into()))?;
     if let Some(replay) = replay(&state, request.operation_id, &digest).await? {
         return Ok(replay);
     }
