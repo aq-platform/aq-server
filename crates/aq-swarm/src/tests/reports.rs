@@ -80,6 +80,7 @@ fn slot_availability_is_optional_validated_and_round_trips() {
     let mut r: MachineReport = serde_json::from_str(LINUX).unwrap();
     assert!(r.slot_availability.is_none());
     let report = SlotAvailabilityReport {
+        recovery_incidents: Vec::new(),
         node_id: Uuid::from_u128(1),
         boot_id: Uuid::from_u128(2),
         observed_at_ms: r.observed_at_ms,
@@ -101,6 +102,7 @@ fn slot_availability_is_optional_validated_and_round_trips() {
             ..report.clone()
         },
         SlotAvailabilityReport {
+            recovery_incidents: Vec::new(),
             node_id: Uuid::nil(),
             ..report.clone()
         },

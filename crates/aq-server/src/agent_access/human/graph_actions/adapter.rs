@@ -191,6 +191,17 @@ impl<P: GraphPayload> ActionKind for GraphAction<P> {
             // an earlier commit. Only its original receipt settles the effect.
             _ => Outcome::unknown(),
         };
+        if outcome.disposition == Disposition::Confirmed
+            && let Some(finding) = intent.finding
+        {
+            super::super::super::dependency_findings::resolved(
+                &state.store.pool,
+                finding,
+                operation.operation_id,
+            )
+            .await
+            .map_err(ApiError::from)?;
+        }
         let outcome = if P::CREATES_WORKSPACE {
             journal::settle_workspace(state, intent.project, operation.operation_id, outcome)
                 .await

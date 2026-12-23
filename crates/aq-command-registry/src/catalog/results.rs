@@ -3,9 +3,13 @@ use super::*;
 
 pub(super) const COMMANDS: &[CommandSpec] = &[
     agent(mutation("result.present", op::TASK_READ, TargetRule::AttemptTask,
-        "Hand in an executive headline, summary, HTTPS demo URL and requirement-labelled PNG/MP4 files for this attempt"),
+        "Hand in a result presentation or structured dependency findings for this attempt"),
         Route::post("/v1/agent/results/present", Body::Versioned,
-        Params::Inline(r#"{"type":"object","additionalProperties":false,"required":["headline","summary"],"properties":{"attempt_id":{"type":"string","format":"uuid"},"headline":{"type":"string"},"summary":{"type":"string"},"demo_url":{"type":["string","null"]},"files":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["requirement_id","filename","data_base64"],"properties":{"requirement_id":{"type":"string"},"filename":{"type":"string"},"data_base64":{"type":"string"}}}}}}"#))),
+        Params::Inline(r#"{"type":"object","additionalProperties":false,"required":["headline","summary"],"properties":{"attempt_id":{"type":"string","format":"uuid"},"headline":{"type":"string"},"summary":{"type":"string"},"demo_url":{"type":["string","null"]},"files":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["requirement_id","filename","data_base64"],"properties":{"requirement_id":{"type":"string"},"filename":{"type":"string"},"data_base64":{"type":"string"}}}},"dependency_findings":{"type":"array","items":{"$ref":"protocol/agent-results/v1/dependency-finding.schema.json"}}}}"#))),
+    agent(mutation("task.dependency.report", op::TASK_READ, TargetRule::AttemptTask,
+        "Report what your task consumes from a blocker or a way to start from main"),
+        Route::post("/v1/agent/tasks/dependencies/report", Body::Versioned,
+        Params::Inline(r#"{"type":"object","additionalProperties":false,"required":["findings"],"properties":{"findings":{"type":"array","minItems":1,"items":{"$ref":"protocol/agent-results/v1/dependency-finding.schema.json"}}}}"#))),
     owner_write(
         "result.integration.check",
         "result.integration.check",

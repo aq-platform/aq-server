@@ -627,6 +627,7 @@ fn machine_report(
     report.observed_at_ms = now;
     report.sandbox_admission = None;
     report.slot_availability = Some(aq_dashboard_contract::SlotAvailabilityReport {
+        recovery_incidents: Vec::new(),
         node_id: node,
         boot_id: boot,
         observed_at_ms: now,

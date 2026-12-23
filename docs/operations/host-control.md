@@ -576,3 +576,73 @@ owner-enabled shell service and its kill switch.
 `docs/operations/automated-deploy.md` describes the aq timer that
 deploys `:main` images; use `aq-host-control` instead of, not alongside, such a
 timer, or the two will fight over which build runs.
+
+## Published image deployment and worker rollouts
+
+For a Compose installation, configure the host daemon's `image_deploy` command
+as shown in [the host configuration](../../deploy/host-control.example.toml).
+It runs the installed `deploy.py apply --host-request` when `server.deploy`
+receives a commit on main. The script selects `sha-<commit>` in the configured
+server image repository, checks the source revision label, and pins the pulled
+digest before changing the stack. It records and verifies a database backup,
+checks the running release and its worker listener, and restores the preceding
+server image and database state on failed verification. The AQ operation stays
+open until the host reports an outcome. A separate `server.restart` request is
+refused while a deployment is open. After an interruption, the restart path
+takes the same host lock and refuses to restart while the deployment journal
+still records an unfinished switch. A new `server.deploy` request reconciles
+that journal before it can start another deployment.
+
+Install `worker-rollout.py` and the existing `ms1-worker-deploy.py` on the host.
+Set the host daemon's `worker_update` command and the server's
+`host_control.worker_rollout_enabled = true`. Both deployment commands use
+the owner-controlled `server_deploy_enabled` Setting. Disable the automatic
+server and worker image timers on this installation so they cannot advance
+a release before the AQ rollout verifies it.
+
+The owner or global supervisor starts the worker rollout with
+`worker.rollout.start` and supplies the full published worker revision,
+`canary_node_id`, `operation_id` and a reason. Reuse the operation ID on a
+retry. The node must be on a registered machine accepting work and equipped
+with a hosted update receiver. The playbook takes a fleet snapshot of
+registered, non-stopped machines and requires an update receiver on each
+machine still running an older revision. A worker
+release must have a published image for both the target and the currently
+installed revision. The host extracts the worker binary from the image and
+checks its reported version before staging the receiver installer.
+
+The playbook runs the canary first. The canary receives runnable work through
+its usual scheduling route during verification. AQ checks the canary
+node's registered revision, a fresh authenticated start receipt for an
+attempt offered on that revision, and that attempt's recorded successful result.
+`worker.rollout.show` takes the same operation ID and returns the canary proof
+with the result and attempt IDs and timestamps. The playbook then updates the
+remaining machines one at a time. Each host step and the proof window use
+`server_control_timeout_ms`; failed or missing verification triggers a
+compensating receiver update to each affected machine's own prior revision.
+An idle canary with no new result before the deadline also rolls back.
+Inspect `worker.rollout.show` for the outcome of every update and rollback.
+
+### Recovery repair tasks
+
+Set `supervisor.repair_project` to the AQ project that should own recovery
+repairs. Set `supervisor.repair_workspace_projects` to the AQ sibling projects
+the repair agent needs to write. Each source workspace must have a
+preauthorized write policy for the repair project. AQ reserves one repair
+task per signature and attaches later observations to it. The failure count,
+lookback, and no-progress threshold come from `repair_failure_count`,
+`repair_failure_window_ms`, and `repair_no_progress_ms` in supervisor Settings.
+
+After the fixed revision rolls out, `worker.slot.recover` queues a retained
+reconciliation archive on its original node and slot. Pass the node ID, slot,
+and archive ID from the repair evidence. The worker picks up the archive when
+the slot is idle.
+
+### Sealed playbooks
+
+A sealed playbook can run `server.deploy`, `worker.rollout.start`,
+`worker.slot.release`, `worker.slot.recover` and `owner.escalate` (host catalog
+2.15.0) and react to `aq.recovery.failure_signature` and
+`aq.recovery.no_progress`. Each command needs its own owner Setting
+(`playbook_*_enabled`, off by default) besides the checks above; see
+[self-healing host commands](self-healing-host-commands.md).

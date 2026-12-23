@@ -45,6 +45,8 @@ pub enum Edit {
         expected_version: String,
         blocker_project_id: Uuid,
         blocker_id: Uuid,
+        #[serde(default)]
+        why: Option<String>,
     },
     Remove {
         operation_id: Uuid,
@@ -135,6 +137,25 @@ fn version(text: &str) -> Option<i64> {
 }
 
 impl Edit {
+    pub fn why(&self) -> Option<&str> {
+        match self {
+            Self::Add { why, .. } => Some(crate::dependency::stated(why.as_deref())),
+            Self::Remove { .. } => None,
+        }
+    }
+
+    pub async fn retain_why(conn: &mut PgConnection, edge: Uuid, why: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO cross_project_dependency_reasons(edge_id,why)
+             VALUES($1,$2) ON CONFLICT DO NOTHING",
+        )
+        .bind(edge)
+        .bind(why)
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
     pub async fn body(
         &self,
         conn: &mut PgConnection,
@@ -162,8 +183,13 @@ impl Edit {
                 expected_version,
                 blocker_project_id,
                 blocker_id,
+                why,
             } => {
-                if blocker_project_id == &project || blocker_id.is_nil() || *blocker_id == task {
+                if blocker_project_id == &project
+                    || blocker_id.is_nil()
+                    || *blocker_id == task
+                    || !crate::dependency::valid(why.as_deref())
+                {
                     return Err(Error::Invalid);
                 }
                 let other = bindings(conn, &[*blocker_project_id])
@@ -287,6 +313,15 @@ impl Page {
             .filter_map(|e| e.other.as_ref().map(|o| o.project_id))
             .collect();
         let grants = bindings(conn, &ids).await?;
+        let edge_ids: Vec<_> = self.items.iter().map(|edge| edge.edge_id).collect();
+        let reasons: HashMap<Uuid, String> = sqlx::query_as(
+            "SELECT edge_id,why FROM cross_project_dependency_reasons WHERE edge_id=ANY($1)",
+        )
+        .bind(edge_ids)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .collect();
         let mut items = Vec::with_capacity(self.items.len());
         for edge in self.items {
             if !matches!(edge.direction.as_str(), "incoming" | "outgoing") || edge.edge_id.is_nil()
@@ -300,7 +335,11 @@ impl Page {
                         "project_id":o.project_id,"project_name":b.name,"enabled":b.enabled})
                 })
             });
-            let mut item = json!({"edge_id":edge.edge_id,"direction":edge.direction,"satisfied":edge.satisfied,"other":other});
+            let why = reasons
+                .get(&edge.edge_id)
+                .map_or(crate::dependency::UNSPECIFIED, String::as_str);
+            let mut item = json!({"edge_id":edge.edge_id,"direction":edge.direction,
+                "satisfied":edge.satisfied,"other":other,"why":why});
             if task.is_none() {
                 item["task_id"] = json!(edge.task_id.ok_or(Error::Unavailable)?);
             }

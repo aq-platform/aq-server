@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "source_repository": "aq-server",
+  "source_revision": "task 3924b7cf-a046-4bb9-9594-4cc8def543a7",
+  "publication_profile": "AQ host catalog 2.15.0 data bundle, authored in aq-server for the self-healing playbooks (task 3924b7cf) on top of the vendored 2.14.0; upstream aq-playbooks contracts/aq-host-2.15.0 is to be published from these bytes. Catalog 2.14.0 with server.deploy, worker.rollout.start, worker.slot.release, worker.slot.recover and owner.escalate (synchronous, 1.0.0) and the events aq.recovery.failure_signature and aq.recovery.no_progress.",
+  "catalog_version": "2.15.0",
+  "catalog_fingerprint": "sha256:699073c1bcf2ba3b7f5629cf8f963c6b34c748b8746608446474c37f12371d58",
+  "vendor_root": "vendor/aq-host-catalog-2.15.0",
+  "files": [
+    {
+      "path": "README.md",
+      "mode": "100644",
+      "bytes": 2519,
+      "sha256": "f001803b6ca65b52744f5022a0a49906a8cf541178caf3c385d266a30e4fcd54"
+    },
+    {
+      "path": "fixtures.json",
+      "mode": "100644",
+      "bytes": 9959,
+      "sha256": "d41d960c2b651885f775d5bf6bcd3265e2811ed91b98a326f4bc2016aa272d03"
+    },
+    {
+      "path": "manifest.json",
+      "mode": "100644",
+      "bytes": 1132,
+      "sha256": "54a74afd11f090831df2548cda5f1efd5581dffdeae333fb48aa2c73869b4e14"
+    },
+    {
+      "path": "notes.json",
+      "mode": "100644",
+      "bytes": 59385,
+      "sha256": "b884dffdf10785c034889592fd633144d644a89164f7fbd7ca21a304dd9d05f0"
+    },
+    {
+      "path": "registry.json",
+      "mode": "100644",
+      "bytes": 341814,
+      "sha256": "2878dda4e706bc37a0df71beaeac2398fe52696ee1c6b95b960765676aa956da"
+    }
+  ]
+}

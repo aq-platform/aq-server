@@ -370,6 +370,21 @@ async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
         "server_deploy_enabled": 0, "host_exec_enabled": 0, "server_control_cooldown_ms": 300000,
         "server_control_health_timeout_ms": 120000, "server_control_timeout_ms": 1800000,
         "github_profile": null, "github_projects_enabled": false});
+    // The self-healing repair limits and the playbook switches (one literal
+    // would pass json!'s recursion limit).
+    let more = json!({
+        "digest_dependency_wait_ms": 1800000, "repair_failure_count": 2,
+        "repair_failure_window_ms": 1800000, "repair_no_progress_ms": 1800000,
+        "repair_tasks_per_tick": 8, "repair_evidence_rows": 12, "repair_project": null,
+        "repair_workspace_projects": [],
+        "playbook_server_deploy_enabled": 0, "playbook_worker_rollout_enabled": 0,
+        "playbook_slot_release_enabled": 0, "playbook_slot_recover_enabled": 0,
+        "playbook_owner_escalate_enabled": 0});
+    let mut defaults = defaults;
+    defaults
+        .as_object_mut()
+        .unwrap()
+        .extend(more.as_object().unwrap().clone());
     let (status, body) = f.owner().get(PATH).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body, json!({"limits": defaults, "revision": "0"}));

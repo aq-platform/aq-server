@@ -239,12 +239,23 @@ pub struct Sources {
     /// Counts are observations, including repeated polls, not ready tasks.
     /// The final field lists distinct observed task IDs (poll-level reasons have none).
     pub waiting: Vec<(String, i64, Vec<Uuid>)>,
+    pub dependency_waits: Vec<DependencyWait>,
     /// Last truncated Context refusals: project, task, observed time.
     pub context_truncated: Vec<(Uuid, Uuid, i64)>,
     pub completions: Vec<Completions>,
     pub supervisors: Vec<SupervisorState>,
     pub retries: Vec<SupervisorRetries>,
     pub credentials: Vec<CredentialNeedsReload>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DependencyWait {
+    pub project: Uuid,
+    pub task: Uuid,
+    pub blocker: Uuid,
+    pub edge: Uuid,
+    pub why: String,
+    pub since_ms: i64,
 }
 
 /// The signals of design §7.2, in the order a digest lists them.
@@ -264,6 +275,7 @@ pub enum Signal {
     MergeQueue,
     WorkerAvailability,
     IdleSlots,
+    DependencyWait,
     ThroughputDrop,
     RepeatedOverride,
     Project,
@@ -285,6 +297,7 @@ impl Signal {
             Self::MergeQueue => "Merge queue and CI",
             Self::WorkerAvailability => "Worker slot availability",
             Self::IdleSlots => "Idle fleet slots and Graph-ready candidates",
+            Self::DependencyWait => "Dependency waits to review while slots are idle",
             Self::ThroughputDrop => "Throughput dropping",
             Self::RepeatedOverride => "Repeated supervisor overrides",
             Self::Project => "Project digests",
@@ -317,6 +330,8 @@ impl Signal {
             Self::MergeQueue => "results waiting to merge",
             Self::WorkerAvailability => "worker slot availability",
             Self::IdleSlots => "idle fleet slots and Graph-ready candidates",
+            Self::DependencyWait if one => "dependency wait to review",
+            Self::DependencyWait => "dependency waits to review",
             Self::ThroughputDrop => "throughput drop",
             Self::RepeatedOverride if one => "repeated override",
             Self::RepeatedOverride => "repeated overrides",
@@ -434,6 +449,23 @@ fn project_findings(
     mine: &impl Fn(Uuid) -> bool,
 ) {
     default_branch_findings(out, &sources.default_branch_checks, mine);
+    for wait in sources
+        .dependency_waits
+        .iter()
+        .filter(|wait| mine(wait.project))
+    {
+        out.push(finding(
+            Signal::DependencyWait,
+            clean(&wait.why),
+            Some(wait.project),
+            wait.edge.to_string(),
+            (1, wait.since_ms),
+            format!(
+                "Task {} waits on {} (edge {}). Why: {}. Check whether the named artifact is already on main or the edge is ordering only, then record the review with the dependency action.",
+                wait.task, wait.blocker, wait.edge, clean(&wait.why)
+            ),
+        ));
+    }
     #[cfg(feature = "project_environments")]
     for observation in sources.environments.iter().filter(|r| mine(r.project)) {
         let fleet = sources

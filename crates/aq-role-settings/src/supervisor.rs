@@ -30,10 +30,15 @@ macro_rules! limits {
             pub github_profile: Option<String>,
             /// Permit project supervisors as well as the global supervisor.
             pub github_projects_enabled: bool,
+            /// Home project for automatically filed AQ product repairs.
+            pub repair_project: Option<uuid::Uuid>,
+            /// AQ sibling projects that each repair needs to be able to write.
+            pub repair_workspace_projects: Vec<uuid::Uuid>,
         }
         impl Default for SupervisorLimits {
             fn default() -> Self {
-                Self { $($name: $default,)* github_profile: None, github_projects_enabled: false }
+                Self { $($name: $default,)* github_profile: None, github_projects_enabled: false,
+                    repair_project: None, repair_workspace_projects: Vec::new() }
             }
         }
         impl SupervisorLimits {
@@ -42,6 +47,13 @@ macro_rules! limits {
                 if let Some(name) = &self.github_profile
                     && (name.is_empty() || name.len() > 64 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))) {
                     return Err("github_profile must be a profile name (letters, digits, underscore or dash; 1–64 bytes)".into());
+                }
+                let siblings: std::collections::BTreeSet<_> = self.repair_workspace_projects.iter().collect();
+                if self.repair_project.is_some_and(|id| id.is_nil())
+                    || siblings.len() != self.repair_workspace_projects.len()
+                    || siblings.len() > 16
+                    || siblings.iter().any(|id| id.is_nil() || Some(**id) == self.repair_project) {
+                    return Err("repair projects must be distinct project IDs".into());
                 }
                 let fields: &[(&str, u64, u64, u64)] =
                     &[$((stringify!($name), self.$name, $least, $most),)*];
@@ -65,8 +77,20 @@ limits! {
     event_wake_interval_ms: 600_000, 0, WEEK_MS;
     /// How long a project may show no progress before the digest says so.
     digest_no_progress_ms: 1_800_000, SECOND_MS, WEEK_MS;
+    /// How long a dependency may keep active work waiting while slots are idle.
+    digest_dependency_wait_ms: 1_800_000, SECOND_MS, WEEK_MS;
     /// How many repeated failures of one kind the digest reports.
     digest_repeat_failures: 5, 1, 1000;
+    /// Distinct recovery episodes with one signature before AQ files a repair.
+    repair_failure_count: 2, 1, 1000;
+    /// The lookback for grouping recovery failures.
+    repair_failure_window_ms: 1_800_000, SECOND_MS, WEEK_MS;
+    /// A continuous recovery hold or task hold escalates after this long.
+    repair_no_progress_ms: 1_800_000, SECOND_MS, WEEK_MS;
+    /// Maximum number of new repair tasks prepared per supervisor tick.
+    repair_tasks_per_tick: 8, 1, 1000;
+    /// Number of recovery observations included in a repair task view.
+    repair_evidence_rows: 12, 1, 12;
     /// How long an operation may run before the digest reports it.
     digest_operation_running_ms: 900_000, SECOND_MS, WEEK_MS;
     /// The window over which the digest compares throughput.
@@ -114,6 +138,20 @@ limits! {
     server_deploy_enabled: 0, 0, 1;
     /// 1 lets the global supervisor run `host.exec`. Turning it off cancels active calls.
     host_exec_enabled: 0, 0, 1;
+    /// 1 lets a sealed playbook run `server.deploy` (host catalog 2.15.0);
+    /// `server_deploy_enabled` must be on too. Off (0) by default.
+    playbook_server_deploy_enabled: 0, 0, 1;
+    /// 1 lets a sealed playbook run `worker.rollout.start`;
+    /// `server_deploy_enabled` must be on too. Off (0) by default.
+    playbook_worker_rollout_enabled: 0, 0, 1;
+    /// 1 lets a sealed playbook run `worker.slot.release`, which archives a
+    /// held slot's state and frees the slot. Off (0) by default.
+    playbook_slot_release_enabled: 0, 0, 1;
+    /// 1 lets a sealed playbook run `worker.slot.recover` from a
+    /// reconciliation archive. Off (0) by default.
+    playbook_slot_recover_enabled: 0, 0, 1;
+    /// 1 lets a sealed playbook run `owner.escalate`. Off (0) by default.
+    playbook_owner_escalate_enabled: 0, 0, 1;
     /// The least time from one `server.restart` or `server.deploy` request to
     /// the next, whatever the first one's outcome; 0 is no cool-down.
     server_control_cooldown_ms: 300_000, 0, DAY_MS;
@@ -276,14 +314,19 @@ mod tests {
                 d.server_restart_enabled,
                 d.server_deploy_enabled,
                 d.host_exec_enabled,
+                d.playbook_server_deploy_enabled,
+                d.playbook_worker_rollout_enabled,
+                d.playbook_slot_release_enabled,
+                d.playbook_slot_recover_enabled,
+                d.playbook_owner_escalate_enabled,
                 d.server_control_cooldown_ms,
                 d.server_control_health_timeout_ms,
                 d.server_control_timeout_ms,
             ],
             [
                 600_000, 600_000, 1_800_000, 5, 900_000, 21_600_000, 50, 3_600_000, 3, 30, 2, 3,
-                150_000, 3_600_000, 120_000, 65_536, 50, 100, 16_384, 200, 200, 5000, 0, 0, 0,
-                300_000, 120_000, 1_800_000
+                150_000, 3_600_000, 120_000, 65_536, 50, 100, 16_384, 200, 200, 5000, 0, 0, 0, 0,
+                0, 0, 0, 0, 300_000, 120_000, 1_800_000
             ]
         );
         assert_eq!(d.document_max_bytes, 16_384);
@@ -302,6 +345,11 @@ mod tests {
             "server_restart_enabled",
             "server_deploy_enabled",
             "host_exec_enabled",
+            "playbook_server_deploy_enabled",
+            "playbook_worker_rollout_enabled",
+            "playbook_slot_release_enabled",
+            "playbook_slot_recover_enabled",
+            "playbook_owner_escalate_enabled",
             "server_control_cooldown_ms",
         ];
         let whole = serde_json::to_value(SupervisorLimits::default()).unwrap();
@@ -309,7 +357,8 @@ mod tests {
             .as_object()
             .unwrap()
             .keys()
-            .filter(|f| !f.starts_with("github_"))
+            // The numeric limits; github_* and repair_project(s) are not numbers.
+            .filter(|f| whole[f.as_str()].is_u64())
         {
             let mut zero = whole.clone();
             zero[field] = 0.into();
