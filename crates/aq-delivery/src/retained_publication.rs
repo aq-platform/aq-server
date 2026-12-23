@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
+pub mod re_lease;
 pub(crate) mod resume;
 pub use resume::pre_dispatch_intent;
 pub mod stale;
@@ -953,7 +954,8 @@ async fn publication_proof(
     Ok(proof)
 }
 /// Whether AQ already holds proof that the exact result commit is published: a
-/// recovered receipt, a recorded outside merge or the host's own completed publication.
+/// recovered receipt, a recorded outside merge, a fast-forward re-lease receipt
+/// ([`re_lease`]) or the host's own completed publication.
 pub async fn exact_published(
     db: &mut PgConnection,
     report: Uuid,
@@ -964,6 +966,7 @@ pub async fn exact_published(
            AND evidence#>>'{observation,state}'='published' AND evidence#>>'{identity,head}'=$2)
          OR EXISTS(SELECT 1 FROM delivery_external_merges WHERE report_id=$1
            AND receipt#>>'{identity,head}'=$2)
+         OR EXISTS(SELECT 1 FROM retained_publication_lease_receipts WHERE report_id=$1 AND head=$2)
          OR EXISTS(SELECT 1 FROM playbook_host_operations WHERE command_name='branch.publish'
            AND status='published' AND request#>>'{result_ready,result_id}'=$1::text AND output->>'head'=$2)",
     )

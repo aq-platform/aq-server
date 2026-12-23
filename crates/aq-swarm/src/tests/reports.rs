@@ -87,6 +87,7 @@ fn slot_availability_is_optional_validated_and_round_trips() {
             slot: 7,
             code: "local_recovery".into(),
             since_ms: r.observed_at_ms - 100,
+            identity: None,
         }],
     };
     r.slot_availability = Some(report.clone());
@@ -134,4 +135,69 @@ fn slot_availability_is_optional_validated_and_round_trips() {
         ..report
     });
     assert_eq!(r.validate(), Ok(()));
+}
+
+#[test]
+fn held_slot_identity_round_trips_known_unknown_and_legacy() {
+    let mut machine: serde_json::Value = serde_json::from_str(LINUX).unwrap();
+    let observed = machine["observed_at_ms"].as_u64().unwrap();
+    machine["slot_availability"] = serde_json::json!({
+        "node_id":Uuid::from_u128(1), "boot_id":Uuid::from_u128(2),
+        "observed_at_ms": observed, "unavailable": [
+            {"slot":1,"code":"local_recovery","since_ms":observed,
+             "identity":{"status":"known","attempt_id":Uuid::from_u128(3),
+                         "assignment_generation":4,"boot_id":Uuid::from_u128(5)}},
+            {"slot":2,"code":"local_recovery","since_ms":observed,
+             "identity":{"status":"unknown","missing_evidence":"journal_missing"}},
+            {"slot":4,"code":"local_recovery","since_ms":observed}
+        ]
+    });
+    let decoded: MachineReport = serde_json::from_value(machine.clone()).unwrap();
+    assert_eq!(decoded.validate(), Ok(()));
+    assert_eq!(serde_json::to_value(decoded).unwrap(), machine);
+    for (field, invalid) in [
+        ("attempt_id", serde_json::json!(Uuid::nil())),
+        ("boot_id", serde_json::json!(Uuid::nil())),
+        ("assignment_generation", serde_json::json!(0)),
+    ] {
+        let mut bad = machine.clone();
+        bad["slot_availability"]["unavailable"][0]["identity"][field] = invalid;
+        let report: MachineReport = serde_json::from_value(bad).unwrap();
+        assert_eq!(report.validate(), Err("slot_availability"));
+    }
+    for identity in [
+        serde_json::json!({"status":"known","attempt_id":Uuid::from_u128(3)}),
+        serde_json::json!({"status":"unknown","missing_evidence":"journal_missing","attempt_id":Uuid::from_u128(3)}),
+        serde_json::json!({"status":"future"}),
+        serde_json::json!({"status":"unknown","missing_evidence":"private local detail"}),
+    ] {
+        let mut bad = machine.clone();
+        bad["slot_availability"]["unavailable"][0]["identity"] = identity;
+        assert!(serde_json::from_value::<MachineReport>(bad).is_err());
+    }
+}
+
+#[test]
+fn held_slot_unknown_codes_match_the_worker_contract() {
+    let contract = include_str!("../../../../docs/operations/held-slot-identity.md");
+    let list = contract
+        .split("`missing_evidence` is a fixed, nonempty code: ")
+        .nth(1)
+        .unwrap()
+        .split('.')
+        .next()
+        .unwrap();
+    let codes: Vec<_> = list
+        .replace(", or ", ", ")
+        .split(", ")
+        .map(|code| code.split_whitespace().next().unwrap().to_owned())
+        .collect();
+    assert_eq!(codes.len(), 16);
+    for code in codes {
+        let raw = serde_json::json!({"status":"unknown","missing_evidence":code});
+        let identity: aq_dashboard_contract::HeldSlotIdentity =
+            serde_json::from_value(raw.clone()).unwrap();
+        assert!(identity.validate());
+        assert_eq!(serde_json::to_value(identity).unwrap(), raw);
+    }
 }

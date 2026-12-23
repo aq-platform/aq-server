@@ -294,6 +294,11 @@ class DriverTest(unittest.TestCase):
         self.assertIn("worker-one_store_bytes", handoff["measurements"])
         self.assertIn("checkpoint_ms", handoff["measurements"])
         self.assertEqual([t["outcome"] for t in handoff["teardown"]], ["done", "done"])
+        wrong = next(case for case in record["cases"] if case["id"] == "wrong-grant")
+        self.assertEqual([t["name"] for t in wrong["teardown"]],
+                         ["hand off the held attempt", "retire the held task", "stop worker-one"])
+        held = next(task for task in backend.tasks.values() if task["title"] == "wrong grant")
+        self.assertEqual(backend.handoffs[held["attempts"][0]]["reason"], "owner_stop")
         revoked = next(case for case in record["cases"] if case["id"] == "revoked-grant")
         # The revoked node's sandbox is removed after its service stops, never before.
         self.assertEqual([t["name"] for t in revoked["teardown"]],
