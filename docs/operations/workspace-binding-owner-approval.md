@@ -1,0 +1,70 @@
+# Task-scoped workspace binding reapproval
+
+A supervisor uses `question.ask` with its usual `project_id`, `task_id`,
+`operation_id`, `question`, `choices` and `recommended_choice`. Add
+`workspace_approval` to bind one choice before AQ presents it:
+
+```json
+{
+  "option_id": "c1",
+  "scope": {
+    "home_project_id": "<home project UUID>",
+    "task_id": "<task UUID>",
+    "workspace_id": "<home workspace UUID>",
+    "target_project_id": "<target project UUID>",
+    "target_project_revision": 2,
+    "access": "read"
+  }
+}
+```
+
+`c1` means the first displayed choice (`c2` the second, through `c10`). AQ
+validates the task, workspace, sharing policy, current target revision and
+read access, then stores the scope in that option. The exact scope is also
+included in the question text shown to the owner, including Discord. Changing
+or removing scope under the same operation ID is refused. Use a new operation
+ID for a new scope. The scope is visible in `question.show`/`question.list`
+options; an offered scope alone is never evidence of approval.
+
+The real owner answers the normal pending decision with `question.answer`
+using `option_id: "c1"` and its expected revision (normally `"1"`), or the
+corresponding AQ/Discord button. AQ retains the display label, selected option,
+answering owner and answered decision revision (normally `2`). A global
+supervisor or owner calls `workspace.binding.reapprove` naming that decision,
+its **answered** revision and the exact home project, task, workspace, target
+project and `access: "read"`. AQ verifies the stored selected scope and current
+target revision. The returned approval and command audit identify the actual
+decision, revision, owner and scope. An identical retry returns the same source
+view and approval without another reapproval audit. A later target revision
+requires a fresh question. Repository or binding-generation changes remain
+refused; reapproval changes only the retained project revision.
+
+Choosing a denial option, free-text assent, an unanswered decision, a stale
+revision or another task's decision cannot authorize this operation. Explicit
+exact approval JSON remains supported for existing callers; a selected
+choice's display label is never parsed as authorization JSON.
+
+## Historical Provider records decision
+
+The supplied report describes decision
+`6c592f43-4e66-5ddc-adc5-d9f94684c078`, answered at revision `2` with option
+`c1`, whose decision row has `task_id = null` and only a display-string answer.
+The intended task was Dashboard Provider records
+`964fcef5-c992-4cbd-b93e-84f558716ee5`, with read-only AQ Server current main.
+These identifiers and that prose do not prove all authorization dimensions.
+
+No authoritative immutable records proving that decision revision's exact
+home project, task, workspace, target project, target binding revision and
+access were supplied in this checkout. Repository references to the Dashboard
+task concern its API contract, not the owner's authorization. The existing
+row therefore cannot support reapproval with the evidence available here.
+There is no automatic backfill, inference from labels or task-null bypass.
+No production records were read and no live mutation or owner answer was made.
+
+The remaining action is for the supervisor to read the current retained
+binding scope, ask a **new task-scoped** `question.ask` for the Dashboard task
+with `workspace_approval` attached to the read-only option and the current AQ
+Server binding revision, have the actual owner select that option through the
+normal workflow, then call `workspace.binding.reapprove` with the new decision
+ID and answered revision. Preserve the old decision unchanged. This code change
+does not itself approve or unblock the production task.

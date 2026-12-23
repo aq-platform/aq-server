@@ -443,6 +443,15 @@ fn receipt(row: &sqlx::postgres::PgRow) -> Value {
     });
     if let Some(selected) = row.get::<Option<String>, _>("selected_option_id") {
         receipt["selected_option_id"] = json!(selected);
+        if asked_by(row).is_some()
+            && let Some(scope) = shape(row)
+                .options
+                .as_deref()
+                .and_then(|options| options.iter().find(|o| o.option_id == selected))
+                .and_then(|o| o.workspace_approval.as_ref())
+        {
+            receipt["workspace_approval"] = json!(scope);
+        }
     }
     receipt
 }

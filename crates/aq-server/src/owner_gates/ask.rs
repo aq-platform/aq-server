@@ -65,12 +65,21 @@ pub(super) async fn create(
     request: &OwnerEscalation,
     asker: Asker,
 ) -> crate::notifications::Result<()> {
+    create_scoped(state, request, asker, None).await
+}
+
+async fn create_scoped(
+    state: &AppState,
+    request: &OwnerEscalation,
+    asker: Asker,
+    approval: Option<&ScopedChoice>,
+) -> crate::notifications::Result<()> {
     if let Asker::Project(project) = asker
         && project != request.project_id
     {
         return Err(Error::Forbidden);
     }
-    let options: Vec<ChoiceOption> = request
+    let mut options: Vec<ChoiceOption> = request
         .choices
         .iter()
         .enumerate()
@@ -78,8 +87,24 @@ pub(super) async fn create(
             option_id: format!("c{}", i + 1),
             label: label.clone(),
             checkpoint_action: None,
+            workspace_approval: None,
         })
         .collect();
+    if let Some(approval) = approval {
+        if request.task_id != Some(approval.scope.task_id)
+            || request.project_id != approval.scope.home_project_id
+        {
+            return Err(Error::Invalid);
+        }
+        crate::project_bindings::workspace::validate_owner_approval(state, &approval.scope)
+            .await
+            .map_err(|_| Error::Invalid)?;
+        options
+            .iter_mut()
+            .find(|o| o.option_id == approval.option_id)
+            .ok_or(Error::Invalid)?
+            .workspace_approval = Some(approval.scope.clone());
+    }
     let recommended = request
         .choices
         .iter()
@@ -98,6 +123,10 @@ pub(super) async fn create(
     .fetch_optional(pool)
     .await?
     .ok_or(Error::NotFound)?;
+    if approval.is_some_and(|a| a.scope.workspace_id != workspace) {
+        return Err(Error::Invalid);
+    }
+    let options = serde_json::to_value(&options)?;
     let now = (state.clock)().timestamp_millis();
     let expires = now.saturating_add(aq_wait_engine::MAX_AGE_MS as i64);
     let revision = i64::try_from(request.revision).map_err(|_| Error::Invalid)?;
@@ -123,12 +152,20 @@ pub(super) async fn create(
     .bind(revision)
     .bind(expires)
     .bind(now)
-    .bind(serde_json::to_value(&options)?)
+    .bind(&options)
     .bind(asker.as_str())
     .bind(recommended)
     .bind(&request.rationale)
     .execute(pool)
     .await?;
+    // An operation identity cannot be reused to replace or remove its scope,
+    // including after the owner has answered it.
+    let existing: (Uuid, Option<Uuid>, Uuid, Value) = sqlx::query_as(
+        "SELECT project_id,task_id,workspace_id,options FROM question_decisions WHERE decision_id=$1",
+    ).bind(request.decision_id).fetch_one(pool).await?;
+    if existing != (request.project_id, request.task_id, workspace, options) {
+        return Err(Error::Conflict);
+    }
     Ok(())
 }
 
@@ -143,6 +180,13 @@ pub(crate) fn too_few_choices() -> Response {
         })),
     )
         .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScopedChoice {
+    option_id: String,
+    scope: aq_wait_engine::question::WorkspaceApproval,
 }
 
 /// `question.ask` for a supervisor, on the owner route
@@ -161,6 +205,8 @@ pub(crate) struct Ask {
     recommended_choice: String,
     #[serde(default)]
     rationale: Option<String>,
+    #[serde(default)]
+    workspace_approval: Option<ScopedChoice>,
 }
 
 /// Asks the owner for the acting supervisor. A project supervisor reaches
@@ -183,7 +229,7 @@ pub(crate) async fn ask(
     if ask.operation_id.is_nil() || !supported(state) {
         return Err(Error::Invalid.into_response());
     }
-    let request = OwnerEscalation {
+    let mut request = OwnerEscalation {
         project_id: project,
         task_id: ask.task_id,
         task_title: ask.task_title,
@@ -198,6 +244,35 @@ pub(crate) async fn ask(
         rationale: ask.rationale,
         resolved: false,
     };
+    if let Some(approval) = &ask.workspace_approval {
+        // The exact machine scope is visible in every owner presentation, not
+        // inferred from a label or reconstructed from later prose.
+        request.decision.push_str(&format!(
+            "\nChoice {} authorizes workspace.binding.reapprove: {}",
+            approval.option_id,
+            serde_json::to_string(&approval.scope).map_err(|_| Error::Invalid.into_response())?
+        ));
+    }
+    let request = request
+        .normalized(crate::platform_diagnostics::scrub)
+        .map_err(|error| Error::from(error).into_response())?;
+    if ask.workspace_approval.is_some() {
+        create_scoped(state, &request, asker, ask.workspace_approval.as_ref())
+            .await
+            .map_err(IntoResponse::into_response)?;
+    } else {
+        let scoped: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM question_decisions q, jsonb_array_elements(q.options) o
+             WHERE q.decision_id=$1 AND o ? 'workspace_approval')",
+        )
+        .bind(request.decision_id)
+        .fetch_one(&state.store.pool)
+        .await
+        .map_err(|_| Error::Invalid.into_response())?;
+        if scoped {
+            return Err(Error::Conflict.into_response());
+        }
+    }
     let mut answer = super::escalation::escalate_as(state, policy, request, asker)
         .await
         .map_err(IntoResponse::into_response)?;
