@@ -11307,6 +11307,105 @@
       "cli": [
         "result",
         "publication",
+        "re-lease"
+      ],
+      "grant": "result.publication.re_lease",
+      "kind": "mutation",
+      "name": "result.publication.re_lease",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:131af1d887d3776faa0779a40a233b6451c2fc0dbde676b5d459ed1dcda7f996",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "report_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "repository_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "revision": {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "report_id",
+              "revision",
+              "repository_id",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication/re-lease"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:131af1d887d3776faa0779a40a233b6451c2fc0dbde676b5d459ed1dcda7f996",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "report_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "repository_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "revision": {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "report_id",
+              "revision",
+              "repository_id",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication/re-lease"
+          }
+        }
+      },
+      "summary": "Owner, global supervisor or project supervisor: for an exact retained result held on publish_conflict, read the forge task branch head, verify in central aq-git that the retained head descends from it, record that head as the new lease and publish the exact commit as a fast-forward of it; refuses with a typed reason naming both commits otherwise; never forces",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "result",
+        "publication",
         "reconcile"
       ],
       "grant": "result.publication.reconcile",

@@ -869,7 +869,7 @@ async fn recover_held_delivery(
             return Ok(false);
         };
         if reason == "publish_conflict" {
-            let recovered = sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM retained_publication_recoveries WHERE report_id=$1 AND evidence#>>'{observation,state}'='published' AND evidence#>>'{identity,head}'=$2)")
+            let recovered = sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM retained_publication_recoveries WHERE report_id=$1 AND evidence#>>'{observation,state}'='published' AND evidence#>>'{identity,head}'=$2) OR EXISTS(SELECT 1 FROM retained_publication_lease_receipts WHERE report_id=$1 AND head=$2)")
                 .bind(row.get::<Uuid,_>("report_id")).bind(head).fetch_one(&mut *db).await?;
             return Ok(recovered || commands.observe_publication(&target, task, head).await.is_some());
         }
