@@ -158,6 +158,9 @@ def refused_grant(kind):
         second = b.worker("worker-two")
         task = b.task(repo, title=f"{kind} grant")
         b.start(first)
+        if kind == "revoked":
+            # Runs after the stop below: the revoked node's agent outlives its service.
+            ctx.defer("remove the revoked node's sandboxes", lambda: b.remove_sandboxes(first))
         ctx.defer("stop " + first["name"], lambda: b.stop(first))
         # The fixture holds this attempt open; retire the task before its node stops.
         ctx.defer("retire the held task", lambda: b.retire_task(task))
