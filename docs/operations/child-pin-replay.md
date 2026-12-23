@@ -109,18 +109,19 @@ publication use the real pinned service. They do not prove a Graph-driven child
 publication, an actual server process restart, native-worker execution or
 automatic settlement. Their output distinguishes child delivery **proof counts**
 from settlement counts. LFS custody is seeded, so this does not replace the cold
-upstream-fetch qualification. Both names are selected separately from the old
-plain M9b case, with `--no-tests=fail`.
+upstream-fetch qualification. Both names are selected separately from the
+original M9b case, with `--no-tests=fail`.
 
-Remaining M10 work: wire these assertions through two actual native worker
-assignments and protected publication, exercise the Graph dependency through
-actual child squash C, interrupt and restart the parent update without child
-republish, verify packaged-worker cold recovery at both A and C, and demonstrate exactly one
-child and parent settlement. The existing real-peer pin-candidate, source
-retention and Graph integration cases remain in place; passing them separately
-does not establish that full joined scenario. Hosted results for the new
-real-peer and container replay cases must be reported separately from local
-fixture results.
+M10's scope was narrowed to server-side coverage at task revision 19. Its
+remaining gap is a joined server test that drives the child's actual delivery
+and Graph settlement before the parent's pin update, then demonstrates exactly
+one child and one parent settlement. The cases above seed the child completion
+and delivery evidence; they do not close that gap. The existing source retention,
+Graph completion and pin-candidate cases passing separately also do not prove it.
+Packaged workers, Docker Desktop, container mounts and packaged cold recovery
+belong to the separate task `d13cb87f-0ceb-4dbf-ad14-2a5ca1609d57`. Hosted
+real-peer and container results must be reported separately from local fixture
+results.
 
 ## Child-first delivery (M10 joined real-peer case)
 

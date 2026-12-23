@@ -309,9 +309,9 @@ pub(super) async fn restore(
         ("gitlink", child.a.as_str())
     );
 
-    // Remove the only upstream, restart the central service, and use fresh
-    // receivers. No original worker or upstream can supply either revision.
-    std::fs::remove_dir_all(child.upstream.path()).unwrap();
+    // The caller removed this upstream before the first parent offer.
+    // Remove the other upstreams, restart central Git, and use fresh receivers.
+    assert!(!child.upstream.path().exists());
     for other in others {
         std::fs::remove_dir_all(other.upstream.path()).unwrap();
     }
@@ -386,6 +386,9 @@ pub(super) async fn restore(
             .iter()
             .find(|w| w["repository_id"] == json!(other.repository))
             .unwrap();
+        assert_eq!(grant["project_id"], json!(other.project));
+        assert_eq!(grant["repository_id"], json!(other.repository));
+        assert_eq!(grant["binding_generation"], 1);
         assert_eq!(grant["checkout_head"], other.a);
         assert_eq!(grant["submodule_v1"]["gitlink_oid"], other.a);
         assert_eq!(grant["submodule_v1"]["path"], other.path);

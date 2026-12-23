@@ -561,10 +561,20 @@ async fn qualify_pin_update(mixed: bool, count: usize) {
     // M10 cold restore of the delivered revision C under the child's own read
     // grant: a fresh receiver gets C's bytes from central custody (the
     // upstream is gone), and the asset at revision 2 is served exactly.
-    let mounted = &workspaces["workspaces"][0];
+    let mounted = workspaces_list
+        .iter()
+        .find(|w| w["repository_id"] == json!(child_repository))
+        .unwrap();
     assert_eq!(mounted["project_id"], json!(child_project));
+    assert_eq!(mounted["repository_id"], json!(child_repository));
+    assert_eq!(mounted["binding_generation"], 1);
     assert_eq!(mounted["access"], "read");
-    assert_eq!(mounted["submodule_v1"]["gitlink_oid"], child.a);
+    let link = &mounted["submodule_v1"];
+    assert_eq!(link["parent_repository_id"], json!(parent_repository));
+    assert_eq!(link["parent_commit"], base);
+    assert_eq!(link["modules_blob_oid"], modules);
+    assert_eq!(link["path"], PATH);
+    assert_eq!(link["gitlink_oid"], child.a);
     let get = |path: String| {
         app.clone().oneshot(
             axum::http::Request::get(path)
@@ -1106,18 +1116,6 @@ async fn qualify_pin_update(mixed: bool, count: usize) {
     }
     assert_eq!(git(&seed, &["rev-parse", &branch]).await, automatic.hex);
 
-    if mixed {
-        mixed_custody::after_publication(
-            &prepared,
-            &child,
-            child_repository,
-            &root,
-            &socket,
-            &mut process,
-        )
-        .await;
-    }
-
     // Main moved safely (an edit keeping A): the transition is rebuilt on it.
     git(&seed, &["switch", "-q", "main"]).await;
     let moved = commit_file(&seed, "main-edit.txt", "main moved\n", "main moved").await;
@@ -1146,6 +1144,20 @@ async fn qualify_pin_update(mixed: bool, count: usize) {
         held.as_ref().is_err_and(|e| e.contains(&child.b)),
         "{held:?}"
     );
+
+    // The conflicting target move must preserve both retained revisions,
+    // including across another service restart after publication.
+    if mixed {
+        mixed_custody::after_publication(
+            &prepared,
+            &child,
+            child_repository,
+            &root,
+            &socket,
+            &mut process,
+        )
+        .await;
+    }
 
     // aq-git refuses every altered transition.
     let refused = |mutate: &dyn Fn(&mut PinUpdate)| {
