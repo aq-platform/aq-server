@@ -262,6 +262,12 @@ async fn switch_node(c: &mut Case, node: Uuid, key: String) {
     registration::register_slots(&env.state, &auth, &register, Some(1))
         .await
         .unwrap();
+    sqlx::query("UPDATE nodes SET last_seen_at=$2 WHERE id=$1")
+        .bind(node)
+        .bind((env.state.clock)())
+        .execute(&env.pool)
+        .await
+        .unwrap();
     let mut snapshot = c.env.input.node.clone();
     snapshot.target = aq_selection::ExecutionTarget::Worker {
         node_id: node,
