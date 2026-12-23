@@ -51,10 +51,19 @@ def classify(paths):
     return ("domains", sorted(domains)) if domains else ("docs", [])
 
 
+MATRICES = {"LFS checkpoint custody": ("none", "pre-acceptance", "git-accepted", "receipt-recorded"),
+            "LFS custody images": ("worker", "server", "graph")}
+
+
+def matrix_jobs(title):
+    return {f"{title} ({value})" for value in MATRICES[title]}
+
+
 # Only a run that selected every suite runs these, so their success shows it skipped none.
 FULL_ONLY = {"smoke (built images)", "real daemon and standalone synthetic worker",
              "distributed recovery failure matrix", "update lifecycle suite",
-             "native checkpoint test runtime", "two-worker recovery"}
+             "native checkpoint test runtime", "two-worker recovery",
+             *(name for title in MATRICES for name in matrix_jobs(title))}
 
 
 def queue_left(sha, run, jobs):
@@ -67,7 +76,12 @@ def queue_left(sha, run, jobs):
     if ((run["head_sha"], run["event"], run["conclusion"], run["path"].split("@", 1)[0])
             != (sha, "merge_group", "success", ".github/workflows/ci.yml")):
         return None
-    result = {job["name"]: job["conclusion"] for job in jobs}
+    result = {}
+    for job in jobs:
+        # GitHub lists a skipped matrix once, under its unexpanded name.
+        title, unexpanded, _ = job["name"].partition(" (${{")
+        names = matrix_jobs(title) if unexpanded and title in MATRICES else {job["name"]}
+        result.update(dict.fromkeys(names, job["conclusion"]))
     skipped = {name for name, conclusion in result.items() if conclusion != "success"}
     if (not FULL_ONLY <= result.keys() or skipped not in (set(), FULL_ONLY)
             or any(result[name] != "skipped" for name in skipped)):
