@@ -105,9 +105,23 @@ async fn a_freed_slot_settles_the_stopped_attempt_within_one_pass_and_retry_repl
     report_slots(&c, now - 1, [1]).await;
     assert_eq!(
         stopped_settlement::settle(&state, attempt).await.unwrap(),
-        Settlement::NotDue("slot_still_held")
+        Settlement::Partial
     );
-    assert_eq!(show(&c, attempt).await["effects"]["kind"], "unknown");
+    let pending = show(&c, attempt).await;
+    assert_eq!(pending["effects"]["kind"], "quiescent");
+    assert_eq!(pending["retention"]["kind"], "pending");
+    assert_eq!(
+        pending["stopped_settlement"]["source_disposition"],
+        "worker_source_pending"
+    );
+    assert_eq!(
+        pending["stopped_settlement"]["evidence"]["source"]["next_action"]["command"],
+        "aq-worker reconcile-native"
+    );
+    assert_eq!(
+        pending["stopped_settlement"]["evidence"]["effects"]["graph_operations"],
+        0
+    );
 
     // The worker frees the slot: one pass of the reconcile sweep settles it.
     report_slots(&c, now, []).await;
@@ -140,7 +154,6 @@ async fn a_freed_slot_settles_the_stopped_attempt_within_one_pass_and_retry_repl
         settled["evidence"]["source"]["reason"],
         "no_checkpoint_retained"
     );
-    assert_eq!(settled["evidence"]["effects"]["graph_operations"], 0);
     assert_eq!(settled["evidence"]["slot"]["reason"], "slot_reported_free");
     // A second pass changes nothing.
     assert_eq!(
@@ -415,14 +428,17 @@ async fn an_expired_execution_deadline_settles_a_handed_off_stopped_attempt() {
         });
         state
     };
-    // Before the deadline the slot may still be held: not due, nothing recorded.
+    // Before the deadline reconcile effects, but protect source still held locally.
     assert_eq!(
         stopped_settlement::settle(&at(deadline - 1), attempt)
             .await
             .unwrap(),
-        Settlement::NotDue("slot_still_held")
+        Settlement::Partial
     );
-    assert!(show(&c, attempt).await["stopped_settlement"].is_null());
+    assert_eq!(
+        show(&c, attempt).await["stopped_settlement"]["trigger"],
+        "stop_recorded"
+    );
 
     let state = at(deadline);
     let progress = stopped_settlement::Sweep::default()

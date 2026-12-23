@@ -18,7 +18,10 @@
 //! that delivery has confirmed or is completing, and a result whose task
 //! completion is recorded; those owners keep it.
 //!
-//! This owner settles such an attempt from server-owned facts once the worker
+//! A verified stop immediately reconciles the operation ledger and checks central
+//! source custody. While the worker may still be retaining source, an absent
+//! checkpoint produces a typed recovery blocker, never an input/lease fallback.
+//! That fallback is allowed once the worker
 //! no longer holds its slot (a fresh slot report without it, or a newer boot),
 //! once its report is [`REPORT_OVERDUE_MS`] overdue, once its execution
 //! deadline has passed (no fresh slot report or stop time is needed then), or
@@ -100,6 +103,7 @@ pub enum Settlement {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Trigger {
+    StopRecorded,
     SlotFreed,
     ReportOverdue,
     /// The attempt's execution deadline passed: no grant lets its worker run,
@@ -110,6 +114,7 @@ enum Trigger {
 impl Trigger {
     fn name(self) -> &'static str {
         match self {
+            Self::StopRecorded => "stop_recorded",
             Self::SlotFreed => "slot_freed",
             Self::ReportOverdue => "report_overdue",
             Self::DeadlineExpired => "execution_deadline_expired",
@@ -122,7 +127,7 @@ impl Trigger {
 /// task branch (taken outside any transaction, then the pass runs again).
 enum Pass {
     Done(Settlement),
-    ReadBranch,
+    ReadBranch { changed: bool },
 }
 
 fn db(error: sqlx::Error) -> AppError {
@@ -270,9 +275,8 @@ async fn read_branch(state: &AppState, attempt: Uuid) -> Result<Option<Branch>, 
 /// Settles one stopped attempt, with no result or a result that names no
 /// pending effect (see the module comment).
 ///
-/// The aq-git read of the task branch is remote I/O, so it is taken only once
-/// the attempt is due (a first pass under the locks says so), never for an
-/// attempt that is not due yet.
+/// The aq-git read is remote I/O, so it runs outside the owner locks after
+/// a first pass verifies that this owner may settle the attempt.
 pub async fn settle(state: &AppState, attempt: Uuid) -> Result<Settlement, AppError> {
     let node: Option<Uuid> = sqlx::query_scalar(
         "SELECT node_id FROM execution_attempts WHERE attempt_id=$1 AND kind='profiled_v1'",
@@ -286,11 +290,12 @@ pub async fn settle(state: &AppState, attempt: Uuid) -> Result<Settlement, AppEr
     };
     match settle_pass(state, (attempt, node), None).await? {
         Pass::Done(settlement) => Ok(settlement),
-        Pass::ReadBranch => {
+        Pass::ReadBranch { changed } => {
             let branch = read_branch(state, attempt).await?;
             match settle_pass(state, (attempt, node), Some(branch)).await? {
+                Pass::Done(Settlement::Unchanged) if changed => Ok(Settlement::Partial),
                 Pass::Done(settlement) => Ok(settlement),
-                Pass::ReadBranch => Err(AppError::Internal),
+                Pass::ReadBranch { .. } => Err(AppError::Internal),
             }
         }
     }
@@ -365,17 +370,12 @@ async fn settle_pass(
             (false, slot) if hot.execution_deadline_ms.is_some_and(|at| now >= at) => {
                 (Trigger::DeadlineExpired, slot)
             }
-            (false, _) => {
-                tx.commit().await.map_err(db)?;
-                return done(Settlement::NotDue("slot_still_held"));
-            }
+            (false, slot) => (Trigger::StopRecorded, slot),
         },
     };
-    // The attempt is due. Read its task branch outside the locks first.
-    if !retained && branch.is_none() {
-        tx.rollback().await.map_err(db)?;
-        return Ok(Pass::ReadBranch);
-    }
+    // Commit ledger reconciliation before remote I/O. A slow aq-git read must
+    // not roll back effects or leave the attempt without a recorded explanation.
+    let needs_branch = !retained && branch.is_none();
     let stop = match &hot.stop {
         Stop::Stopped { receipt } => receipt.clone(),
         _ => return Err(AppError::Internal),
@@ -415,11 +415,24 @@ async fn settle_pass(
     // Source: a retained checkpoint, the task branch or the input export.
     let source_disposition = if retained {
         Some("retained")
+    } else if needs_branch {
+        evidence["source"] = json!({
+            "source_disposition": "task_branch_read_pending",
+            "blocker": "stopped_source_inspection_pending",
+            "owner": "aq_server",
+            "next_action": {
+                "command": "attempt.show",
+                "attempt_id": attempt,
+                "request": "AQ retries central source inspection on each sweep. Check aq-git availability if this blocker persists."
+            }
+        });
+        Some("task_branch_read_pending")
     } else {
         let (disposition, receipt, fact) = source_locked(
             &mut tx,
             (&binding, attempt),
             (refused.is_some(), reported.as_ref()),
+            trigger != Trigger::StopRecorded,
             branch.flatten(),
             now,
         )
@@ -446,10 +459,14 @@ async fn settle_pass(
         trigger,
         (effects_disposition, source_disposition),
         &evidence,
+        needs_branch,
         now,
     )
     .await?;
     tx.commit().await.map_err(db)?;
+    if needs_branch {
+        return Ok(Pass::ReadBranch { changed });
+    }
     let settled = matches!(hot.effects, Effects::Quiescent { .. })
         && matches!(hot.retention, Retention::Retained { .. });
     if changed {
@@ -795,6 +812,7 @@ async fn source_locked(
     tx: &mut Transaction<'_, Postgres>,
     (binding, attempt): (&LaunchBinding, Uuid),
     (launch_refused, reported): (bool, Option<&Reported>),
+    source_final: bool,
     branch: Option<Branch>,
     now: u64,
 ) -> Result<(&'static str, Option<ArtifactRef>, Value), AppError> {
@@ -857,7 +875,18 @@ async fn source_locked(
         return Ok(("checkpoint_import_pending", None, fact));
     }
     if !launch_refused && let Some(branch) = branch {
-        return branch_locked(tx, (attempt, project, task), reported, branch, now).await;
+        return branch_locked(
+            tx,
+            (attempt, project, task),
+            reported,
+            branch,
+            source_final,
+            now,
+        )
+        .await;
+    }
+    if !source_final {
+        return Ok(source_pending(attempt));
     }
     // The attempt's own verified input export, as for a launch that never
     // started. A result that changed something is not in that export.
@@ -907,6 +936,7 @@ async fn branch_locked(
     (attempt, project, task): (Uuid, Uuid, Uuid),
     reported: Option<&Reported>,
     branch: Branch,
+    source_final: bool,
     now: u64,
 ) -> Result<(&'static str, Option<ArtifactRef>, Value), AppError> {
     let id = format!("aq.git-task-ref/{attempt}");
@@ -950,6 +980,9 @@ async fn branch_locked(
                 "published": published}),
         );
     }
+    if !source_final {
+        return Ok(source_pending(attempt));
+    }
     if head.is_none() && branch.lease.is_some() {
         // The branch held a pushed head once and is gone, and no merge or open
         // pull request holds it. The server reads aq-git again on each pass.
@@ -981,6 +1014,26 @@ async fn branch_locked(
     )
 }
 
+/// A verified stop ends execution authority, but the worker may still be copying
+/// or pushing its work. Never turn its input/lease into proof that work was lost.
+fn source_pending(attempt: Uuid) -> (&'static str, Option<ArtifactRef>, Value) {
+    (
+        "worker_source_pending",
+        None,
+        json!({
+            "source_disposition": "worker_source_pending",
+            "blocker": "stopped_source_recovery_required",
+            "owner": "aq_operator",
+            "next_action": {
+                "command": "aq-worker reconcile-native",
+                "attempt_id": attempt,
+                "request": "On the assigned worker, run aq-worker --config <worker.toml> reconcile-native --native-config <native.json> --attempt-id <attempt_id>. Resolve any reported retention quota or service refusal and replay the same command."
+            },
+            "detail": "The stopped worker has not freed its slot. AQ reconciles effects and checks central source on each pass; local work is still protected."
+        }),
+    )
+}
+
 /// Ends a `source_push_owed` hold of the task: the server settled the stopped
 /// attempt's source, so no push from the worker is awaited any more.
 async fn end_push_owed(
@@ -1005,6 +1058,7 @@ async fn record_locked(
     trigger: Trigger,
     (effects, source): (Option<&'static str>, Option<&'static str>),
     evidence: &Value,
+    inspecting_source: bool,
     now: u64,
 ) -> Result<(), AppError> {
     let now = i64::try_from(now).map_err(internal)?;
@@ -1013,9 +1067,12 @@ async fn record_locked(
             source_disposition,evidence,recorded_at_ms,updated_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7,$7)
          ON CONFLICT(attempt_id) DO UPDATE SET trigger=EXCLUDED.trigger,
             effects_disposition=EXCLUDED.effects_disposition,
-            source_disposition=EXCLUDED.source_disposition,evidence=EXCLUDED.evidence,
+            source_disposition=EXCLUDED.source_disposition,
+            evidence=stopped_attempt_settlements.evidence || EXCLUDED.evidence,
             updated_at_ms=GREATEST(stopped_attempt_settlements.recorded_at_ms,EXCLUDED.updated_at_ms)
-         WHERE (stopped_attempt_settlements.trigger,stopped_attempt_settlements.effects_disposition,
+         WHERE (NOT $8 OR stopped_attempt_settlements.effects_disposition
+                   IS DISTINCT FROM EXCLUDED.effects_disposition)
+           AND (stopped_attempt_settlements.trigger,stopped_attempt_settlements.effects_disposition,
                 stopped_attempt_settlements.source_disposition)
             IS DISTINCT FROM (EXCLUDED.trigger,EXCLUDED.effects_disposition,EXCLUDED.source_disposition)",
     )
@@ -1026,6 +1083,7 @@ async fn record_locked(
     .bind(source)
     .bind(evidence)
     .bind(now)
+    .bind(inspecting_source)
     .execute(&mut **tx)
     .await
     .map_err(db)?;
