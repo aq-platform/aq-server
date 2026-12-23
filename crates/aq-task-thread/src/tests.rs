@@ -48,6 +48,15 @@ fn renders_every_section_with_the_policy_label_and_commands() {
 }
 
 #[test]
+fn commands_name_the_channel_without_assuming_the_cli_binary() {
+    let text = render(&thread(1, "note"), BUDGET_BYTES).unwrap();
+    assert!(text.contains(CHANNEL_FALLBACK), "{text}");
+    assert!(text.contains("http://aq/api/v1/commands/<name>"), "{text}");
+    assert!(!text.contains("/opt/aq/bin/aq"), "{text}");
+    assert!(!text.contains("command is available"), "{text}");
+}
+
+#[test]
 fn stays_within_budget_and_says_when_it_truncates() {
     let long = "x".repeat(5000);
     let text = render(&thread(40, &long), BUDGET_BYTES).unwrap();

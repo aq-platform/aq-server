@@ -1,11 +1,11 @@
 {
   "candidate_format": 1,
   "source_repository": "aq-worker",
-  "source_revision": "24dd8c02e92da5a3b0e6947e03c88669a6f73d36",
+  "source_revision": "3ebb6195dfdad3dc28ed1b837798f93e3d0ee4e8",
   "version": "0.5.1",
   "archive": "aq-worker-source.tar.gz",
-  "archive_sha256": "c2aa3056b78370315ddc45395544bf535b246463592aa570067d3eaaffda6cd8",
-  "lockfile_sha256": "d8d22290cd859c5b767e333a2f45be872c3eb4e1f37e3345dc0b5172215c7c31",
+  "archive_sha256": "80cf1aaed5497a1a014ae5e2bb6062e2e0464183ec690e8ed61132a729a90034",
+  "lockfile_sha256": "35226d489ce643db0e69c33492f69c78db6528952f0cdf34aaad70b37d4f3a8d",
   "foundation_protocol": 1,
   "execution_protocol": 2,
   "worker_journal_format": 4,
@@ -13,7 +13,7 @@
   "distribution": "Source archive from the merged aq-worker revision. Builds use the vendored archive and public contracts.",
   "repository": "https://github.com/aq-platform/aq-worker.git",
   "protected_ref": "main",
-  "archiver": "git version 2.56.0",
+  "archiver": "git version 2.43.0",
   "archive_command": "git archive --format=tar.gz <source_revision>",
   "protected_checks": [
     "https://github.com/aq-platform/aq-worker/actions/runs/50689350395",

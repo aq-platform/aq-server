@@ -3209,7 +3209,7 @@
               "$id": "urn:aq:dashboard-actions:1:task.retry:payload",
               "$schema": "https://json-schema.org/draft/2020-12/schema",
               "additionalProperties": false,
-              "description": "`task.retry`: the owner releases a settled attempt for a replacement attempt. With `fresh`\nthe task instead starts from the project's current pinned source under the current binding,\na first attempt rather than a replacement; only for a task held by\n`replacement_project_revision_changed`. `enqueue` explicitly authorizes delivery\nafter a supervisor dequeue, once this retry is confirmed.",
+              "description": "`task.retry`: rerunnable delivery holds return a delivery_rerun receipt. Verified\nsource conflicts, or an owner reason overriding an exhausted lineage retry budget,\nrelease a replacement from the retained task branch head to integrate current main.\nThe owner releases a settled attempt for a replacement attempt. With `fresh`\nthe task instead starts from the project's current pinned source under the current binding,\na first attempt rather than a replacement; only for a task held by\n`replacement_project_revision_changed`. `enqueue` explicitly authorizes delivery\nafter a supervisor dequeue, once this retry is confirmed.",
               "properties": {
                 "enqueue": {
                   "description": "Explicitly allow delivery to enqueue after a recorded supervisor dequeue.",

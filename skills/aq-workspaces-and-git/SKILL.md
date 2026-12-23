@@ -19,7 +19,8 @@ git status --short
 
 With `AQ_CHANNEL` set in a managed AQ v2 task sandbox, run `aq whoami` to get
 the workspace, task, attempt, and session IDs and the current grants. Use
-`/opt/aq/bin/aq` if the sandbox command is missing from PATH. The worktree
+the agent channel if the sandbox has no `aq` binary:
+`curl -sS --unix-socket "${AQ_CHANNEL#unix:}" -H 'Content-Type: application/json' -d '{"params":{}}' http://aq/api/v1/commands/whoami`. The worktree
 path and HEAD come from Git. Stay in the assigned checkout and follow its
 task and review instructions.
 

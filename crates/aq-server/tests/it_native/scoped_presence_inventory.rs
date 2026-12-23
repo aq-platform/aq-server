@@ -471,6 +471,11 @@ async fn snapshot_row_lock_timeout_is_retryable_not_internal() {
             .await
             .unwrap_err();
         assert_eq!(error.status(), 503, "{code}: {error:?}");
+        assert_eq!(
+            error.to_api_error().error,
+            "overloaded",
+            "{code}: {error:?}"
+        );
         sqlx::raw_sql(
             "DROP TRIGGER zz_fixture_snapshot_refuses ON intelligence_node_snapshots; DROP FUNCTION fixture_snapshot_refuses();",
         )
@@ -869,4 +874,125 @@ async fn magnitude_suggestions_require_a_current_worker_with_both_route_qualific
         request.sequence += 1;
         request.operation_id = Uuid::new_v4();
     }
+}
+
+/// A blocked retention backfill yields in 50 ms instead of holding a connection
+/// indefinitely; an unrelated inventory commit still uses its reserved pool.
+#[tokio::test]
+async fn inventory_commits_while_retention_backfill_yields_and_retry_relists() {
+    struct Tasks;
+    #[async_trait::async_trait]
+    impl aq_server::row_retention::TaskState for Tasks {
+        async fn node(&self, _: Uuid, _: Uuid) -> anyhow::Result<Value> {
+            Ok(json!({"task_state":"active","deleted":false,"retired":false}))
+        }
+    }
+    let c = setup().await;
+    let env = &c.c.env.env;
+    let template_hex = "7".repeat(64);
+    sqlx::query("INSERT INTO delegated_node_boots(node_id,boot_id,registration) VALUES($1,$2,$3)")
+        .bind(env.node)
+        .bind(c.request.identity.boot_id)
+        .bind(json!({"backend":{"templates":[{"digest":template_hex}]}}))
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let accepted = record(&c, &c.request).await;
+    let before: Value =
+        sqlx::query_scalar("SELECT snapshot FROM intelligence_node_snapshots WHERE node_id=$1")
+            .bind(env.node)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert!(!before["harnesses"].as_array().unwrap().is_empty());
+    let mut held = env.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE retention_tasks IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let backfill =
+        aq_server::row_retention::collect(&env.pool, &Tasks, common::profiled::NOW as i64, 2);
+    let next = next_inventory(&c.request);
+    let (deferred, reply) = tokio::join!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), backfill),
+        post_inventory(&c, &next),
+    );
+    let error = deferred
+        .expect("retention must yield rather than wait indefinitely")
+        .unwrap_err();
+    assert_eq!(
+        error
+            .downcast_ref::<sqlx::Error>()
+            .unwrap()
+            .as_database_error()
+            .unwrap()
+            .code()
+            .as_deref(),
+        Some("55P03")
+    );
+    assert_eq!(reply.0, 200, "{:?}", reply);
+    held.rollback().await.unwrap();
+    // A refused newer commit is atomic: it cannot erase the last accepted list.
+    sqlx::raw_sql("CREATE FUNCTION fixture_inventory_busy() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'inventory contention fixture' USING ERRCODE='55P03'; END $$; CREATE TRIGGER zz_fixture_inventory_busy BEFORE INSERT OR UPDATE ON intelligence_node_snapshots FOR EACH ROW EXECUTE FUNCTION fixture_inventory_busy();")
+        .execute(&env.pool).await.unwrap();
+    let retry = next_inventory(&next);
+    let (status, after, body) = post_inventory(&c, &retry).await;
+    assert_eq!((status, after.as_deref()), (503, Some("1")), "{body}");
+    assert_eq!(body["error"], "overloaded");
+    let retained: Value =
+        sqlx::query_scalar("SELECT snapshot FROM intelligence_node_snapshots WHERE node_id=$1")
+            .bind(env.node)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(retained["harnesses"], before["harnesses"]);
+    let extra = aq_swarm::assemble::NodeExtra::load(
+        &mut env.pool.acquire().await.unwrap(),
+        &[env.node],
+        &[],
+        common::profiled::NOW,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        extra[0].sandbox_templates,
+        vec![format!("sha256:{template_hex}")]
+    );
+    assert_eq!(retained["target"], before["target"]);
+    assert!(retained["revision"].as_u64().unwrap() > accepted.inventory.revision);
+    sqlx::raw_sql("DROP TRIGGER zz_fixture_inventory_busy ON intelligence_node_snapshots; DROP FUNCTION fixture_inventory_busy();")
+        .execute(&env.pool).await.unwrap();
+    let (status, _, body) = post_inventory(&c, &retry).await;
+    assert_eq!(status, 200, "{body}");
+    serde_json::from_value::<InventoryReceipt>(body)
+        .unwrap()
+        .validate_for(&retry)
+        .unwrap();
+    aq_server::row_retention::collect(&env.pool, &Tasks, common::profiled::NOW as i64, 2)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn inventory_pool_exhaustion_is_typed_retryable_and_recovers() {
+    use axum::response::IntoResponse;
+    let c = setup().await;
+    let authenticated = auth(&c).await;
+    let pool = c.c.env.env.state.store.presence_pool_for_testing();
+    let mut held = Vec::new();
+    for _ in 0..pool.options().get_max_connections() {
+        held.push(pool.acquire().await.unwrap());
+    }
+    let error = inventory::record(&c.c.env.env.state, &authenticated, &c.request)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_api_error().error, "overloaded");
+    let response = error.into_response();
+    assert_eq!(response.status(), 503);
+    assert_eq!(response.headers()["retry-after"], "1");
+    drop(held);
+    record(&c, &c.request)
+        .await
+        .validate_for(&c.request)
+        .unwrap();
 }

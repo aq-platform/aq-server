@@ -2444,6 +2444,13 @@ async fn offers(
                     skipped.insert(task.task_id);
                     return Ok(false);
                 }
+                // Assembly recorded a typed hold (requested Git history or a
+                // retained verification result): skip only this task.
+                Err(AppError::Conflict(reason)) if not_offered(&reason) => {
+                    diagnostics.record_refused(task.task_id, &reason);
+                    skipped.insert(task.task_id);
+                    return Ok(false);
+                }
                 result => result?,
             };
             aq_machine_control::recent::forget(auth.id()).await;

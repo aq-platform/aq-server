@@ -463,6 +463,20 @@ impl Delivery {
             .map_err(|_| ())
     }
 
+    /// Remove pull request `pr` from the target's merge queue. A merge gate
+    /// that refuses a result after AQ enqueued it must withdraw that entry,
+    /// or the queue lands the held result anyway. `Ok(false)`: it was not
+    /// queued (nothing removed). `Err`: the forge could not be asked; the
+    /// caller keeps the merge pending and asks again.
+    pub async fn withdraw_from_queue(&self, target: &DeliveryTarget, pr: u64) -> Result<bool, ()> {
+        self.github
+            .dequeue(&target.github, pr)
+            .await
+            .map_err(|error| {
+                tracing::warn!(pull_request = pr, %error, "could not withdraw a held merge from the merge queue");
+            })
+    }
+
     /// The forge adapter, for reads outside the catalog commands.
     pub(crate) fn forge(&self) -> &dyn GitHubAdapter {
         self.github.as_ref()

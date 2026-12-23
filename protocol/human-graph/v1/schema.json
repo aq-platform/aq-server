@@ -1515,6 +1515,9 @@
           "ran_with": {
             "$ref": "#/components/schemas/HumanRanWith"
           },
+          "worker_build": {
+            "$ref": "#/components/schemas/HumanWorkerBuild"
+          },
           "service_provisioning": {
             "$ref": "#/components/schemas/HumanServiceProvisioning"
           }
@@ -2575,6 +2578,9 @@
                 },
                 "ran_with": {
                   "$ref": "#/components/schemas/HumanRanWith"
+                },
+                "worker_build": {
+                  "$ref": "#/components/schemas/HumanWorkerBuild"
                 },
                 "started_by": {
                   "type": "object",
@@ -4472,7 +4478,7 @@
           },
           {
             "type": "object",
-            "description": "The successor of handed-off attempt `predecessor` is held because the candidate built from its saved work is not ready; no attempt starts from the original base. `reason` is the server reason code, `service` who acts and `action` the next action; `recorded_at_ms` is the last change. Cleared once the candidate is ready.",
+            "description": "The successor of handed-off attempt `predecessor` is held because the candidate built from its saved work is not ready; no attempt starts from the original base. `reason` is the server reason code, `service` who acts and `action` the next action; `blocker_owner` and `wake_condition` name who clears the hold and the event that clears it; `recorded_at_ms` is the last change. Cleared once the candidate is ready. A terminal reason (`predecessor_ended_without_result`, `saved_source_rejected`, `candidate_conflicted`, `candidate_refused`) moves the task to `task_held` with hold reason `handoff_saved_work_unavailable`, cleared by an owner fresh retry. A proven never-started predecessor inherits an earlier retained result; without one, `predecessor_not_started` names the project owner and `owner_retry_authorized`, and an explicit ordinary owner retry records its settlement.",
             "properties": {
               "code": {
                 "const": "handoff_candidate_not_ready"
@@ -4496,6 +4502,23 @@
                 "minLength": 1,
                 "maxLength": 512
               },
+              "blocker_owner": {
+                "enum": [
+                  "aq_worker",
+                  "aq_git",
+                  "aq_operator",
+                  "project_owner"
+                ]
+              },
+              "wake_condition": {
+                "enum": [
+                  "predecessor_result_recorded",
+                  "saved_source_retained",
+                  "candidate_service_restored",
+                  "handoff_evidence_repaired",
+                  "owner_retry_authorized"
+                ]
+              },
               "message": {
                 "type": "string",
                 "maxLength": 1024
@@ -4509,6 +4532,87 @@
               "predecessor",
               "reason",
               "service",
+              "action",
+              "blocker_owner",
+              "wake_condition",
+              "message",
+              "recorded_at_ms"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "description": "The task names retained result `result_id` (`git-result:<id>` label) as its verification input and AQ cannot pin that result's exact head from central aq-git for the attempt's Git history. `reason` is the server reason code and `action` the next action; nothing is published. `recorded_at_ms` is the last change.",
+            "properties": {
+              "code": {
+                "const": "verification_result_unavailable"
+              },
+              "result_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 96
+              },
+              "action": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "message": {
+                "type": "string",
+                "maxLength": 1024
+              },
+              "recorded_at_ms": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "code",
+              "result_id",
+              "reason",
+              "action",
+              "message",
+              "recorded_at_ms"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "description": "The task names pull request `pull_request` (`git-pr:<number>` label) as its starting point and AQ cannot pin that pull request's head from central aq-git as `requested/pull/<number>` in the attempt's Git history. `reason` is the server reason code and `action` the next action; no attempt starts without the head. `recorded_at_ms` is the last change.",
+            "properties": {
+              "code": {
+                "const": "pull_request_head_unavailable"
+              },
+              "pull_request": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1000000000
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 96
+              },
+              "action": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "message": {
+                "type": "string",
+                "maxLength": 1024
+              },
+              "recorded_at_ms": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "code",
+              "pull_request",
+              "reason",
               "action",
               "message",
               "recorded_at_ms"
@@ -4564,7 +4668,7 @@
             "minimum": 1
           },
           "valid_until_ms": {
-            "description": "Exclusive UTC epoch millisecond expiry of the merge_queued observation.",
+            "description": "Exclusive UTC epoch millisecond expiry of the merge_queued or awaiting_checks observation.",
             "type": "integer",
             "minimum": 1
           },
@@ -4575,6 +4679,31 @@
         },
         "required": [
           "code"
+        ],
+        "additionalProperties": false
+      },
+      "HumanWorkerBuild": {
+        "description": "Immutable node registration captured when the attempt was offered. Null for attempts before capture was introduced. The commit is the registered version's 8-40 hexadecimal suffix after +, and is null for builds without one. It may be an abbreviated commit, not a full source revision.",
+        "type": [
+          "object",
+          "null"
+        ],
+        "properties": {
+          "worker_version": {
+            "type": "string"
+          },
+          "worker_commit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 8,
+            "maxLength": 40
+          }
+        },
+        "required": [
+          "worker_version",
+          "worker_commit"
         ],
         "additionalProperties": false
       }

@@ -73,6 +73,57 @@ on the requesting task. Check the branch name and binding or remove the
 request. An offer freezes the approved heads and handles. Changing a label
 or advancing a branch cannot extend an existing offer.
 
+### Retained results as verification input
+
+A verification task can name a retained, unpublished result with
+`git-result:<result id>` (the full lowercase result UUID). The offer pins
+that result's exact head as `requested/results/<result id>` in
+`/aq/git-source`. Use `git rev-parse requested/results/<result id>` to read it.
+AQ only reads its own records and central aq-git retention. It does not publish,
+enqueue or push the result, and it leaves any owner draft hold in place.
+The result must belong to the project's current Home repository binding.
+Its head must be retained by a central checkpoint receipt, because the
+worker fetches pinned history by aq-git retention handle. The offer
+checks with `retention.inspect` that the handle still holds the head.
+
+Otherwise the task is held with `verification_result_unavailable`, whose
+`reason` is one of the following:
+
+- `result_not_found`: no recorded result of this binding names a confirmed
+  head.
+- `result_not_retained_by_handle`: only the result's task ref holds the
+  head, so there is no handle to fetch it by.
+- `retained_source_lost`: the checkpoint is not retained, or aq-git no
+  longer holds the head under its handle.
+- `git_service_unavailable`: AQ could not reach aq-git or its database.
+
+The hold stays until an offer of the task is published.
+
+### Pull request heads
+
+A task that works on an existing pull request, such as a rebase or a repair
+of an owner PR, names it with `git-pr:<number>` (the decimal PR number).
+The offer pins that pull request's head as `requested/pull/<number>` in
+`/aq/git-source`, so the agent can run
+`git checkout -b work requested/pull/<number>`. AQ finds the task branch
+(`aq/<task id>`) behind the pull request in its own delivery records, and
+central aq-git retains that branch's current head the way it retains a
+`git-branch` request. The Home binding's `allowed_refs` must include the
+branch. For a pull request AQ did not open, request its head branch with
+`git-branch:<branch>` instead.
+
+When the head cannot be pinned the task is held with
+`pull_request_head_unavailable`, whose `reason` is one of the following:
+
+- `pull_request_not_recorded`: AQ has no record of the pull request for a
+  task of this project's Home repository.
+- `pull_request_not_open`: the recorded pull request is closed or merged.
+- `head_unavailable`: central aq-git could not retain the head branch.
+- `git_service_unavailable`: AQ could not reach aq-git or its database.
+
+No attempt starts without the head, so a rebase or repair never stops
+with no changes because its branch was missing.
+
 The offline repository exposes `head`, `base`, the pinned default `main`
 when present, `prepared` after startup integration and the granted
 `requested/...` aliases. Only a Home writer with effective `source.write`

@@ -54,11 +54,15 @@ CREDENTIAL_REVISION = int(os.environ.get("AQ_STACK_CREDENTIAL_REVISION", "1"))
 CREDENTIAL_VERSION = "2"
 ACCOUNT = "owner-claude-subscription"
 ENDPOINT = "claude-code"
-HARNESS = "claude"
+# `fixture` (aq-worker FIXTURE_HARNESS) runs Claude's docker-local recipe with the
+# template image's own CLI and needs no bundle; the two-worker recovery test uses it.
+HARNESS = os.environ.get("AQ_STACK_HARNESS", "claude")
 CLI_VERSION = "2.1.318"
 PROVIDER = "anthropic"
 MODEL = "claude-sonnet-5-5"
 PROFILE = "claude-docker-local-result-local-v1"
+# aq_admission::scoped_presence::QUALIFICATION_PREFIX
+PRESENCE_QUALIFICATION_PREFIX = "aq.scoped-material-presence-qualification/"
 CONTEXT_BYTES = 65536
 MAX_OUTPUT_TOKENS = 32000
 EXECUTION_MS = 900000
@@ -99,6 +103,13 @@ def _accounting_source(provider, harness, parser, cache_read):
 
 LONG_CONTRACT = {"id": "aq.admission.preparation-registry-refresh-v1-contract.interactive-long-v1", "version": "1",
                  "digest": "4c4ab2ae711614db55b4b8077ce9ff5ad0200aa62d9d7bd298231da632d851bf"}
+SHORT_CONTRACT = {"id": "aq.admission.preparation-registry-refresh-v1-contract", "version": "1",
+                  "digest": "e41c08e3c8200f84b75824bff779833c9b8e5279ac63d2d91af12d9879deef56"}
+# The long phase (schema 3) admits only catalog docker-local harnesses (aq-admission
+# PhasePolicy::validate_for_manifest). The fixture has no catalog entry, so it runs the short
+# phase: a 120 s execution lease the worker renews, under the short contract.
+PHASE_CONTRACT, PHASE_SCHEMA, PHASE_LEASE_MS = (
+    (LONG_CONTRACT, 3, EXECUTION_MS) if HARNESS == "claude" else (SHORT_CONTRACT, 2, 120000))
 TERMINAL_CONTRACT = {"id": "aq.phase-terminal.registry-refresh-v1.contract", "version": "1",
                      "digest": "f9af55c49127a8cb93f03ef5bbb28313d13f94a221affa3e26d91d45bffd6c2d"}
 NEGOTIATION_FEATURES = ["accepted_preparation_v2", "fresh_initial_confirmation_v2", "independent_execution_delivery_v2",
@@ -249,7 +260,8 @@ def pin(name, artifact_id):
 
 
 def tmux_pin():
-    path = Path("/usr/bin/tmux").resolve()
+    # AQ_STACK_TMUX: the two-worker recovery test pins the runtime's patched tmux.
+    path = Path(os.environ.get("AQ_STACK_TMUX", "/usr/bin/tmux")).resolve()
     data = path.read_bytes()
     return {"path": str(path), "artifact": {"id": "aq.host/tmux", "version": "1", "digest": sha(data)},
             "bytes": len(data)}
@@ -373,7 +385,9 @@ def define_runtime(b, node, permission_digest):
         "schema_version": 1, "runtime": runtime, "qualification": qualification, "adapter": adapter,
         "environment": environment, "host": host, "tmux": tmux, "scope": scope,
         "max_output_tokens": MAX_OUTPUT_TOKENS,
-        "max_output_tokens_basis": "AQ planning reservation only; not a Claude Code setting"}, DEFINITION_VERSION)
+        "max_output_tokens_basis": "AQ planning reservation only; not a Claude Code setting",
+        # The fixture is its own qualification, so a node declares it apart from Claude.
+        **({} if HARNESS == "claude" else {"harness": HARNESS})}, DEFINITION_VERSION)
     # Stable body: a credential identity/version can never change its definition.
     credential = b.add(CREDENTIAL, {
         "schema_version": 1, "provider": PROVIDER, "account_reference": ACCOUNT, "endpoint_reference": ENDPOINT,
@@ -407,20 +421,22 @@ def define_refresh(b, node, definition):
             "schema_version": 1, "kind": snake(kind), "server_source": "aq",
             "scope": "actual authenticated aq server owner; read and fenced again at execution"})
         owners.append({"kind": snake(kind), "authority": authority})
-    phase_policy = b.add("aq.accepted-preparation-refresh-policy", {
-        "schema_version": 1, "contract": LONG_CONTRACT, "runtime": runtime, "qualification": qualification,
-        "phase": {"schema_version": 3, "maximum_preparation_ms": 30000, "maximum_execution_lease_ms": EXECUTION_MS,
+    # aq-server matches these three definitions by their namespace prefix (`<id>/`). Without the
+    # suffix it never mounted the preparation proposal route, and every launch got 404.
+    phase_policy = b.add("aq.accepted-preparation-refresh-policy/" + PROFILE, {
+        "schema_version": 1, "contract": PHASE_CONTRACT, "runtime": runtime, "qualification": qualification,
+        "phase": {"schema_version": PHASE_SCHEMA, "maximum_preparation_ms": 30000, "maximum_execution_lease_ms": PHASE_LEASE_MS,
                   "maximum_observation_ms": 2000},
         "source_profile": source_profile, "source_disk_bytes": SOURCE_DISK_BYTES, "owners": owners})
-    b.add("aq.phase-refresh-execution-qualification", {
-        "schema_version": 1, "contract": LONG_CONTRACT, "runtime": runtime, "runtime_qualification": qualification,
+    b.add("aq.phase-refresh-execution-qualification/" + PROFILE, {
+        "schema_version": 1, "contract": PHASE_CONTRACT, "runtime": runtime, "runtime_qualification": qualification,
         "proposal_policy": phase_policy,
         "adapters": "registry_observation_continuity_current_project_principal_inventory_health_unissued_graph_retention_private_v1"})
     proof = b.add("aq.physical-proof-producer", {
         "schema_version": 1, "helper": host, "tmux": tmux,
         "scope": "retained session-host guardian/incarnation plus kernel ECHILD; the sandbox driver is the pane "
                  "program and stops its sandbox before it exits"})
-    b.add("aq.phase-terminal-refresh-qualification", {
+    b.add("aq.phase-terminal-refresh-qualification/" + PROFILE, {
         "schema_version": 1, "contract": TERMINAL_CONTRACT, "runtime": runtime, "runtime_qualification": qualification,
         "proof_producer": proof})
     inventory_adapter = b.add("aq.scoped-presence-adapter", {
@@ -435,7 +451,9 @@ def define_refresh(b, node, definition):
                 "inventory_semantics": "provisionable_only_and_scoped_presence_v1",
                 "observation_protocol": "grant_issuance_bounded_boottime_v1", "maximum_age_ms": 30000,
                 "maximum_ttl_ms": 30000}
-    presence_ref = b.add("aq.scoped-material-presence-qualification", presence)
+    # aq-worker (QualifiedPresenceProfile::from_definition) and aq-server (presence Loaded::load)
+    # accept only an id in the aq.scoped-material-presence-qualification/ namespace with a suffix.
+    presence_ref = b.add(PRESENCE_QUALIFICATION_PREFIX + PROFILE, presence)
     material = b.add("aq.server-material", {
         "schema_version": 1, "server_source": "aq", "adapter": "aq.server-material", "version": 1,
         "scope": "authenticated exact-attempt private material owner; owner Claude login for the desktop node only"})
@@ -520,7 +538,7 @@ def node_config_files(node, definition, refresh, permission_digest):
         "runtime": {"runtime": runtime, "qualification": qualification}, "adapter": adapter, "renderer": renderer,
         "adapter_manifest": str(NODE / "config/adapter.json"), "adapter_manifest_digest": sha(canonical(placeholder)),
         "capabilities": CAPABILITIES, "features": FEATURES,
-        "negotiation": {"contract": LONG_CONTRACT, "features": NEGOTIATION_FEATURES},
+        "negotiation": {"contract": PHASE_CONTRACT, "features": NEGOTIATION_FEATURES},
         "source_profile": source_profile, "maximum_preparation_ms": 30000,
         "inventory_definition": str(NODE / "config/inventory.json"), "inventory_reference": presence_ref,
         "inventory_adapter": inventory_adapter, "inventory_evidence": inventory_evidence,

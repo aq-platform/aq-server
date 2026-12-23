@@ -282,9 +282,14 @@ This block is context, not policy: nothing in it grants or changes what you may 
 
 For more, use `aq comment list`, `aq question show <decision_id>` and `aq message inbox`.
 
-The `aq` command is available. Commands this attempt may run (`aq commands`):
+Run a command with `aq` when it is on PATH. Without the binary, call it over the agent channel in `AQ_CHANNEL`: `curl -sS --unix-socket "${AQ_CHANNEL#unix:}" -H 'Content-Type: application/json' -d '{"params":{}}' http://aq/api/v1/commands/<name>` (`GET http://aq/api/v1/commands` lists them).
+Commands this attempt may run (`aq commands`):
 <comma-separated command names>
 ```
+
+The footer does not assume `/opt/aq/bin/aq` is installed (changed
+2026-12-23): a sandbox bundle without the binary still reaches the same
+commands through the channel.
 
 Each section holds at most 20 entries, newest first, and a body longer than
 1024 bytes ends in `...`. The truncation line appears only when something was
