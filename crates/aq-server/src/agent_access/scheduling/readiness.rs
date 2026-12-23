@@ -89,6 +89,26 @@ impl Runtime {
         outgoing: bool,
         clock: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync),
     ) -> Result<Vec<uuid::Uuid>> {
+        let other = if outgoing { "target" } else { "source" };
+        self.block_edges(workspace, task, outgoing, clock)
+            .await?
+            .iter()
+            .map(|edge| {
+                edge[other]
+                    .as_str()
+                    .and_then(|id| id.parse().ok())
+                    .ok_or(SchedulingReadError::InvalidResponse)
+            })
+            .collect()
+    }
+
+    pub(crate) async fn block_edges(
+        &self,
+        workspace: uuid::Uuid,
+        task: uuid::Uuid,
+        outgoing: bool,
+        clock: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync),
+    ) -> Result<Vec<serde_json::Value>> {
         let observed_now = || observed_now(clock);
         let path = format!("/v1/workspaces/{workspace}/nodes/{task}/relationships");
         let (workspace, task) = (workspace.to_string(), task.to_string());
@@ -97,7 +117,7 @@ impl Runtime {
         } else {
             ("incoming", "target", "source")
         };
-        let mut blockers = std::collections::BTreeSet::new();
+        let mut blockers = std::collections::BTreeMap::<uuid::Uuid, serde_json::Value>::new();
         let mut cursor: Option<String> = None;
         let total = loop {
             let mut query = vec![
@@ -122,7 +142,9 @@ impl Runtime {
                     && edge[this] == task.as_str()
                     && edge["workspace_id"] == workspace.as_str();
                 match source {
-                    Some(source) if live && blockers.insert(source) => {}
+                    Some(source) if live && !blockers.contains_key(&source) => {
+                        blockers.insert(source, edge.clone());
+                    }
                     _ => return Err(SchedulingReadError::InvalidResponse),
                 }
             }
@@ -141,6 +163,6 @@ impl Runtime {
         if blockers.len() as u64 != total {
             return Err(SchedulingReadError::InvalidResponse);
         }
-        Ok(blockers.into_iter().collect())
+        Ok(blockers.into_values().collect())
     }
 }

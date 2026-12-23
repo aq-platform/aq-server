@@ -486,6 +486,57 @@ fn every_get_route_declares_its_query_and_publishes_a_closed_schema() {
     }
 }
 
+#[cfg(feature = "supervisor_full_access")]
+#[test]
+fn published_self_healing_commands_match_the_registry() {
+    let registry = Registry::new(&actions()).unwrap();
+    let generated = document(&registry, &BTreeMap::new());
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../protocol/commands/v1/commands.json"
+    );
+    let mut published: Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let regenerate = std::env::var_os("AQ_REGENERATE_COMMANDS").is_some();
+    let entries = published["commands"].as_array_mut().unwrap();
+    for name in [
+        "server.deploy",
+        "task.dependency.report",
+        "worker.rollout.show",
+        "worker.rollout.start",
+        "worker.slot.recover",
+    ] {
+        let spec = registry.get(name).unwrap();
+        if name == "task.dependency.report" {
+            assert!(spec.agent.is_some());
+        } else {
+            assert!(spec.agent.is_none());
+            assert!(spec.owner.is_some());
+            assert!(spec.supervisor.is_some());
+        }
+        let entry = generated["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|command| command["name"] == name)
+            .unwrap();
+        if regenerate {
+            entries.retain(|command| command["name"] != name);
+            entries.push(entry.clone());
+        } else {
+            assert!(entries.contains(entry), "{name}");
+        }
+    }
+    if regenerate {
+        entries.sort_by_key(|entry| entry["name"].as_str().unwrap().to_owned());
+        std::fs::write(
+            path,
+            format!("{}\n", serde_json::to_string_pretty(&published).unwrap()),
+        )
+        .unwrap();
+    }
+}
+
 #[test]
 fn supervisor_reads_declare_the_owner_query() {
     let r = Registry::new(&actions()).unwrap();

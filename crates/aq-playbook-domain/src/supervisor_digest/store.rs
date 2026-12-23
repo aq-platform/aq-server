@@ -516,6 +516,7 @@ pub async fn gather(
         #[cfg(feature = "project_environments")]
         environments,
         waiting,
+        dependency_waits: Vec::new(),
         context_truncated,
         completions,
         supervisors,
@@ -598,6 +599,7 @@ pub async fn tick<E: Debug>(
     worker_scope: WorkerScope<'_>,
     telemetry_degraded: bool,
     quota_refused_nodes: BTreeSet<Uuid>,
+    dependency_waits: impl AsyncFnOnce(u64) -> Vec<DependencyWait>,
     send: impl AsyncFn(&mut Transaction<'_, Postgres>, Uuid, &str, u64) -> std::result::Result<Uuid, E>,
 ) -> Result<Tick> {
     let (limits, _) = aq_role_settings::supervisor_limits(pool)
@@ -623,6 +625,13 @@ pub async fn tick<E: Debug>(
         let mut sources = gather(pool, now, &limits, worker_scope).await?;
         sources.telemetry_degraded = telemetry_degraded;
         sources.quota_refused_nodes = quota_refused_nodes;
+        if sources
+            .capacity
+            .last()
+            .is_some_and(|s| s.free_slots > 0 && now.saturating_sub(s.minute_ms) < 2 * MINUTE_MS)
+        {
+            sources.dependency_waits = dependency_waits(limits.digest_dependency_wait_ms).await;
+        }
         for (conversation, project) in due {
             let scope = project.map_or(Scope::Global, Scope::Project);
             if let Some(delivered) =

@@ -12283,7 +12283,7 @@
           }
         }
       },
-      "summary": "Deploy a commit of main and restart the server through the host (global supervisor and owner). Off until the owner turns it on in Settings (supervisor.server_deploy_enabled). The commit must be an ancestor of origin/main; the host builds it, migrates, restarts and rolls back to the previous build if the server is not healthy in time (typed error health_check_failed). server.status shows the deployed commit",
+      "summary": "Deploy a commit of main through the host (global supervisor and owner). Off until the owner turns it on in Settings (supervisor.server_deploy_enabled). The commit must be an ancestor of origin/main. A host configured for published images deploys the exact release image with database backup, readiness verification and automatic rollback. server.status shows the deployed commit",
       "target": {
         "rule": "own"
       }
@@ -16702,6 +16702,47 @@
     {
       "cli": [
         "task",
+        "dependency",
+        "report"
+      ],
+      "grant": "task.read",
+      "kind": "mutation",
+      "name": "task.dependency.report",
+      "owner_only": false,
+      "principals": {
+        "agent": {
+          "body": "params_with_api_version",
+          "params_digest": "sha256:c59a896c078d772a7ed616d9104f35526d9e1e9e33ad5280ebc4bfe86d82ee82",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "findings": {
+                "items": {
+                  "$ref": "protocol/agent-results/v1/dependency-finding.schema.json"
+                },
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "findings"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/agent/tasks/dependencies/report"
+          }
+        }
+      },
+      "summary": "Report what your task consumes from a blocker or a way to start from main",
+      "target": {
+        "rule": "attempt_task"
+      }
+    },
+    {
+      "cli": [
+        "task",
         "edit"
       ],
       "grant": "task.edit",
@@ -19985,6 +20026,259 @@
       "summary": "Revoke every node of a machine (idempotent)",
       "target": {
         "rule": "subject"
+      }
+    },
+    {
+      "cli": [
+        "worker",
+        "rollout",
+        "show"
+      ],
+      "grant": "server.admin",
+      "kind": "read",
+      "name": "worker.rollout.show",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:c81df1ad002a361f6875dd1242c165266f0094ef4786713e6f5eca6739fd5624",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "operation_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/worker-rollouts/{operation}"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:c81df1ad002a361f6875dd1242c165266f0094ef4786713e6f5eca6739fd5624",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "operation_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/worker-rollouts/{operation}"
+          }
+        }
+      },
+      "summary": "Read a worker rollout's retained state, canary attempt and result proof, and per-machine updates and rollbacks (global supervisor and owner)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "worker",
+        "rollout",
+        "start"
+      ],
+      "grant": "server.admin",
+      "kind": "mutation",
+      "name": "worker.rollout.start",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:81cd8cfd138bce62abdd2c51bd061bd70ff9f91e204f6b6e2d0bd1563033f6c0",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "canary_node_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              "revision": {
+                "pattern": "^[0-9a-f]{40}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id",
+              "canary_node_id",
+              "revision",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/worker-rollouts"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:81cd8cfd138bce62abdd2c51bd061bd70ff9f91e204f6b6e2d0bd1563033f6c0",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "canary_node_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              "revision": {
+                "pattern": "^[0-9a-f]{40}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id",
+              "canary_node_id",
+              "revision",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/worker-rollouts"
+          }
+        }
+      },
+      "summary": "Start a worker revision rollout through the host (global supervisor and owner). The named canary node must start and record a successful result with that exact revision before the rollout advances to the other hosted machines. Failed verification restores the preceding revision automatically. Read the retained proof and per-machine outcomes with worker.rollout.show",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "worker",
+        "slot",
+        "recover"
+      ],
+      "grant": "worker.admin",
+      "kind": "mutation",
+      "name": "worker.slot.recover",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:aec94e0f85c57560040491fbc1c44facb482279def2909176afabbbf7a07743f",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "archive_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "const": "slot_recover_archive_v1"
+              },
+              "node_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "slot": {
+                "maximum": 1024,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "node_id",
+              "operation_id",
+              "kind",
+              "slot",
+              "archive_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/worker-diagnostics/{node}"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:aec94e0f85c57560040491fbc1c44facb482279def2909176afabbbf7a07743f",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "archive_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "const": "slot_recover_archive_v1"
+              },
+              "node_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "slot": {
+                "maximum": 1024,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "node_id",
+              "operation_id",
+              "kind",
+              "slot",
+              "archive_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/worker-diagnostics/{node}"
+          }
+        }
+      },
+      "summary": "Queue recovery of a retained reconciliation archive when its original slot is idle",
+      "target": {
+        "rule": "own"
       }
     },
     {
