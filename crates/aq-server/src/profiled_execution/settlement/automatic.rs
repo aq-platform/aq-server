@@ -40,6 +40,7 @@ pub(crate) mod independent;
 pub(super) mod publication_retry;
 pub(super) mod rebase;
 pub(super) mod reviewed_revision;
+pub(crate) mod version_recovery;
 pub(crate) use reviewed_revision::{
     observe_reviewed_overlap_task, reviewed_overlap_owner_gates, reviewed_revision_owner_gates,
 };

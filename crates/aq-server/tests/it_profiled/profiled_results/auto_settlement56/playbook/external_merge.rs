@@ -653,3 +653,5 @@ mod stuck_merge;
 
 #[path = "external_merge/receipt_replay.rs"]
 mod receipt_replay;
+#[path = "external_merge/version_recovery.rs"]
+mod version_recovery;

@@ -46,7 +46,8 @@ pub(crate) fn requests_branches(node: &Value) -> bool {
         || pull_request_labels(node).next().is_some()
 }
 
-/// Pull requests whose head the task starts from (`git-pr:<number>`).
+/// The pull requests the task is bound to (`git-pr:<number>`, a plain
+/// decimal pull request number of the Home repository).
 fn requested_pull_requests(node: &Value) -> Result<BTreeSet<u64>, String> {
     pull_request_labels(node)
         .map(|number| {
@@ -54,9 +55,14 @@ fn requested_pull_requests(node: &Value) -> Result<BTreeSet<u64>, String> {
                 .parse::<u64>()
                 .ok()
                 .filter(|n| (1..=1_000_000_000).contains(n) && n.to_string() == number)
-                .ok_or_else(|| "exact pull request numbers in git-pr labels".to_owned())
+                .ok_or_else(|| "plain decimal pull request numbers in git-pr labels".to_owned())
         })
         .collect()
+}
+
+/// The frozen history alias of the head of pull request `number`.
+pub(crate) fn pull_request_alias(number: u64) -> String {
+    format!("requested/pull/{number}")
 }
 
 /// Retained results named as verification input (`git-result:<result id>`).
@@ -146,8 +152,9 @@ pub(crate) async fn offer(
             "git-branch labels outside results/ when git-result labels are present".into(),
         ));
     }
-    // Pull request pins use `requested/pull/<number>`.
-    if !pulls.is_empty() && names.iter().any(|n| *n == "pull" || n.starts_with("pull/")) {
+    // Pull request heads use `requested/pull/<number>`; a branch alias must not overlap.
+    let overlaps = names.iter().any(|n| *n == "pull" || n.starts_with("pull/"));
+    if overlaps && !pulls.is_empty() {
         return Err(tool(
             "git-branch labels outside pull/ when git-pr labels are present".into(),
         ));
@@ -158,9 +165,7 @@ pub(crate) async fn offer(
     }
     for number in pulls {
         let pin = pull_request_pin(state, admission, number).await?;
-        history
-            .branches
-            .insert(frozen::pull_request_alias(number), pin);
+        history.branches.insert(pull_request_alias(number), pin);
     }
     if names.is_empty() {
         return Ok(history);
@@ -169,7 +174,9 @@ pub(crate) async fn offer(
         .source_retention
         .as_ref()
         .ok_or_else(|| tool("the Home Git service".into()))?;
-    let follower = follower(state, runtime);
+    let follower = MainFollower::new(&state.store.pool, &runtime.config.git_socket, || {
+        u64::try_from((state.clock)().timestamp_millis()).unwrap_or(0)
+    });
     for name in names {
         let scope = Scope::new(
             admission.project_id,
@@ -192,20 +199,11 @@ pub(crate) async fn offer(
     Ok(history)
 }
 
-fn follower<'a>(
-    state: &'a AppState,
-    runtime: &'a crate::source_retention::Runtime,
-) -> MainFollower<'a, impl Fn() -> u64 + 'a> {
-    MainFollower::new(&state.store.pool, &runtime.config.git_socket, || {
-        u64::try_from((state.clock)().timestamp_millis()).unwrap_or(0)
-    })
-}
-
-/// Pin the head of open pull request `number`: AQ's records name the task
-/// whose branch backs it, and aq-git retains that branch's current head the
-/// way a `git-branch` request is retained. A pull request AQ did not record,
-/// one no longer open, or a head aq-git cannot retain is a typed hold: the
-/// attempt never starts without the head it was asked to work on.
+/// Pin the head of pull request `number` of this project's Home repository.
+/// The pull request is the one AQ recorded for a task of this project and
+/// repository; its head is that task's branch, which central aq-git syncs
+/// from the forge and retains now. Nothing is published or pushed. A pull
+/// request AQ cannot pin is a typed hold, never an attempt without its head.
 async fn pull_request_pin(
     state: &AppState,
     admission: &aq_admission::SourceAdmission,
@@ -222,51 +220,64 @@ async fn pull_request_pin(
             "Restore the central AQ Git service and AQ database; AQ rechecks on each scheduling pass.".into(),
         )
     };
-    let branch = match frozen::pull_request_branch(&state.store.pool, admission, number)
-        .await
-        .map_err(|_| unavailable())?
-    {
-        Some(Ok(branch)) => branch,
-        Some(Err(pr_state)) => {
-            return Err(gap(
-                "pull_request_not_open",
-                format!(
-                    "Pull request #{number} is {pr_state}. Name an open pull request, or remove the git-pr label."
-                ),
-            ));
-        }
-        None => {
-            return Err(gap(
-                "pull_request_not_recorded",
-                format!(
-                    "AQ has no record of pull request #{number} for a task of this project's Home repository. Name a pull request AQ opened, request its head branch with a git-branch label, or remove the git-pr label."
-                ),
-            ));
-        }
+    let recorded: Option<(Uuid, String)> = sqlx::query_as(
+        "SELECT pr.task_id,pr.state FROM delivery_pull_requests pr
+         WHERE pr.number=$1 AND EXISTS(SELECT 1 FROM profiled_launches l
+           WHERE l.execution_spec#>>'{task,task_id}'=pr.task_id::text
+             AND l.execution_spec#>>'{lifecycle,project_id}'=$2::uuid::text
+             AND l.execution_spec#>>'{source,repository_id}'=$3::uuid::text)
+         ORDER BY pr.state='open' DESC,pr.updated_at_ms DESC,pr.task_id LIMIT 1",
+    )
+    .bind(i64::try_from(number).unwrap_or(-1))
+    .bind(admission.project_id)
+    .bind(admission.repository_id)
+    .fetch_optional(&state.store.pool)
+    .await
+    .map_err(|_| unavailable())?;
+    let Some((task, pr_state)) = recorded else {
+        return Err(gap(
+            "pull_request_not_recorded",
+            format!(
+                "AQ has no record of pull request #{number} for a task of this project's Home repository. Name a pull request AQ opened for this project, or remove the git-pr label (a branch can be requested with git-branch:<name>)."
+            ),
+        ));
     };
+    if pr_state != "open" {
+        return Err(gap(
+            "pull_request_not_open",
+            format!("Pull request #{number} is {pr_state}. Reopen it, or remove the git-pr label."),
+        ));
+    }
     let runtime = state.source_retention.as_ref().ok_or_else(unavailable)?;
+    // The task's full branch ref, `refs/heads/aq/<task>`.
     let scope = Scope::new(
         admission.project_id,
         admission.repository_id,
         admission.repository_binding_generation,
-        &branch,
+        &aq_delivery::commands::task_branch(task),
     );
-    let sync = follower(state, runtime)
-        .current(&scope)
-        .await
-        .map_err(|error| {
-            tracing::warn!(project=%admission.project_id, pull_request=number, reference=%branch, ?error, "pull request head unavailable");
-            gap(
-                "head_unavailable",
-                format!(
-                    "Central AQ Git could not retain {branch}, the head branch of pull request #{number}. Check that the branch exists on the forge and that the Home binding's allowed_refs include it; AQ rechecks on each scheduling pass."
-                ),
-            )
-        })?;
-    Ok(Pin {
-        head: sync.head,
-        retention_handle: sync.retention_handle,
-    })
+    let follower = MainFollower::new(&state.store.pool, &runtime.config.git_socket, || {
+        u64::try_from((state.clock)().timestamp_millis()).unwrap_or(0)
+    });
+    match follower.current(&scope).await {
+        Ok(sync) => Ok(Pin {
+            head: sync.head,
+            retention_handle: sync.retention_handle,
+        }),
+        Err(error) => {
+            tracing::warn!(project=%admission.project_id, pull_request = number, reference=%scope.reference, ?error, "pull request head unavailable");
+            match error {
+                aq_delivery::DeliveryError::GitReadRefused { .. } => Err(gap(
+                    "head_unavailable",
+                    format!(
+                        "Central AQ Git cannot retain {}, the head branch of pull request #{number}. Check that the branch exists on the forge and that the Home binding allows it.",
+                        scope.reference
+                    ),
+                )),
+                _ => Err(unavailable()),
+            }
+        }
+    }
 }
 
 /// Pin retained result `result` at its exact head by the aq-git handle that
@@ -392,7 +403,7 @@ mod tests {
         assert!(!requests_branches(&json!({"labels":["result"]})));
     }
     #[test]
-    fn pull_request_requests_name_exact_numbers() {
+    fn pull_request_requests_name_plain_numbers() {
         let node = json!({"labels":["git-pr:585","git-pr:588","rebase"]});
         assert!(requests_branches(&node));
         assert_eq!(
@@ -400,9 +411,10 @@ mod tests {
             BTreeSet::from([585, 588])
         );
         assert!(requested(&node).unwrap().is_empty());
-        for bad in ["0", "0585", "-1", "+5", "5a", "", "1000000001", "#585"] {
+        assert_eq!(pull_request_alias(585), "requested/pull/585");
+        for bad in ["", "0", "0585", "#585", "-1", "1e3", "585 ", "10000000000"] {
             let node = json!({"labels":[format!("git-pr:{bad}")]});
-            assert!(requested_pull_requests(&node).is_err(), "{bad}");
+            assert!(requested_pull_requests(&node).is_err(), "{bad:?}");
         }
         assert!(!requests_branches(&json!({"labels":["pr:585"]})));
     }

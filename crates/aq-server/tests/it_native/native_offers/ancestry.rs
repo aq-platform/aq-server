@@ -164,6 +164,10 @@ impl Fixture {
                     let next = (!further && items.len() > 8).then_some("more-ready");
                     let page = if further { &items[8..] } else { &items[..items.len().min(8)] };
                     json!({"items":page,"next_cursor":next})
+                } else if uri.path().ends_with("/readiness") {
+                    let total = if uri.path().ends_with(&format!("/nodes/{task}/readiness")) { 4 } else { 0 };
+                    json!({"ready":true,"total_blockers":total,"satisfied_blockers":total,
+                        "unsatisfied_blocker_ids":[],"unsatisfied_blockers_truncated":false})
                 } else if uri.path().ends_with(&format!("/ready/{task}")) {
                     json!({"items":[root],"next_cursor":null})
                 } else if uri.path().ends_with(&format!("/ready/{sibling}")) {
@@ -2129,6 +2133,15 @@ async fn result_ready_is_not_repeated_after_attempt_authority_ends() {
 /// through their real owners with a retained checkpoint and immutable patch.
 #[tokio::test]
 async fn unpublished_fast_forward_sibling_race_can_retry_fresh_without_recreating_task() {
+    Box::pin(retained_binding_recovery(false)).await;
+}
+
+#[tokio::test]
+async fn conflicting_retained_binding_skips_task_and_offers_other_work_in_the_slot() {
+    Box::pin(retained_binding_recovery(true)).await;
+}
+
+async fn retained_binding_recovery(conflicting: bool) {
     use aq_machine_control::fresh::UNPUBLISHED_HOLD;
     use aq_server::profiled_execution::replacement::{self, Assessment};
     let mut f = Fixture::new(true, true).await;
@@ -2152,15 +2165,21 @@ async fn unpublished_fast_forward_sibling_race_can_retry_fresh_without_recreatin
         .bind(json!({"mode":"fast_forward","target":"refs/heads/main"}))
         .execute(&pool).await.unwrap();
     let first = super::node_slots::offered(&f.case, 1).await;
-    let sibling = super::node_slots::offered(&f.case, 2).await;
+    let sibling = if conflicting {
+        None // Leave other ready work available to the refused slot.
+    } else {
+        Some(super::node_slots::offered(&f.case, 2).await)
+    };
     let task = f.case.env.lineage.task_id;
     let predecessor = first.offered.lifecycle_binding.attempt_id;
     assert_eq!(first.offered.lifecycle_binding.task_id, task);
-    assert_eq!(
-        sibling.offered.lifecycle_binding.task_id,
-        f.case.second_task
-    );
-    for offer in [&first, &sibling] {
+    if let Some(sibling) = &sibling {
+        assert_eq!(
+            sibling.offered.lifecycle_binding.task_id,
+            f.case.second_task
+        );
+    }
+    for offer in std::iter::once(&first).chain(sibling.iter()) {
         assert_eq!(f.granted_base(offer).await.as_deref(), Some(OLD));
     }
     let context_url = format!(
@@ -2257,6 +2276,75 @@ async fn unpublished_fast_forward_sibling_race_can_retry_fresh_without_recreatin
         after, before,
         "task identity, content and all dependency edges stay"
     );
+    if conflicting {
+        // A previous binding survives while the task is eligible for a fresh
+        // admission, as in the production failure. It must never be overwritten.
+        sqlx::query("INSERT INTO retained_local_integration_attempts(operation_id,attempt_id) VALUES($1,$2)")
+            .bind(operation).bind(predecessor).execute(&pool).await.unwrap();
+        // A sequence survives rollback and proves publication reached the
+        // conflicting insert before moving on to the sibling.
+        sqlx::raw_sql(
+            "CREATE SEQUENCE retained_binding_insert_calls;
+             CREATE FUNCTION observe_retained_binding() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+               PERFORM nextval('retained_binding_insert_calls');
+               RETURN NEW;
+             END $$;
+             CREATE TRIGGER observe_retained_binding BEFORE INSERT
+             ON retained_local_integration_attempts FOR EACH ROW
+             EXECUTE FUNCTION observe_retained_binding();",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let other = f.offer().await;
+        assert_eq!(other.offered.lifecycle_binding.task_id, f.case.second_task);
+        let reached_insert: bool =
+            sqlx::query_scalar("SELECT is_called FROM retained_binding_insert_calls")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(
+            reached_insert,
+            "publication must encounter the conflicting identity"
+        );
+        assembled(&f.case).await;
+        assert!(aq_machine_control::offer_assembly::current(project, task).is_none());
+        let attempts: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM execution_attempts WHERE task_id=$1")
+                .bind(task)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(attempts, 1, "refused candidate attempt must roll back");
+        let saved: Uuid = sqlx::query_scalar(
+            "SELECT attempt_id FROM retained_local_integration_attempts WHERE operation_id=$1",
+        )
+        .bind(operation)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(saved, predecessor);
+        return;
+    }
+    // Reproduce an already-recorded binding at the insert seam. The duplicate
+    // must be accepted without UPDATE (the production table is immutable).
+    sqlx::raw_sql(
+        "CREATE FUNCTION replay_retained_binding() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           IF pg_trigger_depth() = 1 THEN
+             INSERT INTO retained_local_integration_attempts(operation_id,attempt_id)
+             VALUES(NEW.operation_id,NEW.attempt_id);
+           END IF;
+           RETURN NEW;
+         END $$;
+         CREATE TRIGGER replay_retained_binding BEFORE INSERT
+         ON retained_local_integration_attempts FOR EACH ROW
+         EXECUTE FUNCTION replay_retained_binding();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     let next = f.offer().await;
     assert_eq!(next.offered.lifecycle_binding.task_id, task);
     assert_ne!(next.offered.lifecycle_binding.attempt_id, predecessor);

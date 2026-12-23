@@ -18,9 +18,11 @@ git status --short
 ```
 
 With `AQ_CHANNEL` set in a managed AQ v2 task sandbox, run `aq whoami` to get
-the workspace, task, attempt, and session IDs and the current grants. Use
-the agent channel if the sandbox has no `aq` binary:
-`curl -sS --unix-socket "${AQ_CHANNEL#unix:}" -H 'Content-Type: application/json' -d '{"params":{}}' http://aq/api/v1/commands/whoami`. The worktree
+the workspace, task, attempt, and session IDs and the current grants. If
+the sandbox has no `aq` CLI, send the same request through the channel:
+`curl -sS --unix-socket "${AQ_CHANNEL#unix:}" -H 'Content-Type: application/json' -d '{"params":{}}' http://aq/api/v1/commands/whoami`.
+A task bound to a pull request with `git-pr:<number>` finds that pull
+request's head as `requested/pull/<number>` in `/aq/git-source`. The worktree
 path and HEAD come from Git. Stay in the assigned checkout and follow its
 task and review instructions.
 

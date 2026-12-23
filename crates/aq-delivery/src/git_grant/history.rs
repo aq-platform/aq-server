@@ -62,47 +62,6 @@ pub fn result_alias(report: Uuid) -> String {
     format!("requested/results/{report}")
 }
 
-/// The frozen history alias of the head of pull request `number`, which a
-/// task names as its starting point.
-pub fn pull_request_alias(number: u64) -> String {
-    format!("requested/pull/{number}")
-}
-
-/// The task branch (`refs/heads/aq/<task>`) of the AQ task whose open pull request is `number` in
-/// this project's repository, read from AQ's records only. `Ok(None)` when
-/// AQ recorded no such pull request; `Err(state)` when the latest recorded
-/// one is no longer open.
-pub async fn pull_request_branch(
-    db: impl sqlx::PgExecutor<'_>,
-    source: &SourceAdmission,
-    number: u64,
-) -> sqlx::Result<Option<Result<String, String>>> {
-    let number = i64::try_from(number).unwrap_or(-1);
-    let row: Option<(Uuid, String)> = sqlx::query_as(
-        "SELECT pr.task_id,pr.state FROM delivery_pull_requests pr
-         WHERE pr.number=$1 AND EXISTS (
-           SELECT 1 FROM delivery_pushed_results p
-           JOIN profiled_launches l ON l.attempt_id=p.attempt_id
-           WHERE p.task_ref=$4||pr.task_id::text
-             AND l.execution_spec#>>'{lifecycle,project_id}'=$2::uuid::text
-             AND l.execution_spec#>>'{source,repository_id}'=$3::uuid::text)
-         ORDER BY pr.state='open' DESC,pr.updated_at_ms DESC,pr.task_id LIMIT 1",
-    )
-    .bind(number)
-    .bind(source.project_id)
-    .bind(source.repository_id)
-    .bind(TASK_BRANCH_PREFIX)
-    .fetch_optional(db)
-    .await?;
-    Ok(row.map(|(task, state)| {
-        if state == "open" {
-            Ok(task_branch(task))
-        } else {
-            Err(state)
-        }
-    }))
-}
-
 /// Why a named result cannot be pinned from central aq-git.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResultGap {

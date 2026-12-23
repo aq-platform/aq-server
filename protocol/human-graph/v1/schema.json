@@ -4581,15 +4581,14 @@
           },
           {
             "type": "object",
-            "description": "The task names pull request `pull_request` (`git-pr:<number>` label) as its starting point and AQ cannot pin that pull request's head from central aq-git as `requested/pull/<number>` in the attempt's Git history. `reason` is the server reason code and `action` the next action; no attempt starts without the head. `recorded_at_ms` is the last change.",
+            "description": "The task is bound to pull request `pull_request` (`git-pr:<number>` label) and AQ cannot pin that pull request's head from central aq-git for the attempt's Git history, so no attempt starts without it. `reason` is the server reason code and `action` the next action. `recorded_at_ms` is the last change.",
             "properties": {
               "code": {
                 "const": "pull_request_head_unavailable"
               },
               "pull_request": {
                 "type": "integer",
-                "minimum": 1,
-                "maximum": 1000000000
+                "minimum": 1
               },
               "reason": {
                 "type": "string",

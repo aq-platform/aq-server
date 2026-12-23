@@ -5,6 +5,8 @@ use aq_playbook_host::runner::{
 
 pub trait Probe: Send + Sync {
     fn loaded(&self) {}
+    /// Before each commit (`compare_and_swap`).
+    fn swapping(&self) {}
     fn supports_catalog(&self) -> bool {
         false
     }
@@ -76,6 +78,7 @@ impl<P: Probe> Storage for Observed<P> {
         revision: u64,
         state: &State,
     ) -> Result<u64, StorageError> {
+        self.probe.swapping();
         self.inner
             .compare_and_swap(namespace, owner, revision, state)
     }
