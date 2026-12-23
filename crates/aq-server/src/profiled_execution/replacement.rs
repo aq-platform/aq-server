@@ -162,6 +162,7 @@ async fn assess_on(
         && sql::delivery_unpublished(conn, task)
             .await
             .map_err(internal)?
+        && !super::local_integration::owner_retry_ready(conn, task).await?
     {
         return Ok(Assessment::Blocked(
             "replacement_after_unpublished_delivery_needs_new_source",
@@ -236,9 +237,10 @@ pub async fn override_budget(
     {
         return Err(AppError::Conflict("project_revision_changed".into()));
     }
-    let known = (holds::is_budget_hold(code) || code == "stall_quarantined")
-        && holds::has_overrides(&mut tx).await.map_err(internal)?;
     let anchored = !o.attempt_id.is_nil();
+    let known = (code != super::local_integration::ATTEMPT_CONFLICT || anchored)
+        && (holds::is_budget_hold(code) || code == "stall_quarantined")
+        && holds::has_overrides(&mut tx).await.map_err(internal)?;
     let latest = if anchored {
         aq_machine_control::owner_retry::predecessor(&mut tx, task).await
     } else {
@@ -528,6 +530,13 @@ pub async fn fresh_base(
     use aq_delivery::main_sync::{MainFollower, OfferAncestry};
     use aq_role_settings::refusals::DeliveryAncestryWait;
     let pool = &state.store.pool;
+    // A reasoned retained-integration retry resumes the retained task head.
+    // It must not turn an unchanged result into a fresh-source admission.
+    let mut conn = pool.acquire().await.map_err(internal)?;
+    if super::local_integration::owner_retry_ready(&mut conn, task).await? {
+        return Ok(false);
+    }
+    drop(conn);
     let row: Option<(bool, Vec<u8>)> = sqlx::query_as(
         "SELECT EXISTS(SELECT 1 FROM profiled_result_heads h JOIN delivery_decisions d ON d.result_id=h.report_id
            WHERE h.attempt_id=x.attempt_id AND d.decision='returned' AND d.update_from_main)

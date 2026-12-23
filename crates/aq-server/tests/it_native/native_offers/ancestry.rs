@@ -2413,6 +2413,116 @@ async fn retained_binding_recovery(conflicting: bool) {
         "old history/export remains alongside new source"
     );
     assert!(bases.contains(&OLD.to_owned()) && bases.contains(&NEW.to_owned()));
+
+    // Regression: a finished integration used its one automatic attempt. A
+    // reasoned owner retry must resume its saved task head, once, rather than
+    // confirm an empty receipt or silently start over on main.
+    let integration_attempt = next.offered.lifecycle_binding.attempt_id;
+    let integration_report = super::handoff::unpublished(&mut f.case, &next, SECOND_MERGE).await;
+    let now = (f.case.env.env.state.clock)().timestamp_millis();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL aq.settlement_owner='aq.settlement-owner.auto.1'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO profiled_auto_settlements(report_id,attempt_id,policy_actor,disposition,reason,evidence,created_at_ms,updated_at_ms) VALUES($1,$2,'aq.settlement.default-policy@1','rework_required','delivery_unpublished','{}',$3,$3)")
+        .bind(integration_report).bind(integration_attempt).bind(now).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        replacement::assess_task(&f.case.env.env.state, task, now as u64)
+            .await
+            .unwrap()
+            .blocked(),
+        Some("retained_integration_attempt_exhausted")
+    );
+    let (status, refused) = super::holds::retry_with(&f.case, Uuid::new_v4(), None, false).await;
+    assert_eq!(status, 422, "{refused}");
+    assert_eq!(
+        refused["error"]["code"]
+            .as_str()
+            .or_else(|| refused["code"].as_str()),
+        Some("retained_integration_attempt_exhausted"),
+        "{refused}"
+    );
+    let retry_operation = Uuid::new_v4();
+    let retry_request = json!({"operation_id":retry_operation,"reason":"Resume retained integration after internal error",
+        "params":{"project_id":project,"task_id":task,"expected_version":"1"}});
+    for _ in 0..2 {
+        let receipt =
+            super::holds::supervisor_command(&f.case, &token, "task.retry", &retry_request).await;
+        assert_eq!(receipt["data"]["disposition"], "confirmed", "{receipt}");
+        assert!(
+            receipt.to_string().contains("replacement_release"),
+            "{receipt}"
+        );
+    }
+    let overrides: i64 = sqlx::query_scalar("SELECT count(*) FROM task_limit_overrides WHERE operation_id=$1 AND attempt_id=$2 AND hold_code='retained_integration_attempt_exhausted'")
+        .bind(retry_operation).bind(integration_attempt).fetch_one(&pool).await.unwrap();
+    assert_eq!(overrides, 1);
+    let comments = super::holds::system_comments(&f.case, task).await;
+    assert_eq!(
+        comments
+            .iter()
+            .filter(
+                |(_, body)| body.contains("retained_integration_attempt_exhausted")
+                    && body.contains("Resume retained integration")
+            )
+            .count(),
+        1
+    );
+    let current: Value = reqwest::get(&context_url)
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(current["node"]["version"], 2, "{current}");
+    let resumed = f.offer().await;
+    assert_eq!(resumed.offered.lifecycle_binding.task_id, task);
+    assert_eq!(
+        f.granted_base(&resumed).await.as_deref(),
+        Some(SECOND_MERGE)
+    );
+    let payload = super::launches::startup_text(&f.case, &resumed).await;
+    assert!(payload.contains("resumes from the retained task branch head"));
+    let consumed: (Uuid, Uuid, Uuid) = sqlx::query_as("SELECT integration_operation,predecessor,attempt_id FROM retained_local_integration_retry_attempts WHERE operation_id=$1")
+        .bind(retry_operation).fetch_one(&pool).await.unwrap();
+    assert_eq!(
+        consumed,
+        (
+            operation,
+            integration_attempt,
+            resumed.offered.lifecycle_binding.attempt_id
+        )
+    );
+    let original_binding: Uuid = sqlx::query_scalar(
+        "SELECT attempt_id FROM retained_local_integration_attempts WHERE operation_id=$1",
+    )
+    .bind(operation)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(original_binding, integration_attempt);
+    let resumed_report = super::handoff::unpublished(&mut f.case, &resumed, SECOND_MERGE).await;
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL aq.settlement_owner='aq.settlement-owner.auto.1'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO profiled_auto_settlements(report_id,attempt_id,policy_actor,disposition,reason,evidence,created_at_ms,updated_at_ms) VALUES($1,$2,'aq.settlement.default-policy@1','rework_required','delivery_unpublished','{}',$3,$3)")
+        .bind(resumed_report).bind(resumed.offered.lifecycle_binding.attempt_id).bind(now).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let replay =
+        super::holds::supervisor_command(&f.case, &token, "task.retry", &retry_request).await;
+    assert_eq!(replay["data"]["disposition"], "confirmed", "{replay}");
+    assert_eq!(
+        replacement::assess_task(&f.case.env.env.state, task, now as u64)
+            .await
+            .unwrap()
+            .blocked(),
+        Some("retained_integration_attempt_exhausted"),
+        "one owner operation authorizes only one replacement"
+    );
 }
 
 #[tokio::test]

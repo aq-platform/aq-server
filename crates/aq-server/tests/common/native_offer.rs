@@ -560,6 +560,12 @@ async fn setup_with(
         );
         *written.lock().unwrap() = op["patch"]["metadata"].clone();
         node["metadata"] = op["patch"]["metadata"].clone();
+        if node["metadata"]
+            .get("aq:retained_integration_retry")
+            .is_some()
+        {
+            node["version"] = json!(op["expected_version"].as_u64().unwrap() + 1);
+        }
         let result = json!({"change_set_id":Uuid::new_v4(),"results":[node]});
         std::future::ready(([("X-AQ-Graph-API-Version", "1")], axum::Json(result)))
     });
@@ -569,6 +575,9 @@ async fn setup_with(
         let mut node = node.clone();
         let other = other.clone();
         node["metadata"] = peer_metadata.lock().unwrap().clone();
+        if node["metadata"].get("aq:retained_integration_retry").is_some() {
+            node["version"] = json!(2);
+        }
         node["labels"] = json!(*peer_labels.lock().unwrap());
         let second = second.clone();
         let mode = peer_mode.load(Ordering::SeqCst);

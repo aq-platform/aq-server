@@ -88,6 +88,9 @@ pub fn valid_code(code: &str) -> bool {
 pub fn phrase(code: &str) -> String {
     let fixed = match code {
         "lineage_retry_budget_exhausted" => "its retry budget is exhausted",
+        "retained_integration_attempt_exhausted" => {
+            "its retained integration attempt is exhausted (retry with an explicit owner reason to authorize one replacement from the retained task head)"
+        }
         "lineage_cost_budget_exhausted" => "its cost budget is exhausted",
         "replacement_policy_retry_budget_exhausted" => {
             "the catalog retry policy's maximum attempts are used up"
@@ -180,8 +183,9 @@ pub fn is_budget_hold(code: &str) -> bool {
 }
 /// `code` as the fixed code of a limit hold, if it is one.
 pub fn budget_code(code: &str) -> Option<&'static str> {
-    const CODES: [&str; 9] = [
+    const CODES: [&str; 10] = [
         "lineage_retry_budget_exhausted",
+        "retained_integration_attempt_exhausted",
         "lineage_cost_budget_exhausted",
         "never_granted_retry_bound_exhausted",
         "replacement_policy_retry_budget_exhausted",
@@ -385,7 +389,8 @@ pub fn is_hold(code: &str) -> bool {
     code.ends_with("_budget_exhausted")
         || matches!(
             code,
-            "never_granted_retry_bound_exhausted"
+            "retained_integration_attempt_exhausted"
+                | "never_granted_retry_bound_exhausted"
                 | "replacement_project_revision_changed"
                 | "replacement_after_unpublished_delivery_needs_new_source"
                 | crate::fresh::HANDOFF_HOLD
