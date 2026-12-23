@@ -154,6 +154,12 @@ pub struct Case {
     pub blockers: Arc<std::sync::Mutex<Vec<(Uuid, &'static str)>>>,
     /// Cross-project prerequisites appear in the aggregate, outside local Context.
     pub remote_blockers: Arc<std::sync::Mutex<Vec<(Uuid, &'static str)>>>,
+    /// Cross-project `blocks` edges into the task as Graph's dependency list
+    /// reports them, `(edge_id, blocker_id, blocker_state)`: neither the
+    /// aggregate nor the ready list counts them, as a Graph that leaves remote
+    /// edges out of readiness does. Each committed cross-project add is
+    /// listed here with an active blocker.
+    pub cross_edges: Arc<std::sync::Mutex<Vec<(Uuid, Uuid, &'static str)>>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -720,13 +726,42 @@ async fn setup_with(
         }
     }));
     let cross_edges = edges.clone();
+    let cross_listed = Arc::new(std::sync::Mutex::new(
+        Vec::<(Uuid, Uuid, &'static str)>::new(),
+    ));
+    let (cross_added, cross_read) = (cross_listed.clone(), cross_listed.clone());
     let cross = axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
         let edge = json!({"id":body["operation_id"],"source":body["change"]["blocker_id"],
             "target":body["task_id"],"edge_type":"blocks"});
         cross_edges.lock().unwrap().push(edge);
+        let id = |v: &Value| v.as_str().unwrap().parse::<Uuid>().unwrap();
+        let (edge, blocker) = (id(&body["operation_id"]), id(&body["change"]["blocker_id"]));
+        let mut listed = cross_added.lock().unwrap();
+        if !listed.iter().any(|(e, ..)| *e == edge) {
+            listed.push((edge, blocker, "active"));
+        }
         std::future::ready((
             [("X-AQ-Graph-API-Version", "1")],
             axum::Json(json!({"edge_id":body["operation_id"],"version":"2"})),
+        ))
+    })
+    .get(move |uri: axum::http::Uri| {
+        let for_task = uri.query().is_some_and(|q| q.contains(&format!("task_id={task}")));
+        let remote_project = Uuid::new_v5(&task, b"aq.test.remote-project");
+        let items: Vec<Value> = cross_read
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|_| for_task)
+            .map(|(edge, blocker, state)| {
+                json!({"edge_id":edge,"direction":"incoming","satisfied":*state == "completed",
+                    "other":{"project_id":remote_project,"workspace_id":Uuid::new_v5(&task, b"aq.test.remote-workspace"),
+                        "task_id":blocker,"title":"Remote prerequisite","task_state":state}})
+            })
+            .collect();
+        std::future::ready((
+            [("X-AQ-Graph-API-Version", "1")],
+            axum::Json(json!({"task_id":task,"version":"1","can_add":true,"items":items,"next_cursor":null})),
         ))
     });
     let app = app
@@ -1340,6 +1375,7 @@ async fn setup_with(
         source_inventories,
         blockers,
         remote_blockers,
+        cross_edges: cross_listed,
         lfs_manifests,
         lfs_peer,
         second_task,

@@ -311,3 +311,141 @@ impl Page {
         Ok(reply)
     }
 }
+
+/// A live cross-project `blocks` edge into a task, as Graph's dependency list
+/// reports it (`GET .../cross-project-dependencies?task_id=`). Graph's
+/// readiness aggregate and ready list can leave these edges out, so the
+/// scheduler and the task views read them here as well.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Incoming {
+    pub edge_id: Uuid,
+    /// The prerequisite task in the other project; None when Graph withheld it.
+    pub blocker_id: Option<Uuid>,
+    pub blocker_project_id: Option<Uuid>,
+    pub blocker_state: Option<String>,
+    pub satisfied: bool,
+}
+
+/// The incoming edges of one page of Graph's dependency list for `task`, and
+/// the next cursor. None when the page is not one for `task` or is malformed.
+/// Outgoing rows (tasks this one blocks) are skipped.
+pub fn incoming(page: &Value, task: Uuid) -> Option<(Vec<Incoming>, Option<Uuid>)> {
+    if page["task_id"] != json!(task) && !page["task_id"].is_null() {
+        return None;
+    }
+    let mut out = Vec::new();
+    let items = page["items"].as_array()?;
+    for item in items {
+        let edge_id: Uuid = item["edge_id"].as_str()?.parse().ok()?;
+        let satisfied = item["satisfied"].as_bool()?;
+        if edge_id.is_nil() {
+            return None;
+        }
+        match item["direction"].as_str()? {
+            "incoming" => {}
+            "outgoing" => continue,
+            _ => return None,
+        }
+        let other = &item["other"];
+        let id = |k: &str| other[k].as_str().and_then(|s| s.parse::<Uuid>().ok());
+        let state = other["task_state"]
+            .as_str()
+            .filter(|s| matches!(*s, "draft" | "active" | "completed" | "canceled"));
+        out.push(Incoming {
+            edge_id,
+            blocker_id: id("task_id").filter(|id| !id.is_nil() && *id != task),
+            blocker_project_id: id("project_id"),
+            blocker_state: state.map(str::to_owned),
+            satisfied,
+        });
+    }
+    let next = match &page["next_cursor"] {
+        Value::Null => None,
+        v => Some(v.as_str()?.parse().ok()?),
+    };
+    if next.is_some_and(|id| items.last().is_none_or(|e| e["edge_id"] != json!(id))) {
+        return None;
+    }
+    Some((out, next))
+}
+
+impl Incoming {
+    /// The work view's blocker row. Another project's task title is not
+    /// shown: the caller may lack access to that project.
+    pub fn blocker(&self) -> Value {
+        json!({"edge_id":self.edge_id,"id":self.blocker_id,"title":null,
+            "task_state":self.blocker_state,"satisfied":self.satisfied,
+            "project_id":self.blocker_project_id})
+    }
+    /// The graph view's edge row.
+    pub fn edge(&self) -> Value {
+        json!({"edge_id":self.edge_id,"blocker_id":self.blocker_id,
+            "blocker_project_id":self.blocker_project_id,
+            "task_state":self.blocker_state,"satisfied":self.satisfied})
+    }
+}
+
+#[cfg(test)]
+mod incoming_tests {
+    use super::*;
+    use crate::BlockerSummary;
+
+    fn page(task: Uuid, blocker: Uuid, edge: Uuid, state: &str) -> Value {
+        json!({"task_id":task,"version":"3","can_add":true,"next_cursor":null,"items":[
+            {"edge_id":edge,"direction":"incoming","satisfied":state == "completed",
+             "other":{"project_id":Uuid::from_u128(9),"workspace_id":Uuid::from_u128(8),
+                "task_id":blocker,"title":"remote","task_state":state}},
+            {"edge_id":Uuid::from_u128(7),"direction":"outgoing","satisfied":false,"other":null}]})
+    }
+
+    #[test]
+    fn incoming_lists_only_blockers_of_the_task() {
+        let (task, blocker, edge) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        let (edges, next) = incoming(&page(task, blocker, edge, "active"), task).unwrap();
+        assert_eq!(next, None);
+        assert_eq!(
+            edges,
+            vec![Incoming {
+                edge_id: edge,
+                blocker_id: Some(blocker),
+                blocker_project_id: Some(Uuid::from_u128(9)),
+                blocker_state: Some("active".into()),
+                satisfied: false,
+            }]
+        );
+        assert_eq!(edges[0].blocker()["title"], Value::Null);
+        assert!(incoming(&page(task, blocker, edge, "active"), Uuid::from_u128(5)).is_none());
+        let mut bad = page(task, blocker, edge, "active");
+        bad["next_cursor"] = json!(Uuid::from_u128(4));
+        assert!(
+            incoming(&bad, task).is_none(),
+            "cursor must name the last edge"
+        );
+    }
+
+    #[test]
+    fn an_open_cross_project_blocker_makes_a_ready_aggregate_not_ready() {
+        let ready = json!({"ready":true,"total_blockers":0,"satisfied_blockers":0,
+            "unsatisfied_blocker_ids":[],"unsatisfied_blockers_truncated":false});
+        let (task, blocker, edge) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        let (open, _) = incoming(&page(task, blocker, edge, "active"), task).unwrap();
+        let summary = BlockerSummary::parse(&ready)
+            .unwrap()
+            .with_cross_project(&open);
+        assert!(!summary.ready);
+        assert_eq!((summary.total, summary.satisfied), (1, 0));
+        assert_eq!(summary.unsatisfied, vec![blocker]);
+        let (done, _) = incoming(&page(task, blocker, edge, "completed"), task).unwrap();
+        let summary = BlockerSummary::parse(&ready)
+            .unwrap()
+            .with_cross_project(&done);
+        assert!(summary.ready);
+        // A blocker the aggregate already names is not counted twice.
+        let named = json!({"ready":false,"total_blockers":1,"satisfied_blockers":0,
+            "unsatisfied_blocker_ids":[blocker],"unsatisfied_blockers_truncated":false});
+        let summary = BlockerSummary::parse(&named)
+            .unwrap()
+            .with_cross_project(&open);
+        assert_eq!((summary.total, summary.unsatisfied.len()), (1, 1));
+    }
+}
