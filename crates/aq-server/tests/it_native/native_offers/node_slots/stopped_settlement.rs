@@ -463,3 +463,92 @@ async fn an_expired_execution_deadline_settles_a_handed_off_stopped_attempt() {
         Settlement::Unchanged
     );
 }
+
+/// A terminal custody acknowledgement is independent of the agent channel and
+/// of hot retention. Once the unchanged worker has finished retaining its source,
+/// it can confirm the existing input export while its slot is still finishing.
+/// That acknowledgement alone must not steal a still-pending result report.
+#[tokio::test]
+async fn terminal_custody_confirmation_does_not_steal_a_finishing_workers_report() {
+    use aq_profiled_state::terminal_retention::{Owner, Reply, Request, RetentionIdentity};
+    let mut c = setup().await;
+    let start = stopped(&mut c).await;
+    let attempt = start.binding.attempt_id;
+    let state = &c.env.env.state;
+    let now = (state.clock)().timestamp_millis() as u64;
+    report_slots(&c, now - 1, [1]).await;
+    assert_eq!(
+        stopped_settlement::settle(state, attempt).await.unwrap(),
+        Settlement::Partial
+    );
+    assert_eq!(show(&c, attempt).await["retention"]["kind"], "pending");
+    let mut tx = c.env.env.pool.begin().await.unwrap();
+    let linked =
+        aq_server::profiled_execution::source_exports::load_linked_locked(&mut tx, attempt)
+            .await
+            .unwrap();
+    let manifest = linked.manifest().clone();
+    tx.commit().await.unwrap();
+    let hot = super::authority_state(&c, attempt).await;
+    let request = Request {
+        schema_version: 1,
+        operation_id: Uuid::new_v4(),
+        binding: start.binding.clone(),
+        owner: Owner {
+            reservation_id: start.reservation_id,
+            guardian_id: start.guardian_id,
+            launch_id: start.launch_id,
+        },
+        grant_id: start.grant_id,
+        stopped_receipt: serde_json::from_value(hot["stop"]["receipt"].clone()).unwrap(),
+        retention: RetentionIdentity::SourceExport {
+            artifact_id: manifest.artifact_id,
+            manifest_digest: serde_json::from_value(json!(manifest.manifest_digest)).unwrap(),
+            checkpoint: manifest.checkpoint.hex,
+        },
+    };
+    let reply = aq_server::profiled_execution::terminal_retention::confirm(
+        state,
+        &auth(&c).await,
+        &request,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(reply, Reply::Confirmed { .. }), "{reply:?}");
+    // Confirmation itself grants nothing and never changes the hot projection.
+    assert_eq!(show(&c, attempt).await["retention"]["kind"], "pending");
+    assert_eq!(
+        stopped_settlement::settle(state, attempt).await.unwrap(),
+        Settlement::Unchanged
+    );
+    let finishing = show(&c, attempt).await;
+    assert_eq!(finishing["retention"]["kind"], "pending");
+    assert_eq!(
+        finishing["stopped_settlement"]["source_disposition"],
+        "worker_report_pending"
+    );
+    assert_eq!(
+        finishing["stopped_settlement"]["evidence"]["source"]["blocker"],
+        "stopped_report_recovery_required"
+    );
+    assert!(blockers(&finishing).contains(&"source_not_retained".to_owned()));
+    // The worker finishes. Only now may the source owner close the gap.
+    report_slots(&c, now, []).await;
+    let progress = stopped_settlement::Sweep::default()
+        .tick(state)
+        .await
+        .unwrap();
+    assert_eq!(
+        (progress.inspected, progress.closed, progress.refused),
+        (1, 1, 0)
+    );
+    let view = show(&c, attempt).await;
+    assert_eq!(view["effects"]["kind"], "quiescent", "{view}");
+    assert_eq!(view["retention"]["kind"], "retained", "{view}");
+    assert_eq!(view["stopped_settlement"]["trigger"], "slot_freed");
+    assert_eq!(
+        view["stopped_settlement"]["evidence"]["terminal_retention_confirmed"],
+        true
+    );
+    assert_eq!(blockers(&view), Vec::<String>::new());
+}

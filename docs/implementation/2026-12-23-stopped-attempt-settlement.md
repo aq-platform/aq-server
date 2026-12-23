@@ -63,16 +63,22 @@ worker build 32d0684c.
 
 ## Change
 
-A verified stop without a result now triggers the independent sweep immediately.
-Reported results keep the existing worker-finishing grace. The sweep commits
-ledger reconciliation and a typed source-inspection explanation before remote Git I/O.
-A remote timeout therefore cannot erase effects progress. Checkpoints, pushed
-result heads and central task branches can establish custody while a slot remains
-held. Missing source before the existing grace/deadline/freed-slot boundary does
-not fall back to the input export or give up an owed push: it records
-`stopped_source_recovery_required` and the supported worker recovery command.
-Existing later fallback semantics are unchanged. Claims are not released, results
-are not invented and no task is retried, abandoned or disposed by this change.
+A verified stop without a result now triggers ledger reconciliation immediately.
+The sweep commits that progress and a typed recovery explanation before remote
+Git I/O, so cancellation of a source read cannot erase effects progress.
+
+Source still observes the existing freed-slot/deadline/report-grace boundary.
+A moved task branch can contain an intermediate agent checkpoint, and even a
+terminal-retention confirmation can precede the worker's result report. Neither
+is permission to steal the worker's final work or a pending result. While it is
+finishing, `stopped_source_recovery_required` names the supported recovery command;
+after terminal custody confirmation, `stopped_report_recovery_required` explains
+that the original report may still be owed. The command replays the original
+source/report journal. Reported results keep their existing finishing grace.
+
+Once the boundary is reached, existing checkpoint, task-branch and input-export
+custody rules apply automatically. Claims are not released, results are not
+invented and no task is retried, abandoned or disposed by this change.
 
 ## Recovery after deployment
 
@@ -129,16 +135,20 @@ above also documents supported recovery for recurrence.
 
 The native server integration test re-adopts a running attempt onto a new boot,
 loses a channel renewal answer and observes an actual `id_conflict` on its
-old-version retry even with PR1059's first-issuance fix present. It records a stop with no result and verifies the typed
-recovery path and subsequent settlement without that channel. A companion test
-reproduces the missing-result boundary followed by a recovery push with no new
-worker submission. These exercise real server owners, not a physical worker. A separate test exhausts the terminal-upload
-pool and observes a real `database_busy` HTTP refusal before sweeping the stop.
-Both finish at quiescent effects and retained central source without advancing
-the execution/report grace clock. A barrier-based cancellation test verifies
-that ledger progress survives an interrupted central source read and a new
-sweep completes it. Native slot tests also verify that local source
-stays protected while held and settles when the slot is freed or deadline expires.
+old-version retry even with PR1059's first-issuance fix present. It records a stop
+with no result and verifies typed recovery and subsequent settlement without
+restoring that channel. A companion regression proves that an intermediate moved
+branch cannot discard still-unretained final work.
+
+A real terminal-retention confirmation test verifies that its existing API can
+acknowledge custody while hot retention is pending. That acknowledgement alone
+must not make replacement eligible while a result can still be in flight; the
+next freed-slot sweep settles it. Another test exhausts the terminal-upload pool
+and observes a real `database_busy` HTTP refusal: effects still reconcile, the
+blocker is actionable, and the existing legacy overdue boundary settles source.
+A barrier-based cancellation test verifies that ledger progress survives an
+interrupted central source read and a new sweep completes it. These exercise real
+server owners and PostgreSQL, not a physical worker.
 
 ## Separate limitation noticed during review
 

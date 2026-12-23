@@ -272,8 +272,9 @@ async fn the_retired_receipt_inventory_route_answers_gone() {
 
 /// Re-adoption can lose the agent channel's commands and final claim. Reproduce
 /// that server boundary: a verified stop, no result, no new slot report and no
-/// worker effects submission. A later recovery push must settle on the next pass
-/// without waiting thirty minutes or issuing another worker command.
+/// worker effects submission. An intermediate pushed branch must not release
+/// final local work while custody is still unconfirmed. The existing overdue
+/// boundary remains available to a legacy worker that cannot confirm custody.
 #[tokio::test]
 async fn a_stop_with_lost_worker_commands_settles_when_recovery_pushes_its_source() {
     let (mut f, _, mut report) = prepare(true, true).await;
@@ -296,6 +297,17 @@ async fn a_stop_with_lost_worker_commands_settles_when_recovery_pushes_its_sourc
     );
     let head = "8".repeat(40);
     *served.at.lock().unwrap() = Some(head.clone());
+    assert_eq!(
+        stopped_settlement::settle(&f.state, attempt).await.unwrap(),
+        Settlement::Unchanged
+    );
+    let protected = show(&f, attempt).await;
+    assert_eq!(protected["retention"]["kind"], "pending", "{protected}");
+    assert_eq!(
+        protected["stopped_settlement"]["source_disposition"],
+        "worker_source_pending"
+    );
+    overdue(&f);
     let progress = stopped_settlement::Sweep::default()
         .tick(&f.state)
         .await
@@ -307,7 +319,7 @@ async fn a_stop_with_lost_worker_commands_settles_when_recovery_pushes_its_sourc
     let settled = show(&f, attempt).await;
     assert_eq!(settled["effects"]["kind"], "quiescent", "{settled}");
     assert_eq!(settled["retention"]["kind"], "retained", "{settled}");
-    assert_eq!(settled["stopped_settlement"]["trigger"], "stop_recorded");
+    assert_eq!(settled["stopped_settlement"]["trigger"], "report_overdue");
     assert_eq!(
         settled["stopped_settlement"]["evidence"]["source"]["head"],
         head
@@ -368,8 +380,16 @@ async fn database_busy_terminal_ingress_does_not_prevent_stopped_settlement() {
         1
     );
     drop(held);
-    // The same live boot has never freed its slot; no deadline/grace advance.
+    // The live boot has not freed its slot or confirmed terminal custody.
+    // Reconcile effects now; the legacy overdue boundary later settles source.
     *served.at.lock().unwrap() = Some("9".repeat(40));
+    assert_eq!(
+        stopped_settlement::settle(&f.state, attempt).await.unwrap(),
+        Settlement::Partial
+    );
+    assert_eq!(show(&f, attempt).await["effects"]["kind"], "quiescent");
+    assert_eq!(show(&f, attempt).await["retention"]["kind"], "pending");
+    overdue(&f);
     let progress = stopped_settlement::Sweep::default()
         .tick(&f.state)
         .await
@@ -381,7 +401,7 @@ async fn database_busy_terminal_ingress_does_not_prevent_stopped_settlement() {
     let settled = show(&f, attempt).await;
     assert_eq!(settled["effects"]["kind"], "quiescent", "{settled}");
     assert_eq!(settled["retention"]["kind"], "retained", "{settled}");
-    assert_eq!(settled["stopped_settlement"]["trigger"], "stop_recorded");
+    assert_eq!(settled["stopped_settlement"]["trigger"], "report_overdue");
 }
 
 /// A sweep cancelled during aq-git I/O must leave durable ledger progress and
@@ -392,6 +412,7 @@ async fn cancelling_a_central_source_read_keeps_effects_reconciled_and_retries()
     let (mut f, _, mut report) = prepare(true, true).await;
     let _served = task_ref(&mut f, &mut report).await;
     let attempt = report.binding.attempt_id;
+    overdue(&f);
     let socket = &f.state.source_retention.as_ref().unwrap().config.git_socket;
     std::fs::remove_file(socket).unwrap();
     let listener = tokio::net::UnixListener::bind(socket).unwrap();

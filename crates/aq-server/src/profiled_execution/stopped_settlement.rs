@@ -19,8 +19,9 @@
 //! completion is recorded; those owners keep it.
 //!
 //! A verified stop without a result immediately reconciles the ledger and checks central
-//! source custody. While the worker may still be retaining source, an absent
-//! checkpoint produces a typed recovery blocker, never an input/lease fallback.
+//! source custody. A typed recovery blocker protects a worker that may still be
+//! copying final work or reporting its result: neither an intermediate pushed
+//! branch nor terminal custody confirmation ends that finishing interval.
 //! That fallback is allowed once the worker
 //! no longer holds its slot (a fresh slot report without it, or a newer boot),
 //! once its report is [`REPORT_OVERDUE_MS`] overdue, once its execution
@@ -377,9 +378,21 @@ async fn settle_pass(
             }
         },
     };
+    // A moved branch can be an intermediate agent checkpoint, and even terminal
+    // custody confirmation can precede the worker's result report. Preserve the
+    // source boundary while exposing the exact recovery step; stop alone must
+    // not let replacement steal final work or a still-finishing result.
+    let custody_confirmed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM profiled_terminal_retention_confirmations WHERE attempt_id=$1)",
+    )
+    .bind(attempt)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db)?;
+    let source_ready = trigger != Trigger::StopRecorded;
     // Commit ledger reconciliation before remote I/O. A slow aq-git read must
     // not roll back effects or leave the attempt without a recorded explanation.
-    let needs_branch = !retained && branch.is_none();
+    let needs_branch = !retained && source_ready && branch.is_none();
     let stop = match &hot.stop {
         Stop::Stopped { receipt } => receipt.clone(),
         _ => return Err(AppError::Internal),
@@ -388,6 +401,7 @@ async fn settle_pass(
     let mut evidence = json!({
         "attempt_id": attempt, "trigger": trigger.name(), "stopped": stop,
         "stopped_at_ms": stopped_at, "slot": slot, "observed_at_ms": now,
+        "terminal_retention_confirmed": custody_confirmed,
     });
     if let Some(reported) = &reported {
         // No worker effects receipt is awaited: the result names no pending
@@ -419,6 +433,10 @@ async fn settle_pass(
     // Source: a retained checkpoint, the task branch or the input export.
     let source_disposition = if retained {
         Some("retained")
+    } else if !source_ready {
+        let (disposition, _, fact) = source_pending(attempt, custody_confirmed);
+        evidence["source"] = fact;
+        Some(disposition)
     } else if needs_branch {
         evidence["source"] = json!({
             "source_disposition": "task_branch_read_pending",
@@ -436,7 +454,6 @@ async fn settle_pass(
             &mut tx,
             (&binding, attempt),
             (refused.is_some(), reported.as_ref()),
-            trigger != Trigger::StopRecorded,
             branch.flatten(),
             now,
         )
@@ -819,7 +836,6 @@ async fn source_locked(
     tx: &mut Transaction<'_, Postgres>,
     (binding, attempt): (&LaunchBinding, Uuid),
     (launch_refused, reported): (bool, Option<&Reported>),
-    source_final: bool,
     branch: Option<Branch>,
     now: u64,
 ) -> Result<(&'static str, Option<ArtifactRef>, Value), AppError> {
@@ -882,18 +898,7 @@ async fn source_locked(
         return Ok(("checkpoint_import_pending", None, fact));
     }
     if !launch_refused && let Some(branch) = branch {
-        return branch_locked(
-            tx,
-            (attempt, project, task),
-            reported,
-            branch,
-            source_final,
-            now,
-        )
-        .await;
-    }
-    if !source_final {
-        return Ok(source_pending(attempt));
+        return branch_locked(tx, (attempt, project, task), reported, branch, now).await;
     }
     // The attempt's own verified input export, as for a launch that never
     // started. A result that changed something is not in that export.
@@ -943,7 +948,6 @@ async fn branch_locked(
     (attempt, project, task): (Uuid, Uuid, Uuid),
     reported: Option<&Reported>,
     branch: Branch,
-    source_final: bool,
     now: u64,
 ) -> Result<(&'static str, Option<ArtifactRef>, Value), AppError> {
     let id = format!("aq.git-task-ref/{attempt}");
@@ -987,9 +991,6 @@ async fn branch_locked(
                 "published": published}),
         );
     }
-    if !source_final {
-        return Ok(source_pending(attempt));
-    }
     if head.is_none() && branch.lease.is_some() {
         // The branch held a pushed head once and is gone, and no merge or open
         // pull request holds it. The server reads aq-git again on each pass.
@@ -1023,20 +1024,36 @@ async fn branch_locked(
 
 /// A verified stop ends execution authority, but the worker may still be copying
 /// or pushing its work. Never turn its input/lease into proof that work was lost.
-fn source_pending(attempt: Uuid) -> (&'static str, Option<ArtifactRef>, Value) {
+fn source_pending(
+    attempt: Uuid,
+    custody_confirmed: bool,
+) -> (&'static str, Option<ArtifactRef>, Value) {
+    let (disposition, blocker, detail) = if custody_confirmed {
+        (
+            "worker_report_pending",
+            "stopped_report_recovery_required",
+            "Terminal custody is confirmed, but the worker may still owe a result. Its finishing slot and original report journal remain protected.",
+        )
+    } else {
+        (
+            "worker_source_pending",
+            "stopped_source_recovery_required",
+            "The worker may still be retaining final work. AQ reconciles effects now and preserves local work until the worker finishes or the existing deadline/report grace boundary is reached.",
+        )
+    };
     (
-        "worker_source_pending",
+        disposition,
         None,
         json!({
-            "source_disposition": "worker_source_pending",
-            "blocker": "stopped_source_recovery_required",
+            "source_disposition": disposition,
+            "blocker": blocker,
             "owner": "aq_operator",
             "next_action": {
                 "command": "aq-worker reconcile-native",
                 "attempt_id": attempt,
                 "request": "On the assigned worker, run aq-worker --config <worker.toml> reconcile-native --native-config <native.json> --attempt-id <attempt_id>. Resolve any reported retention quota or service refusal and replay the same command."
             },
-            "detail": "The server has no proof that the stopped worker freed its slot. AQ reconciles effects and checks central source on each pass; local work is still protected."
+            "detail": detail
         }),
     )
 }
@@ -1078,7 +1095,8 @@ async fn record_locked(
             evidence=stopped_attempt_settlements.evidence || EXCLUDED.evidence,
             updated_at_ms=GREATEST(stopped_attempt_settlements.recorded_at_ms,EXCLUDED.updated_at_ms)
          WHERE (NOT $8 OR stopped_attempt_settlements.effects_disposition
-                   IS DISTINCT FROM EXCLUDED.effects_disposition)
+                   IS DISTINCT FROM EXCLUDED.effects_disposition
+                   OR stopped_attempt_settlements.source_disposition IN ('worker_source_pending','worker_report_pending'))
            AND (stopped_attempt_settlements.trigger,stopped_attempt_settlements.effects_disposition,
                 stopped_attempt_settlements.source_disposition)
             IS DISTINCT FROM (EXCLUDED.trigger,EXCLUDED.effects_disposition,EXCLUDED.source_disposition)",
