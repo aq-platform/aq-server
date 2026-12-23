@@ -499,7 +499,6 @@ async fn own_agent_withdraws_source_and_service_and_next_tick_offers_task() {
     start(&f.c, &grant).await;
 }
 
-#[cfg(feature = "supervisor_full_access")]
 struct ReapprovalFixture {
     fixture: Fixture,
     machine: axum::Router,
@@ -509,7 +508,6 @@ struct ReapprovalFixture {
     owner: Uuid,
 }
 
-#[cfg(feature = "supervisor_full_access")]
 impl ReapprovalFixture {
     async fn new() -> Self {
         let fixture = setup(Some("workspace.share.read")).await;
@@ -582,7 +580,6 @@ impl ReapprovalFixture {
     }
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn binding_reapproval_applies_exact_owner_answer_and_audits_revision() {
     let f = ReapprovalFixture::new().await;
@@ -614,7 +611,6 @@ async fn binding_reapproval_applies_exact_owner_answer_and_audits_revision() {
     );
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn binding_reapproval_refuses_scope_mismatch() {
     let f = ReapprovalFixture::new().await;
@@ -651,7 +647,6 @@ async fn binding_reapproval_refuses_scope_mismatch() {
     f.unchanged().await;
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn binding_reapproval_refuses_missing_answer() {
     let f = ReapprovalFixture::new().await;
@@ -677,7 +672,6 @@ async fn binding_reapproval_refuses_missing_answer() {
     f.unchanged().await;
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn binding_reapproval_refuses_replacement_repository_and_project_supervisor() {
     let f = ReapprovalFixture::new().await;

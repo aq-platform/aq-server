@@ -48,7 +48,6 @@ pub(super) async fn reapprove(
     )?;
     let mut tx = s.store.pool.begin().await.map_err(db)?;
     store::owner(&mut tx, actor.id).await?;
-    #[cfg(feature = "supervisor_full_access")]
     if aq_supervisor_control::owner::fence(&mut tx, (s.clock)().timestamp_millis().max(0) as u64)
         .await
         .map_err(|e| AppError::Forbidden(e.1.into()))?

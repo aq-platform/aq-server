@@ -465,7 +465,8 @@ async fn project_settings_remain_discoverable_after_legacy_removal() {
 #[tokio::test]
 async fn authenticated_library_actions_are_scoped_and_cannot_use_legacy_authoring_writes() {
     let f = Fixture::new().await;
-    let path = "/v1/supervisor/owner/api/playbooks/library".to_string();
+    let prefix = "/v1/supervisor/owner/api/playbooks";
+    let path = format!("{prefix}/library");
     let scoped = json!({"name":"Team checks","purpose":"Check a change","scope":{"kind":"project","project_id":PROJECT}});
     let server =
         json!({"name":"Default checks","purpose":"Check a change","scope":{"kind":"server"}});

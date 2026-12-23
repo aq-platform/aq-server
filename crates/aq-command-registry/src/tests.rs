@@ -2662,7 +2662,6 @@ fn workspace_request_operation_ids_are_command_metadata() {
     );
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[test]
 fn binding_reapproval_publishes_owner_and_supervisor_routes_only() {
     let registry = Registry::new(&actions()).unwrap();
@@ -2703,7 +2702,6 @@ fn binding_reapproval_publishes_owner_and_supervisor_routes_only() {
     assert!(published["commands"].as_array().unwrap().contains(expected));
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[test]
 fn published_delivery_withdrawal_matches_registry() {
     let registry = Registry::new(&actions()).unwrap();
