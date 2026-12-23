@@ -63,4 +63,4 @@ CREATE TABLE playbook_recovery_signals (
     FOREIGN KEY (namespace_id, generation) REFERENCES playbook_namespaces(namespace_id, generation)
 );
 
-UPDATE meta SET value='350' WHERE key='state_format_version';
+UPDATE meta SET value='351' WHERE key='state_format_version';

@@ -29,4 +29,4 @@ CREATE TABLE cross_project_dependency_reasons (
     why TEXT NOT NULL CHECK (length(trim(why)) > 0)
 );
 
-UPDATE meta SET value='348' WHERE key='state_format_version';
+UPDATE meta SET value='349' WHERE key='state_format_version';
