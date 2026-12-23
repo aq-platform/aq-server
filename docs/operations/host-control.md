@@ -340,10 +340,12 @@ this repository or updated by a server image deployment. The owner must:
    adapter and all other step commands. Back up the current configuration and
    wrapper. Use the qualified main checkout containing this change.
 2. Install the wrapper beside the existing adapter, outside the numbered
-   `host-control-457` directory. For the reported installation:
+   `host-control-457` directory. Use the adapter directory documented in
+   [the release cache runbook](supervisor-release-cache.md) and
+   [the supervisor base install instructions](supervisor-base.md#install-the-host-adapter-update):
 
    ```sh
-   HC="$HOME/.local/share/aq-ms1/deploy/host-control"
+   HC="$HOME/.local/share/aq/deploy/host-control"
    install -m 0644 scripts/log-build.py "$HC/log-build.py"
    ```
 
@@ -353,7 +355,7 @@ this repository or updated by a server image deployment. The owner must:
    if it differs from this example:
 
    ```toml
-   build = ["/usr/bin/python3", "/ABSOLUTE-HOME/.local/share/aq-ms1/deploy/host-control/log-build.py", "--log-dir", "/ABSOLUTE-HOME/.local/share/aq-ms1/deploy/host-control/operations", "--", "/usr/bin/python3", "/ABSOLUTE-HOME/.local/share/aq-ms1/deploy/host-control/release.py", "build"]
+   build = ["/usr/bin/python3", "/ABSOLUTE-HOME/.local/share/aq/deploy/host-control/log-build.py", "--log-dir", "/ABSOLUTE-HOME/.local/share/aq/deploy/host-control/operations", "--", "/usr/bin/python3", "/ABSOLUTE-HOME/.local/share/aq/deploy/host-control/release.py", "build"]
    ```
 
    `--log-dir` uses the daemon's `AQ_HOST_OPERATION_ID` UUID to create
