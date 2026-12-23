@@ -168,7 +168,8 @@ pub async fn decline(
         })
     {
         return Err(AppError::BadRequest(
-            "decline needs a stage/reason of at most 64 bytes and an error of at most 1024 bytes".into(),
+            "decline needs a stage/reason of at most 64 bytes and an error of at most 1024 bytes"
+                .into(),
         ));
     }
     let admission_race = request.reason.as_deref() == Some(ADMISSION_RACE_REASON)
