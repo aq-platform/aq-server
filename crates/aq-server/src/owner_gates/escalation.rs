@@ -110,7 +110,12 @@ async fn subject(
     }))
 }
 
-fn prompt(request: &OwnerEscalation, subject: &Subject, link: &str) -> String {
+fn prompt(
+    request: &OwnerEscalation,
+    subject: &Subject,
+    link: &str,
+    approval_from_ask: Option<&str>,
+) -> String {
     let mut text = String::from("AQ owner decision needed\n");
     match (subject.task, &request.task_title) {
         (Some(task), Some(title)) => text.push_str(&format!("Task: {title} ({task})\n")),
@@ -118,10 +123,16 @@ fn prompt(request: &OwnerEscalation, subject: &Subject, link: &str) -> String {
         (None, _) => text.push_str("Task: none\n"),
     }
     text.push_str(&format!(
-        "Decision {} revision {}: {}\n",
+        "Decision {} revision {}: {}",
         request.decision_id, request.revision, request.decision
     ));
+    if let Some(scope) = approval_from_ask {
+        text.push(' ');
+        text.push_str(scope);
+    }
+    text.push('\n');
     if let Some(detail) = &subject.detail
+        && approval_from_ask.is_none()
         && (!matches!(subject.kind, Kind::Question) || !request.decision.ends_with(detail))
     {
         text.push_str(&format!("{detail}\n"));
@@ -133,6 +144,15 @@ fn prompt(request: &OwnerEscalation, subject: &Subject, link: &str) -> String {
     text.push_str(&format!(
         "\nAQ: {link}\nUse a button, or reply to this message or in its thread with your choice. A conditional or mixed reply asks for an explicit choice."
     ));
+    if text.encode_utf16().count() > 2000
+        && matches!(subject.kind, Kind::Question)
+        && let Some(scope) = &subject.detail
+    {
+        return format!(
+            "AQ owner decision needed\nDecision {} revision {}\n{scope}\nRead the full question and all choices in AQ: {link}",
+            request.decision_id, request.revision
+        );
+    }
     if text.chars().count() > 2000 {
         text = text.chars().take(1999).collect();
         text.push('…');
@@ -177,7 +197,7 @@ pub(crate) async fn escalate(
     policy: &Policy,
     request: OwnerEscalation,
 ) -> crate::notifications::Result<Value> {
-    escalate_as(state, policy, request, super::ask::Asker::acting()).await
+    escalate_as(state, policy, request, super::ask::Asker::acting(), false).await
 }
 
 /// [`escalate`] for `asker`, whose inbox gets the answer when the escalation
@@ -187,6 +207,7 @@ pub(super) async fn escalate_as(
     policy: &Policy,
     request: OwnerEscalation,
     asker: super::ask::Asker,
+    asked_with_approval: bool,
 ) -> crate::notifications::Result<Value> {
     let mut request = request.normalized(crate::platform_diagnostics::scrub)?;
     if request.resolved || !supported(state) {
@@ -223,7 +244,12 @@ pub(super) async fn escalate_as(
     }
     request.task_id = subject.task;
     let link = link(state, request.decision_id);
-    let content = prompt(&request, &subject, &link);
+    let approval = subject
+        .detail
+        .as_deref()
+        .filter(|_| matches!(subject.kind, Kind::Question));
+    let approval_from_ask = approval.filter(|_| asked_with_approval);
+    let content = prompt(&request, &subject, &link, approval_from_ask);
     let choices = match subject.kind {
         Kind::Startup => choices::startup().into_iter().map(|i| i.label).collect(),
         Kind::Question => request.choices.clone(),
@@ -259,7 +285,7 @@ pub(super) async fn escalate_as(
         }
     }
     let mut answer = policy
-        .escalate_to_owner_linked(request, Some(link.clone()))
+        .escalate_to_owner_linked(request, Some(link.clone()), approval)
         .await?;
     answer["decision"] = json!({
         "kind": subject.kind.as_str(),

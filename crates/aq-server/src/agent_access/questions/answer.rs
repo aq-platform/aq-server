@@ -66,13 +66,26 @@ fn escalation_resolved(row: &PgRow, revision: u64) -> Option<aq_notifications::p
         .find(|option| option.option_id == recommended)?
         .label
         .clone();
+    let question: String = row.get("question");
+    // Scoped asks store the owner-facing text with the canonical scope. Recover
+    // the validated question text so a full-length ask can close its episode.
+    let scoped_question = options.iter().find_map(|option| {
+        let scope = option.workspace_approval.as_ref()?;
+        let detail = crate::owner_gates::approval_text(&option.option_id, scope).ok()?;
+        let decision = question.strip_suffix(detail.as_str())?.strip_suffix(' ')?;
+        Some((decision.to_owned(), detail))
+    });
+    let (decision, detail) = match scoped_question {
+        Some((decision, detail)) => (decision, Some(detail)),
+        None => (question, None),
+    };
     let request = OwnerEscalation {
         project_id: row.get("project_id"),
         task_id: row.get("task_id"),
         task_title: None,
         decision_id: row.get("decision_id"),
         revision,
-        decision: row.get("question"),
+        decision,
         choices: options.into_iter().map(|option| option.label).collect(),
         recommended_choice,
         rationale: row
@@ -86,7 +99,7 @@ fn escalation_resolved(row: &PgRow, revision: u64) -> Option<aq_notifications::p
         project_name: "",
         link: "",
     };
-    request.event(&context).ok()
+    request.event_with_detail(&context, detail.as_deref()).ok()
 }
 
 /// [`answer`] inside the caller's transaction, so another receipt can commit

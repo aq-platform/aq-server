@@ -90,6 +90,7 @@ async fn create_scoped(
             workspace_approval: None,
         })
         .collect();
+    let mut question = request.decision.clone();
     if let Some(approval) = approval {
         if request.task_id != Some(approval.scope.task_id)
             || request.project_id != approval.scope.home_project_id
@@ -104,6 +105,8 @@ async fn create_scoped(
             .find(|o| o.option_id == approval.option_id)
             .ok_or(Error::Invalid)?
             .workspace_approval = Some(approval.scope.clone());
+        question.push(' ');
+        question.push_str(&approval_text(&approval.option_id, &approval.scope)?);
     }
     let recommended = request
         .choices
@@ -130,7 +133,7 @@ async fn create_scoped(
     let now = (state.clock)().timestamp_millis();
     let expires = now.saturating_add(aq_wait_engine::MAX_AGE_MS as i64);
     let revision = i64::try_from(request.revision).map_err(|_| Error::Invalid)?;
-    let digest = aq_wait_engine::wire::Digest::of(request.decision.as_bytes());
+    let digest = aq_wait_engine::wire::Digest::of(question.as_bytes());
     sqlx::query(
         "INSERT INTO question_decisions(decision_id,operation_id,project_id,workspace_id,task_id,
             question,question_digest,subject_revision,decision_revision,state,expires_at_ms,
@@ -146,7 +149,7 @@ async fn create_scoped(
     .bind(request.project_id)
     .bind(workspace)
     .bind(request.task_id)
-    .bind(&request.decision)
+    .bind(&question)
     .bind(digest.as_str())
     .bind(revision.to_string())
     .bind(revision)
@@ -191,7 +194,7 @@ struct ScopedChoice {
 
 /// Canonical authorization text shared by every owner presentation. It is
 /// derived from the stored choice when an existing decision is escalated.
-pub(super) fn approval_text(
+pub(crate) fn approval_text(
     option: &str,
     scope: &aq_wait_engine::question::WorkspaceApproval,
 ) -> crate::notifications::Result<String> {
@@ -241,7 +244,7 @@ pub(crate) async fn ask(
     if ask.operation_id.is_nil() || !supported(state) {
         return Err(Error::Invalid.into_response());
     }
-    let mut request = OwnerEscalation {
+    let request = OwnerEscalation {
         project_id: project,
         task_id: ask.task_id,
         task_title: ask.task_title,
@@ -256,15 +259,6 @@ pub(crate) async fn ask(
         rationale: ask.rationale,
         resolved: false,
     };
-    if let Some(approval) = &ask.workspace_approval {
-        // The exact machine scope is visible in every owner presentation, not
-        // inferred from a label or reconstructed from later prose.
-        request.decision.push_str(&format!(
-            "\n{}",
-            approval_text(&approval.option_id, &approval.scope)
-                .map_err(IntoResponse::into_response)?
-        ));
-    }
     let request = request
         .normalized(crate::platform_diagnostics::scrub)
         .map_err(|error| Error::from(error).into_response())?;
@@ -285,9 +279,15 @@ pub(crate) async fn ask(
             return Err(Error::Conflict.into_response());
         }
     }
-    let mut answer = super::escalation::escalate_as(state, policy, request, asker)
-        .await
-        .map_err(IntoResponse::into_response)?;
+    let mut answer = super::escalation::escalate_as(
+        state,
+        policy,
+        request,
+        asker,
+        ask.workspace_approval.is_some(),
+    )
+    .await
+    .map_err(IntoResponse::into_response)?;
     answer["decision_revision"] = json!("1");
     Ok(answer)
 }

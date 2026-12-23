@@ -764,7 +764,18 @@ impl ReapprovalFixture {
 #[tokio::test]
 async fn binding_reapproval_normal_owner_choice_is_scoped_revision_bound_and_idempotent() {
     let mut f = ReapprovalFixture::new().await;
-    let question = f.question();
+    let question_text = "q".repeat(600);
+    let mut question = f.question();
+    question["question"] = json!(format!("{question_text}?"));
+    let (status, out) = crate::common::supervisor::supervised(
+        &f.machine,
+        &f.token,
+        "question.ask",
+        question.clone(),
+    )
+    .await;
+    assert_eq!(status.as_u16(), 400, "{out}");
+    question["question"] = json!(question_text);
     let scope = question["workspace_approval"]["scope"].clone();
     let asked = f.ask(question.clone()).await;
     assert_eq!(asked["decision_revision"], "1");
@@ -777,12 +788,13 @@ async fn binding_reapproval_normal_owner_choice_is_scoped_revision_bound_and_ide
     .await;
     assert_eq!(status.as_u16(), 200, "{shown}");
     assert_eq!(shown["item"]["options"][0]["workspace_approval"], scope);
-    assert!(
-        shown["item"]["question"]
-            .as_str()
-            .unwrap()
-            .contains(scope["task_id"].as_str().unwrap())
-    );
+    let (shown_question, shown_scope) = shown["item"]["question"]
+        .as_str()
+        .unwrap()
+        .split_once(" Choice c1 authorizes workspace.binding.reapprove: ")
+        .unwrap();
+    assert_eq!(shown_question, question_text);
+    assert_eq!(serde_json::from_str::<Value>(shown_scope).unwrap(), scope);
     f.ask(question.clone()).await;
     // Changing an option's scope under the same operation cannot replace the
     // authorization the owner was shown.
@@ -808,6 +820,14 @@ async fn binding_reapproval_normal_owner_choice_is_scoped_revision_bound_and_ide
     assert_ne!(f.choose("1", json!({"option_id":"unknown"})).await.0, 200);
     let (status, answer) = f.choose("1", json!({"option_id":"c1"})).await;
     assert_eq!(status, 200, "{answer}");
+    let episode_open: bool = sqlx::query_scalar(
+        "SELECT open FROM notification_episodes WHERE kind='supervisor.owner_escalation' AND subject=$1",
+    )
+    .bind(format!("{}@1", f.params["decision_id"].as_str().unwrap()))
+    .fetch_one(&f.fixture.c.env.env.pool)
+    .await
+    .unwrap();
+    assert!(!episode_open);
     let stored: (String, String, i64, Value, Option<Uuid>) = sqlx::query_as(
         "SELECT answer,selected_option_id,decision_revision,options,task_id FROM question_decisions WHERE decision_id=$1",
     ).bind(f.params["decision_id"].as_str().unwrap().parse::<Uuid>().unwrap())
@@ -941,19 +961,32 @@ async fn binding_reapproval_escalation_shows_stored_scope_even_with_other_displa
     .execute(&f.fixture.c.env.env.pool)
     .await
     .unwrap();
+    let decision_text = "d".repeat(600);
+    let mut escalation = json!({
+        "project_id":f.params["home_project_id"],"task_id":f.params["task_id"],
+        "decision_id":f.params["decision_id"],"revision":1,
+        "decision":format!("{decision_text}?"), "choices":["Approve","Deny"],
+        "recommended_choice":"Approve"
+    });
     let (status, out) = crate::common::supervisor::supervised(
         &f.machine,
         &f.token,
         "supervisor.owner_escalate",
-        json!({
-            "project_id":f.params["home_project_id"],"task_id":f.params["task_id"],
-            "decision_id":f.params["decision_id"],"revision":1,
-            "decision":"May I proceed?", "choices":["Approve","Deny"],
-            "recommended_choice":"Approve"
-        }),
+        escalation.clone(),
     )
     .await;
-    assert_eq!(status.as_u16(), 200, "{out}");
+    assert_eq!(status.as_u16(), 400, "{out}");
+    escalation["decision"] = json!(decision_text);
+    for _ in 0..2 {
+        let (status, out) = crate::common::supervisor::supervised(
+            &f.machine,
+            &f.token,
+            "supervisor.owner_escalate",
+            escalation.clone(),
+        )
+        .await;
+        assert_eq!(status.as_u16(), 200, "{out}");
+    }
     let content: String = sqlx::query_scalar(
         "SELECT content FROM owner_decision_escalations WHERE decision_id=$1 AND revision=1",
     )
@@ -967,26 +1000,12 @@ async fn binding_reapproval_escalation_shows_stored_scope_even_with_other_displa
     .fetch_one(&f.fixture.c.env.env.pool)
     .await
     .unwrap();
-    assert!(
-        content.contains("Choice c1 authorizes workspace.binding.reapprove:"),
-        "{content}"
-    );
-    for field in [
-        "home_project_id",
-        "task_id",
-        "workspace_id",
-        "target_project_id",
-        "access",
-    ] {
-        assert!(
-            content.contains(scope[field].as_str().unwrap()),
-            "{field}: {content}"
-        );
-    }
-    assert!(
-        content.contains("\"target_project_revision\":2"),
-        "{content}"
-    );
+    assert!(content.contains(&decision_text), "{content}");
+    let shown_scope = content
+        .lines()
+        .find_map(|line| line.strip_prefix("Choice c1 authorizes workspace.binding.reapprove: "))
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(shown_scope).unwrap(), scope);
     let (status, out) = f.choose("1", json!({"option_id":"c1"})).await;
     assert_eq!(status, 200, "{out}");
     let (status, out) = f.apply(f.params.clone()).await;
