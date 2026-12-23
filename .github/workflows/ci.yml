@@ -394,10 +394,10 @@ jobs:
           -E 'test(/^playbook_host9::delivery::/) | test(/^playbook_delivery_document::/) | test(/^repository_onboarding::/)
           | test(/^playbook_environments::/) | test(/^playbook_host9::environments::/) | test(/^worker_environments::/)
           | test(/^agent_access::environment_try::/) | test(=agent_route_grants::route_contracts_publish_the_grant_each_route_checks)
-          | test(/^native_offers::environments::/) | test(=native_offers::handoff::workspace_service_falls_back_then_resumes_with_provider_under_the_same_pinned_role)
-          | test(=native_offers::handoff::workspace_requests::unavailable_service_request_is_refused_without_recording_or_checkpointing)
+          | test(/^native_offers::environments::/) | test(/^native_offers::handoff::/)
           | test(/^granted_closure::attested::/) | test(/::successor_needs_requires_an_exact_quiescent_predecessor$/)
-          | test(/^profiled_results::auto_settlement56::playbook::/)'
+          | test(/^profiled_results::auto_settlement56::playbook::/)
+          | test(/^profiled_results::auto_settlement56::delivered_ancestry::independent_delivery::/)'
       - name: Qualify retained parent and child source custody
         env:
           AQ_TEST_CHILD_REPLAY_ROOT: ${{ runner.temp }}/child-pin-replay/fixtures
