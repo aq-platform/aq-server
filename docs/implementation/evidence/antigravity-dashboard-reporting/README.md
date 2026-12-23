@@ -67,10 +67,23 @@ Local checks (PostgreSQL 17.12; `CARGO_TARGET_DIR=/tmp/aq-target`,
 | `cargo test -p aq-selection --locked --test selection -- antigravity::` | 8 passed |
 | `python3 scripts/check-test-targets.py` | All integration entry points have targets |
 | `cargo fmt --all --check` | Passed |
+| `cargo clippy -p aq-server --test it_dashboard --locked -- -D warnings` | Passed |
+| `cargo clippy -p aq-server --test it_dashboard --all-features --locked -- -D warnings` | Passed |
 
 The first run of the added HTTP test failed on an integer-versus-floating-point
 JSON assertion for the existing OpenAI row. The assertion was corrected and
 the full quota module rerun successfully; no production behavior changed.
+
+AQ recorded the initial coverage/evidence tree as
+`2e1160f0777037d698f93d0fb902b1a68c594f6c`. Starting the hosted `checks`
+playbook through `POST /v1/agent/playbooks/start` returned `overloaded`,
+`effect: unknown`, and no run or operation ID (request
+`8929f2e4-14be-41f0-baa2-330c3cf0a8ef`). No duplicate start was submitted.
+Supervisor message `621905a5-c281-46f7-9be1-d7218a2f0e86` requests
+reconciliation of that admission. Hosted CI is unverified.
+Session message `9bc0582a-f0db-410f-8f97-ae6e2db18d61` confirms that bounded
+project run/admission views and platform diagnostics found no matching receipt;
+the admission outcome remains unknown and must not be retried without a key.
 
 ## Live verification still required
 
@@ -81,6 +94,14 @@ CLI pool output was sent to the supervisor (message
 `655c4d98-b0a5-426e-b368-47f99eb92a1f`). No cause is inferred from absent data.
 Compare the installed Dashboard header against the existing pool contract;
 no Dashboard implementation change is justified without that evidence.
+Session message `9bc0582a-f0db-410f-8f97-ae6e2db18d61` reports that global
+host execution is disabled in Settings, and the AQ Server controller's
+provider terminal is at its weekly quota limit. Existing collector and
+atomic-replacement/mount diagnostic requests are retained as `7156` and
+`7160`. These access limits explain the missing investigation evidence;
+they do not identify the cause of the Google reporting failure. No Settings
+or controller credentials were changed. The task remains open for the normal
+refresh and Dashboard readback.
 
 After identifying and repairing the live cause under existing rollout
 approvals, record one normal refresh and the resulting Google API row with

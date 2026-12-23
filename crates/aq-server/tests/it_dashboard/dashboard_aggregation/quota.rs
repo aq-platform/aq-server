@@ -170,6 +170,13 @@ async fn antigravity_cli_snapshot_reaches_dashboard_with_account_and_freshness()
                 if percent == 0.0 { 60_000 } else { 120_000 }
             );
             assert_eq!(reading["resets_at"].is_null(), percent == 100.0);
+            if let Some(reset) = reading["resets_at"].as_str() {
+                let reset = chrono::DateTime::parse_from_rfc3339(reset).unwrap();
+                assert_eq!(
+                    reset.timestamp_millis(),
+                    (NOW + if percent == 0.0 { 60_000 } else { 300_000 }) as i64
+                );
+            }
         }
     }
     let codex = accounts
