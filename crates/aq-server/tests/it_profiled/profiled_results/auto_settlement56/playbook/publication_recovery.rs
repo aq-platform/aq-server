@@ -32,6 +32,9 @@ struct Journal {
     journals: Mutex<HashMap<Uuid, &'static str>>,
     /// An operation without an entry in `journals` has no aq-git journal.
     absent_by_default: AtomicBool,
+    /// Codes of the next Git LFS uploads that fail before the push. The
+    /// operation stays an `intent`, and its journal does not name the code.
+    upload_failures: Mutex<Vec<&'static str>>,
     /// One field of an `intent` journal that names something else.
     forged: Mutex<Option<(&'static str, Value)>>,
     checkpoint: Mutex<Option<(Uuid, Uuid)>>,
@@ -183,6 +186,15 @@ impl GitPort for Journal {
             Some("dispatched"),
             "a dispatched operation is never sent again"
         );
+        if let Some(code) = self.upload_failures.lock().unwrap().pop() {
+            self.set(operation, "intent");
+            return Err(GitFailure {
+                code: code.into(),
+                message: "private upstream response".into(),
+                transient: true,
+                details: Value::Null,
+            });
+        }
         if journal == Some("intent") {
             // aq-git goes on with the original request it journaled: the same
             // operation UUID, source and lease, never forced.
@@ -512,6 +524,7 @@ impl Case {
             pushes: Mutex::new(vec![]),
             journals: Mutex::new(HashMap::new()),
             absent_by_default: AtomicBool::new(false),
+            upload_failures: Mutex::default(),
             forged: Mutex::new(None),
             checkpoint: Mutex::new(None),
             publish_barriers: Mutex::default(),

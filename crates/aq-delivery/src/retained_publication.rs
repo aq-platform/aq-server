@@ -20,6 +20,8 @@ pub(crate) mod resume;
 pub mod stale;
 type Result<T> = std::result::Result<T, DeliveryError>;
 pub const MERGE_IN_FLIGHT: &str = "merge_in_flight";
+/// Where a running `branch.publish` keeps why its Git LFS upload failed.
+pub const LFS_WAIT: &str = "lfs_publication_wait";
 pub const MISSING_RESULT: &str = "exact retained result not found";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
