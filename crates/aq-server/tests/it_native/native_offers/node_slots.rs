@@ -614,7 +614,7 @@ async fn free_slot_report_flags_cancelling_attempt_without_releasing_it() {
     assert!(!slots.free(8));
 }
 
-fn machine_report(
+pub(super) fn machine_report(
     node: Uuid,
     boot: Uuid,
     now: u64,
