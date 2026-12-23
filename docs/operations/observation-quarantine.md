@@ -23,7 +23,7 @@ receipt still acknowledges the whole sequence range so that one source cannot
 stall the node. The worker then deletes every record the receipt covers, so a
 refused record's only copy was gone.
 
-## What the server does now (migration 0280)
+## What the server does now (migration 0345)
 
 Ingest still refuses both classes as `unknown_source`, with the same reply
 bytes, and still advances the node's cursor. In the same transaction that
@@ -95,7 +95,7 @@ into tasks.
 
 ```sh
 # Read-only. Never migrates; every session is read-only. Works against a
-# database that is not yet migrated to 0280.
+# database that is not yet migrated to 0345.
 aq-server observation-preflight --vault /vault --node <node-id> --records queued.json
 
 # Read-only per-sequence report, at most 4096 sequences per call.
@@ -155,7 +155,7 @@ PostgreSQL nextest shards and the published-image feature job.
    Save the output. Then run `observation-reconcile` over the queued range:
    every sequence is `unresolved`/`not_acknowledged` and the cursor is
    unchanged, which shows the preflight moved nothing.
-4. **Release** through the updater as usual. Migration 0280 is additive; an
+4. **Release** through the updater as usual. Migration 0345 is additive; an
    older server never reads the new tables.
 5. **Resume uploads** when the upgraded server is ready. Admitted records and
    records refused for missing enrollment or expired drain are committed

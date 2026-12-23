@@ -510,7 +510,8 @@ pub async fn recover(
         events: row.get("event_count"),
         bytes: row.get("retained_bytes"),
     };
-    quota::admit(&mut tx, node, used, (recovered.len(), retained_total), now).await?;
+    let admitted: Vec<&ObservationRecord> = proven.iter().map(|(_, r, _)| r).collect();
+    quota::admit(&mut tx, node, used, &admitted, retained_total, now).await?;
     for (events, charged) in &charges {
         let charged = charged.as_ref().map(|(attempt, bytes)| (attempt, *bytes));
         quota::charge(&mut tx, node, events, charged).await?;
