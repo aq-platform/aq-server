@@ -30,12 +30,23 @@ async fn stopped(c: &mut Case) -> aq_admission::started::Request {
 }
 
 async fn report_slots(c: &Case, at: u64, held: impl IntoIterator<Item = u32>) {
-    let (node, boot) = (c.env.env.node, c.request.identity.boot_id);
+    report_slots_from(c, c.request.identity.boot_id, at, at, held).await;
+}
+
+/// A machine slot report of `boot`, observed at `at` and received at `received`.
+async fn report_slots_from(
+    c: &Case,
+    boot: Uuid,
+    at: u64,
+    received: u64,
+    held: impl IntoIterator<Item = u32>,
+) {
+    let node = c.env.env.node;
     aq_swarm::machine::record(
         &c.env.env.pool,
         node,
         &machine_report(node, boot, at, held),
-        at,
+        received,
     )
     .await
     .unwrap();
@@ -445,5 +456,107 @@ async fn an_expired_execution_deadline_settles_a_handed_off_stopped_attempt() {
     assert_eq!(
         stopped_settlement::settle(&state, attempt).await.unwrap(),
         Settlement::Unchanged
+    );
+}
+
+/// The worker process restarted: the node now runs a new boot, and its fresh
+/// slot report of that boot still lists the stopped attempt's slot as
+/// unavailable. The process that ran the attempt is gone, so the slot counts
+/// as freed (`worker_boot_changed`) whatever the new report says about it.
+#[tokio::test]
+async fn a_restarted_worker_frees_the_slot_and_settles_the_stopped_attempt() {
+    let mut c = setup().await;
+    let start = stopped(&mut c).await;
+    let attempt = start.binding.attempt_id;
+    let state = c.env.env.state.clone();
+    let old_boot = c.request.identity.boot_id;
+    let new_boot = Uuid::new_v4();
+    assert_ne!(old_boot, new_boot);
+    let now = (state.clock)().timestamp_millis() as u64;
+    // Still the attempt's own boot, slot held: its result may yet come.
+    report_slots(&c, now - 2, [1]).await;
+    assert_eq!(
+        stopped_settlement::settle(&state, attempt).await.unwrap(),
+        Settlement::NotDue("slot_still_held")
+    );
+
+    // The worker restarts under a new boot and reports slot 1 unavailable.
+    register(&c, 2, Some(new_boot)).await;
+    report_slots_from(&c, new_boot, now, now, [1]).await;
+    let progress = stopped_settlement::Sweep::default()
+        .tick(&state)
+        .await
+        .unwrap();
+    assert_eq!(
+        (progress.inspected, progress.closed, progress.refused),
+        (1, 1, 0),
+        "{progress:?}"
+    );
+    let view = show(&c, attempt).await;
+    assert_eq!(view["effects"]["kind"], "quiescent", "{view}");
+    assert_eq!(view["retention"]["kind"], "retained", "{view}");
+    assert_eq!(blockers(&view), Vec::<String>::new(), "{view}");
+    let settled = &view["stopped_settlement"];
+    assert_eq!(settled["trigger"], "slot_freed", "{view}");
+    assert_eq!(settled["effects_disposition"], "reconciled", "{view}");
+    assert_eq!(
+        settled["evidence"]["slot"]["reason"], "worker_boot_changed",
+        "{view}"
+    );
+    assert_eq!(
+        settled["evidence"]["slot"]["report_state"], "fresh",
+        "{view}"
+    );
+    assert_eq!(
+        stopped_settlement::settle(&state, attempt).await.unwrap(),
+        Settlement::Unchanged
+    );
+    retried(&c, attempt).await;
+}
+
+/// Negative control: the same restart seen only through a stale slot report
+/// frees nothing (`fresh_slot_report_missing`); the fresh report then does.
+#[tokio::test]
+async fn a_stale_slot_report_from_a_new_boot_does_not_free_the_slot() {
+    let mut c = setup().await;
+    let start = stopped(&mut c).await;
+    let attempt = start.binding.attempt_id;
+    let state = c.env.env.state.clone();
+    let new_boot = Uuid::new_v4();
+    let now = (state.clock)().timestamp_millis() as u64;
+    register(&c, 2, Some(new_boot)).await;
+    let received = now - aq_machine_control::slot_availability::FRESH_MS;
+    report_slots_from(&c, new_boot, received, received, [1]).await;
+    let mut conn = c.env.env.pool.acquire().await.unwrap();
+    let seen = aq_machine_control::slot_availability::latest(&mut conn, c.env.env.node, now)
+        .await
+        .unwrap();
+    drop(conn);
+    assert_eq!(
+        seen.state,
+        aq_machine_control::slot_availability::SlotAvailabilityState::Stale
+    );
+    assert_eq!(
+        stopped_settlement::settle(&state, attempt).await.unwrap(),
+        Settlement::NotDue("slot_still_held")
+    );
+    let progress = stopped_settlement::Sweep::default()
+        .tick(&state)
+        .await
+        .unwrap();
+    assert_eq!(progress.closed, 0, "{progress:?}");
+    let view = show(&c, attempt).await;
+    assert!(view["stopped_settlement"].is_null(), "{view}");
+    assert_eq!(view["effects"]["kind"], "unknown", "{view}");
+
+    // A fresh report of the new boot makes the same state settle.
+    report_slots_from(&c, new_boot, now, now, [1]).await;
+    assert_eq!(
+        stopped_settlement::settle(&state, attempt).await.unwrap(),
+        Settlement::Settled
+    );
+    assert_eq!(
+        show(&c, attempt).await["stopped_settlement"]["evidence"]["slot"]["reason"],
+        "worker_boot_changed"
     );
 }
