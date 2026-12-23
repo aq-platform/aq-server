@@ -4,7 +4,7 @@
 ($6::boolean AND d.reason='not_mergeable' AND d.decision='held'
  AND t.emitted_event_id=q.event_id AND t.emitted_result_id=x.report_id
  AND d.decided_at_ms<=q.queued_at_ms
- AND NOT EXISTS (SELECT FROM delivery_admission_holds a
+ AND NOT EXISTS (SELECT FROM delivery_admission_active_holds a
                  WHERE a.project_id=m.project_id AND a.task_id=x.task_id)
  AND EXISTS (
     SELECT FROM playbook_outbox b

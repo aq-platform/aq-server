@@ -24,6 +24,10 @@ pub(crate) fn routes() -> Router<AppState> {
             "/api/projects/{project_id}/tasks/{task_id}/delivery-holds/release",
             post(release),
         )
+        .route(
+            "/api/projects/{project_id}/tasks/{task_id}/delivery-holds/withdraw",
+            post(withdraw),
+        )
 }
 
 #[derive(Deserialize)]
@@ -353,6 +357,74 @@ async fn release(
         .execute(&mut *tx)
         .await
         .map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    Ok(Json(saved))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Withdraw {
+    operation_id: Uuid,
+    hold_id: Uuid,
+    reason: String,
+}
+
+async fn withdraw(
+    State(state): State<AppState>,
+    RequireOwner(user): RequireOwner,
+    Path(key): Path<(Uuid, Uuid)>,
+    Json(input): Json<Withdraw>,
+) -> Result<Json<Value>, AppError> {
+    validate(input.operation_id, &[(&input.reason, 2048)])?;
+    let task = authorize(&state, key).await?;
+    let mut tx = mutation(&state, task, input.operation_id).await?;
+    let owner: Value = sqlx::query_scalar(
+        "SELECT owner FROM delivery_admission_holds WHERE hold_id=$1 AND project_id=$2 AND task_id=$3",
+    ).bind(input.hold_id).bind(task.project).bind(task.task)
+     .fetch_optional(&mut *tx).await.map_err(db)?
+     .ok_or_else(|| AppError::NotFound("delivery hold for this task".into()))?;
+    let actor = actor(user.id);
+    let global = aq_supervisor_control::read::acting_supervisor()
+        .is_some_and(|supervisor| supervisor.project_id.is_none());
+    if (owner["kind"] != actor["kind"] || owner["id"] != actor["id"]) && !global {
+        return Err(AppError::Forbidden(
+            "only the hold owner or global supervisor can withdraw it".into(),
+        ));
+    }
+    let existing: Option<Value> = sqlx::query_scalar(
+        "SELECT to_jsonb(w) FROM delivery_admission_withdrawals w WHERE operation_id=$1 OR hold_id=$2",
+    ).bind(input.operation_id).bind(input.hold_id).fetch_optional(&mut *tx).await.map_err(db)?;
+    if let Some(saved) = existing {
+        if saved["operation_id"] == json!(input.operation_id)
+            && saved["hold_id"] == json!(input.hold_id)
+            && saved["reason"] == input.reason
+            && saved["actor"] == actor
+        {
+            return Ok(Json(saved));
+        }
+        return Err(conflict(
+            "hold already withdrawn or operation ID reused with changed withdrawal",
+        ));
+    }
+    let now = (state.clock)().timestamp_millis().max(1);
+    let saved: Value = sqlx::query_scalar(
+        "INSERT INTO delivery_admission_withdrawals AS w
+         (operation_id,hold_id,reason,actor,recorded_at_ms)
+         VALUES($1,$2,$3,$4,$5) RETURNING to_jsonb(w)",
+    )
+    .bind(input.operation_id)
+    .bind(input.hold_id)
+    .bind(input.reason)
+    .bind(actor)
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db)?;
+    sqlx::query("UPDATE playbook_host_operations SET observed_at_ms=NULL WHERE subject_id=$1::uuid::text AND status='running' AND request->>'project'=$2")
+        .bind(task.task).bind(task.project.to_string()).execute(&mut *tx).await.map_err(db)?;
+    sqlx::query("UPDATE profiled_publication_waiters SET next_check_ms=$2 WHERE report_id IN
+        (SELECT r.report_id FROM profiled_result_reports r JOIN execution_attempts a USING(attempt_id) WHERE a.task_id=$1)")
+        .bind(task.task).bind(now).execute(&mut *tx).await.map_err(db)?;
     tx.commit().await.map_err(db)?;
     Ok(Json(saved))
 }

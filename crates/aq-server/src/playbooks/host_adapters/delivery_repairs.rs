@@ -948,7 +948,7 @@ async fn repair_allowed(
     };
     let (publish_blocked, _) = task.gate(tx, &revision, false).await?;
     let queue_paused: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM delivery_admission_holds h
+        "SELECT EXISTS(SELECT 1 FROM delivery_admission_active_holds h
            WHERE h.project_id=$1 AND h.task_id=$2 AND h.mode='queue'
              AND NOT EXISTS(SELECT 1 FROM delivery_admission_releases r WHERE r.hold_id=h.hold_id
                            AND r.result_id=$3 AND r.pull_request=$4))",

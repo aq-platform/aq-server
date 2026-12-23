@@ -111,10 +111,6 @@ impl Lfs {
 async fn lfs_checkpoint_range_is_staged_verified_pushed_and_restored_offline() {
     verify_candidate();
     let mut f = setup_lfs_with(true).await;
-    // Hold AQ's clock so the execution grant cannot lapse mid-exchange;
-    // aq-git keeps its own time.
-    let started = chrono::Utc::now();
-    f.actual.prepared.case.env.env.state.clock = Arc::new(move || started);
     grant(&f.actual.prepared).await.unwrap();
     let attempt = f.attempt();
     let state = f.actual.prepared.case.env.env.state.clone();
@@ -478,6 +474,28 @@ async fn lfs_checkpoint_range_is_staged_verified_pushed_and_restored_offline() {
     .await
     .unwrap();
 
+    // A successor leases the task ref. This delivery records no source
+    // transfer: the accepted import's transfer is the head's local custody,
+    // and preparation finds every tracked object there without an upstream.
+    let lineage = &f.actual.prepared.case.env.lineage;
+    let repository = aq_delivery::source_checks::Repository {
+        id: f.repo,
+        generation: 1,
+    };
+    let leased = aq_server::test_support::lfs_parent_handle(
+        &state,
+        lineage.project_id,
+        lineage.task_id,
+        repository,
+        &head,
+    )
+    .await
+    .expect("the leased head's custody handle");
+    assert_eq!(leased, transfer);
+    aq_server::test_support::lfs_prepare(&state, (f.repo, 1), &head, leased, Uuid::new_v4(), None)
+        .await
+        .unwrap();
+
     // A clean second client restores both revisions with the upstream and
     // the worker gone: Git history through the node's endpoint, the asset
     // bytes of each revision from central custody under the transfer.
@@ -518,7 +536,7 @@ async fn lfs_checkpoint_range_is_staged_verified_pushed_and_restored_offline() {
     // An owner backup of the task's custody receipts references the
     // accepted range under its transfer handle.
     let task = f.actual.prepared.case.env.lineage.task_id;
-    let now = started.timestamp_millis();
+    let now = (state.clock)().timestamp_millis();
     let capture = |backup: Uuid, operation: Uuid| {
         json!({"operation_id":operation,"backup_id":backup,"task_id":task,
             "expires_at_ms":now + 3_600_000})

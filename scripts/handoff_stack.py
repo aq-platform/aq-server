@@ -29,6 +29,7 @@ import secrets
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -436,6 +437,54 @@ class ImageBackend:
 
     # Setup -------------------------------------------------------------
 
+    def image(self, name, tag, build):
+        """Host image `tag`: built here, or loaded from what an earlier job of the same CI run
+        built with this code (AQ_HANDOFF_IMAGES_DIR) and then checked to be that very image."""
+        self.session.host_images.append(tag)
+        directory = self.env.get("AQ_HANDOFF_IMAGES_DIR")
+        if directory:
+            saved = json.loads((Path(directory) / f"{name}.json").read_text())
+            if saved["inputs"] != self.image_inputs():
+                raise hs.ScenarioError(f"the saved {name} image was built from other inputs: {saved['inputs']}")
+            self.session.host_images.append(saved["tag"])
+            self.run(["docker", "load", "-i", str(Path(directory) / f"{name}.tar")], label="load-" + name)
+            self.run(["docker", "tag", saved["tag"], tag], label="tag-" + name)
+        else:
+            build()
+        found = self.run(["docker", "image", "inspect", "--format", "{{.Id}}", tag], label="inspect-" + name).strip()
+        if directory and found != saved["image_id"]:
+            raise hs.ScenarioError(f"the loaded {name} image is {found}, not the built {saved['image_id']}")
+        return found
+
+    def image_inputs(self):
+        return {"revision": self.run(["git", "rev-parse", "--verify", "HEAD"], label="server-revision").strip(),
+                "cargo_profile": self.env.get("AQ_IMAGE_CARGO_PROFILE", "ci-image")}
+
+    def save_images(self, group, directory):
+        """Build one group of this stack's images and save each with its identity."""
+        self.work = Path(tempfile.mkdtemp(prefix="aq-handoff-"))
+        self.base = self.work / "stack"
+        self.logs = directory / "logs" / group
+        self.logs.mkdir(parents=True)
+        self.session = self.runtime.Session(self.logs / "images")
+        try:
+            if group == "worker":
+                images = self.worker_images(self.runtime.verify_inputs())
+            elif group == "server":
+                os.environ.update(self.stack_env())
+                self.prepared = self.dev.prepare()
+                images = {"server": (self.prepared["AQ_SERVER_IMAGE"], self.server_image())}
+            elif group == "graph":
+                images = {"graph": self.graph_image()[:2]}
+            else:
+                raise hs.ScenarioError(f"unknown image group {group}")
+            for name, (tag, image) in images.items():
+                self.run(["docker", "save", "-o", str(directory / f"{name}.tar"), tag], label="save-" + name)
+                (directory / f"{name}.json").write_text(json.dumps(
+                    {"tag": tag, "image_id": image, "inputs": self.image_inputs()}))
+        finally:
+            shutil.rmtree(self.work, ignore_errors=True)
+
     def setup(self, defer):
         self.work = Path(tempfile.mkdtemp(prefix="aq-handoff-"))
         self.base = self.work / "stack"
@@ -465,16 +514,8 @@ class ImageBackend:
     def build_images(self, inputs):
         self.session = self.runtime.Session(self.logs / "images")
         self.session.socket = self.socket
-        context = self.runtime.snapshot(self.work / "context")
-        images = {}
+        images = {name: image for name, (_, image) in self.worker_images(inputs).items()}
         self.ids["images"] = images
-        for target in (RUNTIME_TARGET, TEMPLATE_TARGET):
-            tag = f"{self.project}-{target}:candidate"
-            self.session.host_images.append(tag)
-            self.session.run(["docker", "build", "-f", str(context / self.runtime.DOCKERFILE), "--target", target,
-                              *self.runtime.build_args(inputs), "-t", tag, str(context)], label="build-" + target)
-            images[target] = self.session.run(["docker", "image", "inspect", "--format", "{{.Id}}", tag],
-                                              label="inspect-" + target).strip()
         self.template_tag = f"{self.project}-{TEMPLATE_TARGET}:candidate"
         self.template = self.runtime.transfer_template(self.session, self.template_tag, images[TEMPLATE_TARGET])
         version = self.session.run(self.session.sandbox("run", "--rm", "--network", "none", "--entrypoint",
@@ -487,6 +528,31 @@ class ImageBackend:
         self.template["launch_image"], self.template["launch_digest"] = pinned_template(json.loads(digests or "null"))
         self.ids["sandbox_template"] = self.template
         self.ids["handoff_fixture_sha256"] = sha_file(ROOT / "scripts/handoff-fixture-agent.py")
+
+    def worker_images(self, inputs):
+        context = self.runtime.snapshot(self.work / "context")
+        images = {}
+        for target in (RUNTIME_TARGET, TEMPLATE_TARGET):
+            tag = f"{self.project}-{target}:candidate"
+            images[target] = tag, self.image(target, tag, lambda: self.session.run(
+                ["docker", "build", "-f", str(context / self.runtime.DOCKERFILE), "--target", target,
+                 *self.runtime.build_args(inputs), "-t", tag, str(context)], label="build-" + target))
+        return images
+
+    def server_image(self):
+        inputs = self.image_inputs()
+        return self.image("server", self.prepared["AQ_SERVER_IMAGE"], lambda: self.compose(
+            "build", "--build-arg", f"CARGO_PROFILE={inputs['cargo_profile']}", "--build-arg",
+            f"AQ_SOURCE_REVISION={inputs['revision']}", "server", label="server-build", timeout=None))
+
+    def graph_image(self):
+        """The Graph revision the server's retained upstream contract names."""
+        source, revision = graph_source((ROOT / "compose.dev.yaml").read_text(),
+                                        json.loads((ROOT / GRAPH_MANIFEST).read_text()))
+        tag = f"{self.project}-graph:{revision[:12]}"
+        image = self.image("graph", tag, lambda: self.run(["docker", "build", "-t", tag, f"{source}#{revision}"],
+                                                          label="graph-build", timeout=None))
+        return tag, image, {"repository": source, "revision": revision}
 
     def extract_runtime(self):
         """Copy the node programs out of the runtime image and check them against its record."""
@@ -521,24 +587,13 @@ class ImageBackend:
         logging.write_text(f"services:\n  server:\n    environment:\n      RUST_LOG: {SERVER_LOG}\n")
         self.compose_overrides = [logging]
         self.prepared = self.dev.prepare()
-        revision = self.run(["git", "rev-parse", "--verify", "HEAD"], label="server-revision").strip()
-        profile = self.env.get("AQ_IMAGE_CARGO_PROFILE", "ci-image")
-        self.ids["stack"] = {"project": self.project, "source_revision": revision, "cargo_profile": profile}
-        server_image = self.prepared["AQ_SERVER_IMAGE"]
-        self.session.host_images.append(server_image)
-        self.compose("build", "--build-arg", f"CARGO_PROFILE={profile}", "--build-arg",
-                     f"AQ_SOURCE_REVISION={revision}", "server", label="server-build", timeout=None)
-        self.ids["stack"]["server_image_id"] = self.run(
-            ["docker", "image", "inspect", "--format", "{{.Id}}", server_image], label="server-image-id").strip()
-        # The Graph revision the server's retained upstream contract names, unless the caller names an image.
+        inputs = self.image_inputs()
+        self.ids["stack"] = {"project": self.project, "source_revision": inputs["revision"],
+                             "cargo_profile": inputs["cargo_profile"], "server_image_id": self.server_image()}
+        # The caller may name a Graph image instead.
         graph = self.env.get("AQ_DEV_GRAPH_IMAGE")
         if not graph:
-            source, revision = graph_source((ROOT / "compose.dev.yaml").read_text(),
-                                            json.loads((ROOT / GRAPH_MANIFEST).read_text()))
-            graph = f"{self.project}-graph:{revision[:12]}"
-            self.session.host_images.append(graph)
-            self.run(["docker", "build", "-t", graph, f"{source}#{revision}"], label="graph-build", timeout=None)
-            self.ids["stack"]["graph_source"] = {"repository": source, "revision": revision}
+            graph, _, self.ids["stack"]["graph_source"] = self.graph_image()
         os.environ["AQ_DEV_GRAPH_IMAGE"] = graph
         self.ids["stack"]["graph_image"] = graph
         self.compose("up", "-d", "--no-build", "--wait", "--wait-timeout", "300", "postgres", "graph-db-init",
@@ -970,6 +1025,18 @@ class ImageBackend:
         # revoked machine has this case's node only. worker.revoke takes no generation.
         self.machine_action(worker, "worker.revoke", payload={})
 
+    def remove_sandboxes(self, worker):
+        """A revoked node cannot be told to stop its agent, and a service stop leaves the agent
+        running for re-adoption (aq-worker P20). Nothing will re-adopt it, so remove the node's
+        sandboxes by the worker's own node label."""
+        sandbox = ["docker", "--host", "unix://" + self.socket]
+        owned = [*sandbox, "ps", "-aq", "--filter", "label=aq.node=" + worker["node_id"]]
+        left = self.run(owned, label="revoked-sandboxes").split()
+        if left:
+            self.run([*sandbox, "rm", "-f", *left], label="revoked-sandboxes-rm")
+        if self.run(owned, label="revoked-sandboxes-left").split():
+            raise hs.ScenarioError(f"{worker['name']} sandboxes remain after removal")
+
     def withhold_candidate(self):
         self.compose("stop", "aq-git", label="aq-git-stop")
 
@@ -1067,3 +1134,8 @@ class ImageBackend:
             shutil.rmtree(root, ignore_errors=True)
         if errors:
             raise hs.ScenarioError("; ".join(errors))
+
+
+if __name__ == "__main__":
+    # Build one group of images for a later AQ_HANDOFF_IMAGES_DIR: worker, server or graph.
+    ImageBackend().save_images(sys.argv[1], Path(sys.argv[2]))
