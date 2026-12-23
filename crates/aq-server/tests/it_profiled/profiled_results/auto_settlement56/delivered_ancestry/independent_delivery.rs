@@ -1105,8 +1105,10 @@ async fn workspace_source(c: &Case, access: &str) -> Uuid {
 fn no_change_decision(c: &Case, basis: &Value) -> Value {
     let mut decision = c.decision(basis);
     decision["no_change"] = json!(true);
-    decision["delivered_base"] = json!(MAIN);
-    decision["delivered_head"] = json!(MAIN);
+    let main = basis.get("published_head").cloned().unwrap_or(json!(MAIN));
+    decision["published_head"] = main.clone();
+    decision["delivered_base"] = main.clone();
+    decision["delivered_head"] = main;
     decision["reason"] =
         json!("The verification result fulfills every criterion without changing source.");
     decision
@@ -1123,6 +1125,17 @@ async fn no_change_home_only_verifier_accepts_without_abandon_or_patch_survival(
         super::super::replacement::seed_agent_binding(env, &read_only_profile()).await;
         env.recovery.cas.store(true, Ordering::SeqCst);
         let original = c.original().await;
+        if !overlapping_later_edit {
+            // The verifier's unchanged pushed head is exactly synced main.
+            let mut main = c.main().await;
+            main.head = c.held.base.clone();
+            main.retention_handle = Uuid::new_v4();
+            main.synced_at_ms = NOW + 1;
+            env.f.time.store((NOW + 1) as i64, Ordering::SeqCst);
+            main_sync::record(&c.pool, &main, NOW + 1).await.unwrap();
+            *c.forge.head.lock().unwrap() = main.head.clone();
+            *c.forge.status_head.lock().unwrap() = main.head;
+        }
         if overlapping_later_edit {
             let repo = Repo::new();
             let base = repo.write("dashboard.sql", "SELECT false;\n").commit();
@@ -1193,6 +1206,9 @@ async fn no_change_home_only_refusals_name_missing_report_and_workspace_evidence
     }
     let c = Box::pin(Case::with_report(transport::ProcessOutcome::Success, true)).await;
     let basis = c.show().await["basis"].clone();
+    let mut unspecified = no_change_decision(&c, &basis);
+    unspecified.as_object_mut().unwrap().remove("no_change");
+    c.refuses(unspecified, "no_change must be true").await;
     sqlx::query("UPDATE delivery_pushed_results SET head=repeat('4',40) WHERE report_id=$1")
         .bind(c.held.env.report.report_id)
         .execute(&c.pool)
@@ -1304,20 +1320,20 @@ async fn supervisor_accepts_no_change_read_share_and_completes_with_evidence() {
 
 #[tokio::test]
 async fn no_change_accept_refuses_changed_home_failed_report_and_missing_workspace_input() {
-    for (outcome, no_change) in [
-        (transport::ProcessOutcome::Success, false),
-        (transport::ProcessOutcome::Failed, true),
+    for (outcome, no_change, field) in [
+        (
+            transport::ProcessOutcome::Success,
+            false,
+            "report.conclusion",
+        ),
+        (transport::ProcessOutcome::Failed, true, "report.outcome"),
     ] {
         let c = Box::pin(Case::with_report(outcome, no_change)).await;
         workspace_source(&c, "read").await;
         let basis = json!({"repository_id":admitted(&c.held.env).await.repository_id,
             "attempt_id":c.held.env.report.binding.attempt_id,"assignment_generation":c.held.env.report.binding.assignment_generation,
             "task_version":c.held.env.expected_version,"acceptance_criteria":[{"id":"criterion-1"}]});
-        c.refuses(
-            no_change_decision(&c, &basis),
-            "workspace delivery requires",
-        )
-        .await;
+        c.refuses(no_change_decision(&c, &basis), field).await;
     }
 
     let c = Box::pin(Case::with_report(transport::ProcessOutcome::Success, true)).await;
@@ -1329,8 +1345,7 @@ async fn no_change_accept_refuses_changed_home_failed_report_and_missing_workspa
         .execute(&c.pool)
         .await
         .unwrap();
-    c.refuses(decision.clone(), "workspace delivery requires")
-        .await;
+    c.refuses(decision.clone(), "no_change.sources").await;
     sqlx::query("UPDATE task_workspace_sources SET state='approved' WHERE target_project_id=$1")
         .bind(sibling)
         .execute(&c.pool)
@@ -1346,7 +1361,7 @@ async fn no_change_accept_refuses_changed_home_failed_report_and_missing_workspa
     .execute(&c.pool)
     .await
     .unwrap();
-    c.refuses(decision, "workspace delivery requires").await;
+    c.refuses(decision, "no_change.sources").await;
 }
 
 #[tokio::test]
@@ -1367,7 +1382,7 @@ async fn no_change_accept_rechecks_workspace_after_ci_and_refuses_changed_siblin
             .await
             .unwrap();
         },
-        "workspace delivery requires",
+        "no_change.sources",
     )
     .await;
     let c = Box::pin(Case::with_report(transport::ProcessOutcome::Success, true)).await;
@@ -1377,5 +1392,5 @@ async fn no_change_accept_rechecks_workspace_after_ci_and_refuses_changed_siblin
     sqlx::query("INSERT INTO task_workspace_result_sources(attempt_id,target_project_id,result_head,status,recorded_at_ms)
         VALUES($1,$2,repeat('e',40),'pushed',1)")
         .bind(c.held.env.report.binding.attempt_id).bind(sibling).execute(&c.pool).await.unwrap();
-    c.refuses(decision, "workspace delivery requires").await;
+    c.refuses(decision, "no_change.sources").await;
 }

@@ -109,7 +109,11 @@ pub(crate) async fn require_no_change_evidence(
 ) -> Result<serde_json::Value, AppError> {
     inspect_no_change_evidence(state, db, result)
         .await?
-        .map_err(|missing| conflict(&format!("independent delivery refused: missing evidence: {missing}")))
+        .map_err(|missing| {
+            conflict(&format!(
+                "independent delivery refused: missing evidence: {missing}"
+            ))
+        })
 }
 
 async fn inspect_no_change_evidence(
@@ -117,7 +121,10 @@ async fn inspect_no_change_evidence(
     db: &mut Transaction<'_, Postgres>,
     result: &RecordedResult,
 ) -> Result<Result<serde_json::Value, &'static str>, AppError> {
-    if !matches!(result.report.outcome, aq_admission::transport::ProcessOutcome::Success) {
+    if !matches!(
+        result.report.outcome,
+        aq_admission::transport::ProcessOutcome::Success
+    ) {
         return Ok(Err("report.outcome must be success"));
     }
     if !aq_delivery::git_grant::reports_no_changes(&result.report) {
@@ -129,16 +136,22 @@ async fn inspect_no_change_evidence(
             Some((_, false))
         )
     {
-        return Ok(Err("report.source_receipt_ids must prove an unchanged retained source"));
+        return Ok(Err(
+            "report.source_receipt_ids must prove an unchanged retained source",
+        ));
     }
     let Some(plan) = load_plan(state, db, result, true).await? else {
         return Ok(Err("no_change.sources requires a retained workspace plan"));
     };
     if !plan.complete() {
-        return Ok(Err("no_change.sources must include every approved workspace input and Home"));
+        return Ok(Err(
+            "no_change.sources must include every approved workspace input and Home",
+        ));
     }
     if plan.sources.values().any(|source| source.changed) {
-        return Ok(Err("no_change.sources must prove every source unchanged, including Home"));
+        return Ok(Err(
+            "no_change.sources must prove every source unchanged, including Home",
+        ));
     }
     Ok(Ok(serde_json::json!({"kind":"no_change_workspace",
         "inputs_digest":plan.digest()?,"sources":plan.sources})))
