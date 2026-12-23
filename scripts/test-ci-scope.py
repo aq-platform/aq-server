@@ -169,7 +169,7 @@ class Selection(unittest.TestCase):
                 if scope in {"full", "rust"}:
                     selected.add("musl")
                 if scope != "docs":
-                    selected.update({"git-qualification", "git-rollout"})
+                    selected.update({"git-qualification", "git-rollout", "worker-image"})
                 if scope == "full" or images == "true":
                     selected.add("lfs-custody")
                 states = {name: {"result": "success" if name in selected else "skipped", "outputs": {}}
