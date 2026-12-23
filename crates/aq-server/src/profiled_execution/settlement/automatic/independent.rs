@@ -571,8 +571,7 @@ pub(crate) async fn accept(
     eligible_locked(state, &mut tx, &r, s, Some(d), supervisor).await?;
     let frozen = freeze(state, &mut tx, &r).await?;
     let no_change = if d.no_change {
-        Some(crate::task_workspace_delivery::no_change_evidence(state, &mut tx, &r)
-            .await?.ok_or_else(|| refused("a complete unchanged workspace and a successful no-change report are required"))?)
+        Some(crate::task_workspace_delivery::require_no_change_evidence(state, &mut tx, &r).await?)
     } else {
         None
     };

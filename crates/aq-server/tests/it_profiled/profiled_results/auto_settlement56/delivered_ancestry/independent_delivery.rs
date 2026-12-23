@@ -1112,6 +1112,96 @@ fn no_change_decision(c: &Case, basis: &Value) -> Value {
     decision
 }
 
+/// The verifier ran on synced main with only its Home checkout. No
+/// workspace-source rows or changed commit range are needed, even when a
+/// later independent change overlaps a path the verifier reviewed.
+#[tokio::test]
+async fn no_change_home_only_verifier_accepts_without_abandon_or_patch_survival() {
+    for overlapping_later_edit in [false, true] {
+        let c = Box::pin(Case::with_report(transport::ProcessOutcome::Success, true)).await;
+        let env = &c.held.env;
+        super::super::replacement::seed_agent_binding(env, &read_only_profile()).await;
+        env.recovery.cas.store(true, Ordering::SeqCst);
+        let original = c.original().await;
+        if overlapping_later_edit {
+            let repo = Repo::new();
+            let base = repo.write("dashboard.sql", "SELECT false;\n").commit();
+            let delivered = repo.write("dashboard.sql", "SELECT true;\n").commit();
+            let main = repo
+                .write("dashboard.sql", "SELECT true AS ready;\n")
+                .commit();
+            let (_, later) = repo.history(&base, &delivered, &main);
+            c.held
+                .git
+                .patches
+                .lock()
+                .unwrap()
+                .insert((DELIVERED.into(), MAIN.into()), later);
+        }
+        let basis = c.show().await["basis"].clone();
+        assert_eq!(basis["no_change"]["kind"], "no_change_workspace");
+        assert_eq!(basis["no_change"]["sources"].as_object().unwrap().len(), 1);
+        let decision = no_change_decision(&c, &basis);
+        let offset = c.held.git.requests.lock().unwrap().len();
+        let (status, accepted) = c.call(Some(decision.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{accepted}");
+        assert_eq!(
+            accepted["receipt"]["attempt_disposition"],
+            "accepted_no_change"
+        );
+        assert_eq!(
+            accepted["receipt"]["provenance"]["change"],
+            basis["no_change"]
+        );
+        assert_eq!(accepted["settlement"]["disposition"], "confirmed");
+        assert!(!env.holds_task().await);
+        assert_eq!(c.original().await, original);
+        assert_eq!(c.call(Some(decision)).await, (status, accepted));
+        assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+        let abandoned: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM profiled_stopped_dispositions WHERE attempt_id=$1",
+        )
+        .bind(env.report.binding.attempt_id)
+        .fetch_one(&c.pool)
+        .await
+        .unwrap();
+        assert_eq!(abandoned, 0);
+        let requests = c.held.git.requests.lock().unwrap();
+        assert!(
+            requests[offset..]
+                .iter()
+                .all(|r| !matches!(r["operation"].as_str(), Some("diff" | "diff.patch"))),
+            "{:?}",
+            &requests[offset..]
+        );
+    }
+}
+
+#[tokio::test]
+async fn no_change_home_only_refusals_name_missing_report_and_workspace_evidence() {
+    for (outcome, no_change, field) in [
+        (transport::ProcessOutcome::Failed, true, "report.outcome"),
+        (
+            transport::ProcessOutcome::Success,
+            false,
+            "report.conclusion",
+        ),
+    ] {
+        let c = Box::pin(Case::with_report(outcome, no_change)).await;
+        let basis = c.show().await["basis"].clone();
+        c.refuses(no_change_decision(&c, &basis), field).await;
+    }
+    let c = Box::pin(Case::with_report(transport::ProcessOutcome::Success, true)).await;
+    let basis = c.show().await["basis"].clone();
+    sqlx::query("UPDATE delivery_pushed_results SET head=repeat('4',40) WHERE report_id=$1")
+        .bind(c.held.env.report.report_id)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    c.refuses(no_change_decision(&c, &basis), "no_change.sources")
+        .await;
+}
+
 #[tokio::test]
 async fn supervisor_accepts_no_change_read_share_and_completes_with_evidence() {
     // Include the real failure shape: no retained pushed result head.
