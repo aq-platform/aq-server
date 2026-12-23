@@ -39,6 +39,17 @@ The response remains the existing `dashboard.provider_usage` contract.
 The later pool-limit change (`92018154a`, PR #997) assigns the Claude/GPT pool
 its own limit provider; this investigation does not change that policy.
 
+The published [CLI usage documentation](https://antigravity.google/docs/cli/commands/usage/)
+was fetched successfully (HTTP 200) during this investigation. It still
+documents `agy usage --json` for CLI 1.5.22 and later, without a model turn.
+It explicitly allows a percentage or a count and notes that some enterprise
+accounts have no per-model quota bars. It does not publish the JSON bucket
+schema, so it cannot establish whether the installed response has drifted.
+No percentage is inferred from counts or the absence of a quota summary.
+A direct check with all `remaining_fraction` fields absent confirmed that the
+collector rejects the response as `no current percentage quotas`, rather
+than publishing invented zeroes.
+
 ## Deterministic verification
 
 The collector test
