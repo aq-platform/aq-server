@@ -202,13 +202,26 @@ fn host_restart_timeout_and_compose_error_are_nonzero_and_private() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("Timed out waiting"));
     assert!(!String::from_utf8_lossy(&out.stderr).contains("private value"));
     assert!(!String::from_utf8_lossy(&out.stdout).contains("private value"));
-    let compose: Vec<_> = h.calls().into_iter().filter(|a| a[0] == "compose").collect();
+    let compose: Vec<_> = h
+        .calls()
+        .into_iter()
+        .filter(|a| a[0] == "compose")
+        .collect();
     assert_eq!(compose[0], h.expected(false, &["stop", "server"]));
-    assert_eq!(compose[1], h.expected(false, &["up", "-d", "--no-deps", "--force-recreate", "server"]));
+    assert_eq!(
+        compose[1],
+        h.expected(
+            false,
+            &["up", "-d", "--no-deps", "--force-recreate", "server"]
+        )
+    );
     // Startup can consume the timeout before any probe runs. Every probe
     // that does run must use the selected deployment; its count is irrelevant.
     for probe in &compose[2..] {
-        assert_eq!(*probe, h.expected(false, &["exec", "-T", "server", "aq-server", "healthcheck"]));
+        assert_eq!(
+            *probe,
+            h.expected(false, &["exec", "-T", "server", "aq-server", "healthcheck"])
+        );
     }
     fs::write(h.path().join("fail"), "").unwrap();
     let out = h.run(&["stop"]);

@@ -82,16 +82,25 @@ async fn a_native_that_never_answers_is_reported_by_the_runner_before_the_sweep(
         let (config, pool) = (f.config.clone(), f.pool.clone());
         let run = tokio::spawn(async move { tick(&config, &pool, RUNNER, claimed_at).await });
         while !f.rec(marker).exists() {
-            assert!(!run.is_finished(), "candidate {index} ended before starting");
+            assert!(
+                !run.is_finished(),
+                "candidate {index} ended before starting"
+            );
             tokio::task::yield_now().await;
         }
         let budget = aq_internal_work::candidate_budget_ms(deadline, claimed_at, index as u32, 2);
         let stop = budget - budget / 10;
         tokio::time::advance(Duration::from_millis((stop - 1) as u64)).await;
         // A sweep before the stop must leave the running candidate alone.
-        assert_eq!(store::sweep(&f.pool, claimed_at + stop - 1).await.unwrap(), 0);
+        assert_eq!(
+            store::sweep(&f.pool, claimed_at + stop - 1).await.unwrap(),
+            0
+        );
         let row = f.row(id).await;
-        assert_eq!((row.status.as_str(), row.candidate_index), ("running", index as u32));
+        assert_eq!(
+            (row.status.as_str(), row.candidate_index),
+            ("running", index as u32)
+        );
         assert_eq!(row.attempts.len(), index);
         // Tokio's timer wheel has millisecond granularity: cross the stop
         // by one millisecond, then hold time still until reporting finishes.
@@ -107,8 +116,16 @@ async fn a_native_that_never_answers_is_reported_by_the_runner_before_the_sweep(
     let row = f.row(id).await;
     assert_runner_deadlines(&row, &claims);
     // Even a sweep after both budgets and grace cannot replace the reports.
-    assert_eq!(store::sweep(&f.pool, deadline + aq_internal_work::SWEEP_GRACE_MS + 1).await.unwrap(), 0);
-    assert_eq!(f.row(id).await.attempts, row.attempts);
+    assert_eq!(
+        store::sweep(&f.pool, deadline + aq_internal_work::SWEEP_GRACE_MS + 1)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        serde_json::to_value(f.row(id).await.attempts).unwrap(),
+        serde_json::to_value(row.attempts).unwrap(),
+    );
     tokio::time::resume();
     clock_guard.abort();
     for dir in ["scratch", "homes"] {
@@ -129,7 +146,7 @@ fn assert_runner_deadlines(row: &store::Row, claims: &[(i64, i64)]) {
         // The rule spelled out (budgets under 10 s): a tenth before the end.
         let stop = budget - budget / 10;
         assert_eq!(attempt.reason, Some(Reason::DeadlineExceeded));
-        // On a busy host the second candidate can have less than a second left.
+        // The second candidate deliberately has less than a second left.
         let duration = if stop < 1000 {
             format!("{stop} ms")
         } else {
