@@ -16521,6 +16521,107 @@
     {
       "cli": [
         "task",
+        "delivery",
+        "withdraw"
+      ],
+      "grant": "project.admin",
+      "kind": "mutation",
+      "name": "task.delivery.withdraw",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:baeb57b7d51a2726402d3c0997fd45be61bb7e0503875c32627a069948823059",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "hold_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "task_id",
+              "operation_id",
+              "hold_id",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/projects/{project_id}/tasks/{task_id}/delivery-holds/withdraw"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:baeb57b7d51a2726402d3c0997fd45be61bb7e0503875c32627a069948823059",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "hold_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "task_id",
+              "operation_id",
+              "hold_id",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/projects/{project_id}/tasks/{task_id}/delivery-holds/withdraw"
+          }
+        }
+      },
+      "summary": "Permanently withdraw a delivery hold with an audited reason. Only the hold owner or global supervisor may withdraw it. Retry with the same operation ID.",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "task",
         "dependency",
         "add"
       ],

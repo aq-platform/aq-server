@@ -217,7 +217,7 @@ async fn delivery_holds_upgrade_from_the_previous_migration() {
     assert_eq!(version(&pool).await, STATE_FORMAT_VERSION.to_string());
     let tables: Vec<String> = sqlx::query_scalar(
         "SELECT tablename FROM pg_tables WHERE schemaname='public'
-         AND tablename IN ('delivery_admission_holds','delivery_admission_releases','delivery_approved_merge_dispatches')
+         AND tablename IN ('delivery_admission_holds','delivery_admission_releases','delivery_admission_withdrawals','delivery_approved_merge_dispatches')
          ORDER BY tablename",
     )
     .fetch_all(&pool)
@@ -228,6 +228,7 @@ async fn delivery_holds_upgrade_from_the_previous_migration() {
         [
             "delivery_admission_holds",
             "delivery_admission_releases",
+            "delivery_admission_withdrawals",
             "delivery_approved_merge_dispatches"
         ]
     );
