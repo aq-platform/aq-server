@@ -1993,6 +1993,45 @@ mod delivery {
         }
     }
 
+    /// An answer the table refuses blocks its run for good: the effect happened,
+    /// but no receipt of it can be kept (`pull_request.rerun_checks` before 0352).
+    #[tokio::test]
+    async fn every_answer_of_a_served_command_can_be_recorded() {
+        let f = common::profiled::fixture().await;
+        let mut db = f.db.pool().await.acquire().await.unwrap();
+        sqlx::query("CREATE TEMP TABLE recorded (LIKE playbook_effects INCLUDING CONSTRAINTS)")
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        let (_, mut catalog) = vendored_delivery_catalog("2.14.0");
+        // A lookup records nothing.
+        catalog.commands.remove("operation.get").unwrap();
+        for (name, contract) in &catalog.commands {
+            // An asynchronous command records its admission here and its
+            // completion in playbook_host_operations.
+            let answers = contract.outcomes.keys().filter(|answer| {
+                contract.asynchronous.is_none()
+                    || ["accepted", "refused"].contains(&answer.as_str())
+            });
+            for answer in answers {
+                let digest = "0".repeat(64);
+                sqlx::query(
+                    "INSERT INTO recorded(namespace_id,generation,intent_id,run_id,command_name,
+                     request_digest,command_fingerprint,input_digest,grant_id,grant_revision,
+                     operation_id,status,receipt,created_at_ms)
+                     VALUES($1,1,'i','r',$2,$3,$3,$3,$1,1,$1,$4,'{}',1)",
+                )
+                .bind(Uuid::new_v4())
+                .bind(name)
+                .bind(digest)
+                .bind(answer)
+                .execute(&mut *db)
+                .await
+                .unwrap_or_else(|error| panic!("{name} answered {answer}: {error}"));
+            }
+        }
+    }
+
     /// Catalogs 2.6.0 to 2.10.0, vendored and pinned byte for byte.
     fn vendored_delivery_catalog(version: &str) -> (Value, aq_playbook_host::model::Registry) {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
