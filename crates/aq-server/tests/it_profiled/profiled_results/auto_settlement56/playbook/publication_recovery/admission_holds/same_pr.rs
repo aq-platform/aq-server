@@ -20,7 +20,6 @@ async fn new_publication_on_the_same_pr_can_be_released() {
     let held = apply(&c, "task.delivery.hold", queue.clone()).await;
     assert_eq!(held["activation"]["published_head"], c.id.head);
     let old = release(&c, &queue, c.id.report_id, Some(&c.id.head));
-    apply(&c, "task.delivery.release", old.clone()).await;
 
     let mut corrected = c.env.report.clone();
     corrected.operation_id = Uuid::new_v4();
@@ -35,6 +34,7 @@ async fn new_publication_on_the_same_pr_can_be_released() {
             head: head.clone(),
         }),
     );
+    poll_again(&c);
     let auth = context(&c.env.f).await;
     results::record_pushed(&c.env.f.state, &auth, &corrected, &headers)
         .await
@@ -104,7 +104,13 @@ async fn owner_withdrawal_is_audited_and_permanent() {
     let host = Host::new(&c).await;
     let run = host.announce(c.id.report_id).await;
     host.publish_and_check(&c, &run, &c.id.head).await;
-    host.accept(&host.intent(&c, &run, "pull_request.merge", json!({"method":"merge","expected_head_sha":c.id.head}))).await;
+    host.accept(&host.intent(
+        &c,
+        &run,
+        "pull_request.merge",
+        json!({"method":"merge","expected_head_sha":c.id.head}),
+    ))
+    .await;
     assert_eq!(host.pass().await, 0);
     assert_no_enqueue(&c).await;
     let input = withdrawal(&c, &queue);
@@ -125,6 +131,22 @@ async fn owner_withdrawal_is_audited_and_permanent() {
     );
     assert_eq!(host.pass().await, 0);
     assert_eq!(*c.forge.enqueues.lock().unwrap(), [c.id.head.clone()]);
+    let work = apply(
+        &c,
+        "task.work",
+        json!({"project_id":c.id.project_id,"task_id":c.id.task_id}),
+    )
+    .await;
+    let schema: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../protocol/human-graph/v1/schema.json"
+    )))
+    .unwrap();
+    assert!(
+        aq_agent_api::check(&schema, &schema, &work),
+        "schema: {work}"
+    );
+    assert_eq!(work["data"]["delivery_holds"][0]["withdrawal"], saved);
     let task = aq_delivery::admission_holds::Task {
         project: c.id.project_id,
         task: c.id.task_id,

@@ -133,7 +133,7 @@ impl Task {
              WHERE b.deleted IS NULL AND b.paused IS NULL AND x.report_id=$1 AND x.task_id=$2 AND m.project_id=$3
                AND p.state='merged' AND p.number=m.pull_request AND p.checks_head=m.expected_head_sha
                AND ($5 OR
-                 ($4::uuid IS NULL AND EXISTS (SELECT 1 FROM delivery_admission_active_holds h
+                 ($4::uuid IS NULL AND EXISTS (SELECT 1 FROM delivery_admission_holds h
                    JOIN delivery_admission_releases r USING(hold_id)
                    WHERE h.project_id=m.project_id AND h.task_id=x.task_id AND h.mode='queue'
                      AND r.result_id=x.report_id AND r.pull_request=m.pull_request
@@ -141,7 +141,7 @@ impl Task {
                  OR (
                    (SELECT bool_and(h.activation=jsonb_build_object(
                         'result_id',x.report_id,'pull_request',m.pull_request,'published_head',m.expected_head_sha))
-                    FROM delivery_admission_active_holds h
+                    FROM delivery_admission_holds h
                     WHERE h.project_id=m.project_id AND h.task_id=x.task_id AND h.mode='queue')
                    AND NOT EXISTS (SELECT 1 FROM playbook_host_operations o
                        WHERE o.subject_id=$2::uuid::text AND o.command_name='pull_request.merge'
