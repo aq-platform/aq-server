@@ -474,6 +474,17 @@ def concurrent_and_returned(ctx, first):
               "the conflicting asset is not published")
     ctx.equal(b.fresh(f"aq/{edit}")["revisions"]["HEAD"], expected(3), "the task's asset is retained")
     ctx.equal(b.fresh("main")["revisions"]["HEAD"], expected(4), "main's asset is retained")
+
+    # A clean resolution publishes with the normal checks, and history keeps both versions.
+    b.step(conflicted, revision=5, message="Resolve the asset conflict")
+    b.step(conflicted, conclude=conclusion(asset.PATH))
+    resolved = b.until("the resolved head on the same pull request",
+                       lambda: b.pushed(conflicted) and b.pull(edit)["head"]["sha"] == b.pushed(conflicted) and b.pull(edit))
+    b.merged(ctx, edit, resolved["head"]["sha"], "the resolved task to merge")
+    history = b.fresh("main", [edited["head"]["sha"], main])["revisions"]
+    ctx.equal([history[name] for name in ("HEAD", edited["head"]["sha"], main)], [expected(5), expected(3), expected(4)],
+              "main has the resolution, and both conflicting versions stay downloadable")
+    ctx.event("conflicting_return_resolved", head=resolved["head"]["sha"])
     ctx.measure("peak_cold_worker_memory_bytes", b.peak_memory(second))
 
 
