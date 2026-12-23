@@ -16,6 +16,138 @@ async fn decline(c: &Case, attempt: Uuid) {
     assert_eq!(r.status(), 200);
 }
 
+#[tokio::test]
+async fn legacy_admission_races_do_not_count_as_harness_failures() {
+    let c = setup().await;
+    let (status, body) = poll_offered(&c).await;
+    assert_eq!(status, 200, "{body}");
+    decline(&c, poll_offers(&body)[0].offered.offer.binding.attempt_id).await;
+    let before = health(&c).await;
+    for reason in [
+        "pinned phase execution inputs changed",
+        "capability snapshot changed",
+        "installed capability snapshot changed",
+    ] {
+        let (status, body) = poll_offered(&c).await;
+        assert_eq!(status, 200, "{body}");
+        let attempt = poll_offers(&body)[0].offered.offer.binding.attempt_id;
+        let error =
+            format!("reserve_with_workspaces: {reason}: native endpoint returned 409 Conflict");
+        let body =
+            serde_json::json!({"attempt_id": attempt, "stage": "preparation", "error": error});
+        let response = post(
+            &c.env.env.state,
+            &c.env.env.credential,
+            "/v2/worker/launch-failure",
+            serde_json::to_vec(&body).unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), 200);
+        let detail: String = sqlx::query_scalar(
+            "SELECT detail FROM profiled_never_granted_closures WHERE attempt_id=$1 AND reason='worker_declined'",
+        ).bind(attempt).fetch_one(&c.env.env.pool).await.unwrap();
+        assert_eq!(detail, format!("preparation: {error}"));
+        assert_eq!(health(&c).await, before, "{reason}");
+        // Replaying a decline must not change the classification or streak.
+        let replay = post(
+            &c.env.env.state,
+            &c.env.env.credential,
+            "/v2/worker/launch-failure",
+            serde_json::to_vec(&body).unwrap(),
+        )
+        .await;
+        assert_eq!(replay.status(), 200);
+        assert_eq!(health(&c).await, before);
+    }
+}
+
+/// Agreed aq-worker 626def77 contract: the existing decline adds `reason: admission_race`.
+#[tokio::test]
+async fn typed_admission_races_are_recorded_without_harness_failures() {
+    let c = setup().await;
+    for index in 0..4 {
+        let stage = if index == 3 {
+            "s".repeat(64)
+        } else {
+            "preparation".into()
+        };
+        let error = if index == 3 {
+            "é".repeat(512)
+        } else {
+            "admission retry limit reached".into()
+        };
+        let (status, body) = poll_offered(&c).await;
+        assert_eq!(status, 200, "{body}");
+        let attempt = poll_offers(&body)[0].offered.offer.binding.attempt_id;
+        let body = serde_json::json!({
+            "attempt_id": attempt,
+            "stage": stage,
+            "error": error,
+            "reason": "admission_race",
+        });
+        let response = post(
+            &c.env.env.state,
+            &c.env.env.credential,
+            "/v2/worker/launch-failure",
+            serde_json::to_vec(&body).unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), 200);
+        let detail: String = sqlx::query_scalar(
+            "SELECT detail FROM profiled_never_granted_closures WHERE attempt_id=$1 AND reason='worker_declined'",
+        ).bind(attempt).fetch_one(&c.env.env.pool).await.unwrap();
+        if index == 3 {
+            assert_eq!(
+                detail,
+                format!("admission_race: {}: {}", "s".repeat(64), "é".repeat(509))
+            );
+        } else {
+            assert_eq!(
+                detail,
+                "admission_race: preparation: admission retry limit reached"
+            );
+        }
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM node_harness_launch_health")
+            .fetch_one(&c.env.env.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+    // The race never puts a healthy pair into backoff.
+    let (status, body) = poll_offered(&c).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(poll_offers(&body).len(), 1);
+}
+
+#[tokio::test]
+async fn unrelated_preparation_conflicts_still_count_as_harness_failures() {
+    let c = setup().await;
+    for (index, error) in [
+        "native endpoint returned 409 Conflict",
+        "execution cancelled: native endpoint returned 409 Conflict",
+        "not pinned phase execution inputs changed: native endpoint returned 409 Conflict",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (status, body) = poll_offered(&c).await;
+        assert_eq!(status, 200, "{body}");
+        let attempt = poll_offers(&body)[0].offered.offer.binding.attempt_id;
+        let body =
+            serde_json::json!({"attempt_id": attempt, "stage": "preparation", "error": error});
+        let response = post(
+            &c.env.env.state,
+            &c.env.env.credential,
+            "/v2/worker/launch-failure",
+            serde_json::to_vec(&body).unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(health(&c).await.0, index as i32 + 1);
+    }
+    not_offered(&c).await;
+}
+
 async fn attempts(c: &Case) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM execution_attempts")
         .fetch_one(&c.env.env.pool)
