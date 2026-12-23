@@ -282,6 +282,23 @@ async fn switch_node(c: &mut Case, node: Uuid, key: String) {
     c.request.identity = register.identity;
 }
 
+async fn poll_for_offer(c: &Case) -> aq_admission::startup::NativeOffer {
+    let task = c.env.lineage.task_id;
+    let polled = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        native_offer::poll_offered(c),
+    )
+    .await;
+    let Ok((status, body)) = polled else {
+        let refusal = aq_role_settings::refusals::shown(&c.env.env.pool, task).await;
+        panic!("no offer for {task}: {refusal:?}");
+    };
+    assert_eq!(status, 200, "{body}");
+    let offer = offers(&body).remove(0);
+    assert_eq!(offer.offered.offer.manifest.bindings.task_id, task);
+    offer
+}
+
 #[tokio::test]
 async fn revoked_managed_attempt_resumes_the_latest_confirmed_checkpoint_on_another_node() {
     let mut c = native_offer::setup().await;
@@ -304,9 +321,7 @@ async fn revoked_managed_attempt_resumes_the_latest_confirmed_checkpoint_on_anot
     .await;
     let central = repos.join(repo);
     c.pin_source(base.clone()).await;
-    let (status, body) = native_offer::poll_offered(&c).await;
-    assert_eq!(status, 200, "{body}");
-    let first = offers(&body).remove(0);
+    let first = poll_for_offer(&c).await;
     let start = running_started(&mut c, &first).await;
     let attempt = start.binding.attempt_id;
     std::fs::write(worker.path().join("checkpoint.txt"), "first change\n").unwrap();
@@ -372,18 +387,7 @@ async fn revoked_managed_attempt_resumes_the_latest_confirmed_checkpoint_on_anot
     assert_released(&c, attempt).await;
     assert_eq!(pending.finish(&c).await.0, StatusCode::UNAUTHORIZED);
     switch_node(&mut c, new_node, key).await;
-    let (status, body) = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        native_offer::poll_offered(&c),
-    )
-    .await
-    .expect("the successor receives an offer");
-    assert_eq!(status, 200, "{body}");
-    let next = offers(&body).remove(0);
-    assert_eq!(
-        next.offered.offer.manifest.bindings.task_id,
-        c.env.lineage.task_id
-    );
+    let next = poll_for_offer(&c).await;
     let successor = next.offered.lifecycle_binding.attempt_id;
     let (node, admitted, handle): (Uuid, String, Uuid) = sqlx::query_as(
         "SELECT a.node_id,l.source_binding#>>'{base,hex}',
