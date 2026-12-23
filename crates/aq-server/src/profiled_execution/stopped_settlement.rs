@@ -981,3 +981,111 @@ async fn record_locked(
     .map_err(db)?;
     Ok(())
 }
+
+/// The claiming attempt of a task as `task.retry` reads it when that attempt's node has no
+/// fresh slot report (the node or its worker is offline): no worker will report or settle it,
+/// so only server-owned stop, effects, source and publication facts decide what a retry does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OfflineHolder {
+    pub attempt: Uuid,
+    pub node: Uuid,
+    /// The node's slot report state (never fresh).
+    pub report_state: aq_machine_control::slot_availability::SlotAvailabilityState,
+    /// The attempt's state names a Stopped (or NotStarted) receipt, the stop proof B4's
+    /// replacement owner requires.
+    pub stop_proven: bool,
+    pub effects_quiescent: bool,
+    pub source_retained: bool,
+    /// Delivery's current result is merged, on an open pull request, or has a running
+    /// publication or a merge that did not fail.
+    pub live_publication: bool,
+}
+impl OfflineHolder {
+    /// Stop, effects and source are proven and nothing is published: the retained result and
+    /// source are what a successor reuses, so the claim can be released for replacement.
+    pub fn releasable(&self) -> bool {
+        self.stop_proven && self.effects_quiescent && self.source_retained && !self.live_publication
+    }
+}
+
+/// The profiled attempt holding `task` when its node is offline, else `None`: its slot report
+/// is stale or from another boot, or it never reported slots and its heartbeat is offline.
+pub(crate) async fn offline_holder(
+    state: &AppState,
+    task: Uuid,
+) -> Result<Option<OfflineHolder>, AppError> {
+    use aq_machine_control::slot_availability::{SlotAvailabilityState, latest};
+    let now = now_ms(state)?;
+    let mut tx = state.store.pool.begin().await.map_err(db)?;
+    let row = sqlx::query(
+        "SELECT a.attempt_id,a.node_id,h.state FROM execution_attempts a
+         JOIN profiled_authority_hot h USING(attempt_id)
+         WHERE a.task_id=$1 AND a.holds_task AND a.kind='profiled_v1'
+         ORDER BY a.attempt_id LIMIT 1",
+    )
+    .bind(task)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let (attempt, node): (Uuid, Uuid) = (row.get("attempt_id"), row.get("node_id"));
+    let observation = latest(&mut tx, node, now)
+        .await
+        .map_err(crate::machine_api::mapped)?;
+    // A node that never reported its slots may be an online worker that does not report
+    // them; it is offline only once its heartbeat is too (`admin_api::worker_status`).
+    let offline_after = i64::try_from(state.config.workers.offline_after_secs.saturating_mul(1000))
+        .map_err(internal)?;
+    let heartbeat_offline: bool = sqlx::query_scalar(
+        "SELECT revoked_at IS NOT NULL OR last_seen_at IS NULL
+           OR last_seen_at < to_timestamp(($2::bigint-$3::bigint)/1000.0)
+         FROM nodes WHERE id=$1",
+    )
+    .bind(node)
+    .bind(i64::try_from(now).map_err(internal)?)
+    .bind(offline_after)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db)?
+    .unwrap_or(true);
+    let offline = match observation.state {
+        SlotAvailabilityState::Fresh => false,
+        SlotAvailabilityState::Unreported => heartbeat_offline,
+        SlotAvailabilityState::Stale | SlotAvailabilityState::SupersededBoot => true,
+    };
+    if !offline {
+        return Ok(None);
+    }
+    let hot: HotState = serde_json::from_value(row.get("state")).map_err(internal)?;
+    // The stop receipt B4's replacement owner releases on (it verifies it again under its locks).
+    let stop_proven = matches!(hot.stop, Stop::Stopped { .. } | Stop::NotStarted { .. });
+    let live_publication: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM profiled_result_heads h WHERE h.attempt_id=$2 AND (
+             EXISTS(SELECT 1 FROM playbook_host_operations o WHERE o.subject_id=$1::text
+               AND o.request#>>'{result_ready,result_id}'=h.report_id::text
+               AND (o.status='running' OR (o.command_name='pull_request.merge'
+                 AND o.status NOT IN ('conflict','refused','not_mergeable','failed'))))
+          OR EXISTS(SELECT 1 FROM delivery_merge_evidence m WHERE m.task_id=$1
+               AND m.result_id=h.report_id AND m.attempt_id=$2)
+          OR EXISTS(SELECT 1 FROM delivery_ancestry_receipts d WHERE d.task_id=$1
+               AND d.report_id=h.report_id AND d.attempt_id=$2)))
+         OR EXISTS(SELECT 1 FROM delivery_pull_requests p WHERE p.task_id=$1 AND p.state='open')",
+    )
+    .bind(task)
+    .bind(attempt)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    Ok(Some(OfflineHolder {
+        attempt,
+        node,
+        report_state: observation.state,
+        stop_proven,
+        effects_quiescent: matches!(hot.effects, Effects::Quiescent { .. }),
+        source_retained: matches!(hot.retention, Retention::Retained { .. }),
+        live_publication,
+    }))
+}

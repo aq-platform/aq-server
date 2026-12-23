@@ -1258,3 +1258,5 @@ async fn a_checks_failed_return_posts_what_the_failed_checks_showed() {
 
 #[path = "owner_retry/failed_checkpoint.rs"]
 mod failed_checkpoint;
+#[path = "owner_retry/offline_holder.rs"]
+mod offline_holder;
