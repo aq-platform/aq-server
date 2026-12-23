@@ -3652,9 +3652,42 @@
               { "type": "null" },
               { "$ref": "#/components/schemas/HumanDeliveryHoldRelease" }
             ]
-          }
+          },
+          "retained_result": { "$ref": "#/components/schemas/HumanDeliveryHoldRetained" }
         },
         "required": ["hold_id", "project_id", "task_id", "mode", "reason", "release_condition", "owner", "activation", "recorded_at_ms", "active", "current_revision", "release"],
+        "additionalProperties": false
+      },
+      "HumanDeliveryHoldRetained": {
+        "type": "object",
+        "description": "Present when the task's newest result is retained but its attempt no longer holds the task (for example after task.retry), so it is not the current revision. released: no newer attempt started, settle it with task.delivery.settle. superseded: a newer attempt started. settled_not_deliverable: this hold settled it.",
+        "properties": {
+          "result_id": { "type": "string", "format": "uuid" },
+          "attempt_id": { "type": "string", "format": "uuid" },
+          "successor_attempt_id": { "type": ["string", "null"], "format": "uuid" },
+          "state": { "enum": ["released", "superseded", "settled_not_deliverable"] },
+          "settlement": {
+            "anyOf": [
+              { "type": "null" },
+              { "$ref": "#/components/schemas/HumanDeliveryHoldSettlement" }
+            ]
+          }
+        },
+        "required": ["result_id", "attempt_id", "successor_attempt_id", "state", "settlement"],
+        "additionalProperties": false
+      },
+      "HumanDeliveryHoldSettlement": {
+        "type": "object",
+        "properties": {
+          "operation_id": { "type": "string", "format": "uuid" },
+          "hold_id": { "type": "string", "format": "uuid" },
+          "result_id": { "type": "string", "format": "uuid" },
+          "attempt_id": { "type": "string", "format": "uuid" },
+          "evidence": { "type": "string", "minLength": 1, "maxLength": 2048 },
+          "actor": { "$ref": "#/components/schemas/HumanDeliveryHoldActor" },
+          "recorded_at_ms": { "type": "integer", "minimum": 1 }
+        },
+        "required": ["operation_id", "hold_id", "result_id", "attempt_id", "evidence", "actor", "recorded_at_ms"],
         "additionalProperties": false
       },
       "HumanDeliveryHoldReason": {

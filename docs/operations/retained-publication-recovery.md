@@ -655,6 +655,27 @@ conditions and CI on the exact amended revision and synced main. Only an
 explicit, authorized review can accept the correction. A merge elsewhere
 does not prove that the conditions on the old revision were satisfied.
 
+## A held result after task.retry released its attempt
+
+`task.retry` can release the attempt whose result a delivery hold names. The
+result stays retained, but it is no longer the task's current revision:
+`task.delivery.show` reports `current_revision` without a result and adds
+`retained_result` to each hold, with the result and attempt IDs and a
+`state`. `released` means no newer attempt started, and `superseded` means
+one did. `settled_not_deliverable` means this hold settled it.
+
+Delivery acts only on the attempt that holds the task, so
+`task.delivery.release` refuses that result with `delivery_result_released`,
+or with `delivery_result_superseded` once a newer attempt started.
+`task.needs.set` refuses with `needs_blocked_by_retained_delivery` and names
+the hold and the result. To drop the result, an owner or authorized
+supervisor calls `task.delivery.settle` with the project and task IDs,
+`hold_id`, the retained `result_id`, a fresh `operation_id` and `evidence`.
+The same operation ID returns the saved settlement. A second settlement of
+the same hold and result is refused with `delivery_result_already_settled`.
+Settling changes no branch, pull request or retained source, so the result's
+branch stays in custody for review.
+
 ## Review overlapping edits on fast-forward main
 
 Use `result.delivery.overlap.show` for the exact report ID and revision of a

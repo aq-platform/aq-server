@@ -37,6 +37,19 @@ pub struct Task {
     pub task: Uuid,
 }
 
+/// Task aaa2b304: the task's newest result whose attempt no longer holds the
+/// task, for example after `task.retry` released it. A delivery hold can still
+/// name it, but it is not the current revision any more.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Retained {
+    pub result_id: Uuid,
+    pub attempt_id: Uuid,
+    /// The attempt that holds the task now, if any (a newer offer).
+    pub successor_attempt_id: Option<Uuid>,
+    /// A newer attempt of the task has started (was granted).
+    pub superseded: bool,
+}
+
 /// A closed PR can be reviewed against this receipt, never dispatched.
 pub struct ExternalRevision {
     pub receipt: external_merge::Exact,
@@ -88,6 +101,43 @@ impl Task {
             }
         }
         Ok(revision)
+    }
+
+    /// The newest result of the task when its attempt no longer holds the
+    /// task ([`Retained`]). `None` while that attempt still holds it, when a
+    /// newer attempt has a result of its own, or when the task has no result.
+    pub async fn retained(self, db: &mut PgConnection) -> sqlx::Result<Option<Retained>> {
+        let row: Option<(Uuid, Uuid, Option<Uuid>, bool)> = sqlx::query_as(
+            "WITH latest AS (
+               SELECT a.attempt_id,h.report_id,a.holds_task,
+                 COALESCE((a.state#>>'{offer,binding,assignment_generation}')::bigint,
+                   (a.state#>>'{offer,attempt,generation}')::bigint,0) AS generation
+               FROM execution_attempts a JOIN profiled_result_heads h USING(attempt_id)
+               JOIN profiled_launches l USING(attempt_id)
+               WHERE a.task_id=$1 AND l.execution_spec#>>'{lifecycle,project_id}'=$2
+               ORDER BY generation DESC, a.attempt_id DESC LIMIT 1)
+             SELECT x.report_id,x.attempt_id,
+               (SELECT b.attempt_id FROM execution_attempts b WHERE b.task_id=$1 AND b.holds_task),
+               EXISTS(SELECT 1 FROM execution_attempts b LEFT JOIN profiled_authority_hot hot USING(attempt_id)
+                 WHERE b.task_id=$1 AND b.attempt_id<>x.attempt_id
+                   AND COALESCE((b.state#>>'{offer,binding,assignment_generation}')::bigint,
+                     (b.state#>>'{offer,attempt,generation}')::bigint,0)>x.generation
+                   AND NOT (COALESCE(hot.state,b.state)->>'status' IN ('offered','preparing','declined','never_granted')
+                     AND COALESCE(jsonb_typeof(COALESCE(hot.state,b.state)->'grant'),'null')='null'))
+             FROM latest x WHERE NOT x.holds_task",
+        )
+        .bind(self.task)
+        .bind(self.project.to_string())
+        .fetch_optional(db)
+        .await?;
+        Ok(row.map(
+            |(result_id, attempt_id, successor_attempt_id, superseded)| Retained {
+                result_id,
+                attempt_id,
+                successor_attempt_id,
+                superseded,
+            },
+        ))
     }
 
     /// Use the exact external receipt for the held revision. A prior release

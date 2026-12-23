@@ -1232,6 +1232,61 @@ fn published_delivery_recovery_commands_match_the_scoped_registry() {
     }
 }
 
+/// Task aaa2b304: the delivery hold commands, including the settlement of
+/// a retained result, are published whole (`AQ_REGENERATE_COMMANDS=1`
+/// rewrites them and adds a missing one in name order).
+#[test]
+fn published_delivery_hold_commands_match_the_registry() {
+    let registry = Registry::new(&actions()).unwrap();
+    let generated = document(&registry, &BTreeMap::new());
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../protocol/commands/v1/commands.json"
+    );
+    let mut published: Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let regenerate = std::env::var_os("AQ_REGENERATE_COMMANDS").is_some();
+    for name in [
+        "task.delivery.hold",
+        "task.delivery.release",
+        "task.delivery.settle",
+        "task.delivery.show",
+    ] {
+        let expected = generated["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("{name} is not in the registry"));
+        let commands = published["commands"].as_array_mut().unwrap();
+        if regenerate {
+            match commands.iter_mut().find(|c| c["name"] == name) {
+                Some(current) => *current = expected.clone(),
+                None => {
+                    let at = commands
+                        .iter()
+                        .position(|c| c["name"].as_str().unwrap() > name)
+                        .unwrap_or(commands.len());
+                    commands.insert(at, expected.clone());
+                }
+            }
+        }
+        let entry = commands.iter().find(|c| c["name"] == name);
+        assert_eq!(entry, Some(&expected), "{name}");
+    }
+    let settle = registry.get("task.delivery.settle").unwrap();
+    assert_eq!(settle.kind, Kind::Mutation);
+    assert_eq!(settle.grant, Some("project.admin"));
+    if regenerate {
+        std::fs::write(
+            path,
+            format!("{}\n", serde_json::to_string_pretty(&published).unwrap()),
+        )
+        .unwrap();
+    }
+}
+
 #[test]
 fn workspace_commands_accept_attempt_grants_for_the_callers_task() {
     use aq_agent_grants::{

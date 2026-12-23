@@ -6,6 +6,57 @@ use sqlx::{Postgres, Transaction};
 
 pub(crate) const ACTION: &str = "task.needs.set";
 pub(crate) const PENDING: &str = "task_needs_change_pending";
+/// Task aaa2b304: a delivery hold names a result that is retained but whose
+/// attempt no longer holds the task, and nobody settled it yet.
+pub(crate) const RETAINED_DELIVERY: &str = "needs_blocked_by_retained_delivery";
+
+/// The refusal, naming the hold and the result, when [`writable`] refuses
+/// while the task's newest result is retained by a delivery hold after its
+/// attempt released the task and that hold has not settled it. Admission
+/// still decides under its own serializable check; this only explains it.
+pub(super) async fn retained_delivery(
+    state: &AppState,
+    (project, task, actor): (Uuid, Uuid, Uuid),
+    direct: bool,
+) -> Result<Option<crate::dashboard_api::errors::ApiError>> {
+    let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
+    let holds = aq_delivery::admission_holds::Task { project, task };
+    let Some(retained) = holds.retained(&mut tx).await.map_err(crate::error::db)? else {
+        return Ok(None);
+    };
+    let hold: Option<(Uuid, String)> = sqlx::query_as(
+        "SELECT h.hold_id,h.mode FROM delivery_admission_holds h
+         WHERE h.project_id=$1 AND h.task_id=$2
+           AND NOT EXISTS(SELECT 1 FROM delivery_admission_settlements s
+             WHERE s.hold_id=h.hold_id AND s.result_id=$3)
+           AND NOT EXISTS(SELECT 1 FROM profiled_auto_settlements a
+             WHERE a.report_id=$3 AND a.disposition='rework_required')
+         ORDER BY h.recorded_at_ms,h.hold_id LIMIT 1",
+    )
+    .bind(project)
+    .bind(task)
+    .bind(retained.result_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(crate::error::db)?;
+    let Some((hold, mode)) = hold else {
+        return Ok(None);
+    };
+    let revision = crate::project_bindings::current(state, project)
+        .await?
+        .revision;
+    if writable(state, &mut tx, (project, task, actor), (revision, direct)).await? {
+        return Ok(None);
+    }
+    let (result, attempt) = (retained.result_id, retained.attempt_id);
+    let message = format!(
+        "{mode} delivery hold {hold} retains result {result} of released attempt {attempt}; see task.delivery.show and settle it with task.delivery.settle first"
+    );
+    Ok(Some(
+        crate::dashboard_api::errors::ApiError::new(StatusCode::CONFLICT, RETAINED_DELIVERY, "")
+            .with_message(&message),
+    ))
+}
 
 pub(super) async fn writable(
     state: &AppState,

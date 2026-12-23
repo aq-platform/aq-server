@@ -16338,7 +16338,118 @@
           }
         }
       },
-      "summary": "Attest that a delivery hold's named condition was met for the exact current result and published pull request head. Give evidence and retry with the same operation ID.",
+      "summary": "Attest that a delivery hold's named condition was met for the exact current result and published pull request head. Give evidence and retry with the same operation ID. A result whose attempt no longer holds the task (for example after task.retry) is refused with delivery_result_released, or delivery_result_superseded once a newer attempt started; settle it with task.delivery.settle.",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "task",
+        "delivery",
+        "settle"
+      ],
+      "grant": "project.admin",
+      "kind": "mutation",
+      "name": "task.delivery.settle",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:b2ec0b57cd7040ff6d3d7dc47d52bd9db6adfc51008bf844e0aa73c52dd47700",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "evidence": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "hold_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "result_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "task_id",
+              "operation_id",
+              "hold_id",
+              "result_id",
+              "evidence"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/projects/{project_id}/tasks/{task_id}/delivery-holds/settle"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:b2ec0b57cd7040ff6d3d7dc47d52bd9db6adfc51008bf844e0aa73c52dd47700",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "evidence": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "hold_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "result_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "task_id",
+              "operation_id",
+              "hold_id",
+              "result_id",
+              "evidence"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/projects/{project_id}/tasks/{task_id}/delivery-holds/settle"
+          }
+        }
+      },
+      "summary": "Settle a delivery hold's retained result as not deliverable: the result whose attempt no longer holds the task (task.delivery.show retained_result, for example after task.retry). Keeps its branch, pull request and retained source. Give evidence and retry with the same operation ID. Refuses the current result (delivery_result_current), any other result (delivery_result_not_retained), a merged one (delivery_result_delivered) and a second settlement (delivery_result_already_settled).",
       "target": {
         "rule": "own"
       }
@@ -16413,7 +16524,7 @@
           }
         }
       },
-      "summary": "Inspect a task's delivery holds and exact current approval",
+      "summary": "Inspect a task's delivery holds and exact current approval. retained_result names a result the holds may name whose attempt no longer holds the task, and its settlement",
       "target": {
         "param": "task_id",
         "rule": "task"
