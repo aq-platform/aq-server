@@ -323,7 +323,12 @@ class Summary(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
             with contextlib.redirect_stdout(io.StringIO()):
-                gr.main(["drill", "--evidence-dir", str(d / "drill"), "--case", "cold-restore"])
+                status = gr.main(["drill", "--evidence-dir", str(d / "drill"), "--case", "cold-restore"])
+            record = json.loads((d / "drill/evidence.json").read_text())
+            self.assertEqual(status, 0, json.dumps(record, indent=2))
+            self.assertEqual(record["outcome"], "passed", record)
+            self.assertEqual([(c["id"], c["status"]) for c in record["cases"]],
+                             [("cold-restore", "passed")], record)
             handoff = {"backend": "images", "cases": [
                 {"id": "checkpoint-handoff", "status": "passed", "duration_ms": 41000,
                  "measurements": {"transfers": {"source_exports": 1, "bytes": 2048},
