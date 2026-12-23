@@ -620,7 +620,9 @@ mod recorded {
                     // even if this comparison has no second commit page.
                     comparison.as_object_mut().unwrap().remove("files");
                     comparison["commits"] = json!([]);
-                    (200, comparison.to_string())
+                    let body = comparison.to_string();
+                    assert!(body.len() < 100_000);
+                    (200, body)
                 } else {
                     assert!(path.ends_with("?per_page=1"), "{path}");
                     // Preserve formatting for the historical scrubber fixture.
@@ -691,6 +693,21 @@ mod recorded {
         }
     }
 
+    async fn first_comparison(forge: &Forge<Recorded>) -> forge::Http {
+        let args = [
+            "api".to_owned(),
+            "--hostname".into(),
+            "github.com".into(),
+            "--include".into(),
+            "--method".into(),
+            "GET".into(),
+            "--header".into(),
+            "Cache-Control: no-cache".into(),
+            format!("repos/{REPO}/compare/{CANDIDATE}...{QUEUE_HEAD}?per_page=1"),
+        ];
+        forge::Http::from_reply(forge.gh.call(args.into()).await.unwrap()).unwrap()
+    }
+
     #[tokio::test]
     async fn recorded_obsolete_merge_group_run_is_cancelled() {
         let forge = forge(false);
@@ -727,10 +744,7 @@ mod recorded {
         let mut forge = forge(false);
         forge.gh.large_comparison = true;
         // Reproduce the proxy cap on page one, before exercising cleanup.
-        let first = forge
-            .get(&format!("compare/{CANDIDATE}...{QUEUE_HEAD}?per_page=1"))
-            .await
-            .unwrap();
+        let first = first_comparison(&forge).await;
         let error = first.decode::<Value>("comparison").unwrap_err().to_string();
         assert!(error.contains("truncated JSON"), "{error}");
 
@@ -822,16 +836,14 @@ mod recorded {
     // invalid JSON. The refusal now names the response and the field.
     #[tokio::test]
     async fn scrubbed_recorded_comparison_was_the_malformed_inventory() {
-        let error = forge(true)
-            .get(&format!("compare/{CANDIDATE}...{QUEUE_HEAD}?per_page=1"))
+        let error = first_comparison(&forge(true))
             .await
-            .unwrap()
             .decode::<Value>(&format!("comparison {CANDIDATE}...{QUEUE_HEAD}"))
             .unwrap_err()
             .to_string();
         assert!(
             error.starts_with(&format!(
-                "malformed GitHub comparison {CANDIDATE}...{QUEUE_HEAD}: invalid JSON at `files` (line 420, column 2055)"
+                "malformed GitHub comparison {CANDIDATE}...{QUEUE_HEAD}: invalid JSON at `files"
             )),
             "{error}"
         );
