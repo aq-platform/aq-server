@@ -59,8 +59,8 @@ PY
 
 
 # The project follows protected main, as a live project does, instead of one frozen commit.
-FOLLOW_MAIN = ("make=profiled.profiled_config; follow=lambda c: (c['projects'][0].update(source={'kind':'named_ref',"
-               "'reference':profiled.TARGET}), c)[1]; profiled.profiled_config=lambda *a: follow(make(*a)); ")
+FOLLOW_MAIN = custody.PROFILED_LFS.replace("print(", "make=profiled.profiled_config; follow=lambda c: (c['projects'][0].update(source={'kind':'named_ref',"
+               "'reference':profiled.TARGET}), c)[1]; profiled.profiled_config=lambda *a: follow(make(*a)); print(")
 
 
 def openssl(*args):
@@ -69,7 +69,7 @@ def openssl(*args):
 
 class ImageBackend(custody.ImageBackend):
     slots = 2
-    profiled_patch = FOLLOW_MAIN
+    profiled_code = FOLLOW_MAIN
 
     def identities(self):
         return {**super().identities(), "scenario": "lfs-publication/v1",
