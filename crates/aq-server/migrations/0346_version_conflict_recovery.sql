@@ -28,4 +28,4 @@ BEGIN
  RETURN NEW;
 END $$;
 
-UPDATE meta SET value='345' WHERE key='state_format_version';
+UPDATE meta SET value='346' WHERE key='state_format_version';
