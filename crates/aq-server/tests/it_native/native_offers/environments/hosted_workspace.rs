@@ -1087,6 +1087,118 @@ async fn a_postgres_template_not_ready_on_the_current_boot_admits_no_node() {
     );
 }
 
+/// Posts the case's poll with workspace bind paths, as the node's slots and
+/// its presence keepalive do: (status, Retry-After, body).
+async fn post_workspace_poll(c: &Case) -> (u16, Option<String>, Value) {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let request = axum::http::Request::post("/v1/worker/profiled/poll")
+        .header("authorization", format!("Bearer {}", c.env.env.credential))
+        .header("content-type", "application/json")
+        .header("AQ-Workspace-Expansion", "1")
+        .body(axum::body::Body::from(
+            serde_json::to_vec(&c.request).unwrap(),
+        ))
+        .unwrap();
+    let response = aq_server::build_worker_router(c.env.env.state.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let after = response.headers().get("retry-after");
+    let after = after.map(|v| v.to_str().unwrap().to_owned());
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        after,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// Task 5753153e (node ce69353e): with the server's database busy the node's
+/// polls were refused with 503 `database_busy`, and afterwards its slots were
+/// busy, so it polled with zero slots (its presence keepalive does so to keep
+/// `docker_local_bind_paths` fresh). Only a poll that reached offer assembly
+/// recorded that evidence, so it stayed `poll_stale` until a restart. Refused
+/// polls leave the last good evidence as it was; the first answered poll on
+/// the boot renews it, and the slots the node advertises are reported again.
+#[tokio::test]
+async fn an_answered_poll_after_database_busy_refusals_clears_poll_stale() {
+    use aq_machine_control::worker_runtime;
+    let mut c = setup().await;
+    ready(&c, json!([TEMPLATE])).await;
+    republish(&c).await;
+    let node = c.request.identity.node_id;
+    let configured = c.request.available.slots;
+    assert!(configured > 0);
+    let docker = |inspection: &Value, c: &Case| {
+        component(&hosted_node(inspection, c), "docker_local_bind_paths")
+    };
+    let ready_evidence = json!({"component":"docker_local_bind_paths","state":"ready"});
+    let stale = json!({"component":"docker_local_bind_paths","state":"unavailable",
+        "evidence":"poll_stale"});
+
+    // A full poll records the DockerLocal runtime with bind paths, and the
+    // slot takes the offer.
+    workspace_successor(&mut c).await;
+    assert_eq!(docker(&inspect(&c).await, &c), ready_evidence);
+
+    // That full poll is now older than the online window.
+    let window_ms = 1000 * c.env.env.state.config.workers.offline_after_secs as i64;
+    let last = worker_runtime::recall(node).unwrap();
+    let aged = last.observed_at_ms - window_ms - 1_000;
+    worker_runtime::observe(
+        node,
+        worker_runtime::Observed {
+            observed_at_ms: aged,
+            ..last
+        },
+    );
+    assert_eq!(docker(&inspect(&c).await, &c), stale);
+
+    // The database is busy: a revocation-style lock on the node row makes each
+    // poll's node check time out, a retryable 503 that records nothing.
+    c.request.available.slots = 0;
+    for _ in 0..2 {
+        let mut held = c.env.env.pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM nodes WHERE id=$1 FOR UPDATE")
+            .bind(node)
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        c.request.operation_id = Uuid::new_v4();
+        let (status, after, body) = post_workspace_poll(&c).await;
+        assert_eq!((status, after.as_deref()), (503, Some("1")), "{body}");
+        assert_eq!(body["error"], "overloaded", "{body}");
+        held.rollback().await.unwrap();
+    }
+    assert_eq!(worker_runtime::recall(node).unwrap().observed_at_ms, aged);
+    assert_eq!(docker(&inspect(&c).await, &c), stale);
+
+    // The database is available again. The node's slot is still busy, and
+    // its first answered zero-slot poll clears `poll_stale` without a restart.
+    c.request.operation_id = Uuid::new_v4();
+    let (status, _, body) = post_workspace_poll(&c).await;
+    assert_eq!(status, 200, "{body}");
+    let inspection = inspect(&c).await;
+    assert_eq!(docker(&inspection, &c), ready_evidence);
+    assert_eq!(hosted_node(&inspection, &c)["available_slots"], 0);
+
+    // The slot is free again: the node offers its configured slots, and the
+    // inspection reports them.
+    c.request.available.slots = configured;
+    c.request.operation_id = Uuid::new_v4();
+    let (status, _, body) = post_workspace_poll(&c).await;
+    assert_eq!(status, 200, "{body}");
+    native_offer::assembled(&c).await;
+    let inspection = inspect(&c).await;
+    assert_eq!(docker(&inspection, &c), ready_evidence);
+    assert_eq!(
+        hosted_node(&inspection, &c)["available_slots"],
+        json!(configured)
+    );
+}
+
 /// A second node eligible for the project with every hosted component
 /// ready: its registered boot, fresh inventory listing the admitted
 /// definition, the template ready on that boot, and a DockerLocal poll with

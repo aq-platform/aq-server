@@ -1,4 +1,5 @@
 """Regression checks for merge queue selection and protected-main coverage."""
+import json
 import os
 import re
 import runpy
@@ -186,6 +187,33 @@ class Selection(unittest.TestCase):
                             result = check(changed, "pull_request")
                             self.assertNotEqual(result.returncode, 0)
                             self.assertIn("lfs-custody", result.stderr)
+
+    def test_worker_build_blocks_the_required_aggregate_on_pr_and_queue(self):
+        workflow = (SCRIPT.parents[1] / ".github/workflows/ci.yml").read_text()
+        aggregate = workflow.split("\n  tests:\n", 1)[1].split("\n  git-qualification:", 1)[0]
+        needs = re.search(r"needs: \[([^\]]*)\]", aggregate)[1].split(", ")
+        self.assertIn("worker-image", needs)
+        code = textwrap.dedent(re.search(r"python3 - <<'PYTHON'\n(.*?)^          PYTHON$",
+                                        aggregate, re.M | re.S)[1])
+        for event in ("pull_request", "merge_group"):
+            expected = {"postgres-only", "tests-release-features", "git-qualification", "git-rollout", "worker-image"}
+            if event == "merge_group":
+                expected.update({"tests-build", "tests-extra", "tests-scoped-playbooks"})
+                expected.update(f"tests-shard-{i}" for i in range(1, 7))
+            jobs = {job: {"result": "success" if job in expected else "skipped", "outputs": {}}
+                    for job in needs}
+            jobs["postgres-only"]["outputs"] = {"scope": "domains"}
+            jobs["tests-build"]["outputs"] = {"partitions": "6"}
+            def check():
+                return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                                      env=os.environ | {"JOBS": json.dumps(jobs), "EVENT": event})
+            self.assertEqual(check().returncode, 0)
+            for state in ("failure", "skipped", "cancelled"):
+                with self.subTest(event=event, worker=state):
+                    jobs["worker-image"]["result"] = state
+                    result = check()
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("worker-image: expected success", result.stderr)
 
     def test_queue_predecessor_and_deleted_files(self):
         with tempfile.TemporaryDirectory() as tmp:

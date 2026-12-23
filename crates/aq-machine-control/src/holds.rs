@@ -131,6 +131,9 @@ pub fn phrase(code: &str) -> String {
         "route_class_unassigned" => {
             "its route names a class with no assigned profile, so it is routed again"
         }
+        "retry_holder_node_offline_stop_not_proven" => {
+            "its held attempt's node has no fresh slot report and the attempt's stop is not proven, so neither a delivery rerun nor a replacement can end the hold"
+        }
         "returns_exhausted" => "delivery reached its repair-return limit for its result",
         "delivery_policy_held" => "the delivery playbook's policy held its result",
         "delivery_result_held" => "the delivery playbook held its result",
