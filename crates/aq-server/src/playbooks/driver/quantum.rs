@@ -9,6 +9,11 @@ impl Driver {
     pub async fn quantum(&self) -> Result<serde_json::Value> {
         let mut partial = Partial::default();
         let result = self.quantum_with(&mut partial).await;
+        // Rolling deletion runs once the gate is released: a pass never holds
+        // the capacity that admits and ticks runs, and its failure is only
+        // reported (task 38ec75aa).
+        self.retain(&mut partial).await;
+        self.record_capacity(partial.capacity_reason(&result));
         *self.reason.lock().map_err(|_| Error::Unknown)? = partial.reason(&result);
         result
     }
@@ -30,16 +35,28 @@ impl Driver {
         }
     }
     async fn quantum_with(&self, partial: &mut Partial) -> Result<serde_json::Value> {
-        let mut cursor = self.gate.try_lock().map_err(|_| Error::Overloaded)?;
+        let mut cursor = match self.try_gate("a quantum") {
+            Ok(cursor) => cursor,
+            Err(refused) => {
+                partial.overload(&refused);
+                return Err(Error::Overloaded);
+            }
+        };
         let limits = self.limits(partial).await;
         self.recover_reacquired(partial).await;
         #[cfg(feature = "scoped_playbooks")]
-        self.reconcile_projects(None, &[], &[]).await?;
-        let admissions = self.deliver_admissions(partial, limits.admissions).await?;
+        {
+            let reconciled = self.reconcile_projects(None, &[], &[]).await;
+            partial.stage("reconciling projects", reconciled)?;
+        }
+        let admissions = self.deliver_admissions(partial, limits.admissions).await;
+        let admissions = partial.stage("delivering admissions", admissions)?;
         self.collect_events(partial, &limits).await;
         let page = self.deliver_page(&mut cursor, partial, limits.outbox_events);
-        let (events, undecryptable) = page.await?;
-        let tick = self.tick_runs(partial, &limits).await?;
+        let page = page.await;
+        let (events, undecryptable) = partial.stage("delivering events", page)?;
+        let tick = self.tick_runs(partial, &limits).await;
+        let tick = partial.stage("ticking runs", tick)?;
         // Only the tick promises progress with each pass: an outbox page can
         // hold rows that wait on other work, so a full page is not "more".
         let more = tick["more"] == true;
@@ -79,7 +96,7 @@ impl Driver {
                 .admission(self.service.namespace.owner_user_id, *id, false)
                 .await;
             if matches!(result, Err(Error::Overloaded)) {
-                partial.overloaded = true;
+                partial.overload("delivering admissions");
                 continue;
             }
             // A refused admission is held visibly, so a poison or expired first
@@ -246,7 +263,7 @@ impl Driver {
             }
             match self.deliver(*id, event, *accepted).await {
                 Err(Error::Overloaded) => {
-                    partial.overloaded = true;
+                    partial.overload("delivering events");
                     break;
                 }
                 // An unknown outcome leaves the row as it is (delivered again);
@@ -318,22 +335,6 @@ impl Driver {
                     .flush_finding_notifications(&self.runtime, 2)
                     .await,
             );
-        }
-        let table = self
-            .pruned
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        // Deletion runs after the tick and its failure is only reported:
-        // it never holds back deciding results (task 5d1e2f30).
-        let pruned = self.service.prune(&self.runtime, &self.retention, table);
-        match pruned.await {
-            Ok(_) => {}
-            Err(failure) if failure.error == Error::Overloaded => partial.overloaded = true,
-            Err(failure) => {
-                tracing::warn!(%failure, "deleting finished playbook rows failed");
-                partial
-                    .reasons
-                    .push(format!("deleting finished rows from {failure}"));
-            }
         }
     }
     // A replay must use the same project scope as the original event, even

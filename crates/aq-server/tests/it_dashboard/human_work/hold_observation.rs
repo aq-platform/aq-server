@@ -719,6 +719,30 @@ fn pinned_work_observations_match_the_owner_contract() {
     }
 }
 
+#[test]
+fn pinned_awaiting_checks_list_reasons_match_the_schema() {
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../../../protocol/human-graph/v1/schema.json"
+    ))
+    .unwrap();
+    let fixtures: Value = serde_json::from_str(include_str!(
+        "../../../../../protocol/human-graph/v1/examples/awaiting-checks.json"
+    ))
+    .unwrap();
+    for fixture in fixtures.as_array().unwrap() {
+        if !fixture["reason"].is_null() {
+            assert!(
+                aq_agent_api::check(
+                    &schema,
+                    &schema["components"]["schemas"]["HumanListReason"],
+                    &fixture["reason"]
+                ),
+                "{fixture}"
+            );
+        }
+    }
+}
+
 async fn assert_queued(x: &Fixture, expiry: Option<i64>) {
     for all in [true, false] {
         let rows = x.rows(all, "state=held").await;
@@ -828,4 +852,66 @@ async fn held_lists_only_show_current_queue_membership_and_exact_owner_requeues(
     delivery_source(&x, corrected).await;
     at(&x, READ + 1150);
     assert_queued(&x, None).await;
+}
+
+#[tokio::test]
+async fn lists_classify_awaiting_checks_only_with_current_finished_result_evidence() {
+    let (x, request) = started_fixture().await;
+    x.put_mutual(&[(x.held(), task(x.held(), x.w(), "Work", "active"))]);
+    stop(&x, &request, READ + 10).await;
+    let report = result(&x, None, READ + 30).await;
+    delivery_source(&x, report).await;
+    pull_request(&x).await;
+    at(&x, READ + 60);
+    let pool = x.pool().await;
+    for (label, update, expected) in [
+        ("missing", "", false),
+        ("pending", "", true),
+        ("running", "", true),
+        (
+            "failed",
+            "UPDATE delivery_pull_requests SET checks_state='failed'",
+            false,
+        ),
+        (
+            "closed",
+            "UPDATE delivery_pull_requests SET state='closed'",
+            false,
+        ),
+        (
+            "stale",
+            "UPDATE work_delivery_observations SET stale=true",
+            false,
+        ),
+        (
+            "expired",
+            "UPDATE work_delivery_observations SET valid_until_ms=1",
+            false,
+        ),
+    ] {
+        sqlx::query("UPDATE delivery_pull_requests SET state='open',checks_state='pending'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        if label != "missing" {
+            forge(&x, report, Forge::Checks, READ + 50).await;
+        }
+        if !update.is_empty() {
+            sqlx::query(update).execute(&pool).await.unwrap();
+        }
+        for all in [false, true] {
+            let rows = x.rows(all, "state=held").await;
+            assert_eq!(rows.len(), 1, "{label}: {rows:?}");
+            assert_eq!(
+                rows[0]["reason"]["code"] == "awaiting_checks",
+                expected,
+                "{label}: {rows:?}"
+            );
+            if expected {
+                assert_eq!(rows[0]["reason"]["valid_until_ms"], READ + 1050);
+            }
+        }
+    }
+    forge(&x, report, Forge::Queue, READ + 55).await;
+    assert_queued(&x, Some(READ + 1055)).await;
 }

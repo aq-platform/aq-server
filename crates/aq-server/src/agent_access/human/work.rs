@@ -47,9 +47,9 @@ async fn hierarchy_of(s: &AppState, w: Uuid, id: Uuid, raw: &Value) -> Result<(V
     Ok((found.blocking, found.complete))
 }
 
-/// Graph's aggregate of the task's blockers, which a truncated Context cannot
-/// give. None when the read fails or answers inconsistently, so the caller
-/// falls back to reporting the truncation.
+/// Graph's aggregate includes cross-project blockers absent from local Context.
+/// None when the read fails or answers inconsistently, so the caller falls back
+/// to the Context's coverage.
 async fn blocker_summary(s: &AppState, w: Uuid, id: Uuid) -> Option<aq_human_work::BlockerSummary> {
     let query = [("limit".to_owned(), "200".to_owned())];
     let path = format!("/v1/workspaces/{w}/nodes/{id}/readiness");
@@ -307,11 +307,8 @@ impl TaskWork<'_> {
         let root = node(&raw["node"], w, "task")?;
         let mut complete = !raw["truncated"].as_bool().ok_or_else(unavailable)?;
         let mut blockers = aq_human_work::blockers(&raw, id).ok_or_else(unavailable)?;
-        // A bounded Context cannot show every blocker; Graph's aggregate can.
-        let summary = match complete {
-            true => None,
-            false => blocker_summary(s, w, id).await,
-        };
+        // Local Context can be complete while cross-project blockers are absent.
+        let summary = blocker_summary(s, w, id).await;
         if let Some(summary) = &summary {
             blockers = summary.settle(blockers, MAX_BLOCKERS);
             complete = true;
@@ -771,16 +768,17 @@ pub(super) async fn list_readiness(
         held.extend(subject);
     }
     if !held.is_empty() {
-        let query =
-            sqlx::query_as::<_, (Uuid, Uuid, Uuid, i64)>(include_str!("work/merge_queue.sql"))
-                .bind(Value::Array(held))
-                .bind(stamp(s))
-                .fetch_all(pool);
+        let query = sqlx::query_as::<_, (Uuid, Uuid, Uuid, i64, String)>(include_str!(
+            "work/merge_queue.sql"
+        ))
+        .bind(Value::Array(held))
+        .bind(stamp(s))
+        .fetch_all(pool);
         if let Ok(result) = tokio::time::timeout(Duration::from_millis(500), query).await
             && let Ok(entries) = result
                 .inspect_err(|error| tracing::debug!(%error,"Work queue observations unavailable"))
         {
-            for (task, attempt, report, until) in entries {
+            for (task, attempt, report, until, code) in entries {
                 if let Some((readiness, _)) = found.get_mut(&task)
                     && let Some(reasons) = readiness["reasons"].as_array()
                     && aq_human_work::hold_observation::workspace_approval(
@@ -790,7 +788,12 @@ pub(super) async fn list_readiness(
                     )
                     .is_none()
                 {
-                    readiness["merge_queued_until_ms"] = json!(until);
+                    let field = if code == "merge_queued" {
+                        "merge_queued_until_ms"
+                    } else {
+                        "awaiting_checks_until_ms"
+                    };
+                    readiness[field] = json!(until);
                 }
             }
         }

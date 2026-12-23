@@ -491,6 +491,7 @@ fn held_task_context_tracks_verification_without_inferring_delivery() {
     // A restricted caller can see the aggregate without the other project's IDs.
     work["readiness"]["blocker_counts"] = json!({"total":"2","unsatisfied":"1"});
     let scoped = context(&work);
+    assert_eq!(scoped["prerequisites"]["total"], "2");
     assert_eq!(scoped["prerequisites"]["unsatisfied"], "1");
     assert!(scoped["prerequisites"]["first_visible_pending_id"].is_null());
     work["readiness"] = json!({"state":"held","blockers":[],"complete":false,

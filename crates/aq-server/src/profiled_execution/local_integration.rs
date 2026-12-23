@@ -213,17 +213,40 @@ pub(crate) async fn active(db: &mut PgConnection, task: Uuid) -> Result<Option<P
     }
     Ok(Some(plan))
 }
+pub(crate) const ATTEMPT_CONFLICT: &str = "retained_integration_attempt_exhausted";
+
 pub(crate) async fn bind(
     tx: &mut Transaction<'_, Postgres>,
     task: Uuid,
     attempt: Uuid,
 ) -> Result<(), AppError> {
     if let Some(plan) = active(tx, task).await? {
-        sqlx::query("INSERT INTO retained_local_integration_attempts(operation_id,attempt_id) VALUES($1,$2)")
-            .bind(plan.operation).bind(attempt).execute(&mut **tx).await.map_err(db)?;
+        bind_attempt(tx, plan.operation, attempt).await?;
     }
     Ok(())
 }
+// Immutable evidence: a replay must agree on both unique identities. Do not
+// update on conflict, since that would overwrite the first attempt's lineage.
+async fn bind_attempt(
+    tx: &mut Transaction<'_, Postgres>,
+    operation: Uuid,
+    attempt: Uuid,
+) -> Result<(), AppError> {
+    sqlx::query("INSERT INTO retained_local_integration_attempts(operation_id,attempt_id) VALUES($1,$2) ON CONFLICT DO NOTHING")
+        .bind(operation).bind(attempt).execute(&mut **tx).await.map_err(db)?;
+    let saved: Option<Uuid> = sqlx::query_scalar(
+        "SELECT attempt_id FROM retained_local_integration_attempts WHERE operation_id=$1",
+    )
+    .bind(operation)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?;
+    if saved != Some(attempt) {
+        return Err(AppError::Conflict(ATTEMPT_CONFLICT.into()));
+    }
+    Ok(())
+}
+
 pub(super) async fn exhausted(db: &mut PgConnection, task: Uuid) -> Result<bool, AppError> {
     let Some(plan) = active(db, task).await? else {
         return Ok(false);
@@ -235,4 +258,80 @@ pub(super) async fn exhausted(db: &mut PgConnection, task: Uuid) -> Result<bool,
     .fetch_one(db)
     .await
     .map_err(crate::error::db)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::Connection;
+
+    #[tokio::test]
+    async fn attempt_binding_replays_and_refuses_both_identity_conflicts() {
+        let database = crate::test_support::TestDb::create().await;
+        let mut conn = PgConnection::connect_with(&database.options())
+            .await
+            .unwrap();
+        // Use the actual retained-input schema, including both unique keys and
+        // the immutability trigger, with only its referenced parent identities.
+        sqlx::raw_sql(
+            "CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT);
+             CREATE TABLE execution_attempts(attempt_id UUID PRIMARY KEY);
+             CREATE TABLE profiled_result_reports(report_id UUID PRIMARY KEY);",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let version = crate::test_support::migration("retained_local_integrations");
+        let (_, migration) = crate::migration_catalog::MIGRATIONS
+            .iter()
+            .find(|(number, _)| *number as u32 == version)
+            .unwrap();
+        sqlx::raw_sql(migration).execute(&mut conn).await.unwrap();
+        let operations = [Uuid::new_v4(), Uuid::new_v4()];
+        let attempts = [Uuid::new_v4(), Uuid::new_v4()];
+        for (operation, attempt) in operations.into_iter().zip(attempts) {
+            sqlx::query("INSERT INTO execution_attempts VALUES($1)")
+                .bind(attempt)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO profiled_result_reports VALUES($1)")
+                .bind(attempt)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO retained_local_integrations VALUES($1,$2,$2,$3,'{}',$4)")
+                .bind(operation)
+                .bind(attempt)
+                .bind(Uuid::new_v4())
+                .bind("a".repeat(64))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+        for _ in 0..2 {
+            let mut tx = conn.begin().await.unwrap();
+            bind_attempt(&mut tx, operations[0], attempts[0])
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+        for (operation, attempt) in [(operations[0], attempts[1]), (operations[1], attempts[0])] {
+            let mut tx = conn.begin().await.unwrap();
+            assert!(matches!(
+                bind_attempt(&mut tx, operation, attempt).await,
+                Err(AppError::Conflict(reason)) if reason == ATTEMPT_CONFLICT
+            ));
+            // A unique violation would abort the transaction. A typed refusal
+            // must leave the original immutable binding readable and unchanged.
+            let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+                "SELECT operation_id,attempt_id FROM retained_local_integration_attempts",
+            )
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+            assert_eq!(rows, vec![(operations[0], attempts[0])]);
+            tx.rollback().await.unwrap();
+        }
+    }
 }

@@ -12,6 +12,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use source_loss::Refusal as SourceLossRefusal;
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -52,18 +53,32 @@ fn replay(
     attempt: Uuid,
     request: &Request,
     actor: Uuid,
+    custody: Option<Uuid>,
 ) -> Result<Receipt, AppError> {
+    let mismatch =
+        || custody.map_or_else(conflict, |_| SourceLossRefusal::OperationConflict.into());
     if old.len() != 1 {
-        return Err(conflict());
+        return Err(mismatch());
     }
     let receipt: Receipt =
         serde_json::from_value(old[0].get("receipt")).map_err(|_| AppError::Internal)?;
+    if custody.is_some()
+        && receipt.attempt_id == attempt
+        && receipt.operation_id != request.operation_id
+    {
+        return Err(SourceLossRefusal::AlreadyDisposed.into());
+    }
     if receipt.attempt_id != attempt
         || receipt.operation_id != request.operation_id
         || receipt.reason != request.reason
         || receipt.actor_id != actor
+        || receipt
+            .source_loss
+            .as_ref()
+            .and_then(|v| v["custody_operation_id"].as_str())
+            != custody.as_ref().map(Uuid::to_string).as_deref()
     {
-        return Err(conflict());
+        return Err(mismatch());
     }
     Ok(receipt)
 }
@@ -157,15 +172,7 @@ async fn abandon_inner(
     .await
     .map_err(db)?;
     if !old.is_empty() {
-        let receipt = replay(&old, attempt, request, actor.id())?;
-        if receipt
-            .source_loss
-            .as_ref()
-            .and_then(|v| v["custody_operation_id"].as_str())
-            != custody.as_ref().map(|id| id.to_string()).as_deref()
-        {
-            return Err(conflict());
-        }
+        let receipt = replay(&old, attempt, request, actor.id(), custody)?;
         tx.commit().await.map_err(db)?;
         return Ok(receipt);
     }
@@ -183,6 +190,25 @@ async fn abandon_inner(
         && hot["stop"]["kind"] == "stopped"
         && stop.is_some()
         && hot["stop"]["receipt"]["digest"].as_str() == stop.as_deref();
+    if custody.is_some() {
+        if !stopped || !row.get::<bool, _>("holds_task") {
+            return Err(SourceLossRefusal::NotStopped.into());
+        }
+        let reported: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM profiled_result_reports WHERE attempt_id=$1)
+                 OR EXISTS(SELECT FROM profiled_result_heads WHERE attempt_id=$1)",
+        )
+        .bind(attempt)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
+        if reported {
+            return Err(SourceLossRefusal::ResultReported.into());
+        }
+        if !unsettled {
+            return Err(SourceLossRefusal::Protected.into());
+        }
+    }
     // A granted launch its worker closed before the agent started: its stop proof is the
     // launch closure's receipt. The server keeps such an attempt for an operator when the
     // closure does not prove that nothing ran, and this is that operator's action.
@@ -211,16 +237,14 @@ async fn abandon_inner(
         });
     }
     let source_loss = if let Some(custody) = custody {
-        if !stopped {
-            return Err(conflict());
-        }
-        match source_loss::verify_locked(state, &mut tx, attempt, custody).await {
+        match source_loss::verify_locked(state, &mut tx, attempt, custody, &hot).await {
             Ok(evidence) => Some(evidence),
-            Err(error) => {
+            Err(error @ AppError::SourceLossRefused(..)) => {
                 // Reconciliation is independent of source disposition.
                 tx.commit().await.map_err(db)?;
                 return Err(error);
             }
+            Err(error) => return Err(error),
         }
     } else {
         None
@@ -252,9 +276,11 @@ async fn abandon_inner(
         .execute(&mut *tx)
         .await
         .map_err(db)?;
-    // Close launch-scoped access; retained source and unresolved effects keep
-    // their existing owner records and are never declared quiescent here.
-    super::journal::revoke(&mut tx, attempt).await?;
+    // Ordinary abandonment also handles launch closures. A verified stop
+    // already revoked launch access and recorded the final assignment revision.
+    if custody.is_none() {
+        super::journal::revoke(&mut tx, attempt).await?;
+    }
     refuse_abandoned_retries(&mut tx, attempt, (state.clock)()).await?;
     tx.commit().await.map_err(db)?;
     Ok(receipt)
