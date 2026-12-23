@@ -31,24 +31,57 @@ pub(super) async fn observe_import(
         )
         .await?;
         let raw = completed_import(transfer, receipt, operation)?;
-        let retention = read(
-            rt,
-            transfer,
-            "retention.inspect",
-            json!({"handle_id":transfer.manifest.artifact_id,"limit":1}),
-        )
-        .await?;
-        let record = RetentionRecord(&retention);
-        if !record.matches_checkpoint(&transfer.manifest) || !record.unreleased() {
-            return Err(unresolved(
-                "central Git retention is not active for this source",
-            ));
-        }
+        inspect_checkpoint(rt, transfer).await?;
         Ok(raw)
     };
     tokio::time::timeout(Duration::from_secs(5), observe)
         .await
         .map_err(|_| unresolved("central Git import observation timed out"))?
+}
+
+async fn inspect_checkpoint(rt: &Runtime, transfer: &Transfer) -> Result<()> {
+    let retention = read(
+        rt,
+        transfer,
+        "retention.inspect",
+        json!({"handle_id":transfer.manifest.artifact_id,"limit":1}),
+    )
+    .await?;
+    let record = RetentionRecord(&retention);
+    if !record.matches_checkpoint(&transfer.manifest) || !record.unreleased() {
+        return Err(unresolved(
+            "central Git retention is not active for this source",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) async fn verify_live_checkpoint(rt: &Runtime, transfer: &Transfer) -> Result<()> {
+    let manifest = &transfer.manifest;
+    let verify = async {
+        inspect_checkpoint(rt, transfer).await?;
+        if manifest.source.base != manifest.checkpoint {
+            let ancestry = read(
+                rt,
+                transfer,
+                "contains",
+                json!({"ancestor":manifest.source.base,"descendant":manifest.checkpoint}),
+            )
+            .await?;
+            if ancestry["semantics"] != "strict_commit_ancestry_v1" {
+                return Err(unresolved("central Git checkpoint ancestry is unverified"));
+            }
+            if ancestry["contains"] != true {
+                return Err(conflict(
+                    "checkpoint does not descend from the admitted base",
+                ));
+            }
+        }
+        Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(5), verify)
+        .await
+        .map_err(|_| unresolved("central Git checkpoint verification timed out"))?
 }
 
 fn completed_import(

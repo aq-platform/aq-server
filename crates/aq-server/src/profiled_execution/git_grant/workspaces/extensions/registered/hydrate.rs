@@ -44,6 +44,12 @@ pub(crate) async fn prepare(state: &AppState, c: Custody<'_>) -> Result<(), AppE
     if !available(state).await {
         return Ok(());
     }
+    prepare_checkpoint(state, c).await
+}
+
+/// A managed checkpoint must verify LFS custody before acknowledgement.
+/// On peers that omit the profile from repo.show, read the inventory.
+pub(crate) async fn prepare_checkpoint(state: &AppState, c: Custody<'_>) -> Result<(), AppError> {
     let show = request(Some(c.repo), "repo.show", json!({}));
     let info = outcome(state, show, Duration::from_secs(6))
         .await?
