@@ -64,6 +64,19 @@ FOLLOW_MAIN = custody.PROFILED_LFS.replace("print(", "make=profiled.profiled_con
                "'reference':profiled.TARGET}), c)[1]; profiled.profiled_config=lambda *a: follow(make(*a)); print(")
 
 
+# What delivery has done, for the error of a wait that timed out.
+DELIVERY_STATE = {
+    "decisions": "SELECT row_to_json(d) FROM delivery_decisions d",
+    "operations": "SELECT json_build_array(command_name,status,output,request->>'answer_note',"
+                  "request#>>'{lfs_publication_wait,cause}') FROM playbook_host_operations ORDER BY created_at_ms DESC LIMIT 8",
+    "settlements": "SELECT json_build_array(disposition,reason) FROM profiled_auto_settlements",
+    "evidence": "SELECT json_build_array(state,evidence->>'phase') FROM profiled_delivery_evidence",
+    "outbox": "SELECT json_build_array(status,count(*)) FROM playbook_outbox GROUP BY status",
+    "statements": "SELECT json_build_array(state,wait_event_type,wait_event,now()-xact_start,left(query,160)) "
+                  "FROM pg_stat_activity WHERE xact_start<now()-interval '5 seconds'",
+}
+
+
 def delivery_catalogue(settlement):
     """The host catalogue and scope of a live server, so the shipped playbooks install and run."""
     old, inspection = 'profile = "human_review_v2"\n', "[[playbooks.deployments]]"
@@ -305,9 +318,9 @@ class ImageBackend(custody.ImageBackend):
             value = check()
             if value:
                 return value
-            state = self.forge()
-            raise hs.ScenarioError(json.dumps({"events": [e["event"] for e in state["events"]][-12:], "decisions": self.rows(
-                "SELECT row_to_json(d) FROM delivery_decisions d", label="publication-all-decisions")})[:1800])
+            raise hs.ScenarioError(json.dumps({
+                "events": [e["event"] for e in self.forge()["events"] if e["event"] != "git_credential_refused"][-12:],
+                **{name: self.rows(query, label="publication-" + name) for name, query in DELIVERY_STATE.items()}})[:5000])
         return self.wait(description, ready, stack.SETTLE_S)
 
     def fresh(self, branch, revisions=()):

@@ -85,7 +85,7 @@ POLL_S = 3
 PRESENCE_PREFIX = "aq.scoped-material-presence-qualification/"
 PRESENCE_MAX_TTL_MS = 30000
 SYNC_EVERY_S = 15
-SERVER_LOG = "info,aq_refusal=debug,aq_server::profiled_execution=debug"
+SERVER_LOG = "info,aq_refusal=debug,aq_delivery_dispatch=debug,aq_server::profiled_execution=debug"
 # Why interrupted-publication cannot run against the current product (owner limit: no new
 # publication-interrupt API, no product change in this task).
 # The harness every task runs on (aq-worker FIXTURE_HARNESS): Claude's docker-local recipe with
