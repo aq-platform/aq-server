@@ -44,7 +44,9 @@ fn completion65_body(name: &str) -> Result<&'static str> {
 }
 pub(super) async fn validate(tx: &mut Transaction<'_, Postgres>, supported: u32) -> Result<()> {
     let name = "profiled_auto_settlement_owner";
-    let migration = if supported >= 287 {
+    let migration = if supported >= 345 {
+        include_str!("../../migrations/0345_version_conflict_recovery.sql")
+    } else if supported >= 287 {
         include_str!("../../migrations/0287_evidence_only_delivery.sql")
     } else if supported >= 168 {
         include_str!("../../migrations/0168_resume_graph_completion.sql")

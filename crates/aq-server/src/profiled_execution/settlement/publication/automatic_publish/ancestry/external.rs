@@ -493,13 +493,57 @@ async fn settle_verified_merge(
     )
     .await
     .map_err(|_| unavailable())?;
-    if settled.as_deref() != Some("completed") {
-        return Err(refused("verified_merge_settlement_pending"));
-    }
-    let receipt = json!({"disposition":"delivered_externally", "operation_id":q.operation_id,
+    let recovery = if settled.as_deref() == Some("completed") {
+        recorded_recovery(state, report, q.operation_id).await?
+    } else {
+        // Task 353e5757: Graph refused the admitted version after an operator
+        // edit. Complete at the current version when the edit left the work's
+        // dependencies, workspace and role as admitted; otherwise name the conflict.
+        use crate::profiled_execution::settlement::version_recovery::{
+            Outcome, Recovery, reconcile,
+        };
+        let request = Recovery {
+            operation_id: q.operation_id,
+            reason: &q.reason,
+            actor_id,
+            owner_id: actor.id(),
+        };
+        match Box::pin(reconcile(state, report, &request)).await? {
+            Outcome::NotApplicable | Outcome::Pending => {
+                return Err(refused("verified_merge_settlement_pending"));
+            }
+            Outcome::Refused(detail) => {
+                return Err(AppError::ExternalSettlementRefused(
+                    aq_profiled_state::graph_completion::VERSION_CONFLICT,
+                    detail,
+                ));
+            }
+            Outcome::Completed(recovery) => {
+                let settled = aq_playbook_domain::delivery_decisions::settle_recorded_merge(
+                    &port,
+                    &state.store.pool,
+                    now,
+                    (task, report),
+                )
+                .await
+                .map_err(|_| unavailable())?;
+                if settled.as_deref() != Some("completed") {
+                    return Err(refused("verified_merge_settlement_pending"));
+                }
+                Some(recovery)
+            }
+        }
+    };
+    let mut receipt = json!({"disposition":"delivered_externally", "operation_id":q.operation_id,
         "attempt_id":attempt,"task_id":task,"report_id":report,"owner_id":actor.id(),"actor_id":actor_id,
         "published_head":q.published_head,"reason":q.reason,"previous_publication":"published",
         "delivery_decision":"completed","recorded_at_ms":now});
+    if let Some(recovery) = recovery {
+        receipt["admitted_task_version"] = recovery["admitted_task"]["version"].clone();
+        receipt["completed_task_version"] = recovery["completed_task"]["version"].clone();
+        receipt["merge_sha"] = recovery["merge_sha"].clone();
+        receipt["version_recovery"] = recovery;
+    }
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     actor.fence(&mut tx).await?;
     let inserted: Option<Value> = sqlx::query_scalar("INSERT INTO delivery_verified_settlements(attempt_id,report_id,operation_id,owner_id,receipt)
@@ -526,4 +570,23 @@ async fn settle_verified_merge(
     }
     tx.commit().await.map_err(db)?;
     Ok(Some(receipt))
+}
+
+/// The version recovery `operation` prepared for `report`, when a replay finds
+/// the task already completed by it before its receipt was recorded.
+async fn recorded_recovery(
+    state: &AppState,
+    report: Uuid,
+    operation: Uuid,
+) -> Result<Option<Value>> {
+    sqlx::query_scalar(
+        "SELECT evidence->'version_recovery' FROM profiled_auto_settlements
+         WHERE report_id=$1 AND disposition='confirmed'
+           AND evidence#>>'{version_recovery,operation_id}'=$2::text",
+    )
+    .bind(report)
+    .bind(operation)
+    .fetch_optional(&state.store.pool)
+    .await
+    .map_err(db)
 }
