@@ -129,7 +129,10 @@ fn artifact() -> Artifact {
         let mut edges: BTreeMap<String, String> = BTreeMap::new();
         for outcome in contract.outcomes.keys() {
             let to = format!("{entry}-{outcome}");
-            steps.insert(to.clone(), returns(outcome, Expr::reference(answer.clone())));
+            steps.insert(
+                to.clone(),
+                returns(outcome, Expr::reference(answer.clone())),
+            );
             edges.insert(outcome.to_string(), to);
         }
         let error = format!("{entry}-error");
@@ -375,12 +378,8 @@ impl Env {
 
 fn refusal(receipt: &Value) -> (&str, &str) {
     (
-        receipt["receipt"]["reason"]
-            .as_str()
-            .unwrap_or_default(),
-        receipt["receipt"]["detail"]
-            .as_str()
-            .unwrap_or_default(),
+        receipt["receipt"]["reason"].as_str().unwrap_or_default(),
+        receipt["receipt"]["detail"].as_str().unwrap_or_default(),
     )
 }
 
@@ -404,7 +403,11 @@ async fn a_sealed_playbook_cannot_run_a_self_healing_command_while_its_owner_set
         };
         assert!(detail.contains(setting), "{entry}: {detail}");
     }
-    for table in ["server_operations", "worker_rollouts", "worker_diagnostic_jobs"] {
+    for table in [
+        "server_operations",
+        "worker_rollouts",
+        "worker_diagnostic_jobs",
+    ] {
         let rows = e.count(&format!("SELECT count(*) FROM {table}")).await;
         assert_eq!(rows, 0, "{table}: nothing was requested");
     }
@@ -442,7 +445,10 @@ async fn a_sealed_playbook_cannot_run_a_self_healing_command_while_its_owner_set
     .await
     .unwrap();
     assert_eq!(audited, ("refused".into(), "playbook".into(), e.f.actor));
-    assert_eq!(e.count("SELECT count(*) FROM worker_diagnostic_jobs").await, 0);
+    assert_eq!(
+        e.count("SELECT count(*) FROM worker_diagnostic_jobs").await,
+        0
+    );
     e.driver.stop().await.unwrap();
 }
 
@@ -456,10 +462,8 @@ async fn recovery_signals_start_a_sealed_playbooks_runs_once() {
         VALUES($1,$2,$3,$4,$5,'recovery_exhausted',$6,$7,$8)";
     // Two episodes of one signature within the window (the default count is
     // two), and one older episode of another that is still seen.
-    for (episode, slot, first_seen) in [
-        ("slot:a", 1, now - 600_000),
-        ("slot:b", 2, now - 300_000),
-    ] {
+    for (episode, slot, first_seen) in [("slot:a", 1, now - 600_000), ("slot:b", 2, now - 300_000)]
+    {
         sqlx::query(evidence)
             .bind(episode)
             .bind("recovery_exhausted: invalid candidate Git tree")
@@ -491,12 +495,11 @@ async fn recovery_signals_start_a_sealed_playbooks_runs_once() {
     }
     assert_eq!(e.runs_of("signature").await, ["completed:seen"]);
     assert_eq!(e.runs_of("stalled").await, ["completed:seen"]);
-    let sent: Vec<(String, String)> = sqlx::query_as(
-        "SELECT signal,key FROM playbook_recovery_signals ORDER BY signal,key",
-    )
-    .fetch_all(&e.pool().await)
-    .await
-    .unwrap();
+    let sent: Vec<(String, String)> =
+        sqlx::query_as("SELECT signal,key FROM playbook_recovery_signals ORDER BY signal,key")
+            .fetch_all(&e.pool().await)
+            .await
+            .unwrap();
     assert_eq!(
         sent,
         [
@@ -515,4 +518,3 @@ async fn recovery_signals_start_a_sealed_playbooks_runs_once() {
     assert_eq!(e.runs_of("stalled").await.len(), 1);
     e.driver.stop().await.unwrap();
 }
-

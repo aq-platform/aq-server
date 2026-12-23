@@ -207,7 +207,10 @@ impl Service {
         use crate::notifications::Error as Refusal;
         let (Some(project), Some(decision_id)) = (id(input, "project"), id(input, "decision_id"))
         else {
-            return Ok(refused("invalid_request", "project or decision_id is not valid"));
+            return Ok(refused(
+                "invalid_request",
+                "project or decision_id is not valid",
+            ));
         };
         let task = match &input["task"] {
             Value::Null => None,
@@ -236,11 +239,13 @@ impl Service {
             resolved: false,
         };
         if request.choices.len() < 2 {
-            return Ok(refused("invalid_request", "at least two choices are needed"));
+            return Ok(refused(
+                "invalid_request",
+                "at least two choices are needed",
+            ));
         }
-        let policy = crate::notifications::policy::Policy::new(
-            crate::notifications::api::service(state),
-        );
+        let policy =
+            crate::notifications::policy::Policy::new(crate::notifications::api::service(state));
         match crate::owner_gates::escalate(state, &policy, request).await {
             Ok(_) => Ok(host_result(
                 "escalated",
@@ -299,7 +304,11 @@ mod tests {
         let detail = answer.output["detail"].as_str().unwrap();
         assert!(detail.len() <= DETAIL_BYTES && detail.len() >= DETAIL_BYTES - 1);
         let contract = &aq_playbook_host::catalog_2_15().commands[SERVER_DEPLOY];
-        assert!(contract.outcomes["refused"].validate(&answer.output).is_ok());
+        assert!(
+            contract.outcomes["refused"]
+                .validate(&answer.output)
+                .is_ok()
+        );
         assert!(
             contract.outcomes["requested"]
                 .validate(&requested(Uuid::new_v4()).output)

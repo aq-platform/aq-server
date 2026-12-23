@@ -139,14 +139,20 @@ impl Service {
                     "repair_task": id(&row, "repair_task"),
                     "evidence": evidence,
                 });
-                self.send_recovery_signal(&mut tx, &contract, ("failure_signature", &key), now, payload)
-                    .await?;
+                self.send_recovery_signal(
+                    &mut tx,
+                    &contract,
+                    ("failure_signature", &key),
+                    now,
+                    payload,
+                )
+                .await?;
                 sent += 1;
             }
         }
         if let Some(contract) = stalled {
-            let fresh = i64::try_from(aq_machine_control::slot_availability::FRESH_MS)
-                .unwrap_or(i64::MAX);
+            let fresh =
+                i64::try_from(aq_machine_control::slot_availability::FRESH_MS).unwrap_or(i64::MAX);
             let rows = sqlx::query(STALLED)
                 .bind(ns.namespace_id)
                 .bind(ns.generation)

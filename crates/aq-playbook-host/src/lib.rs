@@ -1215,10 +1215,7 @@ fn self_healing_namespace(registry: &Registry) -> bool {
 
 /// Catalog 2.15.0's self-healing command `name`, when `registry`'s namespace
 /// takes it ([`accepts_command`]).
-pub fn self_healing_command(
-    registry: &Registry,
-    name: &str,
-) -> Option<&'static CommandContract> {
+pub fn self_healing_command(registry: &Registry, name: &str) -> Option<&'static CommandContract> {
     if !SELF_HEALING_COMMANDS.contains(&name) || !self_healing_namespace(registry) {
         return None;
     }
@@ -1853,8 +1850,7 @@ mod self_healing_tests {
     fn catalog_2_15_0_is_pinned_and_a_host_namespace_takes_its_additions() {
         let root = format!("{}/../../vendor", env!("CARGO_MANIFEST_DIR"));
         let pin: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(format!("{root}/aq-host-catalog-2.15.0-source.json"))
-                .unwrap(),
+            &std::fs::read_to_string(format!("{root}/aq-host-catalog-2.15.0-source.json")).unwrap(),
         )
         .unwrap();
         let files = pin["files"].as_array().unwrap();
@@ -1897,7 +1893,7 @@ mod self_healing_tests {
             assert!(contract.outcomes.contains_key("refused"), "{name}");
         }
         // Older host catalogs (2.2.0, the delivery 2.3.0) take them; a
-        // registry without operation.get (catalog 1.0.0) does not.
+        // registry without operation.get (the mail and review profiles) does not.
         for version in ["2.2.0", "2.3.0", "2.14.0"] {
             let registry = vendored(version);
             for name in SELF_HEALING_COMMANDS {
@@ -1914,8 +1910,8 @@ mod self_healing_tests {
                 assert_eq!(served_event(&registry, name), Some(contract));
             }
         }
-        let host5 = vendored("1.0.0");
-        assert!(!host5.commands.contains_key("operation.get"));
+        let mut host5 = vendored("2.2.0");
+        host5.commands.remove("operation.get");
         for name in SELF_HEALING_COMMANDS {
             assert!(!accepts_command(&host5, &catalog.commands[name]), "{name}");
             assert!(served_command(&host5, name).is_none());

@@ -325,8 +325,8 @@ mod tests {
             ],
             [
                 600_000, 600_000, 1_800_000, 5, 900_000, 21_600_000, 50, 3_600_000, 3, 30, 2, 3,
-                150_000, 3_600_000, 120_000, 65_536, 50, 100, 16_384, 200, 200, 5000, 0, 0, 0,
-                0, 0, 0, 0, 0, 300_000, 120_000, 1_800_000
+                150_000, 3_600_000, 120_000, 65_536, 50, 100, 16_384, 200, 200, 5000, 0, 0, 0, 0,
+                0, 0, 0, 0, 300_000, 120_000, 1_800_000
             ]
         );
         assert_eq!(d.document_max_bytes, 16_384);
@@ -357,7 +357,8 @@ mod tests {
             .as_object()
             .unwrap()
             .keys()
-            .filter(|f| !f.starts_with("github_"))
+            // The numeric limits; github_* and repair_project(s) are not numbers.
+            .filter(|f| whole[f.as_str()].is_u64())
         {
             let mut zero = whole.clone();
             zero[field] = 0.into();

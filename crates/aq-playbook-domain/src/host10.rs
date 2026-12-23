@@ -1419,7 +1419,11 @@ mod tests {
         for name in commands {
             let added = &compatibility["added_commands"][name];
             let contract = &registry.commands[name];
-            assert_eq!(added["fingerprint"], contract.fingerprint().unwrap(), "{name}");
+            assert_eq!(
+                added["fingerprint"],
+                contract.fingerprint().unwrap(),
+                "{name}"
+            );
             assert_eq!(added["capabilities"], json!([name]), "{name}");
             assert_eq!(contract.version, "1.0.0", "{name}");
             assert!(contract.asynchronous.is_none(), "{name}");
@@ -1428,7 +1432,11 @@ mod tests {
         for name in events {
             let added = &compatibility["added_events"][name];
             let contract = &registry.events[name];
-            assert_eq!(added["fingerprint"], contract.fingerprint().unwrap(), "{name}");
+            assert_eq!(
+                added["fingerprint"],
+                contract.fingerprint().unwrap(),
+                "{name}"
+            );
             assert_eq!(
                 contract.trusted_producers,
                 ["aq.host.bridge@1".to_string()].into(),
@@ -1453,10 +1461,16 @@ mod tests {
         let host10 = CatalogProfile::Host10.registry();
         for name in commands {
             let contract = &registry.commands[name];
-            assert!(aq_playbook_host::accepts_command(&host10, contract), "{name}");
+            assert!(
+                aq_playbook_host::accepts_command(&host10, contract),
+                "{name}"
+            );
             let mut changed = contract.clone();
             changed.version = "1.0.1".into();
-            assert!(!aq_playbook_host::accepts_command(&host10, &changed), "{name}");
+            assert!(
+                !aq_playbook_host::accepts_command(&host10, &changed),
+                "{name}"
+            );
         }
         for name in events {
             let contract = &registry.events[name];
@@ -1467,9 +1481,16 @@ mod tests {
             workspace_id: Uuid::new_v4(),
             project_id: Uuid::new_v4(),
             recipients: vec![],
-            capabilities: SELF_HEALING_CAPABILITIES.iter().map(|c| c.to_string()).collect(),
+            capabilities: SELF_HEALING_CAPABILITIES
+                .iter()
+                .map(|c| c.to_string())
+                .collect(),
         };
-        for profile in [CatalogProfile::Host9, CatalogProfile::Host10, CatalogProfile::Host11] {
+        for profile in [
+            CatalogProfile::Host9,
+            CatalogProfile::Host10,
+            CatalogProfile::Host11,
+        ] {
             assert!(profile.validate_scope(&scope).is_ok(), "{profile:?}");
         }
         assert!(CatalogProfile::HumanReview2.validate_scope(&scope).is_err());
