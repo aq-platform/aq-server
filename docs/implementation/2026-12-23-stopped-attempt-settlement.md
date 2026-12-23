@@ -139,3 +139,12 @@ the execution/report grace clock. A barrier-based cancellation test verifies
 that ledger progress survives an interrupted central source read and a new
 sweep completes it. Native slot tests also verify that local source
 stays protected while held and settles when the slot is freed or deadline expires.
+
+## Separate limitation noticed during review
+
+The existing 4096-operation / 32 MiB inspection bounds exceed the settlement
+row's 16 KiB evidence bound. Very large unresolved-operation ID lists can exceed
+that row limit. This was identified by code inspection, not exercised here; the
+five reported attempts have zero Graph operations. Changing that pre-existing
+bound is outside this fix. Recovery advice references the existing operation
+list rather than duplicating it in the evidence.

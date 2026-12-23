@@ -795,8 +795,8 @@ pub(crate) async fn effects_locked(
         fact["disposition"] = json!("in_flight");
         fact["in_flight_operations"] = json!(in_flight);
         fact["blocker"] = json!("stopped_operations_in_flight");
-        fact["next_action"] = json!({"command": "operation.show", "operation_ids": in_flight,
-            "request": "Inspect these original operations at their dispatch owner; AQ retries reconciliation after they finish. Do not issue replacement operations."});
+        fact["next_action"] = json!({"command": "operation.show",
+            "request": "Inspect in_flight_operations at their dispatch owner; AQ retries reconciliation after they finish. Do not issue replacement operations."});
         return Ok(("in_flight", None, fact));
     }
     let (disposition, prefix) = if unknown.is_empty() && invalid.is_empty() {
