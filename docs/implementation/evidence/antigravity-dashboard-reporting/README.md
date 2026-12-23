@@ -142,6 +142,15 @@ nulls at 19:18 UTC and reports the controller's quota reset at 22:00 UTC.
 There is no open owner question for this task; the missing input is the
 authorized operator's diagnostics, rather than an unrequested rollout approval.
 
+By 22:20 UTC, neither the diagnostics nor an operational suspension directive
+had arrived after the reported reset. Owner question
+`1f8ccedf-ad2b-432f-aba1-cf462460e853` now asks which available operator route
+will supply the missing evidence (recommended), or whether to keep waiting
+for the controller. Its original wait is
+`431b2e86-7d48-56cd-ab65-0e93ae21a6e9`. This is an access/coordination decision;
+no additional rollout approval or Settings/credential change is requested.
+The cause, functional repair and live Dashboard readback remain unverified.
+
 After identifying and repairing the live cause under existing rollout
 approvals, record one normal refresh and the resulting Google API row with
 its pool IDs, percentages, reset times and observation freshness, followed by
