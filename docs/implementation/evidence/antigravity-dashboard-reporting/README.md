@@ -139,8 +139,9 @@ or controller credentials were changed. The task remains open for the normal
 refresh and Dashboard readback.
 Session message `b49509d0-2753-4458-9a3e-b6b0c7ef082e` rechecked the live
 nulls at 19:18 UTC and reports the controller's quota reset at 22:00 UTC.
-There is no open owner question for this task; the missing input is the
-authorized operator's diagnostics, rather than an unrequested rollout approval.
+At that readback there was no open owner question for this task; the missing
+input was the authorized operator's diagnostics, rather than an unrequested
+rollout approval.
 
 By 22:20 UTC, neither the diagnostics nor an operational suspension directive
 had arrived after the reported reset. Owner question
