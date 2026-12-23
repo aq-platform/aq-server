@@ -23,6 +23,7 @@ use uuid::Uuid;
 mod bindings;
 mod mail_host;
 mod quantum;
+mod retention;
 #[cfg(feature = "scoped_playbooks")]
 mod scoped;
 use aq_playbook_domain::driver_outcomes::retained_dispatch;
@@ -34,6 +35,11 @@ pub struct Driver {
     pub(super) loaded_definitions:
         std::sync::OnceLock<super::inspection::definitions::LoadedDefinitions>,
     gate: tokio::sync::Mutex<i64>,
+    /// Who holds `gate` (a quantum, a schedule write or a manual admission),
+    /// for the reason a refused caller reports (task 38ec75aa).
+    gate_holder: Mutex<&'static str>,
+    /// Why a quantum's capacity was last exhausted, and how often.
+    capacity: Mutex<retention::Capacity>,
     delivery_recovery: aq_playbook_domain::delivery_decisions::Recovery,
     /// Order binding mutations with their bridge projections.
     binding_gate: tokio::sync::Mutex<()>,
@@ -42,9 +48,15 @@ pub struct Driver {
     /// Owner-call deadlines, from the engine timeouts: one commit, and a tick.
     pub(super) deadline: Duration,
     tick_deadline: Duration,
-    /// Rolling deletion: one bridge table per quantum, in turn.
+    /// Rolling deletion: one bridge table after each quantum, in turn,
+    /// outside `gate` (task 38ec75aa).
     retention: aq_playbook_host::retention::Retention,
     pruned: std::sync::atomic::AtomicUsize,
+    /// The owner's reacquisition count the engine last recovered after.
+    recovered: std::sync::atomic::AtomicU64,
+    /// One retention pass at a time; never the engine's `gate`.
+    retention_gate: tokio::sync::Mutex<()>,
+    retention_report: Mutex<aq_playbook_host::retention::Report>,
     /// Why the last quantum failed or skipped a source; `None` when clean.
     reason: Mutex<Option<String>>,
     automatic: std::sync::atomic::AtomicU8,
@@ -88,18 +100,22 @@ impl Driver {
         S: Storage + 'static,
         F: FnOnce() -> std::result::Result<S, aq_playbook_host::Error> + Send + 'static,
     {
+        let mut once = Some(factory);
+        let factory = move || (once.take().ok_or(aq_playbook_host::Error::Stopped)?)();
         let opened = Self::open(service, limits, factory).await;
         opened.map_err(|(error, _)| error)
     }
     /// [`Self::start`]; a failure comes with its cause in words (no secrets).
+    /// `factory` is called again to take the namespace on a new session when
+    /// the engine's session is lost ([`Owner::start_reacquiring`]).
     pub(super) async fn open<S, F>(
         service: Service,
         limits: Limits,
-        factory: F,
+        mut factory: F,
     ) -> std::result::Result<Self, (Error, String)>
     where
         S: Storage + 'static,
-        F: FnOnce() -> std::result::Result<S, aq_playbook_host::Error> + Send + 'static,
+        F: FnMut() -> std::result::Result<S, aq_playbook_host::Error> + Send + 'static,
     {
         let lost = |error: Error| (error, "the acquired runtime owner was lost".to_string());
         let settings = DriverSettings::new(&limits);
@@ -122,7 +138,7 @@ impl Driver {
             }
             Ok(store)
         };
-        let owner = Owner::start_registered(
+        let owner = Owner::start_reacquiring(
             aq_playbook_host::Registration::new(namespace, limits, service.registry().clone()),
             guarded_factory,
             move |acquired| {
@@ -171,6 +187,8 @@ impl Driver {
             runtime,
             loaded_definitions: std::sync::OnceLock::new(),
             gate: tokio::sync::Mutex::new(0),
+            gate_holder: Mutex::new("none"),
+            capacity: Mutex::default(),
             delivery_recovery: Default::default(),
             binding_gate: tokio::sync::Mutex::new(()),
             #[cfg(feature = "scoped_playbooks")]
@@ -179,6 +197,9 @@ impl Driver {
             tick_deadline: settings.tick_deadline,
             retention: settings.retention,
             pruned: Default::default(),
+            recovered: Default::default(),
+            retention_gate: tokio::sync::Mutex::new(()),
+            retention_report: Mutex::default(),
             reason: Mutex::default(),
             automatic: std::sync::atomic::AtomicU8::new(0),
             stopped_ack: std::sync::atomic::AtomicBool::new(false),
@@ -315,7 +336,7 @@ impl Driver {
         schedule: super::triggers::DailySchedule,
         expected_revision: i64,
     ) -> Result<i64> {
-        let _guard = self.gate.try_lock().map_err(|_| Error::Overloaded)?;
+        let _guard = self.enter_gate("a schedule write")?;
         self.service
             .put_schedule(&self.runtime, schedule, expected_revision)
             .await

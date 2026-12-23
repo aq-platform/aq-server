@@ -11,7 +11,10 @@ pub struct Execution {
     pub expected_version: String,
 }
 
-/// `task.retry`: the owner releases a settled attempt for a replacement attempt. With `fresh`
+/// `task.retry`: rerunnable delivery holds return a delivery_rerun receipt. Verified
+/// source conflicts, or an owner reason overriding an exhausted lineage retry budget,
+/// release a replacement from the retained task branch head to integrate current main.
+/// The owner releases a settled attempt for a replacement attempt. With `fresh`
 /// the task instead starts from the project's current pinned source under the current binding,
 /// a first attempt rather than a replacement; only for a task held by
 /// `replacement_project_revision_changed`. `enqueue` explicitly authorizes delivery

@@ -3125,6 +3125,7 @@ async fn a_repeat_of_a_deleted_operation_is_not_executed_twice() {
 mod plugins;
 
 mod artifact_routes;
+pub(crate) mod effect_retention;
 
 #[cfg(feature = "scoped_playbooks")]
 #[path = "playbook_bridge/scoped_projects.rs"]

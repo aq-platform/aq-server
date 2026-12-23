@@ -130,8 +130,8 @@ class Inputs(unittest.TestCase):
         text = (ROOT / driver.DOCKERFILE).read_text()
         for old, new, message in [
             ("551ab8dea0bf505c0ad6b7bb35ef567cdde0ccb84357df142c254f35a23e19aa", "0" * 64, "tmux source"),
-            ("--features aq-worker/project_environments \\\n       -p aq-worker --bin aq-worker -p aq-session-host",
-             "-p aq-worker --bin aq-worker -p aq-session-host", "native runtime's worker build"),
+            ("-p aq-worker --bin aq-worker --features project_environments",
+             "--features aq-worker/project_environments -p aq-worker --bin aq-worker", "native runtime's worker build"),
             ("FROM worker-base AS checkpoint-runtime", "FROM debian AS checkpoint-runtime", "extend worker-base"),
         ]:
             with self.subTest(message=message):
@@ -419,6 +419,84 @@ elif args[:1] == ["save"]:
             info.size = len(data)
             tar.addfile(info, io.BytesIO(data))
 """
+
+
+class SandboxCleanup(unittest.TestCase):
+    """Worker shutdown can leave live or stopped agents on the sandbox daemon."""
+
+    def session(self, *, failures=0, unrelated=False, disappears=False):
+        directory = self.enterContext(tempfile.TemporaryDirectory(prefix="aq-cleanup-"))
+        session = driver.Session(directory)
+        session.socket = "/tmp/test-sandbox.sock"
+        session.sandbox_images = ["session-template:candidate"]
+        session.host_images = ["host-runtime:candidate"]
+        left = {"running-agent", "stopped-agent"}
+        attempts = {}
+
+        def docker(argv, **kwargs):
+            if argv[:3] == session.sandbox():
+                args = argv[3:]
+                if args[:1] == ["ps"]:
+                    if "--filter" in args:
+                        self.assertEqual(args[-1], "ancestor=session-template:candidate")
+                        return "\n".join(sorted(left))
+                    return "\n".join(sorted(left | ({"unrelated-agent"} if unrelated else set())))
+                if args[:2] == ["rm", "-f"]:
+                    container = args[2]
+                    self.assertIn(container, {"running-agent", "stopped-agent"})
+                    attempts[container] = attempts.get(container, 0) + 1
+                    if disappears or attempts[container] > failures:
+                        left.discard(container)
+                    return ""
+                if args[:1] == ["rmi"]:
+                    self.assertGreater(len(attempts), 0, "remove containers before their image")
+                    return ""
+            if argv == ["docker", "rmi", "-f", "host-runtime:candidate"]:
+                return ""
+            self.fail(f"unexpected cleanup command: {argv}")
+
+        session.run = mock.Mock(side_effect=docker)
+        return session, left, attempts
+
+    def test_removes_live_and_stopped_agents_with_retries(self):
+        session, left, attempts = self.session(failures=1)
+        with mock.patch.object(driver.time, "sleep"):
+            report = session.cleanup()
+        self.assertFalse(left)
+        self.assertEqual(attempts, {"running-agent": 2, "stopped-agent": 2})
+        self.assertEqual(report["sandbox_containers_remaining"], 0)
+        self.assertEqual(report["sandbox_container_ids_remaining"], [])
+
+    def test_permanent_failure_names_every_remaining_container(self):
+        session, left, attempts = self.session(failures=100)
+        with mock.patch.object(driver.time, "sleep"):
+            report = session.cleanup()
+        self.assertEqual(report["sandbox_container_ids_remaining"], sorted(left))
+        self.assertEqual(report["sandbox_containers_remaining"], 2)
+        self.assertEqual(attempts, {"running-agent": 3, "stopped-agent": 3})
+        self.assertIn(mock.call(["docker", "rmi", "-f", "host-runtime:candidate"],
+                                label="cleanup-host-image", check=False), session.run.call_args_list)
+
+    def test_auto_removal_race_is_success_and_unrelated_containers_are_preserved(self):
+        session, left, _ = self.session(unrelated=True, disappears=True)
+        with mock.patch.object(driver.time, "sleep"):
+            report = session.cleanup()
+        self.assertFalse(left)
+        self.assertEqual(report["sandbox_container_ids_remaining"], ["unrelated-agent"])
+
+    def test_failed_inventory_is_reported_and_host_cleanup_still_runs(self):
+        session, _, _ = self.session()
+
+        def failed_inventory(argv, **kwargs):
+            if "ps" in argv:
+                raise driver.InputError("sandbox inventory failed")
+            return ""
+
+        session.run.side_effect = failed_inventory
+        report = session.cleanup()
+        self.assertIn("sandbox inventory failed", report["sandbox_cleanup_error"])
+        self.assertIn(mock.call(["docker", "rmi", "-f", "host-runtime:candidate"],
+                                label="cleanup-host-image", check=False), session.run.call_args_list)
 
 
 class SavedTemplate(unittest.TestCase):

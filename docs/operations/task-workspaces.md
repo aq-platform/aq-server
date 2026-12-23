@@ -73,6 +73,32 @@ on the requesting task. Check the branch name and binding or remove the
 request. An offer freezes the approved heads and handles. Changing a label
 or advancing a branch cannot extend an existing offer.
 
+### Retained results as verification input
+
+A verification task can name a retained, unpublished result with
+`git-result:<result id>` (the full lowercase result UUID). The offer pins
+that result's exact head as `requested/results/<result id>` in
+`/aq/git-source`. Use `git rev-parse requested/results/<result id>` to read it.
+AQ only reads its own records and central aq-git retention. It does not publish,
+enqueue or push the result, and it leaves any owner draft hold in place.
+The result must belong to the project's current Home repository binding.
+Its head must be retained by a central checkpoint receipt, because the
+worker fetches pinned history by aq-git retention handle. The offer
+checks with `retention.inspect` that the handle still holds the head.
+
+Otherwise the task is held with `verification_result_unavailable`, whose
+`reason` is one of the following:
+
+- `result_not_found`: no recorded result of this binding names a confirmed
+  head.
+- `result_not_retained_by_handle`: only the result's task ref holds the
+  head, so there is no handle to fetch it by.
+- `retained_source_lost`: the checkpoint is not retained, or aq-git no
+  longer holds the head under its handle.
+- `git_service_unavailable`: AQ could not reach aq-git or its database.
+
+The hold stays until an offer of the task is published.
+
 The offline repository exposes `head`, `base`, the pinned default `main`
 when present, `prepared` after startup integration and the granted
 `requested/...` aliases. Only a Home writer with effective `source.write`

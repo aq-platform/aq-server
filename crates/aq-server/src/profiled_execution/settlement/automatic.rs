@@ -937,6 +937,10 @@ async fn prepare_locked(
     let graph = graph_identity(rt, task.workspace_id)?;
     let op = Uuid::new_v4();
     let reason = match evidence["reviewed_revision"].as_str() {
+        None if evidence["no_change"] == true => format!(
+            "Accepted no-change workspace result {} fulfills the task",
+            r.report.report_id
+        ),
         None if evidence["independent_delivery"].is_string() => format!(
             "Independently verified delivery {} fulfills the task held by result {}",
             evidence["independent_delivery"]

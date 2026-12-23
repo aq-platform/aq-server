@@ -194,8 +194,8 @@ ARG CARGO_PROFILE=release
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,id=aq-worker-${AQ_WORKER_ARCHIVE_SHA256},sharing=locked,target=/build/target \
     case "$CARGO_PROFILE" in release) set --;; ci-image) set -- --config 'profile.ci-image.inherits="release"' --config profile.ci-image.lto=false --config profile.ci-image.opt-level=0 --config 'profile.ci-image.package."*".opt-level=1' --config profile.ci-image.codegen-units=16;; *) echo "unsupported CARGO_PROFILE=$CARGO_PROFILE" >&2; exit 1;; esac \
-    && cargo build --locked "$@" --profile "$CARGO_PROFILE" --features aq-worker/project_environments \
-       -p aq-worker --bin aq-worker -p aq-session-host --bin aq-session-host -p aq-agent-client --bin aq-agent \
+    && cargo build --locked "$@" --profile "$CARGO_PROFILE" -p aq-worker --bin aq-worker --features project_environments \
+    && cargo build --locked "$@" --profile "$CARGO_PROFILE" -p aq-session-host --bin aq-session-host -p aq-agent-client --bin aq-agent \
     && mkdir /out-checkpoint \
     && cp "target/$CARGO_PROFILE/aq-worker" "target/$CARGO_PROFILE/aq-session-host" "target/$CARGO_PROFILE/aq-agent" /out-checkpoint/
 
@@ -243,3 +243,14 @@ LABEL org.opencontainers.image.title="aq-checkpoint-template" \
       io.agent-q.fixture="checkpoint-template"
 ENV PATH="/opt/aq/bin:/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 TERM=xterm-256color
 WORKDIR /workspace
+
+# CI-only template for the two-worker recovery test (Git workspaces X7): the
+# X7a template with a successor-aware deterministic program as Claude Code
+# (scripts/handoff-fixture-agent.py, docs/operations/two-worker-recovery.md).
+# Never pushed; scripts/handoff-smoke.py builds, loads and removes it.
+FROM checkpoint-template AS handoff-template
+COPY --chmod=755 scripts/handoff-fixture-agent.py /opt/aq/bin/claude
+RUN test "$(/opt/aq/bin/claude --version)" = '2.1.318 (deterministic AQ handoff fixture)' \
+    && sha256sum /opt/aq/bin/claude /usr/local/bin/tmux > /usr/share/aq-sandbox/handoff-template.sha256
+LABEL org.opencontainers.image.title="aq-handoff-template" \
+      io.agent-q.fixture="handoff-template"

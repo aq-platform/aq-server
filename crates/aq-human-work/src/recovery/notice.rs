@@ -41,6 +41,11 @@ pub fn action(blocker: &str, delivery: bool) -> Option<Action> {
             "review_project_revision",
             "Check the current project binding against the original source and delivery evidence. Reconcile existing work first. A fresh start requires an explicit decision under the new binding. Never reuse old approval.",
         ),
+        aq_machine_control::fresh::HANDOFF_HOLD => (
+            "project_supervisor",
+            "start_handoff_fresh",
+            "The handed-off attempt ended without saved work that can become its successor's base, so AQ does not start the successor. Read task.work for the predecessor and the handoff reason. If the work should continue, use task.retry with fresh=true (an explicit decision): the next attempt starts from the project's current source and the lost work is not recovered. Never restart from the original base without that decision.",
+        ),
         "source_unavailable" => (
             "project_supervisor",
             "inspect_unavailable_source",

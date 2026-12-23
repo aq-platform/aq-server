@@ -1314,7 +1314,9 @@ pub async fn held_pr_evidence(db: &mut PgConnection, result: Uuid) -> Result<Opt
             " AQ verified that this held result qualifies for repair through task.retry.",
         );
         if status == "conflict" {
-            evidence.push_str(" A replacement can integrate current main if the retained task ref and repository binding still match.");
+            evidence.push_str(" task.retry releases a replacement from the retained task branch head to integrate current main if the retained task ref and repository binding still match; it does not rerun delivery.");
+        } else {
+            evidence.push_str(" task.retry reruns delivery without starting a worker, unless an owner supplies a reason to override an exhausted lineage retry budget and authorize replacement.");
         }
     }
     Ok(Some(evidence))
@@ -1580,6 +1582,8 @@ fn result_event_id(
 
 /// The last emitted event has a stable key even before its payload fans out.
 /// A missing row or a legacy acknowledgement uses the work.read history.
+/// A held event (`unknown`) is outstanding: a retry delivers it, so a
+/// second event for the same result would become a second run.
 async fn event_outstanding(
     db: &mut PgConnection,
     namespace: (Uuid, i64),
@@ -1587,11 +1591,10 @@ async fn event_outstanding(
 ) -> Result<Option<(bool, bool)>> {
     let status = sqlx::query_as::<_, (Option<bool>, bool)>(
         "SELECT CASE
-           WHEN status='pending' OR (status='engine_accepted' AND NOT fanout_complete) THEN TRUE
+           WHEN status IN ('pending','unknown') OR (status='engine_accepted' AND NOT fanout_complete) THEN TRUE
            WHEN status='engine_accepted' AND jsonb_typeof(engine_receipt->'runs')='array' THEN
              EXISTS (SELECT 1 FROM jsonb_array_elements_text(engine_receipt->'runs') AS r(id)
                      WHERE NOT playbook_run_finished($1,$2,r.id))
-           WHEN status='unknown' THEN FALSE
          END, fanout_complete
          FROM playbook_outbox
          WHERE namespace_id=$1 AND generation=$2 AND producer='aq.host.bridge@1' AND event_id=$3",
