@@ -6,6 +6,7 @@ publish.workspace = true
 [features]
 research_loops = []
 [dependencies]
+aq-dashboard-contract = { path = "../aq-dashboard-contract" }
 aq-settings = { path = "../aq-settings" }
 async-trait.workspace = true
 aq-session-protocol = { path = "../../vendor/aq-session-protocol-0.1.0", version = "=0.1.0" }

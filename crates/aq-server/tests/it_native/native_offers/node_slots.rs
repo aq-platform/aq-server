@@ -636,6 +636,7 @@ fn machine_report(
                 slot,
                 code: "local_recovery".into(),
                 since_ms: now - 1_000,
+                identity: None,
             })
             .collect(),
     });
