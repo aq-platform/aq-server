@@ -599,11 +599,7 @@ async fn drain_refused_input(stream: &mut UnixStream) {
     .await;
 }
 
-<<<<<<< HEAD
 pub(crate) fn failure_response(
-=======
-fn failure_response(
->>>>>>> refs/remotes/central/main
     failure: Failure,
     path: &str,
     request_id: uuid::Uuid,
@@ -720,7 +716,6 @@ fn failure_response(
     // reads only that shape. An upstream failure is not a refusal.
     let mut body = serde_json::json!({"code": code, "message": message, "effect": effect});
     body["request_id"] = serde_json::json!(request_id);
-<<<<<<< HEAD
     if let Failure::CommitRouteRefused {
         replacement_route, ..
     } = &failure
@@ -731,8 +726,6 @@ fn failure_response(
             body["replacement_route"] = serde_json::json!(route);
         }
     }
-=======
->>>>>>> refs/remotes/central/main
     #[cfg(feature = "environment-try")]
     if path == crate::COMMIT_PATH {
         body["cause_code"] = serde_json::json!(code);

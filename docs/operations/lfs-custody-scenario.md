@@ -46,7 +46,10 @@ mutated to force collection. Secondary backup restores assert the repository,
 binding generation, exact Git revision and object identity together.
 
 The cold native worker materializes its head with worker one stopped and the
-disposable upstream offline. A separate restore client clones history under
+disposable upstream offline. The driver waits for the predecessor's stopped
+attempt to have quiescent effects and retained source before stopping worker
+one's service. This gives the worker time to finish its slot and report that
+state to the server. A separate restore client clones history under
 worker two's current grant using the runtime's Git and compares raw pointer
 blobs including their final newline. It uses the import receipt's Git retention
 handle to request each exact historical revision from the trusted disposable
@@ -116,11 +119,11 @@ Do not describe its peer tests as native worker runs.
 
 | L9 criterion | Tests and assertions | Evidence status |
 | --- | --- | --- |
-| 1. Unpublished intermediate bytes, authority and retained custody | New image case asserts the real missing-object list includes revision 2, accepted coverage has two objects, one receipt per import, exact raw pointers, unchanged upstream. Reuse `native_initial_grant::published::actual_git::lfs_assets::checkpoint::lfs_checkpoint_range_is_staged_verified_pushed_and_restored_offline` for corrupt/short/out-of-range uploads, generation and bundle authority refusals. | New image case pending protected CI; existing real-peer command is registered, not run in the coding sandbox. |
-| 2. Process loss, replay, cold restoration | Three boundary matrix entries SIGKILL/restart the real server; assert SQL absence/durability, original import identity and one accepted ref transition. Baseline and fault entries check a cold native head plus a separate authorized historical restore client. | Full service runs pending protected CI. The local real proxy process and Unix channel fixtures pass; neither is a worker qualification. |
+| 1. Unpublished intermediate bytes, authority and retained custody | The image case asserts the real missing-object list includes revision 2, accepted coverage has two objects, one receipt per import, exact raw pointers, unchanged upstream. Reuse `native_initial_grant::published::actual_git::lfs_assets::checkpoint::lfs_checkpoint_range_is_staged_verified_pushed_and_restored_offline` for corrupt/short/out-of-range uploads, generation and bundle authority refusals. | Hosted run 51206079072 passed the range assertions before timing out on cold startup. The local real-peer selector passed. |
+| 2. Process loss, replay, cold restoration | Three boundary matrix entries SIGKILL/restart the real server and assert SQL absence/durability, original import identity and one accepted ref transition. Baseline and fault entries check a cold native head plus a separate authorized historical restore client. | Hosted run 51206079072 passed the three replay checks. Cold restoration requires a rerun with the predecessor settlement fix. |
 | 3. Shared consumers, interrupted uploads, secondary read-only asset and final backup | Reuse the real-peer checkpoint test above for interrupted uploads/replay and `native_initial_grant::published::actual_git::lfs_assets::lfs_backups_keep_exact_bytes_until_the_final_reference_across_restart` for two independent backup consumers and repeated cleanup. The image case adds `secondary_authority_checked` and `secondary_final_backup_restored`: real secondary workspace sharing, edit refusals, two backup pins, cache loss, repeated release, cleanup and restart. The ordinary native suite also runs `native_offers::git_grant::source_inventories::lfs_recovery::{read_only_secondary_asset_is_never_a_parent_edit,backup_custody_keeps_secondary_bytes_until_the_final_reference_expires}`; those are peer-double results. | Secondary image automation present; full service outcome pending CI. Local driver backup/negative tests are fixture results and do not qualify the service requirement. |
-| 4. Cancellation, terminal reports, read-only sources, ordinary checkpoints | Reuse ordinary protected native tests: `lfs_checkpoints::{first_lfs_addition_on_a_plain_branch_and_ordinary_results,cancelled_attempts_cannot_checkpoint_or_acknowledge,read_only_sources_never_name_a_checkpoint_range}` and `lfs_recovery::terminal_results_follow_cancellation_ordinary_and_read_only_paths`, under `native_offers::git_grant::source_inventories`. X7's plain image selector remains unchanged. | Reuse recorded. The focused PostgreSQL 17 run passed 14 tests, including all four named cancellation/terminal/read-only/ordinary cases. These route/peer fixtures do not qualify the native image run. |
-| 5. Required CI, exact identities, reproducible sanitized evidence | New `lfs-custody` matrix, `tests` aggregate, `ci-scope.py`, and `scripts/test-lfs-custody.py` selection/negative/cleanup checks. | CI integration present; hosted and merged-candidate outcomes pending. This is not evidence that all five criteria are met. |
+| 4. Cancellation, terminal reports, read-only sources, ordinary checkpoints | Reuse ordinary protected native tests: `lfs_checkpoints::{first_lfs_addition_on_a_plain_branch_and_ordinary_results,cancelled_attempts_cannot_checkpoint_or_acknowledge,read_only_sources_never_name_a_checkpoint_range}` and `lfs_recovery::terminal_results_follow_cancellation_ordinary_and_read_only_paths`, under `native_offers::git_grant::source_inventories`. X7's plain image selector remains unchanged. | The full source-inventory module passed 37 tests on PostgreSQL 17.12, including the four named cases. |
+| 5. Required CI, exact identities, reproducible sanitized evidence | `lfs-custody` matrix, `tests` aggregate, `ci-scope.py`, and `scripts/test-lfs-custody.py` selection/negative/cleanup checks. | Run 51206079072 recorded all four runtime identities and successful teardown. Hosted verification of the repaired scenario and merged candidate is pending. |
 
 No publication, PR or rollout coverage is included here. L11 can reuse the
 scenario and event format without counting the above gaps as passes.
@@ -576,3 +579,91 @@ Clippy, `cargo fmt --all --check`, `python3 scripts/check-test-targets.py`
 and `python3 scripts/migration_catalog.py` passed. The migration catalog has
 344 entries. AQ's final authorized main fetch still returned
 `96205a9ac324cbc52d30836c4798808e8998b834`, an ancestor of the prepared tree.
+
+## Hosted run 51206079072 and the cold-worker repair (2026-12-23)
+
+The PR matrix tested merge revision `aaa72174f5707e0d1966b4716fc29c335cdc3488`
+from head `7c2b2af5806775176af6292b50781f95afca67ef`. All four cases negotiated
+the two objects, verified the reverted intermediate pointer and accepted one
+task-ref transition. Each SIGKILL case replayed the same import operation to
+one durable custody receipt. The Git peer's candidate acceptance preceded the
+SQL receipt in the `git-accepted` case. The HTTP ref update occurred after
+custody was recorded. All cases timed out before worker two's first grant.
+Teardown finished with zero remaining fixture processes in all four jobs.
+[Hosted matrix](https://github.com/aq-platform/aq-server/actions/runs/51206079072).
+
+| Boundary passed to `scripts/lfs-custody-smoke.py --require-all --crash-point` | Artifact ID | SQL custody receipts at process loss | SQL custody receipts after replay |
+| --- | --- | --- | --- |
+| `none` | `17612892642` | No interruption | 1 |
+| `pre-acceptance` | `17614020886` | 0 | 1 |
+| `git-accepted` | `17611409782` | 0 | 1 |
+| `receipt-recorded` | `17612689120` | 1 | 1 |
+
+Each artifact records its exact image IDs, source hashes, commands and program
+digests. Across the four jobs, worker `0.5.1+4202926a713e2e1fc6b579e317b33a08ea593485`
+had executable SHA-256 `7a9fffd8a2cb9bdc42d288d08c7cffe1d41118480c4b041349711a25fde63f79`.
+The `aq-git` 0.2.0 executable was
+`4940df401044675c922f58d16db4ea933a87d18270da5d727caf51715cf18f92`, Git 2.56.0 was
+`7c0d4454dd24953ae608b461312b0db1c021644df3c074262b147d7ab0327241`, and Git LFS
+3.8.1 was `8bf08ae98ff83773430ce8f45b9156dcf7699ee1de65ae4a388e746e9dd7597c`.
+
+| Boundary | Server and Git service image SHA-256 | Checkpoint runtime image SHA-256 | Sandbox template image SHA-256 |
+| --- | --- | --- | --- |
+| `none` | `6c55326d1a7105db822d34ccbdc387cb4628aed84bfe50cb01f9ef91cd69453f` | `4020b512a6017107aa918f322a7c0adac00d988192828ec1a3b4671cd32bd21d` | `5c3d811c6886f4e8393478d70c36cef5588456cf129580f27f9a093af4cb4816` |
+| `pre-acceptance` | `a8e7ebb93a4a9da8549a8b268c78a9cd60226881974fa4500b4d9558a3725812` | `1a22fd936de983fd3ed918f3d0f11d317ca00fb073e7d314cfe3f8a8c7c6cb87` | `e0026049c1b7b351b057a5ec634ab128a6cd07396cbab464a993b0633ed51aba` |
+| `git-accepted` | `43cca65438ddcb351b6d379e87c9ec2320f36a5659a85dad9678d5a19c5b4cd8` | `953176430fd4d20b511eb3fd08d2669e2fd0d7f678442fd08dac205c5649e841` | `d8e0f50ef1baef553eed81cb65ff59ae9bedae17e656ece7c56b0edace541733` |
+| `receipt-recorded` | `e75fcdb068213178a6e4a753076502359acdb04b6e208bd9e6a3a8e75238038d` | `6550a00c17e988e8be63e2035016f027412ec63d9643995ef56fa1136b42aeb0` | `7f56ac878057749d1a196369bafdb0b60c5ae88be84f1ae29a5f9ced0b003792` |
+
+All four server logs repeatedly report `slot_still_held` for the predecessor.
+The prior driver stopped worker one immediately after reading the handoff and
+pushed result from SQL. The pinned worker clears `finishing_attempt` after its
+local slot finishes and sends its next machine report. The stopped-attempt
+sweep needs a fresh report before the normal settlement can unblock a
+replacement. Its 30-minute overdue fallback exceeds the scenario's launch
+deadline. The driver now waits for the settlement and records its effects,
+retention and slot evidence. Cold startup timeouts also include inventory and
+admission diagnostics for the selected worker.
+
+`python3 scripts/test-lfs-custody.py --download-lfs` independently passed 28
+tests, including `test_handoff_keeps_predecessor_online_until_stopped_settlement`.
+The resolved AQ merge includes main `9170deea2d40001e827030b104e6429af4a9b61d`
+and retains worker `4202926a`, which already includes main's merge-checkpoint pin
+`377bdb59`. A new hosted matrix must verify cold native restoration and the
+secondary backup, followed by the same checks on the merged candidate.
+
+On the resolved tree, `cargo test --locked -p aq-server --test it_native
+native_offers::git_grant::source_inventories:: -- --nocapture` passed 37 tests
+with 0 failed, 0 ignored and 528 filtered out on PostgreSQL 17.12. The same test
+binary, selected with `native_offers::node_slots::stopped_settlement:: --nocapture`,
+passed 4 tests with 0 failed, 0 ignored and 561 filtered out. In particular,
+`a_freed_slot_settles_the_stopped_attempt_within_one_pass_and_retry_replaces_it`
+verifies the exact settlement gate the driver now waits for.
+
+`python3 scripts/test-worker-merge-checkpoint.py` passed all 196 tests on the
+resolved worker pin. It ran 40 agent-channel tests with `environment-try`,
+26 without it, and 130 node-Git tests with `environment-try`. The official
+worker and Git candidate checks and the generated Docker stages check passed.
+
+The first concurrent real-peer run hit assignment expiry. A serial rerun
+passed the checkpoint and backup cases, and the read case returned 403 on
+its final healthy read after testing missing and damaged objects. The peer
+fixture now keeps the controlled AQ clock established by preparation. The
+disposable Git peer still uses wall time. The three real-peer selectors named
+above then passed with 0 failed, 0 ignored and 562 filtered out in 21.11 s on
+PostgreSQL 17.12. Rebuilding aq-git from the verified archive reproduced the
+local executable digest listed above.
+
+```sh
+cargo test --locked -p aq-server --test it_native \
+  native_initial_grant::published::actual_git::lfs_assets:: \
+  -- --ignored --nocapture --test-threads=1
+```
+
+`cargo fmt --all --check`, `cargo clippy --locked -p aq-server --test it_native
+-- -D warnings`, `python3 scripts/check-test-targets.py` and `python3
+scripts/migration_catalog.py` passed. The catalog contains 344 migrations.
+
+Public `main` advanced to `fa80e1ec94a738a7d250a31a631fc57e478788d3` with a
+change to `docs/investigations/supervisor-latency.md`. The AQ fetch socket
+was unavailable, so the delivered worktree uses AQ's resolved `9170deea2`
+merge. AQ still needs to integrate the newer revision and run the hosted matrix.

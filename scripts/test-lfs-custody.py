@@ -94,7 +94,8 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(asset.verify_blobs(lambda rev, _: blobs[rev], revisions),
                          [asset.facts(first), asset.facts(second)])
         for label in blobs:
-            for wrong in (blobs[label].rstrip(), first, b"", asset.pointer(b"corrupt")):
+            for wrong in (blobs[label].rstrip(), blobs[label].replace(b"\n", b"\r\n"),
+                          first, b"", asset.pointer(b"corrupt")):
                 with self.subTest(label=label, wrong_size=len(wrong)):
                     changed = {**blobs, label: wrong}
                     with self.assertRaisesRegex(RuntimeError, label):
@@ -406,6 +407,37 @@ class DriverTests(unittest.TestCase):
         backend.quiesce({"name": "worker-two"})
         self.assertEqual(events, ["worker.stop", "sandbox stopped", "service stopped"])
 
+    def test_handoff_keeps_predecessor_online_until_stopped_settlement(self):
+        backend = driver.ImageBackend(env={}, crash_point="git-accepted")
+        worker = {"name": "worker-one"}
+        attempt = {"attempt_id": "predecessor"}
+        events = []
+        handoff = {"reason": "owner_stop", "checkpoint_oid": "d" * 40}
+        unsettled = {"effects": "unknown", "retention": "retained", "trigger": None}
+        settled = {"effects": "quiescent", "retention": "retained", "trigger": "slot_freed"}
+        backend.machine_action = lambda *_: events.append("owner stop")
+        backend.interrupt_server = lambda _: events.append("interrupted and restarted")
+        backend.stop = lambda _: events.append("service stopped")
+        backend.rows = lambda _, attempt_id, label: {
+            "lfs-handoff": [handoff], "lfs-handoff-settlement": [unsettled],
+        }[label]
+
+        def wait(description, check, _seconds):
+            events.append(description)
+            if description == "the pushed result and owner-stop handoff":
+                return check()
+            with self.assertRaisesRegex(hs.ScenarioError, "predecessor settlement so far"):
+                check()
+            self.assertNotIn("service stopped", events)
+            unsettled.update(settled)
+            return check()
+
+        backend.wait = wait
+        result = backend.graceful_stop(worker, attempt)
+        self.assertEqual(events, ["owner stop", "interrupted and restarted", "the pushed result and owner-stop handoff",
+                                  "the predecessor's stopped-attempt settlement", "service stopped"])
+        self.assertEqual(result["settlement"], settled)
+
     def test_disposable_delivery_configuration_survives_prepare_replay(self):
         import tomllib
         with tempfile.TemporaryDirectory() as directory:
@@ -571,7 +603,8 @@ class DriverTests(unittest.TestCase):
                 self.actions.append("armed")
 
             def graceful_stop(self, *_):
-                return {"reason": "owner_stop", "checkpoint_oid": "d" * 40}
+                return {"reason": "owner_stop", "checkpoint_oid": "d" * 40,
+                        "settlement": {"effects": "quiescent", "retention": "retained", "trigger": "slot_freed"}}
 
             def imports(self, _):
                 if fault == "missing_exchange":

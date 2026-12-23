@@ -497,8 +497,11 @@ class ImageBackend(stack.ImageBackend):
                              "JOIN profiled_phase_execution_grants p USING(attempt_id) "
                              "WHERE a.task_id=:'p0' AND a.node_id=:'p1' ORDER BY a.attempt_id",
                              task, worker["node_id"], label="lfs-running")
-            return rows[-1] if rows else None
-        return self.wait("the grant-backed native attempt", running, stack.RUNNING_S)
+            if rows:
+                return rows[-1]
+            raise hs.ScenarioError(f"inventory: {json.dumps(self.inventory(worker))}; "
+                                   f"admission: {json.dumps(self.admission(task))[:1500]}")
+        return self.wait(f"the grant-backed native attempt on {worker['name']}", running, stack.RUNNING_S)
 
     def graceful_stop(self, worker, attempt):
         # X7's managed query requires a source_transfers row. A delivery grant
@@ -516,6 +519,22 @@ class ImageBackend(stack.ImageBackend):
                              attempt["attempt_id"], label="lfs-handoff")
             return rows[0] if rows else None
         found = self.wait("the pushed result and owner-stop handoff", recorded, stack.HANDOFF_S)
+
+        def settled():
+            rows = self.rows("SELECT json_build_object('effects', h.state #>> '{effects,kind}', "
+                             "'retention', h.state #>> '{retention,kind}', 'trigger', s.trigger, "
+                             "'slot', s.evidence -> 'slot') FROM profiled_authority_hot h "
+                             "LEFT JOIN stopped_attempt_settlements s USING(attempt_id) "
+                             "WHERE h.attempt_id=:'p0'", attempt["attempt_id"], label="lfs-handoff-settlement")
+            state = rows[0] if rows else {}
+            if state.get("effects") == "quiescent" and state.get("retention") == "retained":
+                return state
+            raise hs.ScenarioError(f"predecessor settlement so far: {json.dumps(state)}")
+
+        # A result row can commit before the worker finishes the slot, clears
+        # finishing_attempt, and posts its next machine report. Keep the
+        # service online so the server can settle the stopped attempt.
+        found["settlement"] = self.wait("the predecessor's stopped-attempt settlement", settled, stack.HANDOFF_S)
         self.stop(worker)
         return found
 
@@ -617,8 +636,9 @@ with socket.socket(socket.AF_UNIX) as peer:
                  env=env, label="lfs-cold-history")
 
         def raw(revision, path):
-            return self.run([str(executable), "-C", str(root), "cat-file", "blob", f"{revision}:{path}"],
-                            label="lfs-cold-pointer-" + revision).encode()
+            # The command logger decodes text and normalizes line endings.
+            return subprocess.check_output(
+                [str(executable), "-C", str(root), "cat-file", "blob", f"{revision}:{path}"], timeout=60)
         asset.verify_blobs(raw, revisions)
         restored = []
         for label, data in zip(("revision-1", "revision-2"), asset.versions(), strict=True):
@@ -661,6 +681,7 @@ def unpublished_checkpoint(ctx):
     b.arm()
     handoff = b.graceful_stop(first, attempt)
     ctx.equal(handoff.get("reason"), smoke.HANDOFF_REASON, "graceful predecessor handoff")
+    ctx.event("predecessor_settled_before_service_stop", attempt=attempt["attempt_id"], **handoff["settlement"])
     rows = b.imports(attempt)
     ctx.check(bool(rows), "worker used the workspaces LFS exchange")
     for row in rows:
