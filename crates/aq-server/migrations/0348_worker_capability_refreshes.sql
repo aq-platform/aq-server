@@ -26,4 +26,4 @@ CREATE TABLE worker_capability_refreshes (
 );
 CREATE INDEX worker_capability_refreshes_node ON worker_capability_refreshes(node_id, requested_at_ms);
 
-UPDATE meta SET value='347' WHERE key='state_format_version';
+UPDATE meta SET value='348' WHERE key='state_format_version';
