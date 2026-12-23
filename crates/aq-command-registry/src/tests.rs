@@ -1097,6 +1097,7 @@ fn publication_recovery_exposes_only_scoped_owner_routes_and_keeps_the_original_
         "result.publication.show",
         "result.publication.reconcile",
         "result.publication.redispatch",
+        "result.publication.re_lease",
         "result.pull_request.open",
         "result.integration.check",
         "result.delivery.ancestry",
@@ -1195,6 +1196,7 @@ fn published_delivery_recovery_commands_match_the_scoped_registry() {
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let regenerate = std::env::var_os("AQ_REGENERATE_COMMANDS").is_some();
     for name in [
+        "result.publication.re_lease",
         "result.pull_request.open",
         "result.delivery.merged",
         "result.delivery.overlap.show",
