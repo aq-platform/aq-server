@@ -99,6 +99,32 @@ Otherwise the task is held with `verification_result_unavailable`, whose
 
 The hold stays until an offer of the task is published.
 
+### Pull request heads
+
+A task that works on an open pull request (a rebase or repair of its branch)
+names it with `git-pr:<number>`, the plain decimal pull request number. The
+offer pins the pull request's head as `requested/pull/<number>` in
+`/aq/git-source`. Use `git rev-parse requested/pull/<number>` to read it or
+`git checkout requested/pull/<number>` in a verifier clone to check it out.
+The pull request must be one AQ recorded for a task of the project's Home
+repository. Its head is that task's branch (`aq/<task id>`). Central aq-git
+syncs the branch from the forge and retains it at offer time, and the worker
+fetches it by that retention handle. Nothing is pushed or published. For a
+branch AQ did not open a pull request for, use `git-branch:<name>`.
+
+Otherwise the task is held with `pull_request_head_unavailable`, and no
+attempt starts. Its `reason` is one of the following:
+
+- `pull_request_not_recorded`: AQ has no record of the pull request for a
+  task of this project's Home repository.
+- `pull_request_not_open`: the recorded pull request is closed or merged.
+- `head_unavailable`: aq-git refused to retain the pull request's branch,
+  for example because it no longer exists or the Home binding does not
+  allow it.
+- `git_service_unavailable`: AQ could not reach aq-git or its database.
+
+The hold stays until an offer of the task is published.
+
 The offline repository exposes `head`, `base`, the pinned default `main`
 when present, `prepared` after startup integration and the granted
 `requested/...` aliases. Only a Home writer with effective `source.write`

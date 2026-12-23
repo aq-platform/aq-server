@@ -107,6 +107,17 @@ pub enum DeliveryError {
     },
     #[error("retained main observation expired before use")]
     ObservationExpired,
+    /// `result.publication.re_lease` refused: `reason` is one of the stable
+    /// codes of [`retained_publication::re_lease`], and both commits are named.
+    #[error(
+        "{reason}: forge branch head {}, retained result head {result_head}",
+        forge_head.as_deref().unwrap_or("absent")
+    )]
+    LeaseRefused {
+        reason: &'static str,
+        forge_head: Option<String>,
+        result_head: String,
+    },
     #[error("delivery database error")]
     Database(#[from] sqlx::Error),
     #[error("delivery serialization error")]

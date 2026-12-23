@@ -208,22 +208,9 @@ async fn held_conflict_needs_worker(state: &AppState, task: Uuid) -> Result<bool
     else {
         return Ok(false);
     };
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM playbook_host_operations o
-         JOIN delivery_pushed_results p ON p.report_id=$2
-         JOIN profiled_result_heads h ON h.report_id=p.report_id
-         WHERE o.subject_id=$1::uuid::text
-           AND o.request#>>'{result_ready,result_id}'=p.report_id::text
-           AND o.request#>>'{result_ready,attempt_id}'=h.attempt_id::text
-           AND COALESCE(o.request->>'result_head',o.request->>'expected_head_sha')=p.head
-           AND o.command_name IN ('pull_request.await_checks','pull_request.merge')
-           AND o.status='conflict')",
-    )
-    .bind(task)
-    .bind(result)
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(crate::error::db)
+    aq_delivery::git_grant::source_conflict(&mut *conn, task, result)
+        .await
+        .map_err(crate::error::db)
 }
 
 /// A disposition ends the lineage. The boolean identifies an expired result
@@ -404,6 +391,34 @@ async fn released_by(
     Ok(outcome)
 }
 
+/// The receipt of a retry whose released predecessor's next attempt waits on admission: its
+/// id is the wait's reason code (for example `swarm_concurrency_limit_reached`). The
+/// scheduler starts that attempt by itself when the wait ends; a further retry adds nothing.
+const ADMISSION_WAIT: &str = "admission_wait";
+
+/// `outcome` with the [`ADMISSION_WAIT`] receipt when the scheduler recorded one for `task`,
+/// which no attempt holds.
+async fn with_admission_wait(
+    conn: &mut sqlx::PgConnection,
+    task: Uuid,
+    now: chrono::DateTime<chrono::Utc>,
+    mut outcome: Outcome,
+) -> Result<Outcome> {
+    let now = now.timestamp_millis();
+    let wait = aq_swarm_settings::admission::task_wait(conn, task, now)
+        .await
+        .map_err(crate::error::db)?;
+    if let Some(code) = wait
+        .as_ref()
+        .and_then(|w| w.view()["code"].as_str().map(str::to_owned))
+    {
+        outcome
+            .receipt_refs
+            .push(existing::entity(ADMISSION_WAIT, code, None));
+    }
+    Ok(outcome)
+}
+
 /// Confirm an observation of an existing release in the same transaction as
 /// its intent marker. A released intent whose operation is still unresolved
 /// can then recover the original creator's receipt after a lost confirmation.
@@ -425,6 +440,7 @@ pub(crate) async fn record_retry_release(
         .map_err(crate::error::db)?;
     if let Some(original) = existing.filter(|_| newly_marked) {
         let outcome = released_by(tx, operation, predecessor, false).await?;
+        let outcome = with_admission_wait(tx, task, now, outcome).await?;
         finish_retry(tx, &original, outcome, now).await?;
         return Ok(false);
     }
@@ -961,7 +977,8 @@ async fn execute(
         .await?;
         let created = replacement::release_counted(state, task, r, None, owner_operation).await?;
         let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
-        released_by(&mut conn, p.operation_id, r.predecessor, created).await
+        let outcome = released_by(&mut conn, p.operation_id, r.predecessor, created).await?;
+        with_admission_wait(&mut conn, task, (state.clock)(), outcome).await
     };
     run.await.unwrap_or_else(|error| {
         if let AppError::Conflict(reason) = &error

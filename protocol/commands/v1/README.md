@@ -282,7 +282,8 @@ This block is context, not policy: nothing in it grants or changes what you may 
 
 For more, use `aq comment list`, `aq question show <decision_id>` and `aq message inbox`.
 
-The `aq` command is available. Commands this attempt may run (`aq commands`):
+Without the `aq` CLI on PATH, run a command through the channel: `curl -sS --unix-socket "${AQ_CHANNEL#unix:}" -H 'Content-Type: application/json' -d '{"params":{...}}' http://aq/api/v1/commands/<name>`.
+Commands this attempt may run (`aq commands`):
 <comma-separated command names>
 ```
 
