@@ -1,10 +1,10 @@
 {
   "candidate_format": 1,
   "source_repository": "aq-worker",
-  "source_revision": "4202926a713e2e1fc6b579e317b33a08ea593485",
+  "source_revision": "a14e90613a43fd0da76ed7a18aea721ff64c935c",
   "version": "0.5.1",
   "archive": "aq-worker-source.tar.gz",
-  "archive_sha256": "96f0df41f7df3465c7d538be07374e4e06d381d252dd47daf2c4c615108b2171",
+  "archive_sha256": "c56b9f55f4805750fab28b291dd8a74785d86677249440bdf7fb859cfe0322d0",
   "lockfile_sha256": "35226d489ce643db0e69c33492f69c78db6528952f0cdf34aaad70b37d4f3a8d",
   "foundation_protocol": 1,
   "execution_protocol": 2,
@@ -16,7 +16,7 @@
   "archiver": "git version 2.56.0",
   "archive_command": "git archive --format=tar.gz <source_revision>",
   "protected_checks": [
-    "https://github.com/aq-platform/aq-worker/actions/runs/51090978904",
-    "https://github.com/aq-platform/aq-worker/actions/runs/51090978867"
+    "https://github.com/aq-platform/aq-worker/actions/runs/51277164398",
+    "https://github.com/aq-platform/aq-worker/actions/runs/51277164478"
   ]
 }
