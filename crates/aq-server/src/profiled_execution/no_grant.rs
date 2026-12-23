@@ -173,10 +173,16 @@ pub async fn decline(
     }
     let admission_race = request.reason.as_deref() == Some(ADMISSION_RACE_REASON)
         || legacy_admission_race(stage, error);
-    let detail = match &request.reason {
+    let mut detail = match &request.reason {
         Some(reason) => format!("{reason}: {stage}: {error}"),
         None => format!("{stage}: {error}"),
     };
+    // The optional reason must still fit the existing closure-detail byte bound.
+    let mut end = detail.len().min(1100);
+    while !detail.is_char_boundary(end) {
+        end -= 1;
+    }
+    detail.truncate(end);
     let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
     for sql in [
         "SET LOCAL lock_timeout='2s'",
