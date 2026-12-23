@@ -606,15 +606,7 @@ jobs:
   # run (and fail) when a shard fails or is skipped, instead of being skipped.
   tests:
     name: tests
-<<<<<<< HEAD
-<<<<<<< HEAD
-    needs: [postgres-only, tests-build, tests-shard-1, tests-shard-2, tests-shard-3, tests-shard-4, tests-shard-5, tests-shard-6, tests-extra, tests-release-features, tests-scoped-playbooks, tests-doc, smoke, execution-smoke, recovery-smoke, update-lifecycle, checkpoint-runtime, checkpoint-handoff, lfs-custody, musl, git-qualification, git-rollout]
-=======
-    needs: [postgres-only, tests-build, tests-shard-1, tests-shard-2, tests-shard-3, tests-shard-4, tests-shard-5, tests-shard-6, tests-extra, tests-release-features, tests-scoped-playbooks, tests-doc, smoke, execution-smoke, recovery-smoke, update-lifecycle, checkpoint-runtime, checkpoint-handoff, musl, git-qualification, git-rollout, worker-image]
->>>>>>> refs/remotes/central/main
-=======
     needs: [postgres-only, tests-build, tests-shard-1, tests-shard-2, tests-shard-3, tests-shard-4, tests-shard-5, tests-shard-6, tests-extra, tests-release-features, tests-scoped-playbooks, tests-doc, smoke, execution-smoke, recovery-smoke, update-lifecycle, checkpoint-runtime, checkpoint-handoff, lfs-custody, musl, git-qualification, git-rollout, worker-image]
->>>>>>> refs/remotes/central/main
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -637,19 +629,9 @@ jobs:
           if os.environ["EVENT"] in {"pull_request", "merge_group"} or scope != "docs":
               expected.add("tests-release-features")
           if scope != "docs":
-<<<<<<< HEAD
-<<<<<<< HEAD
-              expected.update(["git-qualification", "git-rollout"])
-          if scope == "full" or jobs["postgres-only"]["outputs"].get("images") == "true":
-              expected.add("lfs-custody")
-=======
-              expected.update(["git-qualification", "git-rollout", "worker-image"])
->>>>>>> refs/remotes/central/main
-=======
               expected.update(["git-qualification", "git-rollout", "worker-image"])
           if scope == "full" or jobs["postgres-only"]["outputs"].get("images") == "true":
               expected.add("lfs-custody")
->>>>>>> refs/remotes/central/main
           if os.environ["EVENT"] != "pull_request":
               if scope != "docs":
                   expected.update(["tests-build", "tests-extra", "tests-scoped-playbooks"])
