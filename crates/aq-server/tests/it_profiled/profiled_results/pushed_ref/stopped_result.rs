@@ -68,7 +68,7 @@ async fn a_stopped_result_with_a_moved_task_branch_is_settled_without_a_worker_r
     // While the slot may still be held, the worker may still push.
     assert_eq!(
         stopped_settlement::settle(&f.state, attempt).await.unwrap(),
-        Settlement::Partial
+        Settlement::NotDue("slot_still_held")
     );
     let head = "5".repeat(40);
     *served.at.lock().unwrap() = Some(head.clone());
@@ -396,13 +396,23 @@ async fn cancelling_a_central_source_read_keeps_effects_reconciled_and_retries()
     std::fs::remove_file(socket).unwrap();
     let listener = tokio::net::UnixListener::bind(socket).unwrap();
     let state = f.state.clone();
-    let pending = tokio::spawn(async move { stopped_settlement::settle(&state, attempt).await });
-    let (blocked, _) = listener.accept().await.unwrap();
+    let mut pending =
+        tokio::spawn(async move { stopped_settlement::settle(&state, attempt).await });
+    let (blocked, _) = tokio::select! {
+        accepted = listener.accept() => accepted.unwrap(),
+        outcome = &mut pending => panic!("expected central source inspection, got {outcome:?}"),
+    };
     let during = show(&f, attempt).await;
     assert_eq!(during["effects"]["kind"], "quiescent", "{during}");
     assert_eq!(during["retention"]["kind"], "pending", "{during}");
-    assert_eq!(during["stopped_settlement"]["source_disposition"], "task_branch_read_pending");
-    assert_eq!(during["stopped_settlement"]["evidence"]["source"]["blocker"], "stopped_source_inspection_pending");
+    assert_eq!(
+        during["stopped_settlement"]["source_disposition"],
+        "task_branch_read_pending"
+    );
+    assert_eq!(
+        during["stopped_settlement"]["evidence"]["source"]["blocker"],
+        "stopped_source_inspection_pending"
+    );
     pending.abort();
     assert!(pending.await.unwrap_err().is_cancelled());
     drop(blocked);
@@ -417,14 +427,24 @@ async fn cancelling_a_central_source_read_keeps_effects_reconciled_and_retries()
         assert_eq!(request["operation"], "ref.show");
         let reply = json!({"protocol_version":1,"request_id":request["request_id"],"ok":true,
             "result":{"ref":request["params"]["ref"],"oid":{"algorithm":"sha1","hex":"7".repeat(40)}}});
-        reader.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+        reader
+            .get_mut()
+            .write_all(format!("{reply}\n").as_bytes())
+            .await
+            .unwrap();
     };
     let mut sweep = stopped_settlement::Sweep::default();
     let (progress, ()) = tokio::join!(sweep.tick(&f.state), answer);
     let progress = progress.unwrap();
-    assert_eq!((progress.inspected, progress.closed, progress.refused), (1, 1, 0));
+    assert_eq!(
+        (progress.inspected, progress.closed, progress.refused),
+        (1, 1, 0)
+    );
     let settled = show(&f, attempt).await;
     assert_eq!(settled["effects"]["kind"], "quiescent", "{settled}");
     assert_eq!(settled["retention"]["kind"], "retained", "{settled}");
-    assert_eq!(settled["stopped_settlement"]["evidence"]["effects"]["graph_operations"], 0);
+    assert_eq!(
+        settled["stopped_settlement"]["evidence"]["effects"]["graph_operations"],
+        0
+    );
 }

@@ -14,14 +14,17 @@ In the pinned worker source (`vendor/worker-candidate.json`),
 `native/runner/codex/running.rs::report_stopped` marks the slot finishing before
 sending Stopped. The slot stays held until source retention and terminal
 confirmation finish. Retention failure returns before `complete_report` posts
-the best-effort final-message comment. A retained-identity terminal confirmation
-requires the server's hot retention already to be retained. The server's stopped
-settler previously waited for slot freedom, a 30-minute report grace period, or
-execution deadline expiry before inspecting custody or reconciling effects.
-Thus a failed retention/confirmation path could keep both sides waiting even on
-a live worker with an unchanged boot. A worker restart is not required.
+the best-effort final-message comment. The pinned worker confirms the admitted
+`SourceExport` identity, which does not require hot retention to be settled;
+there is no circular hot-retention dependency in that worker path. The server's
+stopped settler nevertheless previously waited for slot freedom, a 30-minute
+report grace period, or execution deadline expiry before inspecting custody or reconciling effects.
+Thus a failed retention/confirmation path delayed all server reconciliation and
+left no explanation until one of those boundaries, even on a live worker with an
+unchanged boot. A worker restart is not required.
 
-There was a second progress hazard: the settler rolled back its first transaction
+Code inspection also identified a separate progress hazard (not established as
+the production cause for these five): the settler rolled back its first transaction
 before reading aq-git and only reconciled effects in the second transaction.
 The sweep allows 8 seconds per attempt, while an aq-git read can take longer.
 Cancellation during that read discarded all progress, leaving no settlement row.
@@ -32,16 +35,37 @@ The worker monitor can stop without a final claim on natural process exit,
 execution expiry, cancellation, or a monitoring error. A live heartbeat proves
 none of those absent. A terminal upload `503 database_busy` is telemetry refusal,
 not execution-stop authority: it cannot by itself establish why a harness ended.
-The task's observations establish lost commands for the first three attempts;
-worker stop-cause/permit and retention logs are still needed to attribute the
-last two exact process stops. No live-worker logs are available in this sandbox;
-they have been requested from the supervisor. The archive is code-path evidence,
-not verification of the binaries deployed as worker build 32d0684c.
+The task's observations establish lost commands for the first three attempts.
+For the two same-boot attempts, the supervisor supplied exact retained result
+revisions and final-comment IDs. Independent reads through `result.review.show`
+and `comment.list` confirmed both results report `process_outcome: success`,
+CLI exit 0 and the agent's criterion text:
+
+| Attempt | Final message posted | Result recorded | Evidence |
+| --- | --- | --- | --- |
+| f743d96e | 09:29:06.906Z | 09:30:06.434Z | result ba4cf548-3187-4ec9-a573-7857d3851791; comment cbca180e-b9a1-5eff-bc52-70894e6fcd60 |
+| 10d8fee0 | 09:28:21.069Z | 09:33:35.439Z | result ca2992d9-f256-47fd-9600-bb96e932f720; comment cd87c847-73aa-5203-b022-b33c50673c14 |
+
+The exact result revisions read were
+`2b8724c0720d5fea8441181c4ef1058cef3c82bc00e265bb38a600f27cb64962` and
+`127ac689c7dfb29c1c584cd35f44412639265dc69e1668a16ba7644bb436163f`.
+Their final messages preceded the native stops by approximately 7–9 seconds.
+They did **not** end without final messages: the earlier signal was an interim
+stop-before-report snapshot, especially for 10d8fee0's five-minute report delay.
+No evidence links its earlier telemetry refusal to an abnormal process stop.
+
+The supervisor confirmed worker/harness logs and worker host shells are
+unavailable; the server stop receipt itself has no separate process-cause field.
+The successful retained results and independently verified comments resolve the
+missing-final-message question without inferring a cause from a heartbeat.
+The archive is code-path evidence, not verification of the binaries deployed as
+worker build 32d0684c.
 
 ## Change
 
-A verified stop now triggers the independent sweep immediately. It commits ledger
-reconciliation and a typed source-inspection explanation before remote Git I/O.
+A verified stop without a result now triggers the independent sweep immediately.
+Reported results keep the existing worker-finishing grace. The sweep commits
+ledger reconciliation and a typed source-inspection explanation before remote Git I/O.
 A remote timeout therefore cannot erase effects progress. Checkpoints, pushed
 result heads and central task branches can establish custody while a slot remains
 held. Missing source before the existing grace/deadline/freed-slot boundary does
@@ -62,6 +86,16 @@ Affected attempt/task prefixes:
 | f743d96e | 7fd372a2 |
 | 10d8fee0 | 72b8d979 |
 
+Supervisor evidence added to the task thread at 09:44Z and 09:46Z reports that
+all five have now settled on the existing server. The first three used the
+30-minute `report_overdue` fallback (ec65e753 at 1798019110001); f743d96e and
+10d8fee0 used `slot_freed` after finishing source retention. This is supplied
+production evidence, not an independent live query from this sandbox. The delay
+for the first three matches `REPORT_OVERDUE_MS = 1_800_000`; the empty evaluation
+lists are expected for this independent sweep. The same-boot cases were observed
+during the worker's normal stop-before-retention/report sequence, not proof of a
+permanently stuck settler or of a database-busy-caused physical stop.
+
 The sweep is automatic and restart-safe; no manual SQL or result submission is
 required. After deployment, inspect each full attempt ID with `attempt.show`.
 If central source is already pushed, the sweep records effects `quiescent` and
@@ -73,8 +107,11 @@ aq-worker --config /path/to/worker.toml reconcile-native \
   --native-config /path/to/native.json --attempt-id FULL_ATTEMPT_UUID
 ```
 
-Resolve the command's specific retention quota or service refusal, then replay
-that same command for the same attempt. This recovers its retained work and
+The command requires exclusive ownership of the worker's native state directory;
+use the worker's normal maintenance/drain procedure before recovery rather than
+running it against a live state-directory owner. Do not interrupt other running
+attempts for this investigation. Resolve the command's specific retention quota
+or service refusal, then replay that same command for the same attempt. This recovers its retained work and
 replays pending acknowledgements; it does not start replacement work. Use full
 UUIDs resolved from `attempt.show`, not the abbreviated IDs above. Preserve local
 sandboxes and worktrees. Do not use retry, abandon, dispose or sandbox release
@@ -84,14 +121,21 @@ After recovery, the next sweep page reads custody again. Check
 `stopped_settlement.evidence`, `effects`, `retention` and replacement blockers.
 In-flight ledger operations still belong to their dispatch owners; an unknown
 outcome is recorded as unrecoverable, never re-dispatched as a successor effect.
-Actual settlement of these five production attempts remains a deployment check.
+The five no longer require recovery according to the supervisor's evidence.
+Verification on the deployed revision remains a delivery check; the command
+above also documents supported recovery for recurrence.
 
 ## Regression scope
 
-The server integration tests reproduce the missing-result boundary after lost
-worker commands, then a recovery push with no new worker submission; they do not
-run a physical worker re-adoption. A separate test exhausts the terminal-upload
+The native server integration test re-adopts a running attempt onto a new boot,
+loses a channel renewal answer and observes an actual `id_conflict` on its
+old-version retry even with PR1059's first-issuance fix present. It records a stop with no result and verifies the typed
+recovery path and subsequent settlement without that channel. A companion test
+reproduces the missing-result boundary followed by a recovery push with no new
+worker submission. These exercise real server owners, not a physical worker. A separate test exhausts the terminal-upload
 pool and observes a real `database_busy` HTTP refusal before sweeping the stop.
 Both finish at quiescent effects and retained central source without advancing
-the execution/report grace clock. Native slot tests also verify that local source
+the execution/report grace clock. A barrier-based cancellation test verifies
+that ledger progress survives an interrupted central source read and a new
+sweep completes it. Native slot tests also verify that local source
 stays protected while held and settles when the slot is freed or deadline expires.

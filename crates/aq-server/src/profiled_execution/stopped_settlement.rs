@@ -18,7 +18,7 @@
 //! that delivery has confirmed or is completing, and a result whose task
 //! completion is recorded; those owners keep it.
 //!
-//! A verified stop immediately reconciles the operation ledger and checks central
+//! A verified stop without a result immediately reconciles the ledger and checks central
 //! source custody. While the worker may still be retaining source, an absent
 //! checkpoint produces a typed recovery blocker, never an input/lease fallback.
 //! That fallback is allowed once the worker
@@ -370,7 +370,11 @@ async fn settle_pass(
             (false, slot) if hot.execution_deadline_ms.is_some_and(|at| now >= at) => {
                 (Trigger::DeadlineExpired, slot)
             }
-            (false, slot) => (Trigger::StopRecorded, slot),
+            (false, slot) if reported.is_none() => (Trigger::StopRecorded, slot),
+            (false, _) => {
+                tx.commit().await.map_err(db)?;
+                return done(Settlement::NotDue("slot_still_held"));
+            }
         },
     };
     // Commit ledger reconciliation before remote I/O. A slow aq-git read must
@@ -790,6 +794,9 @@ pub(crate) async fn effects_locked(
         // Still owned by its dispatch owner, which finishes it; read again next pass.
         fact["disposition"] = json!("in_flight");
         fact["in_flight_operations"] = json!(in_flight);
+        fact["blocker"] = json!("stopped_operations_in_flight");
+        fact["next_action"] = json!({"command": "operation.show", "operation_ids": in_flight,
+            "request": "Inspect these original operations at their dispatch owner; AQ retries reconciliation after they finish. Do not issue replacement operations."});
         return Ok(("in_flight", None, fact));
     }
     let (disposition, prefix) = if unknown.is_empty() && invalid.is_empty() {
