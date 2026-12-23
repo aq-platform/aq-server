@@ -146,3 +146,33 @@ free capacity, selected model/endpoint, normal scheduler grant and Started
 receipt. A probe, manual forced offer or unit-test selection cannot substitute
 for that evidence. The baseline and Started criteria remain not met until those
 observations are supplied; this report does not claim a live routing increase.
+
+## Verification and integration
+
+Commands ran with `CARGO_TARGET_DIR=/tmp/aq-target` and
+`CARGO_HOME=/tmp/aq-cargo` (no build output in the retained worktree):
+
+- `cargo test -p aq-selection --locked`: passed, 99 tests (6 unit, 6 offer,
+  87 selection), zero doctests.
+- `cargo test -p aq-selection --locked --features project_environments`:
+  passed, the same 99 tests, zero doctests.
+- `cargo clippy -p aq-selection --all-targets --locked -- -D warnings`: passed.
+- `cargo clippy -p aq-selection --all-targets --all-features --locked -- -D warnings`:
+  passed.
+- `cargo fmt --all --check`: passed.
+- `python3 scripts/check-test-targets.py`: passed.
+
+AQ recorded code and investigation as
+`e28addcedf4058a2a65b291f21ebea3bf3c9a2bd`. AQ's authorized `main` fetch
+returned `337ffda13b443415a0cde0cc69dc304c7c3a4e10`, the supplied base.
+`git merge --no-edit origin/main` in the temporary checkout answered
+`Already up to date`; `git merge-base --is-ancestor origin/main HEAD` and
+`git diff --check` passed. No conflict paths or migration/version changes.
+The affected checks above were rerun after the target check. AQ retains
+publication; a newer main at delivery still requires AQ integration and checks.
+
+The `checks` playbook was started for this task via `playbook.run.start`:
+`run-000000000010f3fa`. Its long `playbook.run.wait` request returned
+`overloaded` / `request deadline exceeded`; `playbook.run.show` subsequently
+reported `waiting` with no outcome. Hosted CI remains pending and has not been
+claimed green. The validation section itself is a later documentation-only edit.
