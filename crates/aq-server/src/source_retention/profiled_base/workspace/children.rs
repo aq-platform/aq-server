@@ -615,13 +615,24 @@ pub(crate) async fn load<'a>(db: impl sqlx::PgExecutor<'a>, handle: Uuid) -> Res
         .ok_or_else(refused)
 }
 
+/// The live retention handle of the task's unpublished `parent.commit`: a
+/// retained source transfer, or the transfer of an accepted Git LFS checkpoint
+/// import. A delivery grant pushes its result to the task ref through that
+/// import and records no source transfer.
 pub(crate) async fn parent_handle(state: &AppState, parent: Parent<'_>) -> Result<Uuid> {
     let handle: Uuid = sqlx::query_scalar(
-        "SELECT t.artifact_id FROM source_transfers t JOIN execution_attempts a USING(attempt_id)
-         LEFT JOIN source_retention_releases r USING(transfer_id)
-         WHERE a.task_id=$1 AND t.repository_id=$2 AND t.state='retained' AND r.request IS NULL
-           AND t.receipt->>'binding_generation'=$3 AND t.receipt#>>'{source,hex}'=$4
-         ORDER BY t.created_at DESC LIMIT 1",
+        "SELECT handle FROM (
+           SELECT t.artifact_id AS handle,t.created_at FROM source_transfers t
+             JOIN execution_attempts a USING(attempt_id)
+             LEFT JOIN source_retention_releases r USING(transfer_id)
+            WHERE a.task_id=$1 AND t.repository_id=$2 AND t.state='retained' AND r.request IS NULL
+              AND t.receipt->>'binding_generation'=$3 AND t.receipt#>>'{source,hex}'=$4
+           UNION ALL
+           SELECT i.transfer_id,i.created_at FROM lfs_checkpoint_imports i
+             JOIN execution_attempts a USING(attempt_id)
+            WHERE a.task_id=$1 AND i.repository_id=$2 AND i.state='accepted'
+              AND i.handle_released_at_ms IS NULL AND i.binding_generation::text=$3 AND i.head=$4
+         ) held ORDER BY created_at DESC LIMIT 1",
     )
     .bind(parent.task)
     .bind(parent.repository.id)
