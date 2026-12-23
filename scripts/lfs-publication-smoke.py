@@ -179,6 +179,8 @@ class ImageBackend(custody.ImageBackend):
             "default_branch": "main"})
         self.setting("delivery.required_checks", [CHECK])
         self.wait("the shipped playbooks", self.playbooks_ready, 120)
+        # Choosing a route needs a judgment model; with routing off, tasks use the only profile.
+        self.http(self.server + "/api/settings/routing", {"enabled": False})
 
     def configure_execution(self):
         super().configure_execution()
