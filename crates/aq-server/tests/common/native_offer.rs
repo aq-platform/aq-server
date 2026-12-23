@@ -152,6 +152,8 @@ pub struct Case {
     /// Direct `blocks` prerequisites of the task, `(task_id, task_state)`,
     /// returned in its Graph Context (for example a cross-project child task).
     pub blockers: Arc<std::sync::Mutex<Vec<(Uuid, &'static str)>>>,
+    /// Cross-project prerequisites appear in the aggregate, outside local Context.
+    pub remote_blockers: Arc<std::sync::Mutex<Vec<(Uuid, &'static str)>>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -541,6 +543,8 @@ async fn setup_with(
     let added = edges.clone();
     let blockers = Arc::new(std::sync::Mutex::new(Vec::<(Uuid, &'static str)>::new()));
     let peer_blockers = blockers.clone();
+    let remote_blockers = Arc::new(std::sync::Mutex::new(Vec::<(Uuid, &'static str)>::new()));
+    let peer_remote_blockers = remote_blockers.clone();
     let mutations = axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
         let mut node = updated.clone();
         let op = &body["operations"][0];
@@ -561,6 +565,7 @@ async fn setup_with(
     });
     let app = axum::Router::new().fallback(axum::routing::get(move |uri: axum::http::Uri| {
         let listed_blockers = peer_blockers.lock().unwrap().clone();
+        let remote_blockers = peer_remote_blockers.lock().unwrap().clone();
         let mut node = node.clone();
         let other = other.clone();
         node["metadata"] = peer_metadata.lock().unwrap().clone();
@@ -575,6 +580,7 @@ async fn setup_with(
                 let value = match path {
                     "ready" | "nodes" => json!({"items":[node],"next_cursor":null}),
                     path if path.starts_with("ready/") => json!({"items":[node],"next_cursor":null}),
+                    path if path.ends_with("/readiness") => json!({"ready":true,"total_blockers":0,"satisfied_blockers":0,"unsatisfied_blocker_ids":[],"unsatisfied_blockers_truncated":false}),
                     path if path.ends_with("/context") => json!({"node":node,"nodes":[],"edges":[],"pinned_revisions":[],"truncated":false,"omitted_relationships":{}}),
                     _ => node,
                 };
@@ -671,6 +677,13 @@ async fn setup_with(
                 let page: Vec<Value> = edges.iter().skip(start).take(50).cloned().collect();
                 let next = (start + page.len() < edges.len()).then(|| page.last().unwrap()["id"].clone());
                 json!({"items":page,"next_cursor":next,"total":edges.len()})
+            } else if uri.path().ends_with("/readiness") && mode != 16 {
+                let for_task = uri.path().ends_with(&format!("/nodes/{task}/readiness"));
+                let all: Vec<_> = listed_blockers.iter().chain(&remote_blockers).filter(|_| for_task).collect();
+                let open: Vec<_> = all.iter().filter(|(_, state)| *state != "completed").map(|(id, _)| *id).collect();
+                json!({"ready":open.is_empty() && ![3, 8, 10].contains(&mode),
+                    "total_blockers":all.len(),"satisfied_blockers":all.len()-open.len(),
+                    "unsatisfied_blocker_ids":open,"unsatisfied_blockers_truncated":false})
             } else if uri.path().ends_with("/context") {
                 if mode == 1 {
                     node["version"] = json!(2);
@@ -1326,6 +1339,7 @@ async fn setup_with(
         source_pins,
         source_inventories,
         blockers,
+        remote_blockers,
         lfs_manifests,
         lfs_peer,
         second_task,

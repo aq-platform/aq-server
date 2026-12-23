@@ -164,6 +164,10 @@ impl Fixture {
                     let next = (!further && items.len() > 8).then_some("more-ready");
                     let page = if further { &items[8..] } else { &items[..items.len().min(8)] };
                     json!({"items":page,"next_cursor":next})
+                } else if uri.path().ends_with("/readiness") {
+                    let total = if uri.path().ends_with(&format!("/nodes/{task}/readiness")) { 4 } else { 0 };
+                    json!({"ready":true,"total_blockers":total,"satisfied_blockers":total,
+                        "unsatisfied_blocker_ids":[],"unsatisfied_blockers_truncated":false})
                 } else if uri.path().ends_with(&format!("/ready/{task}")) {
                     json!({"items":[root],"next_cursor":null})
                 } else if uri.path().ends_with(&format!("/ready/{sibling}")) {
