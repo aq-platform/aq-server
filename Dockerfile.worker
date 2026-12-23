@@ -235,7 +235,8 @@ WORKDIR /workspace
 # Never pushed; scripts/handoff-smoke.py builds, loads and removes it.
 FROM checkpoint-template AS handoff-template
 COPY --chmod=755 scripts/handoff-fixture-agent.py /opt/aq/bin/claude
+COPY scripts/lfs_custody_fixture.py /opt/aq/bin/lfs_custody_fixture.py
 RUN test "$(/opt/aq/bin/claude --version)" = '2.1.318 (deterministic AQ handoff fixture)' \
-    && sha256sum /opt/aq/bin/claude /usr/local/bin/tmux > /usr/share/aq-sandbox/handoff-template.sha256
+    && sha256sum /opt/aq/bin/claude /opt/aq/bin/lfs_custody_fixture.py /usr/local/bin/tmux > /usr/share/aq-sandbox/handoff-template.sha256
 LABEL org.opencontainers.image.title="aq-handoff-template" \
       io.agent-q.fixture="handoff-template"

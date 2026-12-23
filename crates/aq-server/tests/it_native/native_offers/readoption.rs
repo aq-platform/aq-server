@@ -115,6 +115,12 @@ async fn a_restarted_node_readopts_its_running_attempt_until_a_later_boot_does_n
     let host = running(&mut c, &offer).await;
     let old = c.request.identity.boot_id;
     let new = Uuid::new_v4();
+    // The launching service issued the channel's credential before it stopped. Without a
+    // re-adoption, asking from version 0 again is a conflict.
+    let (status, first) = agent_session(&c, &host, old).await;
+    assert_eq!(status, 200, "{first}");
+    let (_, conflict) = agent_session(&c, &host, old).await;
+    assert!(conflict.to_string().contains("id_conflict"), "{conflict}");
     super::node_slots::register(&c, 1, Some(new)).await;
     assert_eq!(
         graph_active(&c, &host.session).await,
@@ -142,9 +148,21 @@ async fn a_restarted_node_readopts_its_running_attempt_until_a_later_boot_does_n
         assert_eq!(results[0]["last_output_sequence"], 0, "{body}");
         graph_active(&c, &host.session).await.unwrap();
     }
-    // The agent's channel reopens under the boot that re-adopted it.
+    // The agent's channel reopens under the boot that re-adopted it. That service never held
+    // the earlier credential, so it asks from version 0, and the earlier one stops working.
     let (status, issued) = agent_session(&c, &host, new).await;
     assert_eq!(status, 200, "{issued}");
+    assert_eq!(issued["context"]["credential"]["version"], "1", "{issued}");
+    let verifier: String = sqlx::query_scalar(
+        "SELECT credential_verifier FROM agent_launch_bindings WHERE attempt_id=$1",
+    )
+    .bind(host.attempt)
+    .fetch_one(&c.env.env.pool)
+    .await
+    .unwrap();
+    let token = |body: &Value| aq_server::tokens::verifier(body["token"].as_str().unwrap());
+    assert_eq!(verifier, token(&issued));
+    assert_ne!(verifier, token(&first));
     let (_, stale) = agent_session(&c, &host, old).await;
     assert!(stale.to_string().contains("stale_generation"), "{stale}");
     // The node reported the host alive: no stop proof releases it.
