@@ -24,7 +24,11 @@ def selected(command, scope, domains):
 
 
 if __name__ == "__main__":
-    args = selected(sys.argv[1:], os.environ["CI_SCOPE"], os.environ["CI_DOMAINS"].split())
+    scope, domains = os.environ["CI_SCOPE"], os.environ["CI_DOMAINS"].split()
+    if sys.argv[1:2] == ["--selects"] and len(sys.argv) == 3:
+        # Exit 0 when a feature run of this binary would run, 1 when skipped.
+        sys.exit(0 if selected(["--test", sys.argv[2]], scope, domains) else 1)
+    args = selected(sys.argv[1:], scope, domains)
     if args:
         print(shlex.join(args), flush=True)
         os.execvp(args[0], args)
