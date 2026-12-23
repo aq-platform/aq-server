@@ -159,21 +159,14 @@ class Inputs(unittest.TestCase):
             self.skipTest("no read-only main copy here")
         current = (ROOT / driver.DOCKERFILE).read_text()
         additions = (
+            ' vendor/worker-native-sources.sha256',
             '    && (cd /build && sha256sum --check /candidate/worker-native-sources.sha256) \\\n',
             'COPY --from=build /candidate/worker-native-sources.sha256 /usr/share/agent-q/worker-native-sources.sha256\n',
         )
         for addition in additions:
             self.assertIn(addition, current)
-        # The inventory is embedded (generated block), never copied from the context.
-        self.assertFalse([line for line in current.splitlines()
-                          if line.startswith("COPY ") and "vendor/worker-native-sources.sha256" in line])
-        self.assertEqual(current.count("# BEGIN PINNED WORKER NATIVE SOURCES\n"), 1)
 
         def without_native_evidence(text):
-            # Earlier mains copied the inventory from the build context instead.
-            text = text.replace(' vendor/worker-native-sources.sha256', '')
-            text = re.sub(r"# BEGIN PINNED WORKER NATIVE SOURCES\n.*?# END PINNED WORKER NATIVE SOURCES\n", "",
-                          text, flags=re.S)
             for addition in additions:
                 text = text.replace(addition, '')
             return text

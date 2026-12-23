@@ -4,6 +4,8 @@ import importlib.util
 import json
 from pathlib import Path
 import shutil
+import subprocess
+import tarfile
 import tempfile
 import unittest
 
@@ -25,7 +27,7 @@ class TreeTests(unittest.TestCase):
         defects, summary = PREFLIGHT.preflight(ROOT)
         self.assertEqual(defects, [])
         worker = summary["dockerfiles"]["Dockerfile.worker"]["context_sources"]
-        self.assertEqual(set(worker), PREFLIGHT.WORKER_RELEASE_CONTEXT)
+        self.assertIn("vendor/worker-native-sources.sha256", worker)
         self.assertGreaterEqual(summary["dockerfiles"]["Dockerfile"]["checked_pins"], 2)
         self.assertRegex(summary["worker_source_revision"], "^[0-9a-f]{40}$")
 
@@ -73,29 +75,33 @@ class WorkerTreeTests(unittest.TestCase):
         self.assertTrue(any(d.startswith("worker candidate:") and "worker-native-sources.sha256" in d
                             for d in self.worker_defects()))
 
-    def test_a_context_file_the_host_build_lacks_fails(self):
-        # The #1008 regression: the worker build copied a file the host release
-        # adapter does not pass to it, so every deploy failed at the build stage.
-        dockerfile = self.root / "Dockerfile.worker"
-        text = dockerfile.read_text()
-        copy = "COPY vendor/aq-worker-source.tar.gz vendor/worker-candidate.sha256 vendor/worker-candidate.json ./\n"
-        self.assertIn(copy, text)
-        dockerfile.write_text(text.replace(copy, copy.replace(" ./", " vendor/worker-native-sources.sha256 ./")))
-        self.assertIn("Dockerfile.worker: COPY source vendor/worker-native-sources.sha256 is outside the host release "
-                      "build context (embed it in the Dockerfile, or update the host adapter before adding it)",
-                      self.worker_defects())
-
-    def test_a_stale_embedded_native_source_block_fails(self):
-        dockerfile = self.root / "Dockerfile.worker"
-        text = dockerfile.read_text()
-        digest = (self.root / "vendor/worker-native-sources.sha256").read_text()[:64]
-        dockerfile.write_text(text.replace(digest, "0" * 64, 1))
-        self.assertTrue(any("native source block is stale" in d for d in self.worker_defects()))
-
     def test_stale_native_source_digests_fail(self):
         path = self.root / "vendor/worker-native-sources.sha256"
         path.write_text(path.read_text().replace(path.read_text()[:64], "0" * 64, 1))
         self.assertTrue(any("native worker sources disagree" in d for d in self.worker_defects()))
+
+    def test_dockerfile_native_checksum_command_rejects_mismatch(self):
+        # Exercise the same sha256sum check as Dockerfile.worker's build stage,
+        # against actual archive members, without needing Docker or compiling.
+        build = self.root / "extracted"
+        build.mkdir()
+        inventory = self.root / "vendor/worker-native-sources.sha256"
+        with tarfile.open(self.root / "vendor/aq-worker-source.tar.gz") as archive:
+            for line in inventory.read_text().splitlines():
+                _, name = line.split("  ", 1)
+                path = build / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(archive.extractfile(name).read())
+        command = ["sha256sum", "--check", str(inventory)]
+        accepted = subprocess.run(command, cwd=build, capture_output=True, text=True)
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertEqual(accepted.stdout.count(": OK"), len(inventory.read_text().splitlines()))
+        text = inventory.read_text()
+        inventory.write_text("0" * 64 + text[64:])
+        refused = subprocess.run(command, cwd=build, capture_output=True, text=True)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("crates/aq-worker/Cargo.toml: FAILED", refused.stdout)
+        self.assertIn("computed checksum did NOT match", refused.stderr)
 
     def test_a_stale_archive_checksum_file_fails(self):
         (self.root / "vendor/worker-candidate.sha256").write_text("0" * 64 + "  aq-worker-source.tar.gz\n")

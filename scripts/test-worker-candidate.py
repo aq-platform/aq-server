@@ -25,7 +25,6 @@ class WorkerCandidateTests(unittest.TestCase):
         for name in ('worker-candidate.json', 'worker-candidate.sha256', 'worker-contracts.json',
                      'worker-native-sources.sha256', 'aq-worker-source.tar.gz'):
             shutil.copyfile(ROOT / 'vendor' / name, vendor / name)
-        shutil.copyfile(ROOT / CHECK.NATIVE_DOCKERFILE, self.root / CHECK.NATIVE_DOCKERFILE)
         self.contracts = json.loads((vendor / 'worker-contracts.json').read_text())
         for package in self.contracts['packages']:
             name = f"{package['name']}-{package['version']}"
@@ -52,25 +51,6 @@ class WorkerCandidateTests(unittest.TestCase):
         self.assertEqual(actual['archive_sha256'], self.manifest['archive_sha256'])
         self.assertIn(b'pub struct WorkerDecline', path.read_bytes())
         self.assertEqual(CHECK.candidate(official=True), actual)
-
-    def test_refresh_rewrites_the_embedded_native_source_block(self):
-        dockerfile = self.root / CHECK.NATIVE_DOCKERFILE
-        current = dockerfile.read_text()
-        dockerfile.write_text(CHECK.with_native_sources(current, '0' * 64 + '  crates/aq-worker/Cargo.toml\n'))
-        with self.assertRaisesRegex(ValueError, 'native source block is stale'):
-            CHECK.candidate(official=True)
-        args = argparse.Namespace(repository=REFRESH.WORKER_REPOSITORY, protected_ref='main',
-                                  revision=self.manifest['source_revision'], git='git',
-                                  protected_check=self.manifest['protected_checks'])
-        with patch.object(REFRESH.runtime_inputs, 'fetch_git_archive', return_value=self.archive):
-            REFRESH.refresh_worker(args, self.root)
-        self.assertEqual(dockerfile.read_text(), current)
-        self.assertFalse([line for line in current.splitlines()
-                          if line.startswith('COPY ') and 'vendor/worker-native-sources.sha256' in line])
-
-    def test_native_source_block_rejects_an_unsafe_inventory(self):
-        with self.assertRaisesRegex(ValueError, 'not a sha256sum inventory'):
-            CHECK.render_native_sources("0" * 64 + "  x'; rm -rf / #\n")
 
     def test_changed_contract_manifest_requires_explicit_dependency_update(self):
         (self.root / 'vendor/aq-protocol-0.1.7/Cargo.toml.orig').write_text('changed')

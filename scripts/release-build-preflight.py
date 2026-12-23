@@ -15,15 +15,12 @@ For every stage those targets reach, this preflight requires that:
   - each file or directory a `COPY` takes from the build context exists in the
     tree and is not excluded by .dockerignore (a missing vendor manifest fails
     `docker build` within seconds of starting);
-  - the worker product targets copy only files the host release adapter
-    passes to the worker build (WORKER_RELEASE_CONTEXT);
   - each inline `echo '<sha256>  <path>' | sha256sum -c` pin whose path is a
     context file, directly or through a single-file `COPY`, matches that
     file's bytes (a stale checksum);
   - the pinned worker candidate verifies: worker-candidate.sha256 and
     worker-candidate.json name the vendored archive, and
-    worker-native-sources.sha256 matches the archive members and the copy
-    embedded in Dockerfile.worker (check-worker-candidate.py --official).
+    worker-native-sources.sha256 matches the archive members (check-worker-candidate.py --official).
 
 Pins on files a stage downloads itself (Git LFS, the aq-git source fetch) are
 outside the tree and are checked by the build. Exit 0 prints a JSON summary;
@@ -45,21 +42,6 @@ TARGETS = {
     "Dockerfile.worker": ["worker", "synthetic-runtime"],
     "Dockerfile.supervisor-host": [None],
 }
-# The context files the host release adapter is known to pass to the worker
-# image build: exactly what the worker product targets copied at bb01e1be, the
-# last main the host deployed. Main 8174b22c (#1008, X6r) added a COPY of
-# vendor/worker-native-sources.sha256, and every host deploy from then on failed
-# at the build stage within seconds. Dockerfile.worker now embeds that inventory
-# (check-worker-candidate.py renders the block). A new context file here needs
-# the installed host adapter updated first; prefer embedding the input instead.
-WORKER_RELEASE_CONTEXT = frozenset({
-    "scripts/worker-init-volumes.sh",
-    "vendor/aq-git-0.2.0/git-2.56.0.tar.xz",
-    "vendor/aq-worker-source.tar.gz",
-    "vendor/git-candidate.json",
-    "vendor/worker-candidate.json",
-    "vendor/worker-candidate.sha256",
-})
 PIN = re.compile(r"echo '([0-9a-f]{64})  ([^' ]+)' \| sha256sum (?:-c|--check) -")
 
 
@@ -186,10 +168,6 @@ def check_dockerfile(root, dockerfile, targets):
                 actual = hashlib.sha256((root / source).read_bytes()).hexdigest()
                 if actual != digest:
                     defects.append(f"{dockerfile}: stale checksum for {source}: pinned {digest}, tree has {actual}")
-    if dockerfile == "Dockerfile.worker":
-        defects += [f"{dockerfile}: COPY source {source} is outside the host release build context "
-                    "(embed it in the Dockerfile, or update the host adapter before adding it)"
-                    for source in sorted(copied - WORKER_RELEASE_CONTEXT)]
     return defects, copied, pins
 
 

@@ -55,22 +55,15 @@ Public contract refresh preserves server dependency manifests and refuses a
 changed upstream package version, manifest, source inventory, or locally
 edited contract. Those need an explicit dependency update before refreshing.
 The worker command also derives `vendor/worker-native-sources.sha256` from the
-archive and embeds a copy in `Dockerfile.worker` (the block between
-`# BEGIN/END PINNED WORKER NATIVE SOURCES`), which writes it in-image. The
-candidate check and worker image build verify these production entry points
-and LFS/submodule transport files before compilation; the image retains that
-inventory. The worker build does not copy the inventory from its context: the
-host release adapter passes the worker build a fixed file list, and the X6r
-`COPY` of this file failed every host deploy at the build stage.
-`scripts/release-build-preflight.py` (CI lint job) refuses a worker product
-`COPY` outside that list. The X6r prerequisite merges, protected checks and
+archive. The candidate check and worker image build verify these production
+entry points and LFS/submodule transport files before compilation; the image
+retains that inventory. The X6r prerequisite merges, protected checks and
 unchanged production source hashes are recorded in
 [`X6r-worker-source-evidence.json`](../implementation/X6r-worker-source-evidence.json).
 
 `python3 scripts/refresh-runtime-inputs.py stages [--check]` regenerates (or
 checks) `scripts/Dockerfile.aq-git` and the blocks between
 `# BEGIN/END PINNED AQ-GIT BUILD STAGES` in `Dockerfile` and
-`Dockerfile.worker`, and the embedded worker native source block in
 `Dockerfile.worker`. Do not edit those blocks by hand.
 
 ## Repeat build and rollback
