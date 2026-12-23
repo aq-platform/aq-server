@@ -98,6 +98,15 @@ async fn owner_withdrawal_is_audited_and_permanent() {
         "review current head",
     );
     let held = apply(&c, "task.delivery.hold", queue.clone()).await;
+    c.journal.push_allowed.store(true, Ordering::SeqCst);
+    c.forge.green_queue.store(true, Ordering::SeqCst);
+    *c.forge.branch.lock().unwrap() = Some(None);
+    let host = Host::new(&c).await;
+    let run = host.announce(c.id.report_id).await;
+    host.publish_and_check(&c, &run, &c.id.head).await;
+    host.accept(&host.intent(&c, &run, "pull_request.merge", json!({"method":"merge","expected_head_sha":c.id.head}))).await;
+    assert_eq!(host.pass().await, 0);
+    assert_no_enqueue(&c).await;
     let input = withdrawal(&c, &queue);
     let saved = apply(&c, "task.delivery.withdraw", input.clone()).await;
     assert_eq!(saved["actor"], held["owner"]);
@@ -114,6 +123,8 @@ async fn owner_withdrawal_is_audited_and_permanent() {
             .0,
         StatusCode::CONFLICT
     );
+    assert_eq!(host.pass().await, 0);
+    assert_eq!(*c.forge.enqueues.lock().unwrap(), [c.id.head.clone()]);
     let task = aq_delivery::admission_holds::Task {
         project: c.id.project_id,
         task: c.id.task_id,
