@@ -2813,3 +2813,40 @@ fn binding_reapproval_publishes_owner_and_supervisor_routes_only() {
     }
     assert!(published["commands"].as_array().unwrap().contains(expected));
 }
+
+#[cfg(feature = "supervisor_full_access")]
+#[test]
+fn published_delivery_withdrawal_matches_registry() {
+    let registry = Registry::new(&actions()).unwrap();
+    let generated = document(&registry, &BTreeMap::new());
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../protocol/commands/v1/commands.json"
+    );
+    let mut published: Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let expected = generated["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "task.delivery.withdraw")
+        .unwrap();
+    if std::env::var_os("AQ_REGENERATE_COMMANDS").is_some() {
+        let entries = published["commands"].as_array_mut().unwrap();
+        entries.retain(|c| c["name"] != "task.delivery.withdraw");
+        entries.push(expected.clone());
+        entries.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        std::fs::write(
+            path,
+            format!("{}\n", serde_json::to_string_pretty(&published).unwrap()),
+        )
+        .unwrap();
+    }
+    let actual = published["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "task.delivery.withdraw")
+        .unwrap();
+    assert_eq!(actual, expected);
+}

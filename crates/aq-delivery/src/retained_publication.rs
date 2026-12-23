@@ -433,7 +433,7 @@ const ACTIVE_MARKERS: &str = "WITH running AS MATERIALIZED (
                      AND x.receipt#>>'{merged,pull_request_head}'=
                          COALESCE(o.request->>'pull_request_head',m.expected_head_sha)
                  ))
-                 AND NOT EXISTS (SELECT 1 FROM delivery_admission_holds h
+                 AND NOT EXISTS (SELECT 1 FROM delivery_admission_active_holds h
                      WHERE h.project_id=m.project_id AND h.task_id=m.task_id
                        AND NOT EXISTS (SELECT 1 FROM delivery_admission_releases r
                            WHERE r.hold_id=h.hold_id AND r.result_id=m.result_id

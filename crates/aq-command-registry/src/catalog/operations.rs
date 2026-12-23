@@ -126,6 +126,16 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             r#"{"type":"object","additionalProperties":false,"required":["project_id","task_id","operation_id","hold_id","result_id","evidence"],"properties":{"project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"hold_id":{"type":"string","format":"uuid"},"result_id":{"type":"string","format":"uuid"},"pull_request":{"type":"integer","minimum":1,"maximum":1000000000},"published_head":{"type":"string","pattern":"^[0-9a-f]{40}([0-9a-f]{24})?$"},"evidence":{"type":"string","minLength":1,"maxLength":2048}}}"#,
         ),
     ),
+    owner_write(
+        "task.delivery.withdraw",
+        "project.admin",
+        "Permanently withdraw a delivery hold with an audited reason. Only the hold owner or global supervisor may withdraw it. Retry with the same operation ID.",
+        post_route(
+            "/api/projects/{project_id}/tasks/{task_id}/delivery-holds/withdraw",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","task_id","operation_id","hold_id","reason"],"properties":{"project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"hold_id":{"type":"string","format":"uuid"},"reason":{"type":"string","minLength":1,"maxLength":2048}}}"#,
+        ),
+    ),
     read("task.delivery.show", "project.admin", T, "Inspect a task's delivery holds and exact current approval")
         .with_owner(Some(Route::get(
             "/api/projects/{project_id}/tasks/{task_id}/delivery-holds",

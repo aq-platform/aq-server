@@ -640,6 +640,18 @@ Once every hold is released for that tuple, delivery reconciliation settles
 the result from the recorded merge through the normal gates. A merge wait for
 the same pull request and head then answers `merged`.
 
+When a corrected result publishes to the same task branch and its existing
+open PR, `current_revision` binds the new result's publication head to that
+PR immediately. Approve that exact tuple with `task.delivery.release`;
+an approval for the previous result or head does not carry over.
+
+To cancel the hold permanently, its recorded owner or a global supervisor
+can call `task.delivery.withdraw` with `project_id`, `task_id`, `hold_id`,
+a fresh `operation_id` and a non-empty `reason`. Repeat the same request to
+recover the receipt. `task.delivery.show` retains the hold and its withdrawal
+reason, actor and timestamp, with `active: false`. Withdrawal applies to
+future revisions too; other holds still require their own approval or withdrawal.
+
 ## An amended pull request merged while queue approval was pending
 
 For a queue hold that stopped AQ before dispatch, AQ checks the numbered
