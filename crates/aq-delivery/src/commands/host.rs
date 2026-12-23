@@ -754,6 +754,14 @@ pub async fn run_step(
                 if crate::retained_publication::dispatched(pool, operation, identity.report_id)
                     .await?
                 {
+                    if let Some(Step::Done(completion)) =
+                        retained_publication::resume::waiting_upload(
+                            db, delivery, target, &identity, frozen,
+                        )
+                        .await?
+                    {
+                        return Ok(Some(completion));
+                    }
                     return Ok(Some(
                         crate::retained_publication::recover_step(
                             pool, db, delivery, target, frozen, now_ms,

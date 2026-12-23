@@ -18,7 +18,7 @@
 //! intent is never sent again and nothing is ever forced. Only the journal's
 //! own receipt, read back afterwards, proves the publication.
 use super::{Identity, Result, current_dispatch};
-use crate::commands::{Delivery, DeliveryTarget, TaskOperation, task_branch};
+use crate::commands::{Delivery, DeliveryTarget, FrozenCommand, Step, TaskOperation, task_branch};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
@@ -164,6 +164,45 @@ pub(super) async fn bound_dispatch(
         "delivery resumed the pre-dispatch publication intent of the current dispatch");
     Ok(Some(
         json!({"operation_id":dispatch,"resumed":true,"intent":journal,"journal":after}),
+    ))
+}
+
+/// Sends a publication that waits for its own Git LFS upload again. Unlike
+/// [`bound_dispatch`], whose one observation is recorded, this may repeat: aq-git
+/// uploads before it dispatches, so its journal proves each time that nothing was
+/// pushed. `None` leaves the request to the ordinary recovery.
+pub(crate) async fn waiting_upload(
+    db: &mut PgConnection,
+    delivery: &Delivery,
+    target: &DeliveryTarget,
+    identity: &Identity,
+    frozen: FrozenCommand<'_>,
+) -> Result<Option<Step>> {
+    let operation = frozen.operation;
+    if !frozen.request[super::LFS_WAIT].is_object()
+        || current_dispatch(db, identity.report_id).await? != Some(operation)
+    {
+        return Ok(None);
+    }
+    let lease = frozen.request["expected_old"].as_str();
+    let journal = identity
+        .inspect_publisher(delivery, target, operation, frozen.request)
+        .await;
+    if !pre_dispatch_intent(&journal)
+        || !bound(&journal, operation, target, identity, lease)
+        || !others_settled(db, delivery, target, identity, operation).await?
+    {
+        return Ok(None);
+    }
+    Ok(Some(
+        delivery
+            .branch_publish_from(
+                TaskOperation::new(operation, target, identity.task_id),
+                lease,
+                Some(&identity.head),
+                identity.candidate(),
+            )
+            .await,
     ))
 }
 
