@@ -157,7 +157,7 @@ checkout. The overlapping settlement-test conflict was resolved by keeping both
 the terminal-custody regression and main's fresh/stale worker-restart tests.
 The restart tests now expect immediate effects reconciliation while retaining
 the existing source boundary. No conflict markers remain in the listed path.
-The repository renumbering tool moved the new migration to provisional 0349,
+The repository renumbering tool moved the new migration to provisional 0350,
 after main's retained-publication migration 0348.
 
 With `CARGO_HOME=/tmp/aq-cargo`, `CARGO_TARGET_DIR=/tmp/aq-target` and nextest on
@@ -175,7 +175,7 @@ cargo clippy -p aq-server --lib --test it_native --test it_profiled --all-featur
 python3 scripts/check-test-targets.py
 python3 scripts/renumber-migrations.py --check
 python3 scripts/migration_catalog.py
-# formatting and discovery pass; no renumbering needed; catalog format 349
+# formatting and discovery pass; no renumbering needed; catalog format 350
 ```
 
 The renumbering check used a temporary verifier's Git metadata with AQ's
