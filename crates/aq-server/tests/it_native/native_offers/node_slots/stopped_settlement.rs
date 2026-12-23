@@ -52,6 +52,43 @@ async fn report_slots_from(
     .unwrap();
 }
 
+/// The worker restarts under `boot`: the node's current registration moves to
+/// the new boot, as `register_slots` stores it. This fixture's attempts have no
+/// phase proposal, so `register_slots` itself cannot carry a stopped attempt
+/// across a boot change here (`compute_stop_locked`, and the SQL
+/// `native_incarnation_guard` fence); production attempts always have one. The
+/// stored registration is therefore rewritten directly, with the guard bypassed
+/// for this one transaction, and kept coherent (identity, request, digest).
+async fn restart(c: &Case, boot: Uuid) {
+    let node = c.env.env.node;
+    let pool = &c.env.env.pool;
+    let mut state: Value = sqlx::query_scalar("SELECT state FROM execution_nodes WHERE node_id=$1")
+        .bind(node)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let mut request: aq_admission::transport::Register =
+        serde_json::from_value(state["native"]["request"].clone()).unwrap();
+    request.identity.boot_id = boot;
+    let digest = aq_server::profiled_execution::registration::semantic_digest(&request).unwrap();
+    state["identity"] = serde_json::to_value(&request.identity).unwrap();
+    state["native"]["request"] = serde_json::to_value(&request).unwrap();
+    state["native"]["semantic_digest"] = serde_json::to_value(&digest).unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let changed = sqlx::query("UPDATE execution_nodes SET state=$2 WHERE node_id=$1")
+        .bind(node)
+        .bind(&state)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+    tx.commit().await.unwrap();
+}
+
 async fn show(c: &Case, attempt: Uuid) -> Value {
     let mut conn = c.env.env.pool.acquire().await.unwrap();
     let now = (c.env.env.state.clock)().timestamp_millis() as u64;
@@ -481,7 +518,7 @@ async fn a_restarted_worker_frees_the_slot_and_settles_the_stopped_attempt() {
     );
 
     // The worker restarts under a new boot and reports slot 1 unavailable.
-    register(&c, 2, Some(new_boot)).await;
+    restart(&c, new_boot).await;
     report_slots_from(&c, new_boot, now, now, [1]).await;
     let progress = stopped_settlement::Sweep::default()
         .tick(&state)
@@ -524,7 +561,7 @@ async fn a_stale_slot_report_from_a_new_boot_does_not_free_the_slot() {
     let state = c.env.env.state.clone();
     let new_boot = Uuid::new_v4();
     let now = (state.clock)().timestamp_millis() as u64;
-    register(&c, 2, Some(new_boot)).await;
+    restart(&c, new_boot).await;
     let received = now - aq_machine_control::slot_availability::FRESH_MS;
     report_slots_from(&c, new_boot, received, received, [1]).await;
     let mut conn = c.env.env.pool.acquire().await.unwrap();
