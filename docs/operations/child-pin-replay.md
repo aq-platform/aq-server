@@ -1,12 +1,13 @@
 # Child source custody and portable container replay
 
-The M10 additions to `check-child-source-custody.sh` qualify a specific part
-of the parent/child path: one and six registered projects, exact historical
+The portable one/six-child exports in `check-child-source-custody.sh` qualify
+one part of the parent/child path: one and six registered projects, exact historical
 pins after main advances, authenticated retained bundles, and a mixed child
 with a 1,048,576-byte LFS asset. They reuse the two-worker suite's scenario
 runner (`handoff_scenarios.Runner`), release identities, assertion accounting,
-sanitization and teardown. They do **not** qualify two run-native workers,
-Graph child-first delivery, squash settlement or lost publication responses.
+sanitization and teardown. They do **not** qualify two run-native workers or settlement. The joined
+server-owner case below separately covers child delivery, Graph completion
+and both settlements.
 The packaged plain handoff is green after the worker's finishing-slot fix;
 [two-worker-recovery.md](two-worker-recovery.md) records that result.
 
@@ -133,8 +134,9 @@ before pushing the scoped task ref, and records its successful result. A result
 alone leaves the dependency open. The local forge actually squashes T onto B,
 yielding C; the delivery verifier checks its exact task-branch and protected-base
 observation, and the merge recording owner persists the receipt. `work.complete`
-validates the Graph completion receipt and releases the child claim. Only the
-Graph peer's accepted completion mutation changes the dependency to completed.
+validates the Graph completion receipt and releases the child claim. The main
+follower refreshes the actual retained C before upstream loss. Only the Graph
+peer's accepted completion mutation changes the dependency to completed.
 No child merge-evidence SQL row or completed dependency is preloaded in this case.
 
 The parent then receives its offer, reads the exact retained child C after
@@ -142,11 +144,14 @@ upstream removal and aq-git restart, pushes its unchanged-pin edit and publishes
 the trusted A-to-C candidate. Its local forge squash and `work.complete` produce
 the second settlement. Fresh server memory and a restarted aq-git replay both
 settlements and parent publication without another Graph write or child ref
-change. A concurrent parent pin B refuses the stale update while A, B and C
+change. Both project policies stay enabled; another worker poll sees no offers
+and the database still has exactly one child and one parent attempt.
+A concurrent parent pin B refuses the stale update while A, B and C
 remain in central custody. Output includes:
 
 ```text
 M10_JOINED_SETTLEMENT child_settlements=1 parent_settlements=1 child_republished=false graph_completion_writes=2
+M10_RESTART_POLL offers=0 attempts=2 enabled_projects=2
 M10_JOINED_PIN old_a=... concurrent_b=... delivered_c=... candidate=... stale_pin_refused=true
 ```
 
@@ -154,7 +159,7 @@ This is executable server-owner evidence; the forge protection observation is a
 fixture with no hosted check claims. Live protected delivery and packaged workers
 remain separate qualifications.
 
-## Child-first delivery (M10 joined real-peer case)
+## Custody and publication replay with seeded child settlement
 
 `native_initial_grant::published::actual_git::pin_candidate::authorized_pin_update_is_published_only_through_the_real_aq_git_candidate`
 runs in the same script against the pinned aq-git. Its child is a mixed child:

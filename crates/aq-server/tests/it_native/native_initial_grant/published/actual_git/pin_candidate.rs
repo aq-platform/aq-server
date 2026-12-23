@@ -201,6 +201,14 @@ async fn started(c: &Prepared, grant: &InitialGrantDelivery) -> aq_admission::st
     start
 }
 
+/// Each attempt on this boot owns a distinct, replayable stop operation.
+fn stop_request(start: &aq_admission::started::Request) -> aq_admission::stopped::Request {
+    let mut request = native_started::stop_request(start);
+    request.evidence.stop_operation_id =
+        Uuid::new_v5(&start.binding.attempt_id, b"pin-candidate-stop");
+    request
+}
+
 /// The synthetic host advertises stop evidence for the stop and result
 /// owners; the original registration is restored afterwards.
 async fn with_stop_evidence<F: std::future::Future<Output = ()>>(c: &Case, body: F) {
@@ -266,10 +274,10 @@ async fn six_children_keep_other_pins_while_delivered_mixed_child_restores_a_and
     qualify_pin_update(true, 6, false).await;
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "qualification requires the exact protected aq-git executable"]
-async fn child_delivery_and_graph_completion_unblock_one_parent_and_settle_once() {
-    qualify_pin_update(false, 1, true).await;
+fn child_delivery_and_graph_completion_unblock_one_parent_and_settle_once() {
+    crate::common::on_large_stack(|| qualify_pin_update(false, 1, true));
 }
 
 async fn qualify_pin_update(mixed: bool, count: usize, joined: bool) {
@@ -520,14 +528,14 @@ async fn qualify_pin_update(mixed: bool, count: usize, joined: bool) {
     // The child completes. Then the child upstream disappears and aq-git
     // restarts: only central custody can supply C and its asset.
     let merge_receipt = if let Some(graph) = &graph {
-        let delivered = joined::deliver_child(
+        let delivered = Box::pin(joined::deliver_child(
             case,
             &mut child,
             child_project,
             child_repository,
             &socket,
             graph,
-        )
+        ))
         .await;
         case = delivered.0;
         delivered.1
@@ -563,8 +571,9 @@ async fn qualify_pin_update(mixed: bool, count: usize, joined: bool) {
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), 200);
+        let status = response.status();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
         let page = aq_profiled_state::git_author::decode_poll_reply(&bytes, &case.request).unwrap();
         if let Some(entry) = page.offers.into_iter().next() {
             offered = Some(entry.native);
@@ -578,6 +587,18 @@ async fn qualify_pin_update(mixed: bool, count: usize, joined: bool) {
             .fetch_one(&pool)
             .await
             .unwrap();
+    if joined && offered.is_none() {
+        let reason = aq_role_settings::refusals::shown(&pool, task).await;
+        let attempts: Vec<(Uuid, bool, Option<String>)> =
+            sqlx::query_as("SELECT task_id,holds_task,state->>'status' FROM execution_attempts")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        panic!(
+            "parent not offered: {reason:?}; attempts={attempts:?}; blockers={:?}",
+            case.blockers.lock().unwrap()
+        );
+    }
     let prepared = setup_from(
         case,
         offered.unwrap_or_else(|| panic!("the authorized parent must be offered: {refusal:?}")),
@@ -909,7 +930,7 @@ async fn qualify_pin_update(mixed: bool, count: usize, joined: bool) {
         binding: start.binding.clone(),
         supersedes: None,
         outcome: ProcessOutcome::Success,
-        stop: native_started::stop_request(&start).evidence,
+        stop: stop_request(&start).evidence,
         source_receipt_ids: vec![],
         pending_effect_ids: vec![],
         conclusion: Label::new("Parent edit with the authorized pin update").unwrap(),
@@ -918,13 +939,9 @@ async fn qualify_pin_update(mixed: bool, count: usize, joined: bool) {
     pushed_headers.insert("aq-pushed-ref", task_ref.parse().unwrap());
     pushed_headers.insert("aq-pushed-head", edit.parse().unwrap());
     with_stop_evidence(&prepared.case, async {
-        aq_server::profiled_execution::stopped::record(
-            &state,
-            &node_auth,
-            &native_started::stop_request(&start),
-        )
-        .await
-        .unwrap();
+        aq_server::profiled_execution::stopped::record(&state, &node_auth, &stop_request(&start))
+            .await
+            .unwrap();
         for _ in 0..2 {
             aq_server::profiled_execution::results::record_pushed(
                 &state,
@@ -1138,6 +1155,9 @@ async fn qualify_pin_update(mixed: bool, count: usize, joined: bool) {
     if let Some(graph) = &graph {
         joined::assert_settlements(&restarted, &pool, child_task, real_report.report_id, graph)
             .await;
+        joined::assert_no_offers(&restarted, &prepared.case).await;
+        assert_eq!(child_refs().await, refs_before);
+        assert_eq!(counts().await.unwrap(), counts_before);
         // A stale parent pin must keep the concurrent B and delivered C.
         git(
             &seed,

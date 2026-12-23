@@ -22,6 +22,17 @@ impl Drop for Graph {
 impl Graph {
     pub(super) async fn install(case: &mut Case, project: Uuid, child: Uuid) -> Self {
         let parent = case.env.lineage.task_id;
+        let parent_workspace = case.env.lineage.workspace_id;
+        let workspace = Uuid::new_v4();
+        sqlx::query("UPDATE project_execution_bindings SET binding=jsonb_set(binding,'{graph_workspace_id}',to_jsonb($2::text)),binding_observation=jsonb_set(binding_observation,'{graph_workspace_id}',to_jsonb($2::text)) WHERE project_id=$1")
+            .bind(project).bind(workspace).execute(&case.env.env.pool).await.unwrap();
+        for project in [case.env.lineage.project_id, project] {
+            let repository: Uuid = sqlx::query_scalar("SELECT (binding->>'repository_id')::uuid FROM project_execution_bindings WHERE project_id=$1")
+                .bind(project).fetch_one(&case.env.env.pool).await.unwrap();
+            let target = json!({"binding_generation":1,"request":{"github":{"owner":"fixture","name":repository.to_string()}},"default_branch":"main"});
+            sqlx::query("INSERT INTO repository_onboardings(operation_id,actor_id,request_digest,project_id,repository_id,step,state,created_at_ms,updated_at_ms) VALUES($1,$2,repeat('b',64),$3,$4,'bound',$5,1,1)")
+                .bind(Uuid::new_v4()).bind(case.env.actor).bind(project).bind(repository).bind(target).execute(&case.env.env.pool).await.unwrap();
+        }
         let upstream = case.graph_url.clone();
         let client = reqwest::Client::new();
         let url = format!(
@@ -29,7 +40,9 @@ impl Graph {
             case.env.lineage.workspace_id
         );
         let mut child_node: Value = client.get(url).send().await.unwrap().json().await.unwrap();
+        let parent_node = Arc::new(Mutex::new(child_node.clone()));
         child_node["id"] = json!(child);
+        child_node["workspace_id"] = json!(workspace);
         child_node["title"] = json!("Delivered child task");
         child_node["metadata"] = json!({"aq:project_id":project});
         let child_node = Arc::new(Mutex::new(child_node));
@@ -37,6 +50,7 @@ impl Graph {
         let writes = Arc::new(Mutex::new(HashMap::new()));
         let (w, r, blockers) = (writes.clone(), receipts.clone(), case.blockers.clone());
         let mutation_node = child_node.clone();
+        let mutation_parent = parent_node.clone();
         let app = axum::Router::new().route("/v1/workspaces/{workspace}/mutations", axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
             let op = &body["operations"][0];
             let task: Uuid = serde_json::from_value(op["id"].clone()).unwrap();
@@ -47,11 +61,16 @@ impl Graph {
             let receipt = receipts.entry(key).or_insert_with(|| {
                 assert_eq!(op["expected_version"], 1, "completion CAS");
                 *w.lock().unwrap().entry(task).or_insert(0) += 1;
-                let mut node = mutation_node.lock().unwrap().clone();
+                let mut node = if task == child { mutation_node.lock().unwrap().clone() } else { mutation_parent.lock().unwrap().clone() };
                 node["id"] = json!(task);
                 node["task_state"] = json!("completed");
                 node["version"] = json!(2);
                 node["content_revision"] = json!(2);
+                if task == parent {
+                    assert_eq!(w.lock().unwrap().get(&child), Some(&1));
+                    node["workspace_id"] = json!(parent_workspace);
+                    *mutation_parent.lock().unwrap() = node.clone();
+                }
                 if task == child {
                     *mutation_node.lock().unwrap() = node.clone();
                     let mut b = blockers.lock().unwrap();
@@ -63,21 +82,23 @@ impl Graph {
             std::future::ready(([("X-AQ-Graph-API-Version", "1")], axum::Json(receipt)))
         })).fallback(axum::routing::get(move |uri: axum::http::Uri| {
             let (client, upstream, node) = (client.clone(), upstream.clone(), child_node.lock().unwrap().clone());
+            let parent_node = parent_node.lock().unwrap().clone();
             async move {
                 let path = uri.path();
-                let value = if path.contains(&child.to_string()) {
+                let value = if path.contains(&workspace.to_string()) {
                     if path.ends_with("/context") { json!({"node":node,"nodes":[],"edges":[],"pinned_revisions":[],"truncated":false,"omitted_relationships":{}}) }
                     else if path.ends_with("/readiness") { json!({"ready":true,"total_blockers":0,"satisfied_blockers":0,"unsatisfied_blocker_ids":[],"unsatisfied_blockers_truncated":false}) }
-                    else if path.contains("/ready/") { json!({"items":[node],"next_cursor":null}) }
+                    else if path.contains("/ready") { json!({"items":if node["task_state"] == "active" { vec![node] } else { vec![] },"next_cursor":null}) }
+                    else if path.ends_with("/nodes") { json!({"items":[node],"next_cursor":null}) }
                     else { node }
-                } else if path.ends_with("/ready") && node["task_state"] == "active" {
-                    // Parent policy initially runs alone; its Graph readiness still
-                    // observes the real dependency. Child policy sees its own task.
-                    let mut reply: Value = client.get(format!("{upstream}{uri}")).send().await.unwrap().json().await.unwrap();
-                    reply["items"].as_array_mut().unwrap().push(node);
-                    reply
                 } else {
-                    client.get(format!("{upstream}{uri}")).send().await.unwrap().json().await.unwrap()
+                    let mut reply: Value = client.get(format!("{upstream}{uri}")).send().await.unwrap().json().await.unwrap();
+                    if parent_node["task_state"] == "completed" {
+                        if path.ends_with("/context") { reply["node"] = parent_node; }
+                        else if path.ends_with(&format!("/nodes/{parent}")) { reply = parent_node; }
+                        else if let Some(items) = reply["items"].as_array_mut() { items.retain(|node| node["id"] != json!(parent)); }
+                    }
+                    reply
                 };
                 ([("X-AQ-Graph-API-Version", "1")], axum::Json(value))
             }
@@ -245,6 +266,7 @@ pub(super) async fn deliver_child(
                         .method(method)
                         .uri(path)
                         .header("authorization", format!("Bearer {credential}"))
+                        .header("content-type", "application/json")
                         .body(axum::body::Body::from(bytes))
                         .unwrap(),
                 )
@@ -252,8 +274,8 @@ pub(super) async fn deliver_child(
                 .unwrap();
             let status = response.status();
             let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
             let value: Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(status, 200, "{value}");
             value
         }
     };
@@ -307,7 +329,7 @@ pub(super) async fn deliver_child(
         binding: start.binding.clone(),
         supersedes: None,
         outcome: ProcessOutcome::Success,
-        stop: native_started::stop_request(&start).evidence,
+        stop: stop_request(&start).evidence,
         source_receipt_ids: vec![],
         pending_effect_ids: vec![],
         conclusion: Label::new("Child task delivered by the local forge fixture").unwrap(),
@@ -316,7 +338,7 @@ pub(super) async fn deliver_child(
     headers.insert("aq-pushed-ref", reference.parse().unwrap());
     headers.insert("aq-pushed-head", child.t.parse().unwrap());
     with_stop_evidence(&prepared.case, async {
-        stopped::record(&state, &node_auth, &native_started::stop_request(&start))
+        stopped::record(&state, &node_auth, &stop_request(&start))
             .await
             .unwrap();
         results::record_pushed(&state, &node_auth, &report, &headers)
@@ -364,17 +386,42 @@ pub(super) async fn deliver_child(
     );
     rpc(socket, repository, "repo.sync", json!({})).await;
     let merge = record_merge(&state, &pool, project, repository, &report, &child.c).await;
+    let settled = settlement::complete_by_playbook(&state, report.report_id)
+        .await
+        .unwrap();
+    let evidence: Value = sqlx::query_scalar("SELECT coalesce((SELECT to_jsonb(s) FROM profiled_auto_settlements s WHERE report_id=$1),'{}'::jsonb)")
+        .bind(report.report_id).fetch_one(&pool).await.unwrap();
     assert_eq!(
-        settlement::complete_by_playbook(&state, report.report_id)
-            .await
-            .unwrap(),
-        aq_playbook_domain::delivery_decisions::Settled::Completed
+        settled,
+        aq_playbook_domain::delivery_decisions::Settled::Completed,
+        "{evidence}"
     );
     assert_child_settled(&pool, graph.child, graph).await;
+    // The delivery's followed-main receipt must cover C before upstream loss.
+    // This is a real refresh/retention owner, not a seeded merge or source row.
+    let scope = aq_delivery::main_sync::Scope::new(project, repository, 1, "refs/heads/main");
+    let followed = aq_delivery::main_sync::MainFollower::new(&pool, socket, || {
+        chrono::Utc::now().timestamp_millis() as u64
+    })
+    .current(&scope)
+    .await
+    .unwrap();
+    assert_eq!(followed.head, child.c);
+    // aq-git's observation uses wall time; keep the synthetic host clock current.
+    prepared
+        .clock
+        .store(chrono::Utc::now().timestamp_millis(), Ordering::SeqCst);
+    worker_assembly::record_operator_availability(&prepared.case).await;
     server.abort();
     let cfg = Arc::make_mut(&mut prepared.case.env.env.state.config);
     let revision = cfg.profiled_execution.as_ref().unwrap().revision + 1;
+    let mut child_policy = cfg.profiled_execution.as_ref().unwrap().projects[0].clone();
+    child_policy.source = aq_admission::SourceSelection::NamedRef {
+        reference: Label::new("refs/heads/main").unwrap(),
+    };
+    child_policy.retention_handle = followed.retention_handle;
     let mut restored = (*original).clone();
+    restored.projects.push(child_policy);
     restored.revision = revision;
     cfg.profiled_execution = Some(Arc::new(restored));
     policies::install(&prepared.case.env.env.state)
@@ -402,17 +449,17 @@ async fn record_merge(
         retained_publication::identity(&mut tx, project, report.report_id, &digest, repository)
             .await
             .unwrap();
-    let target = aq_delivery::commands::DeliveryTarget {
-        git: GitTarget {
+    let target = aq_delivery::commands::onboarded_target(
+        &mut *tx,
+        project,
+        GitTarget {
             repository_id: repository,
             binding_generation: 1,
         },
-        github: aq_delivery::GitHubRepository {
-            owner: "fixture".into(),
-            name: repository.to_string(),
-        },
-        default_branch: "main".into(),
-    };
+    )
+    .await
+    .unwrap()
+    .expect("the bound project's configured delivery target");
     let merged = external_merge::Merged {
         pull_request: 7,
         url: format!("https://github.com/fixture/{repository}/pull/7"),
@@ -568,4 +615,51 @@ pub(super) async fn assert_settlements(
     println!(
         "M10_JOINED_SETTLEMENT child_settlements=1 parent_settlements=1 child_republished=false graph_completion_writes=2"
     );
+}
+
+/// Both project policies remain enabled: completed Graph tasks yield no pickup.
+pub(super) async fn assert_no_offers(state: &aq_server::AppState, case: &Case) {
+    assert_eq!(
+        state
+            .config
+            .profiled_execution
+            .as_ref()
+            .unwrap()
+            .projects
+            .iter()
+            .filter(|p| p.enabled)
+            .count(),
+        2
+    );
+    let mut poll = case.request.clone();
+    poll.operation_id = Uuid::new_v4();
+    let response = aq_server::build_worker_router(state.clone())
+        .oneshot(
+            axum::http::Request::post("/v1/worker/profiled/poll")
+                .header(
+                    "authorization",
+                    format!("Bearer {}", case.env.env.credential),
+                )
+                .header("content-type", "application/json")
+                .header("aq-workspace-expansion", "1")
+                .body(axum::body::Body::from(serde_json::to_vec(&poll).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    let page = aq_profiled_state::git_author::decode_poll_reply(&bytes, &poll).unwrap();
+    assert!(page.offers.is_empty());
+    native_offer::assembled(case).await;
+    let attempts: i64 = sqlx::query_scalar("SELECT count(*) FROM execution_attempts")
+        .fetch_one(&case.env.env.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        attempts, 2,
+        "one child and one parent attempt after restart"
+    );
+    println!("M10_RESTART_POLL offers=0 attempts=2 enabled_projects=2");
 }
