@@ -407,7 +407,7 @@ async fn record_merge(
             repository_id: repository,
             binding_generation: 1,
         },
-        github: aq_delivery::policy::GitHubRepository {
+        github: aq_delivery::GitHubRepository {
             owner: "fixture".into(),
             name: repository.to_string(),
         },
@@ -428,15 +428,15 @@ async fn record_merge(
         task_branch: task_branch(identity.task_id)
             .trim_start_matches("refs/heads/")
             .into(),
-        pull: aq_delivery::policy::TaskPullRequest {
-            pull_request: aq_delivery::policy::PullRequest {
+        pull: aq_delivery::TaskPullRequest {
+            pull_request: aq_delivery::PullRequest {
                 number: 7,
                 url: merged.url.clone(),
                 head_sha: identity.head.clone(),
                 base_branch: "main".into(),
                 base_sha: head.into(),
-                state: aq_delivery::policy::PullRequestState::Merged,
-                mergeability: aq_delivery::policy::Mergeability::Unknown,
+                state: aq_delivery::PullRequestState::Merged,
+                mergeability: aq_delivery::Mergeability::Unknown,
             },
             head_branch: task_branch(identity.task_id)
                 .trim_start_matches("refs/heads/")

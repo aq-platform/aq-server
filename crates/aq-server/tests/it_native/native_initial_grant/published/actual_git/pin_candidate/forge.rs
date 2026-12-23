@@ -2,7 +2,7 @@
 //! actually squashed the local remote; this peer supplies its exact PR identity.
 use aq_delivery::{
     github::{GitHubApiError, GitHubResult},
-    policy::*,
+    *,
 };
 
 pub(super) struct Forge {
