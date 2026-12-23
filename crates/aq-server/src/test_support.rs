@@ -729,6 +729,28 @@ pub async fn checkpoint_child_receipts(
     .await
 }
 
+/// The retention handle a successor's lease of `commit` uses for its LFS custody.
+#[cfg(feature = "test-support")]
+pub async fn lfs_parent_handle(
+    state: &crate::AppState,
+    project: Uuid,
+    task: Uuid,
+    repository: aq_delivery::source_checks::Repository,
+    commit: &str,
+) -> Result<Uuid, crate::error::AppError> {
+    use crate::source_retention::profiled_base::workspace::children::{Parent, parent_handle};
+    parent_handle(
+        state,
+        Parent {
+            project,
+            task,
+            repository,
+            commit,
+        },
+    )
+    .await
+}
+
 #[cfg(feature = "test-support")]
 pub async fn release_settled_child_receipts(
     state: &crate::AppState,

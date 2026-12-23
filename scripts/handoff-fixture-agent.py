@@ -121,6 +121,21 @@ def main():
     if work != Path("/aq/work") or os.environ.get("AQ_CHANNEL") != CHANNEL:
         raise RuntimeError("expected the attempt-scoped sandbox channel")
     socket = CHANNEL.removeprefix("unix:")
+    # A sibling CI case starts with this marker and a plain, asset-free base.
+    # Leave X7's plain handoff protocol unchanged.
+    from lfs_custody_fixture import MARKER as LFS_MARKER, PATH as LFS_PATH, facts, history, versions
+    if (work / LFS_MARKER).exists():
+        if (work / LFS_PATH).exists():
+            expected = facts(versions()[0])
+            actual = facts((work / LFS_PATH).read_bytes())
+            if actual != expected:
+                raise RuntimeError("cold worker did not materialize the retained asset")
+            observe("lfs-successor", materialized=actual)
+        else:
+            saved = history(work, lambda message: record(socket, message))
+            observe("lfs-first", **saved)
+        while True:
+            time.sleep(10)
     if not (work / MARKER).exists():
         first(socket, work)
     elif not (work / RESUMED).exists():
