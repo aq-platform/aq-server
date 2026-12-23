@@ -38,4 +38,4 @@ CREATE TRIGGER retained_publication_lease_receipt_immutable BEFORE UPDATE OR DEL
  FOR EACH ROW EXECUTE FUNCTION delivery_immutable();
 
 SET LOCAL lock_timeout TO DEFAULT;
-UPDATE meta SET value='347' WHERE key='state_format_version';
+UPDATE meta SET value='348' WHERE key='state_format_version';
