@@ -1,3 +1,5 @@
+mod guarded;
+
 use super::*;
 use aq_server::profiled_execution::disposition::source_loss::{CustodyReport, record_custody};
 use std::sync::{Arc, Mutex};
@@ -54,20 +56,28 @@ async fn custody(
         sandbox_present: false,
         checkpoints_present: false,
     };
+    let (status, body) = post_custody(f, &report, Some(&f.credential)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    report
+}
+
+async fn post_custody(
+    f: &Fixture,
+    report: &CustodyReport,
+    credential: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut request = Request::post("/v1/worker/profiled/source-custody")
+        .header("content-type", "application/json");
+    if let Some(credential) = credential {
+        request = request.header("authorization", format!("Bearer {credential}"));
+    }
     let response = aq_server::build_worker_router(f.state.clone())
-        .oneshot(
-            Request::post("/v1/worker/profiled/source-custody")
-                .header("content-type", "application/json")
-                .header("authorization", format!("Bearer {}", f.credential))
-                .body(Body::from(json!(report).to_string()))
-                .unwrap(),
-        )
+        .oneshot(request.body(Body::from(json!(report).to_string())).unwrap())
         .await
         .unwrap();
     let status = response.status();
     let body = to_bytes(response.into_body(), 16384).await.unwrap();
-    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    report
+    (status, serde_json::from_slice(&body).unwrap())
 }
 
 async fn dispose(
@@ -139,6 +149,11 @@ async fn central(
     ));
     let head = Arc::new(Mutex::new(None::<String>));
     let shown = head.clone();
+    let try_ref = format!(
+        "{}{}",
+        aq_delivery::git_grant::TRY_PREFIX,
+        start.binding.attempt_id
+    );
     let peer = tokio::spawn(async move {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
@@ -147,14 +162,16 @@ async fn central(
             reader.read_line(&mut line).await.unwrap();
             let req: Value = serde_json::from_str(&line).unwrap();
             assert_eq!(req["operation"], "ref.show");
-            assert_eq!(req["params"]["ref"], task_ref);
-            let oid = shown
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|s| json!({"algorithm":"sha1","hex":s}));
+            let reference = &req["params"]["ref"];
+            let oid = if reference == &task_ref {
+                shown.lock().unwrap().clone()
+            } else {
+                assert_eq!(reference, &try_ref);
+                Some("e".repeat(40))
+            };
+            let oid = oid.map(|hex| json!({"algorithm":"sha1","hex":hex}));
             let reply = json!({"protocol_version":1,"request_id":req["request_id"],"ok":true,
-                "result":{"ref":task_ref,"oid":oid}});
+                "result":{"ref":reference,"oid":oid}});
             reader
                 .get_mut()
                 .write_all(format!("{reply}\n").as_bytes())

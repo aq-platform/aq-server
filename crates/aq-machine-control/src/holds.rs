@@ -119,6 +119,9 @@ pub fn phrase(code: &str) -> String {
         }
         "paused" => "it is paused",
         "lost_attempt_release_not_admitted" => "the retry of its lost attempt was not admitted",
+        crate::fresh::HANDOFF_HOLD => {
+            "its handed-off attempt's saved work can never become the successor's base (retry with fresh=true to start from the project's current source)"
+        }
         "handoff_successor_stuck" => {
             "its handoff successor was refused on every poll for 10 minutes (AQ keeps trying it)"
         }
@@ -127,6 +130,9 @@ pub fn phrase(code: &str) -> String {
         }
         "route_class_unassigned" => {
             "its route names a class with no assigned profile, so it is routed again"
+        }
+        "retry_holder_node_offline_stop_not_proven" => {
+            "its held attempt's node has no fresh slot report and the attempt's stop is not proven, so neither a delivery rerun nor a replacement can end the hold"
         }
         "returns_exhausted" => "delivery reached its repair-return limit for its result",
         "delivery_policy_held" => "the delivery playbook's policy held its result",
@@ -382,6 +388,7 @@ pub fn is_hold(code: &str) -> bool {
             "never_granted_retry_bound_exhausted"
                 | "replacement_project_revision_changed"
                 | "replacement_after_unpublished_delivery_needs_new_source"
+                | crate::fresh::HANDOFF_HOLD
                 | "stall_quarantined"
                 | "handoff_successor_stuck"
                 | "replacement_successor_stuck"

@@ -242,6 +242,8 @@ struct Forge {
     merge_observation: Mutex<Option<aq_delivery::TaskPullRequest>>,
     merge_reads: AtomicUsize,
     enqueues: Mutex<Vec<String>>,
+    /// Pull requests withdrawn from the merge queue (task 5b1f3e0e).
+    dequeues: Mutex<Vec<u64>>,
 }
 impl Forge {
     fn pull_request(number: u64, head: &str) -> PullRequest {
@@ -382,6 +384,10 @@ impl GitHubAdapter for Forge {
         Ok(MergeOutcome::Enqueued {
             enqueued_at_ms: NOW as i64,
         })
+    }
+    async fn dequeue(&self, _: &GitHubRepository, number: u64) -> GitHubResult<bool> {
+        self.dequeues.lock().unwrap().push(number);
+        Ok(true)
     }
     async fn close(&self, _: &GitHubRepository, _: u64) -> GitHubResult<PullRequest> {
         unread()

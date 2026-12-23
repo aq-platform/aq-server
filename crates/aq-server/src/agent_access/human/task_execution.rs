@@ -103,25 +103,125 @@ async fn authorize(
     })
 }
 
+/// What [`rerun_held_delivery`] marked: the held result, the reason delivery held it for,
+/// and whether delivery already held it again for that same reason after an earlier owner
+/// retry reran it (a loop a supervisor must see).
+struct Rerun {
+    result: Uuid,
+    reason: Option<String>,
+    rehold: bool,
+}
+impl Rerun {
+    fn outcome(self) -> Outcome {
+        let mut receipts = vec![existing::entity("delivery_rerun", self.result, None)];
+        if let Some(reason) = self.reason {
+            if self.rehold {
+                receipts.push(existing::entity(DELIVERY_RERUN_REHOLD, &reason, None));
+            }
+            receipts.push(existing::entity("delivery_hold", reason, None));
+        }
+        Outcome::confirmed(receipts, vec![])
+    }
+}
+/// The receipt of a delivery rerun whose result delivery held again for the same hold code
+/// after an earlier `task.retry` reran it; its id is that hold code.
+const DELIVERY_RERUN_REHOLD: &str = "delivery_rerun_rehold";
+
 /// The result of `task` that delivery holds while its attempt keeps the
 /// task, marked to be announced again: its hold digest is cleared, so the
 /// next delivery pass sees its facts as moved (within `decision_repeat_ms`).
 /// The owner's retry starts the task's repair-return count again.
-async fn rerun_held_delivery(state: &AppState, task: Uuid) -> Result<Option<Uuid>> {
-    sqlx::query_scalar(
-        "WITH held AS (
-           UPDATE delivery_decisions d SET facts_digest='' FROM profiled_result_heads h
-           JOIN execution_attempts a ON a.attempt_id=h.attempt_id
-           WHERE d.task_id=$1 AND d.decision='held' AND h.report_id=d.result_id
-             AND a.task_id=d.task_id AND a.holds_task
-           RETURNING d.result_id
-         ), reset AS (
-           UPDATE delivery_tasks SET returns=0 WHERE task_id=$1 AND EXISTS(SELECT FROM held)
-         )
-         SELECT result_id FROM held",
+async fn rerun_held_delivery(state: &AppState, task: Uuid) -> Result<Option<Rerun>> {
+    let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
+    // Delivery decided again since an earlier retry reran this result (its digest is set
+    // again) and holds it for the reason that retry's receipt named.
+    let held: Option<(Uuid, Option<String>, bool)> = sqlx::query_as(
+        "SELECT d.result_id,d.reason,COALESCE(d.facts_digest,'')<>'' AND EXISTS(
+             SELECT 1 FROM dashboard_operations o WHERE o.kind='task.retry'
+               AND o.disposition='confirmed'
+               AND o.response->'receipt_refs' @> jsonb_build_array(
+                 jsonb_build_object('type','delivery_rerun','id',d.result_id::text),
+                 jsonb_build_object('type','delivery_hold','id',d.reason)))
+         FROM delivery_decisions d JOIN profiled_result_heads h ON h.report_id=d.result_id
+         JOIN execution_attempts a ON a.attempt_id=h.attempt_id
+         WHERE d.task_id=$1 AND d.decision='held' AND a.task_id=d.task_id AND a.holds_task
+         FOR UPDATE OF d",
     )
     .bind(task)
-    .fetch_optional(&state.store.pool)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(crate::error::db)?;
+    let Some((result, reason, rehold)) = held else {
+        return Ok(None);
+    };
+    sqlx::query("UPDATE delivery_decisions SET facts_digest='' WHERE result_id=$1")
+        .bind(result)
+        .execute(&mut *tx)
+        .await
+        .map_err(crate::error::db)?;
+    sqlx::query("UPDATE delivery_tasks SET returns=0 WHERE task_id=$1")
+        .bind(task)
+        .execute(&mut *tx)
+        .await
+        .map_err(crate::error::db)?;
+    tx.commit().await.map_err(crate::error::db)?;
+    Ok(Some(Rerun {
+        result,
+        reason,
+        rehold,
+    }))
+}
+
+/// Whether delivery holds the current result of the attempt that keeps `task`.
+async fn held_delivery(state: &AppState, task: Uuid) -> Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM delivery_decisions d
+         JOIN profiled_result_heads h ON h.report_id=d.result_id
+         JOIN execution_attempts a ON a.attempt_id=h.attempt_id
+         WHERE d.task_id=$1 AND d.decision='held' AND a.task_id=d.task_id AND a.holds_task)",
+    )
+    .bind(task)
+    .fetch_one(&state.store.pool)
+    .await
+    .map_err(crate::error::db)
+}
+
+/// The refusal of a retry whose held attempt sits on a node with no fresh slot report and
+/// has no verified stop: neither a rerun nor a replacement can end the hold until the node
+/// reports again or the stop is proven. A refusal carries no receipt references, so the
+/// attempt and its node are logged with it.
+const OFFLINE_STOP_NOT_PROVEN: &str = "retry_holder_node_offline_stop_not_proven";
+fn offline_stop_not_proven(
+    holder: &crate::profiled_execution::stopped_settlement::OfflineHolder,
+) -> Outcome {
+    tracing::info!(attempt = %holder.attempt, node = %holder.node, report = ?holder.report_state,
+        "task.retry refused: the held attempt's node is offline and its stop is not proven");
+    Outcome::refused(OFFLINE_STOP_NOT_PROVEN)
+}
+
+/// Only source conflicts verified for the retained report bypass delivery.
+async fn held_conflict_needs_worker(state: &AppState, task: Uuid) -> Result<bool> {
+    let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
+    let Some(result) = aq_delivery::git_grant::held_report(&mut *conn, task)
+        .await
+        .map_err(crate::error::db)?
+    else {
+        return Ok(false);
+    };
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM playbook_host_operations o
+         JOIN delivery_pushed_results p ON p.report_id=$2
+         JOIN profiled_result_heads h ON h.report_id=p.report_id
+         WHERE o.subject_id=$1::uuid::text
+           AND o.request#>>'{result_ready,result_id}'=p.report_id::text
+           AND o.request#>>'{result_ready,attempt_id}'=h.attempt_id::text
+           AND COALESCE(o.request->>'result_head',o.request->>'expected_head_sha')=p.head
+           AND o.command_name IN ('pull_request.await_checks','pull_request.merge')
+           AND o.status='conflict')",
+    )
+    .bind(task)
+    .bind(result)
+    .fetch_one(&mut *conn)
     .await
     .map_err(crate::error::db)
 }
@@ -676,21 +776,42 @@ async fn execute(
         {
             return Ok(stale_or_overridden(task, prior_override));
         }
-        // A result delivery holds goes back to delivery, which decides again
-        // from its current facts. No agent starts (self-repair P25).
-        if !p.fresh
-            && let Some(result) = rerun_held_delivery(state, task).await?
-        {
-            return Ok(Outcome::confirmed(
-                vec![existing::entity("delivery_rerun", result, None)],
-                vec![],
-            ));
-        }
-        let owner_operation = anchor.as_ref().map(|_| p.operation_id);
-        // B4 checks stop, source and effects for the same predecessor as the scheduler.
+        // Conflicts need a worker; rerunnable holds stay with delivery.
         let now = now(state)?;
         let mut assessment =
             replacement::assess_task_for_revision(state, task, now, revision).await?;
+        let exhausted = if explicit_reason(request) {
+            holds::current(&state.store.pool, p.project_id, task)
+                .await
+                .map_err(|_| AppError::Internal)?
+                .is_some_and(|h| h.reason == "lineage_retry_budget_exhausted")
+                || assessment.blocked() == Some("lineage_retry_budget_exhausted")
+        } else {
+            false
+        };
+        let worker_repair = held_conflict_needs_worker(state, task).await? || exhausted;
+        // A held result whose attempt sits on a node with no fresh slot report: no worker
+        // reports or settles it again, so a delivery rerun alone would only hold it again.
+        let offline = if !p.fresh && !worker_repair && held_delivery(state, task).await? {
+            crate::profiled_execution::stopped_settlement::offline_holder(state, task).await?
+        } else {
+            None
+        };
+        if let Some(holder) = offline.as_ref().filter(|h| !h.stop_proven) {
+            return Ok(offline_stop_not_proven(holder));
+        }
+        let offline_release = offline
+            .as_ref()
+            .is_some_and(crate::profiled_execution::stopped_settlement::OfflineHolder::releasable);
+        if !p.fresh
+            && !worker_repair
+            && !offline_release
+            && let Some(rerun) = rerun_held_delivery(state, task).await?
+        {
+            return Ok(rerun.outcome());
+        }
+        let owner_operation = anchor.as_ref().map(|_| p.operation_id);
+        // B4 checks stop, source and effects for the same predecessor as the scheduler.
         let held = assessment.blocked();
         if held == Some(replacement::OWNER_QUESTION_PENDING) {
             return Ok(Outcome::refused(replacement::OWNER_QUESTION_PENDING));
@@ -749,10 +870,14 @@ async fn execute(
         let at = (p.project_id, task);
         let limit = sql::limit_hold(&state.store.pool, at, &assessment).await;
         let limit = limit.map_err(|_| AppError::Internal)?;
-        let limit = if quarantine {
-            Some("stall_quarantined")
-        } else {
-            limit
+        let limit = match assessment.blocked() {
+            _ if quarantine => Some("stall_quarantined"),
+            // Delivery holds a result of a proven-stopped offline attempt that waits on no
+            // decision only delivery can make: the owner's retry overrides it like a policy hold.
+            Some("delivery_result_held") if offline_release && limit.is_none() => {
+                Some("delivery_policy_held")
+            }
+            _ => limit,
         };
         if let Some(code) = limit {
             let reason = request.reason.as_deref().map(str::trim);

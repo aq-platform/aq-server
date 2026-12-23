@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 pub(crate) mod creation;
+mod reapprove;
 mod request_body;
 mod source;
 mod store;
@@ -74,6 +75,10 @@ enum Resolution {
 }
 pub(crate) fn owner_routes() -> Router<AppState> {
     Router::new()
+        .route(
+            "/api/workspace-bindings/reapprove",
+            post(reapprove::reapprove),
+        )
         .route(
             "/api/projects/{home}/tasks/{task}/workspace",
             get(show).post(request),

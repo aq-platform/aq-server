@@ -6,7 +6,7 @@ Every input is selected by an exact protected identity:
 
 | Input | Pin | Where |
 | --- | --- | --- |
-| aq-worker source | `24dd8c02e92da5a3b0e6947e03c88669a6f73d36` on aq-worker `main`, archive `c2aa3056…` | `vendor/worker-candidate.json`, vendored archive |
+| aq-worker source | `a14e90613a43fd0da76ed7a18aea721ff64c935c` on aq-worker `main`, archive `c56b9f55…` | `vendor/worker-candidate.json`, vendored archive |
 | aq-git source | `71a9f7bd3edf807403d548492361b75c4c70a89e` on aq-git `main`, archive `711d850f…` | `vendor/git-candidate.json`, fetched in the build |
 | aq-git executable | built per image from that source; identity in its attestation | `/usr/share/agent-q/aq-git-build.json` |
 | Git | 2.56.0 source release `26c56c29…` | vendored `vendor/aq-git-0.2.0/git-2.56.0.tar.xz` |
@@ -21,7 +21,7 @@ again.
 
 The protected checks behind each pin are listed under `protected_checks` in
 the manifests: aq-git correctness run 50299512293, aq-worker tests and packaged
-native Git workspaces run 50689350395, and build/publish run 50689350417. Worker
+native Git workspaces run 51277164398, and build/publish run 51277164478. Worker
 CI proves the worker's own image. Product qualification still needs the
 product image checks below.
 

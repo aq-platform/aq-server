@@ -421,8 +421,7 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
     .await
     {
         Ok(history) => history,
-        Err(tool) => {
-            let reason = aq_role_settings::refusals::OfferRefusal::RouteToolUnavailable { tool };
+        Err(reason) => {
             return Err(crate::role_settings::offer_refused(
                 state,
                 task.task_id,

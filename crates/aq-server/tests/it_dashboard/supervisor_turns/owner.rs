@@ -224,7 +224,7 @@ async fn supervisor_activates_a_draft_through_the_owner_mount() {
 #[tokio::test]
 async fn supervisor_reads_swarm_and_supervisor_list_through_the_owner_mount() {
     let o = owner().await;
-    for name in ["dashboard.swarm", "supervisor.list"] {
+    for name in ["dashboard.swarm", "worker.list", "supervisor.list"] {
         let path = owner_path(name);
         let (status, out) = o.supervisor("GET", path, None).await;
         assert_eq!(status, StatusCode::OK, "{name} {path}: {out}");
@@ -646,6 +646,8 @@ async fn project_supervisor_is_refused_outside_its_project() {
         ("task.activate", activate),
         ("task.list", list),
         ("dashboard.swarm", json!({})),
+        // Inventory remains refused even for our own project: build evidence
+        // is attached to authorized attempts through attempt.show/task.work.
         ("worker.list", json!({})),
         ("playbook.source.list", json!({})),
     ] {
@@ -653,6 +655,11 @@ async fn project_supervisor_is_refused_outside_its_project() {
         assert_eq!(status, StatusCode::FORBIDDEN, "{name}: {out}");
         assert_eq!(out["message"], REFUSAL, "{name}: {out}");
     }
+    // Supplying our own project to the inventory route cannot widen access.
+    let path = format!("/api/workers?project_id={}", o.project);
+    let (status, out) = o.supervisor("GET", &path, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
+    assert_eq!(out["message"], REFUSAL, "{out}");
     assert!(o.graph.posts.lock().unwrap().is_empty(), "nothing written");
 }
 

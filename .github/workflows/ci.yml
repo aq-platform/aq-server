@@ -77,6 +77,8 @@ jobs:
           python3 scripts/test-worker-session-vendor.py
       - name: Verify the worker parser/catalog drift check
         run: python3 scripts/test-observation-parsers.py
+      - name: Verify recovery smoke restart comparisons (no Docker)
+        run: python3 scripts/test-recovery-smoke.py
       - name: Verify the pinned independent session contract
         run: python3 scripts/check-session-contract.py
       - name: Verify pinned aq-git sources and Docker build stages
@@ -87,6 +89,12 @@ jobs:
         run: |
           python3 scripts/test-git-candidate.py
           python3 scripts/test-git-image-checks.py
+      - name: Two-worker recovery driver tests (recorded backend; not image results)
+        run: |
+          python3 scripts/test-handoff-smoke.py
+          python3 scripts/test-child-pin-replay.py
+      - name: LFS custody driver, boundary and real Git LFS channel fixture tests
+        run: python3 scripts/test-lfs-custody.py --download-lfs
       - name: Verify the pinned dashboard release and server image wiring
         run: |
           python3 scripts/check-dashboard-candidate.py
@@ -97,6 +105,8 @@ jobs:
         run: |
           python3 scripts/test-content-mtimes.py
           python3 scripts/test-supervisor-release-cache.py
+      - name: Verify host release failure diagnostics
+        run: python3 scripts/test-log-build.py
       - name: Verify the pinned playbook source closure
         run: python3 scripts/check-playbook-source.py
       - name: Verify the pinned independent lifecycle contract
@@ -382,13 +392,24 @@ jobs:
           -E 'test(/^playbook_host9::delivery::/) | test(/^playbook_delivery_document::/) | test(/^repository_onboarding::/)
           | test(/^playbook_environments::/) | test(/^playbook_host9::environments::/) | test(/^worker_environments::/)
           | test(/^agent_access::environment_try::/) | test(=agent_route_grants::route_contracts_publish_the_grant_each_route_checks)
-          | test(/^native_offers::environments::/) | test(=native_offers::handoff::workspace_service_falls_back_then_resumes_with_provider_under_the_same_pinned_role)
-          | test(=native_offers::handoff::workspace_requests::unavailable_service_request_is_refused_without_recording_or_checkpointing)
+          | test(/^native_offers::environments::/) | test(/^native_offers::handoff::/)
           | test(/^granted_closure::attested::/) | test(/::successor_needs_requires_an_exact_quiescent_predecessor$/)
-          | test(/^profiled_results::auto_settlement56::playbook::/)'
+          | test(/^profiled_results::auto_settlement56::playbook::/)
+          | test(/^profiled_results::auto_settlement56::delivered_ancestry::independent_delivery::/)'
       - name: Qualify retained parent and child source custody
+        env:
+          AQ_TEST_CHILD_REPLAY_ROOT: ${{ runner.temp }}/child-pin-replay/fixtures
+          AQ_TEST_CHILD_REPLAY_EVIDENCE: ${{ runner.temp }}/child-pin-replay/evidence
         if: needs.postgres-only.outputs.scope != 'domains' || contains(needs.postgres-only.outputs.domains, 'it_native') || contains(needs.postgres-only.outputs.domains, 'it_profiled')
         run: bash crates/aq-server/tests/check-child-source-custody.sh
+      - name: Retain child bundle replay fixtures and runtime evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: child-pin-replay
+          path: ${{ runner.temp }}/child-pin-replay
+          if-no-files-found: ignore
+          retention-days: 7
       # One aq-server build with the research loops flag (epic research-loops).
       - name: Research loops
         run: python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-server --features research_loops --test it_schema --test it_native --test it_playbook -E 'test(/^research_batch::/) | test(/^research_loop::/) | test(/^research_loops_migration::/) | test(/^native_offers::ancestry::/) | test(/^native_offers::project_execution::/) | test(/^playbook_authoring::registration::a_source_may_register_research_commands_and_the_round_event$/)'
@@ -526,11 +547,66 @@ jobs:
       - name: cargo test --workspace --doc
         run: cargo test --workspace --locked --doc
 
+  # Build the shipped controller from the committed vendor archive. The git-build
+  # target and synthetic/checkpoint runtimes alone do not exercise this path.
+  worker-image:
+    needs: postgres-only
+    if: needs.postgres-only.outputs.scope != 'docs'
+    name: build worker image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Read the release worker arguments and verify committed vendor inputs
+        id: worker
+        run: |
+          python3 scripts/release-build-preflight.py
+          python3 scripts/test-release-build-preflight.py
+          worker_revision=$(python3 scripts/check-worker-candidate.py --official --revision)
+          worker_version=$(python3 -c 'import json; print(json.load(open("vendor/worker-candidate.json"))["version"])')
+          worker_archive_sha256=$(python3 -c 'import json; print(json.load(open("vendor/worker-candidate.json"))["archive_sha256"])')
+          state_format=$(python3 scripts/migration_catalog.py)
+          protocol_source=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["dependencies"]["aq-protocol"]["path"] + "/src/lib.rs")')
+          protocol_max=$(sed -n 's/^pub const SUPPORTED_WORKER_PROTOCOLS: (u32, u32) = ([0-9][0-9]*, \([0-9][0-9]*\));$/\1/p' "$protocol_source")
+          if [[ ! "$state_format" =~ ^[0-9]+$ || ! "$protocol_max" =~ ^[0-9]+$ ]]; then
+            echo "::error::cannot read state format or worker protocol"
+            exit 1
+          fi
+          {
+            echo "revision=$worker_revision"
+            echo "version=$worker_version"
+            echo "archive_sha256=$worker_archive_sha256"
+            echo "state_format=$state_format"
+            echo "protocol_max=$protocol_max"
+          } >>"$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build Dockerfile.worker through the production worker target
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile.worker
+          target: worker
+          platforms: linux/amd64
+          push: false
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=worker-image
+          cache-to: type=gha,scope=worker-image,mode=max
+          build-args: |
+            AQ_SOURCE_REVISION=${{ steps.worker.outputs.revision }}
+            AQ_WORKER_ARCHIVE_SHA256=${{ steps.worker.outputs.archive_sha256 }}
+            AQ_VERSION=${{ steps.worker.outputs.version }}
+            AQ_STATE_FORMAT=${{ steps.worker.outputs.state_format }}
+            AQ_PROTOCOL_MAX=${{ steps.worker.outputs.protocol_max }}
+            CARGO_PROFILE=ci-image
+
   # The one check that reports the whole test suite. `if: always()` makes it
   # run (and fail) when a shard fails or is skipped, instead of being skipped.
   tests:
     name: tests
-    needs: [postgres-only, tests-build, tests-shard-1, tests-shard-2, tests-shard-3, tests-shard-4, tests-shard-5, tests-shard-6, tests-extra, tests-release-features, tests-scoped-playbooks, tests-doc, smoke, execution-smoke, recovery-smoke, update-lifecycle, checkpoint-runtime, musl]
+    needs: [postgres-only, tests-build, tests-shard-1, tests-shard-2, tests-shard-3, tests-shard-4, tests-shard-5, tests-shard-6, tests-extra, tests-release-features, tests-scoped-playbooks, tests-doc, smoke, execution-smoke, recovery-smoke, update-lifecycle, checkpoint-runtime, checkpoint-handoff, lfs-custody, musl, git-qualification, git-rollout, worker-image]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -552,6 +628,10 @@ jobs:
               expected.add("musl")
           if os.environ["EVENT"] in {"pull_request", "merge_group"} or scope != "docs":
               expected.add("tests-release-features")
+          if scope != "docs":
+              expected.update(["git-qualification", "git-rollout", "worker-image"])
+          if scope == "full" or jobs["postgres-only"]["outputs"].get("images") == "true":
+              expected.add("lfs-custody")
           if os.environ["EVENT"] != "pull_request":
               if scope != "docs":
                   expected.update(["tests-build", "tests-extra", "tests-scoped-playbooks"])
@@ -560,7 +640,7 @@ jobs:
                   expected.add("tests-doc")
               if scope == "full" or jobs["postgres-only"]["outputs"].get("images") == "true":
                   expected.update(["smoke", "execution-smoke", "recovery-smoke", "update-lifecycle",
-                                   "checkpoint-runtime"])
+                                   "checkpoint-runtime", "checkpoint-handoff"])
           missing = (expected | shards) - jobs.keys()
           if missing:
               raise SystemExit(f"Missing CI results: {sorted(missing)}")
@@ -575,6 +655,79 @@ jobs:
               if state["result"] != wanted:
                   raise SystemExit(f"{job}: expected {wanted}, got {state['result']}")
           PYTHON
+
+  # Git workspaces X8 qualification driver (docs/operations/git-qualification.md).
+  # Hermetic: generated file:// fixtures, a local GitHub API stub and fake
+  # tokens. The fixture run uses this runner's Linux Docker, so its Docker
+  # stage is linux_simulation and stays pending. Nothing here is GitHub or
+  # Docker Desktop evidence; trusted runs are git-qualification.yml.
+  git-qualification:
+    needs: postgres-only
+    if: needs.postgres-only.outputs.scope != 'docs'
+    name: git qualification driver (fixtures)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Driver and negative-path tests (fake GitHub, Docker and scenario)
+        run: python3 -W error::ResourceWarning scripts/test-git-qualification.py -v
+      - name: Fixture run of every stage (real git, git-lfs and Linux Docker)
+        run: python3 scripts/git-qualification.py fixture-run --report-dir "$RUNNER_TEMP/git-qualification"
+      - name: The X9 gate reads the fixture report as synthetic only
+        run: |
+          python3 - "$RUNNER_TEMP/git-qualification" <<'PYTHON'
+          import json, pathlib, subprocess, sys
+          reports = pathlib.Path(sys.argv[1])
+          (report,) = reports.glob("sha256-*.json")
+          digest = "sha256:" + report.stem.split("-", 1)[1]
+          out = subprocess.run([sys.executable, "scripts/git-rollout.py", "gate", "--candidate", digest,
+                                "--report-dir", str(reports)], capture_output=True, text=True, check=True).stdout
+          doc = json.loads(out)
+          decisions = {s["stage"]: s["decision"] for s in doc["stages"]}
+          assert doc["real"] == {} and doc["synthetic"] and doc["report"]["mode"] == "fixture", doc
+          assert decisions.pop("ordinary") == "enable" and set(decisions.values()) == {"pending"}, decisions
+          (reports / "x9-gate.json").write_text(out)
+          print(json.dumps(decisions))
+          PYTHON
+      - name: Retain the fixture report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: git-qualification-fixture
+          path: ${{ runner.temp }}/git-qualification
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Git workspaces X9 staged rollout drill (docs/operations/git-rollout.md).
+  # Lean and hermetic: real Git on generated file:// sources, a fixture
+  # control plane, no images. Its results are mode "fixture", never rollout
+  # evidence; the gate step reads only the candidate's trusted X8 report.
+  git-rollout:
+    needs: postgres-only
+    if: needs.postgres-only.outputs.scope != 'docs'
+    name: git rollout drill (fixtures)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Driver and negative-path tests
+        run: python3 -W error::ResourceWarning scripts/test-git-rollout.py -v
+      - name: Upgrade, staged rollout and rollback drill (every case)
+        run: python3 scripts/git-rollout.py drill --evidence-dir "$RUNNER_TEMP/git-rollout"
+      - name: Evidence summary from the drill's telemetry
+        run: python3 scripts/git-rollout.py summary --drill-evidence "$RUNNER_TEMP/git-rollout/evidence.json" | tee "$RUNNER_TEMP/git-rollout/summary.json"
+      - name: Retain the drill evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: git-rollout-drill
+          path: ${{ runner.temp }}/git-rollout
+          if-no-files-found: ignore
+          retention-days: 7
 
   # The static updater and v2 CLI that release.yml ships, built the same way,
   # so musl breakage shows up here rather than at tag time.
@@ -699,6 +852,19 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+      - name: Install Rust for the pinned worker regression tests
+        run: |
+          toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$toolchain" --profile minimal --component rustfmt
+      - name: Export the pinned Git runtime for the worker regression tests
+        run: |
+          docker build --target git-build -f Dockerfile.worker -t aq-checkpoint-test-git .
+          container=$(docker create aq-checkpoint-test-git)
+          trap 'docker rm -f "$container"; docker image rm aq-checkpoint-test-git' EXIT
+          docker cp "$container:/opt/aq-git-runtime" "$RUNNER_TEMP/checkpoint-git"
+          sudo ln -s "$RUNNER_TEMP/checkpoint-git" /opt/aq-git-runtime
+      - name: Verify merge checkpoints against the pinned worker
+        run: python3 scripts/test-worker-merge-checkpoint.py
       - name: Start the dedicated rootless sandbox daemon
         run: scripts/ci-sandbox-socket
       - name: scripts/checkpoint-runtime.py ci
@@ -712,6 +878,108 @@ jobs:
           name: checkpoint-runtime
           path: ${{ runner.temp }}/checkpoint-runtime
           if-no-files-found: ignore
+          retention-days: 7
+
+  # CI-only two-worker recovery test (Git workspaces X7): a disposable
+  # PostgreSQL, Graph, central aq-git and server stack with two run-native
+  # service nodes built from the X7a runtime. Qualify the graceful handoff
+  # before enabling the fault matrix (docs/operations/two-worker-recovery.md).
+  checkpoint-handoff:
+    needs: postgres-only
+    name: two-worker recovery
+    if: github.event_name != 'pull_request' && (needs.postgres-only.outputs.scope == 'full' || needs.postgres-only.outputs.images == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Start the dedicated rootless sandbox daemon
+        run: scripts/ci-sandbox-socket
+      - name: scripts/handoff-smoke --require-all
+        env:
+          AQ_HANDOFF_EVIDENCE_DIR: ${{ runner.temp }}/two-worker-recovery
+        run: scripts/handoff-smoke --require-all
+      - name: Retain two-worker recovery evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: two-worker-recovery
+          path: ${{ runner.temp }}/two-worker-recovery
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # L9's pre-publication sibling of the unchanged X7 plain case. Each matrix
+  # entry kills the disposable server at an observed real protocol boundary.
+  # The four boundaries below use the same images: build each group once, in
+  # parallel. The scenario checks what it loads against the recorded identity.
+  lfs-custody-images:
+    needs: postgres-only
+    name: LFS custody images (${{ matrix.group }})
+    if: needs.postgres-only.outputs.scope == 'full' || needs.postgres-only.outputs.images == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        group: [worker, server, graph]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      # Both Dockerfiles start with the same pinned Git stages. Load them from
+      # worker-image's cache, so they do not compete with the server's build.
+      - name: Load the cached Git stages
+        if: matrix.group == 'server'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile.worker
+          target: aq-git-build
+          load: true
+          provenance: false
+          cache-from: type=gha,scope=worker-image
+      - run: python3 scripts/handoff_stack.py '${{ matrix.group }}' "$RUNNER_TEMP/images"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lfs-custody-images-${{ matrix.group }}
+          path: ${{ runner.temp }}/images
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 1
+
+  lfs-custody:
+    needs: [postgres-only, lfs-custody-images]
+    name: LFS checkpoint custody (${{ matrix.boundary }})
+    if: needs.postgres-only.outputs.scope == 'full' || needs.postgres-only.outputs.images == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        boundary: [none, pre-acceptance, git-accepted, receipt-recorded]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Start the dedicated rootless sandbox daemon
+        run: scripts/ci-sandbox-socket
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: lfs-custody-images-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/images
+      - name: Unpublished checkpoint, process loss and cold head restore
+        env:
+          AQ_HANDOFF_IMAGES_DIR: ${{ runner.temp }}/images
+          AQ_HANDOFF_EVIDENCE_DIR: ${{ runner.temp }}/lfs-custody
+        run: python3 scripts/lfs-custody-smoke.py --require-all --crash-point '${{ matrix.boundary }}'
+      - name: Retain sanitized LFS custody evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lfs-custody-${{ matrix.boundary }}
+          path: ${{ runner.temp }}/lfs-custody
+          if-no-files-found: error
           retention-days: 7
 
   recovery-smoke:

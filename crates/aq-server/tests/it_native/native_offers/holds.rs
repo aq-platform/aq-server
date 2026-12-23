@@ -1929,6 +1929,15 @@ async fn held_results_are_never_offered_even_after_a_legacy_claim_release() {
 
 #[tokio::test]
 async fn a_recorded_delivery_return_can_retry_and_history_names_its_policy() {
+    recorded_delivery_return(false).await;
+}
+
+#[tokio::test]
+async fn delivery_return_replacement_waits_on_cross_project_prerequisites() {
+    recorded_delivery_return(true).await;
+}
+
+async fn recorded_delivery_return(cross_project: bool) {
     let (c, _git, predecessor, report) = delivery_retry_case("checks_failed").await;
     let pool = &c.env.env.pool;
     // A completed delivery return has both the exact settlement and its
@@ -1941,6 +1950,23 @@ async fn a_recorded_delivery_return_can_retry_and_history_names_its_policy() {
     .execute(pool)
     .await
     .unwrap();
+    if cross_project {
+        // The local Context is complete but contains no remote edges.
+        c.remote_blockers
+            .lock()
+            .unwrap()
+            .push((Uuid::new_v4(), "active"));
+        nothing_offered(&c).await;
+        assert_eq!(attempts(&c).await, 1);
+        assert!(holds_claim(&c, predecessor).await);
+        let readiness = work(&c, c.env.lineage.task_id).await;
+        assert_eq!(readiness["state"], "held", "{readiness}");
+        assert_eq!(
+            readiness["blocker_counts"],
+            serde_json::json!({"total":"1","satisfied":"0","unsatisfied":"1"})
+        );
+        c.remote_blockers.lock().unwrap()[0].1 = "completed";
+    }
     let offer = super::node_slots::offered(&c, 2).await;
     let successor = offer.offered.lifecycle_binding.attempt_id;
     let starts = aq_human_work::history::starts(pool, &[successor])

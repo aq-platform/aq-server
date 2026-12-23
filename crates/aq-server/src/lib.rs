@@ -54,6 +54,7 @@ pub mod result_media;
 pub mod results_feedback;
 pub mod reviews;
 mod role_settings;
+mod route_refusals;
 pub mod routing;
 pub mod row_retention;
 pub mod server_control;
@@ -540,7 +541,7 @@ fn build_worker_router_inner(
         .route("/healthz", get(healthz))
         .route("/readyz", get(readiness::readyz))
         .route("/dependency-readyz", get(readiness::dependency_readyz))
-        .fallback(not_found)
+        .fallback(route_refusals::worker_fallback)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(from_fn_with_state(
             state.clone(),

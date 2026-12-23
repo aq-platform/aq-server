@@ -20,6 +20,7 @@ pub(crate) use automatic::deliverable::source_locked as checkpoint_source;
 pub(crate) use automatic::independent;
 pub(crate) use automatic::require_squash_eligible;
 pub use automatic::settle_after_record;
+pub(crate) use automatic::version_recovery;
 pub use automatic::{
     AutoDisposition, AutoSettlement, ReplacementFacts, record_replacement_facts,
     reworked_without_facts,

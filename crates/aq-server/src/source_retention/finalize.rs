@@ -26,8 +26,10 @@ async fn socket_import(rt: &Runtime, t: &Transfer) -> Result<Value> {
 pub(super) async fn finalize(
     State(s): State<AppState>,
     headers: HeaderMap,
+    claim: Option<axum::Extension<crate::admission::uploads::UploadClaim>>,
     ApiJson(r): ApiJson<TransferStatusRequest>,
 ) -> Result<axum::response::Response> {
+    crate::admission::uploads::claim(claim, Some(r.identity.node_id), None);
     r.validate()
         .map_err(|_| bad("invalid source status request"))?;
     let n = authenticate_upload(&s, &headers).await?;

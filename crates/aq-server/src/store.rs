@@ -406,6 +406,10 @@ impl Store {
     pub fn terminal_data_pool_for_testing(&self) -> PgPool {
         self.terminal_data_pool.clone()
     }
+    #[cfg(feature = "test-support")]
+    pub fn terminal_upload_pool_for_testing(&self) -> PgPool {
+        self.terminal_upload_pool.clone()
+    }
     pub(crate) fn terminal_upload_view(&self) -> Self {
         Self {
             pool: self.terminal_upload_pool.clone(),
