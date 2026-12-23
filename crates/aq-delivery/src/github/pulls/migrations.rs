@@ -44,6 +44,8 @@ impl Session<'_> {
         &self,
         head: &str,
         base: &str,
+        queue_branch: Option<&str>,
+        repo: &GitHubRepository,
     ) -> GitHubResult<Option<MergeOutcome>> {
         let branch = self.migration_catalog(head).await?;
         if branch.is_empty() || head == base {
@@ -68,7 +70,8 @@ impl Session<'_> {
             ancestor = self.migration_catalog(&merge_base).await?;
             &ancestor
         };
-        let mut next = main.values().copied().max().unwrap_or(0) + 1;
+        let first = main.values().copied().max().unwrap_or(0) + 1;
+        let mut next = first;
         for (path, number) in branch {
             if original.contains_key(&path) {
                 continue;
@@ -82,6 +85,76 @@ impl Session<'_> {
             }
             next += 1;
         }
+        if next > first
+            && let Some(branch) = queue_branch
+            && self.migration_pending(repo, branch, base, first).await?
+        {
+            return Ok(Some(MergeOutcome::EnqueueDeferred));
+        }
         Ok(None)
+    }
+
+    // Only new, correctly numbered migrations need this read. The queue is
+    // the ordering authority. No reservations survive a dequeue or restart.
+    async fn migration_pending(
+        &self,
+        repo: &GitHubRepository,
+        branch: &str,
+        base: &str,
+        first: u32,
+    ) -> GitHubResult<bool> {
+        const QUERY: &str = r#"query($owner:String!,$name:String!,$branch:String!,$target:String!,$after:String){
+            repository(owner:$owner,name:$name){
+                ref(qualifiedName:$target){target{oid}}
+                mergeQueue(branch:$branch){entries(first:100,after:$after){
+                    nodes{pullRequest{headRefOid}} pageInfo{hasNextPage endCursor}
+                }}
+            }
+        }"#;
+        let incomplete = || GitHubApiError::Protocol("incomplete migration queue".into());
+        let mut after = None::<String>;
+        loop {
+            let page: Value = self
+                .graphql(
+                    QUERY,
+                    json!({
+                        "owner":repo.owner,"name":repo.name,"branch":branch,"after":after,
+                        "target":format!("refs/heads/{branch}")
+                    }),
+                )
+                .await?;
+            // A preceding PR can land between the initial tip lookup and this
+            // queue read. An empty queue then says nothing about the old tip.
+            let tip = page["repository"]["ref"]["target"]["oid"]
+                .as_str()
+                .ok_or_else(incomplete)?;
+            if tip != base {
+                return Ok(true);
+            }
+            let entries = &page["repository"]["mergeQueue"]["entries"];
+            for entry in entries["nodes"].as_array().ok_or_else(incomplete)? {
+                // The group's head includes other changes. Inspect the actual PR.
+                let head = entry["pullRequest"]["headRefOid"]
+                    .as_str()
+                    .ok_or_else(incomplete)?;
+                if self
+                    .migration_catalog(head)
+                    .await?
+                    .values()
+                    .any(|n| *n >= first)
+                {
+                    return Ok(true);
+                }
+            }
+            let info = &entries["pageInfo"];
+            if !info["hasNextPage"].as_bool().ok_or_else(incomplete)? {
+                return Ok(false);
+            }
+            let next = info["endCursor"].as_str().ok_or_else(incomplete)?;
+            if after.as_deref() == Some(next) {
+                return Err(incomplete());
+            }
+            after = Some(next.to_owned());
+        }
     }
 }

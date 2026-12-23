@@ -19,6 +19,9 @@
 use super::*;
 use aq_server::playbooks::domain::delivery_store;
 
+// Task 04507839: released retained results and inspection under a full work queue.
+mod released;
+
 /// Reads the task, publishes its branch, opens its pull request, waits for its
 /// checks, merges it and completes the task.
 const OPENS: &str = include_str!("../../../../fixtures/delivery_opens_the_pull_request.draft.json");
@@ -184,7 +187,7 @@ async fn owner_draft_holds_an_actorless_result_until_explicit_publication() {
             .await
             .unwrap();
     let identity = retained_publication::identity(
-        &pool,
+        &mut pool.acquire().await.unwrap(),
         r.original.project_id,
         report,
         &revision,
@@ -312,7 +315,9 @@ async fn an_ordinary_delivery_reads_publishes_and_settles_after_restart() {
 #[tokio::test]
 async fn a_publication_receipted_after_a_transport_outage_opens_without_a_second_push() {
     use aq_delivery::retained_publication as publication;
-    let r = opening().await;
+    let mut r = opening().await;
+    super::super::lfs_publication::retain_fixture(&r.h.pool().await, r.original.attempt_id, r.task)
+        .await;
     let repeat = aq_role_settings::delivery::DeliveryLimits::default().decision_repeat_ms as i64;
     *r.fake.publication_transport_lost.lock().unwrap() = true;
     r.fake.branch_head.lock().unwrap().clear();
@@ -327,6 +332,14 @@ async fn a_publication_receipted_after_a_transport_outage_opens_without_a_second
     assert_eq!(r.pushes().len(), 1);
     assert!(r.published_without_pull_request().await.is_none());
 
+    let attempts: i64 = sqlx::query_scalar("SELECT count(*) FROM execution_attempts")
+        .fetch_one(&r.h.pool().await)
+        .await
+        .unwrap();
+    r.driver.stop().await.unwrap();
+    r.driver = reopen_driver(&r.h).await;
+    r.driver.recover().await.unwrap();
+
     // AQ Git's acknowledgment survived the lost response. A later journal
     // read records the receipt while the original host operation stays refused.
     *r.fake.publisher_receipt.lock().unwrap() = Some(*original);
@@ -339,7 +352,7 @@ async fn a_publication_receipted_after_a_transport_outage_opens_without_a_second
             .unwrap();
     let target = default_target();
     let identity = publication::identity(
-        &pool,
+        &mut pool.acquire().await.unwrap(),
         r.original.project_id,
         r.original.result_id,
         &revision,
@@ -408,6 +421,23 @@ async fn a_publication_receipted_after_a_transport_outage_opens_without_a_second
     assert_eq!(r.pushes().len(), 1);
     assert_eq!(r.dispatched(r.original.result_id).await, [*original]);
     assert!(r.published_without_pull_request().await.is_none());
+    *r.fake.checks.lock().unwrap() = (aq_delivery::ChecksState::Passed, vec![]);
+    r.h.later(aq_role_settings::delivery::DeliveryLimits::default().github_poll_interval_ms as i64);
+    r.until("the recovered asset result settles once", |runs| {
+        runs.iter()
+            .any(|run| run.outcome.as_deref() == Some("delivered"))
+    })
+    .await;
+    assert_eq!(r.settled(), [("complete".into(), r.original.result_id)]);
+    assert_eq!(r.opened(), 1);
+    assert_eq!(r.pushes().len(), 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM execution_attempts")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        attempts
+    );
     r.driver.stop().await.unwrap();
 }
 

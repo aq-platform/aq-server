@@ -135,6 +135,25 @@ fn bounded_text(text: &str, max: usize) -> bool {
 }
 
 impl Task {
+    pub fn active(id: Uuid, title: String) -> Self {
+        Self {
+            id,
+            title,
+            body: String::new(),
+            acceptance_criteria: String::new(),
+            labels: Vec::new(),
+            task_state: InitialState::Active,
+            parent_id: None,
+            priority: None,
+            story_points: None,
+            role: None,
+            intelligence_hint: None,
+            task_type: None,
+            #[cfg(feature = "project_environments")]
+            needs: None,
+        }
+    }
+
     fn valid(&self) -> bool {
         self.valid_identity()
             && self.valid_description()
@@ -155,20 +174,23 @@ impl Task {
             && bounded_text(&self.acceptance_criteria, 8192)
             && valid_labels(&self.labels)
     }
-    fn operation(&self, project: Uuid, author: Author) -> Value {
+    /// Graph records the authenticated creator. Human and agent attribution
+    /// accompanies their requests; service-created tasks have no such author.
+    pub fn operation(&self, project: Uuid, author: Option<Author>) -> Value {
         let mut m = json!({"aq:project_id":project});
         match author {
-            Author::Agent { attempt, task } => {
+            Some(Author::Agent { attempt, task }) => {
                 m["aq:agent_attempt_id"] = json!(attempt);
                 m["aq:agent_task_id"] = json!(task);
             }
-            Author::Supervisor { actor, session } => {
+            Some(Author::Supervisor { actor, session }) => {
                 m["aq:supervisor_actor_id"] = json!(actor);
                 m["aq:supervisor_session_id"] = json!(session);
             }
-            Author::Owner(actor) => {
+            Some(Author::Owner(actor)) => {
                 m["aq:human_actor_id"] = json!(actor);
             }
+            None => {}
         }
         metadata(
             &mut m,
@@ -219,6 +241,13 @@ fn parent_edge(operation: Uuid, task: Uuid) -> Uuid {
     )
 }
 impl Dependency {
+    pub fn operation(&self) -> Value {
+        json!({
+            "op": "add_edge", "id": self.id, "source": self.source, "target": self.target,
+            "edge_type": "blocks", "description": "", "source_revision": null, "target_revision": null
+        })
+    }
+
     fn connects(&self, nodes: &BTreeSet<Uuid>) -> bool {
         !self.id.is_nil()
             && !self.source.is_nil()
@@ -276,16 +305,14 @@ impl GraphCreate {
         let mut ops: Vec<_> = self
             .tasks
             .iter()
-            .map(|t| t.operation(project, author))
+            .map(|t| t.operation(project, Some(author)))
             .collect();
         for task in &self.tasks {
             if let Some(parent) = task.parent_id {
                 ops.push(json!({"op":"add_edge","id":parent_edge(self.operation_id,task.id),"source":parent,"target":task.id,"edge_type":"parent-child","description":"Enqueued task parent","source_revision":null,"target_revision":null}));
             }
         }
-        for e in &self.edges {
-            ops.push(json!({"op":"add_edge","id":e.id,"source":e.source,"target":e.target,"edge_type":"blocks","description":"","source_revision":null,"target_revision":null}));
-        }
+        ops.extend(self.edges.iter().map(Dependency::operation));
         ops
     }
 }

@@ -157,6 +157,16 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         ),
     ),
     owner_write(
+        "project.branch.change",
+        "project.admin",
+        "Move a project to another branch of its repository (owner only): new tasks start from and publish to it; the project ID, task history, knowledge, supervisor conversation and results stay. Pause the project first. Refused with typed blockers (project_not_paused, live_attempts, pending_deliveries) until it is paused and quiet, and with branch_not_found when the remote has no such branch. Work from before the change never delivers to the new branch. Retry with the same operation_id",
+        post_route(
+            "/api/projects/{id}/branch",
+            &[("id", "project_id")],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","operation_id","expected_revision","branch"],"properties":{"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"expected_revision":{"type":"integer","minimum":1,"description":"The project's current revision (project.show)"},"branch":{"type":"string","minLength":1,"maxLength":255,"description":"The branch name, such as main or release/v1.4.0, without refs/heads/"}}}"#,
+        ),
+    ),
+    owner_write(
         "project.resume",
         "project.admin",
         "Resume a paused project: new attempts and delivery merges run again",
@@ -207,9 +217,19 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         ),
     ),
     owner_write(
+        "attempt.dispose_source_loss",
+        "attempt.control",
+        "Dispose a stopped attempt only after fresh enrolled-worker custody proves local source absent, aq-git and transfers contain no recoverable source, and effects reconcile; recover material first. Retry the same operation_id",
+        post_route(
+            "/api/execution/attempts/{id}/source-loss-disposition",
+            &[("id", "attempt_id")],
+            r#"{"type":"object","additionalProperties":false,"required":["attempt_id","operation_id","reason","custody_operation_id"],"properties":{"attempt_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"custody_operation_id":{"type":"string","format":"uuid","description":"Fresh node-authenticated source-custody operation for this exact stopped launch"},"reason":{"type":"string","minLength":1,"maxLength":4096}}}"#,
+        ),
+    ),
+    owner_write(
         "attempt.settle_external",
         "attempt.settle_external",
-        "Release a finished retained attempt whose indeterminate or unpublished result is intact on the exact latest synced main SHA. Records the reason and leaves task completion to task.complete. Human review and owner checkpoints keep their holds",
+        "Settle a finished retained attempt from an exact verified PR merge, completing its task even when published or held by delivery policy. For indeterminate or unpublished results intact on the latest synced main, release the claim for task.complete. Human review and owner checkpoints keep their holds",
         post_route(
             "/api/execution/attempts/{id}/external-settlement",
             &[("id", "attempt_id")],
@@ -358,31 +378,6 @@ pub(super) fn held_slot_diagnostics() -> [CommandSpec; 2] {
     );
     show.supervisor = Some(Route::get(
         "/v1/supervisor/held-slot-diagnostics/{operation_id}",
-        &[],
-    ));
-    [request, show]
-}
-
-pub(super) fn receipt_recoveries() -> [CommandSpec; 2] {
-    let mut request = mutation(
-        "worker.receipt_recovery.request",
-        "enqueue",
-        TargetRule::Own,
-        "Request enrolled-worker receipt recovery for one held attempt in the supervisor’s project. Give an audit reason and reuse the operation ID when retrying",
-    );
-    request.supervisor = Some(post_route(
-        "/v1/supervisor/receipt-recoveries",
-        &[],
-        r#"{"type":"object","additionalProperties":false,"required":["operation_id","reason","target"],"properties":{"reason":{"type":"string","minLength":1,"maxLength":512},"operation_id":{"type":"string","format":"uuid"},"target":{"type":"object","additionalProperties":false,"required":["machine_id","node_id","boot_id","slot","expected_attempt_id","expected_generation"],"properties":{"machine_id":{"type":"string","pattern":"^[a-z0-9][a-z0-9-]{0,62}$"},"node_id":{"type":"string","format":"uuid"},"boot_id":{"type":"string","format":"uuid"},"slot":{"type":"integer","minimum":1,"maximum":1024},"expected_attempt_id":{"type":"string","format":"uuid"},"expected_generation":{"type":"integer","minimum":1}}}}}"#,
-    ));
-    let mut show = read(
-        "worker.receipt_recovery.show",
-        "graph.read",
-        TargetRule::Own,
-        "Read the verified outcome or blocker for a supervised receipt recovery",
-    );
-    show.supervisor = Some(Route::get(
-        "/v1/supervisor/receipt-recoveries/{operation_id}",
         &[],
     ));
     [request, show]

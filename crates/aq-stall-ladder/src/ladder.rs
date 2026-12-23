@@ -220,8 +220,10 @@ pub fn step(
     if blocker.is_some() {
         return (ep, None);
     }
-    if evidence.explanation == Some(Explanation::SignalMissing) {
-        let intent = explain(&mut ep, Explanation::SignalMissing, now);
+    if let Some(explanation @ (Explanation::SignalMissing | Explanation::TelemetryIngressRefused)) =
+        evidence.explanation
+    {
+        let intent = explain(&mut ep, explanation, now);
         return (ep, intent);
     }
     if !ep.rung.is_recovering()
@@ -348,7 +350,8 @@ fn stopping(
 ) -> (Episode, Option<Intent>) {
     let requested = ep.stop_requested_ms.unwrap_or(ep.rung_since_ms);
     let intent = if evidence.stop_confirmed {
-        Some(if ep.lineage_replacements >= policy.replacement_ceiling {
+        let ceiling = policy.replacement_ceiling;
+        Some(if ceiling != 0 && ep.lineage_replacements >= ceiling {
             Intent::Quarantine {
                 reason: "replacement_ceiling_reached".into(),
             }
@@ -444,10 +447,20 @@ mod tests {
     }
     /// Step once each minute until `until`, applying default outcomes.
     fn run(ep: &mut Episode, ev: &Evidence, from: u64, until: u64) -> Vec<Intent> {
+        run_with(&policy(), ep, ev, from, until)
+    }
+
+    fn run_with(
+        policy: &ExecutionPolicy,
+        ep: &mut Episode,
+        ev: &Evidence,
+        from: u64,
+        until: u64,
+    ) -> Vec<Intent> {
         let mut seen = vec![];
         let mut now = from;
         while now <= until {
-            let (next, intent) = step(ep, ev, &policy(), now);
+            let (next, intent) = step(ep, ev, policy, now);
             *ep = next;
             if let Some(intent) = intent {
                 apply(ep, &intent, &outcome_for(&intent), now);
@@ -583,6 +596,28 @@ mod tests {
     }
 
     #[test]
+    fn ingress_refusal_holds_every_rung_even_with_an_old_silence_sample() {
+        for rung in [
+            Rung::Observing,
+            Rung::Suspected,
+            Rung::Nudging,
+            Rung::Notified,
+            Rung::Stopping,
+            Rung::Replacing,
+        ] {
+            let mut ep = fresh();
+            ep.rung = rung;
+            ep.stop_requested_ms = Some(0);
+            ep.blocked = Some("stop_uncertain".into());
+            let mut ev = silent_evidence();
+            ev.explanation = Some(Explanation::TelemetryIngressRefused);
+            let intents = run(&mut ep, &ev, 0, 3 * policy().silence_bound_ms);
+            assert_eq!(intents, [Intent::MonitoringIncident { ordinal: 1 }]);
+            assert_eq!(ep.rung, rung);
+        }
+    }
+
+    #[test]
     fn unavailable_source_is_never_stopped_for_silence() {
         let mut ep = fresh();
         let mut ev = silent_evidence();
@@ -664,6 +699,26 @@ mod tests {
                 reason: "replacement_ceiling_reached".into()
             })
         );
+    }
+
+    #[test]
+    fn replacement_ceiling_is_configurable_and_zero_is_no_ceiling() {
+        let mut ev = Evidence::quiet(0);
+        ev.stop_confirmed = true;
+        for (ceiling, spent, replaces) in [(2, 1, true), (2, 2, false), (0, 5, true)] {
+            let mut ep = fresh();
+            ep.lineage_replacements = spent;
+            let policy = ExecutionPolicy {
+                replacement_ceiling: ceiling,
+                ..policy()
+            };
+            let intents = run_with(&policy, &mut ep, &ev, 0, 200 * MIN);
+            assert_eq!(
+                intents.contains(&Intent::Replace),
+                replaces,
+                "ceiling {ceiling}, spent {spent}: {intents:?}"
+            );
+        }
     }
 
     #[test]

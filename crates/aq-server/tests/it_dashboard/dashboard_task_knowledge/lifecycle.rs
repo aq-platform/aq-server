@@ -423,6 +423,74 @@ async fn task_retry_creates_replacement_attempt() {
     assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
 }
 
+/// Observed 12-20: a handoff predecessor proven never started, released, with
+/// no earlier retained result to inherit. Plain `task.retry` used to report only
+/// `existing_replacement_release`; it now settles the predecessor with a receipt
+/// so its successor starts from the predecessor's retained source.
+#[tokio::test]
+async fn task_retry_settles_a_never_started_handoff_predecessor() {
+    use aq_server::profiled_execution::replacement;
+    let x = setup().await;
+    let pool = x.f.db.pool().await;
+    let task = x.f.selection.lineage.task_id;
+    let predecessor = x.f.profiled.offer.binding.attempt_id;
+    x.put(node(task, x.workspace(), "task", 1));
+    let hot = seed_offered_predecessor(&x, &pool, predecessor).await;
+    let stop = aq_server::execution::profiled::Stop::NotStarted {
+        receipt: common::profiled::artifact(
+            &format!("aq.launch-closure/{predecessor}"),
+            b"nonstart",
+        ),
+    };
+    settle_predecessor_with(&x, &pool, predecessor, hot, stop).await;
+    link_source_export(&x, &pool, predecessor).await;
+    sqlx::query("INSERT INTO attempt_handoffs(attempt_id,node_id,reason,requested_at) VALUES($1,$2,'owner_stop',now())")
+        .bind(predecessor)
+        .bind(x.f.node.node_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // The closure owner released the nonstart before any retry.
+    let now = x.f.time.load(std::sync::atomic::Ordering::SeqCst) as u64;
+    let assessed = replacement::assess_task(&x.f.state, task, now)
+        .await
+        .unwrap();
+    let r = assessed.replacement().expect("the nonstart is replaceable");
+    assert_eq!(r.predecessor, predecessor);
+    replacement::release(&x.f.state, task, r).await.unwrap();
+
+    let operation = Uuid::new_v4();
+    let (status, body) = x
+        .act(&action(
+            "task.retry",
+            Subject::Task(task, "1"),
+            json!({"operation_id":operation,"project_id":x.project(),"expected_version":"1"}),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
+    assert_eq!(
+        body["data"]["receipt_refs"],
+        json!([
+            {"type":"existing_replacement_release","id":predecessor},
+            {"type":"handoff_nonstart_settlement","id":predecessor}
+        ]),
+        "{body}"
+    );
+    let (outcome, owner): (String, Option<Uuid>) = sqlx::query_as(
+        "SELECT outcome,owner_operation_id FROM handoff_nonstart_receipts WHERE predecessor_id=$1 AND task_id=$2",
+    )
+    .bind(predecessor)
+    .bind(task)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (outcome.as_str(), owner),
+        ("owner_settled", Some(operation))
+    );
+}
+
 #[tokio::test]
 async fn owner_activates_a_draft_task_and_only_a_draft() {
     let x = setup().await;
@@ -907,11 +975,24 @@ async fn settle_predecessor(
     x: &Fixture,
     pool: &sqlx::PgPool,
     predecessor: Uuid,
+    hot: aq_server::execution::authority::hot::HotState,
+) {
+    let stop = aq_server::execution::profiled::Stop::Stopped {
+        receipt: common::profiled::artifact("stop", b"stop"),
+    };
+    settle_predecessor_with(x, pool, predecessor, hot, stop).await;
+}
+
+async fn settle_predecessor_with(
+    x: &Fixture,
+    pool: &sqlx::PgPool,
+    predecessor: Uuid,
     mut hot: aq_server::execution::authority::hot::HotState,
+    stop: aq_server::execution::profiled::Stop,
 ) {
     use aq_server::execution::{
         authority::hot::LaunchOwner,
-        profiled::{Effects, Retention, Status, Stop},
+        profiled::{Effects, Retention, Status},
     };
     hot.status = Status::Finished;
     hot.owner = Some(LaunchOwner {
@@ -919,9 +1000,7 @@ async fn settle_predecessor(
         launch_id: Uuid::new_v4(),
         reservation_id: Uuid::new_v4(),
     });
-    hot.stop = Stop::Stopped {
-        receipt: common::profiled::artifact("stop", b"stop"),
-    };
+    hot.stop = stop;
     hot.retention = Retention::Retained {
         receipt: common::profiled::artifact("retained", b"retained"),
     };

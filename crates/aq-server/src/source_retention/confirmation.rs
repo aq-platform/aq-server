@@ -30,9 +30,58 @@ async fn load_for_report_locked(
             "source receipt is not pinned by the recorded result",
         ));
     }
+    load_for_binding_locked(
+        tx,
+        operation,
+        &report.binding,
+        report.identity.node_id,
+        source,
+    )
+    .await
+}
+
+/// The newest server-confirmed checkpoint the attempt's worker retained, for a
+/// stopped attempt that has no result report to pin its receipts (a worker
+/// that freed its slot without reporting). The same owner-row, receipt and
+/// acknowledgement checks as a pinned receipt apply; none is a worker claim.
+pub(crate) async fn latest_for_attempt_locked(
+    tx: &mut Transaction<'_, Postgres>,
+    binding: &aq_admission::LaunchBinding,
+    source: &SourceAdmission,
+) -> Result<Option<RecordedSourceConfirmation>> {
+    let aq_session_protocol::SessionIdentity::Remote { node_id, .. } = binding.session else {
+        return Ok(None);
+    };
+    let operations: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT import_operation_id FROM source_transfers
+         WHERE attempt_id=$1 AND node_id=$2 AND state='retained'
+         ORDER BY updated_at DESC, transfer_id LIMIT 16",
+    )
+    .bind(binding.attempt_id)
+    .bind(node_id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(internal)?;
+    for operation in operations {
+        match load_for_binding_locked(tx, operation, binding, node_id, source).await {
+            Ok(confirmed) => return Ok(Some(confirmed)),
+            Err(AppError::Conflict(_)) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
+async fn load_for_binding_locked(
+    tx: &mut Transaction<'_, Postgres>,
+    operation: Uuid,
+    binding: &aq_admission::LaunchBinding,
+    node: Uuid,
+    source: &SourceAdmission,
+) -> Result<RecordedSourceConfirmation> {
     let row = sqlx::query("SELECT transfer_id,node_id,attempt_id,repository_id,artifact_id,manifest,state,receipt,central_receipt
          FROM source_transfers WHERE import_operation_id=$1 AND attempt_id=$2 AND node_id=$3 FOR SHARE")
-        .bind(operation).bind(report.binding.attempt_id).bind(report.identity.node_id)
+        .bind(operation).bind(binding.attempt_id).bind(node)
         .fetch_optional(&mut **tx).await.map_err(internal)?
         .ok_or_else(|| conflict("source owner acknowledgement is unavailable"))?;
     if row.get::<String, _>("state") != "retained" {
@@ -56,7 +105,7 @@ async fn load_for_report_locked(
         receipt,
         acknowledgement,
     };
-    confirmation.validate(&row, operation, &report.binding, source)?;
+    confirmation.validate(&row, operation, binding, source)?;
     Ok(confirmation)
 }
 

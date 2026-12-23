@@ -22,15 +22,21 @@ pub use run::FrozenCommand;
 mod git;
 mod host;
 mod renumber;
+pub mod repair;
 mod work_observation;
 pub use renumber::{RENUMBER_TIMEOUT, RenumberScope};
+pub use work_observation::record_queue;
+mod fresh_pr;
 mod requeue;
 mod retired;
+pub use fresh_pr::open_retained_pull_request;
 pub use retired::{REFUSAL_HOLD, RetiredPullRequest, finished_elsewhere, retirement};
 
+pub(crate) use git::empty_push;
 pub use git::{
-    CheckpointCandidate, GitFailure, GitPort, RefDeletion, RefPublication, RetainedRef, SocketGit,
-    TASK_BRANCH_PREFIX, TRY_PREFIX, object_id,
+    CheckpointCandidate, GitFailure, GitPort, RefDeletion, RefPublication, RetainedRef,
+    ReturnCheckout, ReturnOperations, ReturnRequest, SocketGit, TASK_BRANCH_PREFIX, TRY_PREFIX,
+    object_id,
 };
 pub use host::{
     Accepting, DeliveryRuntime, DueOperations, accepted_head, due_operations, frozen_request,
@@ -280,6 +286,8 @@ pub struct OpenPullRequest<'a> {
     /// Finished pull requests of the task branch's earlier results, which a
     /// new result's pull request never reuses ([`Delivery::retired_pull_request`]).
     pub retired: &'a [u64],
+    /// A new pull request is opened as a draft (a task agent's check run, P34).
+    pub draft: bool,
 }
 #[derive(Clone, Copy)]
 pub struct MergeGuard<'a> {
@@ -455,6 +463,20 @@ impl Delivery {
             .map_err(|_| ())
     }
 
+    /// Remove pull request `pr` from the target's merge queue. A merge gate
+    /// that refuses a result after AQ enqueued it must withdraw that entry,
+    /// or the queue lands the held result anyway. `Ok(false)`: it was not
+    /// queued (nothing removed). `Err`: the forge could not be asked; the
+    /// caller keeps the merge pending and asks again.
+    pub async fn withdraw_from_queue(&self, target: &DeliveryTarget, pr: u64) -> Result<bool, ()> {
+        self.github
+            .dequeue(&target.github, pr)
+            .await
+            .map_err(|error| {
+                tracing::warn!(pull_request = pr, %error, "could not withdraw a held merge from the merge queue");
+            })
+    }
+
     /// The forge adapter, for reads outside the catalog commands.
     pub(crate) fn forge(&self) -> &dyn GitHubAdapter {
         self.github.as_ref()
@@ -570,19 +592,22 @@ impl Delivery {
             body,
             known_pr,
             retired,
+            draft,
         } = request;
         // Older frozen requests may still name a retired PR as the cached PR.
         let known_pr = known_pr.filter(|number| !retired.contains(number));
+        let branch = task_branch(task);
+        let branches = (short(&branch), target.default_branch.as_str());
         let opened = match known_pr {
             Some(pr) => self.github.pull_request(&target.github, pr).await,
+            None if draft => {
+                self.github
+                    .open_draft_or_find(&target.github, branches, (title, body), retired)
+                    .await
+            }
             None => {
                 self.github
-                    .open_or_find_after(
-                        &target.github,
-                        (short(&task_branch(task)), &target.default_branch),
-                        (title, body),
-                        retired,
-                    )
+                    .open_or_find_after(&target.github, branches, (title, body), retired)
                     .await
             }
         };
@@ -904,6 +929,47 @@ impl Delivery {
                 checks_log: None,
             }),
         )
+    }
+
+    /// `pull_request.rerun_checks` (P36): reruns the failed GitHub Actions
+    /// jobs of the head pull request `pr` has now. A requested rerun records
+    /// that head's checks as pending again, so `failed_checks_head` clears and
+    /// the next check wait reads the new run.
+    pub async fn rerun_checks(&self, target: &DeliveryTarget, pr: u64) -> Step {
+        let pull = match self.github.pull_request(&target.github, pr).await {
+            Ok(pull) if pull.state == PullRequestState::Open => pull,
+            Ok(_) | Err(GitHubApiError::NotFound) => {
+                return Step::Done(Completion::refused("no_pull_request"));
+            }
+            Err(error) => return Step::Retry(format!("read the pull request: {}", error.code())),
+        };
+        match self
+            .github
+            .rerun_failed_jobs(&target.github, &pull.head_sha)
+            .await
+        {
+            Ok(crate::policy::Rerun::NothingToRerun) => {
+                Step::Done(Completion::new("nothing_to_rerun", json!({})))
+            }
+            Ok(crate::policy::Rerun::Requested) => {
+                let mut seen = PullRequestObserved::from_pull(&pull);
+                seen.checks_state = "pending";
+                seen.checks_head = Some(pull.head_sha.clone());
+                Step::Done(Completion::new("requested", json!({})).with(seen))
+            }
+            Err(
+                error @ (GitHubApiError::Transport(_)
+                | GitHubApiError::Retryable { .. }
+                | GitHubApiError::Status {
+                    status: 500..=599, ..
+                }),
+            ) => Step::Retry(format!("rerun the failed jobs: {}", error.code())),
+            Err(error) => Step::Done(Completion {
+                diagnostic: Some("rerun_refused"),
+                detail: Some(error.to_string()),
+                ..Completion::refused("unreachable")
+            }),
+        }
     }
 
     /// `pull_request.close`: closes the pull request without merging it and

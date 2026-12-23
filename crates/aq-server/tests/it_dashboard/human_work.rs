@@ -24,10 +24,12 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 mod hold_observation;
+mod label_durations;
 mod labels;
 mod list_states;
 mod offer_waits;
 mod routing_decisions;
+mod worker_build;
 
 #[derive(Clone, Default)]
 struct Graph {
@@ -39,6 +41,8 @@ struct Graph {
     cursors: Arc<Mutex<Vec<Option<String>>>>,
     /// A first history page served instead of the synthetic one.
     history: Arc<Mutex<Option<Value>>>,
+    /// Whole history pages by task, served before `history`.
+    histories: Arc<Mutex<HashMap<Uuid, Value>>>,
     revisions: Arc<Mutex<HashMap<u64, Value>>>,
     /// Graph's blocker aggregate per task; a task without one answers 404.
     readiness: Arc<Mutex<HashMap<Uuid, Value>>>,
@@ -93,10 +97,14 @@ async fn list_nodes(State(g): State<Graph>, Query(q): Query<HashMap<String, Stri
 }
 async fn read_history(
     State(g): State<Graph>,
+    Path((_, id)): Path<(Uuid, Uuid)>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let cursor = q.get("cursor").cloned();
     g.cursors.lock().unwrap().push(cursor.clone());
+    if let Some(page) = g.histories.lock().unwrap().get(&id) {
+        return reply(200, page);
+    }
     if let Some(page) = g.history.lock().unwrap().clone() {
         return reply(200, &page);
     }
@@ -578,6 +586,29 @@ async fn a_truncated_context_settles_blockers_from_graphs_aggregate() {
     assert_eq!(unknown["state"], "unknown");
     assert_eq!(unknown["reasons"][0]["code"], "context_truncated");
     assert!(unknown.get("blocker_counts").is_none());
+}
+
+/// A remote prerequisite is outside the complete local Context and may also
+/// be outside the reader's authority to name. Its counts still gate the task.
+#[tokio::test]
+async fn complete_local_context_keeps_cross_project_prerequisite_counts() {
+    let x = setup().await;
+    let id = Uuid::new_v4();
+    x.put_context(id, alone(&task(id, x.w(), "Remote dependency", "active")));
+    x.put_readiness(
+        id,
+        json!({"ready":false,"total_blockers":1,"satisfied_blockers":0,
+        "unsatisfied_blocker_ids":[],"unsatisfied_blockers_truncated":true}),
+    );
+    let work = x.work(id).await;
+    let readiness = &work["readiness"];
+    assert_eq!(readiness["state"], "waiting", "{work}");
+    assert_eq!(readiness["complete"], true);
+    assert_eq!(readiness["blockers"], json!([]));
+    assert_eq!(
+        readiness["blocker_counts"],
+        json!({"total":"1","satisfied":"0","unsatisfied":"1"})
+    );
 }
 
 /// A truncated Context's graph read reports the relationships it left out.

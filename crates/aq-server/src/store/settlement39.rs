@@ -151,6 +151,34 @@ fn expected_catalog(supported: u32) -> Result<serde_json::Value> {
                 .map_err(|_| corrupt())?;
         expected.as_array_mut().ok_or_else(corrupt)?.extend(indexes);
     }
+    if supported >= 300 {
+        let indexes: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("settlement39_results_feed_catalog.json"))
+                .map_err(|_| corrupt())?;
+        expected.as_array_mut().ok_or_else(corrupt)?.extend(indexes);
+    }
+    const WORKER_BUILD_FORMAT: u32 = 342;
+    if supported >= WORKER_BUILD_FORMAT {
+        let name = "capture_attempt_worker_build";
+        let body = aq_profiled_state::sql_function_body(
+            include_str!("../../migrations/0342_attempt_worker_build.sql"),
+            name,
+        )
+        .ok_or_else(corrupt)?;
+        expected.as_array_mut().ok_or_else(corrupt)?.extend([
+            serde_json::json!({"kind":"column","name":"execution_attempts.worker_build","body":{
+                "type":"jsonb","notnull":false,"generated":"","identity":"","default":null
+            }}),
+            serde_json::json!({"kind":"function","name":name,"body":{
+                "body":body,"args":"","returns":"trigger","language":"plpgsql","volatility":"v",
+                "kind":"f","security_definer":false,"set":false,"strict":false,"parallel":"u","config":null
+            }}),
+            serde_json::json!({"kind":"trigger","name":"execution_attempts.attempt_worker_build_capture","body":{
+                "definition":"CREATE TRIGGER attempt_worker_build_capture BEFORE INSERT OR UPDATE OF worker_build ON public.execution_attempts FOR EACH ROW EXECUTE FUNCTION capture_attempt_worker_build()",
+                "enabled":"O","type":23,"deferrable":false,"deferred":false
+            }}),
+        ]);
+    }
     Ok(expected)
 }
 

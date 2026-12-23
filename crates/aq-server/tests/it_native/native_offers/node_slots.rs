@@ -9,6 +9,8 @@ use serde_json::json;
 
 #[path = "node_slots/available_diagnosis.rs"]
 mod available_diagnosis;
+#[path = "node_slots/stopped_settlement.rs"]
+mod stopped_settlement;
 
 async fn auth(c: &Case) -> aq_server::worker_api::AuthenticatedNode {
     let mut headers = axum::http::HeaderMap::new();
@@ -106,6 +108,171 @@ pub(super) async fn offered(c: &Case, slot: u32) -> NativeOffer {
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+}
+
+#[tokio::test]
+async fn both_ready_tasks_start_after_waiting_for_one_export_slot_on_the_same_base() {
+    let mut c = setup().await;
+    set_max_agents(&c, 2).await;
+    register(&c, 2, None).await;
+    c.mode.store(7, Ordering::SeqCst);
+    let source = c.env.env.state.source_retention.clone().unwrap();
+    let busy = source.bulk().try_acquire().unwrap();
+    let (first, second) = tokio::join!(poll_slot(&c, 1), poll_slot(&c, 2));
+    assert!(first.is_empty() && second.is_empty());
+    // An empty poll may return while selection still runs. Keep the export
+    // permit occupied and observe each claim reaching the reservation wait.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    for task in [c.env.lineage.task_id, c.second_task] {
+        loop {
+            let readiness = super::holds::work(&c, task).await;
+            if let Some(refusal) = readiness["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|reason| reason["source_code"] == "source_export_capacity_busy")
+            {
+                let claim = &readiness["offer_assembly"]["claim_id"];
+                assert!(claim.is_string());
+                assert_eq!(&refusal["claim_id"], claim);
+                assert_eq!(refusal["stage"], "source export reservation");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{task}: {readiness}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+    drop(busy);
+    let (first, second) = tokio::join!(offered(&c, 1), offered(&c, 2));
+    let first_task = first.offered.offer.manifest.bindings.task_id;
+    let second_task = second.offered.offer.manifest.bindings.task_id;
+    assert_ne!(first_task, second_task);
+    assert!([first_task, second_task].contains(&c.second_task));
+    let a = super::lost::running_started(&mut c, &first).await;
+    let b = super::lost::running_started(&mut c, &second).await;
+    for start in [a, b] {
+        assert_eq!(
+            authority_state(&c, start.binding.attempt_id).await["stop"]["kind"],
+            "running"
+        );
+    }
+}
+
+#[tokio::test]
+async fn abandoning_without_a_source_receipt_allows_a_fresh_retry_and_grant() {
+    abandon_then_retry(false).await;
+}
+
+#[tokio::test]
+async fn abandon_then_replacement_waits_for_an_unsatisfied_cross_project_prerequisite() {
+    abandon_then_retry(true).await;
+}
+
+async fn abandon_then_retry(cross_project: bool) {
+    let mut c = setup().await;
+    super::holds::owner_actions(&mut c).await;
+    set_max_agents(&c, 2).await;
+    register(&c, 2, None).await;
+    let first = offered(&c, 1).await;
+    let task = first.offered.offer.manifest.bindings.task_id;
+    let pool = c.env.env.pool.clone();
+    let pickup = || async {
+        sqlx::query_as::<_, (Uuid, bool, bool, Option<i64>)>(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/stall/followthrough/pickup.sql"
+        )))
+        .bind(vec![task])
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(pickup().await, (task, true, true, None));
+    let start = super::lost::running_started(&mut c, &first).await;
+    let (_, held, awaiting_start, started) = pickup().await;
+    assert!(held && !awaiting_start && started.is_some());
+    let previous = start.binding.attempt_id;
+    aq_server::profiled_execution::stopped::record(
+        &c.env.env.state,
+        &auth(&c).await,
+        &common::native_started::stop_request(&start),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pickup().await, (task, true, false, None));
+    assert!(authority_state(&c, previous).await["retention"]["receipt"].is_null());
+
+    let source_of = |attempt| {
+        sqlx::query_as::<_, (Uuid, Value, String)>(
+            "SELECT x.operation_id, l.execution_spec->'task',
+                    convert_from(e.request_bytes,'UTF8')::jsonb #>> '{base,hex}'
+             FROM profiled_launch_source_exports x
+             JOIN profiled_launches l USING (attempt_id)
+             JOIN profiled_source_exports e USING (operation_id)
+             WHERE x.attempt_id=$1",
+        )
+        .bind(attempt)
+        .fetch_one(&c.env.env.pool)
+    };
+    let (old_export, old_revision, base) = source_of(previous).await.unwrap();
+    *c.refused_retention.lock().unwrap() = Some((old_export, 0));
+    if cross_project {
+        c.remote_blockers
+            .lock()
+            .unwrap()
+            .push((Uuid::new_v4(), "active"));
+    }
+    let abandonment = aq_server::build_admin_router(c.env.env.state.clone())
+        .oneshot(
+            axum::http::Request::post(format!("/api/execution/attempts/{previous}/disposition"))
+                .header("x-aq-dev-email", "owner@localhost")
+                .header("x-aq-request", "1")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    json!({
+                        "operation_id": Uuid::new_v4(), "reason": "slot_reassigned"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(abandonment.status(), 200);
+    let (status, retry) = super::holds::retry_with(&c, Uuid::new_v4(), None, true).await;
+    assert_eq!(status, 200, "{retry}");
+    assert_eq!(retry["data"]["disposition"], "confirmed", "{retry}");
+
+    if cross_project {
+        // Local Context and ready-list responses contain no remote edge.
+        // Even after abandonment and retry, the aggregate must prevent pickup.
+        super::holds::nothing_offered(&c).await;
+        assert_eq!(super::holds::attempts(&c).await, 1);
+        let readiness = super::holds::work(&c, task).await;
+        assert_eq!(readiness["state"], "waiting", "{readiness}");
+        assert_eq!(
+            readiness["blocker_counts"],
+            json!({"total":"1","satisfied":"0","unsatisfied":"1"})
+        );
+        assert_eq!(readiness["blockers"][0]["satisfied"], false);
+        c.remote_blockers.lock().unwrap()[0].1 = "completed";
+    }
+    let next = offered(&c, 2).await;
+    let id = next.offered.offer.binding.attempt_id;
+    assert_eq!(
+        next.offered.offer.manifest.bindings.task_id,
+        c.env.lineage.task_id
+    );
+    let (new_export, new_revision, new_base) = source_of(id).await.unwrap();
+    assert_eq!(new_revision, old_revision);
+    assert_eq!(new_base, base);
+    assert_ne!(new_export, old_export);
+    assert_eq!(pickup().await, (task, true, true, None));
+    let next = super::lost::running_started(&mut c, &next).await;
+    assert_eq!(next.binding.attempt_id, id);
+    assert_eq!(*c.refused_retention.lock().unwrap(), Some((old_export, 0)));
 }
 
 #[tokio::test]
@@ -742,13 +909,14 @@ async fn eight_slots_of_one_node_poll_at_once_without_a_refused_or_contended_pol
     register(&c, 8, None).await;
     c.mode.store(7, Ordering::SeqCst);
     let mut held = std::collections::BTreeMap::new();
-    let started = std::time::Instant::now();
     // An assembly outlives the poll that started it; the next polls deliver it.
     let mut observed = std::collections::BTreeSet::new();
-    while held.len() < 2 || started.elapsed() < std::time::Duration::from_secs(3) {
+    let mut rounds = 0;
+    while held.len() < 2 || rounds < 30 {
+        rounds += 1;
         observed.extend(decisions());
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(40),
+            rounds <= 400,
             "offers {held:?}, scheduling decisions {observed:?}"
         );
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;

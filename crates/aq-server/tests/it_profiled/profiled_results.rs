@@ -397,6 +397,7 @@ async fn prepare_before_start(
     }
     let stop = native_started::stop_request(&start);
     let report = ResultReport {
+        agent_turns: None,
         schema_version: 1,
         operation_id: Uuid::new_v4(),
         identity: transport::WorkerIdentity {
@@ -1387,15 +1388,22 @@ async fn review_env_for_outcome(
     let inspection = json!({"version":1,"id":artifact_id,"repository_id":manifest.source.repository_id,"binding_generation":manifest.source.binding_generation,"generation":1,"state":"active","resource":"transfer","release_operation":null,"release_reason":null,"refs":[{"name":format!("refs/aq-git/transfers/{artifact_id}"),"oid":receipt.source.hex}]});
     let peer = tokio::spawn(async move {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-        for _ in 0..peer_count {
+        let mut inspections = 0;
+        while inspections < peer_count {
             let (socket, _) = listener.accept().await.unwrap();
             let mut reader = tokio::io::BufReader::new(socket);
             let mut line = String::new();
             reader.read_line(&mut line).await.unwrap();
             let request: serde_json::Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(request["operation"], "retention.inspect");
-            assert_eq!(request["params"]["handle_id"], artifact_id.to_string());
-            let reply = json!({"protocol_version":1,"request_id":request["request_id"],"ok":true,"result":inspection});
+            let result = if request["operation"] == "capabilities" {
+                json!({})
+            } else {
+                assert_eq!(request["operation"], "retention.inspect");
+                assert_eq!(request["params"]["handle_id"], artifact_id.to_string());
+                inspections += 1;
+                inspection.clone()
+            };
+            let reply = json!({"protocol_version":1,"request_id":request["request_id"],"ok":true,"result":result});
             let mut bytes = serde_json::to_vec(&reply).unwrap();
             bytes.push(b'\n');
             reader.get_mut().write_all(&bytes).await.unwrap();
@@ -2036,3 +2044,111 @@ mod settlement_owner39;
 mod waits;
 #[path = "profiled_results/wakes.rs"]
 mod wakes;
+
+/// Task f7c06f8f: each refusal class of a result-report upload is counted by
+/// node, kind and reason with an attempt-linked event; until a report is
+/// acknowledged the attempt keeps holding its task, and the resent report
+/// (same report and operation IDs) is recorded exactly once.
+#[tokio::test]
+async fn refused_result_uploads_are_attributed_and_the_resent_report_is_recorded_once() {
+    use aq_server::admission::uploads::UploadKind;
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+    const REFUSALS: [&str; 5] = [
+        "database_busy",
+        "deadline",
+        "handler_deadline",
+        "handler_error",
+        "queue_timeout",
+    ];
+    let (f, _, report) = prepare(true, true).await;
+    let pool = f.db.pool().await;
+    let (node, attempt) = (report.identity.node_id, report.binding.attempt_id);
+    let app = aq_server::build_worker_router(f.state.clone());
+    let admission = f.state.store.admission_for_testing();
+    let refusals = admission.upload_refusals();
+    refusals.refuse_next_for_testing(UploadKind::ResultReport, &REFUSALS);
+    let body = serde_json::to_vec(&report).unwrap();
+    let send = || {
+        app.clone().oneshot(
+            Request::post("/v1/worker/profiled/results")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", f.credential))
+                .body(Body::from(body.clone()))
+                .unwrap(),
+        )
+    };
+    let recorded = async || -> (i64, bool) {
+        let reports: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM profiled_result_reports WHERE report_id=$1")
+                .bind(report.report_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let held: bool =
+            sqlx::query_scalar("SELECT holds_task FROM execution_attempts WHERE attempt_id=$1")
+                .bind(attempt)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        (reports, held)
+    };
+
+    // Every refusal class is a retryable server refusal; none records a report
+    // and the attempt keeps its task rather than ending without one.
+    let mut statuses = Vec::new();
+    for _ in REFUSALS {
+        let response = send().await.unwrap();
+        assert!(response.status().is_server_error());
+        statuses.push(response.status().as_u16());
+        assert_eq!(recorded().await, (0, true));
+    }
+    assert_eq!(statuses, [503, 503, 503, 500, 503]);
+    let events = refusals.for_attempt(attempt);
+    let reasons: Vec<_> = events.iter().map(|e| e.reason).collect();
+    // A queue refusal comes before the body is read, so it names no attempt.
+    assert_eq!(reasons, &REFUSALS[..4]);
+    assert!(
+        events
+            .iter()
+            .all(|e| e.at_ms > 0 && e.kind == UploadKind::ResultReport && e.node_id == Some(node))
+    );
+    let diagnostics = refusals.diagnostics();
+    assert_eq!(diagnostics["labels"], json!(["node_id", "kind", "reason"]));
+    let totals = diagnostics["total"].as_array().unwrap();
+    for reason in &REFUSALS[..4] {
+        assert!(totals.contains(
+            &json!({"node_id": node, "kind": "result_report", "reason": reason, "count": 1})
+        ));
+    }
+    assert!(totals.contains(
+        &json!({"node_id": null, "kind": "result_report", "reason": "queue_timeout", "count": 1})
+    ));
+
+    // The resend after the refusals is acknowledged with the report's ID.
+    let response = send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 65536)
+        .await
+        .unwrap();
+    let receipt = result_record::decode_receipt(&bytes, &report).unwrap();
+    assert_eq!(receipt.report_id, report.report_id);
+    assert_eq!(recorded().await.0, 1);
+    // A resend whose acknowledgement was lost replays the same receipt.
+    let response = send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let again = axum::body::to_bytes(response.into_body(), 65536)
+        .await
+        .unwrap();
+    let again = result_record::decode_receipt(&again, &report).unwrap();
+    assert_eq!(json!(again), json!(receipt));
+    let all: i64 = sqlx::query_scalar("SELECT count(*) FROM profiled_result_reports")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!((all, recorded().await.0), (1, 1));
+    assert_eq!(refusals.for_attempt(attempt).len(), 4);
+}

@@ -389,19 +389,15 @@ async fn credential_rotation_during_actual_private_git_wait_is_rechecked_without
     let task = tokio::spawn(async move {
         initial_grant::prepare(&state, &authenticated, &request, Uuid::new_v4()).await
     });
-    tokio::time::timeout(std::time::Duration::from_secs(1), entered.notified())
+    entered.notified().await;
+    // The preparation stays parked at the gate until `resume`: an update that
+    // waited for a node lock it held would never return.
+    sqlx::query("UPDATE nodes SET credential_hash=$2 WHERE id=$1")
+        .bind(c.request.identity.node_id)
+        .bind("f".repeat(64))
+        .execute(&c.case.env.env.pool)
         .await
-        .expect("actual private Git request must reach gate");
-    tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        sqlx::query("UPDATE nodes SET credential_hash=$2 WHERE id=$1")
-            .bind(c.request.identity.node_id)
-            .bind("f".repeat(64))
-            .execute(&c.case.env.env.pool),
-    )
-    .await
-    .expect("external wait must hold no node SQL lock")
-    .unwrap();
+        .unwrap();
     resume.notify_one();
     peer.await.unwrap();
     assert!(task.await.unwrap().is_err());

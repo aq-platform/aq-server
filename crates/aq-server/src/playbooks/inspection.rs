@@ -47,6 +47,8 @@ struct InspectionRead<T> {
     kind: InspectionKind,
     run: Option<String>,
     project: fn(Value) -> Result<T>,
+    /// Keep only the runs of the query's project, whatever the build.
+    project_runs: bool,
 }
 impl InspectionRead<RunView> {
     fn runs(run_id: Option<String>) -> Self {
@@ -54,7 +56,12 @@ impl InspectionRead<RunView> {
             kind: InspectionKind::Runs,
             run: run_id,
             project: run,
+            project_runs: false,
         }
+    }
+    fn project_runs(mut self, only: bool) -> Self {
+        self.project_runs = only;
+        self
     }
 }
 impl InspectionRead<EffectView> {
@@ -63,6 +70,7 @@ impl InspectionRead<EffectView> {
             kind: InspectionKind::Effects,
             run: Some(run_id),
             project: effect,
+            project_runs: false,
         }
     }
 }
@@ -72,6 +80,7 @@ impl InspectionRead<ReceiptView> {
             kind: InspectionKind::Receipts,
             run: Some(run_id),
             project: receipt,
+            project_runs: false,
         }
     }
 }
@@ -101,7 +110,8 @@ impl Driver {
             )
             .await
             .map_err(aq_playbook_domain::inspection::owner_read_error)?;
-        let raw = if cfg!(feature = "scoped_playbooks") && runs_read && query.project_id.is_some() {
+        let filter = cfg!(feature = "scoped_playbooks") || read.project_runs;
+        let raw = if filter && runs_read && query.project_id.is_some() {
             let mut raw: aq_playbook_host::runner::InspectionPage =
                 serde_json::from_value(raw).map_err(|_| Error::Unknown)?;
             if raw.items.len() > limit {
@@ -110,7 +120,12 @@ impl Driver {
             let mut items = Vec::new();
             for item in raw.items {
                 let root = item["root"].as_str().ok_or(Error::Unknown)?;
-                if Some(self.service.run_project(root).await?) == query.project_id {
+                let project = if read.project_runs {
+                    self.service.recorded_run_project(root).await?
+                } else {
+                    self.service.run_project(root).await?
+                };
+                if Some(project) == query.project_id {
                     items.push(item);
                 }
             }
@@ -130,13 +145,22 @@ impl Driver {
         Ok(page)
     }
     pub async fn inspect_runs(&self, actor: Uuid, query: RunsQuery) -> Result<Page<RunView>> {
+        self.inspect_runs_in(actor, query, false).await
+    }
+    /// `project_runs`: keep only the runs of `query.project_id` in any build.
+    pub async fn inspect_runs_in(
+        &self,
+        actor: Uuid,
+        query: RunsQuery,
+        project_runs: bool,
+    ) -> Result<Page<RunView>> {
         query.validate()?;
         let mut page = if query.ranged() {
-            self.ranged_runs(actor, &query).await?
+            self.ranged_runs(actor, &query, project_runs).await?
         } else {
             self.public_page(
                 actor,
-                InspectionRead::runs(None),
+                InspectionRead::runs(None).project_runs(project_runs),
                 query.page(query.after.clone(), query.limit),
             )
             .await?
@@ -147,7 +171,12 @@ impl Driver {
     }
     /// Runs are ordered by id, not admission time, so a range is a bounded
     /// filtered scan over engine pages.
-    async fn ranged_runs(&self, actor: Uuid, query: &RunsQuery) -> Result<Page<RunView>> {
+    async fn ranged_runs(
+        &self,
+        actor: Uuid,
+        query: &RunsQuery,
+        project_runs: bool,
+    ) -> Result<Page<RunView>> {
         let namespace = self.service.inspection_namespace(query.project_id).await?;
         let limit = query
             .page(query.after.clone(), query.limit)
@@ -157,7 +186,11 @@ impl Driver {
         let mut header = None;
         for _ in 0..RANGE_SCAN_PAGES {
             let page = self
-                .public_page(actor, InspectionRead::runs(None), query.page(after, None))
+                .public_page(
+                    actor,
+                    InspectionRead::runs(None).project_runs(project_runs),
+                    query.page(after, None),
+                )
                 .await?;
             after = page.next_cursor.clone();
             let mut matched = page
@@ -310,9 +343,18 @@ async fn read_gate(
 async fn runs(
     RequireOwner(actor): RequireOwner,
     Extension(d): Extension<Arc<Driver>>,
-    Query(q): Query<RunsQuery>,
+    supervisor: Option<Extension<aq_supervisor_control::read::DelegatedSupervisor>>,
+    Query(mut q): Query<RunsQuery>,
 ) -> Result<Json<Page<RunView>>> {
-    bounded(d.inspect_runs(actor.id, q).await?)
+    // A project supervisor reads only the runs of its own project (task 95309e37).
+    let scoped = super::api::supervisor_project(supervisor);
+    if let Some(project) = scoped {
+        if q.project_id.is_some_and(|requested| requested != project) {
+            return Err(Error::Forbidden);
+        }
+        q.project_id = Some(project);
+    }
+    bounded(d.inspect_runs_in(actor.id, q, scoped.is_some()).await?)
 }
 async fn detail(
     RequireOwner(actor): RequireOwner,

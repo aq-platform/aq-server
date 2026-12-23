@@ -85,6 +85,21 @@ AQ captures runtime metadata and numeric usage from the supervisor controller an
 native transcripts. Coverage starts with the retained observations available to
 the updated controller and can vary by harness.
 
+## Investigating a delivery hold
+
+Read `task.work` and `task.history` and match the held result. Resolve the
+cause directly when possible. A delivery hold has no timer. Delivery announces
+the result again, and its document decides again, when the pull request or its
+checks change, when the task's text, dependencies, workspace grants, owner or
+supervisor comments or answered questions change, or when an owner question
+is asked or answered. `task.retry` on a held result runs delivery again
+without starting an agent.
+
+For longer repairs, link a real prerequisite with `task.dependency.add`. Use
+`resume_held` only for an eligible override you can authorize. For a held
+result, verify the dependency: delivery decides again when it clears. Verify
+pickup after the prerequisite clears.
+
 ## Asking the owner
 
 Every owner decision a supervisor needs is an AQ question with choices
@@ -372,7 +387,7 @@ Each attempt carries:
 - `replacement`: for an attempt that no longer holds its task, the attempt
   that holds it or started after it, with its `started_at_ms`.
 - `session_id`, `assignment_generation` and `mailbox`, which `session.nudge`
-  needs. For a worker diagnosis or receipt recovery, use the attempt's
+  needs. For a worker diagnosis, use the attempt's
   `worker.node_id`, `worker.machine_key`, assigned `worker.slot` and
   original launch `worker.boot_id`. A missing slot assignment is null.
   The worker's last contact is reported separately.
@@ -815,7 +830,17 @@ row.
   decision to answer. When a Git-granted result was merged outside AQ,
   the supervisor can attest the exact synced main and its passing CI. AQ
   verifies the retained head and settles through the delivery playbook once.
-  A running or queued publication returns `publication_in_flight`.
+  A running or queued publication returns `publication_in_flight`. Once the
+  exact result head is published, a queued publication request no dispatch
+  consumed and a duplicate publication of the same head no longer hold this
+  fence: AQ resolves each once and records it in
+  `retained_publication_stale_markers`. Nothing is pushed or launched again.
+  `playbook.driver.recover` lists a published result that is still held as an
+  `unresolved` entry of kind `delivery_publication_fence`, naming the task, the
+  result and the blocking marker. A project supervisor can run
+  `playbook.driver.recover`, `playbook.status` and `playbook.inspection.runs`
+  for its own project. Recovery covers only that project's results. The engine's
+  global recovery and held events stay with the owner and the global supervisor.
   See the [external delivery procedure](retained-local-integration.md#record-external-delivery-of-a-git-granted-result). A project
   supervisor acts only in its own project. The global supervisor can act when
   the project supervisor lacks the grant. Each path runs at

@@ -4,7 +4,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 
-fn request() -> Value {
+pub(super) fn request() -> Value {
     json!({"operation_id":Uuid::new_v4(),"published_head":MAIN,
         "reason":"The retained change shipped on main"})
 }
@@ -29,7 +29,7 @@ async fn owner(f: &Fixture, path: String, body: &Value) -> (StatusCode, Value) {
     .await
 }
 
-async fn settle(f: &Fixture, attempt: Uuid, body: &Value) -> (StatusCode, Value) {
+pub(super) async fn settle(f: &Fixture, attempt: Uuid, body: &Value) -> (StatusCode, Value) {
     owner(
         f,
         format!("/api/execution/attempts/{attempt}/external-settlement"),
@@ -342,4 +342,47 @@ async fn supervisor_discovers_and_settles_unpublished_only_in_its_project() {
     assert!(!env.holds_task().await);
     assert_eq!(count(env).await, 1);
     assert_eq!(env.writes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn published_legacy_result_with_verified_pr_completes_and_replays() {
+    let held = Box::pin(held(false)).await;
+    let env = &held.env;
+    env.delivery("published").await;
+    let source = admitted(env).await;
+    let pool = env.f.db.pool().await;
+    let attempt = env.report.binding.attempt_id;
+    let task = env.f.selection.lineage.task_id;
+    let target = json!({"git":{"repository_id":source.repository_id,
+        "binding_generation":source.repository_binding_generation},
+        "github":{"owner":"test","name":"repo"},"default_branch":"main"});
+    sqlx::query("INSERT INTO delivery_merge_evidence(operation_id,project_id,task_id,attempt_id,result_id,pull_request,target,target_ref,expected_head_sha,merge_sha,observed_at_ms)
+        VALUES($1,$2,$3,$4,$5,678,$6,'refs/heads/main',$7,$8,$9)")
+        .bind(Uuid::new_v4()).bind(source.project_id).bind(task).bind(attempt)
+        .bind(env.report.report_id).bind(target).bind(&held.head).bind(MAIN).bind(NOW as i64)
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'held','policy',1)")
+        .bind(env.report.report_id).bind(task).execute(&pool).await.unwrap();
+    let params = request();
+    let (status, receipt) = settle(&env.f, attempt, &params).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["previous_publication"], "published");
+    assert_eq!(receipt["delivery_decision"], "completed");
+    assert!(!env.holds_task().await);
+    assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+    assert_eq!(settle(&env.f, attempt, &params).await, (status, receipt));
+    assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+    assert!(held.git.operations().is_empty());
+    let original: Value = sqlx::query_scalar(
+        "SELECT original_hold FROM delivery_merge_resolutions WHERE result_id=$1",
+    )
+    .bind(env.report.report_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(original["reason"], "policy");
+    assert_eq!(
+        original["native_settlement"]["reason"],
+        "delivery_indeterminate"
+    );
 }

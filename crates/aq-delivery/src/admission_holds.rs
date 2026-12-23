@@ -90,14 +90,37 @@ impl Task {
         Ok(revision)
     }
 
-    /// Only the original waiting operation can examine this proof until it
-    /// has been sealed. After that, owner inspection, release and read-only
-    /// replay use the same tuple, independent of host operation retention.
+    /// Use the exact external receipt for the held revision. A prior release
+    /// already identifies its tuple even if the hold predates publication or
+    /// an older merge operation still has a running host row. Each hold still
+    /// needs its own approval for that tuple.
     pub async fn external_revision(
         self,
         db: &mut PgConnection,
         result: Uuid,
         waiting: Option<Uuid>,
+    ) -> sqlx::Result<Option<ExternalRevision>> {
+        self.receipt_revision(db, result, waiting, false).await
+    }
+
+    /// Task 44e974bc: the exact external receipt of the held result,
+    /// whatever its holds' activations or older running merge rows say. Only
+    /// an owner or supervisor release of a queue hold names this tuple; it
+    /// approves nothing by itself and cannot retire a wait.
+    pub async fn merged_revision(
+        self,
+        db: &mut PgConnection,
+        result: Uuid,
+    ) -> sqlx::Result<Option<ExternalRevision>> {
+        self.receipt_revision(db, result, None, true).await
+    }
+
+    async fn receipt_revision(
+        self,
+        db: &mut PgConnection,
+        result: Uuid,
+        waiting: Option<Uuid>,
+        any_hold: bool,
     ) -> sqlx::Result<Option<ExternalRevision>> {
         let row: Option<(String, Uuid)> = sqlx::query_as(
             "SELECT r.report_digest,g.repository_id FROM delivery_external_merges x
@@ -109,18 +132,27 @@ impl Task {
              JOIN project_execution_bindings b ON b.project_id=m.project_id
              WHERE b.deleted IS NULL AND b.paused IS NULL AND x.report_id=$1 AND x.task_id=$2 AND m.project_id=$3
                AND p.state='merged' AND p.number=m.pull_request AND p.checks_head=m.expected_head_sha
-               AND (SELECT bool_and(h.activation=jsonb_build_object(
+               AND ($5 OR
+                 ($4::uuid IS NULL AND EXISTS (SELECT 1 FROM delivery_admission_holds h
+                   JOIN delivery_admission_releases r USING(hold_id)
+                   WHERE h.project_id=m.project_id AND h.task_id=x.task_id AND h.mode='queue'
+                     AND r.result_id=x.report_id AND r.pull_request=m.pull_request
+                     AND r.published_head=m.expected_head_sha))
+                 OR (
+                   (SELECT bool_and(h.activation=jsonb_build_object(
                         'result_id',x.report_id,'pull_request',m.pull_request,'published_head',m.expected_head_sha))
                     FROM delivery_admission_holds h
                     WHERE h.project_id=m.project_id AND h.task_id=x.task_id AND h.mode='queue')
-               AND NOT EXISTS (SELECT 1 FROM playbook_host_operations o
-                   WHERE o.subject_id=$2::uuid::text AND o.command_name='pull_request.merge'
-                     AND o.request#>>'{result_ready,result_id}'=$1::uuid::text
-                     AND o.status='running' AND NOT o.request?'external_merge_replay'
-                     AND o.operation_id IS DISTINCT FROM $4)
+                   AND NOT EXISTS (SELECT 1 FROM playbook_host_operations o
+                       WHERE o.subject_id=$2::uuid::text AND o.command_name='pull_request.merge'
+                         AND o.request#>>'{result_ready,result_id}'=$1::uuid::text
+                         AND o.status='running' AND NOT o.request?'external_merge_replay'
+                         AND o.operation_id IS DISTINCT FROM $4)
+                 )
+               )
              FOR SHARE OF b,p",
         )
-        .bind(result).bind(self.task).bind(self.project).bind(waiting)
+        .bind(result).bind(self.task).bind(self.project).bind(waiting).bind(any_hold)
         .fetch_optional(&mut *db).await?;
         let Some((digest, repository_id)) = row else {
             return Ok(None);
@@ -185,7 +217,7 @@ impl Task {
                AND r.result_head=b.head
              WHERE p.task_id=$1 AND p.state='open' AND b.head IS NOT NULL
                AND NOT EXISTS (SELECT 1 FROM delivery_external_merges WHERE report_id=$3::text::uuid)
-               AND EXISTS (
+               AND (EXISTS (
                    SELECT 1 FROM playbook_host_operations o
                    WHERE o.subject_id=$1::uuid::text AND o.request->>'project'=$2
                      AND o.request#>>'{result_ready,result_id}'=$3
@@ -194,7 +226,12 @@ impl Task {
                        OR (o.command_name='pull_request.await_checks'
                              AND o.request->>'pull_request'=p.number::text
                              AND o.request#>>'{head_evidence,head}'=p.checks_head))
-               )",
+               ) OR EXISTS (
+                   SELECT 1 FROM retained_pull_request_openings f
+                   WHERE f.task_id=p.task_id AND f.report_id=$3::text::uuid
+                     AND f.response->>'state'='opened' AND f.response->>'number'=p.number::text
+                     AND f.response->>'head'=b.head
+               ))",
         )
         .bind(self.task)
         .bind(self.project.to_string())

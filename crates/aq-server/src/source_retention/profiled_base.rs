@@ -160,6 +160,33 @@ fn matches_reservation(m: &GitManifest, request: &Request) -> bool {
         && m.binding_generation == request.binding_generation
         && m.transfer_id == request.operation_id.to_string()
 }
+fn matches_export_response(
+    manifest: &GitManifest,
+    response: &Value,
+    operation: Uuid,
+) -> Result<bool> {
+    let mut transfer = response.clone();
+    if let Some(coverage) = transfer
+        .as_object_mut()
+        .and_then(|reply| reply.remove("lfs"))
+    {
+        let valid = coverage.as_object().is_some_and(|fields| fields.len() == 3)
+            && coverage["coverage_sha256"]
+                .as_str()
+                .is_some_and(aq_delivery::offer_source::lfs::digest)
+            && coverage["revisions"]
+                .as_u64()
+                .is_some_and(|count| count > 0)
+            && coverage["objects"].as_u64().is_some_and(|count| count > 0);
+        if !valid {
+            return Ok(false);
+        }
+    }
+    manifest
+        .matches_export_response(&transfer, operation)
+        .map_err(|_| refused())
+}
+
 fn verify_manifest(
     request: &Request,
     m: &GitManifest,
@@ -172,9 +199,7 @@ fn verify_manifest(
     if m.caller_correlation != correlation(request) || !m.has_producer() {
         return Err(refused());
     }
-    if !m
-        .matches_export_response(response, request.operation_id)
-        .map_err(|_| AppError::Internal)?
+    if !matches_export_response(m, response, request.operation_id)?
         || canonical(response)?.len() > MAX_MANIFEST
     {
         return Err(refused());
@@ -506,6 +531,7 @@ async fn inspect_retained_inner(
     let end = stamp(state)?;
     let expires = start.checked_add(30_000).ok_or_else(refused)?;
     if end < start || end >= expires {
+        // The observation expired. Retry the read using the same verified export.
         return Err(pending());
     }
     let observation = RetentionObservation {
@@ -557,6 +583,7 @@ impl ChunkRange {
     }
 }
 /// Bounded I/O; route fences authority/retention and workers verify the whole artifact digest.
+/// The file gate lets workers download a linked base while offer exports queue for bulk I/O.
 pub(crate) async fn read_chunk(
     state: &AppState,
     linked: &LinkedExport,
@@ -569,7 +596,6 @@ pub(crate) async fn read_chunk(
         return Err(refused());
     }
     let rt = runtime(state)?;
-    let _bulk = rt.bulk.try_acquire().map_err(|_| pending())?;
     let slot = file_slot()?;
     let root = rt.config.git_root.clone();
     let fact = fact.clone();

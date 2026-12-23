@@ -15,7 +15,6 @@ use crate::{
     host_values::{HostResult, text},
     host10::ResultReady,
 };
-use aq_delivery::retained_publication::HOST_REFUSAL_HOLD;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
@@ -24,11 +23,9 @@ use uuid::Uuid;
 
 mod deliverable;
 mod recorded_merge;
-mod stopped_hold;
 pub use aq_delivery::result_guard::{ACTORLESS_LINEAGE, OWNER_DRAFT};
 pub use deliverable::*;
 pub use recorded_merge::*;
-pub use stopped_hold::stopped_hold_expires;
 
 /// What the server's settlement did to a result for `work.complete` or
 /// `work.return`.
@@ -63,19 +60,16 @@ pub trait DeliverySettlement: Send + Sync {
     async fn complete(&self, result: Uuid) -> Result<Settled>;
     /// Refuses `result` for rework with the playbook's `reason` code.
     async fn send_back(&self, result: Uuid, reason: &str) -> Result<Settled>;
-    /// For an expired hold: whether the task's own pull request was merged
-    /// outside delivery and that merge is now recorded for `result` in
-    /// `owner`'s name, with the hold removed, so the playbook completes it.
-    async fn merged_elsewhere(&self, _result: Uuid, _owner: Uuid) -> Result<bool> {
-        Ok(false)
+    /// Report a verified merge that normal settlement cannot complete, once per result.
+    async fn unsettled_merge(&self, _task: Uuid, _result: Uuid, _now_ms: i64) -> Result<()> {
+        Ok(())
     }
     /// End interrupted results whose source custody could not be established in time.
     async fn release_unavailable_source(&self, _owner: Uuid) -> Result<Vec<Uuid>> {
         Ok(Vec::new())
     }
-    /// For hold expiry outside delivery: release, in `owner`'s name, the tasks of attempts
-    /// that stopped at or before `cutoff_ms` and that nothing can settle. Returns the tasks.
-    async fn release_stopped(&self, _owner: Uuid, _cutoff_ms: i64) -> Result<Vec<Uuid>> {
+    /// Results whose original claims and custody are held by fix-forward.
+    async fn repair_holds(&self) -> Result<Vec<Uuid>> {
         Ok(Vec::new())
     }
 }
@@ -182,7 +176,24 @@ pub async fn settle(
 ) -> Result<HostResult> {
     let reason = input["reason"].as_str();
     let resolution = match command {
+        "work.complete"
+            if crate::delivery_store::external_replays::announced_checks_recovery(
+                pool, task, result,
+            )
+            .await? =>
+        {
+            let decision = settle_recorded_merge(port, pool, now()?, (task, result)).await?;
+            return match decision.as_deref() {
+                Some("completed") => Ok(answer("completed")),
+                Some("returned" | "evidence_only") => Ok(refused("stale_result")),
+                _ => Err(Error::Unknown),
+            };
+        }
         "work.complete" => port.complete(result).await?,
+        // A paused task gets no result back until task.resume.
+        "work.return" if aq_machine_control::holds::paused(pool, task).await => {
+            return Ok(refused("task_paused"));
+        }
         "work.return" => {
             port.send_back(result, reason.ok_or(Error::Invalid)?)
                 .await?
@@ -215,170 +226,15 @@ pub async fn settle(
         };
         let at = now()?;
         let recorded = record(&mut tx, &d, at).await?;
-        if recorded && decision == "returned" && reason != Some(HOLD_EXPIRED) {
-            // An admitted explicit work.return releases delivery's gate. Ordinary claim
-            // release and the automatic expiry sweep never authorize this transition.
+        if recorded && decision == "returned" {
+            // An admitted explicit work.return releases delivery's gate. Ordinary
+            // claim release never authorizes this transition.
             sqlx::query("UPDATE task_holds SET cleared_at=to_timestamp($2::bigint/1000.0),cleared_by='claim_released' WHERE task_id=$1 AND cleared_at IS NULL AND reason IN ('delivery_policy_held','returns_exhausted','delivery_result_held') AND attempt_id IN (SELECT attempt_id FROM profiled_result_reports WHERE report_id=$3)")
                 .bind(task).bind(at).bind(result).execute(&mut *tx).await?;
         }
         tx.commit().await?;
     }
     Ok(answer)
-}
-
-/// The reason of the return that ends an expired hold.
-pub const HOLD_EXPIRED: &str = "hold_expired";
-
-/// The latest `decided_at_ms` of a hold that ends at `now_ms`, or `None` when no hold
-/// can end yet. Only time held while this server watches holds (`watched_since_ms`, when
-/// the running server first looked) counts: a restart or deploy never ends a hold at once,
-/// however long ago it was placed (task e3a91f5c).
-pub fn hold_expiry_cutoff(now_ms: i64, after_ms: i64, watched_since_ms: i64) -> Option<i64> {
-    let cutoff = now_ms.saturating_sub(after_ms);
-    (cutoff >= watched_since_ms).then_some(cutoff)
-}
-
-/// When the hold watch of a server starting at `now_ms` began. The previous watch
-/// (`previous`: when it began and when it was last seen) continues if it was seen at
-/// most `gap_ms` ago, a routine restart or deploy; after a longer absence (an
-/// outage), or with no previous watch, a new one begins now.
-pub fn continued_hold_watch(previous: Option<(i64, i64)>, now_ms: i64, gap_ms: i64) -> i64 {
-    match previous {
-        Some((since, seen))
-            if since <= seen && seen <= now_ms && now_ms.saturating_sub(seen) <= gap_ms =>
-        {
-            since
-        }
-        _ => now_ms,
-    }
-}
-
-/// The start of this server's hold watch in `namespace`, from the persisted record
-/// ([`continued_hold_watch`]). Read once when the server first looks for expired holds.
-pub async fn hold_watch_start(
-    pool: &PgPool,
-    namespace: Uuid,
-    now_ms: i64,
-    gap_ms: i64,
-) -> Result<i64> {
-    let previous: Option<(i64, i64)> = sqlx::query_as(
-        "SELECT watching_since_ms,last_seen_ms FROM delivery_hold_watch WHERE namespace_id=$1",
-    )
-    .bind(namespace)
-    .fetch_optional(pool)
-    .await?;
-    Ok(continued_hold_watch(previous, now_ms, gap_ms))
-}
-
-/// Persists that the server watching since `since_ms` was watching at `now_ms`.
-pub async fn record_hold_watch(
-    pool: &PgPool,
-    namespace: Uuid,
-    since_ms: i64,
-    now_ms: i64,
-) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO delivery_hold_watch(namespace_id,watching_since_ms,last_seen_ms) \
-         VALUES($1,$2,$3) ON CONFLICT (namespace_id) DO UPDATE \
-         SET watching_since_ms=EXCLUDED.watching_since_ms,last_seen_ms=EXCLUDED.last_seen_ms",
-    )
-    .bind(namespace)
-    .bind(since_ms)
-    .bind(now_ms.max(since_ms))
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-/// Delivery hold reasons that no timer ends (task 0890c907): the playbook's `policy` and
-/// `returns_exhausted` holds hand the result to the supervisor and owner, and an owner draft or
-/// an actorless lineage waits for its owner. A supervisor dequeue also waits for a command.
-/// A permanent publication host refusal waits for an authorized redispatch.
-pub const OWNER_GATED_HOLDS: [&str; 7] = [
-    "policy",
-    "supervisor_dequeued",
-    NOT_DELIVERABLE,
-    "returns_exhausted",
-    OWNER_DRAFT,
-    ACTORLESS_LINEAGE,
-    HOST_REFUSAL_HOLD,
-];
-
-/// Whether a delivery hold with `reason` waits for an explicit command ([`OWNER_GATED_HOLDS`]).
-pub fn owner_gated(reason: Option<&str>) -> bool {
-    reason.is_some_and(|r| OWNER_GATED_HOLDS.contains(&r))
-}
-
-/// Follow up the oldest eligible hold after `after_ms` of watching it
-/// ([`hold_expiry_cutoff`]). Owner-gated holds, mergeability holds and results with
-/// a redispatch receipt stay in delivery. If the eligible task's
-/// pull request was merged outside delivery, that merge is recorded and the playbook
-/// completes the task. Otherwise the task returns to an agent on its branch with current
-/// main merged in, told to test again. One per call. A result that can go neither way now
-/// is looked at again after another `after_ms`. Returns the task whose hold ended.
-pub async fn expire_hold(
-    port: &dyn DeliverySettlement,
-    pool: &PgPool,
-    owner: Uuid,
-    now_ms: i64,
-    (after_ms, watched_since_ms): (i64, i64),
-) -> Result<Option<Uuid>> {
-    let Some(cutoff) = hold_expiry_cutoff(now_ms, after_ms, watched_since_ms) else {
-        return Ok(None);
-    };
-    let held: Option<(Uuid, Uuid)> = sqlx::query_as(
-        // A result whose attempt no longer holds the task has nothing to send back.
-        "SELECT d.task_id,d.result_id FROM delivery_decisions d \
-         WHERE d.decision='held' AND d.decided_at_ms<=$1 AND (d.reason=ANY($2)) IS NOT TRUE
-           AND d.reason IS DISTINCT FROM 'not_mergeable'
-           AND NOT EXISTS(SELECT 1 FROM task_holds_current h WHERE h.task_id=d.task_id AND h.reason=ANY($3)) \
-           AND NOT EXISTS(SELECT 1 FROM retained_publication_redispatch_requests q WHERE q.report_id=d.result_id) \
-           AND NOT EXISTS(\
-             SELECT 1 FROM profiled_result_reports r JOIN execution_attempts a ON a.attempt_id=r.attempt_id \
-             WHERE r.report_id=d.result_id AND NOT a.holds_task) \
-         ORDER BY d.decided_at_ms,d.result_id LIMIT 1",
-    )
-    .bind(cutoff)
-    .bind(&OWNER_GATED_HOLDS[..])
-    .bind(&aq_machine_control::holds::OWNER_GATED_TASK_HOLDS[..])
-    .fetch_optional(pool)
-    .await?;
-    let Some((task, result)) = held else {
-        return Ok(None);
-    };
-    let ended = match port.merged_elsewhere(result, owner).await {
-        Ok(true) => return Ok(Some(task)),
-        Ok(false) => {
-            let input = json!({"reason": HOLD_EXPIRED, "update_from_main": true});
-            settle(
-                port,
-                pool,
-                || Ok(now_ms),
-                "work.return",
-                &input,
-                (task, result),
-            )
-            .await
-        }
-        // An unreadable forge must not send merged work back to an agent.
-        Err(error) => Err(error),
-    };
-    if matches!(&ended, Ok(answer) if answer.outcome == "returned") {
-        return Ok(Some(task));
-    }
-    sqlx::query(
-        "UPDATE delivery_decisions d SET decided_at_ms=$2 WHERE result_id=$1 AND decision='held'
-         AND (reason=ANY($3)) IS NOT TRUE AND d.reason IS DISTINCT FROM 'not_mergeable'
-         AND NOT EXISTS(SELECT 1 FROM retained_publication_redispatch_requests q WHERE q.report_id=d.result_id)
-         AND NOT EXISTS(SELECT 1 FROM task_holds_current h WHERE h.task_id=d.task_id AND h.reason=ANY($4))",
-    )
-    .bind(result)
-    .bind(now_ms)
-    .bind(&OWNER_GATED_HOLDS[..])
-    .bind(&aq_machine_control::holds::OWNER_GATED_TASK_HOLDS[..])
-    .execute(pool)
-    .await?;
-    ended.map(|_| None)
 }
 
 /// The task and result a decision command names.
@@ -504,6 +360,33 @@ pub async fn decision(db: &mut PgConnection, result: Uuid) -> Result<Option<Stri
     )
 }
 
+/// The terminal Graph conflict `result`'s settlement is held on, if any
+/// (`graph_version_conflict`, `graph_completion_receipt_conflict`). Graph
+/// refused the task's completion at the version AQ admitted, so the result
+/// is not the task's accepted work. Only its owner can release that hold
+/// (task 5b1f3e0e): until then no merge may land the result on the target.
+pub async fn settlement_conflict(
+    db: &mut PgConnection,
+    result: Uuid,
+) -> Result<Option<&'static str>> {
+    use aq_profiled_state::graph_completion::{RECEIPT_CONFLICT, VERSION_CONFLICT};
+    let reason: Option<String> = sqlx::query_scalar(
+        "SELECT reason FROM profiled_auto_settlements
+         WHERE report_id=$1 AND disposition='held' AND reason IN ($2,$3)",
+    )
+    .bind(result)
+    .bind(VERSION_CONFLICT)
+    .bind(RECEIPT_CONFLICT)
+    .fetch_optional(db)
+    .await?
+    .flatten();
+    Ok(match reason.as_deref() {
+        Some(VERSION_CONFLICT) => Some(VERSION_CONFLICT),
+        Some(RECEIPT_CONFLICT) => Some(RECEIPT_CONFLICT),
+        _ => None,
+    })
+}
+
 /// A decision on one result. `detail` can explain a return or a host refusal.
 #[derive(Clone, Copy, Debug)]
 pub struct Decision<'a> {
@@ -517,8 +400,7 @@ pub struct Decision<'a> {
 
 /// Records `d`: a first decision on the result, or one that ends a hold. A
 /// final decision is never replaced, and a hold never replaces a decision. A
-/// result sent back for the first time adds one to the task's `returns`
-/// unless the exact report proves an interruption by the platform.
+/// result sent back for the first time adds one to the task's `returns`.
 /// Returns whether it recorded anything.
 pub async fn record(db: &mut PgConnection, d: &Decision<'_>, now_ms: i64) -> Result<bool> {
     let recorded = sqlx::query_scalar::<_, Uuid>(
@@ -548,10 +430,7 @@ pub async fn record(db: &mut PgConnection, d: &Decision<'_>, now_ms: i64) -> Res
             .execute(&mut *db)
             .await?;
     }
-    if recorded
-        && d.decision == "returned"
-        && !aq_machine_control::platform_retry::report_interrupted(db, d.task, d.result).await?
-    {
+    if recorded && d.decision == "returned" {
         sqlx::query("INSERT INTO delivery_tasks(task_id,returns) VALUES($1,1) ON CONFLICT(task_id) DO UPDATE SET returns=LEAST(delivery_tasks.returns+1,1000)")
             .bind(d.task)
             .execute(&mut *db)
@@ -560,34 +439,14 @@ pub async fn record(db: &mut PgConnection, d: &Decision<'_>, now_ms: i64) -> Res
     Ok(recorded)
 }
 
-/// Project the settlement owner's verified platform return into delivery.
-/// The accounting path checks the typed report rather than the reason string.
-pub async fn record_platform_return(
-    db: &mut PgConnection,
-    task: Uuid,
-    result: Uuid,
-    now_ms: i64,
-) -> Result<bool> {
-    record(
-        db,
-        &Decision {
-            task,
-            result,
-            decision: "returned",
-            reason: Some(aq_machine_control::platform_retry::REASON),
-            detail: None,
-            update_from_main: Some(false),
-        },
-        now_ms,
-    )
-    .await
-}
-
-/// Record a hold after locking the named result.
+/// Record a hold after locking the named result, with the digest of the
+/// facts it is held under (`facts`, [`crate::delivery_store::hold_digest`]):
+/// delivery announces the result again when they move. A hold placed again
+/// on a result already held records its new reason and facts.
 pub async fn hold(
     db: &mut PgConnection,
     (task, result): (Uuid, Uuid),
-    input: &Value,
+    (input, facts): (&Value, &str),
     detail: Option<&str>,
     now: i64,
 ) -> Result<()> {
@@ -610,6 +469,13 @@ pub async fn hold(
         now,
     )
     .await?;
+    sqlx::query("UPDATE delivery_decisions SET reason=$2,detail=$3,facts_digest=$4 WHERE result_id=$1 AND decision='held'")
+        .bind(result)
+        .bind(text(input, "reason")?)
+        .bind(detail)
+        .bind(facts)
+        .execute(db)
+        .await?;
     Ok(())
 }
 
@@ -702,11 +568,27 @@ fn delivery_notice(
         evidence.push(' ');
         evidence.push_str(pr);
     }
-    let decision = crate::hold_notice::COMMANDS;
+    // What the agent said goes with every hold: a `needs_input` hold is about it.
+    let mut conclusion = latest.conclusion.trim();
+    while conclusion.len() > CONCLUSION_BYTES {
+        let mut end = CONCLUSION_BYTES;
+        while !conclusion.is_char_boundary(end) {
+            end -= 1;
+        }
+        conclusion = &conclusion[..end];
+    }
+    let conclusion = if conclusion.is_empty() {
+        String::new()
+    } else {
+        format!("\n\nThe agent's conclusion:\n{conclusion}")
+    };
     format!(
-        "{context}\n{evidence}\n\n{body}\n\nUse task.work, task.history and the current result or check evidence to find the cause, and check whether other tasks in this project are held for the same one. {decision}"
+        "{context}\n{evidence}\n\n{body}{conclusion}\n\nUse task.work, task.history and the current result or check evidence to find the cause, and check whether other tasks in this project are held for the same one."
     )
 }
+
+/// The most of the agent's conclusion a hold notice quotes.
+const CONCLUSION_BYTES: usize = 2048;
 
 /// The once-only key of `supervisor.notify` in a project.
 pub fn notify_key(identity: &str) -> Result<String> {
@@ -747,111 +629,6 @@ pub async fn record_told(
 mod tests {
     use super::*;
 
-    const DAY: i64 = 86_400_000;
-
-    /// Panics if the expiry reaches the settlement: nothing may be returned.
-    struct NoSettlement;
-    #[async_trait::async_trait]
-    impl DeliverySettlement for NoSettlement {
-        async fn complete(&self, _: Uuid) -> Result<Settled> {
-            panic!("completed after a restart")
-        }
-        async fn send_back(&self, _: Uuid, _: &str) -> Result<Settled> {
-            panic!("a held result was sent back after a restart")
-        }
-        async fn merged_elsewhere(&self, _: Uuid, _: Uuid) -> Result<bool> {
-            panic!("a held result was looked at after a restart")
-        }
-    }
-
-    // Task e3a91f5c: holds placed more than a day before the 25ca6e63 boot all
-    // expired into automatic retries within minutes of it.
-    #[test]
-    fn a_hold_counts_only_the_time_this_server_has_watched_it() {
-        let boot = 10 * DAY;
-        // Right after a restart, and until a whole interval has passed, no hold ends.
-        for now in [boot, boot + 1, boot + DAY - 1] {
-            assert_eq!(hold_expiry_cutoff(now, DAY, boot), None, "{now}");
-        }
-        // Then holds placed before the restart end with those placed after it.
-        assert_eq!(hold_expiry_cutoff(boot + DAY, DAY, boot), Some(boot));
-        assert_eq!(
-            hold_expiry_cutoff(boot + 3 * DAY, DAY, boot),
-            Some(boot + 2 * DAY)
-        );
-        // A server that has watched for longer ends a hold after the interval, as before.
-        assert_eq!(hold_expiry_cutoff(boot, DAY, 0), Some(boot - DAY));
-    }
-
-    // Task 0890c907: a policy or returns_exhausted hold waits for an explicit command.
-    #[test]
-    fn only_holds_a_timer_may_end_are_expired() {
-        for reason in [
-            "policy",
-            "supervisor_dequeued",
-            NOT_DELIVERABLE,
-            "returns_exhausted",
-            OWNER_DRAFT,
-            ACTORLESS_LINEAGE,
-            HOST_REFUSAL_HOLD,
-        ] {
-            assert!(owner_gated(Some(reason)), "{reason}");
-        }
-        for reason in [
-            "checks_failed",
-            "checks_timed_out",
-            "merge_conflict",
-            "not_mergeable",
-            "publish_conflict",
-            "pull_request_closed",
-            "publication_stuck",
-        ] {
-            assert!(!owner_gated(Some(reason)), "{reason}");
-        }
-        assert!(!owner_gated(None));
-    }
-
-    #[test]
-    fn a_short_restart_continues_the_hold_watch_and_an_outage_starts_a_new_one() {
-        const GAP: i64 = 300_000;
-        let (since, seen) = (10 * DAY, 10 * DAY + 900_000);
-        // A deploy a minute after the server was last seen continues its watch.
-        assert_eq!(
-            continued_hold_watch(Some((since, seen)), seen + 60_000, GAP),
-            since
-        );
-        assert_eq!(
-            continued_hold_watch(Some((since, seen)), seen + GAP, GAP),
-            since
-        );
-        // An outage longer than the gap, or no previous watch, starts a new one.
-        let back = seen + GAP + 1;
-        assert_eq!(continued_hold_watch(Some((since, seen)), back, GAP), back);
-        assert_eq!(continued_hold_watch(None, back, GAP), back);
-        // A record from the future (a clock that went back) is not trusted.
-        assert_eq!(
-            continued_hold_watch(Some((since, seen)), seen - 1, GAP),
-            seen - 1
-        );
-        // The continued watch ends a hold once the whole interval has been watched.
-        let resumed = continued_hold_watch(Some((since, seen)), seen + 60_000, GAP);
-        assert_eq!(hold_expiry_cutoff(since + DAY - 1, DAY, resumed), None);
-        assert_eq!(hold_expiry_cutoff(since + DAY, DAY, resumed), Some(since));
-    }
-
-    #[tokio::test]
-    async fn no_held_task_is_returned_to_an_agent_across_a_restart() {
-        // No database is reached: the pool is never connected.
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://aq@127.0.0.1:1/none")
-            .unwrap();
-        let boot = 10 * DAY;
-        for now in [boot, boot + DAY - 1] {
-            let ended = expire_hold(&NoSettlement, &pool, Uuid::nil(), now, (DAY, boot)).await;
-            assert_eq!(ended.unwrap(), None);
-        }
-    }
-
     #[test]
     fn delivery_notice_preserves_context_evidence_and_retry_guidance() {
         let origin = ResultReady {
@@ -887,12 +664,8 @@ mod tests {
                 conclusion: String::new(),
             };
             let expected = format!(
-                "Delivery hold checks_failed for project {}, task {} (revision 5), attempt {}, result {}.\n{expected_evidence}\n\nInspect the failed check.\n\nUse task.work, task.history and the current result or check evidence to find the cause, and check whether other tasks in this project are held for the same one. {}",
-                origin.project_id,
-                origin.task_id,
-                origin.attempt_id,
-                origin.result_id,
-                crate::hold_notice::COMMANDS
+                "Delivery hold checks_failed for project {}, task {} (revision 5), attempt {}, result {}.\n{expected_evidence}\n\nInspect the failed check.\n\nUse task.work, task.history and the current result or check evidence to find the cause, and check whether other tasks in this project are held for the same one.",
+                origin.project_id, origin.task_id, origin.attempt_id, origin.result_id,
             );
             assert_eq!(
                 delivery_notice(
@@ -904,6 +677,15 @@ mod tests {
                 ),
                 expected
             );
+            // A needs_input hold quotes what the agent said, bounded.
+            let said = Latest {
+                conclusion: format!("Outcome: blocked\n{}", "é".repeat(2000)),
+                ..latest
+            };
+            let notice = delivery_notice(&origin, &said, "needs_input", pr, "Held.");
+            let quoted = notice.split("The agent's conclusion:\n").nth(1).unwrap();
+            assert!(quoted.starts_with("Outcome: blocked\n"));
+            assert!(quoted.len() < CONCLUSION_BYTES + 300);
         }
     }
 

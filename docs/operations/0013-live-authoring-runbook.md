@@ -530,6 +530,11 @@ that reaches a bound with work left is followed after 10 ms, not after
 | `tick_budget_ms` | 15 000 | 1 000–120 000 | The tick starts no new transition after this long. |
 | `route_error_retries` | 3 | 0–20 | Routing runs retired and the task asked about again, per task version. |
 
+With the `research_loops` build feature, the driver limits also contain
+`research_chunk_operations` (1–100, default 100) for the Graph mutations in one
+batch chunk and `research_output_max_bytes` (1–1 048 576, default 1 048 576) for
+a task's structured output file.
+
 A command a transition creates is handed to the host in the same tick, before
 the next transition, so its `deadline_ms` is spent in the host call and not
 waiting for the next quantum. A routing run blocked because a `work.route` or
@@ -556,8 +561,11 @@ cause in the effect row, and run inspection shows it as the rejected effect's
 announces the result again after `decision_repeat_ms`. For `stale_authority`
 or `permanent`, a supervisor is told once per command and code for the task.
 Run inspection does not wait for the namespace lock that host commands hold.
-When the owner is busy with a quantum, inspection answers 429
-`playbook_capacity_exhausted` (retryable), not 503.
+Inspection reads wait on the engine owner's own read queue, ahead of queued
+admissions, events and drives, so a full work queue never refuses them
+(task 04507839). When the owner does not answer within 2 s (one long
+operation in progress) or the read queue or read gate is full, inspection
+answers 429 `playbook_capacity_exhausted` (retryable), not 503.
 
 ## 8. Rolling records
 
@@ -645,6 +653,36 @@ reason `stale`, `uncertain`, `refused` or `invalid`). Held admissions:
 with an `automatic_driver_reason` means the last quantum failed or was
 partial. It retries by itself with a backoff. A reason that stays for many
 minutes needs a look.
+
+9.4a. **Reinstall after a start.** The status read's `playbook_reinstall`
+(also on the loopback `/dependency-readyz` when an engine is configured)
+shows each active authored playbook on its way back into the engine:
+`state` `pending`, `failed` (with `attempts`, `last_error` and
+`retry_in_ms`) or `active`. `delivery` names the delivery source's state, and
+`status` stays `degraded` until every source is `active`. A failed source is
+retried by itself, 2 s after the first failure and doubling to at most 60 s,
+without end; one that is back is not touched again. `last_error`
+`playbook_capacity_exhausted` means the engine bridge was busy. That is
+usually a 500 ms lock wait on the namespace row while the drive works through
+recovery or a backlog. It clears by itself. A different error that stays needs
+a look. This `status` does not change the top-level readiness `status`.
+
+9.4b. **Capacity and rolling deletion.** The status read's `capacity` says
+whether the last quantum was refused or cut short with
+`playbook_capacity_exhausted` (`last_quantum_exhausted`), how often since
+start (`exhausted_quanta`), and when and why the last time
+(`last_exhausted_at_ms`, `last_exhausted_reason`). The reason names the driver
+gate and who held it (`a quantum`, `a schedule write`, `a manual admission`),
+or the quantum stages refused for capacity (for example `delivering events`
+or `reconciling delivery decisions`). `retention` shows the rolling deletion
+of finished bridge rows: `keep_finished`, `delete_batch`, whether a pass runs
+now, and for each table its last pass (`last_at_ms`, `last_duration_ms`,
+`last_deleted`, `last_error`) and totals (`passes`, `failures`, `deleted`,
+`max_duration_ms`). A pass runs after each quantum, outside the driver gate,
+and never holds the namespace row lock, so a slow or failing pass no longer
+refuses delivery work (task 38ec75aa). A table whose `last_error` stays, or
+whose `last_duration_ms` nears the bridge's 2 s statement timeout, needs a
+look.
 
 9.5. **503 `playbooks_unavailable`.** Every `/api/playbooks/…` route answers
 `{"error":"playbooks_unavailable","message":"playbooks unavailable: <reason>"}`

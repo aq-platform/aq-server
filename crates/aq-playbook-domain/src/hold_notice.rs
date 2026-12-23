@@ -23,7 +23,7 @@ pub fn actionable(reason: &str) -> bool {
 
 /// The commands a supervisor can answer a hold with. Names only: each
 /// command's own contract is in the command registry.
-pub const COMMANDS: &str = "Commands that apply to a held task: task.work (the hold and its reasons), task.history (its attempts), task.retry (a new attempt), task.create (a task that fixes the cause, for every task it holds back), task.dependency.add with \"resume_held\": true (make this task wait on that fix; it resumes when the fix completes), supervisor.escalate (a decision that is not yours to make), attempt.abandon (release a claim whose attempt will not finish), task.edit (change the task) and task.cancel (end it).";
+pub const COMMANDS: &str = "Own resolution of this hold. Check task.work and task.history, take the next authorized action and verify progress. A delivery hold has no deadline: delivery decides again when its pull request, checks, task text, dependencies, grants, comments or answers change, or on task.retry. For a lasting fix, reuse or create an active repair with task.create and link real prerequisites with task.dependency.add. Use task.dependency.add with \"resume_held\": true only for eligible, authorized overrides. Verify any required task.retry and actual pickup. Other options when authorized include task.edit, task.cancel and attempt.abandon. Use supervisor.escalate only for a specific decision outside your authority.";
 
 /// One attempt of the task, newest first, as a line of the notice.
 fn attempt_line((attempt, outcome, stopped, holds): (Uuid, Option<String>, bool, bool)) -> String {
@@ -65,6 +65,10 @@ pub async fn attempts(db: &mut PgConnection, task: Uuid, room: usize) -> Result<
     Ok((listed > 0).then_some(text))
 }
 
+pub(crate) fn result_request(result: Uuid, revision: &str) -> serde_json::Value {
+    serde_json::json!({"params":{"result_id":result,"revision":revision}})
+}
+
 /// A notice with the shared facts appended: the attempts, the commands, and
 /// last the failed check's redacted log tail, cut to what the supervisor's
 /// mailbox accepts so that a long log never costs the notice itself.
@@ -92,8 +96,7 @@ pub async fn complete(
             .fetch_optional(&mut *db)
             .await?;
             if let Some(revision) = revision {
-                let request =
-                    serde_json::json!({"params":{"result_id":result,"revision":revision}});
+                let request = result_request(result, &revision);
                 body.push_str(&format!("\n\nRead the exact recorded result and its checks using result.detail with this command request: {request}."));
             }
             delivery_store::held_check_log(db, result).await?

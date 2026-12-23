@@ -96,6 +96,15 @@ pub struct RenderedTask {
 pub enum PlanError {
     #[error("the batch has {0} items, more than a batch can number")]
     TooManyItems(usize),
+    #[cfg(feature = "research_loops")]
+    #[error("stage must be 1 to 256 bytes and contain no NUL")]
+    InvalidStage,
+    #[cfg(feature = "research_loops")]
+    #[error("chunk {chunk_index} does not form a valid Graph mutation")]
+    InvalidGraphChunk { chunk_index: usize },
+    #[cfg(feature = "research_loops")]
+    #[error("research storage or project binding is unavailable")]
+    Unavailable,
     #[error(
         "item {item_index} needs {ops} operations and {bytes} bytes, over the chunk limit of \
          {max_ops} operations and {max_bytes} bytes"
@@ -107,6 +116,16 @@ pub enum PlanError {
         max_ops: usize,
         max_bytes: usize,
     },
+}
+
+/// The id of the batch that playbook run `run` names `name` in loop
+/// `loop_id`: the same name in the same run is the same batch, so a repeated
+/// start answers for the batch the first one created.
+pub fn batch_id(loop_id: Uuid, run: &str, name: &str) -> Uuid {
+    Uuid::new_v5(
+        &loop_id,
+        format!("aq.research.batch/{run}/{name}").as_bytes(),
+    )
 }
 
 /// Deterministic: the same (batch_id, spec) always yields the same ids and chunks.

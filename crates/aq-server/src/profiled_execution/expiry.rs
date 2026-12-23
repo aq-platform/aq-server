@@ -192,6 +192,22 @@ pub async fn check_checkpoint_recovery(state: &AppState) -> Result<(), AppError>
 pub async fn run(state: AppState, stop: watch::Receiver<bool>) {
     // A slow source read must not delay expiry, retry or delivery for other tasks.
     // Keep one cursor and one in-flight page. Shutdown drops any outstanding read.
+    #[cfg(feature = "project_environments")]
+    let placement_state = state.clone();
+    #[cfg(feature = "project_environments")]
+    let placements = async move {
+        let mut scan = crate::agent_access::human::placement::Sweep::default();
+        let mut ticks = tokio::time::interval(Duration::from_secs(3));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticks.tick().await;
+            if let Err(error) = scan.tick(&placement_state).await {
+                tracing::warn!(?error, "placement scan deferred");
+            }
+        }
+    };
+    #[cfg(not(feature = "project_environments"))]
+    let placements = std::future::pending::<()>();
     let offer_state = state.clone();
     let refresh_offer_waits = async {
         let mut sweep = crate::agent_access::human::offer_waits::Sweep::default();
@@ -219,6 +235,7 @@ pub async fn run(state: AppState, stop: watch::Receiver<bool>) {
     tokio::select! {
         _ = evaluate_checkpoints => {},
         _ = refresh_offer_waits => {},
+        _ = placements => {},
         _ = run_housekeeping(state, stop) => {},
     }
 }
@@ -229,6 +246,7 @@ async fn run_housekeeping(state: AppState, mut stop: watch::Receiver<bool>) {
     let mut sweep = Sweep::default();
     let mut rework = ReworkSweep::default();
     let mut closures = ClosureSweep::default();
+    let mut stopped = super::stopped_settlement::Sweep::default();
     let mut graph_completion = None;
     let mut completed_facts = None;
     let mut terminations = crate::agent_access::human::task_termination::Sweep::default();
@@ -326,6 +344,19 @@ async fn run_housekeeping(state: AppState, mut stop: watch::Receiver<bool>) {
                         settled = progress.closed,
                         refused = progress.refused,
                         "launch closure settlement sweep"
+                    );
+                }
+                SweepOutcome::Incomplete => {}
+            }
+            // A stopped attempt whose worker freed its slot without a result.
+            match run_sweep(&mut stop, stopped.tick(&state)).await {
+                SweepOutcome::Stopped => return,
+                SweepOutcome::Complete(progress) => {
+                    tracing::debug!(
+                        inspected = progress.inspected,
+                        settled = progress.closed,
+                        refused = progress.refused,
+                        "stopped attempt settlement sweep"
                     );
                 }
                 SweepOutcome::Incomplete => {}

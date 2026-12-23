@@ -2,7 +2,7 @@ use super::*;
 use aq_delivery::external_merge::{self, Fit, Merged};
 use aq_playbook_domain::delivery_store::external_replays::schedule;
 
-async fn record(c: &Case, fit: Fit) -> Uuid {
+async fn record(c: &Case, fit: Fit) -> (Uuid, Value) {
     let onboarding = json!({"binding_generation":c.id.binding_generation,
         "request":{"github":c.target.github},"default_branch":c.target.default_branch});
     sqlx::query("INSERT INTO repository_onboardings(operation_id,actor_id,request_digest,project_id,
@@ -31,11 +31,8 @@ async fn record(c: &Case, fit: Fit) -> Uuid {
     .await
     .unwrap();
     let replay = schedule(&mut tx, operation, NOW as i64).await.unwrap();
-    if fit == Fit::Exact {
-        assert_eq!(replay["state"], "held");
-    }
     tx.commit().await.unwrap();
-    operation
+    (operation, replay)
 }
 
 // This host fixture supplies intents directly. Model only the public engine
@@ -98,7 +95,15 @@ async fn exact_receipt_ends_only_the_finishing_wait_and_replay_requires_owner_re
     .await
     .unwrap();
     let initial = show(&c).await;
-    let receipt = record(&c, Fit::Exact).await;
+    let (receipt, replay) = record(&c, Fit::Exact).await;
+    assert_eq!(replay["state"], "held");
+    let mut conn = c.pool.acquire().await.unwrap();
+    assert!(
+        publication::in_flight(&mut conn, c.id.report_id, None)
+            .await
+            .unwrap()
+    );
+    drop(conn);
     poll_again(&c);
     assert_eq!(host.pass().await, 0, "no engine projection");
     engine(&c, "running").await;
@@ -243,12 +248,10 @@ async fn exact_receipt_ends_only_the_finishing_wait_and_replay_requires_owner_re
     );
     unchanged(&c, receipt).await;
     let approved = release(&c, &key, c.id.report_id, Some(&c.id.head));
+    // A hold activated at another revision can still be released against the
+    // exact receipt (task 44e974bc, tested below). A receipt that no longer
+    // holds cannot.
     for (change, restore, original) in [
-        (
-            "UPDATE delivery_admission_holds SET activation='{}'",
-            "UPDATE delivery_admission_holds SET activation=$1",
-            current["activation"].clone(),
-        ),
         (
             "UPDATE repository_onboardings SET state=state || jsonb_build_object('binding_generation',42)",
             "UPDATE repository_onboardings SET state=state || jsonb_build_object('binding_generation',$1::jsonb)",
@@ -315,12 +318,413 @@ async fn exact_receipt_ends_only_the_finishing_wait_and_replay_requires_owner_re
 }
 
 #[tokio::test]
+async fn queue_release_survives_verified_merged_delivery_replay() {
+    let c = Box::pin(Case::new()).await;
+    c.journal.push_allowed.store(true, Ordering::SeqCst);
+    c.forge.green_queue.store(true, Ordering::SeqCst);
+    *c.forge.branch.lock().unwrap() = Some(None);
+    let scope = json!({"project_id":c.id.project_id,"task_id":c.id.task_id});
+    let queue = hold(c.id.project_id, c.id.task_id, "queue", "verify checks");
+    let activation = apply(&c, "task.delivery.hold", queue.clone()).await;
+    assert!(activation["activation"]["pull_request"].is_null());
+    let host = Host::new(&c).await;
+    let run = host.announce(c.id.report_id).await;
+    host.publish_and_check(&c, &run, &c.id.head).await;
+    let merge = host.intent(
+        &c,
+        &run,
+        "pull_request.merge",
+        json!({"method":"merge","expected_head_sha":c.id.head}),
+    );
+    let waiting: Uuid = serde_json::from_value(host.accept(&merge).await).unwrap();
+    assert_eq!(host.pass().await, 0);
+    let approved = release(&c, &queue, c.id.report_id, Some(&c.id.head));
+    let saved = apply(&c, "task.delivery.release", approved.clone()).await;
+    let released = show(&c).await;
+    assert_eq!(released["active"], false);
+    assert_eq!(released["release"], saved);
+
+    let (operation, _) = record(&c, Fit::Exact).await;
+    let params = json!({"project_id":c.id.project_id,"report_id":c.id.report_id,
+        "revision":c.id.revision,"repository_id":c.id.repository_id,"operation_id":operation,
+        "attempt_id":c.id.attempt_id,"assignment_generation":c.env.report.binding.assignment_generation,
+        "pull_request":1});
+    let replay = apply(&c, "result.delivery.merged", params.clone()).await;
+    assert_eq!(replay["receipt"]["operation_id"], json!(operation));
+    assert_eq!(replay["replay"]["state"], "queued");
+    assert_eq!(show(&c).await, released);
+    let work = apply(&c, "task.work", scope).await;
+    assert_eq!(work["data"]["delivery_holds"], json!([released]));
+    assert_eq!(apply(&c, "task.delivery.release", approved).await, saved);
+
+    // The old run is retained in history while its host row still says running.
+    engine(&c, "finishing").await;
+    sqlx::raw_sql("INSERT INTO aq_playbooks.run_history
+             SELECT namespace,kind,run_id,run_id FROM aq_playbooks.inspection_rows WHERE kind='runs';
+             DELETE FROM aq_playbooks.inspection_rows;")
+        .execute(&c.pool).await.unwrap();
+    let run = host.announce(c.id.report_id).await;
+    let merge = host.intent(&c, &run, "pull_request.merge", merge.input);
+    let replayed: Uuid = serde_json::from_value(host.accept(&merge).await).unwrap();
+    assert_eq!(host.pass().await, 1);
+    for (operation, expected) in [(waiting, "running"), (replayed, "merged")] {
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM playbook_host_operations WHERE operation_id=$1")
+                .bind(operation)
+                .fetch_one(&c.pool)
+                .await
+                .unwrap();
+        assert_eq!(status, expected);
+    }
+    assert_eq!(show(&c).await, released);
+    let repeated = apply(&c, "result.delivery.merged", params).await;
+    assert_eq!(repeated["receipt"], replay["receipt"]);
+    assert_eq!(repeated["replay"]["state"], "announced");
+    assert_no_enqueue(&c).await;
+    assert_eq!(c.pushes().len(), 1);
+    assert!(c.env.holds_task().await);
+
+    let mut conn = c.pool.acquire().await.unwrap();
+    assert_eq!(
+        publication::in_flight_operation(&mut conn, c.id.report_id, None)
+            .await
+            .unwrap(),
+        None
+    );
+    sqlx::query("UPDATE playbook_host_operations SET request=request || jsonb_build_object(
+        'pull_request_head',repeat('5',40),'delivery_admission_started',$2::bigint) WHERE operation_id=$1")
+        .bind(waiting).bind(NOW as i64).execute(&mut *conn).await.unwrap();
+    assert_eq!(
+        publication::in_flight_operation(&mut conn, c.id.report_id, None)
+            .await
+            .unwrap(),
+        Some(waiting),
+        "a possible dispatch for a different PR head still owns the fence"
+    );
+}
+
+#[tokio::test]
 async fn an_alternate_branch_receipt_even_with_the_same_head_cannot_retire_the_wait() {
     let (c, host) = Box::pin(held_merge()).await;
-    let receipt = record(&c, Fit::AlternateBranch).await;
+    let (receipt, _) = record(&c, Fit::AlternateBranch).await;
     engine(&c, "finishing").await;
     poll_again(&c);
     assert_eq!(host.pass().await, 0);
     unchanged(&c, receipt).await;
     assert!(show(&c).await["current_revision"]["published_head"].is_null());
+}
+
+async fn settle_external(c: &Case) -> (StatusCode, Value) {
+    let params = json!({"attempt_id":c.id.attempt_id,"operation_id":Uuid::new_v4(),
+        "published_head":"7".repeat(40),"reason":"PR #1 merged outside AQ at the exact head"});
+    command(&c.env.f.state, "attempt.settle_external", params).await
+}
+
+/// Task a2b9c1e0 (PR #839, merge operation dde692ef): a check wait saw the
+/// exact published head merged outside AQ, and the playbook then created its
+/// merge, which waited at the owner's queue hold. The old probe retired only a
+/// changed head, so the running row kept the merge fence
+/// (`attempt.settle_external`: merge_in_flight) and hid the exact revision the
+/// owner would release. The bounded probe now ends only that wait.
+#[tokio::test]
+async fn exact_head_merged_before_a_held_merge_ends_only_the_wait() {
+    let c = Box::pin(Case::new()).await;
+    c.journal.push_allowed.store(true, Ordering::SeqCst);
+    c.forge.green_queue.store(true, Ordering::SeqCst);
+    *c.forge.branch.lock().unwrap() = Some(None);
+    let host = Host::new(&c).await;
+    let run = host.announce(c.id.report_id).await;
+    host.publish_and_check(&c, &run, &c.id.head).await;
+    let queue = hold(
+        c.id.project_id,
+        c.id.task_id,
+        "queue",
+        "the owner reviews the exact published head",
+    );
+    apply(&c, "task.delivery.hold", queue.clone()).await;
+    assert_eq!(
+        show(&c).await["current_revision"]["published_head"],
+        c.id.head
+    );
+
+    // The owner merges the exact head on GitHub and a check wait records the
+    // merged PR before the playbook creates its merge.
+    let merge_sha = "6".repeat(40);
+    let observed = |state| {
+        let mut pr = Forge::pull_request(1, &c.id.head);
+        pr.state = state;
+        Some(aq_delivery::TaskPullRequest {
+            pull_request: pr,
+            head_branch: format!("aq/{}", c.id.task_id),
+            merge_sha: Some(merge_sha.clone()),
+        })
+    };
+    sqlx::query("UPDATE delivery_pull_requests SET state='merged' WHERE task_id=$1")
+        .bind(c.id.task_id)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    let merge = host.intent(
+        &c,
+        &run,
+        "pull_request.merge",
+        json!({"method":"merge","expected_head_sha":c.id.head}),
+    );
+    let operation: Uuid = serde_json::from_value(host.accept(&merge).await).unwrap();
+    assert_eq!(host.pass().await, 0, "the queue hold gates the merge");
+
+    // The reported state: the waiting merge owns the fence and the owner
+    // cannot name the exact revision to release.
+    let mut conn = c.pool.acquire().await.unwrap();
+    assert_eq!(
+        publication::in_flight_operation(&mut conn, c.id.report_id, None)
+            .await
+            .unwrap(),
+        Some(operation)
+    );
+    drop(conn);
+    let (status, refusal) = settle_external(&c).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
+    assert!(refusal.to_string().contains("merge_in_flight"), "{refusal}");
+    assert!(
+        refusal.to_string().contains(&operation.to_string()),
+        "{refusal}"
+    );
+    assert!(show(&c).await["current_revision"]["published_head"].is_null());
+    let approval = release(&c, &queue, c.id.report_id, Some(&c.id.head));
+    assert_eq!(
+        command(&c.env.f.state, "task.delivery.release", approval.clone())
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+
+    // A possible dispatch is never probed, and an open PR is no evidence.
+    let (_, request): (Uuid, Value) = sqlx::query_as(
+        "SELECT operation_id,request FROM playbook_host_operations WHERE operation_id=$1",
+    )
+    .bind(operation)
+    .fetch_one(&c.pool)
+    .await
+    .unwrap();
+    let mut started = request.clone();
+    started["delivery_admission_started"] = json!(1);
+    for (frozen, forge) in [
+        (&started, observed(aq_delivery::PullRequestState::Merged)),
+        (&request, observed(aq_delivery::PullRequestState::Open)),
+    ] {
+        sqlx::query("UPDATE playbook_host_operations SET request=$2 WHERE operation_id=$1")
+            .bind(operation)
+            .bind(frozen)
+            .execute(&c.pool)
+            .await
+            .unwrap();
+        *c.forge.merge_observation.lock().unwrap() = forge;
+        poll_again(&c);
+        assert_eq!(host.pass().await, 0);
+    }
+    assert_eq!(c.forge.merge_reads.load(Ordering::SeqCst), 1);
+
+    // Merged evidence is read again only after the bounded probe interval.
+    *c.forge.merge_observation.lock().unwrap() = observed(aq_delivery::PullRequestState::Merged);
+    poll_again(&c);
+    assert_eq!(host.pass().await, 0);
+    assert_eq!(c.forge.merge_reads.load(Ordering::SeqCst), 1);
+    c.env.f.time.fetch_add(300_000, Ordering::SeqCst);
+    assert_eq!(host.pass().await, 1);
+    assert_eq!(c.forge.merge_reads.load(Ordering::SeqCst), 2);
+    c.env.f.time.fetch_add(300_000, Ordering::SeqCst);
+    assert_eq!(host.pass().await, 0);
+    assert_eq!(
+        c.forge.merge_reads.load(Ordering::SeqCst),
+        2,
+        "one terminal answer"
+    );
+
+    // The auditable terminal answer, without dispatch, merge evidence or approval.
+    let (status, detail): (String, String) = sqlx::query_as(
+        "SELECT status,request->>'obsolete_merge_wait' FROM playbook_host_operations
+         WHERE operation_id=$1",
+    )
+    .bind(operation)
+    .fetch_one(&c.pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "not_mergeable");
+    for part in [c.id.head.as_str(), &merge_sha, "result.delivery.merged"] {
+        assert!(detail.contains(part), "{detail}");
+    }
+    let decision: (String, String, String) =
+        sqlx::query_as("SELECT decision,reason,detail FROM delivery_decisions WHERE result_id=$1")
+            .bind(c.id.report_id)
+            .fetch_one(&c.pool)
+            .await
+            .unwrap();
+    assert_eq!(decision, ("held".into(), "not_mergeable".into(), detail));
+    let untouched: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS(SELECT 1 FROM delivery_admission_releases WHERE result_id=$1)
+          AND NOT EXISTS(SELECT 1 FROM delivery_approved_merge_dispatches WHERE result_id=$1)
+          AND NOT EXISTS(SELECT 1 FROM delivery_merge_evidence WHERE result_id=$1)
+          AND NOT EXISTS(SELECT 1 FROM profiled_auto_settlements WHERE report_id=$1 AND disposition<>'held')",
+    )
+    .bind(c.id.report_id)
+    .fetch_one(&c.pool)
+    .await
+    .unwrap();
+    assert!(untouched && c.env.holds_task().await);
+    assert_eq!(show(&c).await["active"], true, "the owner hold stays");
+    assert_no_enqueue(&c).await;
+    assert_eq!(c.pushes().len(), 1);
+    assert_eq!(
+        host.service
+            .collect_result_ready(&host.runtime, 8)
+            .await
+            .unwrap(),
+        0
+    );
+
+    // The fence is gone. The published result is settled through its merge
+    // receipt, not as external delivery.
+    let mut conn = c.pool.acquire().await.unwrap();
+    assert_eq!(
+        publication::in_flight_operation(&mut conn, c.id.report_id, None)
+            .await
+            .unwrap(),
+        None
+    );
+    drop(conn);
+    let (status, refusal) = settle_external(&c).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
+    assert!(
+        !refusal.to_string().contains("merge_in_flight"),
+        "{refusal}"
+    );
+
+    // Partial settlement: the exact receipt is recorded and names the revision
+    // the owner can release; its replay waits for that release.
+    let (receipt, replay) = record(&c, Fit::Exact).await;
+    assert_eq!(replay["state"], "held");
+    let current = show(&c).await;
+    assert_eq!(current["active"], true);
+    assert_eq!(current["current_revision"]["published_head"], c.id.head);
+    assert_no_enqueue(&c).await;
+    apply(&c, "task.delivery.release", approval).await;
+    let mut tx = c.pool.begin().await.unwrap();
+    let replay = schedule(&mut tx, receipt, NOW as i64).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(replay["state"], "queued");
+    assert!(c.env.holds_task().await);
+}
+
+/// Task 44e974bc (task a931e165, PR #839, hold 8d853d71, merge dde692ef): the
+/// queue holds predate publication, so no activation names the merged tuple,
+/// and the playbook's merge kept waiting after the exact head merged on
+/// GitHub. With the receipt recorded, no open revision remained, release
+/// refused and the wait never ended. A release now names (or derives) the
+/// receipt's exact PR and head, the recorded merge settles the result through
+/// the normal gates, and the stale wait answers `merged`.
+#[tokio::test]
+async fn a_queue_hold_from_before_publication_is_released_against_the_external_merge() {
+    use aq_server::playbooks::{
+        domain::delivery_decisions as decisions, host_adapters::ServerSettlement,
+    };
+    let c = Box::pin(Case::new()).await;
+    c.journal.push_allowed.store(true, Ordering::SeqCst);
+    c.forge.green_queue.store(true, Ordering::SeqCst);
+    *c.forge.branch.lock().unwrap() = Some(None);
+    let named = hold(c.id.project_id, c.id.task_id, "queue", "owner accepts PR");
+    let derived = hold(c.id.project_id, c.id.task_id, "queue", "checks passed");
+    for queue in [&named, &derived] {
+        let saved = apply(&c, "task.delivery.hold", queue.clone()).await;
+        assert!(saved["activation"]["pull_request"].is_null());
+    }
+    let host = Host::new(&c).await;
+    let run = host.announce(c.id.report_id).await;
+    host.publish_and_check(&c, &run, &c.id.head).await;
+    let merge = host.intent(
+        &c,
+        &run,
+        "pull_request.merge",
+        json!({"method":"merge","expected_head_sha":c.id.head}),
+    );
+    let waiting: Uuid = serde_json::from_value(host.accept(&merge).await).unwrap();
+    assert_eq!(host.pass().await, 0, "the queue holds gate the merge");
+
+    // The exact head merged on GitHub and its receipt is recorded. The
+    // reported state: no open revision is left to name.
+    let (receipt, _) = record(&c, Fit::Exact).await;
+    let scope = json!({"project_id":c.id.project_id,"task_id":c.id.task_id});
+    let holds = || async { apply(&c, "task.delivery.show", scope.clone()).await["holds"].clone() };
+    for held in holds().await.as_array().unwrap() {
+        assert_eq!(held["active"], true);
+        assert!(held["current_revision"]["published_head"].is_null());
+    }
+
+    // Only the receipt's exact PR and head can be approved.
+    let mut other_pr = release(&c, &named, c.id.report_id, Some(&c.id.head));
+    other_pr["pull_request"] = json!(2);
+    let mut head_only = release(&c, &named, c.id.report_id, Some(&c.id.head));
+    head_only.as_object_mut().unwrap().remove("pull_request");
+    for refused in [
+        release(&c, &named, c.id.report_id, Some(&"5".repeat(40))),
+        other_pr,
+        head_only,
+        release(&c, &named, Uuid::new_v4(), Some(&c.id.head)),
+    ] {
+        let (status, body) = command(&c.env.f.state, "task.delivery.release", refused).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    }
+    let none: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM delivery_admission_releases WHERE result_id=$1")
+            .bind(c.id.report_id)
+            .fetch_one(&c.pool)
+            .await
+            .unwrap();
+    assert_eq!(none, 0);
+
+    // Omitted, the tuple comes from the receipt; named, it must match it.
+    let omitted = release(&c, &derived, c.id.report_id, None);
+    let first = apply(&c, "task.delivery.release", omitted.clone()).await;
+    assert_eq!(first["pull_request"], json!(1));
+    assert_eq!(first["published_head"], json!(c.id.head));
+    assert_eq!(apply(&c, "task.delivery.release", omitted).await, first);
+    poll_again(&c);
+    assert_eq!(host.pass().await, 0, "one hold is still active");
+    let approved = release(&c, &named, c.id.report_id, Some(&c.id.head));
+    let second = apply(&c, "task.delivery.release", approved.clone()).await;
+    assert_eq!(apply(&c, "task.delivery.release", approved).await, second);
+    for released in holds().await.as_array().unwrap() {
+        assert_eq!(released["active"], false);
+        assert_eq!(released["current_revision"]["pull_request"], json!(1));
+        assert_eq!(
+            released["current_revision"]["published_head"],
+            json!(c.id.head)
+        );
+    }
+    poll_again(&c);
+    assert_eq!(host.pass().await, 0, "the old wait never dispatches");
+    assert_no_enqueue(&c).await;
+    assert!(c.env.holds_task().await);
+
+    // The recorded merge settles the result through the normal gates.
+    let port = ServerSettlement(c.env.f.state.clone());
+    let ids = (c.id.task_id, c.id.report_id);
+    let decided = decisions::settle_recorded_merge(&port, &c.pool, NOW as i64, ids);
+    assert_eq!(decided.await.unwrap().as_deref(), Some("completed"));
+    assert!(!c.env.holds_task().await);
+
+    // The stale merge wait settles as merged, with no forge write.
+    poll_again(&c);
+    assert_eq!(host.pass().await, 1);
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM playbook_host_operations WHERE operation_id=$1")
+            .bind(waiting)
+            .fetch_one(&c.pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "merged");
+    assert_ne!(waiting, receipt);
+    assert_no_enqueue(&c).await;
+    assert_eq!(c.pushes().len(), 1);
+    assert_eq!(c.forge.merge_reads.load(Ordering::SeqCst), 0);
 }

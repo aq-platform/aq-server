@@ -456,7 +456,7 @@ fn generated_antigravity_source_preserves_identity_and_accepts_reviewed_stream_u
         .unwrap()
         .observation("google")
         .unwrap();
-    assert_eq!(source.parsers.len(), 3);
+    assert_eq!(source.parsers.len(), 4);
     assert_eq!(json!(source.parsers[0].parser), json!(catalog.parser));
     assert_eq!(
         json!(source.parsers[1].parser),
@@ -470,6 +470,13 @@ fn generated_antigravity_source_preserves_identity_and_accepts_reviewed_stream_u
         json!({
             "id":"antigravity-stream-json-1.5.25","version":"0.0.1-engine",
             "digest":"f4464b283dd789de787d8daea2dac782512f04295e318d680130c492516d8bef"
+        })
+    );
+    assert_eq!(
+        json!(source.parsers[3].parser),
+        json!({
+            "id":"antigravity-stream-json-1.5.25","version":"0.0.1-engine",
+            "digest":"bf20a55a6586c2f4664b4caa450451c228881bab80736b036495da8c7a95001b"
         })
     );
     for authority in &source.parsers {

@@ -75,6 +75,7 @@ async fn retained_identity(
             receipt_id,
             retention_handle: retained.receipt.retention_handle,
         }),
+        pin_candidate: None,
     })
 }
 

@@ -76,6 +76,7 @@ fn api_without_database() -> Api {
         engine: Arc::default(),
         stored: true,
         runner: None,
+        reinstalls: None,
     };
     Api::new(&host)
 }

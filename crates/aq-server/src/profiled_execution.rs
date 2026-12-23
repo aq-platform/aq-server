@@ -17,6 +17,10 @@ pub(crate) async fn delivery_enrolled(
     project: uuid::Uuid,
     task: uuid::Uuid,
 ) -> Result<bool, crate::error::AppError> {
+    let task =
+        crate::playbooks::host_adapters::delivery_repairs::original_task(state, project, task)
+            .await?
+            .unwrap_or(task);
     let Some(config) = state.config.delivery.as_ref() else {
         return Ok(false);
     };
@@ -51,6 +55,7 @@ pub(crate) async fn has_delivery_grant<'e>(
 
 pub mod handoff;
 pub mod journal;
+pub(crate) mod launch_health;
 pub(crate) mod local_integration;
 pub mod login_refresh;
 pub mod lost;
@@ -60,12 +65,11 @@ pub mod material_api;
 pub mod no_grant;
 pub mod placement;
 pub mod policies;
-pub(crate) mod policy_retry;
 pub(crate) mod project_execution;
+pub mod readoption;
 pub mod replacement;
 
 pub mod phase_terminal;
-mod receipt_inventory;
 pub mod registration;
 pub(crate) mod service_provisioning;
 pub mod source;
@@ -73,6 +77,7 @@ pub mod started;
 
 pub mod disposition;
 pub mod stopped;
+pub mod stopped_settlement;
 pub mod terminal_retention;
 
 pub mod human_results;

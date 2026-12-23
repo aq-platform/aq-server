@@ -53,7 +53,7 @@ pub async fn expire_unavailable(state: &AppState, owner: Uuid) -> Result<Vec<Uui
                 operation_id: Uuid::new_v5(&attempt, b"aq.source-unavailable.abandon"),
                 reason: REASON.into(),
             };
-            match abandon_inner(state, &owner, attempt, &request, false, Some(cutoff)).await {
+            match abandon_inner(state, &owner, attempt, &request, Some(cutoff), None).await {
                 Ok(receipt) => released.push(receipt.task_id),
                 Err(error) => tracing::debug!(%attempt, ?error, "source custody still protected"),
             }
@@ -83,13 +83,14 @@ pub(super) async fn record_locked(
         .map_err(db)?;
     if !r.is_current_report_head
         || r.receipt.recorded_at_ms > cutoff.max(0) as u64
-        || !(hot.cancellation_id.is_some() || r.report.platform_interrupted())
+        || !(hot.cancellation_id.is_some() || node_interrupted(&r.report))
     {
         return Err(conflict());
     }
-    // Receipt recovery wins over source loss. This also inspects the complete
-    // original effect ledger, even for a cancellation with no delivery verdict.
-    let facts = settlement::refresh_stopped_facts_locked(tx, &r).await?;
+    // Retained source (the task branch in aq-git) wins over source loss. This
+    // also inspects the complete original effect ledger, even for a
+    // cancellation with no delivery verdict.
+    let facts = settlement::refresh_stopped_facts_locked(state, tx, &r).await?;
     if facts.source_retained || !facts.effects_quiescent {
         return Err(conflict());
     }
@@ -97,12 +98,12 @@ pub(super) async fn record_locked(
         "SELECT EXISTS(SELECT FROM source_transfers WHERE attempt_id=$1
                          AND (state='retained' OR dispatch_intent))
             OR EXISTS(SELECT FROM delivery_pushed_results WHERE attempt_id=$1)
-            OR EXISTS(SELECT FROM task_holds_current WHERE task_id=$2 AND reason=ANY($3))
+            OR EXISTS(SELECT FROM task_holds_current WHERE task_id=$2 AND ends_on->>'on'<>'new_attempt')
             OR EXISTS(SELECT FROM task_offer_refusals WHERE task_id=$2 AND owner_gate_decision IS NOT NULL)
             OR EXISTS(SELECT FROM playbook_host_operations WHERE subject_id=$2::text AND status='running'
-                         AND request#>>'{result_ready,result_id}'=$4::text)
-            OR EXISTS(SELECT FROM playbook_effects WHERE receipt->>'result_id'=$4::text AND status='pending')",
-    ).bind(attempt).bind(r.spec.task.task_id).bind(&OWNER_GATED_TASK_HOLDS[..]).bind(report)
+                         AND request#>>'{result_ready,result_id}'=$3::text)
+            OR EXISTS(SELECT FROM playbook_effects WHERE receipt->>'result_id'=$3::text AND status='pending')",
+    ).bind(attempt).bind(r.spec.task.task_id).bind(report)
         .fetch_one(&mut **tx).await.map_err(db)?;
     let expiry: Value = sqlx::query_scalar(&format!(
         "SELECT {EXPIRY_FACTS} FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id)
@@ -137,4 +138,12 @@ pub(super) async fn record_locked(
     // abandon_inner records the terminal disposition and releases the claim in
     // this transaction. Retention stays unknown; the old source is never reused.
     Ok(())
+}
+
+/// A typed interruption on the authenticated, exact stopped receipt (the
+/// candidate query's `guardian_failure`). Claims and tool text do not establish this.
+pub(crate) fn node_interrupted(report: &aq_admission::transport::ResultReport) -> bool {
+    use aq_admission::transport::{ProcessOutcome, StopReason};
+    matches!(report.outcome, ProcessOutcome::Failed)
+        && matches!(report.stop.reason, StopReason::GuardianFailure)
 }

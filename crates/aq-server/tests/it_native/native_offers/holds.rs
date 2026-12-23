@@ -87,7 +87,7 @@ pub(super) async fn hold_rows(c: &Case, task: Uuid) -> Vec<(String, Uuid, bool, 
     .await
     .unwrap()
 }
-fn offered_tasks(body: &Value) -> Vec<Uuid> {
+pub(super) fn offered_tasks(body: &Value) -> Vec<Uuid> {
     let ControlReply::Poll(page) = decode_reply(&serde_json::to_vec(body).unwrap()).unwrap() else {
         panic!("{body}")
     };
@@ -97,7 +97,7 @@ fn offered_tasks(body: &Value) -> Vec<Uuid> {
 }
 /// A case whose task's only attempt failed (attempt count 1) and was released, unless a budget
 /// holds the task.
-async fn failed_once(max_attempts: Option<u32>) -> (Case, Uuid) {
+pub(super) async fn failed_once(max_attempts: Option<u32>) -> (Case, Uuid) {
     let mut c = setup().await;
     if let Some(n) = max_attempts {
         pin_policy(&mut c, |p| p.max_attempts = n).await;
@@ -138,6 +138,7 @@ async fn a_task_past_its_policy_max_attempts_is_held_visibly_once_and_other_work
     // The decision, made by the actual poll, twice (a replay): no offer, one hold, one comment.
     for _ in 0..2 {
         let (status, body) = poll(&c).await;
+        native_offer::assembled(&c).await;
         assert_eq!(status, 200, "{body}");
         assert!(offered_tasks(&body).is_empty(), "{body}");
     }
@@ -299,8 +300,10 @@ async fn uncertain_effects_receive_due_recovery_without_restarting_the_worker() 
     check_attempt_recovery(state).await.unwrap();
     let readiness = work(&c, task).await;
     assert_eq!(readiness["state"], "held");
-    assert_eq!(readiness["recovery"]["owner"], "aq_worker");
-    assert_eq!(readiness["recovery"]["action"], "reconcile_worker_effects");
+    // Task 7d3c1e52: the server settles a stopped attempt's effects; no
+    // worker route takes an effects receipt.
+    assert_eq!(readiness["recovery"]["owner"], "aq_server");
+    assert_eq!(readiness["recovery"]["action"], "settle_stopped_effects");
     assert!(readiness["recovery"].get("owner_decision").is_none());
     assert_eq!(notices().await, 1);
     let first_due = chrono::DateTime::parse_from_rfc3339(
@@ -383,6 +386,23 @@ async fn a_task_whose_role_is_disabled_gets_no_offer_and_other_work_is_offered()
     let (status, body) = poll_offered(&c).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(offered_tasks(&body), [second], "{body}");
+}
+/// P64: the work view shows the task's latest poll decision with its cause.
+#[tokio::test]
+async fn the_work_view_shows_the_latest_poll_decision_and_its_cause() {
+    let c = setup().await;
+    let task = c.env.lineage.task_id;
+    assert!(work(&c, task).await.get("poll_decision").is_none());
+    let now = (c.env.env.state.clock)().timestamp_millis();
+    let refused = (Some(task), "composition_refused", Some("node_not_eligible"));
+    aq_server::test_support::write_scheduling_decisions(&c.env.env.pool, &[refused], now)
+        .await
+        .unwrap();
+    assert_eq!(
+        work(&c, task).await["poll_decision"],
+        serde_json::json!({"decision":"composition_refused","cause":"node_not_eligible",
+            "observed_at_ms":now}),
+    );
 }
 /// The same task is offered when its role is enabled, and a role that does
 /// not exist holds it as a disabled one does.
@@ -467,7 +487,11 @@ pub(super) async fn full_work(c: &Case, task: Uuid) -> Value {
 }
 
 /// The owner's `task.retry` dashboard action on the case's task, with the action's `reason`.
-async fn retry(c: &Case, operation: Uuid, reason: Option<&str>) -> (axum::http::StatusCode, Value) {
+pub(super) async fn retry(
+    c: &Case,
+    operation: Uuid,
+    reason: Option<&str>,
+) -> (axum::http::StatusCode, Value) {
     retry_with(c, operation, reason, false).await
 }
 /// [`retry`], with the payload's `fresh` option when asked for.
@@ -517,7 +541,7 @@ pub(super) async fn owner_actions(c: &mut Case) {
 }
 /// A case whose task's only attempt failed and is held by the budget `code`. Each limit is the
 /// Settings value the attempt's launch pinned.
-async fn budget_held(code: &str) -> (Case, Uuid) {
+pub(super) async fn budget_held(code: &str) -> (Case, Uuid) {
     let mut c = setup().await;
     pin_policy(&mut c, |p| p.max_attempts = 1).await;
     let (status, body) = poll_offered(&c).await;
@@ -1123,6 +1147,7 @@ async fn an_owner_retry_overrides_the_never_granted_bound_and_the_task_is_offere
     assert_eq!((counts.never_granted, counts.max_never_granted), (1, 1));
     // The poll holds the task at the bound.
     let (status, body) = poll(&c).await;
+    native_offer::assembled(&c).await;
     assert_eq!(status, 200, "{body}");
     assert!(offered_tasks(&body).is_empty(), "{body}");
     owner_actions(&mut c).await;
@@ -1274,11 +1299,8 @@ async fn an_owner_retry_overrides_a_recorded_cost_hold_and_starts_the_cost_budge
     assert_eq!(offered_tasks(&body), [task], "{body}");
 }
 
-/// A case whose task's only attempt failed and keeps its claim, and whose project binding then
-/// changed (2026-11-19: the owner raised a ceiling), so the offer path holds the task with
-/// `replacement_project_revision_changed`: a retry would reuse the attempt's source, exported
-/// under the revision it was offered at. The hold is recorded as the poll's decision records it.
-/// Also returns the binding's new revision.
+/// Pre-migration data: a failed attempt with a manually seeded legacy revision
+/// hold, used to exercise recovery of old records. New polls never produce it.
 async fn binding_changed() -> (Case, Uuid, i64) {
     let mut c = setup().await;
     let (status, body) = poll_offered(&c).await;
@@ -1308,114 +1330,14 @@ async fn binding_changed() -> (Case, Uuid, i64) {
     (c, predecessor, revision)
 }
 
-/// Owner decision 2026-11-19: after a binding change a plain retry stays refused (its source
-/// was exported under the old revision), and says that `fresh` starts the task again. A fresh
-/// retry releases the held attempt, records who and why, and the next offer is a first attempt
-/// from the project's current pin under the current binding. The old attempt, its retained
-/// source and its release are untouched.
+/// A legacy revision hold cannot require an owner to opt into fresh source.
 #[tokio::test]
-async fn a_fresh_owner_retry_starts_a_task_held_by_a_binding_change_from_the_current_pin() {
-    use aq_server::profiled_execution::replacement::{self, Assessment};
-    let (mut c, predecessor, revision) = binding_changed().await;
+async fn a_legacy_revision_hold_allows_an_ordinary_retry_under_current_settings() {
+    let (c, predecessor, revision) = binding_changed().await;
     let (task, pool) = (c.env.lineage.task_id, c.env.env.pool.clone());
-    let code = "replacement_project_revision_changed";
-    let readiness = work(&c, task).await;
-    assert_eq!(held_reason(&readiness).as_deref(), Some(code));
-    let message = (readiness["reasons"].as_array().unwrap().iter())
-        .find(|r| r["code"] == "task_held")
-        .unwrap()["message"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert!(message.contains("fresh=true"), "{message}");
-    // A plain retry is refused, naming the option, and admits nothing.
-    let (status, body) = retry(&c, Uuid::new_v4(), Some("try")).await;
-    assert_eq!(status, 422, "{body}");
-    assert_eq!(body["code"], code);
-    assert!(body["message"].as_str().unwrap().contains("fresh=true"));
-    let retained_before: Value = sqlx::query_scalar(
-        "SELECT state->'retention' FROM profiled_authority_hot WHERE attempt_id=$1",
-    )
-    .bind(predecessor)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    // The fresh retry releases it.
-    let operation = Uuid::new_v4();
-    let (status, body) = retry_with(&c, operation, Some("ceilings raised"), true).await;
+    let (status, body) = retry(&c, Uuid::new_v4(), Some("continue under current settings")).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
-    let (status, replay) = retry_with(&c, operation, Some("ceilings raised"), true).await;
-    assert_eq!(status, 200, "{replay}");
-    let recorded: Vec<(Uuid, Uuid, String, String, String, i64)> = sqlx::query_as("SELECT attempt_id,released_attempt_id,hold_code,reason,actor,project_revision FROM task_fresh_starts WHERE task_id=$1")
-        .bind(task)
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-    let want = (
-        predecessor,
-        predecessor,
-        code,
-        "ceilings raised",
-        "owner@localhost",
-        revision,
-    );
-    assert_eq!(recorded.len(), 1, "{recorded:?}");
-    let r = &recorded[0];
-    assert_eq!(
-        (r.0, r.1, r.2.as_str(), r.3.as_str(), r.4.as_str(), r.5),
-        want
-    );
-    let shown: Vec<_> = (system_comments(&c, task).await.into_iter())
-        .filter(|(_, body)| body.contains("started this task fresh"))
-        .collect();
-    assert_eq!(shown.len(), 1, "{shown:?}");
-    assert!(shown[0].1.ends_with("Owner's reason: ceilings raised"));
-    let changed = sqlx::query("UPDATE task_fresh_starts SET reason='x' WHERE task_id=$1")
-        .bind(task)
-        .execute(&pool)
-        .await;
-    assert!(changed.is_err(), "fresh starts are immutable");
-    // The hold is gone and the claim released; nothing of the attempt was deleted.
-    assert_eq!(held_reason(&work(&c, task).await), None);
-    assert!(swarm(&c).await.is_empty());
-    let holding: bool =
-        sqlx::query_scalar("SELECT holds_task FROM execution_attempts WHERE attempt_id=$1")
-            .bind(predecessor)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert!(!holding);
-    let retained_after: Value = sqlx::query_scalar(
-        "SELECT state->'retention' FROM profiled_authority_hot WHERE attempt_id=$1",
-    )
-    .bind(predecessor)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(retained_after, retained_before);
-    assert_eq!(retained_after["kind"], "retained");
-    let exports: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM profiled_launch_source_exports WHERE attempt_id=$1",
-    )
-    .bind(predecessor)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        exports, 1,
-        "the previous attempt's source is still retained"
-    );
-    // The offer path sees a task without history: a first attempt, not a replacement.
-    let state = &c.env.env.state;
-    let now = (state.clock)().timestamp_millis() as u64;
-    let assessed = replacement::assess_task_for_revision(state, task, now, revision as u64).await;
-    assert_eq!(assessed.unwrap(), Assessment::Fresh);
-    let counts = aq_server::profiled_execution::no_grant::attempt_counts(&pool, task).await;
-    assert_eq!(
-        (counts.as_ref().unwrap().started, counts.unwrap().history),
-        (0, 1)
-    );
     let (status, body) = poll_offered(&c).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(offered_tasks(&body), [task], "{body}");
@@ -1425,44 +1347,23 @@ async fn a_fresh_owner_retry_starts_a_task_held_by_a_binding_change_from_the_cur
     };
     let next = page.offers[0].offered.offer.binding.attempt_id;
     assert_ne!(next, predecessor);
-    // The new attempt's source is exported from the current pin, under the current binding.
-    let pinned = replacement::predecessor_project_revision(&pool, next).await;
-    assert_eq!(pinned.unwrap(), Some(revision as u64));
-    let releases: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM profiled_replacement_releases WHERE task_id=$1")
-            .bind(task)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(releases, 1, "only the held attempt was released");
-    expire_retry_offer(&mut c, &page.offers[0]).await;
-    let mut tx = pool.begin().await.unwrap();
-    sqlx::query("SET LOCAL session_replication_role=replica")
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    // Place the new offer before the ended lineage on the publication clock.
-    sqlx::query(
-        "UPDATE profiled_launches SET graph_task_observation=jsonb_set(
-                 graph_task_observation,'{native_offer,offered,clock,server_time_ms}','1')
-                 WHERE attempt_id=$1",
-    )
-    .bind(next)
-    .execute(&mut *tx)
-    .await
-    .unwrap();
     assert_eq!(
-        aq_machine_control::owner_retry::predecessor(&mut tx, task)
+        aq_server::profiled_execution::replacement::predecessor_project_revision(&pool, next)
             .await
             .unwrap(),
-        Some(next),
-        "a closed first offer must not reach back across a fresh start"
+        Some(revision as u64)
     );
-    tx.rollback().await.unwrap();
+    assert_eq!(held_reason(&work(&c, task).await), None);
+    let fresh: i64 = sqlx::query_scalar("SELECT count(*) FROM task_fresh_starts WHERE task_id=$1")
+        .bind(task)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(fresh, 0, "an ordinary replacement preserves its lineage");
 }
 
-/// The option is for the binding-change hold alone: a task held by anything else, or not held
-/// at all, is refused with a clear reason and nothing is admitted or recorded.
+/// Fresh retry accepts only holds requiring new source: unrelated budget and quarantine
+/// holds are refused with a clear reason and nothing is admitted or recorded.
 #[tokio::test]
 async fn a_fresh_owner_retry_is_refused_for_any_other_hold() {
     let (mut c, predecessor) = budget_held("lineage_retry_budget_exhausted").await;
@@ -1472,8 +1373,9 @@ async fn a_fresh_owner_retry_is_refused_for_any_other_hold() {
     assert_eq!(status, 422, "{body}");
     assert_eq!(body["code"], "lineage_retry_budget_exhausted");
     let message = body["message"].as_str().unwrap();
-    assert!(message.starts_with("Fresh retry refused"), "{message}");
-    assert!(message.contains("project binding changed"), "{message}");
+    assert!(message.starts_with("Fresh retry needs"), "{message}");
+    assert!(message.contains("changed binding"), "{message}");
+    assert!(message.contains("unpublished delivery"), "{message}");
     // A quarantine is refused the same way.
     sqlx::query("INSERT INTO stall_quarantines(attempt_id,lineage_id,reason,escalation,held,action_id,created_at_ms) VALUES($1,$2,'test quarantine','owner','{}',$3,1)")
         .bind(predecessor)
@@ -1499,12 +1401,9 @@ async fn a_fresh_owner_retry_is_refused_for_any_other_hold() {
 }
 
 #[tokio::test]
-async fn a_changed_binding_can_start_fresh_after_its_old_lineage_budget_is_used_up() {
-    let (mut c, predecessor) = budget_held("lineage_retry_budget_exhausted").await;
+async fn a_settings_change_preserves_the_concrete_budget_hold_and_owner_override() {
+    let (mut c, _) = budget_held("lineage_retry_budget_exhausted").await;
     owner_actions(&mut c).await;
-    let (status, same) = retry_with(&c, Uuid::new_v4(), Some("same binding"), true).await;
-    assert_eq!(status, 422, "{same}");
-    assert_eq!(same["code"], "lineage_retry_budget_exhausted");
     sqlx::query("UPDATE project_execution_bindings SET revision=revision+1,binding=jsonb_set(binding,'{ceilings,wall_time_ms}',to_jsonb((binding#>>'{ceilings,wall_time_ms}')::bigint+1)) WHERE project_id=$1")
         .bind(c.env.lineage.project_id)
         .execute(&c.env.env.pool)
@@ -1512,27 +1411,15 @@ async fn a_changed_binding_can_start_fresh_after_its_old_lineage_budget_is_used_
         .unwrap();
     assert_eq!(
         held_reason(&work(&c, c.env.lineage.task_id).await).as_deref(),
-        Some("replacement_project_revision_changed")
+        Some("lineage_retry_budget_exhausted")
     );
-    let (status, plain) = retry(&c, Uuid::new_v4(), Some("old binding")).await;
-    assert_eq!(status, 422, "{plain}");
-    assert_eq!(plain["code"], "replacement_project_revision_changed");
-    let operation = Uuid::new_v4();
-    let (status, fresh) = retry_with(&c, operation, Some("pinned review source"), true).await;
-    assert_eq!(status, 200, "{fresh}");
-    assert_eq!(fresh["data"]["disposition"], "confirmed", "{fresh}");
-    let recorded: Uuid = sqlx::query_scalar(
-        "SELECT released_attempt_id FROM task_fresh_starts WHERE operation_id=$1",
-    )
-    .bind(operation)
-    .fetch_one(&c.env.env.pool)
-    .await
-    .unwrap();
-    assert_eq!(recorded, predecessor);
+    let (status, body) = retry(&c, Uuid::new_v4(), Some("raise budget")).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
 }
 
 /// An owner action on the case's task, as the dashboard posts it.
-async fn owner_action(c: &Case, action: Value) -> (axum::http::StatusCode, Value) {
+pub(super) async fn owner_action(c: &Case, action: Value) -> (axum::http::StatusCode, Value) {
     let res = aq_server::build_admin_router(c.env.env.state.clone())
         .oneshot(
             axum::http::Request::post("/api/v1/actions")
@@ -1560,14 +1447,14 @@ async fn wait_on(c: &Case, operation: Uuid) -> (axum::http::StatusCode, Value) {
     )
     .await
 }
-async fn attempts(c: &Case) -> i64 {
+pub(super) async fn attempts(c: &Case) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM execution_attempts WHERE task_id=$1")
         .bind(c.env.lineage.task_id)
         .fetch_one(&c.env.env.pool)
         .await
         .unwrap()
 }
-async fn holds_claim(c: &Case, attempt: Uuid) -> bool {
+pub(super) async fn holds_claim(c: &Case, attempt: Uuid) -> bool {
     sqlx::query_scalar("SELECT holds_task FROM execution_attempts WHERE attempt_id=$1")
         .bind(attempt)
         .fetch_one(&c.env.env.pool)
@@ -1575,11 +1462,11 @@ async fn holds_claim(c: &Case, attempt: Uuid) -> bool {
         .unwrap()
 }
 /// The node gets a second slot, which polls while the held attempt keeps the first.
-async fn second_slot(c: &Case) {
+pub(super) async fn second_slot(c: &Case) {
     super::node_slots::register(c, 2, None).await;
 }
 /// The second slot's poll is offered nothing.
-async fn nothing_offered(c: &Case) {
+pub(super) async fn nothing_offered(c: &Case) {
     assert!(super::node_slots::poll_slot(c, 2).await.is_empty());
     native_offer::assembled(c).await;
     assert!(super::node_slots::poll_slot(c, 2).await.is_empty());
@@ -1592,14 +1479,52 @@ async fn nothing_offered(c: &Case) {
 /// poll replaces the attempt exactly once. A replay records nothing new.
 #[tokio::test]
 async fn resume_held_waits_on_the_blocker_and_the_poll_replaces_the_task_once_it_completes() {
+    resume_held_readiness(false).await;
+}
+
+#[tokio::test]
+async fn cross_project_resume_held_waits_then_replaces_once_the_remote_blocker_completes() {
+    resume_held_readiness(true).await;
+}
+
+async fn resume_held_readiness(cross_project: bool) {
     let code = "lineage_retry_budget_exhausted";
     let (mut c, predecessor) = budget_held(code).await;
     let task = c.env.lineage.task_id;
     owner_actions(&mut c).await;
     second_slot(&c).await;
     let operation = Uuid::new_v4();
+    let remote = Uuid::new_v4();
+    let token = if cross_project {
+        c.metadata.lock().unwrap()["aq:project_id"] = serde_json::json!(c.env.lineage.project_id);
+        sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation)
+            SELECT $2,revision,binding || jsonb_build_object('project_id',$2::uuid,'graph_workspace_id',$3::uuid),validated_at_ms,binding_observation
+            FROM project_execution_bindings WHERE project_id=$1")
+            .bind(c.env.lineage.project_id).bind(remote).bind(Uuid::new_v4())
+            .execute(&c.env.env.pool).await.unwrap();
+        Some(
+            crate::common::supervisor::supervisor_token(
+                &c.env.env.state,
+                &c.env.env.pool,
+                Some(c.env.lineage.project_id),
+            )
+            .await,
+        )
+    } else {
+        None
+    };
     for _ in 0..2 {
-        let (status, body) = wait_on(&c, operation).await;
+        let (status, body) = if let Some(token) = &token {
+            let request = serde_json::json!({"operation_id":operation,"params":{
+                "project_id":c.env.lineage.project_id,"task_id":task,"expected_version":"1",
+                "blocker_project_id":remote,"blocker_id":c.second_task,"resume_held":true}});
+            (
+                axum::http::StatusCode::OK,
+                supervisor_command(&c, token, "task.dependency.cross_project.add", &request).await,
+            )
+        } else {
+            wait_on(&c, operation).await
+        };
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
     }
@@ -1758,10 +1683,10 @@ async fn resume_held_refuses_a_safety_hold_or_no_hold_and_adds_no_edge() {
 }
 
 /// A result the delivery playbook held at its return limit, with its stopped attempt proven,
-/// is not replaced by the poll. An owner retry still releases it as before: it overrides the
-/// return limit, starts the return count again, and the poll offers the task.
+/// is not replaced by the poll. An owner retry starts the return count again and hands the
+/// result back to delivery (self-repair P25): no agent starts until the document decides.
 #[tokio::test]
-async fn a_held_delivery_result_waits_for_an_owner_retry_which_resets_its_returns() {
+async fn an_owner_retry_of_a_held_delivery_result_resets_its_returns_and_reruns_delivery() {
     let mut c = setup().await;
     let (status, body) = poll_offered(&c).await;
     assert_eq!(status, 200, "{body}");
@@ -1815,16 +1740,17 @@ async fn a_held_delivery_result_waits_for_an_owner_retry_which_resets_its_return
         .await
         .unwrap();
     assert_eq!(returns, 0);
-    let mut conn = pool.acquire().await.unwrap();
-    let recorded = holds::overrides(&mut conn, task).await.unwrap();
-    drop(conn);
-    assert_eq!(recorded.len(), 1);
-    assert_eq!(recorded[0].hold_code, "returns_exhausted");
-    assert!(!holds_claim(&c, predecessor).await);
-    let (status, body) = poll_offered(&c).await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(offered_tasks(&body), [task], "{body}");
-    assert_eq!(attempts(&c).await, 2);
+    assert!(body.to_string().contains("delivery_rerun"), "{body}");
+    let digest: Option<String> =
+        sqlx::query_scalar("SELECT facts_digest FROM delivery_decisions WHERE result_id=$1")
+            .bind(report)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(digest.as_deref(), Some(""), "announced again");
+    assert!(holds_claim(&c, predecessor).await);
+    nothing_offered(&c).await;
+    assert_eq!(attempts(&c).await, 1);
 }
 
 async fn delivery_retry_case(
@@ -1860,7 +1786,11 @@ async fn delivery_retry_case(
     (c, git, attempt, report)
 }
 
-async fn record_delivery_return_settlement(pool: &sqlx::PgPool, predecessor: Uuid, report: Uuid) {
+pub(super) async fn record_delivery_return_settlement(
+    pool: &sqlx::PgPool,
+    predecessor: Uuid,
+    report: Uuid,
+) {
     let mut tx = pool.begin().await.unwrap();
     sqlx::query("SELECT set_config('aq.settlement_owner','aq.settlement-owner.auto.1',true)")
         .execute(&mut *tx)
@@ -1896,7 +1826,7 @@ async fn explicit_redispatch_keeps_the_stopped_results_claim_until_retry() {
             .await
             .unwrap();
     let identity = retained_publication::identity(
-        &pool,
+        &mut pool.acquire().await.unwrap(),
         c.env.lineage.project_id,
         report,
         &revision,
@@ -2003,6 +1933,15 @@ async fn held_results_are_never_offered_even_after_a_legacy_claim_release() {
 
 #[tokio::test]
 async fn a_recorded_delivery_return_can_retry_and_history_names_its_policy() {
+    recorded_delivery_return(false).await;
+}
+
+#[tokio::test]
+async fn delivery_return_replacement_waits_on_cross_project_prerequisites() {
+    recorded_delivery_return(true).await;
+}
+
+async fn recorded_delivery_return(cross_project: bool) {
     let (c, _git, predecessor, report) = delivery_retry_case("checks_failed").await;
     let pool = &c.env.env.pool;
     // A completed delivery return has both the exact settlement and its
@@ -2015,6 +1954,23 @@ async fn a_recorded_delivery_return_can_retry_and_history_names_its_policy() {
     .execute(pool)
     .await
     .unwrap();
+    if cross_project {
+        // The local Context is complete but contains no remote edges.
+        c.remote_blockers
+            .lock()
+            .unwrap()
+            .push((Uuid::new_v4(), "active"));
+        nothing_offered(&c).await;
+        assert_eq!(attempts(&c).await, 1);
+        assert!(holds_claim(&c, predecessor).await);
+        let readiness = work(&c, c.env.lineage.task_id).await;
+        assert_eq!(readiness["state"], "held", "{readiness}");
+        assert_eq!(
+            readiness["blocker_counts"],
+            serde_json::json!({"total":"1","satisfied":"0","unsatisfied":"1"})
+        );
+        c.remote_blockers.lock().unwrap()[0].1 = "completed";
+    }
     let offer = super::node_slots::offered(&c, 2).await;
     let successor = offer.offered.lifecycle_binding.attempt_id;
     let starts = aq_human_work::history::starts(pool, &[successor])
@@ -2103,9 +2059,15 @@ async fn owner_gates_survive_server_restart_and_worker_reconnect_after_claim_rel
             assert_eq!(status, 200, "{body}");
             assert!(offered_tasks(&body).is_empty(), "{reason}: {body}");
             native_offer::assembled(&c).await;
+            // The poll's first re-check records the Graph version the hold saw.
+            let now = holds::current(&pool, project, task).await.unwrap().unwrap();
             assert_eq!(
-                holds::current(&pool, project, task).await.unwrap().unwrap(),
-                original
+                (now.reason, now.attempt_id, now.held_at),
+                (
+                    original.reason.clone(),
+                    original.attempt_id,
+                    original.held_at
+                )
             );
             let attempts: i64 =
                 sqlx::query_scalar("SELECT count(*) FROM execution_attempts WHERE task_id=$1")
@@ -2133,7 +2095,7 @@ async fn owner_gates_survive_server_restart_and_worker_reconnect_after_claim_rel
             )
             .await
             .unwrap();
-            assert_eq!(holds::owner_gate(&mut conn, task).await.unwrap(), None);
+            assert_eq!(holds::gate(&mut conn, task).await.unwrap(), None);
         }
     }
 }
@@ -2190,6 +2152,41 @@ async fn owner_budget_override_after_closed_offers_names_the_released_attempt() 
     assert!(anchor.overridden && anchor.released);
     assert_eq!(anchor.predecessor, Some(predecessor));
     assert_eq!(attempts(&c).await, 3);
+}
+
+/// The removed hold timer left results whose claim an expiry released with a
+/// `hold_expired` disposition and no delivery decision. Nothing would wake such
+/// a hold, so the released result counts as returned: the task is offered again
+/// without an owner retry.
+#[tokio::test]
+async fn a_result_released_by_an_old_hold_expiry_is_offered_again_without_an_owner_retry() {
+    let (c, _git, predecessor, report) = delivery_retry_case("checks_failed").await;
+    let (pool, task) = (c.env.env.pool.clone(), c.env.lineage.task_id);
+    // The historical shape, written past the guards as the expiry left it.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM delivery_decisions WHERE result_id=$1")
+        .bind(report)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO profiled_stopped_dispositions(attempt_id,task_id,operation_id,actor_id,receipt) VALUES($1,$2,$3,$4,'{\"reason\":\"hold_expired\"}')")
+        .bind(predecessor).bind(task).bind(Uuid::new_v4()).bind(c.env.actor)
+        .execute(&mut *tx).await.unwrap();
+    sqlx::query("UPDATE execution_attempts SET holds_task=false WHERE attempt_id=$1")
+        .bind(predecessor)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(attempts(&c).await, 1);
+    let next = super::node_slots::offered(&c, 2).await;
+    assert_eq!(next.offered.lifecycle_binding.task_id, task);
+    assert_ne!(next.offered.lifecycle_binding.attempt_id, predecessor);
+    assert_eq!(attempts(&c).await, 2);
 }
 
 /// An old expiry return lacks the evidence required for automatic retry today.
@@ -2305,164 +2302,439 @@ async fn retry_after_a_closed_offer_names_the_result_and_requires_a_new_owner_ac
     assert_eq!(attempts(&c).await, 3);
 }
 
-/// The first two attempts here both started and were released. A clock tie
-/// or reversal cannot move a retry back across the intervening real start.
-async fn assert_retry_ordering(c: &Case, first: Uuid, started: Uuid, closed: Uuid) {
-    use aq_machine_control::owner_retry;
+#[tokio::test]
+async fn binding_change_recovers_a_missing_check_without_inheriting_retry_authority() {
+    use aq_server::profiled_execution::expiry::check_attempt_recovery;
+    let (c, predecessor, revision) = binding_changed().await;
+    let (pool, state) = (&c.env.env.pool, &c.env.env.state);
     let task = c.env.lineage.task_id;
-    let mut tx = c.env.env.pool.begin().await.unwrap();
-    sqlx::query("SET LOCAL session_replication_role=replica")
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    for offset in [0, 1] {
-        sqlx::query(
-            "UPDATE profiled_launches l SET graph_task_observation=jsonb_set(
-               graph_task_observation,'{native_offer,offered,clock,server_time_ms}',
-               to_jsonb(1000+CASE WHEN l.attempt_id=$1 THEN $2::int ELSE 0 END))
-             FROM execution_attempts a WHERE l.attempt_id=a.attempt_id AND a.task_id=$3",
+    for current in [revision, revision + 1] {
+        if current != revision {
+            sqlx::query("UPDATE project_execution_bindings SET revision=$2 WHERE project_id=$1")
+                .bind(c.env.lineage.project_id)
+                .bind(current)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        for _ in 0..2 {
+            check_attempt_recovery(state).await.unwrap();
+        }
+        let r = work(&c, task).await;
+        assert_eq!(r["state"], "held");
+        assert_eq!(r["recovery"]["action"], "review_project_revision", "{r}");
+        assert!(r["recovery"]["next_check_at"].is_string());
+        assert!(holds_claim(&c, predecessor).await);
+        let jobs: Vec<(i64, bool, bool)> = sqlx::query_as(
+            "SELECT project_revision,retry_operation_id IS NULL,last_checked_at_ms IS NOT NULL
+             FROM task_attempt_recovery WHERE attempt_id=$1 AND next_check_at_ms IS NOT NULL",
         )
-        .bind(first)
-        .bind(offset)
-        .bind(task)
-        .execute(&mut *tx)
+        .bind(predecessor)
+        .fetch_all(pool)
         .await
         .unwrap();
-        assert_eq!(
-            owner_retry::predecessor(&mut tx, task).await.unwrap(),
-            Some(started)
-        );
+        assert_eq!(jobs, vec![(current, true, true)]);
     }
-    sqlx::query("DELETE FROM profiled_never_granted_closures WHERE attempt_id=$1")
-        .bind(closed)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
+    let launches: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM execution_attempts WHERE task_id=$1")
+            .bind(task)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(launches, 1);
     assert_eq!(
-        owner_retry::predecessor(&mut tx, task).await.unwrap(),
-        Some(closed)
+        held_reason(&work(&c, task).await).as_deref(),
+        Some("replacement_project_revision_changed")
     );
-    tx.rollback().await.unwrap();
 }
 
-/// The incident's gen8 owner retry must not admit the gen9 delivery return.
-/// Repeated retries can acknowledge one pending release; only the next explicit
-/// retry may start the later (gen11 in the incident) run.
 #[tokio::test]
-async fn owner_retry_delivery_return_requires_another_single_start_authorization() {
-    use aq_playbook_domain::delivery_decisions::Settled;
-    use aq_server::profiled_execution::settlement;
-
-    let (mut c, git, predecessor, _) = delivery_retry_case("returns_exhausted").await;
-    owner_actions(&mut c).await;
-    let first_operation = Uuid::new_v4();
-    let (_, first) = retry(&c, first_operation, Some("one start")).await;
-    assert_eq!(first["data"]["disposition"], "confirmed", "{first}");
-    assert_eq!(
-        first["data"]["receipt_refs"],
-        serde_json::json!([
-            {"type":"replacement_release", "id":predecessor}
-        ])
-    );
-    assert_eq!(first["data"]["affected_entities"], serde_json::json!([]));
-    let (_, duplicate) = retry(&c, Uuid::new_v4(), Some("same pending retry")).await;
-    assert_eq!(duplicate["data"]["disposition"], "confirmed", "{duplicate}");
-    assert_eq!(
-        duplicate["data"]["receipt_refs"],
-        serde_json::json!([
-            {"type":"existing_replacement_release", "id":predecessor}
-        ])
-    );
-    let stale = aq_server::profiled_execution::replacement::assess_task(
-        &c.env.env.state,
-        c.env.lineage.task_id,
-        (c.env.env.state.clock)().timestamp_millis() as u64,
-    )
-    .await
-    .unwrap()
-    .replacement()
-    .unwrap()
-    .clone();
-    let gen7 = super::node_slots::offered(&c, 2).await;
-    expire_retry_offer(&mut c, &gen7).await;
-    let gen8 = super::node_slots::offered(&c, 2).await;
-    assert_eq!(
-        gen8.offered.offer.binding.assignment_generation,
-        gen7.offered.offer.binding.assignment_generation + 1
-    );
-    let attempt = gen8.offered.lifecycle_binding.attempt_id;
-    assert!(super::node_slots::poll_slot(&c, 1).await.is_empty());
-    let task_ref = aq_delivery::commands::task_branch(c.env.lineage.task_id);
-    aq_delivery::git_grant::fake::git(&git.repository, &["update-ref", &task_ref, &git.base]);
-    let report = super::handoff::failed_with_push(&mut c, &gen8, &git.base).await;
-    assert!(
-        aq_server::profiled_execution::replacement::release(
-            &c.env.env.state,
-            c.env.lineage.task_id,
-            &stale,
-        )
-        .await
-        .is_err(),
-        "a stale prepared offer cannot reuse the consumed release"
-    );
-    record_delivery_return_settlement(&c.env.env.pool, attempt, report).await;
-    let mut tx = c.env.env.pool.begin().await.unwrap();
-    sqlx::query("SELECT set_config('aq.settlement_owner','aq.settlement-owner.auto.1',true)")
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE profiled_auto_settlements SET disposition='held',reason='checks_failed',evidence='{}' WHERE report_id=$1")
-        .bind(report).execute(&mut *tx).await.unwrap();
-    sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'held','checks_failed',1000) ON CONFLICT(result_id) DO UPDATE SET decision='held',reason='checks_failed'")
-        .bind(report).bind(c.env.lineage.task_id).execute(&mut *tx).await.unwrap();
-    tx.commit().await.unwrap();
-    assert_eq!(
-        settlement::return_by_playbook(&c.env.env.state, report, "checks_failed")
+async fn overdue_revision_hold_reaches_supervisor_and_work_without_another_poll() {
+    let (mut c, predecessor, _) = binding_changed().await;
+    c.mode
+        .store(native_offer::READY_WITHOUT_BLOCKERS, Ordering::SeqCst);
+    let now = (c.env.env.state.clock)() + chrono::Duration::minutes(31);
+    c.env.env.state.clock = std::sync::Arc::new(move || now);
+    let state = &c.env.env.state;
+    let pool = &c.env.env.pool;
+    crate::common::supervisor::session_token(pool, None, now.timestamp_millis() as u64 - 1).await;
+    let task = c.env.lineage.task_id;
+    for _ in 0..2 {
+        aq_server::stall::followthrough::sweep(state, &axum::Router::new())
             .await
-            .unwrap(),
-        Settled::Stale,
-        "delivery cannot authorize an extra start after the owner's one start",
-    );
-    // Retained decisions from before this fix must be fenced at admission too.
-    record_delivery_return_settlement(&c.env.env.pool, attempt, report).await;
-    sqlx::query("UPDATE delivery_decisions SET decision='returned',reason='checks_failed',update_from_main=false WHERE result_id=$1 RETURNING result_id")
-        .bind(report).fetch_one(&c.env.env.pool).await.unwrap();
-    let facts = settlement::record_replacement_facts(&c.env.env.state, report)
+            .unwrap();
+        let r = work(&c, task).await;
+        assert_eq!(r["recovery"]["owner"], "global_supervisor", "{r}");
+        assert_eq!(r["recovery"]["action"], "review_project_revision");
+        assert!(r["recovery"]["next_check_at"].is_string());
+        assert!(holds_claim(&c, predecessor).await);
+    }
+}
+
+#[tokio::test]
+async fn a_task_level_hold_is_rechecked_even_after_a_verified_claim_release() {
+    use aq_server::profiled_execution::expiry::check_attempt_recovery;
+    let (c, predecessor) = failed_once(None).await;
+    let (pool, state) = (&c.env.env.pool, &c.env.env.state);
+    let task = c.env.lineage.task_id;
+    assert!(!holds_claim(&c, predecessor).await);
+    sqlx::query("UPDATE project_execution_bindings SET revision=revision+1 WHERE project_id=$1")
+        .bind(c.env.lineage.project_id)
+        .execute(pool)
         .await
         .unwrap();
-    assert!(facts.source_retained && facts.effects_quiescent);
-    nothing_offered(&c).await;
-    assert_eq!(attempts(&c).await, 3, "no unauthorized gen9");
-    let (_, explicit) = retry(&c, Uuid::new_v4(), Some("one more start")).await;
-    assert_eq!(explicit["data"]["disposition"], "confirmed", "{explicit}");
-    let gen10 = super::node_slots::offered(&c, 2).await;
-    expire_retry_offer(&mut c, &gen10).await;
-    assert_retry_ordering(
-        &c,
-        predecessor,
-        attempt,
-        gen10.offered.lifecycle_binding.attempt_id,
+    holds::hold(
+        pool,
+        decision(&c, "replacement_project_revision_changed", 1),
+        (state.clock)(),
     )
     .await;
-    let (_, duplicate) = retry(&c, Uuid::new_v4(), Some("same pending retry")).await;
-    assert_eq!(duplicate["data"]["disposition"], "confirmed", "{duplicate}");
+    check_attempt_recovery(state).await.unwrap();
+    assert!(!holds_claim(&c, predecessor).await);
     assert_eq!(
-        duplicate["data"]["receipt_refs"],
-        serde_json::json!([
-            {"type":"existing_replacement_release", "id":attempt}
-        ])
+        work(&c, task).await["recovery"]["action"],
+        "review_project_revision"
     );
-    let gen11 = super::node_slots::offered(&c, 2).await;
-    assert_ne!(gen11.offered.lifecycle_binding.attempt_id, attempt);
-    let grant = super::handoff::granted(&mut c, &gen11).await;
-    super::handoff::start(&c, &grant).await;
-    nothing_offered(&c).await;
-    native_offer::fail(&c, gen11.offered.lifecycle_binding.attempt_id).await;
-    nothing_offered(&c).await;
-    assert_eq!(attempts(&c).await, 5);
-    let (_, replay) = retry(&c, first_operation, Some("one start")).await;
-    assert_eq!(
-        replay["data"]["receipt_refs"],
-        first["data"]["receipt_refs"]
+    assert_eq!(attempts(&c).await, 1);
+}
+
+/// A completed upstream project can leave a waiter whose Graph blockers have
+/// cleared but whose own placement is still held, even without a current claim.
+#[tokio::test]
+async fn pickup_respects_a_current_task_hold_after_claim_release() {
+    use serde_json::json;
+    let (c, predecessor) = failed_once(None).await;
+    let (pool, state) = (&c.env.env.pool, &c.env.env.state);
+    let task = c.env.lineage.task_id;
+    assert!(!holds_claim(&c, predecessor).await);
+    c.mode
+        .store(native_offer::READY_WITHOUT_BLOCKERS, Ordering::SeqCst);
+    let now = (state.clock)();
+    let ms = now.timestamp_millis();
+    let id = Uuid::new_v4();
+    let finding = json!({
+        "id":id,"cause":{"mechanism":"delivery_event","stage":"attempt","task":Uuid::new_v4(),
+            "project":Uuid::new_v4(),"subject":Uuid::new_v4(),"state":"result_ready",
+            "since_ms":ms-2,"expected_by_ms":ms-1},
+        "owner":{"kind":"global_supervisor"},"status":{"kind":"resolved","at_ms":ms},
+        "affected":{},"tracked_waiters":{(task.to_string()):c.env.lineage.project_id},
+        "evidence":[],"next_action":"","next_check_ms":ms,"opened_at_ms":ms-1,
+        "failed_mechanisms":[],"actions":[],"notices":0,"escalations":0,
+        "resolution_notified":true
+    });
+    sqlx::query(
+        "INSERT INTO supervisor_followthrough(singleton,ledger) VALUES(true,$1)
+                 ON CONFLICT(singleton) DO UPDATE SET ledger=excluded.ledger",
+    )
+    .bind(json!({"format":1,"findings":{(id.to_string()):finding},"outbox":[]}))
+    .execute(pool)
+    .await
+    .unwrap();
+
+    holds::hold(
+        pool,
+        decision(&c, "replacement_project_revision_changed", 1),
+        now,
+    )
+    .await;
+    for expected in ["resolved", "verifying"] {
+        aq_server::stall::followthrough::sweep(state, &axum::Router::new())
+            .await
+            .unwrap();
+        let row: Value = sqlx::query_scalar(
+            "SELECT ledger->'findings'->$1 FROM supervisor_followthrough WHERE singleton",
+        )
+        .bind(id.to_string())
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(row["status"]["kind"], expected, "{row}");
+        assert_eq!(
+            row["tracked_waiters"][task.to_string()],
+            json!(c.env.lineage.project_id)
+        );
+        if expected == "resolved" {
+            assert!(row["affected"].as_object().unwrap().is_empty());
+            // Simulate clearing the independent gate. The next sweep must
+            // still check for a real start even without a live dependency edge.
+            holds::clear_closed(pool, task, now).await;
+        } else {
+            assert_eq!(row["affected"][task.to_string()]["state"], "ready");
+        }
+    }
+}
+
+#[tokio::test]
+async fn ready_task_exposes_only_its_own_pickup_check_schedule() {
+    use serde_json::json;
+    let (c, predecessor) = failed_once(None).await;
+    let (project, task) = (c.env.lineage.project_id, c.env.lineage.task_id);
+    let (pool, state) = (&c.env.env.pool, &c.env.env.state);
+    assert!(!holds_claim(&c, predecessor).await);
+    c.mode
+        .store(native_offer::READY_WITHOUT_BLOCKERS, Ordering::SeqCst);
+
+    let now = (state.clock)().timestamp_millis();
+    let next = now + 60_000;
+    let next_at = chrono::DateTime::from_timestamp_millis(next)
+        .unwrap()
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    for (review_project, status, visible) in [
+        (Uuid::new_v4(), "verifying", false),
+        (project, "resolved", false),
+        (project, "verifying", true),
+    ] {
+        let cause = aq_stall_ladder::followthrough::holds::review(
+            review_project,
+            task,
+            predecessor,
+            "policy".into(),
+            (now - 120_000) as u64,
+            String::new(),
+        );
+        let finding = json!({
+            "cause":cause,
+            "owner":{"kind":"global_supervisor"},
+            "status":{"kind":status,"cleared_at_ms":now-1000},
+            "last_reviewed_at_ms":now-2000,
+            "next_check_ms":next,
+        });
+        sqlx::query(
+            "INSERT INTO supervisor_followthrough(singleton,ledger) VALUES(true,$1)
+                     ON CONFLICT(singleton) DO UPDATE SET ledger=excluded.ledger",
+        )
+        .bind(json!({"findings":{"review":finding}}))
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let view = work(&c, task).await;
+        assert_eq!(view["state"], "ready", "{view}");
+        if visible {
+            assert_eq!(
+                view["recovery"],
+                json!({"owner":"global_supervisor","action":"verify_pickup","next_check_at":next_at})
+            );
+        } else {
+            assert!(view.get("recovery").is_none(), "{view}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn unscheduled_direct_hold_review_uses_the_exact_receipt_progress() {
+    use serde_json::json;
+    let (mut c, offer) = native_offer::published().await;
+    let (project, task) = (c.env.lineage.project_id, c.env.lineage.task_id);
+    let attempt = offer.offered.lifecycle_binding.attempt_id;
+    let report = super::handoff::unpublished(&mut c, &offer, &"5".repeat(40)).await;
+    let pool = &c.env.env.pool;
+    let progress: i64 = sqlx::query_scalar(
+        "SELECT greatest((convert_from(s.receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::bigint,
+                         (convert_from(r.receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::bigint)
+         FROM profiled_result_reports r JOIN profiled_stopped_receipts s USING (attempt_id)
+         WHERE r.report_id=$1",
+    )
+    .bind(report)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let checked = progress + 60_000;
+    let at = chrono::DateTime::from_timestamp_millis(checked).unwrap();
+    let iso = |time: chrono::DateTime<chrono::Utc>| {
+        time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    };
+    let expected_progress = json!(iso(
+        chrono::DateTime::from_timestamp_millis(progress).unwrap()
+    ));
+    let expected_checked = json!(iso(at));
+    sqlx::query(
+        "INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms)
+         VALUES($1,$2,'held','policy',$3)
+         ON CONFLICT(result_id) DO UPDATE SET decision='held',reason='policy',update_from_main=NULL",
+    )
+    .bind(report)
+    .bind(task)
+    .bind(checked)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO task_attempt_recovery(project_id,project_revision,task_id,attempt_id,
+            blocker,owner,action,last_checked_at_ms)
+         SELECT project_id,revision,$2,$3,'delivery_policy_held','aq_worker','verify_retained_source',$4
+         FROM project_execution_bindings WHERE project_id=$1
+         ON CONFLICT(attempt_id,project_revision) DO UPDATE
+           SET next_check_at_ms=NULL,last_checked_at_ms=EXCLUDED.last_checked_at_ms",
+    )
+    .bind(project)
+    .bind(task)
+    .bind(attempt)
+    .bind(checked + 1000)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let check = async |identity, reason: &str, expected_action| {
+        for (subject, current) in [(Uuid::new_v4(), false), (identity, true)] {
+            let cause = aq_stall_ladder::followthrough::holds::review(
+                project,
+                task,
+                subject,
+                reason.into(),
+                checked as u64,
+                String::new(),
+            );
+            let finding = json!({
+                "cause":cause,
+                "owner":{"kind":"project_supervisor","project":project},
+                "status":{"kind":"escalated"},
+                "last_reviewed_at_ms":checked,
+                "next_check_ms":checked+1000,
+            });
+            sqlx::query(
+                "INSERT INTO supervisor_followthrough(singleton,ledger) VALUES(true,$1)
+                         ON CONFLICT(singleton) DO UPDATE SET ledger=EXCLUDED.ledger",
+            )
+            .bind(json!({"findings":{"review":finding}}))
+            .execute(pool)
+            .await
+            .unwrap();
+            let view = work(&c, task).await;
+            assert_eq!(view["state"], "held", "{view}");
+            if current {
+                let recovery = &view["recovery"];
+                assert_eq!(recovery["owner"], "global_supervisor", "{view}");
+                assert_eq!(recovery["action"], expected_action);
+                assert_eq!(recovery["last_progress_at"], expected_progress);
+                assert_eq!(recovery["last_checked_at"], expected_checked);
+            } else {
+                assert!(view.get("recovery").is_none(), "{view}");
+            }
+        }
+    };
+    check(report, "policy", "review_delivery_policy").await;
+
+    // Retain the result but release its claim. Only the new task hold pins it.
+    sqlx::query(
+        "INSERT INTO profiled_replacement_releases
+         SELECT a.attempt_id,a.task_id,'failed_attempt_replacement',
+                h.state#>>'{stop,receipt,digest}',h.state#>>'{retention,receipt,digest}',
+                h.state#>>'{effects,receipt,digest}',1,$2
+         FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id)
+         WHERE a.attempt_id=$1",
+    )
+    .bind(attempt)
+    .bind(checked)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE execution_attempts SET holds_task=false WHERE attempt_id=$1")
+        .bind(attempt)
+        .execute(pool)
+        .await
+        .unwrap();
+    holds::hold(pool, decision(&c, "stall_quarantined", 1), at).await;
+    let comment: Uuid = sqlx::query_scalar(
+        "SELECT comment_id FROM task_holds_current WHERE (task_id,attempt_id)=($1,$2)",
+    )
+    .bind(task)
+    .bind(attempt)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    check(
+        comment,
+        "stall_quarantined",
+        "verify_disposition_and_protected_delivery",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn grouped_review_only_exposes_the_waiting_tasks_schedule() {
+    use serde_json::json;
+    let (c, _, _) = binding_changed().await;
+    let pool = &c.env.env.pool;
+    let task = c.env.lineage.task_id;
+    let project = c.env.lineage.project_id;
+    let root = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let now = (c.env.env.state.clock)().timestamp_millis();
+    let finding = json!({
+        "cause":{"mechanism":"hold_review","task":root,"project":other,"state":"private_reason","since_ms":now-999999},
+        "owner":{"kind":"project_supervisor","project":other},
+        "last_reviewed_at_ms":now-1000,
+        "status":{"kind":"recovering"}, "next_check_ms":now+60000,
+        "affected":{(task.to_string()):{"project":project,"state":"waiting"}}
+    });
+    for (target, status, phase, action) in [
+        (other, "recovering", "waiting", None),
+        (project, "resolved", "waiting", None),
+        (project, "recovering", "picked_up", None),
+        (
+            project,
+            "recovering",
+            "waiting",
+            Some("review_prerequisite"),
+        ),
+        (project, "escalated", "waiting", Some("review_prerequisite")),
+    ] {
+        let mut row = finding.clone();
+        row["affected"][task.to_string()]["project"] = json!(target);
+        row["affected"][task.to_string()]["state"] = json!(phase);
+        row["status"]["kind"] = json!(status);
+        sqlx::query(
+            "INSERT INTO supervisor_followthrough(singleton,ledger) VALUES(true,$1)
+                     ON CONFLICT(singleton) DO UPDATE SET ledger=excluded.ledger",
+        )
+        .bind(json!({"findings":{(root.to_string()):row}}))
+        .execute(pool)
+        .await
+        .unwrap();
+        let view = work(&c, task).await;
+        assert_eq!(view["recovery"]["action"].as_str(), action, "{view}");
+        if action.is_some() {
+            let owner = if status == "escalated" {
+                "global_supervisor"
+            } else {
+                "project_supervisor"
+            };
+            assert_eq!(view["recovery"]["owner"], owner);
+            assert!(view["recovery"]["next_check_at"].is_string());
+            for field in ["last_progress_at", "last_checked_at", "blocked_since"] {
+                assert!(view["recovery"].get(field).is_none());
+            }
+        }
+        for private in [root.to_string(), other.to_string(), "private_reason".into()] {
+            assert!(!view.to_string().contains(&private));
+        }
+    }
+
+    // A direct review can expose its own completed check even without a
+    // scheduled attempt. It carries no evidence of forward progress.
+    let (reason, comment, _, _) = hold_rows(&c, task).await.pop().unwrap();
+    let cause = aq_stall_ladder::followthrough::holds::review(
+        project,
+        task,
+        comment,
+        reason,
+        (now - 999999) as u64,
+        String::new(),
     );
+    let mut direct = finding.clone();
+    direct["cause"] = json!(cause);
+    direct["status"]["kind"] = json!("escalated");
+    direct["affected"] = json!({});
+    sqlx::query("UPDATE supervisor_followthrough SET ledger=$1 WHERE singleton")
+        .bind(json!({"findings":{(root.to_string()):direct}}))
+        .execute(pool)
+        .await
+        .unwrap();
+    let view = work(&c, task).await;
+    let recovery = &view["recovery"];
+    assert_eq!(recovery["owner"], "global_supervisor");
+    assert_eq!(recovery["action"], "review_project_revision");
+    assert!(recovery["last_checked_at"].is_string());
+    assert!(recovery.get("last_progress_at").is_none());
 }

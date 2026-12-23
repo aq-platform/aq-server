@@ -178,16 +178,31 @@ async fn answer_decision(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Empty {}
+/// The project a delegated project supervisor acts for, if the request is one.
+pub(super) fn supervisor_project(
+    supervisor: Option<Extension<aq_supervisor_control::read::DelegatedSupervisor>>,
+) -> Option<Uuid> {
+    supervisor.and_then(|Extension(s)| s.project_id)
+}
 async fn status(
     RequireOwner(user): RequireOwner,
     Extension(d): Extension<Arc<Driver>>,
+    State(state): State<AppState>,
+    supervisor: Option<Extension<aq_supervisor_control::read::DelegatedSupervisor>>,
 ) -> Result<Json<Value>> {
     owner(&d, user.id)?;
     let registry = d.service.registry();
-    let held = d.service.held_events().await?;
-    Ok(Json(
-        json!({"namespace":d.service.namespace,"held_events":held,"catalog_digest":digest(&registry)?,"registered_commands":registry.commands.keys().collect::<Vec<_>>(),"automatic_driver":d.automatic_state()!="manual","automatic_driver_state":d.automatic_state(),"automatic_driver_reason":d.drive_reason(),"synchronous_calls_interruptible":false}),
-    ))
+    // Where each active authored playbook is on its way back into the engine
+    // after this start (task 7817fa9e); `degraded` until delivery is back.
+    let reinstall = state.internal_work.authoring().reinstalls().view();
+    let mut status = json!({"namespace":d.service.namespace,"catalog_digest":digest(&registry)?,"registered_commands":registry.commands.keys().collect::<Vec<_>>(),"automatic_driver":d.automatic_state()!="manual","automatic_driver_state":d.automatic_state(),"automatic_driver_reason":d.drive_reason(),"capacity":d.capacity_status(),"retention":d.retention_status(),"synchronous_calls_interruptible":false,"playbook_reinstall":reinstall});
+    match supervisor_project(supervisor) {
+        // Held events carry no project: they stay with the owner and the
+        // global supervisor (task 95309e37).
+        Some(project) => status["scope"] = json!({"project_id":project}),
+        None => status["held_events"] = json!(d.service.held_events().await?),
+    }
+    Ok(Json(status))
 }
 async fn binding(
     RequireOwner(user): RequireOwner,
@@ -290,10 +305,13 @@ async fn drive(
 async fn recover(
     RequireOwner(user): RequireOwner,
     Extension(d): Extension<Arc<Driver>>,
+    supervisor: Option<Extension<aq_supervisor_control::read::DelegatedSupervisor>>,
     Json(_): Json<Empty>,
 ) -> Result<impl IntoResponse> {
     owner(&d, user.id)?;
-    Ok(Json(d.recover().await?))
+    Ok(Json(
+        d.recover_report(supervisor_project(supervisor)).await?,
+    ))
 }
 async fn cancel(
     RequireOwner(user): RequireOwner,

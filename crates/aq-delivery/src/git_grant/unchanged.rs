@@ -1,5 +1,5 @@
-//! A fresh, successful unchanged checkout can identify the original base.
-//! An inherited task branch or a merge during preparation cannot.
+//! An unchanged checkout can identify the original base, including on a
+//! return that inherited exactly that base from an unchanged predecessor.
 use super::*;
 use aq_admission::{
     SessionIdentity,
@@ -20,6 +20,12 @@ pub fn reports_no_changes(report: &ResultReport) -> bool {
     }
 }
 
+/// The result left no source to keep: its report says nothing changed, or the
+/// agent never took a turn. Its source custody is not required (P54).
+pub fn changed_nothing(report: &ResultReport) -> bool {
+    reports_no_changes(report) || report.agent_turns == Some(0)
+}
+
 pub(super) fn eligible(report: &ResultReport) -> bool {
     matches!(report.outcome, ProcessOutcome::Success)
         && report
@@ -32,8 +38,7 @@ pub(super) fn eligible(report: &ResultReport) -> bool {
 }
 
 /// The owner has locked and revalidated the current report for redispatch.
-/// A grant whose task ref did not exist at launch and still equals its exact
-/// base supplies the same evidence as a new unchanged report.
+/// A recovered report must prove the same unchanged base as a live report.
 pub async fn recover_unchanged(
     db: &mut PgConnection,
     git: &SocketGit,
@@ -71,7 +76,8 @@ pub(super) async fn confirm(
          FROM delivery_git_grants g JOIN execution_attempts a USING(attempt_id)
          JOIN profiled_launches l USING(attempt_id)
          JOIN profiled_authority_hot h USING(attempt_id)
-         WHERE g.attempt_id=$1 AND a.node_id=$2 AND g.lease IS NULL AND NOT g.update_from_main
+         WHERE g.attempt_id=$1 AND a.node_id=$2 AND NOT g.update_from_main
+           AND (g.lease IS NULL OR g.lease=g.base)
            AND a.holds_task AND h.state->'revoked'='false'::jsonb
            AND h.state->>'cancellation_id' IS NULL AND h.state#>>'{stop,kind}'='stopped'
            AND h.state#>'{grant,binding}'=l.launch_binding AND l.launch_binding=$6
@@ -102,7 +108,7 @@ pub(super) async fn confirm(
     };
     if !expected.valid()
         || header.is_some_and(|h| h.reference != expected.reference || h.head != expected.head)
-        || !clean_history(db, attempt)
+        || !clean_history(db, attempt, row.get::<Option<String>, _>("lease").is_some())
             .await
             .map_err(|_| PushedRefusal::Unavailable)?
     {
@@ -124,13 +130,34 @@ pub(super) async fn confirm(
     Ok(inserted.rows_affected() == 1)
 }
 
-/// A previous launch may share this original base only if the server fenced
-/// it before Started and released its claim against the exact stop, source
-/// and effect receipts. Any other attempt, including incomplete history or
-/// an unrelated source lineage, keeps the original conservative refusal.
-async fn clean_history(db: &mut PgConnection, attempt: Uuid) -> sqlx::Result<bool> {
-    let priors: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT p.attempt_id FROM execution_attempts a
+/// A lease equal to the base needs a confirmed return of that exact commit.
+/// Every other prior launch must have lapsed before Started.
+async fn clean_history(
+    db: &mut PgConnection,
+    attempt: Uuid,
+    inherited: bool,
+) -> sqlx::Result<bool> {
+    let priors: Vec<(Uuid, bool)> = sqlx::query_as(
+        "SELECT p.attempt_id, EXISTS (
+           SELECT FROM delivery_pushed_results r
+           JOIN profiled_result_heads h USING(attempt_id,report_id)
+           JOIN delivery_decisions d ON d.result_id=r.report_id AND d.task_id=p.task_id
+           JOIN delivery_git_grants pg USING(attempt_id)
+           JOIN profiled_launches pl USING(attempt_id)
+           WHERE r.attempt_id=p.attempt_id AND NOT p.holds_task
+             AND d.decision='returned' AND NOT d.update_from_main
+             AND r.head=g.lease AND r.task_ref=g.task_ref AND r.source_receipt_id IS NULL
+             AND pg.base=g.base AND pg.task_ref=g.task_ref AND pg.repository_id=g.repository_id
+             AND NOT pg.update_from_main AND (pg.lease IS NULL OR pg.lease=pg.base)
+             AND pl.execution_spec#>>'{source,project_id}'=l.execution_spec#>>'{source,project_id}'
+             AND pl.execution_spec#>>'{source,repository_binding_generation}'=
+                 l.execution_spec#>>'{source,repository_binding_generation}'
+             AND (pl.launch_binding->>'assignment_generation')::bigint
+                 < (l.launch_binding->>'assignment_generation')::bigint
+           FOR SHARE OF r,h,d,pg,pl)
+         FROM execution_attempts a
+         JOIN delivery_git_grants g USING(attempt_id)
+         JOIN profiled_launches l USING(attempt_id)
          JOIN execution_attempts p USING(task_id)
          WHERE a.attempt_id=$1 AND p.attempt_id<>a.attempt_id
          ORDER BY p.attempt_id FOR SHARE OF p",
@@ -138,7 +165,12 @@ async fn clean_history(db: &mut PgConnection, attempt: Uuid) -> sqlx::Result<boo
     .bind(attempt)
     .fetch_all(&mut *db)
     .await?;
-    for prior in priors {
+    let mut returned = false;
+    for (prior, confirmed_return) in priors {
+        if confirmed_return {
+            returned = true;
+            continue;
+        }
         let proven: Option<bool> = sqlx::query_scalar(
             "SELECT true FROM execution_attempts p JOIN profiled_launches pl USING(attempt_id)
              JOIN profiled_authority_hot h USING(attempt_id)
@@ -203,21 +235,24 @@ async fn clean_history(db: &mut PgConnection, attempt: Uuid) -> sqlx::Result<boo
             return Ok(false);
         }
     }
-    Ok(true)
+    Ok(!inherited || returned)
 }
 
 /// Only an old missing-head hold with new, exact source evidence is eligible.
 /// The existing dispatch path locks the attempt and current report first.
 pub(crate) async fn repaired_base(db: &mut PgConnection, id: Uuid) -> sqlx::Result<bool> {
-    let bytes: Option<Vec<u8>> = sqlx::query_scalar(
-        "SELECT r.report_bytes FROM profiled_result_reports r
+    let row: Option<(Vec<u8>, bool)> = sqlx::query_as(
+        "SELECT r.report_bytes,g.lease IS NOT NULL FROM profiled_result_reports r
          JOIN delivery_decisions d ON d.result_id=r.report_id
          JOIN delivery_git_grants g ON g.attempt_id=r.attempt_id
          JOIN delivery_pushed_results p ON p.report_id=r.report_id AND p.attempt_id=r.attempt_id
          WHERE r.report_id=$1 AND d.decision='held' AND d.reason='policy'
            AND p.head=g.base AND p.task_ref=g.task_ref AND p.source_receipt_id IS NULL
-           AND g.lease IS NULL AND NOT g.update_from_main
-           AND NOT EXISTS(SELECT FROM playbook_host_operations WHERE subject_id=d.task_id::text)
+           AND (g.lease IS NULL OR g.lease=g.base) AND NOT g.update_from_main
+           -- An assessment before the return did not publish the inherited ref.
+           AND NOT EXISTS(SELECT FROM playbook_host_operations
+                          WHERE subject_id=d.task_id::text
+                            AND (g.lease IS NULL OR command_name<>'judgment.assess'))
            AND EXISTS(SELECT FROM playbook_outbox o JOIN playbook_effects e
                ON e.namespace_id=o.namespace_id AND e.generation=o.generation
               AND o.engine_receipt->'runs' ? e.run_id
@@ -229,11 +264,14 @@ pub(crate) async fn repaired_base(db: &mut PgConnection, id: Uuid) -> sqlx::Resu
     .bind(id)
     .fetch_optional(&mut *db)
     .await?;
-    let Some(report) = bytes
-        .and_then(|b| serde_json::from_slice::<ResultReport>(&b).ok())
+    let Some((bytes, inherited)) = row else {
+        return Ok(false);
+    };
+    let Some(report) = serde_json::from_slice::<ResultReport>(&bytes)
+        .ok()
         .filter(eligible)
     else {
         return Ok(false);
     };
-    clean_history(db, report.binding.attempt_id).await
+    clean_history(db, report.binding.attempt_id, inherited).await
 }

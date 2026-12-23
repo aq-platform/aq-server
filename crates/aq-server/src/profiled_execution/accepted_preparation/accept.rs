@@ -39,6 +39,11 @@ pub async fn accept(
     )
     .await?;
     let (_, policy) = policy_for(state, &runtime.runtime, &runtime.qualification)?;
+    // The negotiated hold carries only the base source reservation. The
+    // scheduler counted supplemental LFS checkout and cache bytes once at
+    // placement, and the worker journal accounts for them during hydration,
+    // so adding them here would count them twice and refuse an eligible
+    // worker for the plan the scheduler selected.
     if request.hold.source_profile != policy.source_profile
         || request.hold.source_disk_bytes != policy.source_disk_bytes
         || request.hold.resources.disk_bytes > 68_719_476_736
@@ -55,7 +60,12 @@ pub async fn accept(
         return Err(refused());
     }
     super::authority::current_policy_locked(state, &mut tx, auth, &proposal).await?;
-    let (timely, expiry) = acceptance_window(received, before.offer_expiry, request, &proposal)?;
+    let window = aq_role_settings::selection_defaults(&mut tx)
+        .await
+        .map_err(|_| refused())?
+        .preparation_window_ms;
+    let (timely, expiry) =
+        acceptance_window(received, before.offer_expiry, window, request, &proposal)?;
     if now(state)? >= timely || expiry <= received {
         return Err(refused());
     }
@@ -239,9 +249,12 @@ pub async fn accept(
     tx.commit().await.map_err(db)?;
     Ok(reply)
 }
+/// Preparation ends at the earliest of the worker's hold, the proposal's policy, the
+/// preparation window Setting (`window`) and the offer's artifact retention.
 fn acceptance_window(
     received: u64,
     offer_expiry: u64,
+    window: u64,
     request: &AcceptRequest,
     proposal: &super::phase::Proposal,
 ) -> Result<(u64, u64), AppError> {
@@ -255,7 +268,8 @@ fn acceptance_window(
             request
                 .hold
                 .maximum_preparation_ms
-                .min(proposal.policy.maximum_preparation_ms),
+                .min(proposal.policy.maximum_preparation_ms)
+                .min(window),
         )
         .ok_or_else(|| refused())?
         .min(
@@ -367,27 +381,32 @@ mod tests {
     fn acceptance_and_preparation_have_independent_deadlines_with_original_caps() {
         let (mut request, mut proposal) = fixture();
         assert_eq!(
-            acceptance_window(1500, 2000, &request, &proposal).unwrap(),
+            acceptance_window(1500, 2000, 120_000, &request, &proposal).unwrap(),
             (2000, 31500)
         );
         request.original.reservation_remaining_ms = 100;
         assert_eq!(
-            acceptance_window(1500, 2000, &request, &proposal).unwrap(),
+            acceptance_window(1500, 2000, 120_000, &request, &proposal).unwrap(),
             (1600, 31500)
         );
         request.hold.maximum_preparation_ms = 1000;
         assert_eq!(
-            acceptance_window(1500, 2000, &request, &proposal).unwrap(),
+            acceptance_window(1500, 2000, 120_000, &request, &proposal).unwrap(),
             (1600, 2500)
         );
         proposal.policy.maximum_preparation_ms = 500;
         assert_eq!(
-            acceptance_window(1500, 2000, &request, &proposal).unwrap(),
+            acceptance_window(1500, 2000, 120_000, &request, &proposal).unwrap(),
             (1600, 2000)
+        );
+        // The preparation window Setting caps it too.
+        assert_eq!(
+            acceptance_window(1500, 2000, 300, &request, &proposal).unwrap(),
+            (1600, 1800)
         );
         proposal.original.offered.artifacts[0].retain_until_ms = 1700;
         assert_eq!(
-            acceptance_window(1500, 2000, &request, &proposal).unwrap(),
+            acceptance_window(1500, 2000, 120_000, &request, &proposal).unwrap(),
             (1600, 1700)
         );
     }
@@ -396,10 +415,10 @@ mod tests {
     fn acceptance_window_refuses_overflow_and_missing_retention() {
         let (mut request, mut proposal) = fixture();
         request.original.reservation_remaining_ms = u64::MAX;
-        assert!(acceptance_window(1500, 2000, &request, &proposal).is_err());
+        assert!(acceptance_window(1500, 2000, 120_000, &request, &proposal).is_err());
         request.original.reservation_remaining_ms = 0;
-        assert!(acceptance_window(u64::MAX - 1, u64::MAX, &request, &proposal).is_err());
+        assert!(acceptance_window(u64::MAX - 1, u64::MAX, 120_000, &request, &proposal).is_err());
         proposal.original.offered.artifacts.clear();
-        assert!(acceptance_window(1500, 2000, &request, &proposal).is_err());
+        assert!(acceptance_window(1500, 2000, 120_000, &request, &proposal).is_err());
     }
 }

@@ -130,6 +130,8 @@ async fn unsupported_contracts_and_bounds_refused_before_install() {
 struct Gate {
     entered: Arc<AtomicBool>,
     state: Arc<(Mutex<bool>, Condvar)>,
+    /// The next commit blocks too (once).
+    commit: Arc<AtomicBool>,
 }
 impl Gate {
     fn block(&self) {
@@ -149,6 +151,11 @@ impl Gate {
 impl Probe for Gate {
     fn supports_catalog(&self) -> bool {
         true
+    }
+    fn swapping(&self) {
+        if self.commit.swap(false, Ordering::AcqRel) {
+            self.block();
+        }
     }
     fn query(
         &self,
@@ -172,6 +179,7 @@ async fn blocked_storage_does_not_block_async_control_and_control_queue_is_reser
         HostLimits {
             work_queue: 1,
             control_queue: 1,
+            read_queue: 1,
             ..Default::default()
         },
         move || Ok(backend),
@@ -223,6 +231,55 @@ async fn blocked_storage_does_not_block_async_control_and_control_queue_is_reser
     wait_until_retired(&owner).await;
 }
 
+/// Task 04507839: inspection is read-only and takes no admission capacity.
+/// While the owner thread is busy and its work queue is full, so that the
+/// next admission is refused as `Overloaded` (`playbook_capacity_exhausted`),
+/// an inspection of the runs is still taken and answered.
+#[tokio::test(flavor = "current_thread")]
+async fn inspection_is_answered_while_the_work_queue_is_full() {
+    use aq_playbooks_runner::{InspectionKind, InspectionQuery};
+    let gate = Gate::default();
+    let backend = Observed {
+        inner: MemoryStorage::default(),
+        probe: gate.clone(),
+    };
+    let limits = HostLimits {
+        work_queue: 1,
+        ..Default::default()
+    };
+    let owner = Owner::start("busy".into(), limits, move || Ok(backend))
+        .await
+        .unwrap();
+    let run = install(&owner).await;
+    // The owner thread is held in storage.
+    let blocked = start_blocked_query(&owner, &gate).await;
+    // Work fills the work queue: the next admission is refused for capacity.
+    let tick = |now_ms, deadline| owner.call(Request::Tick { now_ms }, deadline);
+    assert!(matches!(
+        tick(2, Duration::from_millis(10)).await,
+        Err(Error::Unknown)
+    ));
+    let admit = owner.call(admit_once("refused", None, 2), DEADLINE).await;
+    assert!(matches!(admit, Err(Error::Overloaded)), "{admit:?}");
+    // The inspection is queued (not refused) and answered once storage moves.
+    let inspect = Request::Inspect {
+        query: InspectionQuery {
+            kind: InspectionKind::Runs,
+            run: None,
+            after: None,
+            limit: 10,
+        },
+    };
+    let (page, ()) = tokio::join!(biased;
+        owner.call(inspect, DEADLINE),
+        async { gate.release() },
+    );
+    let page = page.unwrap();
+    assert_eq!(page["items"][0]["id"], run.as_str(), "{page}");
+    blocked.await.unwrap().unwrap();
+    owner.call(Request::Stop, DEADLINE).await.unwrap();
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn dropping_last_handle_never_joins_stalled_owner_on_async_thread() {
     let gate = Gate::default();
@@ -246,9 +303,9 @@ async fn dropping_last_handle_never_joins_stalled_owner_on_async_thread() {
         Err(Error::Unknown)
     ));
     assert!(gate.entered.load(Ordering::Acquire));
-    let started = std::time::Instant::now();
+    // The gate opens only after the drop: a drop that joined the stalled
+    // owner would never return.
     drop(owner);
-    assert!(started.elapsed() < Duration::from_millis(100));
     // The held call is still real. Release it explicitly for deterministic cleanup.
     gate.release();
 }
@@ -610,16 +667,29 @@ async fn bounded_drive_yields_between_transitions_for_queued_inspection() {
             DEADLINE,
         )
     };
-    let blocked = start_blocked_query(&owner, &gate).await;
-    // Poll in order before releasing storage so the inspection is queued
-    // behind the drive, regardless of thread scheduling.
-    let (first, catalog, ()) = tokio::join!(biased;
-        drive(),
+    // The drive's first commit is held in storage: the drive is in progress.
+    gate.commit.store(true, Ordering::Release);
+    let driving = tokio::spawn({
+        let owner = owner.clone();
+        async move {
+            let drive = Request::Drive {
+                now_ms: 2,
+                transitions: 8,
+                budget_ms: 15_000,
+            };
+            owner.call(drive, DEADLINE).await
+        }
+    });
+    while !gate.entered.load(Ordering::Acquire) {
+        tokio::task::yield_now().await;
+    }
+    // The inspection is queued while the drive runs; the drive yields to it
+    // after one transition.
+    let (catalog, ()) = tokio::join!(biased;
         owner.inspect_catalog(CatalogQuery::first(CatalogKind::Activations, 25), DEADLINE),
         async { gate.release() },
     );
-    blocked.await.unwrap().unwrap();
-    let first = first.unwrap();
+    let first = driving.await.unwrap().unwrap();
     assert_eq!(first["transitions"], 1);
     assert_eq!(first["more"], true);
     assert_eq!(catalog.unwrap().items.len(), 1);

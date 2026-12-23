@@ -217,8 +217,9 @@ struct Fixed {
 }
 
 /// A replacement observes the predecessor's exact retained commit and handle.
-/// It does not resolve the configured moving ref again. With `repin` (the predecessor),
-/// for an export under a newer placement-only revision, which export admission checks.
+/// Within the same repository generation it keeps that commit. A changed
+/// repository uses the current configured source. `repin` identifies the predecessor
+/// when exporting its retained source under current settings.
 pub async fn observe_retained(
     state: &AppState,
     project: &FrozenProjectBinding,
@@ -230,12 +231,17 @@ pub async fn observe_retained(
         .validate()
         .map_err(|_| Failure(SourceFailure::RetainedObjectMismatch))?;
     let binding = &project.project.binding;
-    let revision = repin.map_or(project.project.revision, |_| retained.project_revision);
-    let project_scope = (binding.project_id, revision);
-    let repository = (binding.repository_id, binding.repository_binding_generation);
-    let exact = project_scope == (retained.project_id, retained.project_revision)
-        && repository == (retained.repository_id, retained.binding_generation);
-    if !exact {
+    if binding.project_id != retained.project_id {
+        return Err(Failure(SourceFailure::RetainedObjectMismatch));
+    }
+    if (binding.repository_id, binding.repository_binding_generation)
+        != (retained.repository_id, retained.binding_generation)
+    {
+        // A retained handle belongs to its repository generation. Observe the
+        // current configured source when settings select a different repository.
+        return observe(state, project, policy, false).await;
+    }
+    if repin.is_none() && project.project.revision != retained.project_revision {
         return Err(Failure(SourceFailure::RetainedObjectMismatch));
     }
     let fixed = Fixed {
@@ -305,6 +311,19 @@ impl<'a> Observer<'a> {
             RetainProgress::Recording => {
                 claim.waiting_for_git("recording retained main", operation)
             }
+            RetainProgress::Refused(refusal) => {
+                claim.git_refused(operation, refusal.code, refusal.operation_state, None)
+            }
+            // The scope's busy budget is spent: no Git request until the park ends.
+            RetainProgress::Parked(park) => {
+                claim.waiting_for_git("repo.retain_ref", operation);
+                claim.git_refused(
+                    operation,
+                    park.refusal.code,
+                    park.refusal.operation_state,
+                    Some(park.until_ms),
+                );
+            }
             RetainProgress::Retrying(reason) => {
                 if let Some(capture) = &state.store.scheduling_diagnostics {
                     let assembly = claim.observation();
@@ -312,6 +331,7 @@ impl<'a> Observer<'a> {
                         assembly.poll_operation_id,
                         Some(claim.task_id()),
                         reason.code(),
+                        None,
                         (state.clock)().timestamp_millis(),
                         Some(Box::new(assembly)),
                     );

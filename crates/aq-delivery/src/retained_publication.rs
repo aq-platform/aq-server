@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 pub(crate) mod resume;
+pub mod stale;
 type Result<T> = std::result::Result<T, DeliveryError>;
 pub const MERGE_IN_FLIGHT: &str = "merge_in_flight";
 pub const MISSING_RESULT: &str = "exact retained result not found";
@@ -40,9 +41,21 @@ pub struct Identity {
     pub head: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<RetainedCheckpoint>,
+    /// Git submodules M9b: aq-git's trusted pin-update candidate whose head
+    /// is the result's head. It was created from the retained transport
+    /// source (which keeps the old pin) and is published as is; ordinary
+    /// task-ref publication would carry the old pin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_candidate: Option<Uuid>,
 }
 impl Identity {
     pub(crate) fn candidate(&self) -> Option<CheckpointCandidate<'_>> {
+        if let Some(id) = self.pin_candidate {
+            return Some(CheckpointCandidate {
+                id,
+                head: &self.head,
+            });
+        }
         self.checkpoint.as_ref().map(|_| CheckpointCandidate {
             id: Uuid::new_v5(&self.report_id, b"aq.retained-publication.checkpoint.v1"),
             head: &self.head,
@@ -54,6 +67,11 @@ impl Identity {
         delivery: &Delivery,
         target: &DeliveryTarget,
     ) -> std::result::Result<(), Step> {
+        // A pin candidate is ready in aq-git already; `publish` re-proves its
+        // child receipt and the old pin before any dispatch.
+        if self.pin_candidate.is_some() {
+            return Ok(());
+        }
         if let Some((checkpoint, candidate)) = self.checkpoint.as_ref().zip(self.candidate()) {
             delivery
                 .prepare_checkpoint(target, candidate, checkpoint.retention_handle)
@@ -106,7 +124,7 @@ impl Identity {
 }
 /// The admitted repository, report digest and centrally retained commit must all agree.
 pub async fn identity(
-    db: impl sqlx::PgExecutor<'_>,
+    db: &mut PgConnection,
     project: Uuid,
     report: Uuid,
     revision: &str,
@@ -129,7 +147,7 @@ pub async fn identity(
     .bind(revision)
     .bind(repository)
     .bind(project)
-    .fetch_optional(db)
+    .fetch_optional(&mut *db)
     .await?
     .ok_or(DeliveryError::InvalidInput(MISSING_RESULT))?;
     let checkpoint = row
@@ -138,6 +156,8 @@ pub async fn identity(
             receipt_id,
             retention_handle: row.get("artifact_id"),
         });
+    let head: String = row.get("head");
+    let pin_candidate = pin_candidate(db, report, &head).await?;
     Ok(Identity {
         project_id: project,
         repository_id: repository,
@@ -147,9 +167,28 @@ pub async fn identity(
         attempt_id: row.get("attempt_id"),
         report_id: report,
         revision: revision.into(),
-        head: row.get("head"),
+        head,
         checkpoint,
+        pin_candidate,
     })
+}
+
+/// Git submodules M9b: the pin candidate recorded as `report`'s head, if any.
+async fn pin_candidate(db: &mut PgConnection, report: Uuid, head: &str) -> Result<Option<Uuid>> {
+    let exists: bool =
+        sqlx::query_scalar("SELECT to_regclass('submodule_pin_candidates') IS NOT NULL")
+            .fetch_one(&mut *db)
+            .await?;
+    if !exists {
+        return Ok(None);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT candidate_id FROM submodule_pin_candidates WHERE report_id=$1 AND candidate_head=$2",
+    )
+    .bind(report)
+    .bind(head)
+    .fetch_optional(db)
+    .await?)
 }
 /// Retains the pre-dispatch marker alongside a specific cause without changing
 /// the playbook catalog's closed set of refusal reasons.
@@ -303,7 +342,8 @@ pub const QUEUED_ATTEMPT_RELEASED: &str = "attempt_released";
 /// any, and why it can no longer be carried. Only an announcement of a pending
 /// result carries such a request: one whose attempt holds the task and that has
 /// no delivery decision (`aq_playbook_domain::delivery_store`). An outside merge
-/// supersedes the request instead ([`superseded_first`]).
+/// supersedes the request instead ([`superseded_first`]), and a request the
+/// published exact commit made stale is resolved ([`stale`]).
 pub async fn queued_first(
     db: &mut PgConnection,
     report: Uuid,
@@ -324,7 +364,8 @@ pub async fn queued_first(
          FROM retained_publication_redispatch_requests q
          WHERE q.report_id=$1 AND q.publication_operation_id IS NULL
            AND NOT EXISTS(SELECT 1 FROM retained_publication_dispatches d WHERE d.report_id=q.report_id)
-           AND NOT EXISTS(SELECT 1 FROM delivery_external_merges x WHERE x.report_id=q.report_id)",
+           AND NOT EXISTS(SELECT 1 FROM delivery_external_merges x WHERE x.report_id=q.report_id)
+           AND NOT EXISTS(SELECT 1 FROM retained_publication_stale_markers s WHERE s.marker_id=q.operation_id)",
     )
     .bind(report)
     .fetch_optional(db)
@@ -361,20 +402,44 @@ pub async fn in_flight(
     Ok(in_flight_operation(db, report, superseded).await?.is_some())
 }
 
-/// The operation holding publication authority, used to identify the recovery blocker.
-/// A dispatch can consume the queued first request before its Git answer is known.
-/// Keep that dispatch visible when evaluating retirement against an external merge.
-pub async fn in_flight_operation(
-    db: &mut PgConnection,
-    report: Uuid,
-    superseded: Option<Uuid>,
-) -> sqlx::Result<Option<Uuid>> {
-    sqlx::query_scalar(
-        "SELECT operation_id FROM (
-         SELECT o.operation_id FROM playbook_host_operations o
+/// Every marker that can hold the publication fence of result `$1` (`$2`: an
+/// unissued first retry an exact external merge superseded). Each is the ID of a
+/// running delivery operation of the result, of a publication request no dispatch
+/// consumed yet, or of a dispatch kept visible against an external merge.
+///
+/// Filter before checking merge evidence. Otherwise PostgreSQL estimates
+/// the cost of that check across the entire history and can trigger JIT
+/// compilation while holding the attempt lock, even with no running rows.
+const ACTIVE_MARKERS: &str = "WITH running AS MATERIALIZED (
+           SELECT o.operation_id,o.command_name,o.subject_id,o.request FROM playbook_host_operations o
            WHERE o.request#>>'{result_ready,result_id}'=$1::text AND o.status='running'
            AND (o.command_name IN ('branch.publish','branch.renumber_migrations')
                 OR o.command_name LIKE 'pull_request.%')
+         )
+         SELECT o.operation_id FROM running o
+           WHERE NOT (o.command_name='pull_request.merge' AND EXISTS (
+               SELECT 1 FROM delivery_merge_evidence m
+               LEFT JOIN delivery_external_merges x USING(operation_id)
+               WHERE m.operation_id IN (o.operation_id,
+                   (SELECT operation_id FROM delivery_external_merges WHERE report_id=$1))
+                 AND m.result_id=$1 AND m.task_id::text=o.subject_id
+                 AND ((x.operation_id IS NULL AND m.operation_id=o.operation_id) OR (
+                     x.report_id=m.result_id AND m.task_id=x.task_id
+                     AND m.project_id::text=o.request#>>'{result_ready,project_id}'
+                     AND m.attempt_id=x.attempt_id AND m.attempt_id::text=o.request#>>'{result_ready,attempt_id}'
+                     AND m.target=o.request->'merge_target'
+                     AND m.pull_request::text=o.request->>'pull_request'
+                     AND m.expected_head_sha=o.request->>'expected_head_sha'
+                     AND x.receipt#>>'{merged,pull_request_head}'=
+                         COALESCE(o.request->>'pull_request_head',m.expected_head_sha)
+                 ))
+                 AND NOT EXISTS (SELECT 1 FROM delivery_admission_holds h
+                     WHERE h.project_id=m.project_id AND h.task_id=m.task_id
+                       AND NOT EXISTS (SELECT 1 FROM delivery_admission_releases r
+                           WHERE r.hold_id=h.hold_id AND r.result_id=m.result_id
+                             AND (h.mode='publish' OR (r.pull_request=m.pull_request
+                                 AND r.published_head=COALESCE(o.request->>'pull_request_head',m.expected_head_sha)))))
+           ))
          UNION ALL
          SELECT q.operation_id FROM retained_publication_redispatch_requests q WHERE q.report_id=$1 AND q.operation_id IS DISTINCT FROM $2
            AND NOT EXISTS(SELECT 1 FROM retained_publication_redispatches d
@@ -386,9 +451,27 @@ pub async fn in_flight_operation(
            JOIN retained_publication_redispatch_requests q USING(report_id)
            JOIN delivery_external_merges x USING(report_id)
            WHERE p.report_id=$1 AND q.publication_operation_id IS NULL
-             AND q.request->'identity'=x.receipt->'identity'
-         ) active ORDER BY operation_id LIMIT 1",
-    )
+             AND q.request->'identity'=x.receipt->'identity'";
+
+/// The operation holding publication authority, used to identify the recovery blocker.
+/// A dispatch can consume the queued first request before its Git answer is known.
+/// Keep that dispatch visible when evaluating retirement against an external merge.
+/// A merge can leave its host row running after the forge effect is proven.
+/// Preserve any outstanding admission approval before clearing that blocker.
+/// A marker the exact published commit makes stale ([`stale`]) is resolved
+/// first, with its audit record, and no longer holds the fence.
+pub async fn in_flight_operation(
+    db: &mut PgConnection,
+    report: Uuid,
+    superseded: Option<Uuid>,
+) -> sqlx::Result<Option<Uuid>> {
+    stale::resolve(&mut *db, report).await?;
+    sqlx::query_scalar(&format!(
+        "SELECT operation_id FROM ({ACTIVE_MARKERS}) active
+         WHERE NOT EXISTS(SELECT 1 FROM retained_publication_stale_markers s
+                          WHERE s.marker_id=active.operation_id AND s.report_id=$1)
+         ORDER BY operation_id LIMIT 1"
+    ))
     .bind(report)
     .bind(superseded)
     .fetch_optional(db)
@@ -556,7 +639,14 @@ pub async fn validate_target(
             .bind(report)
             .fetch_one(pool)
             .await?;
-    let admitted = identity(pool, project, report, &revision, target.git.repository_id).await?;
+    let admitted = identity(
+        &mut *pool.acquire().await?,
+        project,
+        report,
+        &revision,
+        target.git.repository_id,
+    )
+    .await?;
     if !admitted.matches(frozen.request, &admitted.task_id.to_string())
         || !admitted.matches_target(frozen.request, target)
     {
@@ -1331,7 +1421,7 @@ pub async fn authorize_redispatch_for(
     expected_dispatch: Option<Uuid>,
 ) -> Result<Value> {
     let recorded = self::identity(
-        pool,
+        &mut *pool.acquire().await?,
         identity.project_id,
         identity.report_id,
         &identity.revision,

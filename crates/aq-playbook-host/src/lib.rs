@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeSet, VecDeque},
     sync::{
         Arc, Condvar, Mutex, OnceLock, RwLock, Weak,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -160,6 +160,11 @@ pub enum Error {
 pub struct Limits {
     pub work_queue: usize,
     pub control_queue: usize,
+    /// Read-only requests (inspection, runs, bindings, installed artifacts,
+    /// the catalog) wait on their own queue, served ahead of `work_queue`: a
+    /// full work queue of admissions, events and drives never refuses a read
+    /// as `Overloaded` (task 04507839).
+    pub read_queue: usize,
     pub request_bytes: usize,
     pub response_bytes: usize,
     pub transitions: usize,
@@ -176,6 +181,7 @@ impl Default for Limits {
         Self {
             work_queue: 32,
             control_queue: 8,
+            read_queue: 8,
             request_bytes: 262_144,
             response_bytes: 262_144,
             transitions: 8,
@@ -195,6 +201,7 @@ impl Limits {
     fn queues_valid(&self) -> bool {
         (1..=128).contains(&self.work_queue)
             && (1..=32).contains(&self.control_queue)
+            && (1..=32).contains(&self.read_queue)
             && (1024..=1_048_576).contains(&self.request_bytes)
             && (1024..=1_048_576).contains(&self.response_bytes)
             && (1..=64).contains(&self.transitions)
@@ -371,6 +378,17 @@ impl Request {
                 | Self::Stop
         )
     }
+    /// Read-only requests: they change nothing and are served on the read
+    /// queue, so they never take the capacity that admits work.
+    fn read(&self) -> bool {
+        matches!(
+            self,
+            Self::Inspect { .. }
+                | Self::Runs { .. }
+                | Self::Binding { .. }
+                | Self::InstalledArtifact { .. }
+        )
+    }
 }
 
 enum Envelope {
@@ -399,7 +417,16 @@ pub enum CatalogCallError {
 struct Queues {
     work: VecDeque<Envelope>,
     control: VecDeque<Envelope>,
+    /// Read-only requests; see [`Limits::read_queue`].
+    read: VecDeque<Envelope>,
     closing: bool,
+}
+impl Queues {
+    fn clear(&mut self) {
+        self.work.clear();
+        self.control.clear();
+        self.read.clear();
+    }
 }
 struct Shared {
     queues: Mutex<Queues>,
@@ -411,6 +438,8 @@ struct Shared {
     plugin_artifacts: AtomicBool,
     stale_artifacts: OnceLock<BTreeSet<String>>,
     catalog_supported: AtomicBool,
+    /// How often the namespace was taken again on a new storage session.
+    reacquired: AtomicU64,
 }
 impl Shared {
     fn catalog_supported(&self) -> bool {
@@ -461,8 +490,7 @@ impl Drop for ThreadExit {
     fn drop(&mut self) {
         let mut q = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
         q.closing = true;
-        q.work.clear();
-        q.control.clear();
+        q.clear();
         self.0.wake.notify_all();
     }
 }
@@ -510,6 +538,27 @@ impl Owner {
         H: DomainHost + 'static,
         HF: FnOnce(AcquiredOwner) -> Result<H, Error> + Send + 'static,
     {
+        let mut once = Some(factory);
+        let factory = move || (once.take().ok_or(Error::Stopped)?)();
+        Self::start_reacquiring(registration, factory, host_factory).await
+    }
+    /// [`Self::start_registered`] whose owner thread calls `factory` again
+    /// when an operation fails and the storage session no longer answers
+    /// (PostgreSQL restarted and ended it): it takes the namespace on the new
+    /// session under the same owner, so the host and its fencing stay valid.
+    /// The namespace's session lock admits the new session only once the old
+    /// one has ended, so this never makes a second owner.
+    pub async fn start_reacquiring<S, F, H, HF>(
+        registration: Registration,
+        factory: F,
+        host_factory: HF,
+    ) -> Result<Self, Error>
+    where
+        S: Storage + 'static,
+        F: FnMut() -> Result<S, Error> + Send + 'static,
+        H: DomainHost + 'static,
+        HF: FnOnce(AcquiredOwner) -> Result<H, Error> + Send + 'static,
+    {
         let Registration {
             namespace,
             limits,
@@ -530,6 +579,7 @@ impl Owner {
             plugin_artifacts: AtomicBool::default(),
             stale_artifacts: OnceLock::default(),
             catalog_supported: AtomicBool::new(false),
+            reacquired: AtomicU64::new(0),
         });
         let owner = Self {
             shared: shared.clone(),
@@ -547,8 +597,9 @@ impl Owner {
             .spawn(move || {
                 let _trace = trace.as_ref().map(tracing::dispatcher::set_default);
                 let _exit = ThreadExit(shared.clone());
+                let mut factory = factory;
                 let result = factory().and_then(|store| worker::open(&shared, namespace, store));
-                let engine = match result {
+                let mut engine = match result {
                     Ok(engine) => engine,
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
@@ -567,12 +618,17 @@ impl Owner {
                     let _ = engine.release();
                     return;
                 }
-                shared.serve(&engine, &mut host);
+                shared.serve(&mut engine, &mut host, &mut factory);
                 let _ = engine.release();
             })
             .map_err(|_| Error::Thread)?;
         ready_rx.await.map_err(|_| Error::Stopped)??;
         Ok(owner)
+    }
+    /// How often the owner thread took the namespace again on a new storage
+    /// session ([`Self::start_reacquiring`]).
+    pub fn reacquired(&self) -> u64 {
+        self.shared.reacquired.load(Ordering::Acquire)
     }
     pub fn has_plugin_artifacts(&self) -> bool {
         self.shared.plugin_artifacts.load(Ordering::Acquire)
@@ -645,6 +701,8 @@ impl Owner {
             }
             let (queue, bound) = if request.control() {
                 (&mut q.control, self.shared.limits.control_queue)
+            } else if request.read() {
+                (&mut q.read, self.shared.limits.read_queue)
             } else {
                 (&mut q.work, self.shared.limits.work_queue)
             };
@@ -674,10 +732,10 @@ impl Owner {
             if q.closing {
                 return Err(Error::Stopped);
             }
-            if q.work.len() >= self.shared.limits.work_queue {
+            if q.read.len() >= self.shared.limits.read_queue {
                 return Err(Error::Overloaded);
             }
-            q.work.push_back(Envelope::ActiveArtifacts {
+            q.read.push_back(Envelope::ActiveArtifacts {
                 bindings: bindings.to_vec(),
                 reply,
             });
@@ -719,10 +777,10 @@ impl Owner {
             if queues.closing {
                 return Err(Error::Stopped.into());
             }
-            if queues.work.len() >= self.shared.limits.work_queue {
+            if queues.read.len() >= self.shared.limits.read_queue {
                 return Err(Error::Overloaded.into());
             }
-            queues.work.push_back(Envelope::Catalog { query, reply });
+            queues.read.push_back(Envelope::Catalog { query, reply });
             self.shared.wake.notify_one();
         }
         tokio::time::timeout(deadline, receiver)
@@ -1031,6 +1089,8 @@ pub const ASYNC_DELIVERY_COMMANDS: [&str; 7] = [
 ];
 /// Catalog 2.10.0's renumbering of a result's migrations after main's newest.
 pub const RENUMBER_MIGRATIONS: &str = "branch.renumber_migrations";
+/// Catalog 2.14.0's synchronous rerun of a pull request head's failed jobs.
+pub const RERUN_CHECKS: &str = "pull_request.rerun_checks";
 
 /// Catalog 2.11.0 (epic research-loops): starts a batch of tasks; long-running.
 #[cfg(feature = "research_loops")]
@@ -1408,13 +1468,19 @@ pub fn accepts_event(registry: &Registry, contract: &model::EventContract) -> bo
 /// The contract a namespace on `registry` serves under the command `name`:
 /// its catalog's, or on a delivery namespace (2.3.0, or 2.5.0 with
 /// environments) catalog 2.10.0's `branch.renumber_migrations`, which its
-/// catalog does not have. Dispatch and completion look commands up here, not
-/// in `registry` alone, or that command is never routed to the host.
+/// catalog does not have, and (with the feature `research_loops`) catalog
+/// 2.11.0's research commands ([`research_command`]). Dispatch and completion
+/// look commands up here, not in `registry` alone, or that command is never
+/// routed to the host.
 pub fn served_command<'a>(registry: &'a Registry, name: &str) -> Option<&'a CommandContract> {
     if let Some(contract) = registry.commands.get(name) {
         return Some(contract);
     }
-    if name != RENUMBER_MIGRATIONS {
+    #[cfg(feature = "research_loops")]
+    if let Some(contract) = research_command(registry, name) {
+        return Some(contract);
+    }
+    if name != RENUMBER_MIGRATIONS && name != RERUN_CHECKS {
         return None;
     }
     let delivery =
@@ -1429,12 +1495,44 @@ pub fn served_command<'a>(registry: &'a Registry, name: &str) -> Option<&'a Comm
     if !delivery {
         return None;
     }
+    if name == RERUN_CHECKS {
+        return catalog_2_14().commands.get(name);
+    }
     static DELIVERY_2_10: OnceLock<Registry> = OnceLock::new();
     let v2_10 = include_str!("../../../vendor/aq-host-catalog-2.10.0/registry.json");
     DELIVERY_2_10
         .get_or_init(|| serde_json::from_str(v2_10).expect("vendored AQ host catalog parses"))
         .commands
         .get(name)
+}
+
+/// The event contract a namespace on `registry` serves under `name`: its
+/// catalog's, or (with the feature `research_loops`) catalog 2.11.0's
+/// research events ([`research_event`]). The host seals and queues events
+/// against this, as the engine accepts them ([`accepts_event`]).
+pub fn served_event<'a>(registry: &'a Registry, name: &str) -> Option<&'a model::EventContract> {
+    if let Some(contract) = registry.events.get(name) {
+        return Some(contract);
+    }
+    #[cfg(feature = "research_loops")]
+    if let Some(contract) = research_event(registry, name) {
+        return Some(contract);
+    }
+    None
+}
+
+/// [`model::validate_event`] against the contract [`served_event`] finds.
+pub fn validate_served_event(
+    event: &EventEnvelope,
+    registry: &Registry,
+) -> Result<(), model::ModelError> {
+    #[cfg(feature = "research_loops")]
+    if !registry.events.contains_key(&event.contract.name)
+        && research_event(registry, &event.contract.name).is_some()
+    {
+        return model::validate_event(event, catalog_2_11());
+    }
+    model::validate_event(event, registry)
 }
 
 #[cfg(feature = "scoped_playbooks")]
@@ -1462,7 +1560,7 @@ pub fn accepts_command(registry: &Registry, contract: &CommandContract) -> bool 
         return accepts_command(&registry, &legacy);
     }
     let current = registry.commands.get(&contract.name);
-    if current == Some(contract) {
+    if current == Some(contract) || (delivery_host(registry) && delivery_2_13(contract)) {
         return true;
     }
     #[cfg(feature = "scoped_playbooks")]
@@ -1488,8 +1586,8 @@ pub fn accepts_command(registry: &Registry, contract: &CommandContract) -> bool 
     if contract.name == "work.route" {
         return qualified_route::accepts(registry, contract);
     }
-    if contract.name == RENUMBER_MIGRATIONS {
-        return served_command(registry, RENUMBER_MIGRATIONS) == Some(contract);
+    if contract.name == RENUMBER_MIGRATIONS || contract.name == RERUN_CHECKS {
+        return served_command(registry, &contract.name) == Some(contract);
     }
     #[cfg(feature = "research_loops")]
     if RESEARCH_COMMANDS.contains(&contract.name.as_str()) {
@@ -1530,6 +1628,60 @@ pub fn accepts_command(registry: &Registry, contract: &CommandContract) -> bool 
         };
     }
     false
+}
+
+/// Catalog 2.13.0 (blocked is an answer), the delivery source's: its
+/// `work.read`, `work.return` and `work.hold`. A delivery host's namespace
+/// takes them; the host serves each under its name. With `scoped_playbooks` the read may ask
+/// the project facts and the hold may carry its `detail`.
+pub fn catalog_2_13() -> &'static Registry {
+    static CATALOG: OnceLock<Registry> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        serde_json::from_str(include_str!(
+            "../../../vendor/aq-host-catalog-2.13.0/registry.json"
+        ))
+        .expect("vendored AQ host catalog parses")
+    })
+}
+
+/// Catalog 2.14.0 (agent-run checks): 2.13.0 with `pull_request.rerun_checks`
+/// and the `work.read` whose facts add `check_runs` and `checks_log`.
+pub fn catalog_2_14() -> &'static Registry {
+    static CATALOG: OnceLock<Registry> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        serde_json::from_str(include_str!(
+            "../../../vendor/aq-host-catalog-2.14.0/registry.json"
+        ))
+        .expect("vendored AQ host catalog parses")
+    })
+}
+
+/// A namespace that serves the delivery source: the same hosts that take the
+/// historical delivery reads below.
+fn delivery_host(registry: &Registry) -> bool {
+    let served = registry
+        .commands
+        .get("work.read")
+        .map(|c| c.version.as_str());
+    served == Some("2.3.0") || (served == Some("2.5.0") && cfg!(feature = "project_environments"))
+}
+
+fn delivery_2_13(contract: &CommandContract) -> bool {
+    let catalog = match contract.version.as_str() {
+        "2.13.0" => catalog_2_13(),
+        "2.14.0" => catalog_2_14(),
+        _ => return false,
+    };
+    #[allow(unused_mut)]
+    let mut contract = contract.clone();
+    #[cfg(feature = "scoped_playbooks")]
+    {
+        if let Some(clean) = project_facts::without_facts(&contract) {
+            contract = clean;
+        }
+        contract = project_facts::without_detail(contract);
+    }
+    catalog.commands.get(&contract.name) == Some(&contract)
 }
 
 /// The installation's milestone read extends only the delivery facts. Match

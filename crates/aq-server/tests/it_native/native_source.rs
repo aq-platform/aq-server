@@ -164,6 +164,11 @@ async fn current_auth_source_status_and_exact_chunks_are_bounded_without_grant_o
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let manifest: aq_worker_protocol::TransferManifest = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(manifest.artifact_id, p.request.operation_id);
+    let runtime = p.f.state.source_retention.as_ref().unwrap();
+    let _exporting = runtime
+        .bulk()
+        .try_acquire_many(runtime.config.bulk_concurrency as u32)
+        .unwrap();
     let response = get(&p, "/bundle?offset=2&limit=5", &p.f.credential, Some("1")).await;
     assert_eq!(response.status(), 200);
     assert_eq!(response.headers()["aq-source-offset"], "2");

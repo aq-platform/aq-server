@@ -11,10 +11,12 @@ pub mod graph_page;
 pub mod history;
 pub mod hold_observation;
 pub mod knowledge_actions;
+pub mod label_durations;
 pub mod label_progress;
 pub mod list_states;
 pub mod overview;
 pub mod projection;
+pub mod recovery;
 pub mod service_provisioning;
 pub mod subtree_activation;
 pub mod task_git_author;
@@ -141,7 +143,7 @@ pub use hierarchy::{
 mod holds;
 pub use holds::{
     Hold, attempt_hold, attempt_recovery_wait, completed_without_changes, graph_completion_wait,
-    holding_executions, launch_overdue_wait, launch_retry_wait, owner_retry_wait, recorded_hold,
+    holding_executions, launch_overdue_wait, owner_retry_wait, recorded_hold,
     show_no_change_settlement, task_hold,
 };
 pub use holds::{delivery_hold, result_waiting};

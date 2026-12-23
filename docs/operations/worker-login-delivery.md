@@ -275,12 +275,10 @@ receipt replay.
 | `X-AQ-Receiver-ID` | `hosted` or `local_diagnosis` |
 | `X-AQ-Receiver-Features` | Comma-separated job kind names the receiver supports |
 
-Hosted receivers may advertise all four owner job kinds,
-`held_slot_diagnosis_v1`, `receipt_recovery_v1` and `receipt_recovery_cached_v1`.
-A receiver that compares new terminal acknowledgments to the exact sealed
-request also advertises `receipt_recovery_ack_v1` as a capability.
-A `local_diagnosis` receiver can advertise `held_slot_diagnosis_v1` and
-`slot_release_v1`. The server ignores all other features from that receiver.
+Hosted receivers may advertise all four owner job kinds and
+`held_slot_diagnosis_v1`. A `local_diagnosis` receiver can advertise
+`held_slot_diagnosis_v1` and `slot_release_v1`. The server ignores other
+features from the local receiver.
 Each scoped job requires the matching feature. An ineligible poll returns HTTP 200 with
 `{"operation_id":null}` and the job stays queued until an eligible receiver
 polls. Owner jobs and held-slot diagnoses are assigned to the claiming
@@ -295,10 +293,9 @@ including distinct `unsupported` and `identity_mismatch` outcomes.
 The `legacy` receiver ID in readback covers requests without a receiver ID.
 Version 1 receivers with no capability headers can still run
 `sandbox_startup_v1`. A receiver with no ID can advertise `slot_release_v1`,
-or the held-slot diagnosis and receipt recovery features with version 2.
+or the held-slot diagnosis feature with version 2.
 Legacy slot release and held-slot diagnosis accept headerless receipt replays
-for claims made with no ID. Receipt recovery requires a v2 advertisement
-naming `receipt_recovery_v1` on both polls and receipts.
+for claims made with no ID.
 Legacy receivers advertise no installer or restart capability. An operator
 can bootstrap a legacy hosted node by running the hosted installer on the
 machine. The remote deployer needs a fresh hosted receiver that advertises
@@ -371,62 +368,21 @@ prior service invocation. Only then can it submit an external stop proof to
 the existing POST route with the same current registration parameter.
 The server rechecks the reservation before applying the ordinary lost-attempt
 rules. Success frees compute. The task may still be held by its retry policy.
-Workers with a sealed journal continue to use normal receipt recovery.
+Workers with a sealed journal replay their own receipts through ordinary recovery.
 
-### Recover sealed receipts for a held attempt
+### Source custody of a stopped attempt
 
-When a matched worker journal has stopped but the server lost its terminal
-receipts, a project or global supervisor with the `enqueue` scope calls
-`worker.receipt_recovery.request` with the held-slot `target`, a new
-`operation_id` and an audit `reason` (1 to 512 characters). The server resolves
-the project from the sealed launch and slot assignment, as for diagnosis. It
-then requires a current worker hold for that slot, a cancelling unreleased
-claim, or a recorded stop with released compute and a retained task claim.
-Migration 254 keeps these operations in `worker_receipt_recoveries`, apart from
-the read-only diagnosis queue. The reason stays in the server audit.
+A stopped attempt with a git grant keeps its task until its source custody is
+known. Custody is one read of the task branch in aq-git, taken on each
+settlement pass:
 
-The job goes out on the diagnostics poll only to a receiver that sends
-`X-AQ-Receiver-Version: 2` and names `receipt_recovery_v1` in
-`X-AQ-Receiver-Features`. It has the held-slot job's shape: `operation_id`,
-`kind` `receipt_recovery_v1`, `node_id`, the original `boot_id`, `slot`,
-`expected_attempt_id` and `expected_generation`. It never carries `machine_id`
-or the reason. The worker checks its sealed outbox and identity and queries the
-receipt-inventory-v2 endpoint. It replays only the missing items through the
-unchanged `profiled-v2/stopped` and `profiled/results` routes, using the
-original bytes and push headers. This operation writes no execution state.
+- The branch moved from the grant's lease: the source is retained at that head.
+- The report says nothing changed, or the agent took no turn: there is nothing
+  to keep.
+- The report says something changed and the branch is still at the lease: the
+  task is held `source_push_owed`. The hold ends by itself when a later read
+  sees the branch move.
 
-A matching inventory item can include `stopped` alongside `started`. Both carry
-`request_digest`, `ack_digest` and `ack_body_b64` over the original protocol
-wire encoding. The server validates the stored acknowledgment against the
-paired request before returning it. A refusal discloses neither acknowledgment.
-
-A stopped claim can still occupy compute when its original result is missing.
-One automatic continuation is possible after an earlier automatic recovery
-recorded the exact stop during its dispatch window and returned a conflict
-with no inventory refusal or reported replay. The server requires the verified
-diagnosis, matching cancellation and phase stop, original assignment, fresh
-available slot, a new receiver boot and `receipt_recovery_ack_v1`. It reuses the
-normal recovery job and the original assignment boot. Redelivery preserves
-the new operation ID. A further refusal ends automatic recovery. A recorded
-result, stale report or changed scope prevents this continuation. Neither the
-diagnosis nor the continuation releases compute or declares success.
-
-The acknowledgment uses the existing `{operation_id, report}` envelope with
-phase `receipt_recovery`. Its `details` are `status`, `refusal` (an inventory
-refusal code or null), `replayed`, `release`, `handoff` and
-`inventory_contract` (`receipt-inventory-v2`). `ok` is true only for
-`recovered` or `already_complete`. A success also needs a delivered handoff for
-the current central report with delivery facts, the recorded stop on that node
-and released compute. Otherwise the acknowledgment is refused. A repeated
-identical acknowledgment is accepted, and a changed one gets 409.
-
-Read `worker.receipt_recovery.show` with the operation ID. `status` is
-`queued`, `running`, `completed`, `refused` (the receiver's typed blocker is in
-`result.details`) or `unavailable` (the server-side `blocker`, for example
-`receiver_unsupported`, `slot_reassigned`, `stale_boot` or `recovery_expired`).
-Repeat the same request after a lost response. The receiver must claim the job
-within 60 seconds, and then has five minutes to report. If the hold clears
-after dispatch and the acknowledgment is lost, a receiver that also names
-`receipt_recovery_cached_v1` is handed the job again with that kind, and it
-returns its saved report without replaying again. Task completion, effects and
-source retention still settle through their ordinary owners.
+An aq-git read error changes nothing; the next pass reads again. The worker's
+ordinary recovery resends an undelivered stopped or result report after a
+restart. No person or supervisor command settles custody.

@@ -4,7 +4,7 @@ use aq_admission::{
     Digest,
     control::{ControlReply, decode_reply},
 };
-use common::native_offer::{poll, poll_offered, setup};
+use common::native_offer::{assembled, poll, poll_offered, setup};
 use http_body_util::BodyExt;
 use serde_json::Value;
 use std::sync::atomic::Ordering;
@@ -27,6 +27,9 @@ mod hibernation;
 mod history_caps;
 #[path = "native_offers/holds.rs"]
 mod holds;
+// Self-repair WS3: holds that end by themselves, and task.pause.
+#[path = "native_offers/launch_health.rs"]
+mod launch_health;
 #[path = "native_offers/launches.rs"]
 mod launches;
 #[path = "native_offers/lost.rs"]
@@ -36,8 +39,12 @@ mod placement;
 #[cfg(feature = "research_loops")]
 #[path = "native_offers/project_execution.rs"]
 mod project_execution;
+#[path = "native_offers/readoption.rs"]
+mod readoption;
 #[path = "native_offers/routed.rs"]
 mod routed;
+#[path = "native_offers/self_clearing.rs"]
+mod self_clearing;
 #[path = "native_offers/source_export_pressure.rs"]
 mod source_export_pressure;
 #[path = "native_offers/truncated_context.rs"]
@@ -775,6 +782,7 @@ async fn swarm_zero_limit_waits_without_claiming_task_then_same_ready_task_is_ad
         .unwrap();
     for _ in 0..2 {
         let (status, body) = poll(&c).await;
+        assembled(&c).await;
         assert_eq!(
             status, 200,
             "capacity is an ordinary retryable poll: {body}"
@@ -882,3 +890,6 @@ async fn performance_first_route_uses_published_offer_clock() {
     assert_eq!(route["recorded_at_ms"], published_at);
     assert_eq!(route["clock_basis"], "offer_publication");
 }
+
+#[path = "native_offers/retained_real_git.rs"]
+mod retained_real_git;

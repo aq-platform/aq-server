@@ -502,6 +502,36 @@ finished pull request as above. `result.publication.redispatch` takes no
 branch name: delivery always publishes to the task branch `aq/<task>` and opens
 a new pull request for it, so a fresh branch name is not needed.
 
+## Open a fresh PR for an already published result
+
+The owner, global supervisor, or supervisor of the named project can run
+`result.pull_request.open` when the task's recorded PR merged or closed at
+another head and the retained result is already on its forge task branch:
+
+```sh
+aq run result.pull_request.open \
+  --param project_id="$project" --param report_id="$report" \
+  --param revision="$revision" --param repository_id="$repository" \
+  --param operation_id="$operation" --json
+```
+
+This command opens against the project's default branch, records the new PR
+number on the task, and clears only the `pull_request_closed` delivery hold.
+Ordinary delivery then resumes checks, merge queue admission and settlement.
+It never pushes or changes the retained head. Project supervisors can name
+only their own project; workers have no route.
+
+The receipt reports `state: refused` with `result_head_already_on_target`
+when the exact result is already an ancestor of the current target, or
+`open_pull_request_exists` when the branch already has an open PR (including
+one against another base). A task branch at another head is refused as
+`task_branch_head_differs_from_retained_result`. Inspect or settle an
+already delivered result through the existing delivery recovery commands.
+Replay the same operation ID and request for the same receipt, including
+refusals. If interrupted while creating the PR, replay that operation to
+recover its opening; another operation is refused as
+`pull_request_opening_pending` until the original finishes.
+
 ## Record a pull request merged outside delivery
 
 Migration 0228 (task d5ea8d9f). A supervisor or operator sometimes restores
@@ -558,6 +588,16 @@ driver. An `announced` replay has a durable `event_id` for
 `aq.work.result_ready`. `held` identifies a pending review or admission hold.
 `completed` or `inactive` identifies a result that no longer needs delivery.
 
+An exact verified merge needs no further attempt or return. It also settles a
+result whose lineage used up its retry or return budget
+(`returns_exhausted`, `lineage_retry_budget_exhausted` and the other lineage
+budget holds) while its stopped attempt still holds the task. The settlement
+passes the gates of `work.complete`, releases the claim, completes the task
+and clears the budget hold. It needs no `task.retry`, delivery return or
+`attempt.abandon`. Scope, quarantine, question and pause holds still gate it.
+A merge at another head never settles the result. Delivery reconciliation
+reports the merged head and the retained head once.
+
 For an older receipt with no replay, repeat the exact
 `result.delivery.merged` command. AQ returns the first receipt and schedules at
 most one replay for the still-current result. A fresh operation ID also returns
@@ -590,6 +630,15 @@ a fresh `operation_id`, supporting `evidence` and the exact `result_id`,
 different head requires investigation. After all required approvals and
 the original run's completion, the replay uses the receipt without another
 forge write. If the evidence does not satisfy the condition, keep the hold.
+
+A queue hold recorded before publication, or one with an older merge wait
+still running, shows no pull request or head in `current_revision` after the
+merge. Its release can still name the receipt's exact `pull_request` and
+`published_head`, or omit both to take them from the exact
+`aq.external-merge.v1` receipt. Any other pull request or head is refused.
+Once every hold is released for that tuple, delivery reconciliation settles
+the result from the recorded merge through the normal gates. A merge wait for
+the same pull request and head then answers `merged`.
 
 ## An amended pull request merged while queue approval was pending
 
@@ -655,6 +704,56 @@ checks on that exact commit through GitHub branch protection or an authenticated
 host CI watcher for an AQ-managed repository. A supervisor cannot decide a
 task whose policy requires the owner's review. AQ confirms the original
 source retention and reconciles the attempt's effects before recording a decision.
+
+If later text edits overlap the delivered change, the refusal lists the
+reviewable paths. Compare each edit with the criteria on the named main.
+If the work survives, repeat the independent acceptance with a fresh operation
+ID and `reviewed_paths` mapping each listed path to the evidence. Keep the
+actual delivery range. AQ records both patch hashes and the path evidence.
+Reverts, removed files and unreadable changes cannot use this review.
+
+### Accept a finished no-change workspace verification
+
+A successful verifier with a read-share checkout can finish without a source
+change or a retained delivery head. Use `result.delivery.independent.show`.
+When `basis.no_change` is present, AQ has a complete workspace plan with no
+changed source, including Home against the task's original lineage base.
+Call `result.delivery.independent.accept` with `no_change: true`, and set
+both `delivered_base` and `delivered_head` to the shown `published_head`.
+Supply the usual exact attempt and task identities, passing CI commands,
+criterion evidence and reason. The owning project's supervisor can make this
+decision unless the task requires human owner review.
+
+AQ records `accepted_no_change`, the unchanged checkout set, the original
+result and the acceptance evidence with the guarded task completion. The
+claim is released only after Graph confirms completion. No abandonment or
+separate `task.complete` is needed. A changed Home, changed writable sibling,
+missing input, pending owner decision or failed report cannot use this mode.
+The existing delivery routes still require target acceptance for changes.
+
+### A repair pull request merged the change after the task changed
+
+This route also settles a successful result whose own pull request never
+merged, when a repair pull request carried the change with rewritten commits
+(for example a migration renumbering). `result.delivery.merged` then refuses
+with `retained_head_not_merged` and `result.delivery.correction.show` finds no
+merged pull request that carries the retained commit. Both refusals name this
+route. Use the repair pull request's range as `delivered_base` and
+`delivered_head`; AQ checks the delivered change itself, not the retained
+commit.
+
+If the task's title, body, acceptance criteria or dependencies changed since
+the attempt was pinned, `result.delivery.independent.show` returns
+`acceptance_basis` (`repinned_to_current_task_version`). It names the pinned
+and the current task revision, and `acceptance_criteria` and `task_version`
+are then the current task's. Judge the delivered work against those current
+criteria and add a `repin_reason` to the acceptance. AQ records the re-pin,
+the pinned criteria and the reason in the decision receipt. The Graph
+completion expects exactly the current version, so a later edit refuses it
+and you must read the show again. Without a `repin_reason`, acceptance is
+refused with the changed versions, and `repin_reason` is refused when the
+basis did not change. A metadata-only edit (priority, route, labels) is not a
+re-pin.
 
 The accepted decision records the attempt's disposition
 (`superseded_by_independent_delivery`) together with the task's guarded Graph

@@ -9,20 +9,34 @@ If required_checks is unset, hold the result for policy with the explanation
 An explicit empty list means the project needs no checks. A nonempty list
 names the checks that must pass.
 
-Complete a verified review. Ask Judge about a successful result without a
-change. Send incomplete work back when allowed. A change needs a successful
-result, a branch and a head. Hold a head already known to have failed checks.
+Complete a verified review. A result whose agent said it is blocked needs
+input. Ask Judge about a successful result without a change, with or without
+a head; one not judged met needs input. Resume a failed result whose agent
+took turns once; after that it needs input. A change needs a successful
+result, a branch and a head. Hold anything else for policy: it has no task
+branch head to deliver.
+
+A result needs input. When the task changed since its attempt started (its
+text, dependencies, grants, an owner or supervisor comment or an answered
+question), send it back with that new input. Otherwise hold it as needs_input
+and tell the supervisor the task needs an answer. Delivery decides again by
+itself when the task's facts change; nothing is retried on a timer.
 
 Publish before landing. Ask Renumber to update the branch when
-renumber_migrations is true. On a merge conflict, try that repair once more
-only if enabled. After a successful repair use the new head. Complete only
-after merge. Keep a pending operation pending. Hold closed, refused,
-conflicting publication and timed out results for attention.
+renumber_migrations is true. When landing reports failed checks or a conflict
+(a merge queue removal included), first refresh from the default branch: ask
+Renumber again when renumber_migrations is true and land a new head. With the
+head unchanged, rerun the failed checks once and land again; both answers go
+on. Send it back only when that landing fails too. Complete only after merge.
+Keep a pending operation pending. Hold closed, refused, conflicting
+publication and timed out results for attention.
 
 ## Judge
 
 Assess an unchanged result against the task's acceptance criteria and result
-evidence. Complete a satisfied task. Otherwise send it back for policy.
+evidence. Criterion lines read met, not met or pending. A pending line that
+names only what delivery itself does (hosted CI, merge, deploy) counts as
+met: delivery does it. Complete a satisfied task. Otherwise it needs input.
 Allow both immediate and asynchronous judgments.
 
 ## Publish
@@ -46,10 +60,11 @@ closure, timeouts and refused merges separately.
 
 ## Send back
 
-Reread after a conflict to distinguish a failed merge queue check. For
-conflicts and check failures, refresh from the default branch. Include the
-first failing check when the checks request lists failures. Give the
-agent policy feedback without a refresh. After three repair returns,
+Reread after a conflict to distinguish a failed merge queue check. Every
+return refreshes from the default branch. Include the first failing check
+when the checks request lists failures. Give the agent policy feedback or new
+input. Except for new input, return only when max_returns == 0 or returns <
+max_returns (the project's delivery.max_returns; 0 is no limit). Otherwise
 hold the result and tell the supervisor. Ignore stale results.
 
 ## Hold

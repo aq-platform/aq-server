@@ -615,6 +615,99 @@ fn label_progress_is_an_owner_only_read_of_the_owner_route() {
     assert_eq!(refused, Err(BuildError("unknown param")));
 }
 
+#[test]
+fn label_durations_is_an_owner_only_read_of_one_project_and_label() {
+    let r = Registry::new(&actions()).unwrap();
+    let c = r.get("task.label_durations").unwrap();
+    assert!(c.owner_only());
+    assert_eq!(c.kind, Kind::Read);
+    assert!(c.agent.is_none());
+    #[cfg(not(feature = "supervisor_full_access"))]
+    assert!(c.supervisor.is_none());
+    assert_eq!(c.cli(), ["task", "label-durations"]);
+    let route = c.owner.as_ref().unwrap();
+    let project = "00000000-0000-0000-0000-000000000001";
+    let req = |params: Value| CommandRequest {
+        params: params.as_object().unwrap().clone(),
+        ..Default::default()
+    };
+    let f = c
+        .forward(
+            route,
+            &req(json!({"project_id":project,"label":"group:alpha"})),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        f.uri,
+        format!("/api/human/work/label-durations?label=group%3Aalpha&project_id={project}")
+    );
+    let schema = params_schema(route, &BTreeMap::new(), c.name);
+    assert_eq!(schema["required"], json!(["project_id", "label"]));
+    let refused = c.forward(route, &req(json!({"label_prefix":"group:"})), None);
+    assert_eq!(refused, Err(BuildError("unknown param")));
+}
+
+#[test]
+fn project_durations_is_published_as_a_project_scoped_read() {
+    let registry = Registry::new(&actions()).unwrap();
+    let command = registry.get("task.project_durations").unwrap();
+    assert!(command.owner_only());
+    assert_eq!(command.grant, Some("dashboard.read"));
+    assert_eq!(command.target, TargetRule::Project("project_id"));
+    assert_eq!(command.kind, Kind::Read);
+    assert!(command.agent.is_none());
+    assert_eq!(
+        command.supervisor.is_some(),
+        cfg!(feature = "supervisor_full_access")
+    );
+    assert_eq!(command.cli(), ["task", "project-durations"]);
+    let route = command.owner.as_ref().unwrap();
+    let project_id = Uuid::from_u128(1);
+    let req = |params: Value| CommandRequest {
+        params: params.as_object().unwrap().clone(),
+        ..Default::default()
+    };
+    let forwarded = command
+        .forward(route, &req(json!({"project_id":project_id})), None)
+        .unwrap();
+    assert_eq!(
+        forwarded.uri,
+        format!("/api/human/work/project-durations?project_id={project_id}")
+    );
+    let schema = params_schema(route, &BTreeMap::new(), command.name);
+    assert_eq!(schema["required"], json!(["project_id"]));
+    assert_eq!(
+        command.forward(
+            route,
+            &req(json!({"project_id":project_id,"label":"*"})),
+            None
+        ),
+        Err(BuildError("unknown param"))
+    );
+
+    let generated = document(&registry, &BTreeMap::new());
+    let published: Value =
+        serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json")).unwrap();
+    let entry = |value: Value| {
+        value["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == command.name)
+            .unwrap()
+            .clone()
+    };
+    let mut expected = entry(published);
+    if command.supervisor.is_none() {
+        expected["principals"]
+            .as_object_mut()
+            .unwrap()
+            .remove("supervisor");
+    }
+    assert_eq!(entry(generated), expected);
+}
+
 fn action_registry() -> Registry {
     let kinds = [
         ("task.cancel", "task.cancel"),
@@ -1004,6 +1097,7 @@ fn publication_recovery_exposes_only_scoped_owner_routes_and_keeps_the_original_
         "result.publication.show",
         "result.publication.reconcile",
         "result.publication.redispatch",
+        "result.pull_request.open",
         "result.integration.check",
         "result.delivery.ancestry",
         "result.delivery.merged",
@@ -1090,14 +1184,23 @@ fn published_result_list_takes_a_task_filter() {
 
 #[cfg(feature = "supervisor_full_access")]
 #[test]
-fn published_overlap_commands_match_the_scoped_registry() {
+fn published_delivery_recovery_commands_match_the_scoped_registry() {
     let registry = Registry::new(&actions()).unwrap();
     let generated = document(&registry, &BTreeMap::new());
-    let published: Value =
-        serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json")).unwrap();
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../protocol/commands/v1/commands.json"
+    );
+    let mut published: Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let regenerate = std::env::var_os("AQ_REGENERATE_COMMANDS").is_some();
     for name in [
+        "result.pull_request.open",
+        "result.delivery.merged",
         "result.delivery.overlap.show",
         "result.delivery.overlap.accept",
+        "result.delivery.independent.show",
+        "result.delivery.independent.accept",
     ] {
         let entry = |doc: &Value| {
             doc["commands"]
@@ -1108,7 +1211,24 @@ fn published_overlap_commands_match_the_scoped_registry() {
                 .cloned()
                 .unwrap()
         };
-        assert_eq!(entry(&generated), entry(&published));
+        let expected = entry(&generated);
+        if regenerate {
+            let current = published["commands"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|command| command["name"] == name)
+                .unwrap();
+            *current = expected.clone();
+        }
+        assert_eq!(expected, entry(&published));
+    }
+    if regenerate {
+        std::fs::write(
+            path,
+            format!("{}\n", serde_json::to_string_pretty(&published).unwrap()),
+        )
+        .unwrap();
     }
 }
 
@@ -1654,6 +1774,40 @@ fn project_delete_reaches_the_owner_and_the_global_supervisor_bridge_only() {
 }
 
 #[test]
+fn project_branch_change_is_an_owner_only_mutation_of_one_project() {
+    let registry = Registry::new(&actions()).unwrap();
+    let command = registry.get("project.branch.change").unwrap();
+    assert_eq!(command.kind, Kind::Mutation);
+    assert_eq!(command.grant, Some("project.admin"));
+    assert!(command.owner_only());
+    assert!(command.agent.is_none());
+    assert!(available(command, Some(Principal::Owner), None).is_ok());
+    assert!(available(command, Some(Principal::Agent), None).is_err());
+    let route = command.owner.unwrap();
+    assert_eq!(
+        (route.method, route.path),
+        ("POST", "/api/projects/{id}/branch")
+    );
+    let schema = params_schema(&route, &BTreeMap::new(), command.name);
+    for key in ["project_id", "operation_id", "expected_revision", "branch"] {
+        assert!(
+            schema["required"].as_array().unwrap().contains(&json!(key)),
+            "{key}"
+        );
+    }
+    let project = Uuid::new_v4();
+    let params = json!({"project_id": project, "operation_id": Uuid::new_v4(),
+        "expected_revision": 3, "branch": "release/v1.4.0"});
+    let forwarded = command
+        .forward(&route, &request(params.clone()), None)
+        .unwrap();
+    assert_eq!(forwarded.uri, format!("/api/projects/{project}/branch"));
+    let mut body = params;
+    body.as_object_mut().unwrap().remove("project_id");
+    assert_eq!(forwarded.body, Some(body));
+}
+
+#[test]
 fn credential_rejection_report_is_an_owner_and_global_supervisor_mutation() {
     let registry = Registry::new(&actions()).unwrap();
     let command = registry
@@ -1931,6 +2085,90 @@ fn published_project_execution_command_matches_the_registry() {
     }
 }
 
+/// Epic research-loops: `research.loop.start {project_id, source_id,
+/// direction}` is an owner write on the project's own route, so a supervisor
+/// reaches it through the owner bridge, which admits a project supervisor
+/// for that project only. Its published entry is the registry's
+/// (`AQ_REGENERATE_COMMANDS=1` writes it).
+#[cfg(feature = "research_loops")]
+#[test]
+fn research_loop_start_is_an_owner_write_on_the_project_route() {
+    const NAME: &str = "research.loop.start";
+    let registry = Registry::new(&actions()).unwrap();
+    let spec = registry.get(NAME).unwrap();
+    assert_eq!(
+        (spec.kind, spec.grant),
+        (Kind::Mutation, Some("project.admin"))
+    );
+    assert!(spec.agent.is_none());
+    let owner = spec.owner.unwrap();
+    assert_eq!(
+        (owner.method, owner.path),
+        ("POST", "/api/projects/{project}/research/loops")
+    );
+    #[cfg(feature = "supervisor_full_access")]
+    assert_eq!(
+        spec.supervisor.unwrap().path,
+        format!("{OWNER_PREFIX}{}", owner.path)
+    );
+    let schema = params_schema(&owner, &BTreeMap::new(), NAME);
+    assert_eq!(
+        schema["required"],
+        json!(["project_id", "source_id", "direction"])
+    );
+    assert_eq!(
+        schema["properties"]["direction"]["enum"],
+        json!(["higher_is_better", "lower_is_better"])
+    );
+    let project = Uuid::from_u128(1);
+    let request = CommandRequest {
+        params:
+            json!({"project_id": project, "source_id": "research", "direction": "lower_is_better"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        ..Default::default()
+    };
+    let forwarded = spec.forward(&owner, &request, None).unwrap();
+    assert_eq!(
+        (forwarded.method, forwarded.uri),
+        ("POST", format!("/api/projects/{project}/research/loops"))
+    );
+    assert_eq!(
+        forwarded.body.unwrap(),
+        json!({"source_id": "research", "direction": "lower_is_better"})
+    );
+    let generated = document(&registry, &BTreeMap::new());
+    let command = generated["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|command| command["name"] == NAME)
+        .unwrap();
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../protocol/commands/v1/commands.json"
+    );
+    let mut published: Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let entries = published["commands"].as_array_mut().unwrap();
+    if std::env::var_os("AQ_REGENERATE_COMMANDS").is_some() {
+        entries.retain(|entry| entry["name"] != NAME);
+        let at = entries.partition_point(|entry| entry["name"].as_str().unwrap() < NAME);
+        entries.insert(at, command.clone());
+        std::fs::write(
+            path,
+            format!("{}\n", serde_json::to_string_pretty(&published).unwrap()),
+        )
+        .unwrap();
+    } else {
+        assert_eq!(
+            entries.iter().find(|entry| entry["name"] == NAME),
+            Some(command)
+        );
+    }
+}
+
 /// Increment 2 of the settings commands: every legacy `settings.<group>.*`
 /// entry names the `settings.*` command and key that replace it. That the
 /// key resolves is checked against the role store's settings catalog
@@ -2072,21 +2310,68 @@ fn workspace_withdraw_routes_identify_one_request_and_preserve_task_scope() {
 
 #[cfg(feature = "supervisor_full_access")]
 #[test]
-fn published_workspace_withdraw_matches_registry() {
+fn published_workspace_request_and_withdraw_match_registry() {
     let registry = Registry::new(&actions()).unwrap();
     let generated = document(&registry, &BTreeMap::new());
     let published: Value =
         serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json")).unwrap();
-    let entry = |doc: &Value| {
-        doc["commands"]
+    for name in ["task.workspace.request", "task.workspace.withdraw"] {
+        let entry = |doc: &Value| {
+            doc["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|command| command["name"] == name)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(entry(&generated), entry(&published), "{name}");
+    }
+}
+
+#[test]
+fn owner_test_commands_publish_schemas_and_forward_scoped_routes() {
+    let registry = Registry::new(&actions()).unwrap();
+    let test = Uuid::from_u128(42).to_string();
+    let published: Value =
+        serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json")).unwrap();
+    for (action, method) in [
+        ("add", "POST"),
+        ("list", "GET"),
+        ("show", "GET"),
+        ("remove", "DELETE"),
+    ] {
+        let name = format!("playbook.source.test.{action}");
+        let spec = registry.get(&name).unwrap();
+        assert!(spec.agent.is_none());
+        let route = spec.owner.unwrap();
+        let schema = params_schema(&route, &BTreeMap::new(), &name);
+        assert!(schema["properties"]["source_id"].is_object());
+        let entry = published["commands"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|command| command["name"] == "task.workspace.withdraw")
-            .unwrap()
-            .clone()
-    };
-    assert_eq!(entry(&generated), entry(&published));
+            .find(|entry| entry["name"] == name)
+            .unwrap();
+        assert_eq!(entry["principals"]["owner"]["params_schema"], schema);
+        let mut params = json!({"source_id":"routing"});
+        if matches!(action, "show" | "remove") {
+            params["test_id"] = json!(test);
+        }
+        if action == "add" {
+            params["name"] = json!("A requirement");
+            params["situation"] = json!("Handle the situation");
+            assert!(schema["properties"]["case"].is_object());
+        }
+        let forwarded = spec.forward(&route, &request(params), None).unwrap();
+        assert_eq!(forwarded.method, method);
+        let expected = if matches!(action, "show" | "remove") {
+            format!("/api/playbooks/sources/routing/tests/{test}")
+        } else {
+            "/api/playbooks/sources/routing/tests".into()
+        };
+        assert_eq!(forwarded.uri, expected);
+    }
 }
 
 #[test]
@@ -2389,4 +2674,91 @@ fn scoped_library_forwards_the_same_typed_requests_through_both_bridges() {
                 .is_err()
         );
     }
+}
+
+#[test]
+fn workspace_request_operation_ids_are_command_metadata() {
+    let registry = Registry::new(&actions()).unwrap();
+    let command = registry.get("task.workspace.request").unwrap();
+    let route = command.agent.as_ref().unwrap();
+    let op = Uuid::new_v4();
+    for body in [
+        json!({"target_project_id":Uuid::new_v4(),"access":"read"}),
+        json!({"service":"postgres"}),
+        json!({"workspace":[{"service":"postgres"}]}),
+    ] {
+        for outer in [None, Some(op)] {
+            for inner in [false, true] {
+                let mut params = body.as_object().unwrap().clone();
+                if inner {
+                    params.insert("operation_id".into(), json!(op));
+                }
+                let request = CommandRequest {
+                    operation_id: outer,
+                    params,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    command.forward(route, &request, None).unwrap().body,
+                    Some(body.clone())
+                );
+            }
+        }
+    }
+    let request = CommandRequest {
+        operation_id: Some(op),
+        params: json!({"service":"postgres","operation_id":Uuid::new_v4()})
+            .as_object()
+            .unwrap()
+            .clone(),
+        ..Default::default()
+    };
+    assert!(
+        command
+            .forward(route, &request, None)
+            .unwrap_err()
+            .0
+            .contains("operation_id")
+    );
+}
+
+#[cfg(feature = "supervisor_full_access")]
+#[test]
+fn binding_reapproval_publishes_owner_and_supervisor_routes_only() {
+    let registry = Registry::new(&actions()).unwrap();
+    let command = registry.get("workspace.binding.reapprove").unwrap();
+    assert!(command.agent.is_none());
+    assert_eq!(
+        command.owner.unwrap().path,
+        "/api/workspace-bindings/reapprove"
+    );
+    assert_eq!(
+        command.supervisor.unwrap().path,
+        "/v1/supervisor/owner/api/workspace-bindings/reapprove"
+    );
+    let generated = document(&registry, &BTreeMap::new());
+    let expected = generated["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == command.name)
+        .unwrap();
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../protocol/commands/v1/commands.json"
+    );
+    let mut published: Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    if std::env::var_os("AQ_REGENERATE_COMMANDS").is_some() {
+        let entries = published["commands"].as_array_mut().unwrap();
+        entries.retain(|c| c["name"] != command.name);
+        entries.push(expected.clone());
+        entries.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        std::fs::write(
+            path,
+            format!("{}\n", serde_json::to_string_pretty(&published).unwrap()),
+        )
+        .unwrap();
+    }
+    assert!(published["commands"].as_array().unwrap().contains(expected));
 }

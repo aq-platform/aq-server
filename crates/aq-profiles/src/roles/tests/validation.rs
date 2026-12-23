@@ -64,6 +64,7 @@ fn default_execution_profile_pins_the_sandbox_and_limits() {
             process_limit: 512,
             startup_context_bytes: 262_144,
             max_output_tokens: 32_000,
+            worker_absence_ms: 0,
         }
     );
 }
@@ -246,6 +247,7 @@ fn candidates_are_checked_against_their_harness() {
         assert!(harness_supports(harness, "default"), "{harness}");
     }
     assert!(!harness_supports("pi", "default"));
+    assert!(!harness_supports("fixture", "high"));
 }
 #[test]
 fn duplicate_or_malformed_candidates_report_each_field() {
@@ -256,7 +258,7 @@ fn duplicate_or_malformed_candidates_report_each_field() {
             vec![
                 format!("{p}candidate 1: lists harness `claude` twice"),
                 format!(
-                    "{p}candidate 1: unknown harness `pi`; the harnesses are claude, codex, gemini, opencode, antigravity"
+                    "{p}candidate 1: unknown harness `pi`; the harnesses are claude, codex, gemini, opencode, antigravity, fixture"
                 ),
             ],
         ),
@@ -340,7 +342,7 @@ fn execution_profile_rules() {
             |e| e.harnesses = vec!["docker".into()],
             vec![
                 format!(
-                    "{p}harnesses: unknown harness `docker`; the harnesses are claude, codex, gemini, opencode, antigravity"
+                    "{p}harnesses: unknown harness `docker`; the harnesses are claude, codex, gemini, opencode, antigravity, fixture"
                 ),
                 format!("{p}## Credentials: names no credential for harness `docker`"),
                 format!("{p}## Credentials: `claude` is not one of this profile's harnesses"),
@@ -408,7 +410,8 @@ fn byte_limits_come_from_the_caller() {
     );
     assert_has(
         &from_source,
-        "role `developer`: name: is over the limit of 3 bytes",
+        // The longest document reports only its size, so check a shorter one.
+        "role `reviewer`: name: is over the limit of 3 bytes",
     );
     assert_has(
         &from_source,
@@ -445,7 +448,7 @@ fn compile_collects_parse_and_validation_problems() {
     };
     assert!(
         parse.starts_with(
-            "role document `roles/developer.md`: line 21: unknown heading `## Rulez`;"
+            "role document `roles/developer.md`: line 26: unknown heading `## Rulez`;"
         ),
         "{found:#?}"
     );
@@ -462,10 +465,10 @@ fn opencode_execution_can_omit_credentials_for_node_local_ollama() {
     assert!(validate(documents, &defaults(), &limits()).is_ok());
 }
 #[test]
-fn harnesses_are_the_catalog_harnesses_and_gemini() {
+fn harnesses_are_the_catalog_harnesses_gemini_and_the_fixture() {
     let catalog = aq_harness_catalog::catalog();
     let mut catalogued: Vec<_> = catalog.harnesses.iter().map(|h| h.name.as_str()).collect();
-    catalogued.push("gemini");
+    catalogued.extend(["gemini", "fixture"]);
     catalogued.sort_unstable();
     let mut named = HARNESSES.to_vec();
     named.sort_unstable();

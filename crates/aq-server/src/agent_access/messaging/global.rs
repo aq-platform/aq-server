@@ -49,8 +49,15 @@ fn conflict() -> AppError {
 fn missing() -> AppError {
     AppError::NotFound("conversation or operation not found".into())
 }
-fn db(_: sqlx::Error) -> AppError {
-    unavailable()
+/// Row-lock contention (a lock timeout or deadlock) and a saturated pool are
+/// transient: the caller may retry the same operation (`overloaded`, 503 with
+/// `Retry-After`). Neither says anything about the conversation's identity.
+fn db(error: sqlx::Error) -> AppError {
+    if aq_machine_control::is_contention(&error) || crate::error::is_saturation(&error) {
+        AppError::Busy
+    } else {
+        unavailable()
+    }
 }
 fn hash(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(sha2::Sha256::digest(bytes)))
@@ -186,8 +193,10 @@ pub fn supervisor_routes(state: &AppState) -> Router<AppState> {
         .layer(middleware::from_fn_with_state(service, gate))
 }
 async fn gate(State(service): State<Arc<Service>>, request: Request, next: Next) -> Response {
+    // Every request in flight holds a permit: a refusal is load shedding, so
+    // the caller may retry rather than treat the conversation as unavailable.
     let Ok(_permit) = service.gate.try_acquire() else {
-        return unavailable().into_response();
+        return AppError::Busy.into_response();
     };
     let mut response = match tokio::time::timeout(Duration::from_secs(4), next.run(request)).await {
         Ok(r) => r,

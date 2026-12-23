@@ -612,16 +612,19 @@ class RecoveryFixture(product.Fixture):
         self.rules({route: {"mode": "partition"} for route in ["/v2/worker/poll", "/v2/worker/renew"]})
         boundary = len(self.proxy_events())
         self.poll("partition barrier", lambda: any(e.get("event") == "partition_refused_before_forward" for e in self.proxy_events()[boundary:]))
-        cancelled = self.cancel(offer)
+        self.cancel(offer)
+        # Compare the same read surface across restart. Cancellation returns the
+        # mutation receipt; inspection also includes immutable worker evidence.
+        cancelled = self.inspect(offer)
         controls = self.test_control()
         self.compose("restart", "server", name="restart-daemon")
         self.address()
         self.poll("daemon health", lambda: self.http("/healthz"))
         self.test_control(set_offset_ms=controls["offset_ms"], grant_ttl_ms=controls["grant_ttl_ms"])
         restored = self.inspect(offer)
-        assert restored == cancelled, "restart changed persisted authority/directive or extended grant"
         self.case_data["before_restart"] = cancelled
         self.case_data["after_restart"] = restored
+        assert restored == cancelled, "restart changed persisted authority/directive or extended grant"
         self.rules({})
         result = self.stopped_result(offer)
         assert result["disposition"]["disposition"] == "retained_cancelled"

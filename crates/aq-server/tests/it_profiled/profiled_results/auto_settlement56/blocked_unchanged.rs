@@ -1,27 +1,43 @@
-//! Real result, settlement and admission owners, synthetic launch export and AQ Git peer.
-use super::super::pushed_ref::{TaskRef, headers, task_ref};
+//! P54: a stopped Git-granted attempt's source custody is one read of its task
+//! branch in aq-git. Real result, settlement and admission owners; synthetic
+//! launch export and AQ Git peer.
+use super::super::pushed_ref::{TaskRef, task_ref};
 use super::*;
-use aq_delivery::git_grant::{Pushed, PushedRef};
+use aq_admission::transport::ProcessOutcome;
 use aq_server::profiled_execution::{replacement as admission, source_exports};
 
+const DONE: &str =
+    "Outcome: done; Changes: none; Copied: none; Codex exit 0; Result: nothing to change";
 const BLOCKED: &str =
     "Outcome: blocked; Changes: none; Copied: none; Codex exit 0; Result: missing input";
+const FAILED: &str =
+    "Outcome: failed; Changes: none; Copied: none; Codex exit 1; Result: tests fail";
+const CHANGED: &str =
+    "Outcome: {}; Changes: 2 files; Copied: 2 files; Codex exit 0; Result: partial work";
 
-async fn blocked(conclusion: &str) -> (Fixture, ResultReport, TaskRef) {
-    with_context(conclusion, false).await
+/// Done, blocked and failed, each with its unchanged conclusion.
+fn outcomes() -> [(ProcessOutcome, &'static str, &'static str); 3] {
+    [
+        (ProcessOutcome::Success, "done", DONE),
+        (ProcessOutcome::Failed, "blocked", BLOCKED),
+        (ProcessOutcome::Failed, "failed", FAILED),
+    ]
 }
 
+/// A stopped result held by delivery policy, reported without a pushed ref,
+/// on a grant whose lease is absent (the task branch did not exist).
 pub(super) async fn with_context(
+    outcome: ProcessOutcome,
     conclusion: &str,
-    snapshot: bool,
+    turns: Option<u32>,
 ) -> (Fixture, ResultReport, TaskRef) {
     let (mut f, start, mut report) = Box::pin(prepare_with_policy_checks(
         true,
         false,
         None,
-        snapshot,
+        false,
         Some(default_policy("not_required")),
-        !snapshot,
+        true,
     ))
     .await;
     let auth = context(&f).await;
@@ -29,26 +45,16 @@ pub(super) async fn with_context(
     stop.evidence.reason = transport::StopReason::Reconciliation;
     stopped::record(&f.state, &auth, &stop).await.unwrap();
     report.stop = stop.evidence;
-    report.outcome = transport::ProcessOutcome::Failed;
+    report.outcome = outcome;
+    report.agent_turns = turns;
     report.conclusion = Label::new(conclusion).unwrap();
     let served = task_ref(&mut f, &mut report).await;
-    let pushed = Pushed::At(PushedRef {
-        reference: served.task_ref.clone(),
-        head: f.profiled.source.base.hex.clone(),
-    });
-    // Only an unchanged checkout claims the base as its push. The negative
-    // cases with unknown or changed output have no push confirmation.
-    let request_headers = if aq_delivery::git_grant::reports_no_changes(&report) {
-        headers(&pushed)
-    } else {
-        Default::default()
-    };
-    results::record_pushed(&f.state, &auth, &report, &request_headers)
+    results::record_pushed(&f.state, &auth, &report, &Default::default())
         .await
         .unwrap();
     sqlx::query(
         "INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms)
-                 VALUES($1,$2,'held','policy',$3)",
+                 VALUES($1,$2,'held','policy',$3) ON CONFLICT DO NOTHING",
     )
     .bind(report.report_id)
     .bind(f.selection.lineage.task_id)
@@ -120,243 +126,202 @@ pub(crate) async fn link_base(f: &Fixture, report: &ResultReport, served: &TaskR
     operation
 }
 
+async fn pass(
+    f: &Fixture,
+    report: &ResultReport,
+) -> aq_server::profiled_execution::settlement::ReplacementFacts {
+    settlement::record_replacement_facts(&f.state, report.report_id)
+        .await
+        .unwrap()
+}
+
+async fn retention(f: &Fixture, report: &ResultReport) -> Value {
+    sqlx::query_scalar("SELECT state->'retention' FROM profiled_authority_hot WHERE attempt_id=$1")
+        .bind(report.binding.attempt_id)
+        .fetch_one(&f.db.pool().await)
+        .await
+        .unwrap()
+}
+
+/// Every hold of the task: reason, `ends_on`, how it was cleared, commented.
+async fn holds(f: &Fixture) -> Vec<(String, Value, Option<String>, bool)> {
+    sqlx::query_as(
+        "SELECT reason,ends_on,cleared_by,commented FROM task_holds WHERE task_id=$1 ORDER BY held_at",
+    )
+    .bind(f.selection.lineage.task_id)
+    .fetch_all(&f.db.pool().await)
+    .await
+    .unwrap()
+}
+
+/// Custody is retained in one pass, with no hold and nothing for a person to do,
+/// and only the delivery policy hold still gates the task.
+async fn retained_in_one_pass(f: &Fixture, report: &ResultReport, served: &TaskRef) -> Value {
+    // A zero-turn result is settled on receipt, so its read may come first.
+    let facts = pass(f, report).await;
+    assert!(facts.source_retained && facts.effects_quiescent);
+    assert_eq!(*served.calls.lock().unwrap(), 1);
+    let kept = retention(f, report).await;
+    assert_eq!(kept["kind"], "retained");
+    assert_eq!(
+        kept["receipt"]["id"],
+        format!("aq.git-task-ref/{}", report.report_id)
+    );
+    assert!(holds(f).await.is_empty());
+    assert_eq!(
+        admission::assess_task(&f.state, f.selection.lineage.task_id, NOW)
+            .await
+            .unwrap(),
+        admission::Assessment::Blocked("delivery_policy_held")
+    );
+    // A later pass reads nothing more and changes nothing.
+    assert!(!pass(f, report).await.changed);
+    assert_eq!(*served.calls.lock().unwrap(), 1);
+    kept
+}
+
 #[tokio::test]
-async fn blocked_fresh_checkout_can_prove_custody_without_publication_or_retry() {
-    let (f, report, served) = Box::pin(blocked(BLOCKED)).await;
-    Box::pin(check_custody(f, report, served)).await;
+async fn a_branch_moved_from_the_lease_retains_the_source() {
+    for (outcome, word, _) in outcomes() {
+        let (f, report, served) =
+            Box::pin(with_context(outcome, &CHANGED.replace("{}", word), None)).await;
+        *served.at.lock().unwrap() = Some("4".repeat(40));
+        retained_in_one_pass(&f, &report, &served).await;
+    }
 }
 
-pub(super) const COPY_BOUND: &str =
-    "Changes: none; Runner failure: Git source exceeds the sandbox copy bound";
-
-// Like seed_native_offer_clock, complete the synthetic native offer in
-// this test database before exercising the real settlement path.
-async fn seed_workspace(pool: &sqlx::PgPool, attempt: Uuid, required: bool) {
-    let mut tx = pool.begin().await.unwrap();
-    sqlx::query("ALTER TABLE profiled_launches DISABLE TRIGGER profiled_launch_guard")
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE profiled_launches SET graph_task_observation=jsonb_set(
-        graph_task_observation,'{native_offer,workspace_required}',to_jsonb($2::bool)) WHERE attempt_id=$1")
-        .bind(attempt).bind(required).execute(&mut *tx).await.unwrap();
-    sqlx::query("ALTER TABLE profiled_launches ENABLE TRIGGER profiled_launch_guard")
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    tx.commit().await.unwrap();
+#[tokio::test]
+async fn a_result_that_changed_nothing_needs_no_source() {
+    for (outcome, _, conclusion) in outcomes() {
+        let (f, report, served) = Box::pin(with_context(outcome, conclusion, None)).await;
+        retained_in_one_pass(&f, &report, &served).await;
+    }
 }
 
-pub(super) async fn hosted(f: &Fixture, report: &ResultReport) {
+#[tokio::test]
+async fn a_result_with_no_agent_turn_needs_no_source() {
+    for (outcome, word, _) in outcomes() {
+        let (f, report, served) =
+            Box::pin(with_context(outcome, &CHANGED.replace("{}", word), Some(0))).await;
+        retained_in_one_pass(&f, &report, &served).await;
+    }
+}
+
+/// Whether the attempt's git grant still accepts a push.
+async fn grant_live(f: &Fixture, report: &ResultReport) -> bool {
     let pool = f.db.pool().await;
     let attempt = report.binding.attempt_id;
-    let scope = json!({"read_only_git":true,"sources":[],"services":[],
-        "task_needs":[{"service":"postgres"}],"available_services":["postgres"]});
-    let evidence = json!({"workspace_required":true,"backend":"docker_local",
-        "services":[{"service":"postgres","status":"unavailable",
-            "reason":"required_service_unavailable","detail":"required PostgreSQL service was unavailable"}]});
-    seed_workspace(&pool, attempt, true).await;
-    sqlx::query(
-        "INSERT INTO task_workspace_offer_fences(attempt_id,scope) VALUES($1,$2)
-        ON CONFLICT (attempt_id) DO UPDATE SET scope=excluded.scope",
-    )
-    .bind(attempt)
-    .bind(scope)
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO attempt_service_provisioning(attempt_id,report,evidence,recorded_at_ms)
-        VALUES($1,'started',$2,$3) ON CONFLICT (attempt_id,report) DO UPDATE SET evidence=excluded.evidence")
-        .bind(attempt).bind(evidence).bind(NOW as i64).execute(&pool).await.unwrap();
-}
-
-#[tokio::test]
-async fn git_pack_refusal_obeys_the_same_fresh_checkout_and_custody_checks() {
-    let (f, report, served) = Box::pin(blocked(COPY_BOUND)).await;
-    hosted(&f, &report).await;
-    Box::pin(check_custody(f, report, served)).await;
-}
-
-async fn check_custody(f: Fixture, report: ResultReport, served: TaskRef) {
-    let id = report.report_id;
-    let task = f.selection.lineage.task_id;
-    let pool = f.db.pool().await;
-    let check = async || {
-        settlement::record_replacement_facts(&f.state, id)
-            .await
-            .unwrap()
-    };
-    let first = check().await;
-    assert!(!first.source_retained && first.effects_quiescent);
-    let assessment = async || admission::assess_task(&f.state, task, NOW).await.unwrap();
-    assert_eq!(
-        assessment().await,
-        admission::Assessment::Blocked("replacement_source_retention_unknown")
-    );
-    let operation = link_base(&f, &report, &served).await;
-    let before: Value =
-        sqlx::query_scalar("SELECT state FROM profiled_authority_hot WHERE attempt_id=$1")
-            .bind(report.binding.attempt_id)
+    let node: Uuid =
+        sqlx::query_scalar("SELECT node_id FROM execution_attempts WHERE attempt_id=$1")
+            .bind(attempt)
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert!(!check().await.source_retained);
-    *served.at.lock().unwrap() = Some("4".repeat(40));
-    assert!(!check().await.source_retained);
-    *served.at.lock().unwrap() = Some(f.profiled.source.base.hex.clone());
-    for assignment in ["lease=base", "lease=NULL,update_from_main=true"] {
-        sqlx::query(&format!(
-            "UPDATE delivery_git_grants SET {assignment} WHERE attempt_id=$1"
-        ))
-        .bind(report.binding.attempt_id)
-        .execute(&pool)
+    aq_delivery::git_grant::live(&pool, attempt, node)
+        .await
+        .unwrap()
+        .is_some()
+}
+
+#[tokio::test]
+async fn a_reported_change_missing_from_the_branch_holds_until_the_push_arrives() {
+    for (outcome, word, _) in outcomes() {
+        let (f, report, served) =
+            Box::pin(with_context(outcome, &CHANGED.replace("{}", word), None)).await;
+        let task_ref = served.task_ref.clone();
+        // A recorded result closes the grant, until a push is found owed.
+        assert!(!grant_live(&f, &report).await);
+        for _ in 0..2 {
+            let facts = pass(&f, &report).await;
+            assert!(!facts.source_retained && facts.effects_quiescent);
+        }
+        assert_eq!(retention(&f, &report).await["kind"], "pending");
+        // One hold, named once, whatever the number of passes.
+        let owed = (
+            "source_push_owed".to_owned(),
+            json!({"on": "ref_moved", "ref": task_ref, "from": null}),
+            None,
+            true,
+        );
+        assert_eq!(holds(&f).await, std::slice::from_ref(&owed));
+        let words = aq_machine_control::holds::ends_on_words(&owed.1);
+        assert!(words.contains("moves from absent"), "{words}");
+        // The code a retry recovers through custody (task_execution).
+        assert_eq!(
+            admission::assess_task(&f.state, f.selection.lineage.task_id, NOW)
+                .await
+                .unwrap(),
+            admission::Assessment::Blocked("replacement_source_retention_unknown")
+        );
+        // Supervisors act on it: nothing reaches the owner's needs-you list.
+        let questions: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM human_decision_requests WHERE state='pending'),
+                    (SELECT count(*) FROM question_decisions WHERE task_id=$1)",
+        )
+        .bind(f.selection.lineage.task_id)
+        .fetch_one(&f.db.pool().await)
         .await
         .unwrap();
-        assert!(!check().await.source_retained);
+        assert_eq!(questions, (0, 0));
+        // The owed push may still land after the report.
+        assert!(grant_live(&f, &report).await);
+        // The push arrives: the next pass retains the source and ends the hold.
+        *served.at.lock().unwrap() = Some("4".repeat(40));
+        let facts = pass(&f, &report).await;
+        assert!(facts.source_retained && facts.changed);
+        assert!(
+            !grant_live(&f, &report).await,
+            "custody settled, grant closed"
+        );
+        let ended = holds(&f).await;
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].2.as_deref(), Some("ended"));
+        let comments: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM task_comments WHERE task_id=$1 AND body LIKE '%source_push_owed%'",
+        )
+        .bind(f.selection.lineage.task_id)
+        .fetch_one(&f.db.pool().await)
+        .await
+        .unwrap();
+        assert_eq!(comments, 2, "the hold and its end, each named once");
     }
-    sqlx::query("UPDATE delivery_git_grants SET update_from_main=false WHERE attempt_id=$1")
-        .bind(report.binding.attempt_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    served.retention.lock().unwrap().as_mut().unwrap()["state"] = json!("released");
-    assert!(!check().await.source_retained);
-    served.retention.lock().unwrap().as_mut().unwrap()["state"] = json!("active");
+}
+
+#[tokio::test]
+async fn an_unreadable_branch_changes_nothing_and_is_read_again() {
+    let (mut f, report, served) =
+        Box::pin(with_context(ProcessOutcome::Failed, BLOCKED, None)).await;
+    let working = f.state.source_retention.clone().unwrap();
+    let mut config = working.config.clone();
+    config.git_socket = config.git_socket.with_file_name("absent.sock");
+    f.state.source_retention = Some(std::sync::Arc::new(
+        aq_server::source_retention::Runtime::new(config).unwrap(),
+    ));
+    assert!(!pass(&f, &report).await.source_retained);
+    assert_eq!(retention(&f, &report).await["kind"], "pending");
+    assert!(holds(&f).await.is_empty());
+    f.state.source_retention = Some(working);
+    retained_in_one_pass(&f, &report, &served).await;
+}
+
+#[tokio::test]
+async fn a_retry_gives_up_the_owed_push_and_reruns_from_the_last_pushed_head() {
+    let (f, report, served) = Box::pin(with_context(
+        ProcessOutcome::Failed,
+        &CHANGED.replace("{}", "blocked"),
+        None,
+    ))
+    .await;
+    assert!(!pass(&f, &report).await.source_retained);
+    assert_eq!(holds(&f).await[0].0, "source_push_owed");
+    let task = f.selection.lineage.task_id;
     settlement::recover_held_for_retry(&f.state, task)
         .await
         .unwrap();
-    assert_eq!(*served.calls.lock().unwrap(), 3);
-    let repaired = check().await;
-    assert!(repaired.source_retained && repaired.changed && repaired.effects_quiescent);
-    assert!(!check().await.changed);
-    assert_eq!(*served.calls.lock().unwrap(), 4);
-    assert_eq!(
-        assessment().await,
-        admission::Assessment::Blocked("delivery_policy_held")
-    );
-    let mut after: Value = sqlx::query_scalar(
-        "SELECT h.state FROM profiled_authority_hot h JOIN execution_attempts a USING(attempt_id)
-         JOIN profiled_result_heads r USING(attempt_id)
-         JOIN delivery_decisions d ON d.result_id=r.report_id
-         WHERE a.task_id=$1 AND a.holds_task AND r.report_id=$2 AND d.decision='held' AND d.reason='policy'
-         AND NOT EXISTS(SELECT FROM delivery_pushed_results WHERE report_id=$2)
-         AND NOT EXISTS(SELECT FROM profiled_auto_settlements WHERE report_id=$2)
-         AND NOT EXISTS(SELECT FROM task_limit_overrides WHERE task_id=$1)")
-        .bind(task).bind(id).fetch_one(&pool).await.unwrap();
-    assert_eq!(
-        after["retention"]["receipt"]["id"],
-        format!("aq.source-export/{operation}")
-    );
-    after["retention"] = before["retention"].clone();
-    assert_eq!(before, after);
-}
-
-#[tokio::test]
-async fn git_pack_refusal_requires_the_original_launch_scope_and_started_evidence() {
-    let (f, report, served) = Box::pin(blocked(COPY_BOUND)).await;
-    let pool = f.db.pool().await;
-    let attempt = report.binding.attempt_id;
-    link_base(&f, &report, &served).await;
-    *served.at.lock().unwrap() = Some(f.profiled.source.base.hex.clone());
-    let check = async || {
-        settlement::record_replacement_facts(&f.state, report.report_id)
-            .await
-            .unwrap()
-    };
-    assert!(!check().await.source_retained);
-    hosted(&f, &report).await;
-    seed_workspace(&pool, attempt, false).await;
-    assert!(!check().await.source_retained);
-    for change in [
-        "UPDATE task_workspace_offer_fences SET scope=jsonb_set(scope,'{read_only_git}','false')
-          WHERE attempt_id=$1",
-        "UPDATE attempt_service_provisioning SET evidence=jsonb_set(evidence,'{services,0,status}',
-          '\"provided\"') WHERE attempt_id=$1",
-        "DELETE FROM attempt_service_provisioning WHERE attempt_id=$1",
-    ] {
-        hosted(&f, &report).await;
-        sqlx::query(change)
-            .bind(attempt)
-            .execute(&pool)
-            .await
-            .unwrap();
-        assert!(!check().await.source_retained);
-    }
-    assert_eq!(*served.calls.lock().unwrap(), 0);
-}
-
-#[tokio::test]
-async fn other_runner_errors_and_changed_results_cannot_use_the_git_pack_proof() {
-    for message in [
-        "Changes: none; Runner failure: could not copy back",
-        "Changes: unknown; Runner failure: Git source exceeds the sandbox copy bound",
-        "Changes: none; Runner failure: Git source exceeds the sandbox copy bound; changed",
-        "Changes: src/lib.rs; Runner failure: Git source exceeds the sandbox copy bound",
-    ] {
-        let (f, report, served) = Box::pin(blocked(message)).await;
-        hosted(&f, &report).await;
-        link_base(&f, &report, &served).await;
-        *served.at.lock().unwrap() = Some(f.profiled.source.base.hex.clone());
-        let facts = settlement::record_replacement_facts(&f.state, report.report_id)
-            .await
-            .unwrap();
-        assert!(!facts.source_retained);
-        assert_eq!(*served.calls.lock().unwrap(), 0);
-    }
-}
-
-#[tokio::test]
-async fn refused_copy_is_not_unchanged_even_at_original_base() {
-    let (f, report, served) =
-        Box::pin(blocked("Changes: none (copy-back refused); Codex exit 0")).await;
-    link_base(&f, &report, &served).await;
-    *served.at.lock().unwrap() = Some(f.profiled.source.base.hex.clone());
-    let facts = settlement::record_replacement_facts(&f.state, report.report_id)
-        .await
-        .unwrap();
-    assert!(!facts.source_retained);
-    assert_eq!(*served.calls.lock().unwrap(), 0);
-}
-
-#[tokio::test]
-async fn recording_custody_preserves_the_owner_budget_gate() {
-    let (f, report, served) = Box::pin(blocked(BLOCKED)).await;
-    let task = f.selection.lineage.task_id;
-    let pool = f.db.pool().await;
-    let comment = Uuid::new_v4();
-    sqlx::query("INSERT INTO task_holds(comment_id,task_id,attempts,project_id,reason,attempt_id,comment_body,held_at)
-                 VALUES($1,$2,1,$3,'lineage_cost_budget_exhausted',$4,'held for the owner',now())")
-        .bind(comment).bind(task).bind(f.selection.lineage.project_id).bind(report.binding.attempt_id)
-        .execute(&pool).await.unwrap();
-    let budget = async || {
-        sqlx::query_scalar::<_, Value>("SELECT to_jsonb(h) FROM task_holds h WHERE h.comment_id=$1")
-            .bind(comment)
-            .fetch_one(&pool)
-            .await
-            .unwrap()
-    };
-    let original = budget().await;
-    link_base(&f, &report, &served).await;
-    *served.at.lock().unwrap() = Some(f.profiled.source.base.hex.clone());
-    let facts = settlement::record_replacement_facts(&f.state, report.report_id)
-        .await
-        .unwrap();
-    assert!(facts.source_retained);
-    assert_eq!(budget().await, original);
-    // task_owner_hold_reason returns the alphabetically first owner gate.
-    assert_eq!(
-        admission::assess_task(&f.state, task, NOW).await.unwrap(),
-        admission::Assessment::Blocked("delivery_policy_held")
-    );
-    let preserved: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM task_holds h JOIN execution_attempts a USING(attempt_id)
-            WHERE h.comment_id=$1 AND h.cleared_at IS NULL AND a.holds_task
-              AND NOT EXISTS(SELECT FROM task_limit_overrides WHERE task_id=$2))",
-    )
-    .bind(comment)
-    .bind(task)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert!(preserved);
+    let kept = retention(&f, &report).await;
+    assert_eq!(kept["kind"], "retained");
+    let ended = holds(&f).await;
+    assert_eq!(ended[0].2.as_deref(), Some("ended"));
+    assert!(!grant_live(&f, &report).await);
+    assert_eq!(*served.calls.lock().unwrap(), 2);
 }

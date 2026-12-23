@@ -40,10 +40,15 @@ pub(super) fn rank(
         "invalid routing balancing policy",
     )?;
     for row in &mut rows {
+        let provider = crate::antigravity_quota::limit_provider(
+            &row.trace.provider,
+            &row.trace.harness,
+            &row.trace.model,
+        );
         let measurement = snapshot
             .and_then(|s| {
                 s.providers.iter().find(|m| {
-                    m.provider == row.trace.provider
+                    m.provider == provider
                         && row
                             .choice
                             .as_ref()
@@ -52,7 +57,7 @@ pub(super) fn rank(
             })
             .cloned()
             .unwrap_or_else(|| ProviderMeasurement {
-                provider: row.trace.provider.clone(),
+                provider: provider.into(),
                 account_reference: row
                     .choice
                     .as_ref()
@@ -61,11 +66,8 @@ pub(super) fn rank(
                 ..Default::default()
             });
         let trace = measurement.trace(scoring, now);
-        let permits = |p: &BalancingPolicy| {
-            (p.required_harnesses.is_empty() || p.required_harnesses.contains(&row.trace.harness))
-                && (p.required_providers.is_empty()
-                    || p.required_providers.contains(&row.trace.provider))
-        };
+        let permits =
+            |p: &BalancingPolicy| p.allows_composition(&row.trace.harness, &row.trace.provider);
         let required = permits(policy) && installation.is_none_or(permits);
         if row.choice.is_some() && !required {
             row.choice = None;
@@ -83,7 +85,7 @@ pub(super) fn rank(
         }
         let busy = trace.provider_headroom == Some(0) || trace.cell_headroom == Some(0);
         let refusal = unavailable
-            .get(&row.trace.provider)
+            .get(provider)
             .copied()
             .or(busy.then_some("swarm_concurrency_limit_reached"));
         if row.choice.is_some()
