@@ -19,6 +19,9 @@
 use super::*;
 use aq_server::playbooks::domain::delivery_store;
 
+// Task 04507839: released retained results and inspection under a full work queue.
+mod released;
+
 /// Reads the task, publishes its branch, opens its pull request, waits for its
 /// checks, merges it and completes the task.
 const OPENS: &str = include_str!("../../../../fixtures/delivery_opens_the_pull_request.draft.json");

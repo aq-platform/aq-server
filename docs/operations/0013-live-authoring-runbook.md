@@ -561,8 +561,11 @@ cause in the effect row, and run inspection shows it as the rejected effect's
 announces the result again after `decision_repeat_ms`. For `stale_authority`
 or `permanent`, a supervisor is told once per command and code for the task.
 Run inspection does not wait for the namespace lock that host commands hold.
-When the owner is busy with a quantum, inspection answers 429
-`playbook_capacity_exhausted` (retryable), not 503.
+Inspection reads wait on the engine owner's own read queue, ahead of queued
+admissions, events and drives, so a full work queue never refuses them
+(task 04507839). When the owner does not answer within 2 s (one long
+operation in progress) or the read queue or read gate is full, inspection
+answers 429 `playbook_capacity_exhausted` (retryable), not 503.
 
 ## 8. Rolling records
 
