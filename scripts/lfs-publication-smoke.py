@@ -123,7 +123,7 @@ class ImageBackend(custody.ImageBackend):
                 f'installations = [{{ owner = "{OWNER}", installation_id = 1 }}]\n'
                 '[onboarding]\ngithub_api_url = "http://forge:8080"\n')
 
-    def forge(self, path="/", **body):
+    def forge(self, path="/", /, **body):
         return self.http(self.forge_control + path, body)[1]
 
     def events(self, kind):
@@ -154,12 +154,14 @@ class ImageBackend(custody.ImageBackend):
         os.environ.update(DEV_SCRATCH_REPO_URL=URL, DEV_SCRATCH_BASE_BRANCH="main", DEV_SCRATCH_CREDENTIAL_REF="none")
         self.seeded = self.dev.seed()
         self.dev.enable_settlement()
+        # It recreated central Git from the plain stack files, without the forge's authority.
+        self.compose("up", "-d", "--no-build", "--wait", "--wait-timeout", "120", "aq-git", label="forge-trust")
         self.retire(self.dev.TASK, "E0 placeholder task, not part of the publication test")
         self.git_rpc(self.dev.REPOSITORY, "repo.sync", {"refs": ["refs/heads/main"]}, mutate=True)
         self.http(self.server + "/api/repositories/adopt", {
             "operation_id": str(uuid.uuid4()), "project_id": self.dev.PROJECT, "repository_id": self.dev.REPOSITORY,
             "expected_binding_generation": 1, "github": {"owner": OWNER, "name": NAME}, "remote_url": URL,
-            "credential_profile": "fixture", "default_branch": "main"})
+            "default_branch": "main"})
         self.setting("delivery.required_checks", [CHECK])
 
     def forge_ready(self):
