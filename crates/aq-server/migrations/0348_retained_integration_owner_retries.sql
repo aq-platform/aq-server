@@ -11,4 +11,4 @@ CREATE INDEX retained_local_integration_retry_attempts_integration
 CREATE TRIGGER retained_local_integration_retry_attempts_no_change BEFORE UPDATE OR DELETE
  ON retained_local_integration_retry_attempts FOR EACH ROW
  EXECUTE FUNCTION retained_local_integration_immutable();
-UPDATE meta SET value='347' WHERE key='state_format_version';
+UPDATE meta SET value='348' WHERE key='state_format_version';
