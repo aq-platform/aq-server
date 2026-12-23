@@ -36,6 +36,13 @@ python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-
      | test(/::sibling_bundle_http_hydrates_hidden_commit_and_refuses_revoked_source$/)
      | test(/::authorized_pin_update_is_published_only_through_the_real_aq_git_candidate$/)'
 
+# M10 joined server-owner delivery: child squash, Graph completion, one pin,
+# parent settlement, and replay after restart. Zero selected tests is an error.
+python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-server \
+    --features project_environments --test it_native --run-ignored only --no-tests=fail \
+    --success-output immediate \
+    -E 'test(/^native_initial_grant::published::actual_git::pin_candidate::child_delivery_and_graph_completion_unblock_one_parent_and_settle_once$/)'
+
 # M10: C has different LFS bytes from A. Both child dependency receipts must
 # survive upstream loss and central restart, including share/object repair.
 # Keep this selection separate so a missing registration cannot pass silently.

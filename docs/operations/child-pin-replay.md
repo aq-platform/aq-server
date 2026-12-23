@@ -112,16 +112,47 @@ from settlement counts. LFS custody is seeded, so this does not replace the cold
 upstream-fetch qualification. Both names are selected separately from the
 original M9b case, with `--no-tests=fail`.
 
-M10's scope was narrowed to server-side coverage at task revision 19. Its
-remaining gap is a joined server test that drives the child's actual delivery
-and Graph settlement before the parent's pin update, then demonstrates exactly
-one child and one parent settlement. The cases above seed the child completion
-and delivery evidence; they do not close that gap. The existing source retention,
-Graph completion and pin-candidate cases passing separately also do not prove it.
+M10's scope was narrowed to server-side coverage at task revision 19.
+The joined server-owner case below covers the child/result/Graph/parent join.
 Packaged workers, Docker Desktop, container mounts and packaged cold recovery
-belong to the separate task `d13cb87f-0ceb-4dbf-ad14-2a5ca1609d57`. Hosted
-real-peer and container results must be reported separately from local fixture
-results.
+belong to `d13cb87f-0ceb-4dbf-ad14-2a5ca1609d57`. Hosted real-peer and
+container results must be reported separately from local fixture results.
+
+## Joined delivery and settlement
+
+`native_initial_grant::published::actual_git::pin_candidate::child_delivery_and_graph_completion_unblock_one_parent_and_settle_once`
+is selected independently by `check-child-source-custody.sh` with
+`--no-tests=fail` and success output retained. It uses the pinned aq-git,
+disposable PostgreSQL, native admission/start/stop/result owners and the actual
+`work.complete` settlement owner for both tasks. The Graph and forge are finite
+local peers, not live services or native worker processes.
+
+The parent first polls with an open child dependency and gets no attempt or pin
+authorization. The child then receives a native offer, stages its LFS range
+before pushing the scoped task ref, and records its successful result. A result
+alone leaves the dependency open. The local forge actually squashes T onto B,
+yielding C; the delivery verifier checks its exact task-branch and protected-base
+observation, and the merge recording owner persists the receipt. `work.complete`
+validates the Graph completion receipt and releases the child claim. Only the
+Graph peer's accepted completion mutation changes the dependency to completed.
+No child merge-evidence SQL row or completed dependency is preloaded in this case.
+
+The parent then receives its offer, reads the exact retained child C after
+upstream removal and aq-git restart, pushes its unchanged-pin edit and publishes
+the trusted A-to-C candidate. Its local forge squash and `work.complete` produce
+the second settlement. Fresh server memory and a restarted aq-git replay both
+settlements and parent publication without another Graph write or child ref
+change. A concurrent parent pin B refuses the stale update while A, B and C
+remain in central custody. Output includes:
+
+```text
+M10_JOINED_SETTLEMENT child_settlements=1 parent_settlements=1 child_republished=false graph_completion_writes=2
+M10_JOINED_PIN old_a=... concurrent_b=... delivered_c=... candidate=... stale_pin_refused=true
+```
+
+This is executable server-owner evidence; the forge protection observation is a
+fixture with no hosted check claims. Live protected delivery and packaged workers
+remain separate qualifications.
 
 ## Child-first delivery (M10 joined real-peer case)
 

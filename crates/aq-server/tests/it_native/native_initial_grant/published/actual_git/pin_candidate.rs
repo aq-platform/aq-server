@@ -40,6 +40,8 @@ fn pointer(bytes: &[u8]) -> String {
     )
 }
 
+#[path = "pin_candidate/joined.rs"]
+mod joined;
 #[path = "pin_candidate/mixed_custody.rs"]
 mod mixed_custody;
 
@@ -249,23 +251,33 @@ fn sha1(hex: &str) -> aq_worker_protocol::ObjectId {
 #[tokio::test]
 #[ignore = "qualification requires the exact protected aq-git executable"]
 async fn authorized_pin_update_is_published_only_through_the_real_aq_git_candidate() {
-    qualify_pin_update(false, 1).await;
+    qualify_pin_update(false, 1, false).await;
 }
 
 #[tokio::test]
 #[ignore = "qualification requires the protected aq-git and Git LFS executables"]
 async fn delivered_mixed_child_restores_a_and_c_offline_under_independent_custody() {
-    qualify_pin_update(true, 1).await;
+    qualify_pin_update(true, 1, false).await;
 }
 
 #[tokio::test]
 #[ignore = "qualification requires the protected aq-git and Git LFS executables"]
 async fn six_children_keep_other_pins_while_delivered_mixed_child_restores_a_and_c_offline() {
-    qualify_pin_update(true, 6).await;
+    qualify_pin_update(true, 6, false).await;
 }
 
-async fn qualify_pin_update(mixed: bool, count: usize) {
-    let child = child_remote(mixed).await;
+#[tokio::test]
+#[ignore = "qualification requires the exact protected aq-git executable"]
+async fn child_delivery_and_graph_completion_unblock_one_parent_and_settle_once() {
+    qualify_pin_update(false, 1, true).await;
+}
+
+async fn qualify_pin_update(mixed: bool, count: usize, joined: bool) {
+    let mut child = child_remote(mixed).await;
+    if joined {
+        git(child.upstream.path(), &["reset", "--hard", &child.b]).await;
+        child.latest.clone_from(&child.b);
+    }
     let Unpublished {
         mut case,
         mut process,
@@ -306,7 +318,8 @@ async fn qualify_pin_update(mixed: bool, count: usize) {
     let (child_project, child_repository) = (Uuid::new_v4(), Uuid::new_v4());
     rpc(&socket, child_repository, "repo.register", json!({
         "identity":"pin-update-child-fixture","mode":"central","remote_url":child.upstream.path(),
-        "allow_file_transport":true,"allowed_refs":["refs/heads/main"],"feature_profile":"lfs_v1"
+        "allow_file_transport":true,"allowed_refs":["refs/heads/main"],
+        "allowed_target_prefixes":["refs/heads/aq/"],"feature_profile":"lfs_v1"
     }))
     .await;
     // Seed verified central LFS bytes for both revisions, as the custody
@@ -354,9 +367,40 @@ async fn qualify_pin_update(mixed: bool, count: usize) {
     binding["repository_id"] = json!(child_repository);
     let share =
         json!([{"operation":"workspace.share.read","scope_reference":format!("project:{home}")}]);
-    binding["ceilings"]["permissions"] = share.clone();
+    if joined {
+        for permission in binding["ceilings"]["permissions"].as_array_mut().unwrap() {
+            if permission["scope_reference"] == format!("project:{home}") {
+                permission["scope_reference"] = json!(format!("project:{child_project}"));
+            }
+        }
+        binding["ceilings"]["permissions"]
+            .as_array_mut()
+            .unwrap()
+            .extend(share.as_array().unwrap().clone());
+    } else {
+        binding["ceilings"]["permissions"] = share.clone();
+    }
     sqlx::query("INSERT INTO project_execution_bindings (project_id,revision,binding,validated_at_ms,binding_observation)
         VALUES ($1,1,$2,1,'{}')").bind(child_project).bind(binding).execute(&pool).await.unwrap();
+    if joined {
+        let mut observation: Value = sqlx::query_scalar(
+            "SELECT binding_observation FROM project_execution_bindings WHERE project_id=$1",
+        )
+        .bind(home)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        observation["repository_id"] = json!(child_repository);
+        observation["repository_generation"] = json!(1);
+        sqlx::query(
+            "UPDATE project_execution_bindings SET binding_observation=$2 WHERE project_id=$1",
+        )
+        .bind(child_project)
+        .bind(observation)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
     sqlx::query("INSERT INTO profiled_main_syncs (project_id,repository_id,binding_generation,reference,
         retention_handle,head,synced_at_ms,recorded_at_ms) VALUES ($1,$2,1,'refs/heads/main',$3,$4,1,1)")
         .bind(child_project).bind(child_repository).bind(main_handle).bind(&child.latest)
@@ -379,7 +423,8 @@ async fn qualify_pin_update(mixed: bool, count: usize) {
     let child_task = Uuid::new_v4();
     case.blockers.lock().unwrap().push((child_task, "active"));
     let merge_receipt = Uuid::new_v4();
-    sqlx::query(
+    if !joined {
+        sqlx::query(
         "INSERT INTO delivery_merge_evidence(operation_id,project_id,task_id,pull_request,target,
            target_ref,expected_head_sha,merge_sha,observed_at_ms) VALUES($1,$2,$3,7,$4,'refs/heads/main',$5,$6,1)",
     )
@@ -392,6 +437,7 @@ async fn qualify_pin_update(mixed: bool, count: usize) {
     .execute(&pool)
     .await
     .unwrap();
+    }
     let pin_operation = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO submodule_pin_updates(parent_task_id,parent_project_id,parent_repository_id,
@@ -423,9 +469,15 @@ async fn qualify_pin_update(mixed: bool, count: usize) {
             ..Default::default()
         });
 
+    let graph = if joined {
+        Some(joined::Graph::install(&mut case, child_project, child_task).await)
+    } else {
+        None
+    };
+
     // M10: the open Graph dependency keeps the parent unavailable and
     // authorizes nothing, before any source is prepared.
-    let app = aq_server::build_worker_router(case.env.env.state.clone());
+    let mut app = aq_server::build_worker_router(case.env.env.state.clone());
     let poll_page = |app: axum::Router, case: &Case| {
         let request = axum::http::Request::post("/v1/worker/profiled/poll")
             .header(
@@ -467,7 +519,25 @@ async fn qualify_pin_update(mixed: bool, count: usize) {
     assert_eq!(unauthorized, None);
     // The child completes. Then the child upstream disappears and aq-git
     // restarts: only central custody can supply C and its asset.
-    case.blockers.lock().unwrap()[0].1 = "completed";
+    let merge_receipt = if let Some(graph) = &graph {
+        let delivered = joined::deliver_child(
+            case,
+            &mut child,
+            child_project,
+            child_repository,
+            &socket,
+            graph,
+        )
+        .await;
+        case = delivered.0;
+        delivered.1
+    } else {
+        case.blockers.lock().unwrap()[0].1 = "completed";
+        merge_receipt
+    };
+    if joined {
+        app = aq_server::build_worker_router(case.env.env.state.clone());
+    }
     aq_machine_control::skip_memo::forget(task);
     std::fs::remove_dir_all(child.upstream.path()).unwrap();
     stop(&mut process).await;
@@ -908,6 +978,10 @@ async fn qualify_pin_update(mixed: bool, count: usize) {
         "the transport source stays on the task ref until publication"
     );
 
+    if let Some(graph) = &graph {
+        joined::assert_child_settled(&pool, child_task, graph).await;
+    }
+
     // Interrupted creation: aq-git is down after the intent is recorded.
     // The same report resumes under its original operation once it is back.
     stop(&mut process).await;
@@ -1002,6 +1076,10 @@ async fn qualify_pin_update(mixed: bool, count: usize) {
         "{tracked}"
     );
 
+    if let Some(graph) = &graph {
+        joined::settle_parent(&state, &pool, &seed, &socket, &real_report, &head, graph).await;
+    }
+
     // M10 parent restart: a fresh server over the same database, and a
     // restarted aq-git, replay the recorded result and the publication.
     // Nothing of the child is republished and the pin is authorized once.
@@ -1057,6 +1135,52 @@ async fn qualify_pin_update(mixed: bool, count: usize) {
     assert_eq!(git(&seed, &["rev-parse", &task_ref]).await, head);
     assert_eq!(child_refs().await, refs_before, "no child republish");
     assert_eq!(counts().await.unwrap(), counts_before);
+    if let Some(graph) = &graph {
+        joined::assert_settlements(&restarted, &pool, child_task, real_report.report_id, graph)
+            .await;
+        // A stale parent pin must keep the concurrent B and delivered C.
+        git(
+            &seed,
+            &[
+                "update-index",
+                "--cacheinfo",
+                &format!("160000,{},{PATH}", child.b),
+            ],
+        )
+        .await;
+        git(&seed, &["commit", "-qm", "Concurrent parent pin B"]).await;
+        let conflicting = git(&seed, &["rev-parse", "HEAD"]).await;
+        rpc(&socket, parent_repository, "repo.sync", json!({})).await;
+        let held =
+            aq_server::test_support::pin_for_base(&restarted, attempt, task, &conflicting).await;
+        assert!(
+            held.as_ref().is_err_and(|error| error.contains(&child.b)),
+            "{held:?}"
+        );
+        for commit in [&child.a, &child.b, &child.c] {
+            git(
+                &child_pool,
+                &["cat-file", "-e", &format!("{commit}^{{commit}}")],
+            )
+            .await;
+        }
+        assert_eq!(
+            child_refs().await,
+            refs_before,
+            "stale pin preserves retained revisions"
+        );
+        assert_eq!(
+            git(&seed, &["ls-tree", "HEAD", PATH]).await,
+            format!("160000 commit {}\t{PATH}", child.b)
+        );
+        println!(
+            "M10_JOINED_PIN old_a={} concurrent_b={} delivered_c={} candidate={} stale_pin_refused=true",
+            child.a, child.b, child.c, head
+        );
+        server.abort();
+        stop(&mut process).await;
+        return;
+    }
 
     // Central automatic candidate path: the same transition, frozen with
     // the delivery intent, and its publication under one operation.
