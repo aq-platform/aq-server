@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 import uuid
 
@@ -569,6 +570,28 @@ class ImageBackendTest(unittest.TestCase):
         for digests in (None, [], ["t:candidate"], ["t@sha256:short"]):
             with self.assertRaisesRegex(hs.ScenarioError, "no digest-pinned reference"):
                 stack.pinned_template(digests)
+
+    def test_images_of_an_earlier_job_are_loaded_only_when_they_are_that_exact_build(self):
+        (self.root / "graph.json").write_text(json.dumps({"tag": "built:graph", "image_id": "sha256:one", "inputs": {
+            "revision": "a" * 40, "cargo_profile": "ci-image"}}))
+
+        def load(revision="a" * 40, loaded="sha256:one", directory=str(self.root)):
+            backend = stack.ImageBackend({"AQ_HANDOFF_IMAGES_DIR": directory} if directory else {})
+            backend.session = types.SimpleNamespace(host_images=[])
+            commands = []
+
+            def run(argv, **_):
+                commands.append(argv[1])
+                return revision if argv[0] == "git" else loaded
+            backend.run = run
+            image = backend.image("graph", "mine:graph", lambda: commands.append("built"))
+            return image, commands, backend.session.host_images
+        self.assertEqual(load(), ("sha256:one", ["rev-parse", "load", "tag", "image"], ["mine:graph", "built:graph"]))
+        self.assertEqual(load(directory=None), ("sha256:one", ["built", "image"], ["mine:graph"]))
+        with self.assertRaisesRegex(hs.ScenarioError, "other inputs"):
+            load(revision="b" * 40)
+        with self.assertRaisesRegex(hs.ScenarioError, "not the built"):
+            load(loaded="sha256:two")
 
     def test_stack_builds_the_graph_the_server_contract_names(self):
         manifest = json.loads((ROOT / stack.GRAPH_MANIFEST).read_text())

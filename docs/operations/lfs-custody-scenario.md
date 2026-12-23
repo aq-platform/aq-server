@@ -86,6 +86,12 @@ AQ_HANDOFF_EVIDENCE_DIR=/tmp/lfs-custody \
   python3 scripts/lfs-custody-smoke.py --require-all --crash-point "$boundary"
 ```
 
+In CI the `lfs-custody-images` job builds the worker, server and Graph images
+once (`python3 scripts/handoff_stack.py <group> <directory>`). Each boundary
+loads them through `AQ_HANDOFF_IMAGES_DIR` and refuses an image built from
+another revision or profile, or whose loaded ID differs from the built one.
+Without that variable the scenario builds its own images.
+
 Two disposable proxies coordinate actual boundaries. One forwards the server's
 Git HTTP Unix socket; one forwards the worker HTTP origin. The controller waits
 for a matched request or an accepted reply, reads the durable SQL state, sends
