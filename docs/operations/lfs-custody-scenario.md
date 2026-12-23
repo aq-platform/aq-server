@@ -136,10 +136,23 @@ scenario and event format without counting the above gaps as passes.
 
 ## Evidence
 
-The `lfs-custody-<boundary>` artifacts of a CI run hold its exact commands,
-image and program digests, SQL identities, boundary events and teardown
-result. The runs that qualify L9 are linked from the pull request that
-introduced this scenario. A passing local driver test is not such evidence.
+All four `unpublished-lfs-checkpoint` jobs and the `tests` aggregate passed
+on merge candidate `350fa2a688b9ffe04349fb5493cd5483e91fa029`, which became
+`main`. The same run passed the protected real-peer selectors in
+`check-child-source-custody.sh`, the default native suite, and X7's plain
+two-worker recovery. [Merge-queue run 51290670705](https://github.com/aq-platform/aq-server/actions/runs/51290670705)
+
+Each artifact's `evidence.json` records the command, runtime image and program
+digests, SQL identities, boundary events and teardown result. The SHA-256
+values below identify the artifact archives. GitHub requires sign-in to
+download them during the seven-day retention window.
+
+| Boundary | Artifact archive SHA-256 | Evidence |
+| --- | --- | --- |
+| `none` | `1587cec75e6e55883eee9a4596c279d6edc80bcf4b04a6c25d76d941c0528da5` | [Baseline](https://github.com/aq-platform/aq-server/actions/runs/51290670705/artifacts/17644944733) |
+| `pre-acceptance` | `3a5f112ce3f3957c4cbb04e384fc57dab18ada78611a4280d8006bab6fe9bea1` | [Before Git acceptance](https://github.com/aq-platform/aq-server/actions/runs/51290670705/artifacts/17645838513) |
+| `git-accepted` | `b18e57a86ed7690f2194654cad577f0037e15ee0151ef23589004ba8cab3a111` | [After Git acceptance](https://github.com/aq-platform/aq-server/actions/runs/51290670705/artifacts/17646757429) |
+| `receipt-recorded` | `c6b9850b5322a7d38512876e2c4ff4cc3b8f16856d8d2477ba1256f4fc75c29d` | [After SQL receipt](https://github.com/aq-platform/aq-server/actions/runs/51290670705/artifacts/17646872634) |
 
 ## Faults this scenario found
 
