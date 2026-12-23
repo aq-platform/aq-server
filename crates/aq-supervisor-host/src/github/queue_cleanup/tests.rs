@@ -612,7 +612,9 @@ mod recorded {
                 };
                 let mut comparison: Value = serde_json::from_str(recorded).unwrap();
                 if self.large_comparison {
-                    comparison["files"][0]["patch"] = json!("x".repeat(110_000));
+                    comparison["files"] = json!([{
+                        "filename": "large.patch", "patch": "x".repeat(110_000),
+                    }]);
                     assert!(comparison.to_string().len() > 100_000);
                 }
                 if path.ends_with("&page=2") {
