@@ -884,3 +884,6 @@ mod diagnosis_retry;
 
 #[path = "admission_holds/held_custody.rs"]
 mod held_custody;
+
+#[path = "admission_holds/same_pr.rs"]
+mod same_pr;
