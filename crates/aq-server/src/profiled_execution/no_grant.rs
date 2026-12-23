@@ -126,12 +126,31 @@ pub struct Decline {
     pub attempt_id: Uuid,
     pub stage: String,
     pub error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
+/// Retryable admission refusal, after the worker's bounded retries are exhausted.
+pub const ADMISSION_RACE_REASON: &str = "admission_race";
 pub const MAX_DECLINE_STAGE_BYTES: usize = 64;
 pub const MAX_DECLINE_ERROR_BYTES: usize = 1024;
 
+// Old workers attach the server's refusal to a preparation LaunchFailure. Match
+// complete error-chain components, never a generic 409 or a partial reason.
+fn legacy_admission_race(stage: &str, error: &str) -> bool {
+    stage == "preparation"
+        && error.split(": ").any(|part| {
+            matches!(
+                part.trim(),
+                "pinned phase execution inputs changed"
+                    | "capability snapshot changed"
+                    | "installed capability snapshot changed"
+            )
+        })
+}
+
 /// Closes a declined attempt at once through [`close_locked`], with
-/// `"<stage>: <error>"` as the closure's detail. Only the holding node may
+/// `"<stage>: <error>"` as the closure's detail, prefixed by the optional
+/// typed reason. Only the holding node may
 /// decline, and only before a grant. A second decline, or one after another
 /// no-grant closure, returns that closure unchanged.
 pub async fn decline(
@@ -144,11 +163,20 @@ pub async fn decline(
         || stage.len() > MAX_DECLINE_STAGE_BYTES
         || error.is_empty()
         || request.error.len() > MAX_DECLINE_ERROR_BYTES
+        || request.reason.as_ref().is_some_and(|reason| {
+            reason.trim().is_empty() || reason.len() > MAX_DECLINE_STAGE_BYTES
+        })
     {
         return Err(AppError::BadRequest(
-            "decline needs a stage of at most 64 bytes and an error of at most 1024 bytes".into(),
+            "decline needs a stage/reason of at most 64 bytes and an error of at most 1024 bytes".into(),
         ));
     }
+    let admission_race = request.reason.as_deref() == Some(ADMISSION_RACE_REASON)
+        || legacy_admission_race(stage, error);
+    let detail = match &request.reason {
+        Some(reason) => format!("{reason}: {stage}: {error}"),
+        None => format!("{stage}: {error}"),
+    };
     let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
     for sql in [
         "SET LOCAL lock_timeout='2s'",
@@ -180,7 +208,7 @@ pub async fn decline(
     }
     // Read by profiled_close_ungranted (migration 322) for this transaction only.
     sqlx::query("SELECT set_config('aq.worker_decline',$1,true)")
-        .bind(format!("{stage}: {error}"))
+        .bind(&detail)
         .execute(&mut *tx)
         .await
         .map_err(crate::error::db)?;
@@ -189,8 +217,10 @@ pub async fn decline(
         .ok_or(AppError::Internal)?;
     tx.commit().await.map_err(crate::error::db)?;
     if closure.changed {
-        tracing::warn!(attempt_id = %request.attempt_id, node_id = %node.id(), %stage, %error, "worker declined the launch");
-        super::launch_health::failed(state, request.attempt_id, &format!("{stage}: {error}")).await;
+        tracing::warn!(attempt_id = %request.attempt_id, node_id = %node.id(), %stage, %error, admission_race, "worker declined the launch");
+        if !admission_race {
+            super::launch_health::failed(state, request.attempt_id, &detail).await;
+        }
     }
     Ok(closure)
 }
