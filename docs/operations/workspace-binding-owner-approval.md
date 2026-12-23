@@ -21,9 +21,10 @@ A supervisor uses `question.ask` with its usual `project_id`, `task_id`,
 `c1` means the first displayed choice (`c2` the second, through `c10`). AQ
 validates the task, workspace, sharing policy, current target revision and
 read access, then stores the scope in that option. The exact scope is also
-included in the question text shown to the owner, including Discord. Changing
-or removing scope under the same operation ID is refused. Use a new operation
-ID for a new scope. The scope is visible in `question.show`/`question.list`
+included in the question text shown to the owner, including Discord. An
+escalation of an existing scoped question also renders its stored scope when
+the caller supplies other display text. Changing or removing scope under the
+same operation ID is refused. Use a new operation ID for a new scope. The scope is visible in `question.show`/`question.list`
 options; an offered scope alone is never evidence of approval.
 
 The real owner answers the normal pending decision with `question.answer`

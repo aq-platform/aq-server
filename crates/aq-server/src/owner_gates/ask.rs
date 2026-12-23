@@ -189,6 +189,18 @@ struct ScopedChoice {
     scope: aq_wait_engine::question::WorkspaceApproval,
 }
 
+/// Canonical authorization text shared by every owner presentation. It is
+/// derived from the stored choice when an existing decision is escalated.
+pub(super) fn approval_text(
+    option: &str,
+    scope: &aq_wait_engine::question::WorkspaceApproval,
+) -> crate::notifications::Result<String> {
+    Ok(format!(
+        "Choice {option} authorizes workspace.binding.reapprove: {}",
+        serde_json::to_string(scope)?
+    ))
+}
+
 /// `question.ask` for a supervisor, on the owner route
 /// `POST /api/projects/{id}/owner-questions` that the owner bridge reaches.
 #[derive(Deserialize)]
@@ -248,9 +260,9 @@ pub(crate) async fn ask(
         // The exact machine scope is visible in every owner presentation, not
         // inferred from a label or reconstructed from later prose.
         request.decision.push_str(&format!(
-            "\nChoice {} authorizes workspace.binding.reapprove: {}",
-            approval.option_id,
-            serde_json::to_string(&approval.scope).map_err(|_| Error::Invalid.into_response())?
+            "\n{}",
+            approval_text(&approval.option_id, &approval.scope)
+                .map_err(IntoResponse::into_response)?
         ));
     }
     let request = request

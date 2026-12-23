@@ -915,3 +915,80 @@ async fn binding_reapproval_question_refuses_mismatched_and_stale_scope() {
     assert_eq!(status.as_u16(), 400, "{out}");
     f.unchanged().await;
 }
+
+#[cfg(feature = "supervisor_full_access")]
+#[tokio::test]
+async fn binding_reapproval_escalation_shows_stored_scope_even_with_other_display_text() {
+    let f = ReapprovalFixture::new().await;
+    let scope = f.question()["workspace_approval"]["scope"].clone();
+    // An existing scoped decision, before any escalation has been presented.
+    // This also covers an unscoped ask racing the scoped question's insert.
+    let options = json!([
+        {"option_id":"c1","label":"Approve", "workspace_approval":scope},
+        {"option_id":"c2","label":"Deny"}
+    ]);
+    sqlx::query(
+        "UPDATE question_decisions SET options=$2,recommended_option_id='c1' WHERE decision_id=$1",
+    )
+    .bind(
+        f.params["decision_id"]
+            .as_str()
+            .unwrap()
+            .parse::<Uuid>()
+            .unwrap(),
+    )
+    .bind(options)
+    .execute(&f.fixture.c.env.env.pool)
+    .await
+    .unwrap();
+    let (status, out) = crate::common::supervisor::supervised(
+        &f.machine,
+        &f.token,
+        "supervisor.owner_escalate",
+        json!({
+            "project_id":f.params["home_project_id"],"task_id":f.params["task_id"],
+            "decision_id":f.params["decision_id"],"revision":1,
+            "decision":"May I proceed?", "choices":["Approve","Deny"],
+            "recommended_choice":"Approve"
+        }),
+    )
+    .await;
+    assert_eq!(status.as_u16(), 200, "{out}");
+    let content: String = sqlx::query_scalar(
+        "SELECT content FROM owner_decision_escalations WHERE decision_id=$1 AND revision=1",
+    )
+    .bind(
+        f.params["decision_id"]
+            .as_str()
+            .unwrap()
+            .parse::<Uuid>()
+            .unwrap(),
+    )
+    .fetch_one(&f.fixture.c.env.env.pool)
+    .await
+    .unwrap();
+    assert!(
+        content.contains("Choice c1 authorizes workspace.binding.reapprove:"),
+        "{content}"
+    );
+    for field in [
+        "home_project_id",
+        "task_id",
+        "workspace_id",
+        "target_project_id",
+        "access",
+    ] {
+        assert!(
+            content.contains(scope[field].as_str().unwrap()),
+            "{field}: {content}"
+        );
+    }
+    assert!(
+        content.contains("\"target_project_revision\":2"),
+        "{content}"
+    );
+    let (status, out) = f.choose("1", json!({"option_id":"c1"})).await;
+    assert_eq!(status, 200, "{out}");
+    let (status, out) = f.apply(f.params.clone()).await;
+    assert_eq!(status, 200, "{out}");
+}

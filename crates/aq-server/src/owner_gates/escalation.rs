@@ -63,13 +63,20 @@ async fn subject(
     .fetch_optional(pool)
     .await?;
     if let Some((project, task, open, revision, options)) = question {
+        let mut approvals = Vec::new();
+        for option in options.iter().flat_map(|options| options.iter()) {
+            if let Some(scope) = &option.workspace_approval {
+                approvals.push(super::ask::approval_text(&option.option_id, scope)?);
+            }
+        }
+        let detail = (!approvals.is_empty()).then(|| approvals.join("\n"));
         return Ok(Some(Subject {
             kind: Kind::Question,
             options,
             project,
             task,
             open: open.then_some(revision),
-            detail: None,
+            detail,
         }));
     }
     let Some(gate) =
@@ -114,7 +121,9 @@ fn prompt(request: &OwnerEscalation, subject: &Subject, link: &str) -> String {
         "Decision {} revision {}: {}\n",
         request.decision_id, request.revision, request.decision
     ));
-    if let Some(detail) = &subject.detail {
+    if let Some(detail) = &subject.detail
+        && (!matches!(subject.kind, Kind::Question) || !request.decision.ends_with(detail))
+    {
         text.push_str(&format!("{detail}\n"));
     }
     text.push_str(&format!("Recommendation: {}", request.recommended_choice));
