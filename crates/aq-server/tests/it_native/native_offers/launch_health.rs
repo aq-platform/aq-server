@@ -61,13 +61,21 @@ async fn legacy_admission_races_do_not_count_as_harness_failures() {
     }
 }
 
-/// Provisional worker contract: the existing decline adds `reason: admission_race`.
+/// Agreed aq-worker 626def77 contract: the existing decline adds `reason: admission_race`.
 #[tokio::test]
 async fn typed_admission_races_are_recorded_without_harness_failures() {
     let c = setup().await;
     for index in 0..4 {
-        let stage = if index == 3 { "s".repeat(64) } else { "preparation".into() };
-        let error = if index == 3 { "é".repeat(512) } else { "admission retry limit reached".into() };
+        let stage = if index == 3 {
+            "s".repeat(64)
+        } else {
+            "preparation".into()
+        };
+        let error = if index == 3 {
+            "é".repeat(512)
+        } else {
+            "admission retry limit reached".into()
+        };
         let (status, body) = poll_offered(&c).await;
         assert_eq!(status, 200, "{body}");
         let attempt = poll_offers(&body)[0].offered.offer.binding.attempt_id;
@@ -89,9 +97,15 @@ async fn typed_admission_races_are_recorded_without_harness_failures() {
             "SELECT detail FROM profiled_never_granted_closures WHERE attempt_id=$1 AND reason='worker_declined'",
         ).bind(attempt).fetch_one(&c.env.env.pool).await.unwrap();
         if index == 3 {
-            assert_eq!(detail, format!("admission_race: {}: {}", "s".repeat(64), "é".repeat(509)));
+            assert_eq!(
+                detail,
+                format!("admission_race: {}: {}", "s".repeat(64), "é".repeat(509))
+            );
         } else {
-            assert_eq!(detail, "admission_race: preparation: admission retry limit reached");
+            assert_eq!(
+                detail,
+                "admission_race: preparation: admission retry limit reached"
+            );
         }
         let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM node_harness_launch_health")
             .fetch_one(&c.env.env.pool)
