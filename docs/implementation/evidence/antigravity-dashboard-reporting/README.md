@@ -95,6 +95,20 @@ new migrations exist. `python3 scripts/renumber-migrations.py --root /tmp/aq-syn
 reported no renumbering needed, and `python3 scripts/migration_catalog.py`
 passed. A later main advance still requires AQ synchronization before delivery.
 
+At 21:18 UTC, a subsequent authorized fetch found `main` at
+`c3bf8b40e7321ede28a2e29236a62d00ba3bcd1b`. The recorded task branch was
+fetched through AQ, merged with that target in `/tmp/aq-sync-latest`, and
+the complete resolved tree copied back without `.git`. The merge had no
+conflicts. AQ recorded both parents as
+`d094cbc98ba96ac9d99012687dd52e5812d48dee`. The diff against the updated target
+still contains only the two regression tests and this evidence note.
+The upstream changes do not alter Antigravity collection or projection.
+After integration, the same commands again passed: collector tests (16),
+Dashboard quota tests (3), provider-quota tests (15), Antigravity selection
+tests (8), formatting, test discovery and migration ordering/catalog checks
+(no task migration). Both default-feature and all-feature Clippy rechecks
+also passed with warnings denied.
+
 AQ recorded the initial coverage/evidence tree as
 `2e1160f0777037d698f93d0fb902b1a68c594f6c`. Starting the hosted `checks`
 playbook through `POST /v1/agent/playbooks/start` returned `overloaded`,
