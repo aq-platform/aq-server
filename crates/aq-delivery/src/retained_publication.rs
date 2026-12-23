@@ -17,6 +17,7 @@ use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 pub mod re_lease;
 pub(crate) mod resume;
+pub use resume::pre_dispatch_intent;
 pub mod stale;
 type Result<T> = std::result::Result<T, DeliveryError>;
 pub const MERGE_IN_FLIGHT: &str = "merge_in_flight";

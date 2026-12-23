@@ -27,8 +27,13 @@ use uuid::Uuid;
 pub(super) const PRIOR_BOUND: usize = 25;
 
 /// A pending journal that aq-git has not dispatched: its push was never sent.
-pub(crate) fn pre_dispatch_intent(journal: &Value) -> bool {
-    journal["status"] == "pending" && journal["phase"] == "intent"
+/// A publication with Git LFS objects waits at `lfs_range_validated` for its upload.
+pub fn pre_dispatch_intent(journal: &Value) -> bool {
+    journal["status"] == "pending"
+        && matches!(
+            journal["phase"].as_str(),
+            Some("intent" | "lfs_range_validated")
+        )
 }
 
 /// The journal names exactly this operation, repository generation, branch,
@@ -354,6 +359,9 @@ mod tests {
             other["phase"] = json!(phase);
             assert!(!pre_dispatch_intent(&other), "{phase}");
         }
+        let mut uploading = journal.clone();
+        uploading["phase"] = json!("lfs_range_validated");
+        assert!(pre_dispatch_intent(&uploading));
         let mut done = journal.clone();
         done["status"] = json!("complete");
         assert!(!pre_dispatch_intent(&done));
