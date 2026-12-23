@@ -29,7 +29,7 @@ BASE_FILES = {**hs.PLAIN_BASE, asset.MARKER: "Unpublished LFS custody fixture.\n
 # content-addressed definition. The worker still advertises only features its
 # own installed-runtime probe proves; X7's ordinary configuration is unchanged.
 PROFILED_LFS = ("import json,sys; sys.path.insert(0,sys.argv[1]); import profiled; "
-                "profiled.CAPABILITIES.append({'id':'lfs_v1','version':1}); "
+                "profiled.CAPABILITIES.append({'id':'lfs_v1','version':1}); %s"
                 "print(json.dumps(getattr(profiled,sys.argv[2])()))")
 
 
@@ -113,6 +113,8 @@ def secondary_policy(text, policy):
 
 
 class ImageBackend(stack.ImageBackend):
+    profiled_patch = ""
+
     def __init__(self, crash_point="none", **kwargs):
         super().__init__(**kwargs)
         self.crash_point = crash_point
@@ -437,7 +439,7 @@ class ImageBackend(stack.ImageBackend):
                       "server independently verifies secondary length and SHA-256 on restore")
 
     def profiled(self, command):
-        raw = self.run([sys.executable, "-c", PROFILED_LFS, str(hs.ROOT / "scripts"), command],
+        raw = self.run([sys.executable, "-c", PROFILED_LFS % self.profiled_patch, str(hs.ROOT / "scripts"), command],
                        label="profiled-lfs-" + command)
         result = json.loads(raw)
         if command == "configure":

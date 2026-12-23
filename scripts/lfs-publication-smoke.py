@@ -58,12 +58,18 @@ PY
 """
 
 
+# The project follows protected main, as a live project does, instead of one frozen commit.
+FOLLOW_MAIN = ("make=profiled.profiled_config; follow=lambda c: (c['projects'][0].update(source={'kind':'named_ref',"
+               "'reference':profiled.TARGET}), c)[1]; profiled.profiled_config=lambda *a: follow(make(*a)); ")
+
+
 def openssl(*args):
     subprocess.run(["openssl", *map(str, args)], check=True, capture_output=True)
 
 
 class ImageBackend(custody.ImageBackend):
     slots = 2
+    profiled_patch = FOLLOW_MAIN
 
     def identities(self):
         return {**super().identities(), "scenario": "lfs-publication/v1",
@@ -140,7 +146,6 @@ class ImageBackend(custody.ImageBackend):
         self.wait("the disposable forge", lambda: self.forge_ready(), 60)
         self.advance({"README.md": b"Disposable brand assets.\n", asset.PUBLICATION_MARKER: b"LFS publication fixture.\n",
                       "design/.gitattributes": asset.ATTRIBUTES.encode()}, "Track brand assets")
-        self.advance({asset.PATH: asset.revision(1)}, "Brand asset revision 1")
         self.place("aq-git", TOKEN_PATH, self.token + "\n", "forge-credential")
         self.place("aq-git", "/var/lib/aq/git/credential_profiles.json", json.dumps({"fixture": {
             "kind": "https_token", "remote_url": URL, "token_path": TOKEN_PATH}}), "forge-credential-profile")
@@ -163,6 +168,11 @@ class ImageBackend(custody.ImageBackend):
             "expected_binding_generation": 1, "github": {"owner": OWNER, "name": NAME}, "remote_url": URL,
             "default_branch": "main"})
         self.setting("delivery.required_checks", [CHECK])
+
+    def configure_execution(self):
+        super().configure_execution()
+        # After the definitions are generated: workers meet the asset only through main.
+        self.advance({asset.PATH: asset.revision(1)}, "Brand asset revision 1")
 
     def forge_ready(self):
         try:
