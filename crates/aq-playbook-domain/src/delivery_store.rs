@@ -1310,16 +1310,31 @@ pub async fn held_pr_evidence(db: &mut PgConnection, result: Uuid) -> Result<Opt
         evidence.push_str(detail);
     }
     if aq_delivery::git_grant::held_report(&mut *db, task).await? == Some(result) {
-        evidence.push_str(
-            " AQ verified that this held result qualifies for repair through task.retry.",
-        );
-        if status == "conflict" {
-            evidence.push_str(" task.retry releases a replacement from the retained task branch head to integrate current main if the retained task ref and repository binding still match; it does not rerun delivery.");
-        } else {
-            evidence.push_str(" task.retry reruns delivery without starting a worker, unless an owner supplies a reason to override an exhausted lineage retry budget and authorize replacement.");
-        }
+        evidence.push(' ');
+        evidence.push_str(&retry_repair(db, task, result).await?);
     }
     Ok(Some(evidence))
+}
+
+/// What `task.retry` does for `result`, the held current result of `task` that
+/// [`aq_delivery::git_grant::held_report`] verified. The notice routes on the same source
+/// conflict predicate as the retry ([`aq_delivery::git_grant::source_conflict`]), and it
+/// claims a repair only when the retry can admit one.
+async fn retry_repair(db: &mut PgConnection, task: Uuid, result: Uuid) -> Result<String> {
+    if !aq_delivery::git_grant::source_conflict(&mut *db, task, result).await? {
+        return Ok("AQ verified that this held result qualifies for repair through task.retry. task.retry reruns delivery without starting a worker, unless an owner supplies a reason to override an exhausted lineage retry budget and authorize replacement.".into());
+    }
+    let question = aq_profiled_state::replacement_sql::pending_owner_question(db, task, None)
+        .await
+        .map_err(|_| crate::Error::Invalid)?;
+    if let Some(question) = question {
+        return Ok(format!(
+            "AQ recorded a source conflict for this held result, but task.retry cannot start its integration attempt while owner question {question} is pending ({}). Answer the question first; task.retry then admits one integration attempt.",
+            aq_profiled_state::replacement_sql::OWNER_QUESTION_PENDING
+        ));
+    }
+    // `swarm_concurrency_limit_reached` is aq-swarm-settings' admission ceiling code.
+    Ok("AQ verified that this held result qualifies for repair through task.retry. task.retry admits one integration attempt from the retained task branch head to integrate current main if the retained task ref and repository binding still match; it does not rerun delivery, and repeating it admits no second attempt. If the task's route has no admission capacity, that attempt waits as swarm_concurrency_limit_reached on task.work and task.delivery.show, and AQ starts it when capacity frees, without another task.retry.".into())
 }
 
 /// What a merge operation's recorded queue removal says about who made it.
