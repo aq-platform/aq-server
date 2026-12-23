@@ -471,7 +471,7 @@ class Web(Handler):
             if not path.is_file():
                 raise Refused(404, "Not Found")
             content = path.read_bytes()
-            forge.event("lfs_download", oid=oid, corrupt=forge.mode == "corrupt")
+            forge.event("lfs_download", oid=oid, corrupt=forge.mode == "corrupt", client=self.client_address[0])
             return self.reply(200, bytes(len(content)) if forge.mode == "corrupt" else content, "application/octet-stream")
         if forge.mode == "upload-interrupt":
             self.rfile.read(min(4096, int(self.headers.get("Content-Length") or 0)))

@@ -195,6 +195,11 @@ class ImageBackend(custody.ImageBackend):
         self.wait("the shipped playbooks", self.playbooks_ready, 120)
         # Choosing a route needs a judgment model; with routing off, tasks use the only profile.
         self.http(self.server + "/api/settings/routing", {"enabled": False})
+        # The forge answers at once and has no rate limit: look at it more often than at GitHub.
+        path = self.server + "/api/settings/delivery-limits"
+        current = self.http(path)[1]
+        self.http(path, {"limits": {**current["limits"], "github_poll_interval_ms": 5000, "main_sync_interval_ms": 10000},
+                         "expected_revision": current["revision"], "operation_id": str(uuid.uuid4())}, method="PUT")
 
     def configure_execution(self):
         super().configure_execution()
@@ -244,7 +249,8 @@ class ImageBackend(custody.ImageBackend):
     def running(self, task, worker, after=()):
         def found():
             rows = self.rows("SELECT json_build_object('attempt_id', a.attempt_id, 'node', a.node_id, 'task', a.task_id, "
-                             "'base', coalesce(g.lease,g.base), 'task_ref', g.task_ref) FROM execution_attempts a "
+                             "'slot', s.slot, 'base', coalesce(g.lease,g.base), 'task_ref', g.task_ref) FROM execution_attempts a "
+                             "JOIN execution_attempt_slots s USING(attempt_id) "
                              "JOIN delivery_git_grants g USING(attempt_id) JOIN profiled_phase_execution_grants p "
                              "USING(attempt_id) WHERE a.task_id=:'p0' ORDER BY a.attempt_id", task, label="publication-running")
             rows = [row for row in rows if row["attempt_id"] not in after and row["node"] in worker["node_ids"]]
@@ -381,6 +387,8 @@ def publication(ctx):
     clean = [e for e in b.events("lfs_download")[downloads:] if not e["corrupt"]]
     ctx.equal(len(clean), 1, "central Git downloaded the shared object once")
     ctx.equal(len(b.object_reads()), 1, "one first transfer to the worker")
+    # Fresh clients download too, from their own addresses.
+    central = lambda: len([e for e in b.events("lfs_download") if e["client"] == clean[0]["client"]])
     ctx.event("first_transfer", attempt=attempt["attempt_id"])
 
     # Build, code-only checkpoint, asset edit and its revert.
@@ -396,6 +404,12 @@ def publication(ctx):
     main = b.forge()["main"]
     b.forge("/mode", mode="upload-denied")
     b.step(attempt, conclude=conclusion("src/consumer.txt, build/brand.txt"))
+    # The next two tasks start on the warm worker meanwhile.
+    transfers = lambda: (len(b.object_reads()), central())
+    before = transfers()
+    warm = [b.task(None, title=title) for title in ("Change code only", "Change the asset")]
+    for task in warm:
+        ctx.defer("retire " + task, lambda task=task: b.retire_task(task))
     for fault, event in (("upload-denied", "lfs_upload_denied"), ("upload-interrupt", "lfs_upload_interrupted")):
         b.forge("/mode", mode=fault)
         seen = len(b.events(event))
@@ -426,26 +440,23 @@ def publication(ctx):
     ctx.check({"docs/guide.md", "src/consumer.txt"} <= set(after["files"]), "both changes are on main")
     ctx.event("protected_publication", merge=merge["merge"])
 
-    concurrent_and_returned(ctx, first)
+    concurrent_and_returned(ctx, first, warm, lambda: ctx.equal(transfers(), before, "warm attempts transfer nothing from the server or upstream"))
     ctx.measure("peak_worker_memory_bytes", b.peak_memory(first))
     ctx.measure("worker_store_bytes", b.store_bytes(first) + hs.directory_bytes(first["repositories"]))
     ctx.measure("upstream_objects", b.forge()["assets"])
 
 
-def concurrent_and_returned(ctx, first):
+def concurrent_and_returned(ctx, first, tasks, no_transfer):
     """Two warm attempts at once; then one returned without and one with an asset conflict."""
     b = ctx.backend
-    reads = len(b.object_reads())
-    downloads = len(b.events("lfs_download"))
-    code, edit = (b.task(None, title=title) for title in ("Change code only", "Change the asset"))
-    for task in (code, edit):
-        ctx.defer("retire " + task, lambda task=task: b.retire_task(task))
+    code, edit = tasks
     coder, editor = b.running(code, first), b.running(edit, first)
     for attempt in (coder, editor):
         ctx.equal(b.observed(attempt, 0)["asset"], asset.facts(asset.revision(1)), "warm attempt holds exact bytes")
-    ctx.check(coder["node"] != editor["node"], "the two attempts run at once in separate slots")
-    ctx.equal(len(b.object_reads()), reads, "warm attempts transfer nothing from the server")
-    ctx.equal(len(b.events("lfs_download")), downloads, "warm attempts transfer nothing from upstream")
+    ctx.check(coder["slot"] != editor["slot"] and b.sandbox(coder) and b.sandbox(editor),
+              "the two attempts run at once in separate slots")
+    no_transfer()
+    reads = len(b.object_reads())
     b.step(editor, revision=3, message="Asset revision 3")
     changed = b.step(coder, build=True, files={"src/second.txt": "second consumer\n"}, message="Second consumer")
     ctx.equal(changed["asset"], asset.facts(asset.revision(1)), "one attempt's edit leaves the other's asset intact")
