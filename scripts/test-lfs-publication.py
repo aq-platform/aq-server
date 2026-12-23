@@ -26,6 +26,43 @@ TOKEN = "synthetic-forge-token"
 FIRST, SECOND = asset.versions()
 
 
+class StepTests(unittest.TestCase):
+    """The in-sandbox agent, driven through its step file."""
+
+    def run_steps(self, work, steps):
+        reports, step = [], work.parent / "step.json"
+
+        def observe(phase, **fields):
+            reports.append(fields)
+            if steps:
+                step.write_text(json.dumps({"step": len(reports), **steps.pop(0)}))
+        done = asset.publication(work, lambda message: hashlib.sha1(message.encode()).hexdigest(), observe,
+                                 lambda text: text, step)
+        return done, reports
+
+    def test_steps_build_edit_revert_and_conclude_with_exact_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory) / "work"
+            (work / "design").mkdir(parents=True)
+            (work / asset.PATH).write_bytes(FIRST)
+            done, reports = self.run_steps(work, [
+                {"build": True, "files": {"src/a.txt": "a"}, "message": "code"}, {"revision": 2, "message": "edit"},
+                {"revision": 1, "message": "revert"}, {"conclude": "done"}])
+            self.assertEqual(done, "done")
+            self.assertEqual([r["asset"] for r in reports], [asset.facts(d) for d in (FIRST, FIRST, SECOND, FIRST, FIRST)])
+            self.assertEqual(len(set(reports[-1]["commits"])), 3)
+            self.assertEqual((work / asset.BUILD).read_text(), "{sha256} {size}\n".format(**asset.facts(FIRST)))
+
+    def test_a_pointer_left_in_the_workspace_cannot_build(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory) / "work"
+            (work / "design").mkdir(parents=True)
+            (work / asset.PATH).write_bytes(asset.pointer(FIRST))
+            with self.assertRaisesRegex(RuntimeError, "pointer"):
+                self.run_steps(work, [{"build": True, "message": "code"}])
+            self.assertFalse((work / asset.BUILD).exists())
+
+
 class ForgeTests(unittest.TestCase):
     git_lfs = None
 
@@ -174,6 +211,17 @@ class ForgeTests(unittest.TestCase):
         self.publish(work, "aq/task")
         self.assertEqual(self.kinds().count("branch_pushed"), 1)
 
+    def test_a_failed_check_lists_one_failed_run_and_a_rerun_changes_nothing(self):
+        sha = self.forge.tip("main")
+        runs = f"/repos/fixture/assets/actions/runs?head_sha={sha}"
+        self.assertEqual(self.call("GET", runs)[1]["workflow_runs"], [])
+        self.forge.checks[sha] = "failure"
+        found = self.call("GET", runs)[1]["workflow_runs"]
+        self.assertEqual([(r["head_sha"], r["conclusion"]) for r in found], [(sha, "failure")])
+        self.assertEqual(self.call("POST", f"/repos/fixture/assets/actions/runs/{found[0]['id']}/rerun-failed-jobs")[0], 201)
+        self.assertEqual(self.call("GET", f"/repos/fixture/assets/commits/{sha}/check-runs")[1]["check_runs"][0]["conclusion"],
+                         "failure")
+
     def test_independent_edits_merge_and_competing_asset_edits_conflict(self):
         work, head = self.branch("aq/task", (FIRST,))
         self.publish(work, "aq/task")
@@ -196,5 +244,5 @@ if __name__ == "__main__":
     arguments = parser.parse_args()
     with custody.selected_lfs(arguments) as binary:
         ForgeTests.git_lfs = Path(binary).absolute()
-        result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(ForgeTests))
+        result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__]))
     sys.exit(0 if result.wasSuccessful() and result.testsRun and not result.skipped else 1)

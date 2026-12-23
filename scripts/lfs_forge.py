@@ -207,6 +207,18 @@ class Forge:
                  "html_url": f"https://{self.host}/{self.full_name}/runs/1"}]
         return 200, {"total_count": 1, "check_runs": page(runs, query)}
 
+    def runs(self, query, _body):
+        """The required check's workflow run on one head."""
+        sha = query.get("head_sha", "")
+        found = [{"id": int(sha[:8], 16), "head_sha": sha, "status": "completed", "conclusion": self.conclusion(sha)}
+                 ] if self.conclusion(sha) else []
+        return 200, {"total_count": len(found), "workflow_runs": page(found, query)}
+
+    def rerun(self, _query, _body, number):
+        # The rerun fails again: only the driver decides a head's result.
+        self.event("checks_rerun", run=int(number))
+        return 201, {}
+
     def matching_refs(self, _query, _body, name):
         out = self.run("for-each-ref", "--format=%(refname) %(objectname)", f"refs/heads/{name}*").stdout
         return 200, [{"ref": ref, "object": {"type": "commit", "sha": sha}}
@@ -350,6 +362,8 @@ ROUTES = [
     ("DELETE", r"/git/refs/heads/(.+)", Forge.delete_ref),
     ("GET", r"/git/commits/([0-9a-f]{40})", Forge.commit),
     ("GET", r"/compare/([0-9a-f]{40})\.\.\.([0-9a-f]{40})", Forge.compare),
+    ("GET", r"/actions/runs", Forge.runs),
+    ("POST", r"/actions/runs/(\d+)/rerun-failed-jobs", Forge.rerun),
     ("GET", r"/contents", Forge.contents),
     ("GET", r"/contents/(.+)", Forge.contents),
 ]

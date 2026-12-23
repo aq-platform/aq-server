@@ -327,6 +327,7 @@ class Node:
 class ImageBackend:
     """Disposable stack plus two node services; see the module docstring."""
     kind = "images"
+    slots = 1
 
     def __init__(self, env=None, evidence_dir=None):
         self.env = dict(os.environ if env is None else env)
@@ -703,7 +704,7 @@ class ImageBackend:
         code = self.http(self.server + "/api/enrollments", {})[1]["code"]
         runtime = self.base / "runtime"
         self.run([str(runtime / "aq-worker"), "service", "enroll", "--profile", node.profile, "--server",
-                  self.worker_url, "--nodes", "1", "--name", "handoff-" + name, "--machine-key", "handoff-" + name,
+                  self.worker_url, "--nodes", str(self.slots), "--name", "handoff-" + name, "--machine-key", "handoff-" + name,
                   "--native-template", str(self.base / "node/config/native.json"),
                   "--aq-git", str(runtime / "aq-git"), "--git-executable", str(runtime / "git-runtime/bin/git")],
                  label=f"enroll-{name}", input=code + "\n", env=node.env)

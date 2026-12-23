@@ -123,7 +123,10 @@ def main():
     socket = CHANNEL.removeprefix("unix:")
     # A sibling CI case starts with this marker and a plain, asset-free base.
     # Leave X7's plain handoff protocol unchanged.
-    from lfs_custody_fixture import MARKER as LFS_MARKER, PATH as LFS_PATH, facts, history, versions
+    from lfs_custody_fixture import (MARKER as LFS_MARKER, PATH as LFS_PATH, PUBLICATION_MARKER, facts, history,
+                                     publication, versions)
+    if (work / PUBLICATION_MARKER).exists():
+        publication(work, lambda message: record(socket, message), observe, conclude)
     if (work / LFS_MARKER).exists():
         if (work / LFS_PATH).exists():
             expected = facts(versions()[0])
