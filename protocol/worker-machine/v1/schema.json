@@ -134,6 +134,79 @@
         "since_ms"
       ]
     },
+    "HeldSlotIdentity": {
+      "description": "The journal assignment behind a local hold, independent of the reporting boot.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "assignment_generation": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 1
+            },
+            "attempt_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "boot_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "status": {
+              "type": "string",
+              "const": "known"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "attempt_id",
+            "assignment_generation",
+            "boot_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "missing_evidence": {
+              "$ref": "#/$defs/HeldSlotIdentityGap"
+            },
+            "status": {
+              "type": "string",
+              "const": "unknown"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "missing_evidence"
+          ]
+        }
+      ]
+    },
+    "HeldSlotIdentityGap": {
+      "description": "Fixed missing-evidence codes from the worker held-slot identity contract.",
+      "type": "string",
+      "enum": [
+        "identity_not_observed",
+        "native_template_unavailable",
+        "slot_state_unavailable",
+        "hold_unreadable",
+        "hold_absent",
+        "slot_state_changed",
+        "current_state_missing",
+        "recovery_in_progress",
+        "current_state_unavailable",
+        "journal_attempt_missing",
+        "journal_format",
+        "journal_checksum",
+        "journal_node_mismatch",
+        "journal_inconsistent",
+        "journal_missing",
+        "journal_unreadable"
+      ]
+    },
     "HostProbe": {
       "type": "string",
       "enum": [
@@ -221,6 +294,17 @@
           "maxLength": 64,
           "minLength": 1,
           "pattern": "^[a-z0-9_]+$"
+        },
+        "identity": {
+          "description": "Absent on older workers; absence carries no assignment evidence.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HeldSlotIdentity"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "since_ms": {
           "type": "integer",
