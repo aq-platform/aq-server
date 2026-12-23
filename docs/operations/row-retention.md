@@ -12,6 +12,27 @@ transaction; a large backlog drains over successive ticks. The job logs
 `rows_deleted` and `table` for every covered table, including zero counts.
 Errors retain remaining rows for a later tick. Tests lower the limit to two.
 
+Task-scope discovery reads at most 512 source rows from each of
+`agent_launch_bindings`, `profiled_launches` and `mailbox_messages` per pass,
+before joining or deduplicating them. `retention_discovery` persists a separate
+primary-key cursor for each source. Empty pages wrap; inserts behind a cursor
+are discovered on a later traversal, and pages containing only known scopes or
+non-task mail still advance. Each page and its cursor commit atomically.
+Discovery uses a 500 ms statement timeout and a 50 ms lock timeout; contention
+rolls back the page and leaves its cursor for the next tick. Concurrent collectors
+skip a cursor another collector holds. This replaces an output-only LIMIT after
+an unbounded UNION/DISTINCT scan of all retained histories.
+
+Inventory-v2 uses its existing independent admission lane and reserved pool.
+A refused inventory transaction rolls back without replacing the last accepted
+snapshot or boot template registration. Its 503 `overloaded` response carries
+`Retry-After: 1`; the pinned worker (3ebb6195) resends the same operation with
+backoff for at most 10 seconds and refreshes again when inventory is due. We
+rely on retry to restore fresh placement evidence, rather than extending expired
+inventory. Refusal logs include node, boot, operation, stage and handler/deadline
+cause; database refusals include SQLSTATE in the same inventory request span.
+Pool acquisition refusals include wait time, pool size and idle connections.
+
 Graph is the task-state owner. `retention_tasks` records the first observation
 of a settled task with **all** its attempts released (`holds_task = false`)
 and in `finished`, `declined` or `never_granted` state. A task is settled when
@@ -111,7 +132,9 @@ released as follows (`aq_row_retention::observation_quota`):
   and by an ingest whose batch would otherwise pass a limit), the attempt's
   share stops counting. Its history stays readable. A node whose quota is full
   of ended attempts' history therefore recovers on its next batch, without an
-  operator raising the limit. Before 0261 the event count only went down when
+  operator raising the limit. Final-drain events are charged only to the
+  retained total, including when the same batch carries live events. Before
+  0261 the event count only went down when
   the deletes above ran (task completed and settled for 14 days), so a busy
   node stayed refused (`observation_quota_exhausted`) indefinitely.
 - **Returned by row retention**: the deletes above subtract from the totals and
@@ -124,6 +147,13 @@ Mixed-attempt packets, source enrollment bytes and packets charged before
 shows each node's `observation_quota`: `used` (what admission counts),
 `retained` and `limit` for events and bytes, live sources, and `next_release`
 (the live attempt whose end releases the most).
+
+The supervisor digest reports `observation_quota_exhausted` when a node's
+live event or byte usage reaches its limit or a recent observation request
+hit an admission quota. The worker can retry the same batch. If retained
+history exceeds the limit and release has made room, the digest reports
+`observation_quota_released` and includes both totals. The stall ladder
+treats exhausted observation quota as unavailable evidence.
 
 The 404 POSTs to an unmatched route seen alongside the quota refusals
 (platform.diagnostics, 2026-12-10, about every 100-200 s, worker unknown) are

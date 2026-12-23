@@ -48,6 +48,19 @@ pub trait Deployer: Send + Sync {
 
 /// Everything the runs need, on one value: the server's state.
 pub trait Server: Host + Deployer {
+    /// Only the machine listener's authenticated, in-process delegation.
+    #[cfg(feature = "scoped_playbooks")]
+    fn supervisor(&self, extensions: &axum::http::Extensions) -> Option<(Uuid, Option<Uuid>)>;
+
+    /// Send and acknowledge under the same transaction as the notice claim.
+    #[cfg(feature = "scoped_playbooks")]
+    fn compile_notice(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        project: Option<Uuid>,
+        body: &str,
+    ) -> impl Future<Output = Result<()>> + Send;
+
     /// The authoring limits in force now: read when a run starts or is
     /// checked, so a change applies to the next one.
     fn config(&self) -> impl Future<Output = Result<Config>> + Send;
@@ -71,26 +84,41 @@ pub trait Server: Host + Deployer {
     }
     /// The server clock, in milliseconds since the Unix epoch.
     fn now_ms(&self) -> i64;
+    /// Where each active playbook is on its way back into the engine after a
+    /// start: [`crate::serve`] records it here, status reads show it. A server
+    /// that returns a new value each call has the reinstall but cannot show it.
+    fn reinstalls(&self) -> crate::complete::reinstall::Reinstalls {
+        crate::complete::reinstall::Reinstalls::default()
+    }
     /// Submits the internal task `id`; submitting an id again changes nothing.
     fn submit(&self, id: Uuid, request: &Request) -> impl Future<Output = Result<()>> + Send;
 }
 
-/// The engine for authored playbooks, published when its owner opens it.
-pub struct Deployment<D>(Arc<RwLock<Option<Arc<D>>>>);
+/// The engine for authored playbooks, published when its owner opens it,
+/// and the reinstall of the active playbooks into it after a start.
+pub struct Deployment<D>(
+    Arc<RwLock<Option<Arc<D>>>>,
+    crate::complete::reinstall::Reinstalls,
+);
 
 impl<D> Clone for Deployment<D> {
     fn clone(&self) -> Self {
-        Self(self.0.clone())
+        Self(self.0.clone(), self.1.clone())
     }
 }
 
 impl<D> Default for Deployment<D> {
     fn default() -> Self {
-        Self(Arc::default())
+        Self(Arc::default(), Default::default())
     }
 }
 
 impl<D> Deployment<D> {
+    /// The reinstall state of this server's active playbooks (shared).
+    pub fn reinstalls(&self) -> &crate::complete::reinstall::Reinstalls {
+        &self.1
+    }
+
     pub fn set(&self, driver: Arc<D>) {
         if let Ok(mut slot) = self.0.write() {
             *slot = Some(driver);

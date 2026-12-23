@@ -1,3 +1,5 @@
+mod private;
+
 use super::{
     AdoptRequest, Adoption, AdoptionError, CredentialKind, GithubRepository, OnboardingConfig,
 };
@@ -23,6 +25,8 @@ enum MetadataError {
     Branch,
     #[error("{0}")]
     Read(String),
+    #[error("github branch rules unavailable on this plan")]
+    Plan,
 }
 
 #[derive(Deserialize)]
@@ -44,7 +48,7 @@ enum Client {
 }
 
 impl Client {
-    async fn get(&self, path: &str) -> Result<Value, String> {
+    async fn get(&self, path: &str) -> Result<Value, MetadataError> {
         match self {
             Self::Rest {
                 client,
@@ -62,17 +66,24 @@ impl Client {
                 let response = request
                     .send()
                     .await
-                    .map_err(|_| "github metadata request failed")?;
+                    .map_err(|_| MetadataError::Read("github metadata request failed".into()))?;
                 if !response.status().is_success() {
-                    return Err(format!(
-                        "github metadata returned {}",
-                        response.status().as_u16()
-                    ));
+                    let status = response.status().as_u16();
+                    if status == 403
+                        && token.as_ref().is_some_and(|t| !t.is_empty())
+                        && let Ok(body) = response.json::<Value>().await
+                        && private::plan_response(base, &body)
+                    {
+                        return Err(MetadataError::Plan);
+                    }
+                    return Err(MetadataError::Read(format!(
+                        "github metadata returned {status}"
+                    )));
                 }
                 response
                     .json()
                     .await
-                    .map_err(|_| "github metadata is not JSON".into())
+                    .map_err(|_| MetadataError::Read("github metadata is not JSON".into()))
             }
             Self::App { client, token } => client
                 .send(
@@ -80,7 +91,7 @@ impl Client {
                     crate::github::Auth::Installation(token),
                 )
                 .await
-                .map_err(|e| e.code().into()),
+                .map_err(|e| MetadataError::Read(e.code().into())),
         }
     }
 
@@ -95,7 +106,7 @@ impl Client {
         let branch = match supplied_branch {
             Some(b) => b.to_string(),
             None => {
-                let value = self.get(&base).await.map_err(MetadataError::Read)?;
+                let value = self.get(&base).await?;
                 if verify_identity
                     && !value["full_name"]
                         .as_str()
@@ -113,12 +124,27 @@ impl Client {
             return Err(MetadataError::Branch);
         }
         // The branch is one API path segment, including when its name has '/'.
-        let mut path = reqwest::Url::parse(&format!("https://api.github.com{base}/rules/branches"))
-            .map_err(|_| MetadataError::Branch)?;
-        path.path_segments_mut()
-            .map_err(|_| MetadataError::Branch)?
-            .push(&branch);
-        let value = self.get(path.path()).await.map_err(MetadataError::Read)?;
+        let branch_path = |resource: &str| -> Result<String, MetadataError> {
+            let mut url = reqwest::Url::parse(&format!("https://api.github.com{base}/{resource}"))
+                .map_err(|_| MetadataError::Branch)?;
+            url.path_segments_mut()
+                .map_err(|_| MetadataError::Branch)?
+                .push(&branch);
+            Ok(url.path().to_owned())
+        };
+        let value = match self.get(&branch_path("rules/branches")?).await {
+            // Only authenticated onboarding on github.com may use GitHub's
+            // private-plan response. Adoption and ordinary 403s stay closed.
+            Err(MetadataError::Plan) if !verify_identity => {
+                let repository = self.get(&base).await?;
+                let detail = self.get(&branch_path("branches")?).await?;
+                if private::unprotected(&name, &repository, &branch, &detail) {
+                    return Ok((branch, false));
+                }
+                return Err(MetadataError::Plan);
+            }
+            other => other?,
+        };
         let rules: Vec<Rule> = serde_json::from_value(value)
             .map_err(|_| MetadataError::Read("github branch rules are malformed".into()))?;
         Ok((
@@ -187,7 +213,7 @@ impl Adoption<'_> {
                 .map_err(|e| match e {
                     MetadataError::Identity => Conflict("GitHub repository identity differs"),
                     MetadataError::Branch => Conflict("GitHub default branch is invalid"),
-                    MetadataError::Read(_) => Unavailable("GitHub metadata"),
+                    MetadataError::Read(_) | MetadataError::Plan => Unavailable("GitHub metadata"),
                 })?;
         if request
             .default_branch

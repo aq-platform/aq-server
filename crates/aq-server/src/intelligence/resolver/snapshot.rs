@@ -92,15 +92,27 @@ async fn fence_availability(
     let credentials = fence_credentials(state, tx, decision, owned_attempt).await?;
     let node_id = decision.project.node_id;
     let rows:Vec<Value>=sqlx::query_scalar("SELECT observation FROM intelligence_observations ORDER BY scope_source_digest LIMIT 1024 FOR SHARE").fetch_all(&mut **tx).await.map_err(db)?;
-    let mut expected = evidence::observed(rows, &credentials, node_id)?;
+    let registry = loaded(state)?;
+    let mut expected = evidence::observed(rows, &credentials, &registry, node_id)?;
+    if let Some(selection) = &decision.outcome.resolved {
+        crate::intelligence::fence_antigravity_quota(&selection.choice, &expected, now(state)?)?;
+    }
+    // Pool balances are fenced above against the actual dispatch choice.
+    expected.retain(|o| o.antigravity_quota.is_none());
     let at = aq_machine_control::AttestationTime {
         revision: decision.inputs.registry_revision,
         now_ms: decision.inputs.now_ms,
     };
     let owner = aq_machine_control::owner_attested(tx, &credentials, &expected, at);
     expected.extend(owner.await?);
+    let frozen: Vec<_> = decision
+        .inputs
+        .observations
+        .iter()
+        .filter(|o| o.antigravity_quota.is_none())
+        .collect();
     if digest(&expected).map_err(|_| AppError::Internal)?
-        != digest(&decision.inputs.observations).map_err(|_| AppError::Internal)?
+        != digest(&frozen).map_err(|_| AppError::Internal)?
     {
         return Err(conflict("relevant availability changed"));
     }

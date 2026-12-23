@@ -183,6 +183,12 @@ async fn only_qualified_docker_runtime_offers_docker_only_credentials() {
     registry.revision += 1;
     registry.credentials[0].allowed_backends = vec![aq_selection::BackendKind::DockerLocal];
     config.intelligence = Some(std::sync::Arc::new(registry.load().unwrap()));
+    // Simulate a restarted daemon with this startup registry. Cloning Config
+    // alone keeps the previous daemon's live provider snapshot.
+    #[cfg(feature = "provider_records")]
+    {
+        config.provider_records = Default::default();
+    }
     c.c.env.env.state.config = std::sync::Arc::new(config);
     let app = aq_server::build_admin_router(c.c.env.env.state.clone());
     assert_eq!(
@@ -465,6 +471,11 @@ async fn snapshot_row_lock_timeout_is_retryable_not_internal() {
             .await
             .unwrap_err();
         assert_eq!(error.status(), 503, "{code}: {error:?}");
+        assert_eq!(
+            error.to_api_error().error,
+            "overloaded",
+            "{code}: {error:?}"
+        );
         sqlx::raw_sql(
             "DROP TRIGGER zz_fixture_snapshot_refuses ON intelligence_node_snapshots; DROP FUNCTION fixture_snapshot_refuses();",
         )
@@ -592,10 +603,13 @@ async fn swarm_reads_never_block_inventory_v2_on_the_node_row() {
 
     // A reader that locks through the authority loader (the old read).
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
     let locking = tokio::spawn({
-        let (state, pool, stop) = (state.clone(), pool.clone(), stop.clone());
+        let (state, pool, stop, started) =
+            (state.clone(), pool.clone(), stop.clone(), started.clone());
         async move {
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                started.notify_one();
                 let mut tx = pool.begin().await.unwrap();
                 sqlx::query("SET LOCAL lock_timeout='250ms'")
                     .execute(&mut *tx)
@@ -612,7 +626,7 @@ async fn swarm_reads_never_block_inventory_v2_on_the_node_row() {
             }
         }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    started.notified().await;
     let mut request = next_inventory(&c.request);
     let (status, _, body) = post_inventory(&c, &request).await;
     assert_eq!(status, 200, "{body}");
@@ -621,6 +635,7 @@ async fn swarm_reads_never_block_inventory_v2_on_the_node_row() {
 
     // Success case: the Swarm read loops on the same node and attempt.
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (read, mut done) = tokio::sync::mpsc::unbounded_channel();
     let reader = tokio::spawn({
         let (app, stop) = (app.clone(), stop.clone());
         async move {
@@ -632,16 +647,20 @@ async fn swarm_reads_never_block_inventory_v2_on_the_node_row() {
                     status.as_u16(),
                     body["data"]["server"]["running_agents"].clone(),
                 ));
+                let _ = read.send(());
             }
             statuses
         }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    done.recv().await.unwrap();
     for _ in 0..5 {
         request = next_inventory(&request);
         let (status, _, body) = post_inventory(&c, &request).await;
         assert_eq!(status, 200, "{body}");
     }
+    // One more read after the writes: the reads loop alongside them.
+    while done.try_recv().is_ok() {}
+    done.recv().await.unwrap();
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let reads = reader.await.unwrap();
     drop(held);
@@ -780,4 +799,200 @@ async fn inventory_rejects_unknown_template_qualification_reference() {
         result,
         Err(aq_server::error::AppError::Conflict(_))
     ));
+}
+
+#[tokio::test]
+async fn magnitude_suggestions_require_a_current_worker_with_both_route_qualifications() {
+    use aq_selection::harness_catalog::*;
+    use common::selection::{call, replace_startup_registry};
+    const MODEL: &str = "magnitude/hf:magnitudedev/Qwen4-35B-A3B-GGUF/NVFP4/Qwen4-35B-A3B-NVFP4-00001-of-00002.gguf";
+    let mut c = setup().await;
+    let state = &mut c.c.env.env.state;
+    let mut config = (*state.config).clone();
+    let mut registry = config.intelligence.as_ref().unwrap().config.clone();
+    registry.revision += 1;
+    let h = &mut registry.qualified_harnesses[0];
+    h.harness = "opencode".into();
+    h.cli_version = OPENCODE_VERSION.into();
+    h.adapter.id = aq_admission::Text::new(OPENCODE_ADAPTER).unwrap();
+    h.capabilities.push(aq_session_protocol::Capability {
+        id: aq_admission::Text::new("aq.harness.container-confinement").unwrap(),
+        version: 1,
+    });
+    replace_startup_registry(&mut config, registry.load().unwrap());
+    state.config = std::sync::Arc::new(config);
+    let app = aq_server::build_admin_router(state.clone());
+    assert_eq!(
+        call(
+            &app,
+            "/api/intelligence/register",
+            Some(json!({})),
+            "owner@localhost"
+        )
+        .await
+        .0,
+        200
+    );
+    let mut request = c.request.clone();
+    request.ollama_models = vec!["qwen3.5:9b".into(), MODEL.into()];
+    request
+        .template_harness_qualifications
+        .insert(OPENCODE_OLLAMA.into(), opencode_ollama_qualification());
+    for qualified in [false, true, false] {
+        if qualified {
+            request.template_harness_qualifications.insert(
+                OPENCODE_MAGNITUDE.into(),
+                opencode_magnitude_qualification(),
+            );
+        } else {
+            request
+                .template_harness_qualifications
+                .remove(OPENCODE_MAGNITUDE);
+        }
+        record(&c, &request).await;
+        let (status, body) = call(
+            &app,
+            "/api/settings/model-suggestions",
+            None,
+            "owner@localhost",
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let harnesses = body["harnesses"].as_array().unwrap();
+        assert_eq!(harnesses.len(), 1, "{body}");
+        assert_eq!(harnesses[0]["harness"], "opencode");
+        let models = harnesses[0]["models"].as_array().unwrap();
+        assert_eq!(models.len(), 1 + usize::from(qualified), "{body}");
+        assert!(models.iter().all(|m| m["provider"] == "ollama"));
+        assert!(models.iter().any(|m| m["model"] == "qwen3.5:9b"));
+        assert_eq!(
+            models
+                .iter()
+                .any(|m| m["model"] == MODEL && m["source"] == "Node Magnitude inventory"),
+            qualified
+        );
+        request.sequence += 1;
+        request.operation_id = Uuid::new_v4();
+    }
+}
+
+/// A blocked retention backfill yields in 50 ms instead of holding a connection
+/// indefinitely; an unrelated inventory commit still uses its reserved pool.
+#[tokio::test]
+async fn inventory_commits_while_retention_backfill_yields_and_retry_relists() {
+    struct Tasks;
+    #[async_trait::async_trait]
+    impl aq_server::row_retention::TaskState for Tasks {
+        async fn node(&self, _: Uuid, _: Uuid) -> anyhow::Result<Value> {
+            Ok(json!({"task_state":"active","deleted":false,"retired":false}))
+        }
+    }
+    let c = setup().await;
+    let env = &c.c.env.env;
+    let template_hex = "7".repeat(64);
+    sqlx::query("INSERT INTO delegated_node_boots(node_id,boot_id,registration) VALUES($1,$2,$3)")
+        .bind(env.node)
+        .bind(c.request.identity.boot_id)
+        .bind(json!({"backend":{"templates":[{"digest":template_hex}]}}))
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let accepted = record(&c, &c.request).await;
+    let before: Value =
+        sqlx::query_scalar("SELECT snapshot FROM intelligence_node_snapshots WHERE node_id=$1")
+            .bind(env.node)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert!(!before["harnesses"].as_array().unwrap().is_empty());
+    let mut held = env.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE retention_tasks IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let backfill =
+        aq_server::row_retention::collect(&env.pool, &Tasks, common::profiled::NOW as i64, 2);
+    let next = next_inventory(&c.request);
+    let (deferred, reply) = tokio::join!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), backfill),
+        post_inventory(&c, &next),
+    );
+    let error = deferred
+        .expect("retention must yield rather than wait indefinitely")
+        .unwrap_err();
+    assert_eq!(
+        error
+            .downcast_ref::<sqlx::Error>()
+            .unwrap()
+            .as_database_error()
+            .unwrap()
+            .code()
+            .as_deref(),
+        Some("55P03")
+    );
+    assert_eq!(reply.0, 200, "{:?}", reply);
+    held.rollback().await.unwrap();
+    // A refused newer commit is atomic: it cannot erase the last accepted list.
+    sqlx::raw_sql("CREATE FUNCTION fixture_inventory_busy() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'inventory contention fixture' USING ERRCODE='55P03'; END $$; CREATE TRIGGER zz_fixture_inventory_busy BEFORE INSERT OR UPDATE ON intelligence_node_snapshots FOR EACH ROW EXECUTE FUNCTION fixture_inventory_busy();")
+        .execute(&env.pool).await.unwrap();
+    let retry = next_inventory(&next);
+    let (status, after, body) = post_inventory(&c, &retry).await;
+    assert_eq!((status, after.as_deref()), (503, Some("1")), "{body}");
+    assert_eq!(body["error"], "overloaded");
+    let retained: Value =
+        sqlx::query_scalar("SELECT snapshot FROM intelligence_node_snapshots WHERE node_id=$1")
+            .bind(env.node)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(retained["harnesses"], before["harnesses"]);
+    let extra = aq_swarm::assemble::NodeExtra::load(
+        &mut env.pool.acquire().await.unwrap(),
+        &[env.node],
+        &[],
+        common::profiled::NOW,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        extra[0].sandbox_templates,
+        vec![format!("sha256:{template_hex}")]
+    );
+    assert_eq!(retained["target"], before["target"]);
+    assert!(retained["revision"].as_u64().unwrap() > accepted.inventory.revision);
+    sqlx::raw_sql("DROP TRIGGER zz_fixture_inventory_busy ON intelligence_node_snapshots; DROP FUNCTION fixture_inventory_busy();")
+        .execute(&env.pool).await.unwrap();
+    let (status, _, body) = post_inventory(&c, &retry).await;
+    assert_eq!(status, 200, "{body}");
+    serde_json::from_value::<InventoryReceipt>(body)
+        .unwrap()
+        .validate_for(&retry)
+        .unwrap();
+    aq_server::row_retention::collect(&env.pool, &Tasks, common::profiled::NOW as i64, 2)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn inventory_pool_exhaustion_is_typed_retryable_and_recovers() {
+    use axum::response::IntoResponse;
+    let c = setup().await;
+    let authenticated = auth(&c).await;
+    let pool = c.c.env.env.state.store.presence_pool_for_testing();
+    let mut held = Vec::new();
+    for _ in 0..pool.options().get_max_connections() {
+        held.push(pool.acquire().await.unwrap());
+    }
+    let error = inventory::record(&c.c.env.env.state, &authenticated, &c.request)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_api_error().error, "overloaded");
+    let response = error.into_response();
+    assert_eq!(response.status(), 503);
+    assert_eq!(response.headers()["retry-after"], "1");
+    drop(held);
+    record(&c, &c.request)
+        .await
+        .validate_for(&c.request)
+        .unwrap();
 }

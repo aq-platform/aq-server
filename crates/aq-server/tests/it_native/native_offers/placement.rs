@@ -1,18 +1,9 @@
-//! Owner request 2026-11-24: changing which nodes may run a project (`allowed_node_ids`,
-//! `allow_enrolled_nodes`, `allowed_worker_groups`) does not strand its held tickets. After
-//! placement edits or an additive environment allow-list change, a failed attempt's replacement
-//! continues from its retained commit under the current binding, as it does after a change of
-//! which other projects' tasks may share this one's workspace (`workspace.share.*` entries
-//! scoped to another project). Other changes hold it with
-//! `replacement_project_revision_changed`. The actual mounted poll,
-//! export admission and publication run; the failure owner facts are synthetic.
+//! Settings changes re-evaluate replacements under current policy and placement.
 use crate::common::native_offer::{Case, assembled, fail_and_release, poll, poll_offered, setup};
 use aq_admission::control::{ControlReply, decode_reply};
 use aq_server::profiled_execution::replacement::{self, Assessment};
 use serde_json::{Value, json};
 use uuid::Uuid;
-
-const HOLD: &str = "replacement_project_revision_changed";
 
 /// The one offer of a poll, as a worker polls.
 async fn offered(c: &Case) -> Uuid {
@@ -41,7 +32,7 @@ async fn record_history(c: &Case) {
         .unwrap();
 }
 /// A `project.set` that applies `change` to the binding: its next revision, recorded.
-async fn edit(c: &Case, change: impl FnOnce(&mut Value)) -> u64 {
+pub(super) async fn edit(c: &Case, change: impl FnOnce(&mut Value)) -> u64 {
     let (pool, project) = (&c.env.env.pool, c.env.lineage.project_id);
     record_history(c).await;
     let mut binding: Value =
@@ -141,22 +132,18 @@ async fn successive_placement_edits_offer_the_replacement_to_the_newly_allowed_n
 }
 
 #[tokio::test]
-async fn a_ceiling_change_still_holds_the_replacement() {
-    let (c, predecessor) = failed().await;
-    let revision = edit(&c, |b| {
-        let wall = b["ceilings"]["wall_time_ms"].as_u64().unwrap();
-        b["ceilings"]["wall_time_ms"] = json!(wall - 1);
-    })
-    .await;
-    assert_eq!(assess(&c, revision).await, Assessment::Blocked(HOLD));
-    // The same binding again, only placed differently: nothing holds it.
+async fn a_ceiling_change_mid_attempt_replaces_under_current_settings() {
+    let c = setup().await;
+    let predecessor = offered(&c).await;
     let revision = edit(&c, |b| {
         let wall = b["ceilings"]["wall_time_ms"].as_u64().unwrap();
         b["ceilings"]["wall_time_ms"] = json!(wall + 1);
-        b["allowed_node_ids"] = json!([Uuid::new_v4(), c.env.env.node]);
     })
     .await;
+    fail_and_release(&c, predecessor).await;
     assert!(replaces(&assess(&c, revision).await, predecessor));
+    let next = offered(&c).await;
+    continues(&c, predecessor, next, revision).await;
 }
 
 /// A cross-project workspace grant: what the target project's owner adds to its ceilings.
@@ -188,8 +175,8 @@ async fn a_workspace_share_for_another_project_does_not_hold_the_replacement() {
 }
 
 #[tokio::test]
-async fn other_permission_changes_still_hold_the_replacement() {
-    let (c, _) = failed().await;
+async fn permission_changes_reassess_the_replacement() {
+    let (c, predecessor) = failed().await;
     let home = Uuid::new_v4();
     // The project's own scope, another operation for another project, and a share
     // that is not scoped to a project are all part of how its tasks run.
@@ -205,21 +192,38 @@ async fn other_permission_changes_still_hold_the_replacement() {
                 .push(permission.clone());
         })
         .await;
-        assert_eq!(assess(&c, revision).await, Assessment::Blocked(HOLD));
+        assert!(replaces(&assess(&c, revision).await, predecessor));
     }
 }
 
 #[tokio::test]
-async fn a_placement_edit_then_a_repository_generation_change_holds_the_replacement() {
+async fn a_repository_generation_change_does_not_create_a_revision_hold() {
     let (c, predecessor) = failed().await;
-    let placed = edit(&c, |b| b["allowed_worker_groups"] = json!(["spare"])).await;
+    let placed = edit(&c, |b| b["allowed_node_ids"] = json!([c.env.env.node])).await;
     assert!(replaces(&assess(&c, placed).await, predecessor));
     let revision = edit(&c, |b| {
         let generation = b["repository_binding_generation"].as_u64().unwrap();
         b["repository_binding_generation"] = json!(generation + 1);
     })
     .await;
-    assert_eq!(assess(&c, revision).await, Assessment::Blocked(HOLD));
+    assert!(replaces(&assess(&c, revision).await, predecessor));
+    // The synthetic Git installation still serves generation one. A current
+    // repository that is not verified cannot be offered; restoring it wakes
+    // the task without any owner retry or fresh start.
+    let (status, body) = poll(&c).await;
+    assert_eq!(status, 200, "{body}");
+    assembled(&c).await;
+    let revision_hold: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM task_holds_current WHERE task_id=$1 AND reason='replacement_project_revision_changed')")
+        .bind(c.env.lineage.task_id).fetch_one(&c.env.env.pool).await.unwrap();
+    assert!(!revision_hold);
+
+    let revision = edit(&c, |b| {
+        let generation = b["repository_binding_generation"].as_u64().unwrap();
+        b["repository_binding_generation"] = json!(generation - 1);
+    })
+    .await;
+    let next = offered(&c).await;
+    continues(&c, predecessor, next, revision).await;
 }
 
 #[tokio::test]
@@ -240,17 +244,13 @@ async fn additive_environment_permissions_keep_the_retained_source_with_current_
     })
     .await;
     assert!(replaces(&assess(&c, revision).await, predecessor));
-    assert_eq!(
-        assess(&c, prior).await,
-        Assessment::Blocked(HOLD),
-        "a stale requester cannot use its earlier binding"
-    );
+    assert!(replaces(&assess(&c, prior).await, predecessor));
     let next = offered(&c).await;
     continues(&c, predecessor, next, revision).await;
 }
 
 #[tokio::test]
-async fn removing_an_environment_or_editing_policy_still_holds_the_replacement() {
+async fn removing_an_environment_or_editing_policy_reassesses_the_replacement() {
     let (c, predecessor) = failed().await;
     let mut original: Vec<Value> = sqlx::query_scalar::<_, Value>(
         "SELECT binding->'allowed_environments' FROM project_execution_bindings WHERE project_id=$1",
@@ -263,7 +263,7 @@ async fn removing_an_environment_or_editing_policy_still_holds_the_replacement()
         b["allowed_environments"] = json!(["postgres17-canary@1"])
     })
     .await;
-    assert_eq!(assess(&c, removed).await, Assessment::Blocked(HOLD));
+    assert!(replaces(&assess(&c, removed).await, predecessor));
     let refused = edit(&c, |b| {
         b["allowed_environments"] = json!(original);
         let next = b["policy"]["revision"]
@@ -275,6 +275,77 @@ async fn removing_an_environment_or_editing_policy_still_holds_the_replacement()
         b["policy"]["revision"] = json!(next.to_string());
     })
     .await;
-    assert_eq!(assess(&c, refused).await, Assessment::Blocked(HOLD));
+    assert!(replaces(&assess(&c, refused).await, predecessor));
     assert_ne!(export(&c, predecessor).await["project_revision"], refused);
+}
+
+#[tokio::test]
+async fn explicit_budget_mutations_still_refuse_a_stale_project_revision() {
+    use aq_machine_control::holds::Override;
+    let (c, predecessor) = failed().await;
+    let revision = edit(&c, |b| {
+        b["allowed_node_ids"] = json!([c.env.env.node]);
+    })
+    .await;
+    let operation = Uuid::new_v4();
+    let result = replacement::override_budget(
+        &c.env.env.state,
+        (c.env.lineage.project_id, c.env.lineage.task_id),
+        "lineage_retry_budget_exhausted",
+        Override {
+            operation_id: operation,
+            attempt_id: predecessor,
+            hold_code: "lineage_retry_budget_exhausted".into(),
+            reason: "retry requested under stale settings".into(),
+            actor: "owner@localhost".into(),
+            recorded_at_ms: (c.env.env.state.clock)().timestamp_millis(),
+            spent_microunits: None,
+        },
+        revision - 1,
+    )
+    .await;
+    assert!(
+        matches!(result, Err(aq_server::error::AppError::Conflict(reason)) if reason == "project_revision_changed")
+    );
+    let recorded: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM task_limit_overrides WHERE operation_id=$1)",
+    )
+    .bind(operation)
+    .fetch_one(&c.env.env.pool)
+    .await
+    .unwrap();
+    assert!(!recorded);
+    assert!(replaces(&assess(&c, revision).await, predecessor));
+}
+
+#[tokio::test]
+async fn settings_races_do_not_persist_source_readiness_holds() {
+    use aq_role_settings::refusals::{self, OfferRefusal, RefusedTask, SourceFailure};
+    let (c, predecessor) = failed().await;
+    let revision = edit(&c, |_| {}).await;
+    for reason in [SourceFailure::BindingChanged, SourceFailure::PolicyChanged] {
+        refusals::record(
+            &c.env.env.pool,
+            RefusedTask {
+                task: c.env.lineage.task_id,
+                project: c.env.lineage.project_id,
+            },
+            &OfferRefusal::SourceObservation {
+                reason,
+                claim_id: None,
+                stage: None,
+                git_operation_id: None,
+                git_refusal: None,
+            },
+            (c.env.env.state.clock)().timestamp_millis(),
+        )
+        .await;
+        assert!(
+            refusals::shown(&c.env.env.pool, c.env.lineage.task_id)
+                .await
+                .is_none()
+        );
+    }
+    let next = offered(&c).await;
+    continues(&c, predecessor, next, revision).await;
 }

@@ -4,7 +4,7 @@ use super::{
     registration,
     source_exports::{self, LinkedExport},
 };
-use crate::source_retention::profiled_base::ChunkRange;
+use crate::source_retention::profiled_base::{ChunkRange, inspect_retained, read_chunk};
 use crate::{
     AppState,
     error::AppError,
@@ -341,15 +341,12 @@ async fn status(
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     let before = locked(&state, &mut tx, &auth, &binding).await?;
     tx.commit().await.map_err(db)?;
-    let observation = crate::source_retention::profiled_base::inspect_retained(
-        &state,
-        before.token(),
-        before.fact(),
-    )
-    .await?;
+    // A pending inspection is retryable only if the assignment is still current.
+    // Recheck authority before propagating the Git result.
+    let observation = inspect_retained(&state, before.token(), before.fact()).await;
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     let after = locked(&state, &mut tx, &auth, &binding).await?;
-    check_observation(&state, &before, &after, &observation)?;
+    check_observation(&state, &before, &after, &observation?)?;
     let mut response = Json(after.manifest()).into_response();
     tx.commit().await.map_err(db)?;
     response
@@ -413,16 +410,16 @@ async fn chunk(
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     let before = locked(&state, &mut tx, &auth, &binding).await?;
     tx.commit().await.map_err(db)?;
-    let observation = crate::source_retention::profiled_base::inspect_retained(
-        &state,
-        before.token(),
-        before.fact(),
-    )
-    .await?;
-    let bytes =
-        crate::source_retention::profiled_base::read_chunk(&state, &before, member, range).await?;
+    // Keep file I/O conditional on inspection success, and both outside the locks.
+    let read = async {
+        let observation = inspect_retained(&state, before.token(), before.fact()).await?;
+        let bytes = read_chunk(&state, &before, member, range).await?;
+        Ok::<_, AppError>((observation, bytes))
+    }
+    .await;
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     let after = locked(&state, &mut tx, &auth, &binding).await?;
+    let (observation, bytes) = read?;
     check_observation(&state, &before, &after, &observation)?;
     let descriptor = serde_json::to_vec(after.manifest()).map_err(|_| AppError::Internal)?;
     let encoded = URL_SAFE_NO_PAD.encode(descriptor);

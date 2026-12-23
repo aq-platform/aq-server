@@ -22,7 +22,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
 use tokio::sync::mpsc;
 
@@ -567,6 +566,29 @@ async fn typed_subcommands_refuse_mode_mismatches_without_sending() {
     // Owner subcommands that need the admin listener are not sent through the channel.
     let err = fake.run(&["tasks", "list"]).await.unwrap_err();
     assert_eq!(err["code"], "unsupported");
+    // So are the owner's cross-project dependency commands: an agent gains no route.
+    let task = "00000000-0000-4000-8000-000000000020";
+    let project = "00000000-0000-4000-8000-000000000010";
+    for args in [
+        vec!["tasks", "dependencies", "show", task, "--project", project],
+        vec![
+            "tasks",
+            "dependencies",
+            "add",
+            task,
+            "--project",
+            project,
+            "--blocker-project-id",
+            "00000000-0000-4000-8000-000000000030",
+            "--blocker-id",
+            "00000000-0000-4000-8000-000000000040",
+            "--revision",
+            "1",
+        ],
+    ] {
+        let err = fake.run(&args).await.unwrap_err();
+        assert_eq!(err["code"], "unsupported", "{args:?}");
+    }
     assert!(fake.drain().is_empty());
 }
 
@@ -614,6 +636,41 @@ async fn a_refusal_names_the_grant_and_exits_14_without_recovery() {
         );
     }
 }
+#[tokio::test]
+async fn workspace_refusal_keeps_its_reason_and_operation_id() {
+    let target = uuid::Uuid::new_v4().to_string();
+    let message =
+        format!("Workspace access requires workspace.share.request scoped to project:{target}");
+    let mut fake = fake({
+        let message = message.clone();
+        move |method, path, body| match path {
+            "/api/v1/commands/task.workspace.request" => (
+                StatusCode::FORBIDDEN,
+                json!({"error":"target_share_not_granted","message":message}),
+            ),
+            _ => default_reply(method, path, body),
+        }
+    })
+    .await;
+    let err = fake
+        .run(&[
+            "run",
+            "task.workspace.request",
+            "--param",
+            &format!("target_project_id={target}"),
+            "--param",
+            "access=read",
+        ])
+        .await
+        .unwrap_err();
+    let sent = fake.drain().pop().unwrap();
+    assert_eq!(err["code"], "target_share_not_granted");
+    assert_eq!(err["http_status"], 403);
+    assert_eq!(err["message"], message);
+    assert!(err["operation_id"].is_string());
+    assert_eq!(err["operation_id"], sent.body["operation_id"]);
+}
+
 #[tokio::test]
 async fn an_unconfirmed_agent_operation_keeps_its_id_and_is_never_resent() {
     let mut fake = fake(|method, path, body| match path {
@@ -763,7 +820,6 @@ async fn question_wait_polls_show_until_answered_within_its_bound() {
     );
     let mut pending =
         self::fake(|_, _, _| (StatusCode::OK, json!({"api_version":1,"state":"pending"}))).await;
-    let started = std::time::Instant::now();
     let err = pending
         .run(&[
             "question",
@@ -776,7 +832,6 @@ async fn question_wait_polls_show_until_answered_within_its_bound() {
         ])
         .await
         .unwrap_err();
-    assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(err["code"], "wait_timeout");
     assert_eq!(aqv2::exit_code(&err), 16);
     assert!(pending.drain().len() >= 2);

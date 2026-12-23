@@ -2,6 +2,8 @@
 //! provisioned by the node once the target policy and fresh attempt agree.
 use super::*;
 use crate::project_bindings::workspace::{Caller, RequestBody, apply};
+pub(crate) mod operation;
+
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/agent/workspace/request", post(request))
@@ -12,26 +14,47 @@ pub(super) fn routes() -> Router<AppState> {
 async fn request(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<RequestBody>,
+    body: std::result::Result<Json<RequestBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let caller = match checked_caller(&s, &headers, "task.workspace.request").await {
         Ok(caller) => caller,
         Err(response) => return response,
     };
+    let Json(body) = match body {
+        Ok(body) => body,
+        Err(rejection) => {
+            return (
+                rejection.status(),
+                Json(json!({"error":"invalid_request","message":rejection.body_text()})),
+            )
+                .into_response();
+        }
+    };
     let home = match crate::project_bindings::current(&s, caller.ids.project_id).await {
         Ok(r) => r,
+        Err(crate::error::AppError::NotFound(_)) => {
+            return crate::error::AppError::NotFound("Workspace home binding not found".into())
+                .into_response();
+        }
         Err(e) => return e.into_response(),
     };
+    let operation = operation::CURRENT.try_with(Clone::clone).ok().flatten();
     match apply(
         &s,
         &home,
         caller.ids.task_id,
         body,
         Caller::Attempt(&caller, &headers),
+        operation.as_ref(),
     )
     .await
     {
-        Ok(v) => ok(v),
+        Ok(receipt) => receipt.into_response(),
+        Err(crate::error::AppError::BadRequest(message)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid_request","message":message})),
+        )
+            .into_response(),
         Err(e) => e.into_response(),
     }
 }

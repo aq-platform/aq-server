@@ -44,6 +44,19 @@ target revision before submitting. Reconcile revision conflicts by rereading
 and reviewing the requested change. Use `aq operation show` in the sandbox or
 the owner operation lookup for uncertain mutations before resubmitting.
 
+### Acceptance criteria an agent can meet
+
+1. Every acceptance criterion is something the agent can show inside its
+   sandbox: a test, a command and its output, a file.
+2. Each criterion names the interface that delivers it (the command, route,
+   Setting, file or function).
+3. "CI passes on the exact revision", "merged", "deployed" and "verified live"
+   are never agent criteria. Delivery, the owner or an operator checks those
+   after the result.
+4. Work in another project is filed in that project, and the task that needs
+   it gets a dependency edge (`task.dependency.cross_project.add`), not a
+   criterion that reaches into the other repository.
+
 ## Estimate story points
 
 When estimating work, save the estimate in the task’s numeric `story_points`
@@ -75,6 +88,15 @@ Use the worker result claim for assigned execution work as described in
 `aq task complete` applies only when no attempt holds the task. Task completion,
 retry after a settled attempt, and reopening a task that never had an attempt
 have different preconditions. Inspect each command's live help before use.
+
+## Holds and pauses
+
+Every task hold names what ends it; `task.work` shows it in words. A limit hold
+ends when its Setting changes, a quarantine or the never-granted hold when the
+task gets new input (an edit, a comment by a person or supervisor, an answer) or
+a node's build changes. An owner retry with a reason still ends any of them.
+`task.pause` (with a reason and the task version) holds a task until
+`task.resume`; a running attempt continues, but nothing new starts.
 
 ## Milestones and capture requirements
 

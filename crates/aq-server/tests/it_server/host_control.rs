@@ -4,6 +4,7 @@
 use aq_host_control::{
     ErrorCode, Kind, Outcome, Receipt,
     executor::{Steps, execute},
+    protocol::{Mark, PROGRESS_SCHEMA, Phase, Progress},
     spool::Spool,
 };
 use aq_role_settings::{self as settings, supervisor::SupervisorLimits};
@@ -40,7 +41,8 @@ struct Fixture {
     app: Router,
     owner: Uuid,
     spool: tempfile::TempDir,
-    repo: tempfile::TempDir,
+    forge: tempfile::TempDir,
+    checkout: tempfile::TempDir,
     /// The server's clock, in milliseconds.
     now: Arc<AtomicI64>,
     main: String,
@@ -68,20 +70,25 @@ async fn started() -> Fixture {
         .await
         .unwrap();
     let spool = tempfile::tempdir().unwrap();
-    let repo = tempfile::tempdir().unwrap();
-    git(repo.path(), &["init", "--quiet", "-b", "main"]);
+    let forge = tempfile::tempdir().unwrap();
+    git(forge.path(), &["init", "--quiet", "-b", "main"]);
     git(
-        repo.path(),
+        forge.path(),
         &["commit", "--quiet", "--allow-empty", "-m", "one"],
     );
-    let main = git(repo.path(), &["rev-parse", "HEAD"]);
-    git(repo.path(), &["checkout", "--quiet", "-b", "side"]);
+    let main = git(forge.path(), &["rev-parse", "HEAD"]);
+    git(forge.path(), &["checkout", "--quiet", "-b", "side"]);
     git(
-        repo.path(),
+        forge.path(),
         &["commit", "--quiet", "--allow-empty", "-m", "side"],
     );
-    let side = git(repo.path(), &["rev-parse", "HEAD"]);
-    git(repo.path(), &["checkout", "--quiet", "main"]);
+    let side = git(forge.path(), &["rev-parse", "HEAD"]);
+    git(forge.path(), &["checkout", "--quiet", "main"]);
+    let checkout = tempfile::tempdir().unwrap();
+    git(
+        checkout.path(),
+        &["clone", "--quiet", forge.path().to_str().unwrap(), "."],
+    );
     let config: Config = toml::from_str(&format!(
         r#"
 format_version=1
@@ -99,11 +106,10 @@ enabled=true
 [host_control]
 spool_dir={:?}
 repository={:?}
-main_ref="main"
 fetch=false
 "#,
         spool.path().display().to_string(),
-        repo.path().display().to_string()
+        checkout.path().display().to_string()
     ))
     .unwrap();
     let pool = db.pool().await;
@@ -135,7 +141,8 @@ fetch=false
         state,
         owner,
         spool,
-        repo,
+        forge,
+        checkout,
         now,
         main,
         side,
@@ -207,7 +214,7 @@ impl Fixture {
             .unwrap_or(Value::Null)
     }
     async fn control(&self, boot: &server_control::Boot) -> Value {
-        server_control::status(&self.state, boot).await
+        server_control::status(&self.state, boot, true).await
     }
     /// The host's receipt for a request it has claimed, then the server's settle.
     async fn host_answers(
@@ -425,6 +432,24 @@ async fn a_deploy_must_be_a_commit_on_main() {
 }
 
 #[tokio::test]
+async fn a_deploy_fetch_failure_is_a_typed_refusal() {
+    let f = started().await;
+    f.settings(false, true, 0).await;
+    let missing = f.forge.path().join("missing");
+    git(
+        f.checkout.path(),
+        &["remote", "set-url", "origin", missing.to_str().unwrap()],
+    );
+    let op = Uuid::new_v4();
+    let (status, body) = f.deploy(op, &f.main).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"], "fetch_failed");
+    assert_eq!(body["message"], "could not refresh origin/main from origin");
+    assert_eq!(f.row(op).await["error"], "fetch_failed");
+    assert!(f.spool().pending().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_deploy_updates_the_deployed_commit_when_the_host_reports_it() {
     let f = started().await;
     f.settings(false, true, 0).await;
@@ -441,6 +466,7 @@ async fn a_deploy_updates_the_deployed_commit_when_the_host_reports_it() {
 /// The host's steps for a build that never becomes healthy.
 struct Unhealthy {
     previous: String,
+    spool: Spool,
 }
 #[async_trait]
 impl Steps for Unhealthy {
@@ -459,8 +485,25 @@ impl Steps for Unhealthy {
     async fn rollback(&self, _: &aq_host_control::Request) -> Result<(), String> {
         Ok(())
     }
-    async fn healthy(&self, expect: Option<&str>, _: Duration) -> bool {
-        expect == Some(self.previous.as_str())
+    async fn healthy(&self, expect: Option<&str>, _: Duration) -> Result<(), String> {
+        match expect == Some(self.previous.as_str()) {
+            true => Ok(()),
+            false => Err(
+                "GET http://127.0.0.1:8080/readyz: HTTP 503 Service Unavailable, database \"down\""
+                    .into(),
+            ),
+        }
+    }
+    fn progress(&self, request: &aq_host_control::Request, phases: &[Mark]) {
+        let progress = Progress {
+            schema: PROGRESS_SCHEMA.into(),
+            operation_id: request.operation_id,
+            phases: phases.to_vec(),
+        };
+        self.spool.write_progress(&progress).unwrap();
+    }
+    async fn logs(&self, _: &aq_host_control::Request, step: &str) -> String {
+        format!("{step}: canary out of credits")
     }
 }
 
@@ -477,19 +520,48 @@ async fn a_failing_health_check_rolls_the_deploy_back_with_a_typed_error() {
     // The next deploy's request names the previous commit; the host's new
     // build is never healthy, so the real executor rolls back.
     git(
-        f.repo.path(),
+        f.forge.path(),
         &["commit", "--quiet", "--allow-empty", "-m", "two"],
     );
-    let next = git(f.repo.path(), &["rev-parse", "HEAD"]);
+    let next = git(f.forge.path(), &["rev-parse", "HEAD"]);
+    // Requested after the first, so it is the last operation whatever its id.
+    f.now.store(T0 + 1_000, Ordering::SeqCst);
+    assert_eq!(
+        git(f.checkout.path(), &["rev-parse", "origin/main"]),
+        f.main
+    );
     let op = Uuid::new_v4();
     let (status, accepted) = f.deploy(op, &next).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    assert_eq!(git(f.checkout.path(), &["rev-parse", "origin/main"]), next);
     assert_eq!(accepted["previous_commit"], json!(f.main));
     let request = f.request_of(op);
     assert!(f.spool().claim(op).unwrap());
+    // The host has started building: the open operation shows it before any receipt.
+    let building = Progress {
+        schema: PROGRESS_SCHEMA.into(),
+        operation_id: op,
+        phases: vec![Mark {
+            phase: Phase::Build,
+            at_ms: T0 + 7,
+        }],
+    };
+    f.spool().write_progress(&building).unwrap();
+    let boot = restarted();
+    assert_eq!(
+        server_control::settle_open(&f.state, &boot).await.unwrap(),
+        None
+    );
+    let open = &f.control(&boot).await["open_operation"];
+    assert_eq!(open["state"], "requested");
+    assert_eq!(
+        open["progress"],
+        json!([{"phase": "build", "at_ms": T0 + 7}])
+    );
     let receipt = execute(
         &Unhealthy {
             previous: f.main.clone(),
+            spool: f.spool(),
         },
         &request,
         &|| T0,
@@ -498,7 +570,6 @@ async fn a_failing_health_check_rolls_the_deploy_back_with_a_typed_error() {
     assert_eq!(receipt.outcome, Outcome::RolledBack);
     f.spool().write_receipt(&receipt).unwrap();
 
-    let boot = restarted();
     assert_eq!(
         server_control::settle_open(&f.state, &boot).await.unwrap(),
         Some(op)
@@ -512,6 +583,378 @@ async fn a_failing_health_check_rolls_the_deploy_back_with_a_typed_error() {
         f.control(&boot).await["deployed_commit"],
         json!(f.main),
         "the failed commit is not deployed"
+    );
+    // The detail keeps the probe and the host's logs, and server.status shows
+    // it to the owner, with every phase the host went through.
+    let detail = format!(
+        "the server was not healthy as {next} within 30 s; last probe: GET http://127.0.0.1:8080/readyz: HTTP 503 Service Unavailable, database \"down\"\n--- host logs (last lines) ---\nhealth: canary out of credits"
+    );
+    assert_eq!(row["detail"], json!(detail));
+    let (status, whole) = f.call("GET", "/api/status", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let last = &whole["control"]["last_operation"];
+    assert_eq!(last["detail"], json!(detail));
+    let phases: Vec<&str> = last["progress"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["phase"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        phases,
+        [
+            "build", "migrate", "activate", "health", "rollback", "health"
+        ]
+    );
+    // Anyone but the owner sees the state without the reason or detail.
+    let brief = &server_control::status(&f.state, &boot, false).await["last_operation"];
+    assert_eq!(brief["state"], "rolled_back");
+    assert_eq!(brief["progress"], last["progress"]);
+    assert!(
+        brief.get("detail").is_none() && brief.get("reason").is_none(),
+        "{brief}"
+    );
+}
+
+/// The host's steps for a build that fails; records every step it is asked for.
+#[derive(Default)]
+struct BuildFails {
+    calls: std::sync::Mutex<Vec<&'static str>>,
+}
+impl BuildFails {
+    fn step(&self, name: &'static str) -> Result<(), String> {
+        self.calls.lock().unwrap().push(name);
+        Ok(())
+    }
+}
+#[async_trait]
+impl Steps for BuildFails {
+    async fn build(&self, _: &aq_host_control::Request, _: &str) -> Result<(), String> {
+        self.calls.lock().unwrap().push("build");
+        Err("build: release.py exit code 1".into())
+    }
+    async fn migrate(&self, _: &aq_host_control::Request, _: &str) -> Result<(), String> {
+        self.step("migrate")
+    }
+    async fn activate(&self, _: &aq_host_control::Request, _: &str) -> Result<(), String> {
+        self.step("activate")
+    }
+    async fn restart(&self, _: &aq_host_control::Request) -> Result<(), String> {
+        self.step("restart")
+    }
+    async fn rollback(&self, _: &aq_host_control::Request) -> Result<(), String> {
+        self.step("rollback")
+    }
+    async fn healthy(&self, _: Option<&str>, _: Duration) -> Result<(), String> {
+        self.step("healthy")
+    }
+}
+
+/// Incident 8a30c0f0: the host's build failed and the old boot settled the
+/// deploy as `build_failed`, yet the commit then booted live through another
+/// path on the host. The boot that runs it corrects the record to `succeeded`
+/// under its own boot id; a boot that still runs the previous build does not.
+#[tokio::test]
+async fn a_failed_build_whose_commit_still_boots_live_is_recorded_as_succeeded_by_that_boot() {
+    let f = started().await;
+    f.settings(false, true, 0).await;
+    let first = Uuid::new_v4();
+    assert_eq!(f.deploy(first, &f.main).await.0, StatusCode::ACCEPTED);
+    let old = server_control::Boot {
+        id: Uuid::new_v4(),
+        at_ms: T0 - 60_000,
+    };
+    f.host_answers(first, Outcome::Succeeded, None, Some(&f.main), &old)
+        .await;
+
+    git(
+        f.forge.path(),
+        &["commit", "--quiet", "--allow-empty", "-m", "two"],
+    );
+    let next = git(f.forge.path(), &["rev-parse", "HEAD"]);
+    f.now.store(T0 + 1_000, Ordering::SeqCst);
+    let op = Uuid::new_v4();
+    let (status, accepted) = f.deploy(op, &next).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let request = f.request_of(op);
+    assert!(f.spool().claim(op).unwrap());
+    let host = BuildFails::default();
+    let receipt = execute(&host, &request, &|| T0 + 2_000).await;
+    assert_eq!(
+        (receipt.outcome, receipt.error),
+        (Outcome::Failed, Some(ErrorCode::BuildFailed))
+    );
+    assert_eq!(
+        *host.calls.lock().unwrap(),
+        ["build"],
+        "a failed build never activates the new commit"
+    );
+    f.spool().write_receipt(&receipt).unwrap();
+
+    // The old boot, still running the previous commit, settles the receipt.
+    assert_eq!(
+        server_control::settle_open(&f.state, &old).await.unwrap(),
+        Some(op)
+    );
+    let row = f.row(op).await;
+    assert_eq!(
+        (row["state"].as_str(), row["error"].as_str()),
+        (Some("failed"), Some("build_failed"))
+    );
+    assert_eq!(row["settled_boot_id"], json!(old.id));
+    assert_eq!(
+        server_control::reconcile_live(&f.state, &old, &f.main)
+            .await
+            .unwrap(),
+        None,
+        "the old boot runs the previous commit: the failure stands"
+    );
+    // A new boot that came back on the previous build changes nothing either.
+    let back = restarted();
+    assert_eq!(
+        server_control::reconcile_live(&f.state, &back, &f.main)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(f.row(op).await["state"], "failed");
+
+    // The commit boots live anyway: that boot records the deploy as succeeded.
+    let live = restarted();
+    assert_eq!(
+        server_control::reconcile_live(&f.state, &live, &next)
+            .await
+            .unwrap(),
+        Some(op)
+    );
+    let row = f.row(op).await;
+    assert_eq!(row["state"], "succeeded");
+    assert_eq!(row["error"], Value::Null);
+    assert_eq!(row["settled_boot_id"], json!(live.id));
+    let detail = row["detail"].as_str().unwrap();
+    assert!(
+        detail.starts_with(&format!("{next} booted live as boot {}", live.id))
+            && detail.contains("the host reported failed (build_failed)")
+            && detail.contains("release.py exit code 1"),
+        "{detail}"
+    );
+    let status = f.control(&live).await;
+    assert_eq!(status["last_operation"]["state"], "succeeded");
+    assert_eq!(status["last_operation"]["settled_boot_id"], json!(live.id));
+    // Once corrected, it stays as it is.
+    assert_eq!(
+        server_control::reconcile_live(&f.state, &live, &next)
+            .await
+            .unwrap(),
+        None
+    );
+    let notices: Vec<String> = sqlx::query_scalar(
+        "SELECT body FROM mailbox_messages WHERE sender->>'kind'='system' AND body LIKE '%booted live%'",
+    )
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains(&format!("server.deploy of {next} succeeded")));
+}
+
+/// The real host commands, except that the server answers healthy only as
+/// `previous`, so a failed activation rolls back.
+struct RollingHost {
+    host: aq_host_control::host::CommandHost,
+    previous: String,
+}
+#[async_trait]
+impl Steps for RollingHost {
+    async fn build(&self, r: &aq_host_control::Request, c: &str) -> Result<(), String> {
+        self.host.build(r, c).await
+    }
+    async fn migrate(&self, _: &aq_host_control::Request, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn activate(&self, r: &aq_host_control::Request, c: &str) -> Result<(), String> {
+        self.host.activate(r, c).await
+    }
+    async fn restart(&self, _: &aq_host_control::Request) -> Result<(), String> {
+        Ok(())
+    }
+    async fn rollback(&self, r: &aq_host_control::Request) -> Result<(), String> {
+        self.host.rollback(r).await
+    }
+    async fn healthy(&self, expect: Option<&str>, _: Duration) -> Result<(), String> {
+        match expect == Some(self.previous.as_str()) {
+            true => Ok(()),
+            false => Err("not the previous build".into()),
+        }
+    }
+    fn take_rollout_failure(&self) -> Option<aq_host_control::rollout::RolloutFailure> {
+        self.host.take_rollout_failure()
+    }
+}
+
+/// Task b5baa037: a deploy whose supervisor rollout exits 1 on a failing
+/// `prove_delivery` probe (a Codex canary out of credits) is recorded with
+/// that probe as its cause and a bounded, redacted tail of the rollout log,
+/// in the operation, `server.status` and the owner notice. A failure with no
+/// identifiable probe keeps the generic cause and the tail.
+#[tokio::test]
+async fn a_failed_supervisor_rollout_is_recorded_with_its_probe_and_log_tail() {
+    use aq_host_control::rollout::{LOG_TAIL_MAX_BYTES, LOG_TAIL_MAX_LINES};
+    let f = started().await;
+    f.settings(false, true, 0).await;
+    let first = Uuid::new_v4();
+    assert_eq!(f.deploy(first, &f.main).await.0, StatusCode::ACCEPTED);
+    f.host_answers(first, Outcome::Succeeded, None, Some(&f.main), &restarted())
+        .await;
+    git(
+        f.forge.path(),
+        &["commit", "--quiet", "--allow-empty", "-m", "two"],
+    );
+    let next = git(f.forge.path(), &["rev-parse", "HEAD"]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("roll-supervisors.log");
+    let script = dir.path().join("activate.sh");
+    let secret = ["hunter", "2", "hunter", "2"].concat();
+    let host = aq_host_control::host::HostConfig::from_toml(&format!(
+        "spool_dir={spool:?}\nhealth_url='http://127.0.0.1:9/readyz'\nbuild=['true']\nrollback=['true']\n\
+         activate=['sh',{script:?}]\nsupervisor_rollout_log={log:?}",
+        spool = f.spool.path().display().to_string(),
+        script = script.display().to_string(),
+        log = log.display().to_string(),
+    ))
+    .unwrap();
+    let host = RollingHost {
+        host: aq_host_control::host::CommandHost::new(host).unwrap(),
+        previous: f.main.clone(),
+    };
+    let deploy = |rollout_log: String| {
+        std::fs::write(
+            &script,
+            format!(
+                "cat > {} <<'LOG'\n{rollout_log}LOG\necho 'Supervisor rollout exited 1' >&2\nexit 1\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        let (f, host, next) = (&f, &host, &next);
+        async move {
+            // Each request later than the last, so it is `last_operation`.
+            f.now.fetch_add(10_000, Ordering::SeqCst);
+            let op = Uuid::new_v4();
+            let (status, accepted) = f.deploy(op, next).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+            let request = f.request_of(op);
+            assert!(f.spool().claim(op).unwrap());
+            let receipt = execute(host, &request, &|| T0).await;
+            assert_eq!(receipt.outcome, Outcome::RolledBack);
+            f.spool().write_receipt(&receipt).unwrap();
+            let boot = restarted();
+            assert_eq!(
+                server_control::settle_open(&f.state, &boot).await.unwrap(),
+                Some(op)
+            );
+            op
+        }
+    };
+
+    let mut failing: String = (1..=200).map(|i| format!("roll: step {i}\n")).collect();
+    failing.push_str("prove_delivery cursor_advanced ok\n");
+    failing.push_str(
+        "prove_delivery fresh_command: FAIL canary=codex-canary (insufficient credits)\n",
+    );
+    failing.push_str(&format!("codex: OPENAI_API_KEY={secret}\n"));
+    let op = deploy(failing).await;
+    let row = f.row(op).await;
+    assert_eq!(
+        (row["state"].as_str(), row["error"].as_str()),
+        (Some("rolled_back"), Some("activation_failed"))
+    );
+    let cause = "supervisor rollout failed: prove_delivery probe fresh_command (canary codex-canary) failed";
+    assert!(
+        row["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("activate: {cause}\n")),
+        "{row}"
+    );
+    let rollout = &row["rollout"];
+    assert_eq!(rollout["probe"], "fresh_command");
+    assert_eq!(rollout["canary"], "codex-canary");
+    let tail = rollout["log_tail"].as_str().unwrap();
+    assert!(tail.len() <= LOG_TAIL_MAX_BYTES && tail.lines().count() == LOG_TAIL_MAX_LINES);
+    assert!(
+        tail.contains("prove_delivery fresh_command: FAIL"),
+        "{tail}"
+    );
+    assert!(
+        tail.contains("OPENAI_API_KEY=[redacted]") && !tail.contains(&secret),
+        "{tail}"
+    );
+    assert!(!tail.contains("roll: step 100\n"), "only the last lines");
+
+    // server.status (the owner's /api/status) shows the probe and the tail.
+    let (_, whole) = f.call("GET", "/api/status", None).await;
+    let last = &whole["control"]["last_operation"];
+    assert_eq!(last["operation_id"], json!(op));
+    assert_eq!(last["rollout"]["probe"], "fresh_command");
+    assert_eq!(last["rollout"]["log_tail"], tail);
+    // A viewer and server.deployment see the probe but not the log.
+    let boot = server_control::boot();
+    let brief = &server_control::status(&f.state, boot, false).await["last_operation"];
+    assert_eq!(brief["rollout"]["probe"], "fresh_command");
+    assert_eq!(brief["rollout"]["canary"], "codex-canary");
+    assert!(
+        brief["rollout"].get("log_tail").is_none(),
+        "a viewer does not see the log: {brief}"
+    );
+
+    // The owner notice names the probe and carries the tail.
+    let notice: String = sqlx::query_scalar(
+        "SELECT body FROM mailbox_messages WHERE sender->>'kind'='system' AND body LIKE $1",
+    )
+    .bind(format!("%{op}%"))
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(notice.contains(&format!("Cause: {cause}.")), "{notice}");
+    assert!(
+        notice.contains("Supervisor rollout log (last lines, redacted):\n")
+            && notice.contains("prove_delivery fresh_command: FAIL")
+            && !notice.contains(&secret),
+        "{notice}"
+    );
+
+    // Nothing identifies a probe: the generic cause and the tail.
+    let op = deploy("roll: pulling images\nroll: canary did not answer\n".into()).await;
+    let row = f.row(op).await;
+    let detail = row["detail"].as_str().unwrap();
+    assert!(
+        detail.starts_with("activate: `sh ") && detail.contains("Supervisor rollout exited 1"),
+        "{detail}"
+    );
+    assert_eq!(row["rollout"]["probe"], Value::Null);
+    assert_eq!(
+        row["rollout"]["log_tail"],
+        "roll: pulling images\nroll: canary did not answer"
+    );
+    let (_, whole) = f.call("GET", "/api/status", None).await;
+    assert_eq!(
+        whole["control"]["last_operation"]["rollout"]["log_tail"],
+        row["rollout"]["log_tail"]
+    );
+    let notice: String = sqlx::query_scalar(
+        "SELECT body FROM mailbox_messages WHERE sender->>'kind'='system' AND body LIKE $1",
+    )
+    .bind(format!("%{op}%"))
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(
+        notice.contains("Supervisor rollout exited 1")
+            && notice.contains("no failing prove_delivery probe was identified")
+            && notice.contains("roll: canary did not answer"),
+        "{notice}"
     );
 }
 

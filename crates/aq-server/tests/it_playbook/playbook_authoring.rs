@@ -35,6 +35,8 @@ pub(super) struct Host {
     stored: bool,
     pub(super) runner:
         Option<Arc<aq_playbook_host::runner::Engine<aq_playbook_host::runner::MemoryStorage>>>,
+    /// The start-up reinstall's state, when a test reads it.
+    reinstalls: Option<authoring::complete::reinstall::Reinstalls>,
 }
 
 /// A fake engine and grant store: it records installs, grants and activations.
@@ -53,6 +55,24 @@ struct Engine {
     /// whether the delete had to wait is recorded.
     delete_during_activation: Option<i64>,
     delete_waited: Option<bool>,
+    /// The next this many installs and activations are refused as the
+    /// server's engine refuses them while its bridge is busy.
+    overloaded: usize,
+    /// Every activation for this source is refused.
+    refuses_source: Option<String>,
+}
+
+/// What the server's deployer answers while the engine bridge is busy.
+fn capacity_exhausted() -> Error {
+    Error::Conflict("The playbook engine refused: playbook_capacity_exhausted".into())
+}
+
+impl Engine {
+    fn busy(&mut self) -> bool {
+        let busy = self.overloaded > 0;
+        self.overloaded = self.overloaded.saturating_sub(1);
+        busy
+    }
 }
 
 impl authoring::Deployer for Host {
@@ -60,6 +80,22 @@ impl authoring::Deployer for Host {
         &self,
         bindings: &[String],
     ) -> authoring::Result<BTreeMap<String, authoring::model::Artifact>> {
+        #[cfg(feature = "scoped_playbooks")]
+        if self.runner.is_none() {
+            let rows: Vec<(String, sqlx::types::Json<authoring::model::Artifact>)> =
+                sqlx::query_as(
+                    "SELECT s.binding,r.artifact FROM playbook_sources s
+                 JOIN playbook_authoring_runs r ON r.source_id=s.id AND r.active
+                 WHERE s.binding=ANY($1) AND s.deleted_at_ms IS NULL",
+                )
+                .bind(bindings)
+                .fetch_all(&self.pool)
+                .await?;
+            return Ok(rows
+                .into_iter()
+                .map(|(binding, artifact)| (binding, artifact.0))
+                .collect());
+        }
         let state = self.runner.as_ref().unwrap().snapshot().unwrap();
         Ok(bindings
             .iter()
@@ -74,6 +110,9 @@ impl authoring::Deployer for Host {
     }
     async fn install(&self, artifact: &authoring::model::Artifact) -> authoring::Result<()> {
         let mut engine = self.engine.lock().unwrap();
+        if engine.busy() {
+            return Err(capacity_exhausted());
+        }
         engine.installed.insert(artifact.digest.clone());
         if let Some(runner) = &self.runner {
             runner.install(artifact.clone()).unwrap();
@@ -118,6 +157,9 @@ impl authoring::Deployer for Host {
         let mut engine = self.engine.lock().unwrap();
         if engine.refuses_activation {
             return Err(Error::Conflict("the engine is busy".into()));
+        }
+        if engine.busy() || engine.refuses_source.as_deref() == Some(_source) {
+            return Err(capacity_exhausted());
         }
         assert!(
             engine.installed.contains(digest),
@@ -167,6 +209,30 @@ fn clock_ms() -> i64 {
 }
 
 impl authoring::Server for Host {
+    #[cfg(feature = "scoped_playbooks")]
+    fn supervisor(&self, extensions: &axum::http::Extensions) -> Option<(Uuid, Option<Uuid>)> {
+        aq_supervisor_control::read::delegated_supervisor(extensions)
+            .map(|s| (s.actor_id, s.project_id))
+    }
+
+    #[cfg(feature = "scoped_playbooks")]
+    async fn compile_notice(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        project: Option<Uuid>,
+        body: &str,
+    ) -> authoring::Result<()> {
+        sqlx::query("CREATE TABLE IF NOT EXISTS test_compile_notices (project_id UUID, body TEXT)")
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query("INSERT INTO test_compile_notices(project_id,body) VALUES($1,$2)")
+            .bind(project)
+            .bind(body)
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
+    }
+
     async fn config(&self) -> authoring::Result<authoring::Config> {
         Ok(authoring::Config {
             keep_finished_runs: 3,
@@ -176,6 +242,9 @@ impl authoring::Server for Host {
     }
     fn now_ms(&self) -> i64 {
         clock_ms()
+    }
+    fn reinstalls(&self) -> authoring::complete::reinstall::Reinstalls {
+        self.reinstalls.clone().unwrap_or_default()
     }
     async fn submit(&self, id: Uuid, request: &Request) -> authoring::Result<()> {
         (request.validate()).map_err(|e| Error::Invalid(e.to_string()))?;
@@ -249,6 +318,7 @@ async fn setup() -> (TestDb, Host) {
         engine: Arc::default(),
         stored: false,
         runner: None,
+        reinstalls: None,
     };
     (db, host)
 }
@@ -571,7 +641,13 @@ mod owner_api;
 mod reconciliation;
 mod recovery;
 mod registration;
+mod reinstall;
 mod requests;
 mod results;
+mod scoped;
+#[cfg(feature = "scoped_playbooks")]
+mod scoped_feedback;
+#[cfg(feature = "scoped_playbooks")]
+mod scoped_supervision;
 mod settings_sources;
 mod supersession;

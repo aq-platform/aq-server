@@ -117,6 +117,47 @@ async fn onboard_github_repo_creates_binding_and_retained_base() {
 }
 
 #[tokio::test]
+async fn onboarding_accepts_classified_nested_lfs_and_refuses_untrusted_checkout_profiles() {
+    for cause in [None, Some("unsupported_filter"), Some("untrusted_endpoint")] {
+        let o = onboarding().await;
+        let repository = Uuid::from_u128(2);
+        let specifics = if let Some(cause) = cause {
+            json!({"source_refusal_v1":{
+                "repository_id":repository,"binding_generation":1,"checkout_head":HEAD,
+                "cause":cause,"path": if cause == "unsupported_filter" { "design/.gitattributes" } else { ".lfsconfig" }
+            }})
+        } else {
+            json!({"source_inventory_v1":{
+                "repository_id":repository,"binding_generation":1,"checkout_head":HEAD,"submodules":[],
+                "lfs_v1":{"repository_id":repository,"binding_generation":1,"checkout_head":HEAD,
+                    "manifest_sha256":"a".repeat(64),"manifest_size":240}
+            }})
+        };
+        o.fake.lock().unwrap().source_profile = specifics.as_object().cloned();
+        let (status, result) = onboard(&o, request(&o, Uuid::new_v4())).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        match cause {
+            None => assert_eq!(result["step"], "bound"),
+            Some(cause) => {
+                assert_eq!(result["step"], "refused");
+                let path = if cause == "unsupported_filter" {
+                    "design/.gitattributes"
+                } else {
+                    ".lfsconfig"
+                };
+                assert!(
+                    result["refusal"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains(path),
+                    "{result}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn unsupported_repo_profile_refused_with_reason() {
     let o = onboarding().await;
     for (reason, source, arrange, credential) in refusal_cases() {

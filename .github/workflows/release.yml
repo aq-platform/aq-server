@@ -234,7 +234,19 @@ jobs:
           AQ_SMOKE_OFFICIAL: '1'
           AQ_SMOKE_SERVER_IMAGE: ${{ steps.images.outputs.server }}
           AQ_SMOKE_WORKER_IMAGE: ${{ steps.images.outputs.worker }}
+          AQ_SMOKE_EVIDENCE_DIR: ${{ runner.temp }}/release-smoke
         run: scripts/execution-smoke
+
+      # evidence.json and git-runtime-qualification.json: the pushed digests,
+      # their aq-git build attestations and the candidate manifests a rollback
+      # selects (docs/operations/git-runtime-pins.md).
+      - name: Retain the release image qualification
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-image-qualification
+          path: ${{ runner.temp }}/release-smoke
+          if-no-files-found: ignore
 
       - name: Build and push the release image
         id: release_image

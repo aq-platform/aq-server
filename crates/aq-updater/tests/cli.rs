@@ -8,6 +8,11 @@ use aq_release::{
 };
 use aq_updater::journal::{InFlight, Journal, JournalState, lock, read_history};
 use chrono::Utc;
+use nix::sys::signal::{
+    Signal::{SIGHUP, SIGINT, SIGTERM},
+    kill,
+};
+use nix::unistd::Pid;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -584,15 +589,6 @@ fn spawn_with_path(h: &H, bin: &Path, args: &[&str]) -> std::process::Child {
         .unwrap()
 }
 
-fn signal(pid: u32, sig: &str) {
-    let ok = Command::new("kill")
-        .args([sig, &pid.to_string()])
-        .status()
-        .unwrap()
-        .success();
-    assert!(ok, "kill {sig} {pid}");
-}
-
 /// Ctrl-C, a dropped SSH session or a SIGTERM during a manual install never
 /// kill aq-updater mid-operation: the running docker command completes and
 /// its outcome is recorded.
@@ -602,8 +598,9 @@ fn install_finishes_through_interrupts() {
     let bin = slow_docker(&h.root, "pull");
     let child = spawn_with_path(&h, &bin, &["install", "1.2.3"]);
     wait_for(&h.root.join("started"), "docker pull to start");
-    for sig in ["-INT", "-HUP", "-TERM", "-INT"] {
-        signal(child.id(), sig);
+    let pid = Pid::from_raw(child.id().try_into().unwrap());
+    for sig in [SIGINT, SIGHUP, SIGTERM, SIGINT] {
+        kill(pid, sig).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     let o = child.wait_with_output().unwrap();
@@ -647,8 +644,9 @@ fn restore_previous_finishes_through_interrupts() {
     }
     let child = spawn_with_path(&h, &bin, &["restore-previous"]);
     wait_for(&h.root.join("started"), "docker compose to start");
-    for sig in ["-HUP", "-INT", "-TERM"] {
-        signal(child.id(), sig);
+    let pid = Pid::from_raw(child.id().try_into().unwrap());
+    for sig in [SIGHUP, SIGINT, SIGTERM] {
+        kill(pid, sig).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     let o = child.wait_with_output().unwrap();

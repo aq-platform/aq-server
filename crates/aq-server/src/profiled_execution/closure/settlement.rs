@@ -132,7 +132,12 @@ pub async fn settle(
         if request.binding != binding {
             return Err(AppError::Internal);
         }
-        if attest.is_some() || !request.evidence.proves_never_started() {
+        // A launch the worker refused before its harness started because a
+        // required service was unavailable (its recorded service evidence) never
+        // ran either; `closed_launch::used` below still refuses any history or effect.
+        let proven = request.evidence.proves_never_started()
+            || service_refused_locked(&mut tx, attempt).await?;
+        if attest.is_some() || !proven {
             let now = (state.clock)().timestamp_millis();
             let checked = closed_launch::check(&mut tx, attempt, attest, now).await;
             if let Err(code) = checked.map_err(mapped)? {
@@ -195,10 +200,34 @@ pub async fn settle(
         .await
         .map_err(database)?;
     tx.commit().await.map_err(database)?;
+    let error = match closure {
+        Some(_) => "launch_closed: the worker closed the launch before the agent started",
+        None => "granted_never_started: the agent did not start before its launch deadline",
+    };
+    crate::profiled_execution::launch_health::failed(state, attempt, error).await;
     Ok(ClosureSettlement::Settled)
 }
 
-async fn source_receipt_locked(
+/// Whether the worker's launch-closure service evidence names a required
+/// service it could not provide (`required_service_unavailable`).
+async fn service_refused_locked(
+    tx: &mut Transaction<'_, Postgres>,
+    attempt: Uuid,
+) -> Result<bool, AppError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM attempt_service_provisioning p
+           CROSS JOIN LATERAL jsonb_array_elements(p.evidence->'services') s
+           WHERE p.attempt_id=$1 AND p.report='launch_closure'
+             AND s->>'status'='unavailable' AND s->>'reason'=$2)",
+    )
+    .bind(attempt)
+    .bind(aq_admission::service_provisioning::REQUIRED_SERVICE_UNAVAILABLE)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(database)
+}
+
+pub(crate) async fn source_receipt_locked(
     tx: &mut Transaction<'_, Postgres>,
     attempt: Uuid,
 ) -> Result<ArtifactRef, AppError> {

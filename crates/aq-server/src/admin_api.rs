@@ -101,17 +101,22 @@ struct StatusResponse {
     update: serde_json::Value,
     /// `[workers.install]`: the hosted worker installer as published now.
     worker_install: Option<serde_json::Value>,
-    /// This boot, the deployed commit and `server.restart` / `server.deploy`.
+    /// This boot, the deployed commit and `server.restart` / `server.deploy`
+    /// (for the owner with each operation's reason and detail).
     control: serde_json::Value,
 }
 
-async fn status(State(state): State<AppState>, _user: CurrentUser) -> Json<StatusResponse> {
+async fn status(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+) -> Json<StatusResponse> {
+    let owner = user.role == Role::Owner;
     Json(StatusResponse {
         version: version_info(),
         health: "ok",
         update: crate::updates::status_summary(&state),
         worker_install: state.config.workers.install.published(),
-        control: crate::server_control::status(&state, crate::server_control::boot()).await,
+        control: crate::server_control::status(&state, crate::server_control::boot(), owner).await,
     })
 }
 

@@ -13,7 +13,7 @@
 //!
 //! After a restart, [`stranded`] lists runs stopped before step 2 and
 //! [`in_flight`] lists runs between steps 2 and 4.
-use crate::{Error, Host, Result, facts_digest, now_ms, record_digest, source_digest, store};
+use crate::{Error, Host, Result, facts_digest, now_ms, source_digest, store};
 use aq_internal_work::Purpose;
 use serde_json::Value;
 use sqlx::{
@@ -101,7 +101,7 @@ pub struct Finished {
     pub question: Option<Value>,
     pub unable: Option<Value>,
     pub refusal: Option<String>,
-    pub refusal_code: Option<&'static str>,
+    pub refusal_code: Option<String>,
     /// The document a saved run was authored from.
     pub markdown: Option<String>,
     /// The cases a saved run was saved with, as the agent wrote them.
@@ -132,6 +132,7 @@ fn not_found(source: &str) -> Error {
 
 /// What one request read: the host's Markdown revision and the digests.
 struct Read {
+    before_self_activation: Option<String>,
     revision: i64,
     source: String,
     facts: String,
@@ -153,20 +154,64 @@ struct Read {
 /// under the source's row lock, after checking that what was read is still
 /// current, so this holds across server processes.
 pub async fn requested<H: Host>(host: &H, source: &str) -> Result<Option<i64>> {
+    requested_at(host, source, None).await
+}
+
+pub(crate) async fn requested_at<H: Host>(
+    host: &H,
+    source: &str,
+    expected: Option<u64>,
+) -> Result<Option<i64>> {
+    requested_by(host, source, expected, None).await
+}
+
+pub(crate) async fn requested_by<H: Host>(
+    host: &H,
+    source: &str,
+    expected: Option<u64>,
+    by: Option<&Value>,
+) -> Result<Option<i64>> {
     let pool = host.as_ref();
     store::require_parent(pool, source).await?;
     for _ in 0..READS {
         let record = (store::get(pool, source).await?).ok_or_else(|| not_found(source))?;
-        let (markdown, markdown_revision) = host.markdown(&record).await?;
+        if expected.is_some_and(|revision| revision != record.revision) {
+            return Err(Error::Conflict("The playbook revision changed".into()));
+        }
+        let (markdown, markdown_revision) = crate::source::markdown(host, &record).await?;
         let facts = host.facts(&record).await?;
+        // The first save adds this binding to its own callable catalog.
+        // Compare against the pre-save catalog only for deduplication of an
+        // active save. Running and explicit compiles retain the full record.
+        let owner_tests = crate::owner_tests::list(pool, source).await?;
+        let owner_tests_revision = crate::owner_tests::revision(pool, source).await?;
+        let before_self_activation = (cfg!(feature = "scoped_playbooks")
+            && record.callees.contains(&record.binding))
+        .then(|| {
+            let mut previous = record.clone();
+            previous
+                .callees
+                .retain(|binding| binding != &record.binding);
+            crate::owner_tests::record_digest(&previous, &owner_tests, owner_tests_revision)
+        });
         let read = Read {
+            before_self_activation,
             revision: i64::try_from(markdown_revision)
                 .map_err(|_| Error::Host(format!("{source} has an out-of-range revision")))?,
             source: source_digest(&markdown),
             facts: facts_digest(&facts),
-            record: record_digest(&record),
+            record: crate::owner_tests::record_digest(&record, &owner_tests, owner_tests_revision),
         };
-        if let Some(run) = record_read(pool, source, record.revision, &read).await? {
+        if let Some(run) = record_read(
+            pool,
+            source,
+            record.revision,
+            &read,
+            by,
+            cfg!(feature = "scoped_playbooks") && expected.is_some(),
+        )
+        .await?
+        {
             return Ok(run);
         }
     }
@@ -182,6 +227,8 @@ async fn record_read(
     source: &str,
     record_revision: u64,
     read: &Read,
+    by: Option<&Value>,
+    force: bool,
 ) -> Result<Option<Option<i64>>> {
     let mut tx = pool.begin().await?;
     let row: Option<(i64, i64)> = sqlx::query_as(
@@ -195,7 +242,7 @@ async fn record_read(
     if revision(stored)? != record_revision {
         return Ok(None);
     }
-    if read.revision < seen {
+    if !cfg!(feature = "scoped_playbooks") && read.revision < seen {
         tracing::debug!(
             source,
             "authoring request read older Markdown than one before it"
@@ -211,15 +258,16 @@ async fn record_read(
     let unchanged: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM playbook_authoring_runs WHERE source_id=$1
             AND status='saved' AND active AND source_digest=$2 AND facts_digest=$3
-            AND record_digest=$4)",
+            AND (record_digest=$4 OR record_digest=$5))",
     )
     .bind(source)
     .bind(&read.source)
     .bind(&read.facts)
     .bind(&read.record)
+    .bind(&read.before_self_activation)
     .fetch_one(&mut *tx)
     .await?;
-    if unchanged {
+    if unchanged && !force {
         tracing::debug!(source, "playbook source unchanged since its active run");
         supersede(&mut *tx, source, i64::MAX, now).await?;
         tx.commit().await?;
@@ -240,16 +288,33 @@ async fn record_read(
         tx.commit().await?;
         return Ok(Some(Some(id)));
     }
-    let id = read.insert(&mut tx, source, now).await?;
+    #[cfg(feature = "scoped_playbooks")]
+    if by.is_some_and(|actor| actor["kind"] == "supervisor")
+        && crate::library::supervision::exhausted(&mut tx, source, now).await?
+    {
+        tx.commit().await?;
+        return Err(Error::Conflict(
+            "The supervisor repair limit was reached. This playbook has been escalated.".into(),
+        ));
+    }
+    let id = read.insert(&mut tx, source, now, by).await?;
     tx.commit().await?;
     Ok(Some(Some(id)))
 }
 
 impl Read {
-    async fn insert(&self, db: &mut sqlx::PgConnection, source: &str, now: i64) -> Result<i64> {
+    async fn insert(
+        &self,
+        db: &mut sqlx::PgConnection,
+        source: &str,
+        now: i64,
+        by: Option<&Value>,
+    ) -> Result<i64> {
         let id: i64 = sqlx::query_scalar(
             "INSERT INTO playbook_authoring_runs(source_id,source_revision,source_digest,
-            facts_digest,record_digest,created_at_ms) VALUES($1,$2,$3,$4,$5,$6) RETURNING id",
+            facts_digest,record_digest,created_at_ms,description,started_by,compile_notice_pending) VALUES($1,$2,$3,$4,$5,$6,
+            (SELECT CASE WHEN $7 THEN COALESCE(description_markdown,markdown) ELSE NULL END FROM playbook_sources WHERE id=$1),
+            CASE WHEN $7 THEN COALESCE($8::jsonb,jsonb_build_object('kind','agent','name','AQ')) END,$7) RETURNING id",
         )
         .bind(source)
         .bind(self.revision)
@@ -257,6 +322,8 @@ impl Read {
         .bind(&self.facts)
         .bind(&self.record)
         .bind(now)
+        .bind(cfg!(feature = "scoped_playbooks"))
+        .bind(by)
         .fetch_one(&mut *db)
         .await?;
         supersede(&mut *db, source, id, now).await?;
@@ -346,7 +413,9 @@ pub(crate) async fn finish_in(
         "UPDATE playbook_authoring_runs SET status=$2,active=$3,artifact_digest=$4,artifact=$5,
             previous_digest=$6,comparison=$7,cases=$8,question=$9,unable=$10,refusal=$11,
             finished_at_ms=$12,markdown=$13,case_files=$14,
-            activated_at_ms=CASE WHEN $3 THEN $12 END,deployed=NOT $3 WHERE id=$1",
+            activated_at_ms=CASE WHEN $3 THEN $12 END,deployed=NOT $3,
+            compile_notice_pending=CASE WHEN $15 AND started_by IS NOT NULL AND parent_run_id IS NULL
+                THEN $2<>'saved' ELSE compile_notice_pending END WHERE id=$1",
     )
     .bind(run)
     .bind(finished.status.as_str())
@@ -362,9 +431,23 @@ pub(crate) async fn finish_in(
     .bind(now_ms())
     .bind(&finished.markdown)
     .bind(finished.case_files.as_ref().map(Json))
+    .bind(cfg!(feature = "scoped_playbooks"))
     .execute(&mut *conn)
     .await?;
-    if let Some(code) = finished.refusal_code {
+    #[cfg(feature = "scoped_playbooks")]
+    if finished.status == Ended::Saved {
+        crate::library::supervision::saved(conn, &source).await?;
+    } else if sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM playbook_authoring_runs
+        WHERE id=$1 AND parent_run_id IS NULL AND started_by->>'kind'='supervisor')",
+    )
+    .bind(run)
+    .fetch_one(&mut *conn)
+    .await?
+    {
+        crate::library::supervision::exhausted(conn, &source, now_ms()).await?;
+    }
+    if let Some(code) = &finished.refusal_code {
         sqlx::query("UPDATE playbook_authoring_runs SET refusal_code=$2 WHERE id=$1")
             .bind(run)
             .bind(code)

@@ -971,8 +971,10 @@ Scheduling reasons in an idle-slot finding count **poll decisions in the latest
 recorded scheduling minute**, including repeated polls and poll-level decisions
 without a task. They are not counts of distinct ready tasks, may exceed the ready
 count, and are sampled independently of capacity. Observed task IDs are distinct
-within each reason; they describe the observed ready page, not an exhaustive
-inventory of all affected tasks. Reasons are bounded to five per finding, with
+within each reason: the tasks whose decision with that reason was seen during
+the minute. They describe the observed ready page, not an exhaustive inventory
+of all affected tasks. Each task keeps one decision row per reason and cause,
+with a count and its first and last time seen. Reasons are bounded to five per finding, with
 `project_node_ineligible` retained first when present.
 
 Each worker poll starts a project's ready scan at the saved cursor, reads eight

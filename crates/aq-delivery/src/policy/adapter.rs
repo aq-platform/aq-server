@@ -144,7 +144,25 @@ pub struct CheckProgress {
 pub struct MergeObservation {
     pub pull: Option<PullRequest>,
     pub queue_entry: Option<QueueEntry>,
+    /// Display only. GitHub can report the merge group's commit on a live
+    /// entry. This never supplies enqueue timing or authorizes a retry.
+    pub queue_membership: Option<QueueEntry>,
     pub required_progress: Option<CheckProgress>,
+    /// Delivery checks the migration catalog immediately before a forge write.
+    pub verify_migrations: bool,
+    /// Present when the merge runs under the durable task admission lock.
+    pub dispatch: Option<crate::admission_holds::MergeDispatch>,
+}
+
+impl MergeObservation {
+    pub(crate) async fn reserve_dispatch(&self) -> GitHubResult<bool> {
+        match &self.dispatch {
+            Some(dispatch) => dispatch.reserve().await.map_err(|_| {
+                GitHubApiError::Protocol("could not reserve the merge dispatch".into())
+            }),
+            None => Ok(true),
+        }
+    }
 }
 
 pub struct QueueEntry {
@@ -201,6 +219,9 @@ pub enum MergeOutcome {
         sha: String,
     },
     Conflict,
+    MigrationOrderConflict {
+        message: String,
+    },
     /// GitHub positively observed that the tracked head is behind its base.
     Behind,
     /// GitHub 405: not mergeable now (protection, pending checks, ...), or
@@ -314,6 +335,15 @@ pub enum RemovalProvenance {
     Unknown,
 }
 
+/// What [`GitHubAdapter::rerun_failed_jobs`] did for a head (P36).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rerun {
+    /// The failed workflow runs of the head were asked to run again.
+    Requested,
+    /// No workflow run of the head failed: nothing to rerun.
+    NothingToRerun,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum BranchDeletion {
@@ -337,6 +367,25 @@ pub trait GitHubAdapter: Send + Sync {
         title: &str,
         body: &str,
     ) -> GitHubResult<PullRequest>;
+    /// Read any open PR for this branch, including one targeting another base.
+    async fn branch_open_pull_request(
+        &self,
+        _repo: &GitHubRepository,
+        _head: &str,
+    ) -> GitHubResult<Option<PullRequest>> {
+        Err(GitHubApiError::Unconfigured)
+    }
+    /// Recover a fresh opening by its operation marker, even if it has since
+    /// closed. Historical PRs belonging to other operations are never reused.
+    async fn open_fresh_or_find(
+        &self,
+        _operation: uuid::Uuid,
+        _repo: &GitHubRepository,
+        _branches: (&str, &str),
+        _text: (&str, &str),
+    ) -> GitHubResult<PullRequest> {
+        Err(GitHubApiError::Unconfigured)
+    }
     /// [`Self::open_or_find`], skipping the pull requests `retired` names:
     /// finished pull requests of earlier results of the same task branch
     /// (task 5e6ef613). A new result of the branch gets a new pull request.
@@ -351,6 +400,30 @@ pub trait GitHubAdapter: Send + Sync {
         self.open_or_find(repo, head_branch, base_branch, title, body)
             .await
     }
+    /// [`Self::open_or_find_after`], opening a new pull request as a draft
+    /// (a task agent's check run, P34). An open pull request is found as is.
+    async fn open_draft_or_find(
+        &self,
+        repo: &GitHubRepository,
+        branches: (&str, &str),
+        text: (&str, &str),
+        retired: &[u64],
+    ) -> GitHubResult<PullRequest> {
+        self.open_or_find_after(repo, branches, text, retired).await
+    }
+    /// Mark a draft pull request ready for review; a ready one stays ready.
+    async fn ready_for_review(&self, _repo: &GitHubRepository, _pr: u64) -> GitHubResult<()> {
+        Err(GitHubApiError::Unconfigured)
+    }
+    /// Rerun the failed GitHub Actions workflow runs of commit `head_sha`
+    /// (`rerun-failed-jobs`, P36). GitHub queues the new attempt when it answers.
+    async fn rerun_failed_jobs(
+        &self,
+        _repo: &GitHubRepository,
+        _head_sha: &str,
+    ) -> GitHubResult<Rerun> {
+        Err(GitHubApiError::Unconfigured)
+    }
     /// One read of the PR: its state and head. Safe to poll.
     async fn pull_request(&self, repo: &GitHubRepository, pr: u64) -> GitHubResult<PullRequest>;
     /// Whether the branch backs an open draft PR in this repository.
@@ -359,6 +432,16 @@ pub trait GitHubAdapter: Send + Sync {
         _repo: &GitHubRepository,
         _head_branch: &str,
     ) -> GitHubResult<bool> {
+        Err(GitHubApiError::Unconfigured)
+    }
+    /// Leave one repair finding on the existing PR, keyed by the repair task.
+    async fn repair_finding(
+        &self,
+        _repo: &GitHubRepository,
+        _pr: u64,
+        _repair: uuid::Uuid,
+        _body: &str,
+    ) -> GitHubResult<()> {
         Err(GitHubApiError::Unconfigured)
     }
     /// Read a numbered PR and its merge metadata. Both branches must belong
@@ -460,8 +543,11 @@ pub trait GitHubAdapter: Send + Sync {
         expected_head_sha: &str,
         expected_base: &str,
         queue: QueueWait<'_>,
-        _observation: &mut MergeObservation,
+        observation: &mut MergeObservation,
     ) -> GitHubResult<MergeOutcome> {
+        if !observation.reserve_dispatch().await? {
+            return Ok(MergeOutcome::Queued);
+        }
         self.merge(repo, pr, method, expected_head_sha, expected_base, queue)
             .await
     }
@@ -470,6 +556,24 @@ pub trait GitHubAdapter: Send + Sync {
     /// `dequeuePullRequest`). `false` when it had no queue entry, so nothing
     /// was removed.
     async fn dequeue(&self, _repo: &GitHubRepository, _pr: u64) -> GitHubResult<bool> {
+        Err(GitHubApiError::Unconfigured)
+    }
+    /// Read queue membership alongside a verified REST pull request observation.
+    async fn queue_membership(
+        &self,
+        _repo: &GitHubRepository,
+        _pull: &PullRequest,
+    ) -> GitHubResult<Option<QueueEntry>> {
+        Err(GitHubApiError::Unconfigured)
+    }
+    /// Admit the exact head to the merge queue. Returns false if that head is
+    /// already queued.
+    async fn enqueue(
+        &self,
+        _repo: &GitHubRepository,
+        _pr: u64,
+        _expected_head_sha: &str,
+    ) -> GitHubResult<bool> {
         Err(GitHubApiError::Unconfigured)
     }
     async fn branch_head(

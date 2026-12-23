@@ -24,8 +24,8 @@ mod tests;
 pub use channel::{AgentChannel, ChannelConfig, NodeLink, sweep};
 #[cfg(feature = "environment-try")]
 pub use checkpoint::{
-    COMMIT_PATH, Checkpoint, CheckpointError, CheckpointFuture, CheckpointGuard,
-    MAX_COMMIT_MESSAGE, TRY_PATH,
+    COMMIT_PATH, Checkpoint, CheckpointError, CheckpointFuture, CheckpointGuard, CommitRecord,
+    FETCH_PATH, Fetch, MAX_COMMIT_MESSAGE, TRY_PATH,
 };
 pub use forward::{AGENT_PREFIXES, NODE_PREFIXES, agent_path, node_origin};
 pub use issuer::{AttemptIdentity, CredentialIssuer, IssueError, IssueFuture, Issued, NodeIssuer};
@@ -96,11 +96,14 @@ fn token_shapes<'a>(
         .windows(prefix.len())
         .enumerate()
         .filter_map(move |(at, w)| {
+            if w != prefix {
+                return None;
+            }
             let tail = bytes[at + prefix.len()..]
                 .iter()
                 .take_while(|b| token(b))
                 .count();
-            (w == prefix && tail >= min_tail).then(|| &bytes[at..at + prefix.len() + tail])
+            (tail >= min_tail).then(|| &bytes[at..at + prefix.len() + tail])
         })
 }
 

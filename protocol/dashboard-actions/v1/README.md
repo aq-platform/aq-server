@@ -483,3 +483,13 @@ id>,revision:<new generation>}]` and affected entity
 `{type:"swarm",id:"owner-availability",revision:<new generation>}`. A stale
 generation is `conflict` with `current_versions {owner_availability:<live
 generation>}`; nothing is written. `reason` is optional.
+
+Cross-project blockers use `task.dependency.cross_project.add` with
+`project_id`, `expected_version`, `blocker_project_id`, `blocker_id`, and optional
+`resume_held`. `task.dependency.cross_project.remove` takes `project_id`,
+`expected_version`, and `edge_id`. Both have a task subject and an operation ID;
+`expected_versions.task` and the subject revision must match `expected_version`.
+They are available to global supervisors and to project supervisors for subjects
+in their project. They use the action audit journal and Graph's cross-project
+endpoint; the subject version guards the atomic edge edit. The add command
+shares the local add command's limit-hold override semantics.

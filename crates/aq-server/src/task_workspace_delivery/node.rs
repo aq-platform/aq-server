@@ -22,6 +22,8 @@ use uuid::Uuid;
 #[serde(deny_unknown_fields)]
 struct Report {
     workspaces: Vec<Output>,
+    #[serde(default)]
+    checkpoint_operation_id: Option<Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -160,9 +162,9 @@ async fn record(
             repository_id,
             binding_generation: grant.binding_generation,
         };
-        let reference = grant.grant.task_ref;
-        let lease = grant.grant.lease;
-        let base = grant.checkout_head;
+        let reference = &grant.grant.task_ref;
+        let lease = grant.grant.lease.as_deref();
+        let base = &grant.checkout_head;
         let storage = &state
             .source_retention
             .as_ref()
@@ -170,13 +172,20 @@ async fn record(
             .config
             .git_socket;
         let actual = SocketGit::new(storage)
-            .show_ref(&target, &reference)
+            .show_ref(&target, reference)
             .await
             .map_err(|_| AppError::UpdatesUnavailable("central Git unavailable".into()))?;
-        if !observed(&output.result, &base, lease.as_deref(), actual.as_deref()) {
+        if !observed(&output.result, base, lease, actual.as_deref()) {
             return Err(conflict(
                 "central workspace reference does not match the reported result",
             ));
+        }
+        if output.result.status == Status::Pushed
+            && let Some(head) = output.result.head.as_deref()
+        {
+            crate::profiled_execution::git_grant::workspaces::extensions::checkpoint::require_workspace(
+                &state, &mut tx, &node, attempt, &grant, report.checkpoint_operation_id, head,
+            ).await?;
         }
         sqlx::query(
             "INSERT INTO task_workspace_result_sources(attempt_id,target_project_id,result_head,status,recorded_at_ms)

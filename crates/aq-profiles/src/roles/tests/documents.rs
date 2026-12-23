@@ -129,18 +129,21 @@ fn intelligence_document_parses() {
         profile.candidates,
         vec![
             Candidate {
+                routing: None,
                 provider: "anthropic".into(),
                 model: "claude-sonnet-5-5".into(),
                 reasoning: "high".into(),
                 harnesses: vec!["claude".into()],
             },
             Candidate {
+                routing: None,
                 provider: "openai".into(),
                 model: "gpt-6".into(),
                 reasoning: "medium".into(),
                 harnesses: vec!["codex".into()],
             },
             Candidate {
+                routing: None,
                 provider: "openai".into(),
                 model: "gpt-6".into(),
                 reasoning: "default".into(),
@@ -287,6 +290,49 @@ fn launch_deadline_defaults_in_older_snapshots_and_must_be_positive() {
         assert!(selection.check().unwrap_err().contains("launch deadline"));
     }
 }
+/// P5, P7: the launch streak limit and the offer and preparation windows default in older
+/// snapshots (and are omitted at their defaults, so digests stay the same); the windows stay
+/// within the protocol's ceilings.
+#[test]
+fn launch_streak_and_window_settings_default_in_older_snapshots() {
+    let snapshot = compile(&default_documents(), &defaults(), &limits()).unwrap();
+    let content: serde_json::Value = serde_json::from_slice(snapshot.canonical_bytes()).unwrap();
+    for key in [
+        "launch_failure_streak_limit",
+        "offer_window_ms",
+        "preparation_window_ms",
+    ] {
+        assert!(content["selection_defaults"].get(key).is_none(), "{key}");
+    }
+    let stored = Snapshot::from_stored_bytes(snapshot.canonical_bytes()).unwrap();
+    let mut selection = stored.selection_defaults().clone();
+    assert_eq!(
+        (
+            selection.launch_failure_streak_limit,
+            selection.offer_window_ms,
+            selection.preparation_window_ms
+        ),
+        (3, 30_000, 120_000)
+    );
+    selection.launch_failure_streak_limit = 0;
+    selection.offer_window_ms = 10_000;
+    selection.preparation_window_ms = 60_000;
+    assert!(selection.check().is_ok());
+    let saved = serde_json::to_value(&selection).unwrap();
+    assert_eq!(saved["launch_failure_streak_limit"], 0);
+    assert_eq!(saved["offer_window_ms"], 10_000);
+    assert_eq!(saved["preparation_window_ms"], 60_000);
+    for (offer, preparation) in [
+        (0, 60_000),
+        (30_001, 60_000),
+        (10_000, 0),
+        (10_000, 120_001),
+    ] {
+        selection.offer_window_ms = offer;
+        selection.preparation_window_ms = preparation;
+        assert!(selection.check().unwrap_err().contains("window"));
+    }
+}
 #[test]
 fn a_profile_is_its_candidates_and_selection_is_optional() {
     let source = &INTELLIGENCE[..INTELLIGENCE.find("\n## Selection").unwrap()];
@@ -379,8 +425,8 @@ fn intelligence_document_refusals_name_the_fault() {
         ),
         (
             "name: Standard, high",
-            "automatic_routing: true",
-            "line 3: unknown frontmatter key `automatic_routing`",
+            "unknown_setting: true",
+            "line 3: unknown frontmatter key `unknown_setting`",
         ),
     ] {
         assert_eq!(edit(original, replacement), expected);
@@ -418,9 +464,33 @@ fn execution_document_parses() {
                 process_limit: 512,
                 startup_context_bytes: 65_536,
                 max_output_tokens: 32_000,
+                worker_absence_ms: 0,
             },
         }
     );
+}
+#[test]
+fn worker_absence_is_optional_and_zero_means_the_grant_deadline() {
+    let with = |line: &str| {
+        let source = EXECUTION.replace(
+            "- max_output_tokens: 32000\n",
+            &format!("- max_output_tokens: 32000\n{line}"),
+        );
+        parse_execution(&source).unwrap()
+    };
+    // Absent and 0 are the same profile, and both render without the line.
+    let absent = parse_execution(EXECUTION).unwrap();
+    assert_eq!(absent.limits.worker_absence_ms, 0);
+    assert_eq!(with("- worker_absence_ms: 0\n"), absent);
+    assert!(!absent.to_markdown().contains("worker_absence_ms"));
+    assert!(
+        !serde_json::to_string(&absent)
+            .unwrap()
+            .contains("worker_absence_ms")
+    );
+    let present = with("- worker_absence_ms: 900000\n");
+    assert_eq!(present.limits.worker_absence_ms, 900_000);
+    assert_eq!(parse_execution(&present.to_markdown()).unwrap(), present);
 }
 #[test]
 fn execution_document_refusals_name_the_fault() {
@@ -546,4 +616,92 @@ fn source_export_orphan_age_defaults_without_digest_changes_and_is_bounded() {
                 .contains("source export orphan age")
         );
     }
+}
+
+const QUALIFIED: &str = "---
+id: standard-high
+name: Standard high
+description: Profile with routing approvals.
+---
+## Candidates
+| provider | model | reasoning | harnesses | max_risk | capabilities |
+|---|---|---|---|---|---|
+| anthropic | claude-sonnet-5-5 | high | claude | very_high | checkout_write, git_history |
+| openai | gpt-6 | medium | codex |  |  |
+| ollama | ollama/qwen3.8:27b-96k | default | opencode | low |  |
+";
+
+#[test]
+fn approval_is_bound_to_the_exact_candidate_and_round_trips() {
+    let profile = parse_intelligence(QUALIFIED).unwrap();
+    assert_eq!(profile.to_markdown(), QUALIFIED);
+    let mut rows = profile.candidates.clone();
+    rows.reverse();
+    let approval = rows[2].routing.as_ref().unwrap();
+    assert_eq!(approval.max_risk, "very_high");
+    assert_eq!(approval.capabilities, ["checkout_write", "git_history"]);
+    assert_eq!(rows[2].harnesses, ["claude"]);
+    assert!(rows[1].routing.is_none());
+    assert!(rows[0].routing.as_ref().unwrap().capabilities.is_empty());
+    let json = serde_json::to_value(&profile).unwrap();
+    assert_eq!(json["candidates"][0]["routing"]["max_risk"], "very_high");
+    assert!(json["candidates"][1].get("routing").is_none());
+    assert_eq!(
+        serde_json::from_value::<Intelligence>(json).unwrap(),
+        profile
+    );
+}
+
+#[test]
+fn legacy_candidates_have_no_implicit_approval_or_new_fields() {
+    let p = parse_intelligence(INTELLIGENCE).unwrap();
+    assert!(p.candidates.iter().all(|c| c.routing.is_none()));
+    assert!(!serde_json::to_string(&p).unwrap().contains("routing"));
+    assert!(!p.to_markdown().contains("max_risk"));
+    assert_eq!(parse_intelligence(&p.to_markdown()).unwrap(), p);
+}
+
+#[test]
+fn partial_or_ambiguous_approvals_are_rejected() {
+    for (old, bad) in [
+        ("| capabilities |", "|"),
+        ("| very_high |", "| |"),
+        ("| very_high |", "| extremely_high |"),
+        ("| claude |", "| claude, codex |"),
+        ("| claude |", "| |"),
+        ("checkout_write", "git_history"),
+        ("checkout_write", "checkout-write"),
+        ("checkout_write", "Browser"),
+        ("checkout_write", "x01234567890123456789012345678901"),
+        ("checkout_write", "a,b,c,d,e,f,g,h,i,j,k,l"),
+        ("| low |  |", "|"),
+    ] {
+        let input = QUALIFIED.replace(old, bad);
+        assert!(parse_intelligence(&input).is_err(), "accepted {bad}");
+    }
+}
+
+#[test]
+fn automatic_routing_is_opt_out_and_does_not_change_legacy_snapshots() {
+    let legacy = parse_intelligence(QUALIFIED).unwrap();
+    assert!(legacy.automatic_routing);
+    let old = serde_json::to_value(&legacy).unwrap();
+    assert!(old.get("automatic_routing").is_none());
+    assert_eq!(serde_json::from_value::<Intelligence>(old).unwrap(), legacy);
+    let stated = QUALIFIED.replace(
+        "---\n## Candidates",
+        "automatic_routing: false\n---\n## Candidates",
+    );
+    let explicit = parse_intelligence(&stated).unwrap();
+    assert!(!explicit.automatic_routing);
+    assert_eq!(explicit.to_markdown(), stated);
+    assert_eq!(
+        serde_json::to_value(&explicit).unwrap()["automatic_routing"],
+        false
+    );
+    assert_eq!(
+        parse_intelligence(&stated.replace(": false", ": true")).unwrap(),
+        legacy
+    );
+    assert!(parse_intelligence(&stated.replace(": false", ": yes")).is_err());
 }

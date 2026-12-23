@@ -318,6 +318,65 @@
         }
       ]
     },
+    "AntigravityQuotaPool": {
+      "additionalProperties": false,
+      "properties": {
+        "five_hour": {
+          "$ref": "#/$defs/AntigravityQuotaWindow"
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "weekly": {
+          "$ref": "#/$defs/AntigravityQuotaWindow"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "weekly",
+        "five_hour"
+      ],
+      "type": "object"
+    },
+    "AntigravityQuotaWindow": {
+      "additionalProperties": false,
+      "properties": {
+        "observation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Observation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "remaining_percent": {
+          "format": "double",
+          "maximum": 100.0,
+          "minimum": 0.0,
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "resets_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
     "ApiVersion": {
       "enum": [
         "dashboard-read-1"
@@ -767,6 +826,72 @@
       "enum": [
         "comment",
         "explicit"
+      ],
+      "type": "string"
+    },
+    "CliFetchProgress": {
+      "additionalProperties": false,
+      "properties": {
+        "bundle_digest": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cli": {
+          "type": "string"
+        },
+        "fresh": {
+          "description": "Whether the worker report is within the inventory freshness interval.",
+          "type": "boolean"
+        },
+        "last_error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "phase": {
+          "description": "requested, awaiting_report, installed, or waiting; never inferred download percent.",
+          "type": "string"
+        },
+        "started_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Server request start; null for an unsolicited worker report."
+        },
+        "state": {
+          "$ref": "#/$defs/CliFetchState"
+        },
+        "updated_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "cli",
+        "version",
+        "state",
+        "phase",
+        "updated_at",
+        "fresh"
+      ],
+      "type": "object"
+    },
+    "CliFetchState": {
+      "description": "Coarse fetch status. Workers currently report installed/waiting, not byte counters.",
+      "enum": [
+        "pending",
+        "installed",
+        "failed"
       ],
       "type": "string"
     },
@@ -2929,6 +3054,12 @@
         },
         "account_ref": {
           "type": "string"
+        },
+        "antigravity_quota_pools": {
+          "items": {
+            "$ref": "#/$defs/AntigravityQuotaPool"
+          },
+          "type": "array"
         },
         "availability_ref": {
           "anyOf": [
@@ -5347,6 +5478,14 @@
             "integer",
             "null"
           ]
+        },
+        "cli_fetch_progress": {
+          "default": [],
+          "description": "Latest authenticated bundle phases; empty when no reports or requests exist.",
+          "items": {
+            "$ref": "#/$defs/CliFetchProgress"
+          },
+          "type": "array"
         },
         "control": {
           "anyOf": [

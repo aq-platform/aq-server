@@ -17,13 +17,17 @@
 //! - [`executor`]: the host's sequence, including rollback on a failed health check.
 //! - [`host`]: the executor's steps as configured commands and an HTTP health check.
 //! - [`output`]: a failed command's receipt detail: command, exit, redacted output tail.
+//! - [`rollout`]: a failed supervisor rollout's probe and redacted log tail.
 pub mod ancestry;
 pub mod config;
+pub mod exec;
 pub mod executor;
 pub mod guard;
 pub mod host;
 pub mod output;
 pub mod protocol;
+pub mod repositories;
+pub mod rollout;
 pub mod settle;
 pub mod spool;
 

@@ -405,7 +405,7 @@ async fn overview_attention_lists_waiting_decision_and_open_question_not_a_failu
         asked["action"],
         json!({"kind": "question.answer", "label": "Answer", "subject": subject})
     );
-    assert!(asked.get("dismissible").is_none(), "{asked}");
+    assert_eq!(asked["dismissible"], true, "{asked}");
     assert_eq!(
         asked["question"],
         json!({
@@ -522,8 +522,7 @@ fn attention_ids(items: &Value) -> Vec<String> {
 
 /// Owner report: the overview counted entries that View All did not list and
 /// nothing could clear. The list is the overview's own list. Since 2026-12-09
-/// it holds only what the owner answers: an answer, not a dismissal, removes a
-/// question, and failed internal work stays on its own read.
+/// it holds only what the owner answers. Cleared questions remain answerable.
 #[tokio::test]
 async fn view_all_matches_the_overview_and_an_answer_removes_the_question() {
     use aq_server::agent_access::questions;
@@ -639,8 +638,9 @@ async fn view_all_matches_the_overview_and_an_answer_removes_the_question() {
             .cloned()
             .unwrap()
     };
-    // Neither a pending decision nor an open question can be cleared.
-    for entry in [find("decision"), find("question")] {
+    // Pending review decisions stay protected.
+    {
+        let entry = find("decision");
         assert!(entry.get("dismissible").is_none(), "{entry}");
         let path = format!(
             "/api/v1/attention/{}/dismiss",
@@ -683,6 +683,44 @@ async fn view_all_matches_the_overview_and_an_answer_removes_the_question() {
     let (status, body) = send(&app, "POST", &dismissals, owner, Some(clear)).await;
     assert_eq!(status, 200);
     assert_eq!(body, original);
+
+    // Clearing is revision-pinned and leaves the underlying question answerable.
+    let entry = find("question");
+    assert_eq!(entry["dismissible"], true);
+    let path = format!(
+        "/api/v1/attention/{}/dismiss",
+        entry["id"].as_str().unwrap()
+    );
+    let clear = json!({"expected_revision": "1"});
+    assert_eq!(
+        send(&app, "POST", &path, viewer, Some(clear.clone()))
+            .await
+            .0,
+        403
+    );
+    let stale = send(
+        &app,
+        "POST",
+        &path,
+        owner,
+        Some(json!({"expected_revision":"2"})),
+    )
+    .await;
+    assert_eq!(stale.1["code"], "attention_revision_changed");
+    let first = send(&app, "POST", &path, owner, Some(clear.clone())).await;
+    assert_eq!(first.0, 200, "{first:?}");
+    assert_eq!(first, send(&app, "POST", &path, owner, Some(clear)).await);
+    let hidden = overview_as(&app, "/api/v1/overview", owner).await;
+    assert_eq!(hidden["data"]["counts"]["needs_you"]["value"], 1);
+    let page = overview_as(&app, "/api/v1/attention?kind=question", owner).await;
+    assert_eq!(page["data"]["items"], json!([]));
+    let other = "other-attention-owner@localhost";
+    sqlx::query("INSERT INTO users(id,email,role,issuer,subject,created_at) VALUES($1,$2,'owner','dev',$2,now())").bind(Uuid::new_v4()).bind(other).execute(&pool).await.unwrap();
+    let other_page = overview_as(&app, "/api/v1/attention?kind=question", other).await;
+    assert_eq!(
+        other_page["data"]["items"][0]["subject"]["id"],
+        json!(question)
+    );
 
     // Answering the question removes it from both views and from the count.
     let before = overview["data"]["counts"]["needs_you"]["value"]

@@ -4,6 +4,7 @@
 use super::{Result, bad, conflict};
 use crate::{
     AppState,
+    agent_access::workspace::operation::{Operation, Receipt},
     authz::RequireOwner,
     error::{AppError, db},
 };
@@ -14,7 +15,7 @@ use aq_project_policy::{
 use axum::{
     Json, Router,
     extract::{Path, State},
-    http::HeaderMap,
+    http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
 use serde::Deserialize;
@@ -22,12 +23,12 @@ use serde_json::{Value, json};
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 pub(crate) mod creation;
+mod reapprove;
+mod request_body;
 mod source;
 mod store;
 
 pub(crate) use aq_project_policy::workspace::{Requirement, Service};
-#[derive(Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
 pub(crate) enum RequestBody {
     One(Requirement),
     Batch { workspace: Vec<Requirement> },
@@ -75,6 +76,10 @@ enum Resolution {
 pub(crate) fn owner_routes() -> Router<AppState> {
     Router::new()
         .route(
+            "/api/workspace-bindings/reapprove",
+            post(reapprove::reapprove),
+        )
+        .route(
             "/api/projects/{home}/tasks/{task}/workspace",
             get(show).post(request),
         )
@@ -83,6 +88,10 @@ pub(crate) fn owner_routes() -> Router<AppState> {
             post(withdraw),
         )
         .route("/api/projects/{target}/workspace-requests", get(inbox))
+        .route(
+            "/api/projects/{target}/workspace-requests/{request}",
+            get(review),
+        )
         .route(
             "/api/projects/{target}/workspace-requests/{home}/{task}/decision",
             post(decide),
@@ -124,6 +133,13 @@ async fn inbox(
     super::current(&s, target).await?;
     store::inbox(&s, target).await.map(Json)
 }
+async fn review(
+    State(s): State<AppState>,
+    RequireOwner(_): RequireOwner,
+    Path((target, request)): Path<(Uuid, Uuid)>,
+) -> Result<Json<Value>> {
+    store::review(&s, target, request).await.map(Json)
+}
 async fn request(
     State(s): State<AppState>,
     RequireOwner(actor): RequireOwner,
@@ -131,9 +147,16 @@ async fn request(
     Json(requirement): Json<RequestBody>,
 ) -> Result<Json<Value>> {
     let project = home_task(&s, home, task).await?;
-    apply(&s, &project, task, requirement, Caller::Owner(actor.id))
-        .await
-        .map(Json)
+    apply(
+        &s,
+        &project,
+        task,
+        requirement,
+        Caller::Owner(actor.id),
+        None,
+    )
+    .await
+    .map(|receipt| Json(receipt.body))
 }
 async fn withdraw(
     State(s): State<AppState>,
@@ -227,7 +250,8 @@ pub(crate) async fn apply(
     task: Uuid,
     req: RequestBody,
     caller: Caller<'_>,
-) -> Result<Value> {
+    operation: Option<&Operation>,
+) -> Result<Receipt> {
     let home_id = home.binding.project_id;
     if !home.binding.enabled || task.is_nil() {
         return Err(conflict("workspace home is unavailable"));
@@ -237,6 +261,11 @@ pub(crate) async fn apply(
     let selected = select_all(s, home, task, &req.requirements()?).await?;
     let mut tx = s.store.pool.begin().await.map_err(db)?;
     caller.fence(s, &mut tx).await?;
+    if let Some(operation) = operation
+        && let Some(receipt) = operation.lock_and_replay(&mut tx).await?
+    {
+        return Ok(receipt);
+    }
     store::lock_task(&mut tx, home_id, task).await?;
     store::fence(&mut tx, home_id, home.revision).await?;
     for requirement in &selected {
@@ -254,8 +283,23 @@ pub(crate) async fn apply(
             .save(&mut tx, home_id, task, predecessor)
             .await?;
     }
+    let receipt = Receipt {
+        status: StatusCode::OK,
+        body: store::view_on(&mut tx, home_id, task).await?,
+    };
+    if let Some(operation) = operation {
+        operation.save(&mut tx, &receipt).await?;
+    }
     tx.commit().await.map_err(db)?;
-    store::view(s, home_id, task).await
+    Ok(receipt)
+}
+/// Fence a binding revision for a caller outside this module.
+pub(crate) async fn fence_binding(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    revision: u64,
+) -> Result<()> {
+    store::fence(tx, id, revision).await
 }
 async fn decide(
     State(s): State<AppState>,
@@ -288,18 +332,13 @@ async fn select_all(
         .any(|r| matches!(r, Requirement::Service { .. }))
     {
         if !cfg!(feature = "project_environments") {
-            return Err(AppError::Maintenance(
-                "Task workspace services require an AQ server built with project_environments"
-                    .into(),
-            ));
+            return Err(AppError::WorkspaceServicesUnsupported);
         }
         if !crate::task_workspace_resume::available_services(s, &home.binding)
             .await?
             .contains("postgres")
         {
-            return Err(conflict(
-                "Workspace service postgres is unavailable: no live worker lists an allowed environment that provides it. Continue without this service; no request was recorded.",
-            ));
+            return Err(AppError::WorkspaceServiceUnavailable);
         }
     }
     let mut requirements = Vec::with_capacity(requested.len());
@@ -330,7 +369,7 @@ async fn select(
         } => {
             let target = super::current(s, target_project_id).await.map_err(|e| match e {
                 AppError::NotFound(_) => AppError::NotFound(
-                    "Unknown workspace target; use task.workspace.targets to list requestable projects".into(),
+                    "Workspace target binding not found. Use task.workspace.targets to list requestable projects.".into(),
                 ),
                 AppError::BadRequest(_) => bad(
                     "Invalid workspace target; use task.workspace.targets to list requestable projects",
@@ -486,13 +525,19 @@ async fn eligible(
         .map_err(|denial| match denial {
             Denial::Ineligible(reason) => AppError::Forbidden(reason.into()),
             Denial::ShareNotGranted => {
-                let grants = match access {
-                    Access::Read => "workspace.share.read, workspace.share.write, or workspace.share.request",
-                    Access::Write => "workspace.share.write or workspace.share.request",
+                let (target_grants, home_grants) = match access {
+                    Access::Read => (
+                        "workspace.share.read, workspace.share.write, or workspace.share.request",
+                        "workspace.share.read or workspace.share.request",
+                    ),
+                    Access::Write => (
+                        "workspace.share.write or workspace.share.request",
+                        "workspace.share.request",
+                    ),
                 };
                 AppError::TargetShareNotGranted(format!(
-                    "Target project must grant {grants} at project:{} in ceilings.permissions. Use task.workspace.targets to list requestable projects.",
-                    home.binding.project_id
+                    "Workspace access requires {target_grants} on the target binding scoped to project:{} or {home_grants} on the home binding scoped to project:{}. Use task.workspace.targets to list requestable projects.",
+                    home.binding.project_id, target.binding.project_id
                 ))
             }
         })?;

@@ -19,6 +19,13 @@ use serde_json::{Value, json};
 use sqlx::Row;
 use uuid::Uuid;
 const SQL: &str = include_str!("../../migrations/0033_phase_terminal.sql");
+const SERVICE_PROVISIONING: &str = "CREATE TABLE attempt_service_provisioning (
+    attempt_id uuid NOT NULL REFERENCES execution_attempts(attempt_id) ON DELETE CASCADE,
+    report text NOT NULL CHECK(report IN ('started', 'launch_closure')),
+    evidence jsonb NOT NULL,
+    recorded_at_ms bigint NOT NULL,
+    PRIMARY KEY (attempt_id, report)
+)";
 
 fn qualify(c: &mut ProfiledConfig) {
     let r = &c.qualified_runtimes[0];
@@ -50,6 +57,13 @@ async fn setup(kind: usize) -> (Prepared, ExecutionReceipt, wire::ClosureRequest
     .await;
     let mut tx = f.c.env.env.pool.begin().await.unwrap();
     sqlx::raw_sql(SQL).execute(&mut *tx).await.unwrap();
+    // Closure settlement also reads the worker's launch-closure service
+    // evidence (0269_attempt_service_provisioning) when the host proof alone
+    // does not prove nonstart; none is recorded here.
+    sqlx::raw_sql(SERVICE_PROVISIONING)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
     sqlx::query("INSERT INTO schema_migrations(version) VALUES(33)")
         .execute(&mut *tx)
         .await

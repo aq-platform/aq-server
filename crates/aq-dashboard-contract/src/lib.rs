@@ -547,6 +547,8 @@ pub struct ProviderUsage {
     pub windows: Vec<QuotaWindow>,
     pub preferred_window_id: Option<String>,
     pub availability_ref: Option<EntityRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub antigravity_quota_pools: Vec<AntigravityQuotaPool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_credits: Option<ResetCredits>,
     /// Prepaid credit balance, independent of banked resets and of the
@@ -556,6 +558,22 @@ pub struct ProviderUsage {
     /// The owner's credit preference for this account, when one is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credit_preference: Option<CreditPreferenceStatus>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AntigravityQuotaPool {
+    pub id: String,
+    pub label: String,
+    pub weekly: AntigravityQuotaWindow,
+    pub five_hour: AntigravityQuotaWindow,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AntigravityQuotaWindow {
+    #[schemars(range(min = 0.0, max = 100.0))]
+    pub remaining_percent: Option<f64>,
+    pub resets_at: Option<Timestamp>,
+    pub observation: Option<Observation>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1134,3 +1152,9 @@ impl Default for OperationRetention {
 }
 
 pub mod release_manifest;
+
+#[cfg(unix)]
+pub mod files;
+
+#[cfg(unix)]
+pub mod bundle;

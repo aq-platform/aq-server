@@ -6,6 +6,7 @@
 pub mod antigravity;
 pub mod codex;
 pub mod import;
+pub mod issuance;
 pub mod opencode_chatgpt_auth;
 pub mod operator;
 pub mod refresh;

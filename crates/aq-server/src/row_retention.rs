@@ -17,14 +17,19 @@ pub async fn run(state: crate::AppState, mut stop: tokio::sync::watch::Receiver<
             _ = notices.tick() => {
                 let start = std::time::Instant::now();
                 let degraded = state.store.admission.telemetry_degraded(telemetry_grace_ms);
+                #[cfg(feature = "project_environments")]
+                let boot = crate::profiled_execution::definitions::boot_environments(&state);
                 let digest = aq_playbook_domain::supervisor_digest::store::tick(
                     &state.store.report_pool,
                     (state.clock)().timestamp_millis(),
                     aq_playbook_domain::supervisor_digest::WorkerScope {
+                        #[cfg(feature = "project_environments")]
+                        boot: Some(&boot),
                         projects: &state.config.projects,
                         offline_after_secs: state.config.workers.offline_after_secs,
                     },
                     degraded,
+                    state.store.admission.quota_refused_nodes(telemetry_grace_ms),
                     crate::agent_access::supervisor_conversation::digest_in,
                 );
                 let result = tokio::time::timeout(std::time::Duration::from_secs(15), digest).await;
@@ -57,7 +62,7 @@ async fn retain_rows(state: &crate::AppState) {
                 tracing::info!(table, rows_deleted, "row retention completed");
             }
         }
-        Err(_) => tracing::warn!("row retention deferred; retained rows will retry"),
+        Err(error) => tracing::warn!(%error, "row retention deferred; retained rows will retry"),
     }
     match presence_operations(
         &state.store.pool,

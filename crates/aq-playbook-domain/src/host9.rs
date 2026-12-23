@@ -56,6 +56,26 @@ pub fn route_source(metadata: &Value) -> Option<Source> {
         .map(|r| r.s)
 }
 
+/// Keep the judgment until placement can clear it through the normal
+/// versioned route history. An unavailable tool may prevent a first attempt.
+pub fn mark_changed_route_inputs(node: &Value, patch: &mut serde_json::Map<String, Value>) {
+    let changed = [("title", TITLE_BYTES), ("body", DESCRIPTION_BYTES)]
+        .into_iter()
+        .any(|(field, limit)| {
+            patch.get(field).and_then(Value::as_str).is_some_and(|new| {
+                truncate(new, limit) != truncate(node[field].as_str().unwrap_or(""), limit)
+            })
+        });
+    if changed
+        && matches!(CompactRoute::from_metadata(&node["metadata"]), Ok(Some(route)) if route.can_refresh())
+    {
+        let metadata = patch
+            .entry("metadata")
+            .or_insert_with(|| node["metadata"].clone());
+        metadata[aq_routing::ROUTE_KEY]["input_changed"] = json!(true);
+    }
+}
+
 impl WorkFacts {
     /// The facts of a graph task node. `in_namespace` says a playbook of this
     /// namespace created it; nothing else about who filed a task is recorded,
@@ -501,6 +521,13 @@ pub fn routing_failure(outcome: &str, version: i64, input: &Value) -> (String, S
     let refusal = &input["environment_refusal"];
     let environment = refusal["environment"].as_str().unwrap_or("unknown");
     let (cause, words) = match outcome {
+        "not_offered" if refusal["unplaceable"] == true => (
+            "environment_missing_capability",
+            format!(
+                "No single environment allowed by this project provides all requirements ({}). Check the task and route requirements. Admit a compatible environment or arrange an explicit verification handoff. Keep required checks intact.",
+                names(&refusal["needs"]).join(", ")
+            ),
+        ),
         "not_offered" if refusal["allowed"] == false => (
             "environment_not_allowed",
             format!(

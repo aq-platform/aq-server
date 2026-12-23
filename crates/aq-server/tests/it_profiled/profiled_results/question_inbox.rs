@@ -125,12 +125,13 @@ impl Inbox {
         }
     }
     async fn verify_capabilities(&self) {
-        // Bootstrap advertises both question capabilities to the owner.
+        // Bootstrap advertises question capabilities to the owner.
         let (status, boot) = get(&self.app, "/api/v1/bootstrap", OWNER).await;
         assert_eq!(status, StatusCode::OK, "{boot}");
         for name in [
             "questions.read",
             "questions.answer",
+            "questions.dismiss",
             "questions.result_link",
             "dashboard.actions",
         ] {
@@ -366,6 +367,7 @@ async fn question_inbox_refuses_non_owners() {
     for name in [
         "questions.read",
         "questions.answer",
+        "questions.dismiss",
         "questions.result_link",
     ] {
         let cap = boot["data"]["capabilities"]
@@ -384,4 +386,74 @@ async fn question_inbox_refuses_non_owners() {
         .unwrap();
     assert_eq!(get(&app, list, OWNER).await.0, StatusCode::FORBIDDEN);
     assert_eq!(get(&app, &detail, OWNER).await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn question_inbox_protects_agent_questions_and_pending_task_reviews() {
+    let inbox = Inbox::seed().await;
+    let env = &inbox.env;
+    let project = env.f.selection.lineage.project_id;
+    let app = &inbox.app;
+    let dismiss = |id: Uuid| async move {
+        let request = axum::http::Request::post(format!(
+            "/api/v1/attention/supervisor_question:{id}:{project}/dismiss"
+        ))
+        .header("x-aq-dev-email", OWNER)
+        .header("x-aq-request", "1")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(r#"{"expected_revision":"1"}"#))
+        .unwrap();
+        app.clone().oneshot(request).await.unwrap().status()
+    };
+    assert_eq!(dismiss(inbox.first).await, StatusCode::CONFLICT);
+    let id = Uuid::new_v4();
+    sqlx::query("INSERT INTO question_decisions(decision_id,operation_id,project_id,workspace_id,task_id,
+          question,question_digest,subject_revision,decision_revision,state,expires_at_ms,created_at_ms,
+          asked_by,options,recommended_option_id)
+        SELECT $1,$2,project_id,workspace_id,task_id,question,question_digest,subject_revision,
+          decision_revision,state,expires_at_ms,created_at_ms,'project_supervisor',$3,'c1'
+        FROM question_decisions WHERE decision_id=$4")
+        .bind(id).bind(Uuid::new_v4())
+        .bind(json!([{"option_id":"c1","label":"Yes"},{"option_id":"c2","label":"No"}]))
+        .bind(inbox.first).execute(&inbox.pool).await.unwrap();
+    assert_eq!(dismiss(id).await, StatusCode::OK);
+    let badge = || async {
+        let (_, overview) = get(app, "/api/v1/overview", OWNER).await;
+        overview["data"]["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["source"] == "questions")
+            .unwrap()["total"]["value"]
+            .clone()
+    };
+    let path = "/api/questions/decisions?state=open";
+    assert_eq!(badge().await, 3);
+    assert!(!ids(&get(&inbox.app, path, OWNER).await.1).contains(&id.to_string()));
+    // A real review on the linked task takes precedence over the old dismissal.
+    let request = aq_review_protocol::DecisionRequest {
+        schema_version: 1,
+        operation_id: Uuid::new_v4(),
+        decision_id: Uuid::new_v4(),
+        subject: env.prepared.subject().artifact().unwrap(),
+        eligible_owners: vec![env.f.actor],
+        eligibility_project_revision: 1,
+        review_policy: env.prepared.subject().validation_policy.clone(),
+        expires_at_ms: NOW + 30000,
+    };
+    Box::pin(env.service.admit(env.f.actor, &env.prepared, &request))
+        .await
+        .unwrap();
+    assert_eq!(dismiss(id).await, StatusCode::CONFLICT);
+    assert_eq!(badge().await, 4);
+    let open = ids(&get(&inbox.app, path, OWNER).await.1);
+    assert!(open.contains(&id.to_string()));
+    assert!(open.contains(&inbox.first.to_string()));
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM human_decision_requests WHERE decision_id=$1")
+            .bind(request.decision_id)
+            .fetch_one(&inbox.pool)
+            .await
+            .unwrap();
+    assert_eq!(state, "pending");
 }

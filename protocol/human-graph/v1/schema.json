@@ -51,6 +51,9 @@
           "$ref": "#/components/schemas/HumanWork"
         },
         {
+          "$ref": "#/components/schemas/HumanAdmission"
+        },
+        {
           "$ref": "#/components/schemas/HumanHistory"
         },
         {
@@ -179,6 +182,348 @@
   },
   "components": {
     "schemas": {
+      "HumanAdmission": {
+        "type": "object",
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "version": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]{0,18}$"
+          },
+          "graph_ready": {
+            "type": "boolean"
+          },
+          "hosted_workspace": {
+            "$ref": "#/components/schemas/HumanHostedWorkspace"
+          },
+          "admission": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "state": {
+                    "const": "candidate"
+                  }
+                },
+                "required": [
+                  "state"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "state": {
+                    "const": "excluded"
+                  },
+                  "reason": {
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "code": {
+                            "enum": [
+                              "graph_not_ready",
+                              "project_execution_disabled",
+                              "project_disabled",
+                              "project_paused",
+                              "replacement_effects_unreconciled",
+                              "route_missing",
+                              "route_outdated",
+                              "route_unreadable",
+                              "project_node_ineligible",
+                              "inventory_unavailable"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "code"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "code": {
+                            "enum": [
+                              "project_history_capacity_hold",
+                              "history_capacity_hold"
+                            ]
+                          },
+                          "resource": {
+                            "type": "string",
+                            "minLength": 1
+                          }
+                        },
+                        "required": [
+                          "code",
+                          "resource"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "code": {
+                            "const": "task_policy"
+                          },
+                          "decision": {
+                            "type": "string",
+                            "minLength": 1
+                          }
+                        },
+                        "required": [
+                          "code",
+                          "decision"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "code": {
+                            "const": "harness_unavailable"
+                          },
+                          "harnesses": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {
+                              "type": "string",
+                              "minLength": 1
+                            }
+                          }
+                        },
+                        "required": [
+                          "code",
+                          "harnesses"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "code": {
+                            "const": "poll_decision"
+                          },
+                          "decision": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "cause": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 96
+                          },
+                          "observed_at_ms": {
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "code",
+                          "decision",
+                          "observed_at_ms"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "code": {
+                            "const": "hosted_workspace_unavailable"
+                          },
+                          "missing": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {
+                              "enum": [
+                                "git_home",
+                                "inventory",
+                                "docker_local_bind_paths",
+                                "postgres_template"
+                              ]
+                            }
+                          }
+                        },
+                        "required": [
+                          "code",
+                          "missing"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "code": {
+                            "const": "hosted_workspace_no_idle_slot"
+                          },
+                          "nodes": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {
+                              "type": "string",
+                              "format": "uuid"
+                            }
+                          }
+                        },
+                        "required": [
+                          "code",
+                          "nodes"
+                        ],
+                        "additionalProperties": false
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "state",
+                  "reason"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "state": {
+                    "const": "unobserved"
+                  },
+                  "reason": {
+                    "type": "object",
+                    "properties": {
+                      "code": {
+                        "const": "no_recent_poll_decision"
+                      }
+                    },
+                    "required": [
+                      "code"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "state",
+                  "reason"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          }
+        },
+        "required": [
+          "task_id",
+          "version",
+          "graph_ready",
+          "admission"
+        ],
+        "additionalProperties": false
+      },
+      "HumanHostedWorkspaceComponent": {
+        "type": "object",
+        "properties": {
+          "component": {
+            "enum": [
+              "git_home",
+              "inventory",
+              "docker_local_bind_paths",
+              "postgres_template"
+            ]
+          },
+          "state": {
+            "enum": [
+              "ready",
+              "excluded",
+              "unavailable"
+            ]
+          },
+          "evidence": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "observed_at_ms": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "component",
+          "state"
+        ],
+        "additionalProperties": false
+      },
+      "HumanHostedWorkspace": {
+        "description": "Present when the task needs its project's hosted Git history and PostgreSQL 17 workspace. `git_home` is the server's side (source retention, Git HTTP, delivery enrollment). Each node eligible for the project lists its inventory boot and freshness and three components: `inventory` (an unexpired report from the registered, online boot without an offer hold), `docker_local_bind_paths` (the node's latest poll on this boot had the DockerLocal runtime, container confinement and workspace bind paths; process-local evidence) and `postgres_template` (an allowed, admitted PostgreSQL 17 environment listed with container confinement and its template ready on this boot). A component that is not ready names its `evidence`. `admitted` is true only when every component is ready. Admission reserves no slot: `available_slots` is the most available slots any slot of the node advertised in its latest poll on this boot within the online window (process-local evidence, observed at `slots_observed_at_ms`); zero means no slot is idle.",
+        "type": "object",
+        "properties": {
+          "environment": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "observed_at_ms": {
+            "type": "integer"
+          },
+          "git_home": {
+            "$ref": "#/components/schemas/HumanHostedWorkspaceComponent"
+          },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "node_id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "boot_id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "inventory_observed_at_ms": {
+                  "type": "integer"
+                },
+                "inventory_expires_at_ms": {
+                  "type": "integer"
+                },
+                "fresh": {
+                  "type": "boolean"
+                },
+                "admitted": {
+                  "type": "boolean"
+                },
+                "components": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/HumanHostedWorkspaceComponent"
+                  }
+                },
+                "available_slots": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "slots_observed_at_ms": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "node_id",
+                "fresh",
+                "admitted",
+                "components"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "environment",
+          "observed_at_ms",
+          "git_home",
+          "nodes"
+        ],
+        "additionalProperties": false
+      },
       "HumanGraph": {
         "type": "object",
         "properties": {
@@ -630,6 +975,14 @@
           "needs": {
             "$ref": "#/components/schemas/HumanNeeds",
             "description": "Present on every task node of a server built with spec 0017's project_environments feature; absent on knowledge."
+          },
+          "state": {
+            "$ref": "#/components/schemas/HumanListState",
+            "description": "Task pages only, for an open (active or draft) task."
+          },
+          "reason": {
+            "$ref": "#/components/schemas/HumanListReason",
+            "description": "Task pages only, for an open task in a state with a reason."
           }
         },
         "required": [
@@ -1018,6 +1371,49 @@
             "items": {
               "$ref": "#/components/schemas/HumanExecution"
             }
+          },
+          "state_counts": {
+            "type": "object",
+            "description": "Task pages: open tasks of the whole filtered set (q and state) by readiness state; the five counts sum to open. complete is false when a requested workspace is unavailable.",
+            "properties": {
+              "ready": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]{0,18})$"
+              },
+              "running": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]{0,18})$"
+              },
+              "waiting": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]{0,18})$"
+              },
+              "held": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]{0,18})$"
+              },
+              "draft": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]{0,18})$"
+              },
+              "open": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]{0,18})$"
+              },
+              "complete": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "ready",
+              "running",
+              "waiting",
+              "held",
+              "draft",
+              "open",
+              "complete"
+            ],
+            "additionalProperties": false
           }
         },
         "required": [
@@ -1119,6 +1515,9 @@
           "ran_with": {
             "$ref": "#/components/schemas/HumanRanWith"
           },
+          "worker_build": {
+            "$ref": "#/components/schemas/HumanWorkerBuild"
+          },
           "service_provisioning": {
             "$ref": "#/components/schemas/HumanServiceProvisioning"
           }
@@ -1131,6 +1530,34 @@
           "node_id",
           "last_event_at_ms",
           "assignment_generation"
+        ],
+        "additionalProperties": false
+      },
+      "HumanReturnHarnessFallback": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "const": "return_harness_ineligible"
+          },
+          "harness": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "adapter": {
+            "type": "string"
+          },
+          "accepted_requirement": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "harness",
+          "version",
+          "adapter",
+          "accepted_requirement"
         ],
         "additionalProperties": false
       },
@@ -1294,7 +1721,6 @@
               "owner_approval",
               "task_dependency",
               "recovery_running",
-              "recovery_retry_scheduled",
               "recovery_stalled",
               "result_capture",
               "delivery_pending"
@@ -1473,28 +1899,6 @@
               "properties": {
                 "code": {
                   "enum": [
-                    "recovery_retry_scheduled"
-                  ]
-                }
-              }
-            },
-            "then": {
-              "required": [
-                "next_retry_at_ms"
-              ],
-              "properties": {
-                "next_retry_at_ms": {
-                  "type": "integer",
-                  "minimum": 1
-                }
-              }
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "code": {
-                  "enum": [
                     "recovery_stalled"
                   ]
                 }
@@ -1584,12 +1988,37 @@
           "workspace_services": {
             "type": "object",
             "properties": {
-              "requested": { "type": "array", "items": { "type": "string" } },
-              "available": { "type": "array", "items": { "type": "string" } },
-              "unavailable": { "type": "array", "items": { "type": "string" } },
-              "message": { "type": ["string", "null"] }
+              "requested": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "available": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "unavailable": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "message": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
             },
-            "required": ["requested", "available", "unavailable", "message"],
+            "required": [
+              "requested",
+              "available",
+              "unavailable",
+              "message"
+            ],
             "additionalProperties": false
           },
           "readiness": {
@@ -1789,6 +2218,9 @@
                     "type": "string",
                     "format": "uuid"
                   },
+                  "git_refusal": {
+                    "$ref": "#/components/schemas/HumanGitRefusal"
+                  },
                   "wait_ms": {
                     "type": "integer",
                     "minimum": 0
@@ -1815,6 +2247,29 @@
                 ],
                 "additionalProperties": false
               },
+              "poll_decision": {
+                "type": "object",
+                "description": "The latest worker poll decision about this task in the last five minutes, with the refusal code behind it when there is one.",
+                "properties": {
+                  "decision": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "cause": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 96
+                  },
+                  "observed_at_ms": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "decision",
+                  "observed_at_ms"
+                ],
+                "additionalProperties": false
+              },
               "recovery": {
                 "type": "object",
                 "description": "Scheduled evidence recovery for the task's current attempt or retry hold.",
@@ -1828,6 +2283,21 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 96
+                  },
+                  "last_checked_at": {
+                    "type": "string",
+                    "format": "date-time",
+                    "description": "Last completed evidence check for the current attempt."
+                  },
+                  "last_progress_at": {
+                    "type": "string",
+                    "format": "date-time",
+                    "description": "Latest recorded stop, current result or verified merge for this attempt. Polls do not advance it."
+                  },
+                  "blocked_since": {
+                    "type": "string",
+                    "format": "date-time",
+                    "description": "Recorded start of the current hold, when available."
                   },
                   "next_check_at": {
                     "type": "string",
@@ -1843,18 +2313,6 @@
                   "action",
                   "next_check_at"
                 ],
-                "additionalProperties": false
-              },
-              "recovery": {
-                "type": "object",
-                "description": "Scheduled evidence recovery for the task's current attempt or retry hold.",
-                "properties": {
-                  "owner": { "type": "string", "minLength": 1, "maxLength": 96 },
-                  "action": { "type": "string", "minLength": 1, "maxLength": 96 },
-                  "next_check_at": { "type": "string", "format": "date-time" },
-                  "owner_decision": { "type": "string", "format": "uuid" }
-                },
-                "required": ["owner", "action", "next_check_at"],
                 "additionalProperties": false
               },
               "reasons": {
@@ -1887,10 +2345,10 @@
                       "$ref": "#/components/schemas/HumanResultHoldReason"
                     },
                     {
-                      "$ref": "#/components/schemas/HumanOwnerRetryWait"
+                      "$ref": "#/components/schemas/HumanDeliveryHoldReason"
                     },
                     {
-                      "$ref": "#/components/schemas/HumanRetryCustodyMismatch"
+                      "$ref": "#/components/schemas/HumanOwnerRetryWait"
                     },
                     {
                       "$ref": "#/components/schemas/HumanOwnerQuestionWait"
@@ -1935,6 +2393,23 @@
           "completed_without_changes": {
             "const": true,
             "description": "Present on a completed task whose latest confirmed default-policy settlement found no file change (delivery state no_change)."
+          },
+          "delivery_holds": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "$ref": "#/components/schemas/HumanDeliveryHold" }
+          },
+          "last_closure": {
+            "description": "The latest of the task's attempts that ended before its agent's first turn, and how: a no-grant closure (offer_expired, preparation_expired, cancelled, or worker_declined with the worker's stage and error as detail) or launch_failed (it stopped with no agent turn and no change; the worker's stop text is the detail). Neither is charged to the retry budget.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["attempt_id", "reason", "detail", "at_ms"],
+            "properties": {
+              "attempt_id": { "type": "string", "format": "uuid" },
+              "reason": { "enum": ["offer_expired", "preparation_expired", "cancelled", "worker_declined", "launch_failed"] },
+              "detail": { "type": ["string", "null"] },
+              "at_ms": { "type": "integer" }
+            }
           },
           "pull_request_interventions": {
             "type": "array",
@@ -2098,8 +2573,14 @@
                   "type": "string",
                   "maxLength": 64
                 },
+                "return_fallback": {
+                  "$ref": "#/components/schemas/HumanReturnHarnessFallback"
+                },
                 "ran_with": {
                   "$ref": "#/components/schemas/HumanRanWith"
+                },
+                "worker_build": {
+                  "$ref": "#/components/schemas/HumanWorkerBuild"
                 },
                 "started_by": {
                   "type": "object",
@@ -2442,12 +2923,21 @@
             "const": "owner_retry_authorized"
           },
           "attempt_id": {
-            "type": "string",
-            "format": "uuid"
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Null only for a task_held pause recorded before the task's first attempt."
           },
           "status": {
             "type": "string",
             "maxLength": 64
+          },
+          "ends_on": {
+            "type": "string",
+            "maxLength": 1024,
+            "description": "For task_held: what ends the hold, in words (task_holds.ends_on)."
           },
           "message": {
             "type": "string",
@@ -2627,6 +3117,20 @@
                       "maxLength": 128
                     }
                   },
+                  "sequence": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "required_harnesses": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "items": { "type": "string", "maxLength": 128 }
+                  },
+                  "required_providers": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "items": { "type": "string", "maxLength": 128 }
+                  },
                   "prefer_harnesses": {
                     "type": "array",
                     "maxItems": 64,
@@ -2656,6 +3160,21 @@
                       "stale_after_ms": {
                         "type": "integer",
                         "minimum": 1
+                      },
+                      "qualification": {
+                        "type": "object",
+                        "properties": {
+                          "risk": { "enum": ["low", "medium", "high", "very_high"] },
+                          "locality": { "enum": ["balanced", "prefer_local", "local_only"] },
+                          "capabilities": {
+                            "type": "array",
+                            "maxItems": 12,
+                            "uniqueItems": true,
+                            "items": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$" }
+                          }
+                        },
+                        "required": ["risk", "locality", "capabilities"],
+                        "additionalProperties": false
                       },
                       "required_harnesses": {
                         "type": "array",
@@ -2955,31 +3474,15 @@
         },
         "additionalProperties": false
       },
-      "HumanRetryCustodyMismatch": {
-        "type": "object",
-        "description": "A released policy retry whose retained work requires approval against the current task.",
-        "properties": {
-          "code": { "const": "retry_custody_mismatch" },
-          "attempt_id": { "type": "string", "format": "uuid" },
-          "bound_version": { "type": "integer", "minimum": 1 },
-          "bound_content_revision": { "type": "integer", "minimum": 1 },
-          "current_version": { "type": "integer", "minimum": 1 },
-          "current_content_revision": { "type": "integer", "minimum": 1 },
-          "message": { "type": "string", "maxLength": 512 }
-        },
-        "required": ["code", "attempt_id", "bound_version", "bound_content_revision", "current_version", "current_content_revision", "message"],
-        "additionalProperties": false
-      },
       "HumanAttemptRecoveryWait": {
         "type": "object",
-        "description": "The recovery a stopped or closed holding attempt waits for, the backoff before AQ reoffers a task after repeated verified launch failures, or a granted attempt whose agent did not start within its launch deadline (launch_overdue: AQ ends it as not started and reoffers the task; node_id is the node it was granted to).",
+        "description": "The recovery a stopped or closed holding attempt waits for, or a granted attempt whose agent did not start within its launch deadline (launch_overdue: AQ ends it as not started and reoffers the task; node_id is the node it was granted to).",
         "properties": {
           "code": {
             "enum": [
               "closure_does_not_prove_nonstart",
               "closed_launch_settlement_pending",
               "stopped_result_recovery_pending",
-              "launch_retry_backoff",
               "launch_overdue"
             ]
           },
@@ -3003,7 +3506,6 @@
               "original_launch_evidence_reconciled",
               "closed_launch_settlement",
               "stopped_result_reconciled",
-              "launch_retry_backoff_elapsed",
               "launch_overdue_settlement"
             ]
           },
@@ -3096,10 +3598,86 @@
         ],
         "additionalProperties": false
       },
+      "HumanDeliveryHoldActor": {
+        "type": "object",
+        "properties": {
+          "kind": { "enum": ["owner", "supervisor"] },
+          "id": { "type": "string", "format": "uuid" },
+          "owner_id": { "type": "string", "format": "uuid" }
+        },
+        "required": ["kind", "id"],
+        "additionalProperties": false
+      },
+      "HumanDeliveryHoldRevision": {
+        "type": "object",
+        "properties": {
+          "result_id": { "type": ["string", "null"], "format": "uuid" },
+          "pull_request": { "type": ["integer", "null"], "minimum": 1 },
+          "published_head": { "type": ["string", "null"], "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$" }
+        },
+        "required": ["result_id", "pull_request", "published_head"],
+        "additionalProperties": false
+      },
+      "HumanDeliveryHoldRelease": {
+        "type": "object",
+        "properties": {
+          "operation_id": { "type": "string", "format": "uuid" },
+          "hold_id": { "type": "string", "format": "uuid" },
+          "result_id": { "type": "string", "format": "uuid" },
+          "pull_request": { "type": ["integer", "null"], "minimum": 1 },
+          "published_head": { "type": ["string", "null"], "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$" },
+          "evidence": { "type": "string", "minLength": 1, "maxLength": 2048 },
+          "actor": { "$ref": "#/components/schemas/HumanDeliveryHoldActor" },
+          "recorded_at_ms": { "type": "integer", "minimum": 1 }
+        },
+        "required": ["operation_id", "hold_id", "result_id", "pull_request", "published_head", "evidence", "actor", "recorded_at_ms"],
+        "additionalProperties": false
+      },
+      "HumanDeliveryHold": {
+        "type": "object",
+        "properties": {
+          "hold_id": { "type": "string", "format": "uuid" },
+          "project_id": { "type": "string", "format": "uuid" },
+          "task_id": { "type": "string", "format": "uuid" },
+          "mode": { "enum": ["publish", "queue"] },
+          "reason": { "type": "string", "minLength": 1, "maxLength": 2048 },
+          "release_condition": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "owner": { "$ref": "#/components/schemas/HumanDeliveryHoldActor" },
+          "activation": { "$ref": "#/components/schemas/HumanDeliveryHoldRevision" },
+          "recorded_at_ms": { "type": "integer", "minimum": 1 },
+          "active": { "type": "boolean" },
+          "current_revision": { "$ref": "#/components/schemas/HumanDeliveryHoldRevision" },
+          "release": {
+            "anyOf": [
+              { "type": "null" },
+              { "$ref": "#/components/schemas/HumanDeliveryHoldRelease" }
+            ]
+          }
+        },
+        "required": ["hold_id", "project_id", "task_id", "mode", "reason", "release_condition", "owner", "activation", "recorded_at_ms", "active", "current_revision", "release"],
+        "additionalProperties": false
+      },
+      "HumanDeliveryHoldReason": {
+        "type": "object",
+        "properties": {
+          "code": { "const": "delivery_admission_held" },
+          "hold_id": { "type": "string", "format": "uuid" },
+          "mode": { "enum": ["publish", "queue"] },
+          "result_id": { "type": "string", "format": "uuid", "description": "The current result this hold retains or keeps out of the merge queue" },
+          "message": { "type": "string", "minLength": 1, "maxLength": 2048 },
+          "blocker_owner": { "$ref": "#/components/schemas/HumanDeliveryHoldActor" },
+          "wake_condition": { "type": "string", "minLength": 1, "maxLength": 512 }
+        },
+        "required": ["code", "hold_id", "mode", "result_id", "message", "blocker_owner", "wake_condition"],
+        "additionalProperties": false
+      },
       "HumanResultHoldReason": {
         "type": "object",
         "description": "The next action on a stopped attempt's recorded result, including delivery and Graph settlement.",
         "properties": {
+          "return_fallback": {
+            "$ref": "#/components/schemas/HumanReturnHarnessFallback"
+          },
           "code": {
             "enum": [
               "result_ready_no_delivery_policy",
@@ -3288,6 +3866,29 @@
         ],
         "additionalProperties": false
       },
+      "HumanGitRefusal": {
+        "description": "The bounded part of an aq-git refusal of the Git operation named next to it: the aq-git error code (only `[a-z0-9_]{1,64}`; absent when Git sent none or another form) and the operation state the response carried (absent when the response omitted it, as aq-git does for a request it refused before journaling it). `retry_after_ms` is when AQ next asks Git for a followed branch it parked after a spent busy budget. Adapter messages and details are never kept.",
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "operation_state": {
+            "enum": [
+              "pending",
+              "complete",
+              "failed"
+            ]
+          },
+          "retry_after_ms": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
       "HumanSourceFailure": {
         "enum": [
           "read_contention",
@@ -3306,11 +3907,12 @@
           "observation_expired",
           "invalid_observation",
           "export_unavailable",
+          "export_capacity_busy",
           "export_mismatch"
         ]
       },
       "HumanOfferRefusalReason": {
-        "description": "Why the last offer of an active task was refused before any attempt existed (spec 0014 §6.1). `startup_over_limit`: the assembled startup text is `bytes` long, over `limit`, the smaller of the execution profile's `startup_context_bytes` (`profile_limit`) and the startup ceiling Setting (`project_ceiling`, `startup.ceiling_bytes` of the profiles limits); `limiting` says which of the two it is; `sources` (absent in refusals recorded before 2026-11-29) is the bytes each source of the text contributes, in delivery order. `platform_text_missing`: the server has no platform text for the environment. With spec 0017's project_environments feature: `environment_missing_capability`, no allowed environment provides every label of the task's `aq:needs` (`missing` names those `environment` lacks); `no_node_has_environment`, no node's inventory lists the environment the task was placed in. `slot_resources_short`: the offer needs more cpu, memory or disk (`required`) than one slot of node `node_id` provides (`available`); kept until an offer of the task is published. Recorded by the offer path and removed when a later offer of the task composes.",
+        "description": "Why the last offer of an active task was refused (spec 0014 §6.1). `startup_over_limit`: the assembled startup text is `bytes` long, over `limit`, the smaller of the execution profile's `startup_context_bytes` (`profile_limit`) and the startup ceiling Setting (`project_ceiling`, `startup.ceiling_bytes` of the profiles limits); `limiting` says which of the two it is; `sources` (absent in refusals recorded before 2026-11-29) is the bytes each source of the text contributes, in delivery order. `platform_text_missing`: the server has no platform text for the environment. With spec 0017's project_environments feature: `environment_missing_capability`, no allowed environment provides every label of the task's `aq:needs` (`missing` names those `environment` lacks); `no_node_has_environment`, no node's inventory lists the environment the task was placed in. `slot_resources_short`: the offer needs more cpu, memory or disk (`required`) than one slot of node `node_id` provides (`available`); kept until an offer of the task is published. Recorded by the offer path and removed when a later offer of the task composes.",
         "oneOf": [
           {
             "type": "object",
@@ -3505,7 +4107,8 @@
             "properties": {
               "code": {
                 "enum": [
-                  "platform_text_missing"
+                  "platform_text_missing",
+                  "hosted_environment_identity_conflict"
                 ]
               },
               "environment": {
@@ -3605,6 +4208,26 @@
               "reason": {
                 "$ref": "#/components/schemas/HumanSourceFailure"
               },
+              "source_code": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "claim_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "stage": {
+                "type": "string",
+                "maxLength": 128
+              },
+              "git_operation_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "git_refusal": {
+                "$ref": "#/components/schemas/HumanGitRefusal"
+              },
               "message": {
                 "type": "string",
                 "maxLength": 512
@@ -3616,6 +4239,62 @@
             "required": [
               "code",
               "reason",
+              "message",
+              "recorded_at_ms"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "code": { "const": "route_approval_missing" },
+              "message": { "type": "string", "maxLength": 512 },
+              "recorded_at_ms": { "type": "integer" }
+            },
+            "required": ["code", "message", "recorded_at_ms"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "code": { "const": "route_tool_unavailable" },
+              "tool": { "enum": ["checkout_write", "git_history", "postgres_17", "browser"] },
+              "message": { "type": "string", "maxLength": 512 },
+              "recorded_at_ms": { "type": "integer" }
+            },
+            "required": ["code", "tool", "message", "recorded_at_ms"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "code": { "const": "node_opencode_route_unavailable" },
+              "node_id": { "type": "string", "format": "uuid" },
+              "provider": { "type": "string", "minLength": 1 },
+              "model": { "type": "string", "minLength": 1 },
+              "message": { "type": "string" },
+              "recorded_at_ms": { "type": "integer" }
+            },
+            "required": ["code", "node_id", "provider", "model", "message", "recorded_at_ms"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "description": "The hosted workspace needs Git Home and a multi-UID rootless DockerLocal worker with the PostgreSQL 17 template ready on its current boot.",
+            "properties": {
+              "code": {
+                "const": "hosted_workspace_capacity_unavailable"
+              },
+              "message": {
+                "type": "string",
+                "maxLength": 512
+              },
+              "recorded_at_ms": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "code",
               "message",
               "recorded_at_ms"
             ],
@@ -3727,6 +4406,178 @@
               "recorded_at_ms"
             ],
             "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "description": "Node `node_id` has not passed the project's `sandbox_check` Setting for `harness` at its current boot and worker build. Without `output_tail` its qualification job is queued or running; with it the commands failed there and `output_tail` is the last 4 KiB of their output. Kept until an offer of the task is published.",
+            "properties": {
+              "code": {
+                "const": "node_not_qualified"
+              },
+              "node_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "harness": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "output_tail": {
+                "type": "string",
+                "maxLength": 4096
+              },
+              "message": {
+                "type": "string",
+                "maxLength": 512
+              },
+              "recorded_at_ms": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "code",
+              "node_id",
+              "harness",
+              "message",
+              "recorded_at_ms"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "description": "Node `node_id`'s worker does not register `capability`, which the task's start needs (`leased_branch_v1` for a repair task that starts on another task's branch). Other nodes still get the task.",
+            "properties": {
+              "code": {
+                "const": "node_lacks_capability"
+              },
+              "node_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "capability": {
+                "type": "string",
+                "maxLength": 64
+              },
+              "message": {
+                "type": "string",
+                "maxLength": 512
+              },
+              "recorded_at_ms": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "code",
+              "node_id",
+              "capability",
+              "message",
+              "recorded_at_ms"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "description": "The successor of handed-off attempt `predecessor` is held because the candidate built from its saved work is not ready; no attempt starts from the original base. `reason` is the server reason code, `service` who acts and `action` the next action; `blocker_owner` and `wake_condition` name who clears the hold and the event that clears it; `recorded_at_ms` is the last change. Cleared once the candidate is ready. A terminal reason (`predecessor_ended_without_result`, `saved_source_rejected`, `candidate_conflicted`, `candidate_refused`) moves the task to `task_held` with hold reason `handoff_saved_work_unavailable`, cleared by an owner fresh retry. A proven never-started predecessor inherits an earlier retained result; without one, `predecessor_not_started` names the project owner and `owner_retry_authorized`, and an explicit ordinary owner retry records its settlement.",
+            "properties": {
+              "code": {
+                "const": "handoff_candidate_not_ready"
+              },
+              "predecessor": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 96
+              },
+              "service": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "action": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "blocker_owner": {
+                "enum": [
+                  "aq_worker",
+                  "aq_git",
+                  "aq_operator",
+                  "project_owner"
+                ]
+              },
+              "wake_condition": {
+                "enum": [
+                  "predecessor_result_recorded",
+                  "saved_source_retained",
+                  "candidate_service_restored",
+                  "handoff_evidence_repaired",
+                  "owner_retry_authorized"
+                ]
+              },
+              "message": {
+                "type": "string",
+                "maxLength": 1024
+              },
+              "recorded_at_ms": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "code",
+              "predecessor",
+              "reason",
+              "service",
+              "action",
+              "blocker_owner",
+              "wake_condition",
+              "message",
+              "recorded_at_ms"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "description": "The task names retained result `result_id` (`git-result:<id>` label) as its verification input and AQ cannot pin that result's exact head from central aq-git for the attempt's Git history. `reason` is the server reason code and `action` the next action; nothing is published. `recorded_at_ms` is the last change.",
+            "properties": {
+              "code": {
+                "const": "verification_result_unavailable"
+              },
+              "result_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 96
+              },
+              "action": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "message": {
+                "type": "string",
+                "maxLength": 1024
+              },
+              "recorded_at_ms": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "code",
+              "result_id",
+              "reason",
+              "action",
+              "message",
+              "recorded_at_ms"
+            ],
+            "additionalProperties": false
           }
         ]
       },
@@ -3750,6 +4601,69 @@
           "cpu_millis",
           "memory_bytes",
           "disk_bytes"
+        ],
+        "additionalProperties": false
+      },
+      "HumanListState": {
+        "enum": [
+          "ready",
+          "running",
+          "waiting",
+          "held",
+          "draft"
+        ],
+        "description": "An open task's work readiness state, the same value GET .../tasks/{task}/work returns as readiness.state."
+      },
+      "HumanListReason": {
+        "type": "object",
+        "description": "Current merge queue evidence for a held task or the most important readiness reason of an open task: blockers_unsatisfied (count of unsatisfied prerequisites), a hierarchy code (count of such relationships), or the code of the first readiness reason (plus hold_reason for task_held).",
+        "properties": {
+          "code": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "valid_until_ms": {
+            "description": "Exclusive UTC epoch millisecond expiry of the merge_queued or awaiting_checks observation.",
+            "type": "integer",
+            "minimum": 1
+          },
+          "hold_reason": {
+            "type": "string",
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "additionalProperties": false
+      },
+      "HumanWorkerBuild": {
+        "description": "Immutable node registration captured when the attempt was offered. Null for attempts before capture was introduced. The commit is the registered version's 8-40 hexadecimal suffix after +, and is null for builds without one. It may be an abbreviated commit, not a full source revision.",
+        "type": [
+          "object",
+          "null"
+        ],
+        "properties": {
+          "worker_version": {
+            "type": "string"
+          },
+          "worker_commit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 8,
+            "maxLength": 40
+          }
+        },
+        "required": [
+          "worker_version",
+          "worker_commit"
         ],
         "additionalProperties": false
       }

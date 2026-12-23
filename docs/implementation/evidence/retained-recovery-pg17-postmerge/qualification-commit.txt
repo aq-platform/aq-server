@@ -1,0 +1,6 @@
+tree 7168d6275d392916895b5c9c991df24d3cdda0f6
+parent 35a48b3d4fae73a3e56d66cbc95fdd0f1f4398f5
+author Qualification <qualification@example.test> 1797491076 +0000
+committer Qualification <qualification@example.test> 1797491076 +0000
+
+Qualify post-merge retained-source admission and unchanged-main refresh

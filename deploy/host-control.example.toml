@@ -1,7 +1,7 @@
 # aq-host-control: the host side of server.restart and server.deploy.
 # See docs/operations/host-control.md. Commands are argument vectors (no shell)
-# and get AQ_HOST_OPERATION_ID, AQ_HOST_KIND, AQ_HOST_COMMIT and
-# AQ_HOST_PREVIOUS_COMMIT in their environment.
+# and get AQ_HOST_OPERATION_ID, AQ_HOST_KIND, AQ_HOST_COMMIT,
+# AQ_HOST_PREVIOUS_COMMIT and AQ_HOST_STEP in their environment.
 
 # The server's [host_control] spool_dir.
 spool_dir = "/var/lib/aq/host-control"
@@ -13,6 +13,27 @@ command_timeout_secs = 1800
 # A systemd user service; /usr/local/bin/aq-host-build builds the commit into
 # /opt/aq/builds/<commit> with AQ_SOURCE_REVISION set to it.
 build    = ["/usr/local/bin/aq-host-build"]
+# Optional: if the build adapter redirects output to a private operation log,
+# include its fresh, redacted tail in a failed receipt. Use the adapter's real
+# absolute path; {operation_id} expands to AQ_HOST_OPERATION_ID.
+# build_log = "/var/lib/aq/host-control/operations/{operation_id}/release-build.log"
 activate = ["/usr/local/bin/aq-host-activate"]   # ln -sfn /opt/aq/builds/$AQ_HOST_COMMIT /opt/aq/current && systemctl --user restart aq-server
 restart  = ["systemctl", "--user", "restart", "aq-server"]
 rollback = ["/usr/local/bin/aq-host-rollback"]   # same, with $AQ_HOST_PREVIOUS_COMMIT
+# Optional: after a failed step ($AQ_HOST_STEP) or health check (health), print
+# the probe result and log tail for the receipt.
+# logs   = ["journalctl", "--user", "-u", "aq-server", "-n", "40", "--no-pager"]
+# Optional: the log the supervisor rollout in `activate` writes. When a step
+# fails and this file was written while it ran, the receipt keeps the failing
+# prove_delivery probe and the log's last lines, redacted.
+# supervisor_rollout_log = "/var/log/aq/roll-supervisors.log"
+
+# Optional for the separate aq-host-exec.service. Keep the deploy configuration
+# under its existing service account. See docs/operations/host-exec.md.
+# [exec]
+# socket = "/run/aq-host-exec/exec.sock"
+# socket_gid = 6550
+# user = "aq-host-exec"
+# credential_paths = ["/etc/aq/credentials", "/etc/aq/credentials/codex-auth.json"]
+# timeout_secs = 30
+# allow_sudo = false

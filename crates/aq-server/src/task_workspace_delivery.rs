@@ -3,6 +3,7 @@
 mod node;
 mod owner;
 mod readiness;
+mod verified;
 
 use crate::{AppState, error::AppError, profiled_execution::results::RecordedResult};
 use serde::Serialize;
@@ -13,6 +14,9 @@ use uuid::Uuid;
 pub(crate) use node::routes as worker_routes;
 pub(crate) use owner::routes as admin_routes;
 pub(crate) use readiness::merge_wait;
+pub(crate) use verified::{accept_home_merge, accepted_main_head, policy_held_alternate};
+
+pub(crate) const TARGET_ACCEPTANCE_REQUIRED: &str = "workspace delivery requires target acceptance. Replay result.delivery.merged for a verified alternate-branch merge";
 
 #[derive(Clone, Serialize)]
 struct Source {
@@ -82,6 +86,48 @@ async fn load(
     db: &mut Transaction<'_, Postgres>,
     result: &RecordedResult,
 ) -> Result<Option<Plan>, AppError> {
+    load_plan(state, db, result, false).await
+}
+
+/// A supervisor may accept verification work with no source delta. A missing
+/// pushed head is allowed only for the explicit no-change report; inherited
+/// edits are still compared with the original lineage base.
+pub(crate) async fn no_change_evidence(
+    state: &AppState,
+    db: &mut Transaction<'_, Postgres>,
+    result: &RecordedResult,
+) -> Result<Option<serde_json::Value>, AppError> {
+    if !matches!(
+        result.report.outcome,
+        aq_admission::transport::ProcessOutcome::Success
+    ) || !aq_delivery::git_grant::reports_no_changes(&result.report)
+    {
+        return Ok(None);
+    }
+    if !result.report.source_receipt_ids.is_empty()
+        && !matches!(
+            crate::profiled_execution::settlement::retained_bundle_head(db, result).await?,
+            Some((_, false))
+        )
+    {
+        return Ok(None);
+    }
+    let Some(plan) = load_plan(state, db, result, true).await? else {
+        return Ok(None);
+    };
+    if !plan.complete() || plan.sources.values().any(|source| source.changed) {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::json!({"kind":"no_change_workspace",
+        "inputs_digest":plan.digest()?,"sources":plan.sources})))
+}
+
+async fn load_plan(
+    state: &AppState,
+    db: &mut Transaction<'_, Postgres>,
+    result: &RecordedResult,
+    no_change: bool,
+) -> Result<Option<Plan>, AppError> {
     if !available(state) {
         return Ok(None);
     }
@@ -120,7 +166,10 @@ async fn load(
            b.binding#>>'{publication,mode}' AS publication_mode,
            coalesce(w.state='approved' AND w.access=g.access AND w.project_revision=g.project_revision
              AND w.repository_id=g.repository_id AND w.binding_generation=g.binding_generation
-             AND w.commit_oid=g.commit_oid AND b.revision=g.project_revision
+             AND w.commit_oid=g.commit_oid
+             -- A completed read is evidence of its pinned input. Only a writable
+             -- target needs publication authority on the current revision.
+             AND (b.revision=g.project_revision OR (g.access='read' AND b.revision>g.project_revision))
              AND b.binding->>'repository_id'=g.repository_id::text
              AND b.binding->>'repository_binding_generation'=g.binding_generation::text
              AND b.binding->>'enabled'='true',false) AS approved
@@ -178,7 +227,10 @@ async fn load(
      .fetch_optional(&mut **db).await.map_err(crate::error::db)?;
     match home_result {
         Some(row) if row.get::<bool, _>("enrolled") => {
-            if let Some(head) = row.get::<Option<String>, _>("head") {
+            let head = row
+                .get::<Option<String>, _>("head")
+                .or_else(|| no_change.then(|| source.resolved_object.hex.clone()));
+            if let Some(head) = head {
                 let base =
                     aq_machine_control::lineage_base(db, task, &source.resolved_object.hex).await?;
                 let changed = base.as_deref() != Some(head.as_str());
@@ -388,7 +440,8 @@ pub(crate) async fn has_scope(
     }
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM task_workspace_git_grants WHERE attempt_id=$1)
-         OR EXISTS(SELECT 1 FROM task_workspace_sources WHERE home_project_id=$2 AND task_id=$3 AND state IN ('pending','approved'))",
+         OR EXISTS(SELECT 1 FROM task_workspace_sources WHERE home_project_id=$2 AND task_id=$3 AND state IN ('pending','approved'))
+         OR EXISTS(SELECT 1 FROM task_workspace_offer_fences WHERE attempt_id=$1 AND scope#>'{source_extensions,primary_lfs_v1}' IS NOT NULL)",
     ).bind(attempt).bind(project).bind(task).fetch_one(db).await.map_err(crate::error::db)
 }
 

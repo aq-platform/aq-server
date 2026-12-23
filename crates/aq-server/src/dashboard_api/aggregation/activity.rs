@@ -30,9 +30,16 @@ fn deferred(
     if deferral.deferred_ms(*observed_at_ms) < after_ms {
         return Ok(None);
     }
+    let hold = aq_swarm::assemble::sandbox_hold(
+        &deferral.code,
+        deferral.available_bytes,
+        deferral.required_bytes,
+    );
+    let name: &str = w.get("name");
     let reason = format!(
-        "The worker cannot admit sandboxes: {}",
-        deferral_words(deferral)
+        "{name} · {}. {}",
+        hold.message,
+        hold.remedy.unwrap_or_default()
     );
     let id: Uuid = w.get("id");
     Ok(Some(attention(
@@ -45,14 +52,6 @@ fn deferred(
             since: Some(timestamp(deferral.since_ms)?),
         },
     )))
-}
-fn deferral_words(d: &aq_swarm::machine::AdmissionDeferral) -> String {
-    match (d.available_bytes, d.required_bytes) {
-        (Some(available), Some(required)) => {
-            format!("{} ({available} bytes free, {required} required)", d.code)
-        }
-        _ => d.code.clone(),
-    }
 }
 #[derive(Default)]
 struct Activity {

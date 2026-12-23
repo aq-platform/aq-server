@@ -9,6 +9,11 @@ impl Driver {
     pub async fn quantum(&self) -> Result<serde_json::Value> {
         let mut partial = Partial::default();
         let result = self.quantum_with(&mut partial).await;
+        // Rolling deletion runs once the gate is released: a pass never holds
+        // the capacity that admits and ticks runs, and its failure is only
+        // reported (task 38ec75aa).
+        self.retain(&mut partial).await;
+        self.record_capacity(partial.capacity_reason(&result));
         *self.reason.lock().map_err(|_| Error::Unknown)? = partial.reason(&result);
         result
     }
@@ -30,13 +35,28 @@ impl Driver {
         }
     }
     async fn quantum_with(&self, partial: &mut Partial) -> Result<serde_json::Value> {
-        let mut cursor = self.gate.try_lock().map_err(|_| Error::Overloaded)?;
+        let mut cursor = match self.try_gate("a quantum") {
+            Ok(cursor) => cursor,
+            Err(refused) => {
+                partial.overload(&refused);
+                return Err(Error::Overloaded);
+            }
+        };
         let limits = self.limits(partial).await;
-        let admissions = self.deliver_admissions(partial, limits.admissions).await?;
+        self.recover_reacquired(partial).await;
+        #[cfg(feature = "scoped_playbooks")]
+        {
+            let reconciled = self.reconcile_projects(None, &[], &[]).await;
+            partial.stage("reconciling projects", reconciled)?;
+        }
+        let admissions = self.deliver_admissions(partial, limits.admissions).await;
+        let admissions = partial.stage("delivering admissions", admissions)?;
         self.collect_events(partial, &limits).await;
         let page = self.deliver_page(&mut cursor, partial, limits.outbox_events);
-        let (events, undecryptable) = page.await?;
-        let tick = self.tick_runs(partial, &limits).await?;
+        let page = page.await;
+        let (events, undecryptable) = partial.stage("delivering events", page)?;
+        let tick = self.tick_runs(partial, &limits).await;
+        let tick = partial.stage("ticking runs", tick)?;
         // Only the tick promises progress with each pass: an outbox page can
         // hold rows that wait on other work, so a full page is not "more".
         let more = tick["more"] == true;
@@ -52,6 +72,20 @@ impl Driver {
             serde_json::json!({"admissions_checked":admissions,"events_checked":events,"tick":tick,"more":more}),
         )
     }
+    /// After the owner took the namespace again on a new session (the old
+    /// one was lost), the engine recovers what was in flight, as at startup.
+    async fn recover_reacquired(&self, partial: &mut Partial) {
+        let ordering = std::sync::atomic::Ordering::SeqCst;
+        let reacquired = self.owner.reacquired();
+        if self.recovered.load(ordering) == reacquired {
+            return;
+        }
+        let recovered = self.recover().await;
+        if recovered.is_ok() {
+            self.recovered.store(reacquired, ordering);
+        }
+        partial.defer("recovering the engine on its new session", recovered);
+    }
     async fn deliver_admissions(&self, partial: &mut Partial, limit: u32) -> Result<usize> {
         let pending = self
             .service
@@ -62,7 +96,7 @@ impl Driver {
                 .admission(self.service.namespace.owner_user_id, *id, false)
                 .await;
             if matches!(result, Err(Error::Overloaded)) {
-                partial.overloaded = true;
+                partial.overload("delivering admissions");
                 continue;
             }
             // A refused admission is held visibly, so a poison or expired first
@@ -134,6 +168,19 @@ impl Driver {
                 .collect_base_changes(&self.runtime, limits.announcements)
                 .await,
         );
+        #[cfg(feature = "research_loops")]
+        {
+            partial.defer(
+                "finishing research batches",
+                self.service.collect_research_batches(&self.runtime).await,
+            );
+            partial.defer(
+                "starting research rounds",
+                self.service
+                    .collect_round_started(&self.runtime, limits.announcements)
+                    .await,
+            );
+        }
         partial.defer(
             "running delivery operations",
             self.service
@@ -216,7 +263,7 @@ impl Driver {
             }
             match self.deliver(*id, event, *accepted).await {
                 Err(Error::Overloaded) => {
-                    partial.overloaded = true;
+                    partial.overload("delivering events");
                     break;
                 }
                 // An unknown outcome leaves the row as it is (delivered again);
@@ -289,36 +336,36 @@ impl Driver {
                     .await,
             );
         }
-        let table = self
-            .pruned
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        // Deletion runs after the tick and its failure is only reported:
-        // it never holds back deciding results (task 5d1e2f30).
-        let pruned = self.service.prune(&self.runtime, &self.retention, table);
-        match pruned.await {
-            Ok(_) => {}
-            Err(failure) if failure.error == Error::Overloaded => partial.overloaded = true,
-            Err(failure) => {
-                tracing::warn!(%failure, "deleting finished playbook rows failed");
-                partial
-                    .reasons
-                    .push(format!("deleting finished rows from {failure}"));
-            }
-        }
     }
+    // A replay must use the same project scope as the original event, even
+    // when the engine committed it before AQ recorded the acknowledgement.
+    pub(super) async fn event_request(&self, id: Uuid, event: &EventEnvelope) -> Result<Request> {
+        #[cfg(feature = "scoped_playbooks")]
+        let event = {
+            self.reconcile_projects(None, &[], &[]).await?;
+            self.service.scoped_event(&self.runtime, id, event).await?
+        };
+        #[cfg(not(feature = "scoped_playbooks"))]
+        let event = {
+            let _ = id;
+            event.clone()
+        };
+        Ok(Request::Event {
+            authenticated_producer: event.producer.clone(),
+            epoch: 0,
+            event: Box::new(event),
+            requested_at_ms: None,
+            now_ms: self.service.current_time(),
+        })
+    }
+
     /// One outbox row. A row the engine has accepted is never sent as a new
     /// event again; it only continues its fan-out. An accepted event the
     /// engine no longer remembers has nothing queued that holds it (what is
     /// left is blocked by its input), so its row is complete.
     async fn deliver(&self, id: Uuid, event: &EventEnvelope, accepted: bool) -> Result<()> {
         if !accepted {
-            let request = Request::Event {
-                authenticated_producer: event.producer.clone(),
-                epoch: 0,
-                event: Box::new(event.clone()),
-                requested_at_ms: None,
-                now_ms: self.service.current_time(),
-            };
+            let request = self.event_request(id, event).await?;
             let receipt = match self.owner.call(request, self.deadline).await {
                 Err(aq_playbook_host::Error::Stale(_)) => {
                     return self
@@ -353,6 +400,9 @@ impl Driver {
         };
         let complete = match status {
             Ok(status) => {
+                self.service
+                    .record_event_projects(&self.runtime, id, event, &status["runs"])
+                    .await?;
                 if event.contract.name == "aq.work.result_ready" {
                     self.service
                         .record_delivery_runs(&self.runtime, id, event, &status["runs"])

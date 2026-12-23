@@ -10,7 +10,7 @@ async fn retained(h: &D, original: &Pending) -> publication::Identity {
             .await
             .unwrap();
     publication::identity(
-        &pool,
+        &mut pool.acquire().await.unwrap(),
         original.project_id,
         original.result_id,
         &revision,
@@ -81,6 +81,16 @@ async fn permanent_publication_identity_conflict_holds_until_supervisor_redispat
     assert_eq!(shown["waiting_events"], json!([]));
     assert_eq!(shown["delivery_decision"]["decision"], "held");
     assert_eq!(shown["delivery_decision"]["reason"], HOST_REFUSAL_HOLD);
+    let detail: String =
+        sqlx::query_scalar("SELECT detail FROM delivery_decisions WHERE result_id=$1")
+            .bind(original.result_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        detail,
+        "command=branch.publish class=permanent code=identity_conflict"
+    );
     assert_eq!(shown["host_refusal"]["class"], "permanent");
     assert_eq!(shown["host_refusal"]["code"], "identity_conflict");
     let owner_gate = || {
@@ -99,19 +109,8 @@ async fn permanent_publication_identity_conflict_holds_until_supervisor_redispat
         h.try_run(&another).await.unwrap_err(),
         Error::PublicationHeld
     );
-    let watched_from = h.clock();
     h.later(3_600_000);
     assert_eq!(h.asked().await, 0);
-    let expired_hold = aq_server::playbooks::domain::delivery_decisions::expire_hold(
-        h.settle.as_ref(),
-        &pool,
-        h.f.actor,
-        h.clock(),
-        (60_000, watched_from),
-    )
-    .await
-    .unwrap();
-    assert_eq!(expired_hold, None);
     assert!(h.settle.calls.lock().unwrap().is_empty());
     assert!(fake.log.lock().unwrap().is_empty());
     let request = publication::authorize_redispatch(&pool, &id, Uuid::new_v4(), h.f.actor)

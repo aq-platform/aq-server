@@ -135,14 +135,17 @@ fn profiles() -> Fx {
             id: "standard-high".into(),
             name: "Standard, high".into(),
             description: "Ordinary work.".into(),
+            automatic_routing: true,
             candidates: vec![
                 Candidate {
+                    routing: None,
                     provider: "fixture-a".into(),
                     model: "model-a".into(),
                     reasoning: "high".into(),
                     harnesses: vec!["codex".into()],
                 },
                 Candidate {
+                    routing: None,
                     provider: "fixture-b".into(),
                     model: "model-b".into(),
                     reasoning: "default".into(),
@@ -169,6 +172,7 @@ fn profiles() -> Fx {
                 process_limit: 8,
                 startup_context_bytes: 8192,
                 max_output_tokens: 128,
+                worker_absence_ms: 0,
             },
         },
         policy: policy(),
@@ -243,6 +247,7 @@ fn observations(credentials: &[AuthorizedCredential]) -> Vec<AvailabilityObserva
             received_at_ms: 1000,
             expires_at_ms: 10000,
             cooldown_until_ms: 0,
+            antigravity_quota: None,
         })
         .collect()
 }

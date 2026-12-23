@@ -1,4 +1,5 @@
-//! Owner/project-supervisor publication recovery. The only remote operation is a read.
+//! Owner/project-supervisor publication recovery: observations, redispatch
+//! authorizations and fresh pull requests for retained results.
 //! `redispatch` queues first publication or authorizes another push of the same
 //! exact commit under its lease.
 use super::*;
@@ -57,12 +58,17 @@ pub(super) async fn authorize(s: &AppState, user: &User, key: &Key) -> Result<()
 }
 pub(super) async fn identity(s: &AppState, user: &User, key: &Key, repo: Uuid) -> Result<Identity> {
     authorize(s, user, key).await?;
-    publication::identity(&s.store.pool, key.0, key.1, &key.2, repo)
+    let mut conn = s.store.pool.acquire().await.map_err(db)?;
+    publication::identity(&mut conn, key.0, key.1, &key.2, repo)
         .await
         .map_err(error)
 }
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
+        .route(
+            "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication/open-pull-request",
+            post(open_pull_request),
+        )
         .route(
             "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication",
             get(inspect),
@@ -88,6 +94,8 @@ async fn inspect(
     let mut evidence = publication::inspect(&s.store.pool, &id, q.after)
         .await
         .map_err(error)?;
+    evidence["delivery_holds"] =
+        serde_json::json!(crate::delivery_holds::inspect(&s, key.0, id.task_id).await?);
     if let Some(original) = q.publication_operation_id {
         let operations = ServerDelivery::new(s.clone());
         let target = operations
@@ -146,7 +154,10 @@ async fn redispatch(
         )));
     }
     authorize(&s, &user, &key).await?;
-    let load = || publication::identity(&s.store.pool, key.0, key.1, &key.2, q.repository_id);
+    let load = || async {
+        let mut conn = s.store.pool.acquire().await?;
+        publication::identity(&mut conn, key.0, key.1, &key.2, q.repository_id).await
+    };
     let id = match load().await {
         Err(aq_delivery::DeliveryError::InvalidInput(publication::MISSING_RESULT)) => {
             super::super::results::repair(&s, (key.0, key.1, &key.2), q.repository_id).await?;
@@ -172,6 +183,36 @@ async fn redispatch(
         q.operation_id,
         user.id,
         expected,
+    )
+    .await
+    .map_err(error)?;
+    Ok(Json(receipt))
+}
+
+async fn open_pull_request(
+    State(s): State<AppState>,
+    RequireOwner(user): RequireOwner,
+    Path(key): Path<Key>,
+    Extension(budget): Extension<Arc<Semaphore>>,
+    Json(q): Json<Redispatch>,
+) -> Result<Json<Value>> {
+    let _permit = budget.try_acquire().map_err(|_| AppError::Busy)?;
+    let id = identity(&s, &user, &key, q.repository_id).await?;
+    let operations = ServerDelivery::new(s.clone());
+    let target = operations
+        .target(key.0)
+        .await
+        .map_err(|_| AppError::Busy)?
+        .ok_or(AppError::Busy)?;
+    let delivery = operations.commands().await.ok_or(AppError::Busy)?;
+    let receipt = aq_delivery::commands::open_retained_pull_request(
+        &s.store.pool,
+        &delivery,
+        &target,
+        &id,
+        q.operation_id,
+        user.id,
+        chrono::Utc::now().timestamp_millis(),
     )
     .await
     .map_err(error)?;

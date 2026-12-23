@@ -1,6 +1,7 @@
 //! Execute a validated Graph action against the observed subject and retain its native intent.
 use super::*;
 use crate::agent_access::{settlement_post, settlement_service_identity};
+use crate::project_bindings::workspace::creation;
 /// Graph refused the change itself (for example an open child of a task being completed).
 const GRAPH_REJECTED: &str = "graph_rejected";
 pub(super) struct Dispatch<'a, P> {
@@ -113,6 +114,18 @@ impl<P: GraphPayload> Dispatch<'_, P> {
         if let Some(change) = self.payload.route_change() {
             return subject.route(self.state, change).await;
         }
+        if let Some(edit) = self.payload.cross_dependency() {
+            return cross_project::execute(
+                self.state,
+                self.user,
+                self.request,
+                &record,
+                subject.id,
+                edit,
+                self.payload.resume_held(),
+            )
+            .await;
+        }
         let mutations = match self.mutations(graph, &subject).await? {
             Ok(mutations) => mutations,
             Err(outcome) => return Ok(outcome),
@@ -125,6 +138,23 @@ impl<P: GraphPayload> Dispatch<'_, P> {
             let id = self.payload.operation_id();
             let bytes = self.body(id, &operations)?;
             let service = settlement_service_identity(graph, subject.workspace)?;
+            let workspace = match creation::prepare(
+                self.state,
+                &record,
+                id,
+                self.payload.workspace_requirements(),
+            )
+            .await
+            {
+                Ok(workspace) => workspace,
+                Err(AppError::WorkspaceServiceUnavailable) => {
+                    return Ok(Outcome::refused("workspace_service_unavailable"));
+                }
+                Err(AppError::WorkspaceServicesUnsupported) => {
+                    return Ok(Outcome::refused("workspace_services_unsupported"));
+                }
+                Err(error) => return Err(error),
+            };
             let recovery = self
                 .payload
                 .reopen_unretained()
@@ -140,6 +170,7 @@ impl<P: GraphPayload> Dispatch<'_, P> {
                 service: &service,
                 body: &bytes,
                 recovery,
+                workspace: &workspace,
                 #[cfg(feature = "project_environments")]
                 needs_task: (P::KIND == needs::ACTION).then_some((
                     subject.id,
@@ -157,10 +188,20 @@ impl<P: GraphPayload> Dispatch<'_, P> {
                 settlement_post(graph, subject.workspace, bytes),
             )
             .await;
-            match posted {
-                Ok(Ok(response)) => Ok(subject.outcome::<P>(graph, response, &operations).await),
-                _ => Ok(Outcome::unknown()),
+            let outcome = match posted {
+                Ok(Ok(response)) => subject.outcome::<P>(graph, response, &operations).await,
+                _ => Outcome::unknown(),
+            };
+            if !workspace.is_empty() {
+                return journal::settle_workspace(
+                    self.state,
+                    record.binding.project_id,
+                    id,
+                    outcome,
+                )
+                .await;
             }
+            Ok(outcome)
         };
         let Some(blocker) = self.payload.resume_held() else {
             return edge.await;

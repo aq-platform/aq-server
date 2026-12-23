@@ -42,19 +42,14 @@ pub struct DeliveryLimits {
     /// Settings stored before this field existed read as the default.
     #[serde(default = "check_log_bytes")]
     pub check_log_bytes: u64,
-    /// How long a delivery hold lasts: then the task returns to an agent on
-    /// its branch with current main merged in, told to test again. Also how
-    /// long AQ waits before it offers a result again after a definitive
-    /// publication rejection, unless the result's facts change.
-    #[serde(default = "hold_followup_interval_ms")]
-    pub hold_followup_interval_ms: u64,
-    /// The longest a server may be away (since it last watched holds) and
-    /// still continue that watch when it starts again, so a routine restart or
-    /// deploy does not restart `hold_followup_interval_ms`. A longer absence
-    /// (an outage) starts a new watch. Settings stored before this field
-    /// existed read as the default.
-    #[serde(default = "hold_watch_restart_gap_ms")]
-    pub hold_watch_restart_gap_ms: u64,
+    /// Fields of the retired hold timer that Settings stored before its
+    /// removal still carry: read and dropped.
+    #[doc(hidden)]
+    #[serde(default, skip_serializing, rename = "hold_followup_interval_ms")]
+    pub retired_followup: Retired,
+    #[doc(hidden)]
+    #[serde(default, skip_serializing, rename = "hold_watch_restart_gap_ms")]
+    pub retired_restart_gap: Retired,
     /// The longest a merge waits in the base branch's merge queue before AQ
     /// takes it out and reports it not mergeable.
     /// Settings stored before this field existed read as the default.
@@ -71,6 +66,9 @@ pub struct DeliveryLimits {
     /// lifts the hold). Settings stored before this field existed read as the default.
     #[serde(default = "publication_refusal_limit")]
     pub publication_refusal_limit: u64,
+    /// Automatic repair tasks allowed for a single delivery pull request.
+    #[serde(default = "repair_attempt_limit")]
+    pub repair_attempt_limit: u64,
     /// GitHub user ID whose verified commits may advance a published PR.
     /// Unset allows only merges of the protected base.
     #[serde(default)]
@@ -82,11 +80,13 @@ fn require_landed_results() -> bool {
 fn check_log_bytes() -> u64 {
     16_384
 }
-fn hold_followup_interval_ms() -> u64 {
-    DAY_MS
-}
-fn hold_watch_restart_gap_ms() -> u64 {
-    5 * 60 * SECOND_MS
+/// A retired field: any stored value reads as nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Retired;
+impl<'de> Deserialize<'de> for Retired {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        serde::de::IgnoredAny::deserialize(d).map(|_| Retired)
+    }
 }
 fn longest_merge_queue_wait_ms() -> u64 {
     4 * 60 * 60 * SECOND_MS
@@ -96,6 +96,9 @@ fn github_poll_interval_ms() -> u64 {
 }
 fn publication_refusal_limit() -> u64 {
     5
+}
+fn repair_attempt_limit() -> u64 {
+    2
 }
 /// The largest `publication_refusal_limit` Settings accepts.
 const PUBLICATION_REFUSAL_LIMIT_CEILING: u64 = 1000;
@@ -110,11 +113,12 @@ impl Default for DeliveryLimits {
             max_push_bytes: 268_435_456,
             require_landed_results: true,
             check_log_bytes: check_log_bytes(),
-            hold_followup_interval_ms: hold_followup_interval_ms(),
-            hold_watch_restart_gap_ms: hold_watch_restart_gap_ms(),
+            retired_followup: Retired,
+            retired_restart_gap: Retired,
             longest_merge_queue_wait_ms: longest_merge_queue_wait_ms(),
             github_poll_interval_ms: github_poll_interval_ms(),
             publication_refusal_limit: publication_refusal_limit(),
+            repair_attempt_limit: repair_attempt_limit(),
             pr_head_owner_id: None,
         }
     }
@@ -131,7 +135,7 @@ impl DeliveryLimits {
                     .into(),
             );
         }
-        let fields: [(&str, u64, u64, u64); 12] = [
+        let fields: [(&str, u64, u64, u64); 11] = [
             (
                 "main_sync_interval_ms",
                 self.main_sync_interval_ms,
@@ -175,18 +179,6 @@ impl DeliveryLimits {
                 CHECK_LOG_BYTES_CEILING,
             ),
             (
-                "hold_followup_interval_ms",
-                self.hold_followup_interval_ms,
-                60 * SECOND_MS,
-                WEEK_MS,
-            ),
-            (
-                "hold_watch_restart_gap_ms",
-                self.hold_watch_restart_gap_ms,
-                SECOND_MS,
-                DAY_MS,
-            ),
-            (
                 "longest_merge_queue_wait_ms",
                 self.longest_merge_queue_wait_ms,
                 SECOND_MS,
@@ -204,6 +196,7 @@ impl DeliveryLimits {
                 1,
                 PUBLICATION_REFUSAL_LIMIT_CEILING,
             ),
+            ("repair_attempt_limit", self.repair_attempt_limit, 1, 1000),
         ];
         for (name, value, least, most) in fields {
             if !(least..=most).contains(&value) {
@@ -218,13 +211,12 @@ impl DeliveryLimits {
 
 /// Fields added after clients that send the whole limits existed: a request
 /// without one keeps the stored value instead of resetting it.
-const KEPT_WHEN_ABSENT: [&str; 6] = [
-    "hold_followup_interval_ms",
+const KEPT_WHEN_ABSENT: [&str; 5] = [
     "longest_merge_queue_wait_ms",
     "github_poll_interval_ms",
     "publication_refusal_limit",
     "pr_head_owner_id",
-    "hold_watch_restart_gap_ms",
+    "repair_attempt_limit",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -253,22 +245,19 @@ impl DeliveryLimitsChange {
     pub(crate) fn resolve(&self, stored: DeliveryLimits) -> DeliveryLimits {
         let mut limits = self.limits;
         if self.kept[0] {
-            limits.hold_followup_interval_ms = stored.hold_followup_interval_ms;
-        }
-        if self.kept[1] {
             limits.longest_merge_queue_wait_ms = stored.longest_merge_queue_wait_ms;
         }
-        if self.kept[2] {
+        if self.kept[1] {
             limits.github_poll_interval_ms = stored.github_poll_interval_ms;
         }
-        if self.kept[3] {
+        if self.kept[2] {
             limits.publication_refusal_limit = stored.publication_refusal_limit;
         }
-        if self.kept[4] {
+        if self.kept[3] {
             limits.pr_head_owner_id = stored.pr_head_owner_id;
         }
-        if self.kept[5] {
-            limits.hold_watch_restart_gap_ms = stored.hold_watch_restart_gap_ms;
+        if self.kept[4] {
+            limits.repair_attempt_limit = stored.repair_attempt_limit;
         }
         limits
     }
@@ -314,13 +303,13 @@ mod tests {
         assert_eq!(d.longest_merge_queue_wait_ms, 14_400_000);
         assert_eq!(d.github_poll_interval_ms, 30_000);
         assert_eq!(d.publication_refusal_limit, 5);
-        assert_eq!(d.hold_watch_restart_gap_ms, 300_000);
+        assert_eq!(d.repair_attempt_limit, 2);
         assert_eq!(d.validate(), Ok(()));
     }
     #[test]
     fn each_field_is_refused_at_zero_and_over_its_maximum() {
         type Set = fn(&mut DeliveryLimits, u64);
-        let setters: [(&str, Set, u64); 12] = [
+        let setters: [(&str, Set, u64); 11] = [
             (
                 "main_sync_interval_ms",
                 |l, v| l.main_sync_interval_ms = v,
@@ -353,16 +342,6 @@ mod tests {
                 CHECK_LOG_BYTES_CEILING,
             ),
             (
-                "hold_followup_interval_ms",
-                |l, v| l.hold_followup_interval_ms = v,
-                WEEK_MS,
-            ),
-            (
-                "hold_watch_restart_gap_ms",
-                |l, v| l.hold_watch_restart_gap_ms = v,
-                DAY_MS,
-            ),
-            (
                 "longest_merge_queue_wait_ms",
                 |l, v| l.longest_merge_queue_wait_ms = v,
                 WEEK_MS,
@@ -376,6 +355,11 @@ mod tests {
                 "publication_refusal_limit",
                 |l, v| l.publication_refusal_limit = v,
                 PUBLICATION_REFUSAL_LIMIT_CEILING,
+            ),
+            (
+                "repair_attempt_limit",
+                |l, v| l.repair_attempt_limit = v,
+                1000,
             ),
         ];
         for (name, set, most) in setters {
@@ -474,42 +458,37 @@ mod tests {
         assert_eq!(serde_json::to_value(&change).unwrap(), stored);
     }
     #[test]
-    fn hold_followup_interval_has_a_minute_floor_and_defaults_for_legacy_settings() {
-        let limits = DeliveryLimits {
-            hold_followup_interval_ms: 59_999,
-            ..Default::default()
-        };
-        assert!(
-            limits
-                .validate()
-                .unwrap_err()
-                .starts_with("hold_followup_interval_ms")
-        );
-        let mut stored = serde_json::to_value(limits).unwrap();
-        stored
-            .as_object_mut()
-            .unwrap()
-            .remove("hold_followup_interval_ms");
-        let read: DeliveryLimits = serde_json::from_value(stored).unwrap();
-        assert_eq!(read.hold_followup_interval_ms, DAY_MS);
-        assert_eq!(read.validate(), Ok(()));
-    }
-    #[test]
-    fn the_hold_watch_restart_gap_defaults_and_is_kept_when_not_sent() {
+    fn the_repair_limit_defaults_and_old_clients_keep_the_configured_limit() {
         let mut stored = serde_json::to_value(DeliveryLimits::default()).unwrap();
         stored
             .as_object_mut()
             .unwrap()
-            .remove("hold_watch_restart_gap_ms");
-        let read: DeliveryLimits = serde_json::from_value(stored.clone()).unwrap();
-        assert_eq!(read.hold_watch_restart_gap_ms, 300_000);
+            .remove("repair_attempt_limit");
+        let limits: DeliveryLimits = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(limits.repair_attempt_limit, 2);
         let change = DeliveryLimitsChange::from_request(stored.clone()).unwrap();
         let owner = DeliveryLimits {
-            hold_watch_restart_gap_ms: 60_000,
-            ..Default::default()
+            repair_attempt_limit: 3,
+            ..limits
         };
-        assert_eq!(change.resolve(owner).hold_watch_restart_gap_ms, 60_000);
+        assert_eq!(change.resolve(owner).repair_attempt_limit, 3);
         assert_eq!(serde_json::to_value(&change).unwrap(), stored);
+    }
+    /// Settings stored while the hold timer existed still load; the
+    /// retired fields are dropped and never written back.
+    #[test]
+    fn stored_limits_with_the_retired_hold_timer_fields_load() {
+        let mut stored = serde_json::to_value(DeliveryLimits::default()).unwrap();
+        stored["hold_followup_interval_ms"] = 1_800_000.into();
+        stored["hold_watch_restart_gap_ms"] = 300_000.into();
+        let read: DeliveryLimits = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(read, DeliveryLimits::default());
+        assert_eq!(read.validate(), Ok(()));
+        let written = serde_json::to_value(read).unwrap();
+        assert!(written.get("hold_followup_interval_ms").is_none());
+        assert!(written.get("hold_watch_restart_gap_ms").is_none());
+        let change = DeliveryLimitsChange::from_request(stored).unwrap();
+        assert_eq!(change.resolve(DeliveryLimits::default()), read);
     }
     #[test]
     fn unknown_and_missing_fields_are_refused() {

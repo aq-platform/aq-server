@@ -47,7 +47,7 @@ const READS_THE_TASK: &str = include_str!("fixtures/delivery_reads_the_task.draf
 struct Port(Pending, Latest);
 #[async_trait::async_trait]
 impl DeliveryPort for Port {
-    async fn pending(&self, _: Option<Uuid>, _: u32) -> DomainResult<Vec<Pending>> {
+    async fn pending(&self, _: Option<&[Uuid]>, _: u32) -> DomainResult<Vec<Pending>> {
         Ok(vec![self.0])
     }
     async fn latest(&self, _: Uuid) -> DomainResult<Option<Latest>> {
@@ -154,7 +154,7 @@ async fn assert_delivery_authoring_request(pool: &sqlx::PgPool, environments: bo
     };
     assert_eq!(record["events"], events);
     let catalog: Value = serde_json::from_str(&files["catalog.json"]).unwrap();
-    assert_eq!(catalog["commands"]["work.read"]["version"], "2.12.0");
+    assert_eq!(catalog["commands"]["work.read"]["version"], "2.14.0");
     for command in [
         "judgment.assess",
         "work.complete",
@@ -328,5 +328,106 @@ async fn delivery_document_on(profile: CatalogProfile) {
     // (4) The engine owns the event-to-run association. The effect can hold
     // only the report named by that event, after the fan-out receipt is bound.
     assert_result_held(&driver, &pool, lineage.task_id, pending.result_id).await;
+    driver.stop().await.unwrap();
+}
+
+/// Task 7817fa9e, the cause of `playbook_capacity_exhausted` on the
+/// start-up reinstall. Every engine bridge write that reinstall makes (the
+/// source grant and, here, the activation's `active_authority`) locks the
+/// namespace row with a 500 ms `lock_timeout` (`bridge_tx`). After a start the
+/// drive holds that row for the recovery and the held backlog; a wait past
+/// 500 ms is SQLSTATE 55P03, which the bridge reports as `Overloaded`, the
+/// code `playbook_capacity_exhausted`. The reinstall's own save lock is not
+/// involved: it is taken here by nobody. (With `scoped_playbooks` the
+/// activation reaches the same lock through `project_authority`.)
+#[cfg(not(feature = "scoped_playbooks"))]
+#[tokio::test]
+async fn a_busy_namespace_row_refuses_the_reinstall_activation_as_capacity_exhausted() {
+    use sqlx::Connection;
+    let c = setup().await;
+    let mut state = c.env.env.state.clone();
+    let wired =
+        aq_server::InternalWork::new(c.env.env.pool.clone(), state.clock.clone(), None, None);
+    state.internal_work = wired.unwrap();
+    let (actor, lineage) = (c.env.actor, c.env.lineage.clone());
+    let directory = tempfile::tempdir().unwrap();
+    let namespace = Namespace {
+        namespace_id: Uuid::new_v4(),
+        generation: 1,
+        name: format!("delivery-{}", Uuid::new_v4()),
+        workspace_id: lineage.workspace_id,
+        project_id: lineage.project_id,
+        owner_user_id: actor,
+    };
+    let graph = Arc::new(GatewayGraph(state.agent_access.clone().unwrap()));
+    let keys = Arc::new(protection_keys(directory.path()));
+    let profile = CatalogProfile::Host10;
+    let mut service = Service::new_host2(
+        &state,
+        namespace.clone(),
+        keys,
+        profile,
+        graph,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    service.installation_routing = true;
+    service.initialize(actor).await.unwrap();
+    let mut url = reqwest::Url::parse(&std::env::var("DATABASE_URL").unwrap()).unwrap();
+    url.set_path(c.env.env._db.options().get_database().unwrap());
+    let driver = start_driver(service, url.clone()).await;
+    state.internal_work.test_engine(driver.clone());
+    let delivery = authoring::builtin::delivery(false);
+    authoring::ensure_builtin(&c.env.env.pool, &delivery)
+        .await
+        .unwrap();
+    let artifact = delivery_artifact(&delivery);
+    state
+        .ensure_grant(DELIVERY, &delivery.capabilities)
+        .await
+        .unwrap();
+    state.install(&artifact).await.unwrap();
+
+    // The drive's work, as after a start: a bridge transaction holds the row.
+    let mut drive = sqlx::PgConnection::connect(url.as_str()).await.unwrap();
+    let mut held = drive.begin().await.unwrap();
+    sqlx::query(
+        "SELECT 1 FROM playbook_namespaces WHERE namespace_id=$1 AND generation=$2 FOR UPDATE",
+    )
+    .bind(namespace.namespace_id)
+    .bind(namespace.generation)
+    .execute(&mut *held)
+    .await
+    .unwrap();
+    let refused = (state
+        .activate(DELIVERY, DELIVERY_BINDING, &artifact.digest)
+        .await)
+        .unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "The playbook engine refused: playbook_capacity_exhausted"
+    );
+    let unbound = driver.inspect_binding(DELIVERY_BINDING.into()).await;
+    assert!(
+        unbound
+            .as_ref()
+            .map_or(true, |b| b["artifact"] != artifact.digest.as_str()),
+        "{unbound:?}"
+    );
+
+    // Once the row is free the same call succeeds: the refusal was transient.
+    held.rollback().await.unwrap();
+    state
+        .activate(DELIVERY, DELIVERY_BINDING, &artifact.digest)
+        .await
+        .unwrap();
+    let bound = driver
+        .inspect_binding(DELIVERY_BINDING.into())
+        .await
+        .unwrap();
+    assert_eq!(bound["artifact"], artifact.digest);
     driver.stop().await.unwrap();
 }

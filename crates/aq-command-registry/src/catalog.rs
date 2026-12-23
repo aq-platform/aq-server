@@ -1,6 +1,6 @@
 //! The static catalog: reads, agent commands and the non-owner routes of
 //! action kinds. Mutations that are `ActionKind`s are added by `Registry::new`.
-use super::{Body, CommandSpec, Kind, Params, ReplacedBy, Route, TargetRule};
+use super::{Body, CommandSpec, Kind, Params, Route, TargetRule};
 use aq_agent_grants::op;
 
 const fn read(
@@ -112,8 +112,14 @@ mod collaboration;
 mod dashboard;
 mod identity;
 mod operations;
+#[cfg(feature = "scoped_playbooks")]
+mod playbook_library;
+#[cfg(feature = "scoped_playbooks")]
+mod playbook_runs;
 #[cfg(feature = "research_loops")]
 mod project_execution;
+#[cfg(feature = "research_loops")]
+mod research;
 mod results;
 mod settings;
 mod tasks;
@@ -129,11 +135,14 @@ pub fn catalog() -> Vec<CommandSpec> {
         automation::COMMANDS,
     ]
     .concat();
+    #[cfg(feature = "scoped_playbooks")]
+    commands.extend_from_slice(playbook_runs::COMMANDS);
+    #[cfg(feature = "scoped_playbooks")]
+    commands.extend_from_slice(playbook_library::COMMANDS);
     commands.extend(settings::commands());
     commands.extend(operations::held_slot_diagnostics());
     #[cfg(feature = "research_loops")]
-    commands.push(project_execution::COMMAND);
-    commands.extend(operations::receipt_recoveries());
+    commands.extend([project_execution::COMMAND, research::COMMAND]);
     // Every supervisor lists projects here, with full access too.
     for c in commands.iter_mut().filter(|c| c.name == "project.list") {
         c.supervisor = c.owner.map(|owner| Route {
@@ -211,6 +220,9 @@ pub fn catalog() -> Vec<CommandSpec> {
                     "/v1/supervisor/read/api/human/projects/{project}/tasks/{node}/graph"
                 }
                 "task.work" => "/v1/supervisor/read/api/human/projects/{project}/tasks/{node}/work",
+                "task.admission.inspect" => {
+                    "/v1/supervisor/read/api/human/projects/{project}/tasks/{node}/admission"
+                }
                 "task.history" => {
                     "/v1/supervisor/read/api/human/projects/{project}/tasks/{node}/history"
                 }
@@ -231,7 +243,6 @@ pub fn catalog() -> Vec<CommandSpec> {
             command.supervisor = Some(Route { path, ..owner });
         }
     }
-    settings::deprecate(&mut commands);
     commands
 }
 

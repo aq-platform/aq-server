@@ -1,0 +1,236 @@
+{
+  "repository": "https://github.com/aq-platform/aq-worker.git",
+  "protected_ref": "main",
+  "source_revision": "24dd8c02e92da5a3b0e6947e03c88669a6f73d36",
+  "branch_protected": true,
+  "prerequisites": [
+    {
+      "title": "Git LFS L9c \u2014 Use the real workspace LFS exchange and stage frozen ranges before pushing",
+      "pull_request": "https://github.com/aq-platform/aq-worker/pull/343",
+      "merge_revision": "85f6f868f3c2aecc3087e9cb93d4a076b1789825",
+      "head_revision": "4c14fef3cfd819a9574089bae66e40a44bdda084",
+      "merged_at": "2026-12-20T19:50:35Z",
+      "ancestry": {
+        "status": "ahead",
+        "merge_base": "85f6f868f3c2aecc3087e9cb93d4a076b1789825",
+        "ahead_by": 2,
+        "behind_by": 0
+      },
+      "sources": [
+        {
+          "path": "crates/aq-node-git/src/transport/lfs.rs",
+          "sha256": "1bd2d713f247077549694f09315cfe1c538bc23d3846c7fa3c83d53100848906",
+          "unchanged_since_merge": true
+        },
+        {
+          "path": "crates/aq-node-git/src/lfs/candidate.rs",
+          "sha256": "00d04c2804c1fcca3cbd5e3b61d3d832261c64ad601a4ff1f2f44b667f82929a",
+          "unchanged_since_merge": true
+        }
+      ],
+      "checks": [
+        {
+          "name": "packaged native Git workspaces",
+          "conclusion": "success",
+          "html_url": "https://github.com/aq-platform/aq-worker/actions/runs/50671956170/job/156358674202"
+        },
+        {
+          "name": "build and publish",
+          "conclusion": "success",
+          "html_url": "https://github.com/aq-platform/aq-worker/actions/runs/50671956215/job/156357896894"
+        },
+        {
+          "name": "fmt, clippy and contracts",
+          "conclusion": "success",
+          "html_url": "https://github.com/aq-platform/aq-worker/actions/runs/50671956170/job/156357862155"
+        },
+        {
+          "name": "tests",
+          "conclusion": "success",
+          "html_url": "https://github.com/aq-platform/aq-worker/actions/runs/50671956170/job/156357862099"
+        },
+        {
+          "name": "offline Git LFS image",
+          "conclusion": "success",
+          "html_url": "https://github.com/aq-platform/aq-worker/actions/runs/50671956170/job/156357788547"
+        }
+      ],
+      "task_id": "c6144e5c-341b-5db3-b702-c459675f708f",
+      "branch": "aq/c6144e5c-341b-5db3-b702-c459675f708f"
+    },
+    {
+      "title": "Git submodules M8r \u2014 Restore direct children from authenticated bundles on an empty worker",
+      "pull_request": "https://github.com/aq-platform/aq-worker/pull/344",
+      "merge_revision": "8fae3b6bc81a44330b1166597a2a5b3d2c37c592",
+      "head_revision": "4cd0dcb0e36253afff5197f84e116717a88240d6",
+      "merged_at": "2026-12-20T18:14:02Z",
+      "ancestry": {
+        "status": "ahead",
+        "merge_base": "8fae3b6bc81a44330b1166597a2a5b3d2c37c592",
+        "ahead_by": 16,
+        "behind_by": 0
+      },
+      "sources": [
+        {
+          "path": "crates/aq-worker/src/native/hydration.rs",
+          "sha256": "f6458b4f7f020a3b27de8f937109a81ee77924d6294d9ac2d25076bb5bcd1428",
+          "unchanged_since_merge": true
+        }
+      ],
+      "checks": [
+        {
+          "name": "packaged native Git workspaces",
+          "conclusion": "success",
+          "html_url": "https://github.com/aq-platform/aq-worker/actions/runs/50661690142/job/156326559395"
+        },
+        {
+          "name": "build and publish",
+          "conclusion": "success",
+          "html_url": "https://github.com/aq-platform/aq-worker/actions/runs/50661690166/job/156325790828"
+        },
+        {
+          "name": "fmt, clippy and contracts",
+          "conclusion": "success",
+          "html_url": "https://github.com/aq-platform/aq-worker/actions/runs/50661690142/job/156325767282"
+        },
+        {
+          "name": "tests",
+          "conclusion": "success",
+          "html_url": "https://github.com/aq-platform/aq-worker/actions/runs/50661690142/job/156325767267"
+        },
+        {
+          "name": "offline Git LFS image",
+          "conclusion": "success",
+          "html_url": "https://github.com/aq-platform/aq-worker/actions/runs/50661690142/job/156325703682"
+        }
+      ],
+      "task_id": "2ffe1277-18f0-51c7-9e49-4be57b408a04",
+      "branch": "aq/2ffe1277-18f0-51c7-9e49-4be57b408a04"
+    },
+    {
+      "title": "Git submodules M9a \u2014 Keep the approved pin in the build and preserve the original pin in source transfers",
+      "pull_request": "https://github.com/aq-platform/aq-worker/pull/326",
+      "merge_revision": "7a8296bd0b363226dc39845f69ce010127e211ed",
+      "head_revision": "3f5d58a3554db8a1eb797b8fdf3a51ab461b4265",
+      "merged_at": "2026-12-19T12:41:14Z",
+      "ancestry": {
+        "status": "ahead",
+        "merge_base": "7a8296bd0b363226dc39845f69ce010127e211ed",
+        "ahead_by": 43,
+        "behind_by": 0
+      },
+      "sources": [
+        {
+          "path": "crates/aq-node-git/src/pin_update.rs",
+          "sha256": "b0ac0e915a58497964db0930ac61b7b6bfbb3f47fddeba65b4f3fe7a89ddc6ea",
+          "unchanged_since_merge": true
+        }
+      ],
+      "checks": [
+        {
+          "name": "packaged native Git workspaces",
+          "conclusion": "success",
+          "html_url": "https://github.com/aq-platform/aq-worker/actions/runs/50488622119/job/155786849266"
+        },
+        {
+          "name": "build and publish",
+          "conclusion": "success",
+          "html_url": "https://github.com/aq-platform/aq-worker/actions/runs/50488622123/job/155786220833"
+        },
+        {
+          "name": "fmt, clippy and contracts",
+          "conclusion": "success",
+          "html_url": "https://github.com/aq-platform/aq-worker/actions/runs/50488622119/job/155786191095"
+        },
+        {
+          "name": "tests",
+          "conclusion": "success",
+          "html_url": "https://github.com/aq-platform/aq-worker/actions/runs/50488622119/job/155786191054"
+        },
+        {
+          "name": "offline Git LFS image",
+          "conclusion": "success",
+          "html_url": "https://github.com/aq-platform/aq-worker/actions/runs/50488622119/job/155786129092"
+        }
+      ],
+      "task_id": "48be0753-b55b-5b11-adab-4146a8da4d80",
+      "branch": "aq/48be0753-b55b-5b11-adab-4146a8da4d80"
+    }
+  ],
+  "candidate_checks": [
+    {
+      "name": "packaged native Git workspaces",
+      "conclusion": "success",
+      "html_url": "https://github.com/aq-platform/aq-worker/actions/runs/50689350395/job/156413530491"
+    },
+    {
+      "name": "build and publish",
+      "conclusion": "success",
+      "html_url": "https://github.com/aq-platform/aq-worker/actions/runs/50689350417/job/156412856168"
+    },
+    {
+      "name": "validate and publish opt-in slim runtime",
+      "conclusion": "success",
+      "html_url": "https://github.com/aq-platform/aq-worker/actions/runs/50689350417/job/156412856112"
+    },
+    {
+      "name": "fmt, clippy and contracts",
+      "conclusion": "success",
+      "html_url": "https://github.com/aq-platform/aq-worker/actions/runs/50689350395/job/156412803032"
+    },
+    {
+      "name": "worker installer",
+      "conclusion": "success",
+      "html_url": "https://github.com/aq-platform/aq-worker/actions/runs/50689350395/job/156412802981"
+    },
+    {
+      "name": "tests",
+      "conclusion": "success",
+      "html_url": "https://github.com/aq-platform/aq-worker/actions/runs/50689350395/job/156412802945"
+    },
+    {
+      "name": "ms1-worker-deploy tests",
+      "conclusion": "success",
+      "html_url": "https://github.com/aq-platform/aq-worker/actions/runs/50689350417/job/156412741292"
+    },
+    {
+      "name": "select CI coverage",
+      "conclusion": "success",
+      "html_url": "https://github.com/aq-platform/aq-worker/actions/runs/50689350395/job/156412741201"
+    },
+    {
+      "name": "offline Git LFS image",
+      "conclusion": "success",
+      "html_url": "https://github.com/aq-platform/aq-worker/actions/runs/50689350395/job/156412741176"
+    },
+    {
+      "name": "build pinned worker for native rollback drill",
+      "conclusion": "success",
+      "html_url": "https://github.com/aq-platform/aq-worker/actions/runs/50689350395/job/156412740921"
+    }
+  ],
+  "worker_candidate": {
+    "candidate_format": 1,
+    "source_repository": "aq-worker",
+    "source_revision": "24dd8c02e92da5a3b0e6947e03c88669a6f73d36",
+    "version": "0.5.1",
+    "archive": "aq-worker-source.tar.gz",
+    "archive_sha256": "c2aa3056b78370315ddc45395544bf535b246463592aa570067d3eaaffda6cd8",
+    "lockfile_sha256": "d8d22290cd859c5b767e333a2f45be872c3eb4e1f37e3345dc0b5172215c7c31",
+    "foundation_protocol": 1,
+    "execution_protocol": 2,
+    "worker_journal_format": 4,
+    "controller_journal_format": 1,
+    "distribution": "Source archive from the merged aq-worker revision. Builds use the vendored archive and public contracts.",
+    "repository": "https://github.com/aq-platform/aq-worker.git",
+    "protected_ref": "main",
+    "archiver": "git version 2.56.0",
+    "archive_command": "git archive --format=tar.gz <source_revision>",
+    "protected_checks": [
+      "https://github.com/aq-platform/aq-worker/actions/runs/50689350395",
+      "https://github.com/aq-platform/aq-worker/actions/runs/50689350417"
+    ]
+  },
+  "native_source_inventory": "vendor/worker-native-sources.sha256",
+  "product_image_results": "pending protected CI; local fixture results are not image qualification"
+}

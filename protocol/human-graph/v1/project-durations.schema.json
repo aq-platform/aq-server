@@ -1,0 +1,255 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AQ project durations read, human-work-project-durations-1",
+  "description": "GET /api/human/work/project-durations?project_id=... See 'Project durations' in protocol/human-graph/v1/README.md.",
+  "type": "object",
+  "properties": {
+    "contract": {
+      "const": "human-work-project-durations-1"
+    },
+    "project_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "remaining": {
+      "type": "object",
+      "properties": {
+        "tasks": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "story_points": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unestimated_tasks": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "tasks",
+        "story_points",
+        "unestimated_tasks"
+      ],
+      "additionalProperties": false
+    },
+    "completed": {
+      "type": "object",
+      "properties": {
+        "tasks": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "measured": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unmeasured": {
+          "type": "object",
+          "properties": {
+            "no_recorded_start": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "no_recorded_completion": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "history_truncated": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "unusable_history": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "no_recorded_start",
+            "no_recorded_completion",
+            "history_truncated",
+            "unusable_history"
+          ],
+          "additionalProperties": false
+        },
+        "not_read": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "tasks",
+        "measured",
+        "unmeasured",
+        "not_read"
+      ],
+      "additionalProperties": false
+    },
+    "aggregate": {
+      "type": "object",
+      "properties": {
+        "sample_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "started_from": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "completed_from": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "completed_to": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mean_duration_seconds": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "median_duration_seconds": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "estimated_sample_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "estimated_story_points": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "estimated_duration_seconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "estimated_active_seconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "seconds_per_point": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "active_seconds_per_point": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        }
+      },
+      "required": [
+        "sample_count",
+        "started_from",
+        "completed_from",
+        "completed_to",
+        "mean_duration_seconds",
+        "median_duration_seconds",
+        "estimated_sample_count",
+        "estimated_story_points",
+        "estimated_duration_seconds",
+        "estimated_active_seconds",
+        "seconds_per_point",
+        "active_seconds_per_point"
+      ],
+      "additionalProperties": false
+    },
+    "samples": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "$ref": "#/$defs/Sample"
+      }
+    }
+  },
+  "required": [
+    "contract",
+    "project_id",
+    "remaining",
+    "completed",
+    "aggregate",
+    "samples"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "Timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "description": "RFC 3339 UTC with six fraction digits, for example 2026-11-02T10:20:00.000000Z"
+    },
+    "Sample": {
+      "type": "object",
+      "properties": {
+        "task_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "story_points": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 1000
+        },
+        "started_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "completed_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "duration_seconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "active_seconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reopened": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "task_id",
+        "story_points",
+        "started_at",
+        "completed_at",
+        "duration_seconds",
+        "active_seconds",
+        "reopened"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

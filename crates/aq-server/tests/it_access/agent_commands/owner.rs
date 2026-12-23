@@ -152,6 +152,11 @@ pub(super) async fn registered_routes(e: &Env) {
         )
         .await;
         assert_eq!(via.0, direct.0, "{name}: {} / {}", via.1, direct.1);
+        if matches!(name, "playbook.driver.recover" | "playbook.driver.stop") {
+            // The runtime is not configured here. Its command names must
+            // not be parsed as IDs by the library's short URL alias.
+            assert_eq!(direct.0, StatusCode::NOT_FOUND, "{name}: {}", direct.1);
+        }
         assert!(
             !matches!(
                 via.0,

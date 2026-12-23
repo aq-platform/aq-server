@@ -154,6 +154,8 @@ static CATALOG: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
         crate::notifications::settings_backend::PATTERNS,
         aq_login_store::settings_backend::PATTERNS,
         crate::milestones::settings::PATTERNS,
+        crate::results_feedback::feed_settings::PATTERNS,
+        crate::stall::settings::PATTERNS,
     ])
 });
 
@@ -163,6 +165,8 @@ fn backends<'a>(state: &'a AppState, available: &[Provider]) -> Backends<'a> {
         &CATALOG,
         vec![
             Box::new(crate::milestones::settings::Store(pool.clone())),
+            Box::new(crate::results_feedback::feed_settings::Store(pool.clone())),
+            Box::new(crate::stall::settings::Store(pool.clone())),
             Box::new(aq_role_settings::settings_backend::RoleStore::new(
                 pool,
                 crate::project_bindings::role_references,
@@ -197,6 +201,9 @@ async fn run(
         .and_then(transport::Request::operation_id);
     let pool = &state.store.pool;
     // Fails closed: without it, the global supervisor's own control is not owner-write.
+    let stall_seed = crate::stall::settings::Store(pool.clone())
+        .seed(state.config.workers.harness_silence_secs)
+        .await;
     let global = aq_supervisor_control::settings_backend::global_conversation(pool).await;
     let available = crate::swarm_settings::available(state).await;
     let service = Service::new(pool)
@@ -219,15 +226,16 @@ async fn run(
     let service = service.with(aq_playbook_authoring::scoped_settings::Settings(pool));
     #[cfg(feature = "provider_records")]
     let service = service.with(aq_provider_records::settings::Settings(pool));
-    let response = match (request, global, available) {
-        (Ok(request), Ok(_), Ok(_)) => {
+    let response = match (request, global, available, stall_seed) {
+        (Ok(request), Ok(_), Ok(_), Ok(())) => {
             request
                 .run(&service, actor, (state.clock)().timestamp_millis())
                 .await
         }
-        (Err(error), _, _) => Err(error),
-        (_, Err(error), _) => Err(error.into()),
-        (_, _, Err(_)) => Err(Error::Internal),
+        (Err(error), _, _, _) => Err(error),
+        (_, Err(error), _, _) => Err(error.into()),
+        (_, _, Err(_), _) => Err(Error::Internal),
+        (_, _, _, Err(error)) => Err(error),
     };
     let nearest = match &response {
         Err(Error::Unknown(key)) => Some(

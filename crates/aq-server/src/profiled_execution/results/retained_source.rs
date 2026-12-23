@@ -2,18 +2,7 @@ use super::*;
 use aq_admission::{execution_spec::ProfiledExecutionSpec, transport::ProcessOutcome};
 use sqlx::{Postgres, Transaction};
 
-/// The sandbox driver can push its prepared HEAD even if the harness changed
-/// nothing. Its bounded summary puts the copy-back evidence before free text.
-pub(super) fn reports_no_changes(report: &ResultReport) -> bool {
-    let mut fields = report.conclusion.as_str().split("; ");
-    match fields.next() {
-        Some("Changes: none" | "Changes: none (copy-back refused)") => true,
-        Some(outcome) if outcome.starts_with("Outcome: ") => {
-            fields.next() == Some("Changes: none") && fields.next() == Some("Copied: none")
-        }
-        _ => false,
-    }
-}
+use aq_delivery::git_grant::reports_no_changes;
 
 /// The report and its exact launch have been checked under the attempt lock.
 /// Preserve a confirmed push (including a recorded push conflict).
@@ -29,23 +18,21 @@ pub(super) async fn bind_locked(
         return Ok(false);
     }
     let attempt = report.binding.attempt_id;
-    let task_ref = aq_delivery::commands::task_branch(spec.task.task_id);
-    let needs_source: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM delivery_git_grants
-         WHERE attempt_id=$1 AND repository_id=$2 AND base=$3 AND task_ref=$4)
-         AND NOT EXISTS(SELECT 1 FROM delivery_pushed_results WHERE report_id=$5)",
+    let task_ref: Option<String> = sqlx::query_scalar(
+        "SELECT task_ref FROM delivery_git_grants
+         WHERE attempt_id=$1 AND repository_id=$2 AND base=$3
+         AND NOT EXISTS(SELECT 1 FROM delivery_pushed_results WHERE report_id=$4)",
     )
     .bind(attempt)
     .bind(spec.source.repository_id)
     .bind(&spec.source.resolved_object.hex)
-    .bind(&task_ref)
     .bind(report.report_id)
-    .fetch_one(&mut **tx)
+    .fetch_optional(&mut **tx)
     .await
     .map_err(db)?;
-    if !needs_source {
+    let Some(task_ref) = task_ref else {
         return Ok(false);
-    }
+    };
     let Some((receipt, source)) =
         crate::source_retention::first_for_report_locked(tx, report, &spec.source).await?
     else {
@@ -96,7 +83,17 @@ pub(crate) async fn repair(
     {
         return Err(conflict());
     }
-    if bind_locked(&mut tx, &result.report, &result.spec).await? {
+    let mut bound = bind_locked(&mut tx, &result.report, &result.spec).await?;
+    if !bound
+        && reports_no_changes(&result.report)
+        && let Some(retention) = &state.source_retention
+    {
+        let git = aq_delivery::commands::SocketGit::new(&retention.config.git_socket);
+        bound = aq_delivery::git_grant::recover_unchanged(&mut tx, &git, &result.report)
+            .await
+            .map_err(|_| conflict())?;
+    }
+    if bound {
         crate::profiled_execution::settlement::record_facts_locked(state, &mut tx, &result).await?;
     }
     tx.commit().await.map_err(db)

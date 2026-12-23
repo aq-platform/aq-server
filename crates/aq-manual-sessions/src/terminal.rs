@@ -99,12 +99,18 @@ pub(super) async fn connect(
     let mut runtime = s.runtime.0.lock().await;
     let screen = screen(&mut runtime, id)?;
     screen.connect(&c, actor)?;
-    screen.controller = Some((c.client_id, actor, now() + 15000));
-    Ok(Json(
-        json!({"generation":screen.generation,"expires_at_ms":now()+15000}),
-    ))
+    let expires = now() + 15000;
+    screen.controller = Some((c.client_id, actor, expires));
+    Ok(Json(screen.connection(expires)))
 }
 impl Screen {
+    pub(super) fn connection(&self, expires: i64) -> Value {
+        let mut response = json!({"generation":self.generation,"expires_at_ms":expires});
+        if let Some(allowed) = self.relay.as_ref().and_then(|r| r.owner_input) {
+            response["owner_input"] = json!(allowed);
+        }
+        response
+    }
     pub(super) fn controls(&self, client: Uuid, actor: Uuid) -> bool {
         self.controller_expiry(client, actor)
             .is_some_and(|t| t > now())

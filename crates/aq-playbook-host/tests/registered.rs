@@ -40,6 +40,8 @@ struct Counts {
     reconcile: Arc<AtomicUsize>,
     revoked: Arc<AtomicBool>,
     clock: Arc<AtomicI64>,
+    #[cfg(feature = "scoped_playbooks")]
+    roots: Arc<std::sync::Mutex<Vec<String>>>,
 }
 struct Peer {
     counts: Counts,
@@ -77,6 +79,11 @@ impl Host for Peer {
     }
 }
 impl DomainHost for Peer {
+    #[cfg(feature = "scoped_playbooks")]
+    fn set_run_root(&mut self, root: &str) -> bool {
+        self.counts.roots.lock().unwrap().push(root.to_owned());
+        true
+    }
     fn transition_time(&self, now_ms: i64) -> i64 {
         now_ms.max(self.counts.clock.load(Ordering::SeqCst))
     }
@@ -916,3 +923,37 @@ async fn recover_reports_reconciled_only_when_the_operation_moved_on() {
     assert_eq!(report["requeued"], 1, "{report}");
     assert_eq!(report["unresolved"], serde_json::json!([]), "{report}");
 }
+
+#[cfg(feature = "scoped_playbooks")]
+#[tokio::test]
+async fn scoped_root_context_is_set_for_dispatch_and_recovery() {
+    let counts = Counts::default();
+    let store = MemoryStorage::default();
+    let contract = contract();
+    let (owner, registry) = registered(&counts, store.clone(), &contract).await;
+    activate(&owner, artifact(registry, &contract)).await;
+    replay(&owner).await;
+    owner
+        .call(Request::Tick { now_ms: 3 }, DEADLINE)
+        .await
+        .unwrap();
+    let snapshot = store.load("registered").unwrap();
+    let root = snapshot.state.runs.values().next().unwrap().root.clone();
+    assert_eq!(
+        *counts.roots.lock().unwrap(),
+        vec![root.clone(), root.clone()]
+    );
+    owner
+        .call(Request::Recover { now_ms: 12_001 }, DEADLINE)
+        .await
+        .unwrap();
+    assert_eq!(
+        *counts.roots.lock().unwrap(),
+        vec![root.clone(), root.clone(), root]
+    );
+    owner.call(Request::Stop, DEADLINE).await.unwrap();
+}
+
+#[cfg(feature = "scoped_playbooks")]
+#[path = "registered/legacy_completion.rs"]
+mod legacy_completion;

@@ -21,7 +21,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{Postgres, Row, Transaction};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -142,6 +142,18 @@ pub fn admin_routes() -> Router<AppState> {
             "/api/projects/{project}/source-transfers/{transfer}/reconcile",
             post(finalize::reconcile),
         )
+        .route(
+            "/api/source-retention/lfs-backups",
+            post(lfs::backup::capture_route),
+        )
+        .route(
+            "/api/source-retention/lfs-backups/{backup}/restore",
+            post(lfs::backup::restore_route),
+        )
+        .route(
+            "/api/source-retention/lfs-backups/{backup}/release",
+            post(lfs::backup::release_route),
+        )
         .layer(DefaultBodyLimit::max(16384))
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -183,7 +195,9 @@ use aq_delivery::source_transport::{GitManifest, RetentionRecord, successful_rep
 mod upload;
 use base::{base_download, base_status, provision_base};
 pub use confirmation::{RecordedSourceConfirmation, load_confirmed_locked};
-pub(crate) use confirmation::{first_confirmed_locked, first_for_report_locked};
+pub(crate) use confirmation::{
+    first_confirmed_locked, first_for_report_locked, latest_for_attempt_locked,
+};
 use finalize::finalize;
 use upload::{begin, chunk, status};
 
@@ -419,3 +433,5 @@ pub mod profiled_base;
 pub mod result_retention;
 
 pub mod gc;
+
+pub(crate) mod lfs;

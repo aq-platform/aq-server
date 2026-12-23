@@ -64,6 +64,7 @@ fn default_execution_profile_pins_the_sandbox_and_limits() {
             process_limit: 512,
             startup_context_bytes: 262_144,
             max_output_tokens: 32_000,
+            worker_absence_ms: 0,
         }
     );
 }
@@ -171,6 +172,7 @@ fn every_harness_has_an_explicit_set_of_reasoning_levels() {
 }
 fn candidate(provider: &str, reasoning: &str, harnesses: &[&str]) -> Candidate {
     Candidate {
+        routing: None,
         provider: provider.into(),
         model: "m".into(),
         reasoning: reasoning.into(),
@@ -245,6 +247,7 @@ fn candidates_are_checked_against_their_harness() {
         assert!(harness_supports(harness, "default"), "{harness}");
     }
     assert!(!harness_supports("pi", "default"));
+    assert!(!harness_supports("fixture", "high"));
 }
 #[test]
 fn duplicate_or_malformed_candidates_report_each_field() {
@@ -255,7 +258,7 @@ fn duplicate_or_malformed_candidates_report_each_field() {
             vec![
                 format!("{p}candidate 1: lists harness `claude` twice"),
                 format!(
-                    "{p}candidate 1: unknown harness `pi`; the harnesses are claude, codex, gemini, opencode, antigravity"
+                    "{p}candidate 1: unknown harness `pi`; the harnesses are claude, codex, gemini, opencode, antigravity, fixture"
                 ),
             ],
         ),
@@ -339,7 +342,7 @@ fn execution_profile_rules() {
             |e| e.harnesses = vec!["docker".into()],
             vec![
                 format!(
-                    "{p}harnesses: unknown harness `docker`; the harnesses are claude, codex, gemini, opencode, antigravity"
+                    "{p}harnesses: unknown harness `docker`; the harnesses are claude, codex, gemini, opencode, antigravity, fixture"
                 ),
                 format!("{p}## Credentials: names no credential for harness `docker`"),
                 format!("{p}## Credentials: `claude` is not one of this profile's harnesses"),
@@ -407,7 +410,8 @@ fn byte_limits_come_from_the_caller() {
     );
     assert_has(
         &from_source,
-        "role `developer`: name: is over the limit of 3 bytes",
+        // The longest document reports only its size, so check a shorter one.
+        "role `reviewer`: name: is over the limit of 3 bytes",
     );
     assert_has(
         &from_source,
@@ -444,7 +448,7 @@ fn compile_collects_parse_and_validation_problems() {
     };
     assert!(
         parse.starts_with(
-            "role document `roles/developer.md`: line 21: unknown heading `## Rulez`;"
+            "role document `roles/developer.md`: line 26: unknown heading `## Rulez`;"
         ),
         "{found:#?}"
     );
@@ -461,10 +465,10 @@ fn opencode_execution_can_omit_credentials_for_node_local_ollama() {
     assert!(validate(documents, &defaults(), &limits()).is_ok());
 }
 #[test]
-fn harnesses_are_the_catalog_harnesses_and_gemini() {
+fn harnesses_are_the_catalog_harnesses_gemini_and_the_fixture() {
     let catalog = aq_harness_catalog::catalog();
     let mut catalogued: Vec<_> = catalog.harnesses.iter().map(|h| h.name.as_str()).collect();
-    catalogued.push("gemini");
+    catalogued.extend(["gemini", "fixture"]);
     catalogued.sort_unstable();
     let mut named = HARNESSES.to_vec();
     named.sort_unstable();
@@ -480,5 +484,167 @@ fn harnesses_are_the_catalog_harnesses_and_gemini() {
                 h.name
             );
         }
+    }
+}
+
+#[test]
+fn catalog_models_are_enforced_with_typed_reasons() {
+    for model in [
+        "gemini-3.8-flash-medium",
+        "gemini-3.7-flash-high",
+        "gemini-3.6-flash-low",
+        "gemini-3.1-pro-high",
+        "unknown",
+    ] {
+        let mut documents = set();
+        let mut c = candidate("google", "default", &["gemini", "antigravity"]);
+        c.model = model.into();
+        documents.intelligence[0].candidates = vec![c];
+        let errors = validate(documents, &defaults(), &limits()).unwrap_err();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].field, "candidate 1");
+        assert_eq!(
+            errors[0].reason,
+            Some(ProblemReason::ModelNotAllowed {
+                model: model.into(),
+                harness: "antigravity".into(),
+            })
+        );
+        let shown = serde_json::to_value(&errors[0]).unwrap();
+        assert_eq!(shown["reason"]["code"], "model_not_allowed");
+        assert!(errors[0].message.contains(model));
+        assert!(errors[0].message.contains("antigravity"));
+    }
+}
+
+#[test]
+fn allowed_profiles_compile_without_changing_stored_bytes() {
+    let models = aq_harness_catalog::catalog()
+        .harness("antigravity")
+        .unwrap()
+        .model_constraints
+        .allowed_models
+        .as_ref()
+        .unwrap();
+    for model in models.iter().filter(|m| model_allowed("antigravity", m)) {
+        let mut documents = set();
+        let mut c = candidate("google", "default", &["antigravity"]);
+        c.model = model.clone();
+        documents.intelligence[0].candidates = vec![c];
+        let original = validate(documents, &defaults(), &limits()).unwrap();
+        let read = Snapshot::from_stored_bytes(original.canonical_bytes()).unwrap();
+        let sources: Vec<_> = read
+            .roles()
+            .map(|r| SourceDocument {
+                kind: Kind::Role,
+                label: r.id.clone(),
+                text: r.to_markdown(),
+            })
+            .chain(read.intelligence_profiles().map(|p| SourceDocument {
+                kind: Kind::Intelligence,
+                label: p.id.clone(),
+                text: p.to_markdown(),
+            }))
+            .chain(read.execution_profiles().map(|p| SourceDocument {
+                kind: Kind::Execution,
+                label: p.id.clone(),
+                text: p.to_markdown(),
+            }))
+            .collect();
+        let compiled = compile(&sources, &defaults(), &limits()).unwrap();
+        assert_eq!(compiled.canonical_bytes(), original.canonical_bytes());
+        assert_eq!(read.digest(), original.digest());
+    }
+}
+
+#[test]
+fn stored_retired_models_are_readable_and_reported_on_recompile() {
+    let mut sources = default_documents();
+    let source = sources
+        .iter_mut()
+        .find(|d| d.kind == Kind::Intelligence)
+        .unwrap();
+    let mut profile = parse_intelligence(&source.text).unwrap();
+    let mut c = candidate("google", "default", &["antigravity"]);
+    c.model = "gemini-4-carbon-medium".into();
+    profile.candidates = vec![c];
+    source.text = profile.to_markdown();
+    let valid = compile(&sources, &defaults(), &limits()).unwrap();
+    let old_bytes = String::from_utf8(valid.canonical_bytes().to_vec())
+        .unwrap()
+        .replace("gemini-4-carbon-medium", "gemini-3.8-flash-medium")
+        .into_bytes();
+    let stored = Snapshot::from_stored_bytes(&old_bytes).unwrap();
+    assert_eq!(stored.canonical_bytes(), old_bytes);
+    let profile = stored.intelligence(&profile.id).unwrap();
+    assert_eq!(profile.candidates[0].model, "gemini-3.8-flash-medium");
+    sources
+        .iter_mut()
+        .find(|d| d.kind == Kind::Intelligence)
+        .unwrap()
+        .text = profile.to_markdown();
+    // Startup uses this same whole-set compiler and reports its problems.
+    let errors = compile(&sources, &defaults(), &limits()).unwrap_err();
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].document.contains(&profile.id));
+    assert_eq!(
+        errors[0].reason,
+        Some(ProblemReason::ModelNotAllowed {
+            model: "gemini-3.8-flash-medium".into(),
+            harness: "antigravity".into(),
+        })
+    );
+}
+
+#[test]
+fn local_opencode_keeps_the_full_magnitude_model_through_profile_roundtrip() {
+    let model = "magnitude/hf:magnitudedev/Qwen4-35B-A3B-GGUF/NVFP4/Qwen4-35B-A3B-NVFP4-00001-of-00002.gguf";
+    let source = INTELLIGENCE.replace(
+        "openai | gpt-6 | default | codex, opencode",
+        &format!("ollama | {model} | default | opencode"),
+    );
+    let profile = parse_intelligence(&source).unwrap();
+    assert_eq!(profile.candidates[2].model, model);
+    assert_eq!(parse_intelligence(&profile.to_markdown()).unwrap(), profile);
+    let mut documents = set();
+    documents.execution[0].harnesses.push("opencode".into());
+    let index = documents
+        .intelligence
+        .iter()
+        .position(|p| p.id == profile.id)
+        .unwrap();
+    documents.intelligence[index] = profile;
+    validate(documents, &defaults(), &limits()).unwrap();
+}
+
+#[test]
+fn magnitude_profiles_reject_aliases_and_unroutable_names() {
+    for (provider, model) in [
+        ("openai", "magnitude/hf:magnitudedev/model.gguf"),
+        ("ollama", "hf:magnitudedev/model.gguf"),
+        ("ollama", "ollama/magnitude/hf:magnitudedev/model.gguf"),
+        ("ollama", "magnitude/hf:magnitudedev/../file"),
+        ("ollama", "magnitude/hf:magnitudedev/a//file"),
+        ("ollama", "magnitude/hf:magnitudedev/"),
+        ("ollama", "magnitude/hf:magnitudedev/."),
+        ("ollama", "magnitude/hf:magnitudedev/a:b"),
+        (
+            "ollama",
+            &format!("magnitude/hf:magnitudedev/{}", "a".repeat(256)),
+        ),
+    ] {
+        let mut documents = set();
+        documents.execution[0].harnesses.push("opencode".into());
+        let c = &mut documents.intelligence[0].candidates[0];
+        c.provider = provider.into();
+        c.model = model.into();
+        c.reasoning = "default".into();
+        c.harnesses = vec!["opencode".into()];
+        assert!(
+            problems(documents)
+                .iter()
+                .any(|p| p.contains("not allowed for harness `opencode`")),
+            "{provider}/{model}"
+        );
     }
 }

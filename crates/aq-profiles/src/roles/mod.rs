@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 mod defaults;
+pub mod magnitude;
 mod markdown;
 mod permissions;
 mod selection;
@@ -26,16 +27,30 @@ pub use startup::{
     StartupError, StartupInput, StartupPart, StartupText, assemble_startup, describe_breakdown,
 };
 pub use validate::{
-    DocumentLimits, DocumentSet, Problem, Snapshot, SourceDocument, compile, validate,
+    DocumentLimits, DocumentSet, Problem, ProblemReason, Snapshot, SourceDocument, compile,
+    validate,
 };
 
 /// The harnesses an execution profile or candidate may name (spec 0014 §5.3):
-/// the harnesses of the vendored harness catalog (spec 0022 §1) and
-/// [`GEMINI`]. A unit test keeps this list equal to the catalog's names.
-pub const HARNESSES: [&str; 5] = ["claude", "codex", GEMINI, "opencode", "antigravity"];
+/// the harnesses of the vendored harness catalog (spec 0022 §1), [`GEMINI`]
+/// and [`FIXTURE`]. A unit test keeps this list equal to the catalog's names
+/// and those two.
+pub const HARNESSES: [&str; 6] = [
+    "claude",
+    "codex",
+    GEMINI,
+    "opencode",
+    "antigravity",
+    FIXTURE,
+];
 /// The one harness without an executor, so without a catalog entry: it
 /// accepts only its own reasoning setting and any provider.
 const GEMINI: &str = "gemini";
+/// The deterministic test harness (aq-worker `aq_handoff_note::harness::FIXTURE_HARNESS`):
+/// Claude's docker-local adapter running the template image's own CLI. It has no
+/// catalog entry, so no bundle, and only a node whose configuration declares it is
+/// offered it. Like [`GEMINI`] it accepts only its own reasoning setting.
+pub const FIXTURE: &str = "fixture";
 /// The one source operation a profile permission names. It is scoped to the
 /// project's repository; it is not an agent grant, so `aq-agent-grants` does
 /// not list it.
@@ -56,8 +71,34 @@ pub fn operation_known(operation: &str) -> bool {
 pub fn harness_supports(harness: &str, effort: &str) -> bool {
     match aq_harness_catalog::catalog().harness(harness) {
         Some(entry) => entry.reasoning_levels.iter().any(|level| level == effort),
-        None => harness == GEMINI && effort == "default",
+        None => matches!(harness, GEMINI | FIXTURE) && effort == "default",
     }
+}
+/// Profile compilation and selection apply the same server retirement policy.
+pub fn model_allowed(harness: &str, model: &str) -> bool {
+    // Worker catalog 0.1.2 still records these retired API-key model IDs.
+    if harness == "antigravity"
+        && matches!(
+            model,
+            "gemini-3.8-flash-high"
+                | "gemini-3.8-flash-medium"
+                | "gemini-3.8-flash-low"
+                | "gemini-3.7-flash-high"
+                | "gemini-3.7-flash-medium"
+                | "gemini-3.7-flash-low"
+                | "gemini-3.6-flash-high"
+                | "gemini-3.6-flash-medium"
+                | "gemini-3.6-flash-low"
+                | "gemini-3.1-pro-high"
+                | "gemini-3.1-pro-low"
+        )
+    {
+        return false;
+    }
+    aq_harness_catalog::catalog()
+        .harness(harness)
+        .and_then(|h| h.model_constraints.allowed_models.as_ref())
+        .is_none_or(|models| models.iter().any(|m| m == model))
 }
 /// A harness whose catalog routes all name one provider runs only that
 /// provider's models: Claude Anthropic, Codex OpenAI and Antigravity Google
@@ -119,6 +160,44 @@ pub struct Candidate {
     pub model: String,
     pub reasoning: String,
     pub harnesses: Vec<String>,
+    /// Optional approval of this exact model, effort and harness for qualified routes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<RoutingApproval>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoutingApproval {
+    pub max_risk: String,
+    pub capabilities: Vec<String>,
+}
+
+impl RoutingApproval {
+    fn check(&self, harnesses: &[String]) -> Result<(), &'static str> {
+        if harnesses.len() != 1 {
+            return Err("a routing approval requires exactly one harness");
+        }
+        if !matches!(
+            self.max_risk.as_str(),
+            "low" | "medium" | "high" | "very_high"
+        ) {
+            return Err("max_risk must be low, medium, high or very_high");
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        if self.capabilities.len() > 12
+            || self.capabilities.iter().any(|name| {
+                name.len() > 32
+                    || !name.starts_with(|c: char| c.is_ascii_lowercase())
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                    || !seen.insert(name)
+            })
+        {
+            return Err("expected up to 12 distinct capabilities matching [a-z][a-z0-9_]{0,31}");
+        }
+        Ok(())
+    }
 }
 impl Candidate {
     /// A stable identity derived from the content, for selection records. It
@@ -136,11 +215,25 @@ pub struct Intelligence {
     pub id: String,
     pub name: String,
     pub description: String,
+    /// False reserves this level for explicit assignment. Omit the default
+    /// from serialized snapshots to preserve existing role digests.
+    #[serde(
+        default = "automatic_by_default",
+        skip_serializing_if = "automatic_enabled"
+    )]
+    pub automatic_routing: bool,
     /// In preference order.
     pub candidates: Vec<Candidate>,
     /// The keys stated under `## Selection`; the rest are the defaults.
     #[serde(default, skip_serializing_if = "SelectionOverrides::is_empty")]
     pub selection: SelectionOverrides,
+}
+
+fn automatic_by_default() -> bool {
+    true
+}
+fn automatic_enabled(enabled: &bool) -> bool {
+    *enabled
 }
 
 /// The four consistent settings of [`crate::ExecutionConfinement`].
@@ -197,6 +290,14 @@ pub struct Limits {
     pub process_limit: u64,
     pub startup_context_bytes: u64,
     pub max_output_tokens: u64,
+    /// How long a running agent's session host keeps going while its worker is
+    /// away (restarting or down); 0 means until the grant deadline. Omitted
+    /// when 0, so profiles stored before the limit keep their digests.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub worker_absence_ms: u64,
+}
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 /// Where and how the harness runs (spec 0014 §5.3). It names no project and

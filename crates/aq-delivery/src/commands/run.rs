@@ -5,6 +5,7 @@ pub struct FrozenCommand<'a> {
     pub operation: Uuid,
     pub name: &'a str,
     pub request: &'a Value,
+    pub(super) hold_approved: bool,
 }
 impl<'a> FrozenCommand<'a> {
     pub fn new(operation: Uuid, name: &'a str, request: &'a Value) -> Self {
@@ -12,7 +13,12 @@ impl<'a> FrozenCommand<'a> {
             operation,
             name,
             request,
+            hold_approved: false,
         }
+    }
+    pub fn with_hold_approval(mut self, approved: bool) -> Self {
+        self.hold_approved = approved;
+        self
     }
     fn text(&self, key: &str) -> Option<&'a str> {
         self.request[key].as_str()
@@ -32,6 +38,7 @@ impl<'a> FrozenCommand<'a> {
             body: self.text("body")?,
             known_pr: self.number(),
             retired,
+            draft: self.request["draft"] == true,
         })
     }
     /// The finished pull requests the frozen request retired (task 5e6ef613).
@@ -116,6 +123,20 @@ impl<'a> FrozenCommand<'a> {
             .map(|receipt| Step::Done(Delivery::observed_publication_completion(result, &receipt)))
     }
     async fn branch(self, delivery: &Delivery, target: &DeliveryTarget, task: Uuid) -> Step {
+        // A task agent's check run (P34) publishes whatever the task branch
+        // holds in central aq-git now, over the forge branch as it is now.
+        if self.request["started_by_task"].is_string() {
+            let Ok(lease) = delivery.observe_task_branch(target, task).await else {
+                return Step::Retry("read the forge branch".into());
+            };
+            return delivery
+                .branch_publish(
+                    TaskOperation::new(self.operation, target, task),
+                    lease.as_deref(),
+                    None,
+                )
+                .await;
+        }
         if let Some(step) = self.branch_preflight(delivery, target).await {
             return step;
         }
@@ -198,6 +219,7 @@ impl<'a> FrozenCommand<'a> {
             self.request["check_log_bytes"].as_u64().unwrap_or(0),
         )
         .for_head(self.text("result_head"), frozen.is_some())
+        .checks_only(self.request["started_by_task"].is_string())
         .with_owner(self.request["pr_head_owner_id"].as_u64())
         .with_refresh(self.request.get("refresh").map(Refresh::from_request));
         let poll = delivery
@@ -238,6 +260,7 @@ impl FrozenCommand<'_> {
         Some(
             delivery
                 .branch_renumber_migrations(RenumberScope {
+                    version_tool_enabled: self.request["version_tool_enabled"] == true,
                     branch: TaskOperation::new(self.operation, target, task),
                     accepted,
                     now_ms,

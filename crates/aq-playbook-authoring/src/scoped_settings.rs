@@ -59,7 +59,7 @@ pub const PATTERNS: &[Pattern] = &[
         "project.<id>.delivery.renumber_migrations",
         Class::Delegable,
         "boolean",
-        "true or false; default false",
+        "Default false. Enable only for trusted repositories. The delivery host runs .aq/prepare-versions.py or migration tools from the default branch. Include version validation in required checks.",
     ),
     pattern(
         "global.playbooks.supervisor_fix_attempts",
@@ -73,7 +73,31 @@ pub const PATTERNS: &[Pattern] = &[
         "integer",
         "Nonnegative whole number; default 3",
     ),
+    pattern(
+        "project.<id>.delivery.max_returns",
+        Class::Delegable,
+        "integer",
+        "Nonnegative whole number; default 3; 0 is no limit. Times delivery may send a result back to its task.",
+    ),
+    pattern(
+        "project.<id>.delivery.max_check_runs",
+        Class::Delegable,
+        "integer",
+        "Nonnegative whole number; default 5; 0 is no limit. Check runs a task may start before it hands back.",
+    ),
+    // Read by aq-server's offer path and startup composition, which do not
+    // depend on this feature (`profiled_execution::producer::qualification`).
+    pattern(
+        "project.<id>.sandbox_check",
+        Class::Delegable,
+        "command_list",
+        "Default []: every node qualifies. Up to 32 shell commands of at most 4096 bytes each. A node takes the project's work only after they pass in its sandbox; agents run them before handing back.",
+    ),
 ];
+
+/// The most commands, and bytes per command, of `project.<id>.sandbox_check`.
+const MAX_SANDBOX_COMMANDS: usize = 32;
+const MAX_SANDBOX_COMMAND_BYTES: usize = 4096;
 
 fn default_value(pattern: &Pattern) -> Value {
     match pattern.key {
@@ -82,6 +106,8 @@ fn default_value(pattern: &Pattern) -> Value {
         "project.<id>.playbooks.delivery" | "project.<id>.playbooks.routing" => json!(""),
         "project.<id>.delivery.required_checks" => Value::Null,
         "project.<id>.delivery.renumber_migrations" => json!(false),
+        "project.<id>.delivery.max_check_runs" => json!(5),
+        "project.<id>.sandbox_check" => json!([]),
         _ => json!(3),
     }
 }
@@ -107,6 +133,16 @@ fn validate_value(pattern: &Pattern, value: &Value) -> bool {
             .is_some_and(|s| s.is_empty() || !s.contains('\0')),
         "boolean" => value.is_boolean(),
         "integer" => value.as_i64().is_some_and(|n| n >= 0),
+        "command_list" => value.as_array().is_some_and(|commands| {
+            commands.len() <= MAX_SANDBOX_COMMANDS
+                && commands.iter().all(|c| {
+                    c.as_str().is_some_and(|c| {
+                        !c.trim().is_empty()
+                            && c.len() <= MAX_SANDBOX_COMMAND_BYTES
+                            && !c.contains('\0')
+                    })
+                })
+        }),
         "nullable_array" => {
             if aq_playbook_host::project_facts::required_checks_schema()
                 .validate(value)
@@ -269,23 +305,28 @@ impl Backend for Settings<'_> {
     }
 }
 
+pub async fn read_facts(
+    conn: &mut PgConnection,
+    project: Uuid,
+    contract: &aq_playbook_host::model::CommandContract,
+) -> Result<Value, Error> {
+    let facts = project_facts(conn, project).await?;
+    Ok(aq_playbook_host::project_facts::for_read(contract, facts))
+}
+
 /// Project facts use the project resolved from the observed task/event, never
 /// the playbook namespace's home project. Repository is the onboarded owner/name.
 pub async fn project_facts(conn: &mut PgConnection, project: Uuid) -> Result<Value, Error> {
-    let checks = stored(
-        conn,
-        &format!("project.{project}.delivery.required_checks"),
-        &PATTERNS[4],
-    )
-    .await?
-    .0;
-    let renumber = stored(
-        conn,
-        &format!("project.{project}.delivery.renumber_migrations"),
-        &PATTERNS[5],
-    )
-    .await?
-    .0;
+    let mut facts = serde_json::Map::new();
+    for (fact, pattern) in [
+        ("required_checks", &PATTERNS[4]),
+        ("renumber_migrations", &PATTERNS[5]),
+        ("max_returns", &PATTERNS[8]),
+        ("max_check_runs", &PATTERNS[9]),
+    ] {
+        let key = pattern.base(Some(project));
+        facts.insert(fact.into(), stored(conn, &key, pattern).await?.0);
+    }
     let binding: Option<(Uuid,i64)> = sqlx::query_as(
         "SELECT (binding->>'repository_id')::uuid,(binding->>'repository_binding_generation')::bigint FROM project_execution_bindings WHERE project_id=$1",
     ).bind(project).fetch_optional(&mut *conn).await?;
@@ -304,9 +345,9 @@ pub async fn project_facts(conn: &mut PgConnection, project: Uuid) -> Result<Val
         }
         _ => None,
     };
-    Ok(
-        json!({"project_id": project, "required_checks": checks, "renumber_migrations": renumber, "repository": repository}),
-    )
+    facts.insert("project_id".into(), json!(project));
+    facts.insert("repository".into(), json!(repository));
+    Ok(Value::Object(facts))
 }
 
 #[cfg(test)]

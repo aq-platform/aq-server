@@ -4,17 +4,25 @@
 //!
 //! The all-project task list joins Graph's page to AQ's current owner and project bindings.
 pub mod attribution;
+pub mod cross_project;
 pub mod delivery;
 pub mod epic_retirement;
+pub mod graph_page;
 pub mod history;
+pub mod hold_observation;
 pub mod knowledge_actions;
+pub mod label_durations;
+pub mod label_progress;
+pub mod list_states;
 pub mod overview;
 pub mod projection;
+pub mod recovery;
 pub mod service_provisioning;
 pub mod subtree_activation;
 pub mod task_git_author;
 pub mod task_graph;
 pub mod task_list;
+pub mod task_references;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -22,6 +30,13 @@ use uuid::Uuid;
 pub const STATES: [&str; 5] = ["draft", "active", "completed", "canceled", "unknown"];
 /// Longest history change summary, in characters.
 pub const MAX_SUMMARY: usize = 512;
+
+/// Whether a label read selector (an exact label or a label prefix) is valid:
+/// 1–128 UTF-8 bytes and no control characters, Graph's own selector rule.
+/// Labels are opaque: the selector is never trimmed or case folded.
+pub fn valid_label(label: &str) -> bool {
+    (1..=128).contains(&label.len()) && !label.chars().any(char::is_control)
+}
 
 /// The bucket for a task state.
 pub fn bucket(state: &Value) -> &'static str {
@@ -128,7 +143,7 @@ pub use hierarchy::{
 mod holds;
 pub use holds::{
     Hold, attempt_hold, attempt_recovery_wait, completed_without_changes, graph_completion_wait,
-    holding_executions, launch_overdue_wait, launch_retry_wait, owner_retry_wait, recorded_hold,
+    holding_executions, launch_overdue_wait, owner_retry_wait, recorded_hold,
     show_no_change_settlement, task_hold,
 };
 pub use holds::{delivery_hold, result_waiting};

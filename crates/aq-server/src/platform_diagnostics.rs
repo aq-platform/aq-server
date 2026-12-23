@@ -40,7 +40,6 @@ const LINE_BYTES: usize = 1024;
 /// Characters read past the query bound, so a credential that starts inside
 /// the bound is redacted whole before the text is cut.
 const QUERY_MARGIN: usize = 1024;
-const REDACTED: &str = "[redacted]";
 /// The tracing target of the delivery dispatcher: the `aq.work.result_ready`
 /// emitter and the delivery operation runner. Its claims (INFO) and failures
 /// (WARN) are kept in [`LogRing`]'s dispatch lines, whatever their level.
@@ -211,31 +210,7 @@ pub fn init_tracing() {
         .init();
 }
 
-/// `text` without credentials: provider keys, JWTs, bearer tokens,
-/// `password=`-style assignments and the userinfo of a URL such as a
-/// connection string.
-pub fn scrub(text: &str) -> String {
-    let text = aq_delivery::github::redact_credentials(text);
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text.as_str();
-    while let Some(at) = rest.find("://") {
-        let (head, tail) = rest.split_at(at + 3);
-        out.push_str(head);
-        let end = tail
-            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '"' | '\''))
-            .unwrap_or(tail.len());
-        rest = match tail[..end].rfind('@') {
-            Some(user) => {
-                out.push_str(REDACTED);
-                out.push('@');
-                &tail[user + 1..]
-            }
-            None => tail,
-        };
-    }
-    out.push_str(rest);
-    out
-}
+pub use aq_notification_service::scrub;
 
 /// `text` scrubbed, then cut to `chars` characters (`…` marks a cut).
 pub fn bounded(text: &str, chars: usize) -> String {
@@ -319,6 +294,14 @@ pub async fn collect(
          FROM command_audit WHERE command='gh' AND recorded_at_ms >= $1 \
          GROUP BY caller_id ORDER BY 3 DESC LIMIT $2"
     ).bind(now_ms - window).bind(rows).fetch_all(&mut *tx).await?;
+    let lfs_waits: Vec<(Uuid, Value)> = sqlx::query_as(
+        "SELECT operation_id,request->'lfs_publication_wait' FROM playbook_host_operations
+         WHERE command_name='branch.publish' AND status='running' AND request?'lfs_publication_wait'
+         ORDER BY observed_at_ms NULLS FIRST,operation_id LIMIT $1",
+    )
+    .bind(rows.min(16))
+    .fetch_all(&mut *tx)
+    .await?;
     tx.rollback().await?;
 
     let (lines, warnings, errors) = ring.recent(rows as usize);
@@ -341,6 +324,8 @@ pub async fn collect(
             "target": DISPATCH_TARGET,
             "ticks": ticks.into_iter().map(line).collect::<Vec<_>>(),
             "lines": dispatch.into_iter().map(line).collect::<Vec<_>>(),
+            "lfs_publication_waits": lfs_waits.iter().filter_map(|(operation, wait)|
+                crate::playbooks::host_adapters::delivery_lfs::diagnostic(*operation, wait)).collect::<Vec<_>>(),
         },
         "postgres": {
             "lock_waits": waits.into_iter().map(|(pid, kind, mode, relation, waiting_ms, blocked_by, query)| json!({
@@ -384,5 +369,8 @@ async fn read(
         .map_err(crate::error::db)?;
     diagnostics["terminal_upload_refused_total"] =
         json!(state.store.admission.terminal_upload_refusals());
+    diagnostics["upload_refusals"] = state.store.admission.upload_refusals().diagnostics();
+    diagnostics["aq_git_bundles"] =
+        crate::profiled_execution::source_exports::deletions::diagnostics(&state).await?;
     Ok(Json(diagnostics))
 }

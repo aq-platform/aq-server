@@ -1,0 +1,75 @@
+$ cargo test -p aq-server --test it_profiled --locked --features recovery-test-support profiled_source::real_git:: -- --ignored --nocapture
+exit 101
+running 2 tests
+test profiled_source::real_git::named_main_admits_the_exact_external_commit_before_retained_recovery ... ok
+test profiled_source::real_git::unchanged_main_refreshes_before_retained_recovery_admission ... FAILED
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 545 filtered out; finished in 6.62s
+
+$ cargo test -p aq-server --test it_native --locked --features recovery-test-support native_initial_grant::published::actual_git::unchanged_main_refreshes_at_completion_and_publishes_an_offer -- --ignored --nocapture
+exit 101
+running 1 test
+test native_initial_grant::published::actual_git::unchanged_main_refreshes_at_completion_and_publishes_an_offer ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 466 filtered out; finished in 8.36s
+
+$ cargo test -p aq-server --test it_profiled --locked --features recovery-test-support profiled_source:: -- --nocapture
+exit 0
+running 5 tests
+test profiled_source::fixed_public_source_reads_preserve_original_age_and_refuse_released_retention ... ok
+test profiled_source::local_offer_renews_once_when_retention_finishes_after_ref_freshness_expires ... ok
+test profiled_source::real_git::named_main_admits_the_exact_external_commit_before_retained_recovery ... ignored, requires explicitly pinned aq-git and Git executables; run with --ignored --nocapture
+test profiled_source::real_git::unchanged_main_refreshes_before_retained_recovery_admission ... ignored, requires explicitly pinned aq-git and Git executables; run with --ignored --nocapture
+test profiled_source::named_main_follows_remote_pushes_through_synced_retained_heads ... ok
+test result: ok. 3 passed; 0 failed; 2 ignored; 0 measured; 542 filtered out; finished in 1.29s
+
+$ cargo test -p aq-server --test it_profiled --locked --features recovery-test-support auto_settlement56::local_integration:: -- --nocapture
+exit 0
+running 5 tests
+test profiled_results::auto_settlement56::local_integration::fresh_retry_preserves_a_recorded_result_with_a_missing_head ... ok
+test profiled_results::auto_settlement56::local_integration::a_changed_task_cannot_silently_complete_after_integration_ci ... ok
+test profiled_results::auto_settlement56::local_integration::integration_ci_never_approves_a_pending_human_phase ... ok
+test profiled_results::auto_settlement56::local_integration::recovered_result_requires_exact_ci_then_publishes_and_settles_once ... ok
+test profiled_results::auto_settlement56::local_integration::red_integration_ci_stays_unpublished_and_a_second_attempt_is_refused ... ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 542 filtered out; finished in 5.03s
+
+$ cargo test -p aq-delivery --lib --locked local_integration:: -- --nocapture
+exit 0
+running 2 tests
+test local_integration::tests::recovery_input_is_complete_bounded_and_check_receipts_cannot_turn_red_green ... ok
+test local_integration::tests::retained_patch_integrates_over_external_main_and_keeps_unrelated_edit ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 278 filtered out; finished in 0.33s
+
+$ cargo test -p aq-delivery --lib --locked main_sync:: -- --nocapture
+exit 0
+running 7 tests
+test main_sync::follower::tests::main_refresh_failure_categories_exclude_adapter_payloads ... ok
+test main_sync::ancestry::tests::unreceipted_pr_chain_requires_every_head_in_the_selected_base ... ok
+test main_sync::tests::a_record_is_fresh_only_inside_the_settings_window ... ok
+test main_sync::tests::a_record_proves_only_its_exact_scope_head_and_handle ... ok
+test main_sync::tests::malformed_sync_evidence_is_rejected ... ok
+test main_sync::tests::the_retain_ref_reply_must_name_the_requested_ref_and_a_real_handle ... ok
+test main_sync::follower::tests::main_refresh_retries_only_a_transient_refusal_with_the_same_request ... ok
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 273 filtered out; finished in 0.06s
+
+$ cargo clippy --workspace --all-targets --locked -- -D warnings
+exit 0
+
+$ cargo fmt --all --check
+exit 0
+
+$ python3 scripts/migration_catalog.py
+exit 0
+302
+
+$ python3 scripts/check-test-targets.py
+exit 0
+All integration test entry points have Cargo targets.
+
+$ python3 scripts/renumber-migrations.py --root /tmp/aq-review --check
+exit 0
+no renumbering needed: 0 new migration(s) already follow origin/main's newest (0302)
+
+$ cargo clippy -p aq-server --locked --features recovery-test-support --lib --test it_server --test it_profiled --test it_native -- -D warnings
+exit 0
+
+$ cargo clippy -p aq-updater --all-targets --locked --features test-verifier -- -D warnings
+exit 0

@@ -23,6 +23,9 @@ use uuid::Uuid;
 mod bindings;
 mod mail_host;
 mod quantum;
+mod retention;
+#[cfg(feature = "scoped_playbooks")]
+mod scoped;
 use aq_playbook_domain::driver_outcomes::retained_dispatch;
 use mail_host::MailHost;
 pub struct Driver {
@@ -32,15 +35,28 @@ pub struct Driver {
     pub(super) loaded_definitions:
         std::sync::OnceLock<super::inspection::definitions::LoadedDefinitions>,
     gate: tokio::sync::Mutex<i64>,
+    /// Who holds `gate` (a quantum, a schedule write or a manual admission),
+    /// for the reason a refused caller reports (task 38ec75aa).
+    gate_holder: Mutex<&'static str>,
+    /// Why a quantum's capacity was last exhausted, and how often.
+    capacity: Mutex<retention::Capacity>,
     delivery_recovery: aq_playbook_domain::delivery_decisions::Recovery,
     /// Order binding mutations with their bridge projections.
     binding_gate: tokio::sync::Mutex<()>,
+    #[cfg(feature = "scoped_playbooks")]
+    scoped_revision: Mutex<Option<String>>,
     /// Owner-call deadlines, from the engine timeouts: one commit, and a tick.
     pub(super) deadline: Duration,
     tick_deadline: Duration,
-    /// Rolling deletion: one bridge table per quantum, in turn.
+    /// Rolling deletion: one bridge table after each quantum, in turn,
+    /// outside `gate` (task 38ec75aa).
     retention: aq_playbook_host::retention::Retention,
     pruned: std::sync::atomic::AtomicUsize,
+    /// The owner's reacquisition count the engine last recovered after.
+    recovered: std::sync::atomic::AtomicU64,
+    /// One retention pass at a time; never the engine's `gate`.
+    retention_gate: tokio::sync::Mutex<()>,
+    retention_report: Mutex<aq_playbook_host::retention::Report>,
     /// Why the last quantum failed or skipped a source; `None` when clean.
     reason: Mutex<Option<String>>,
     automatic: std::sync::atomic::AtomicU8,
@@ -84,18 +100,22 @@ impl Driver {
         S: Storage + 'static,
         F: FnOnce() -> std::result::Result<S, aq_playbook_host::Error> + Send + 'static,
     {
+        let mut once = Some(factory);
+        let factory = move || (once.take().ok_or(aq_playbook_host::Error::Stopped)?)();
         let opened = Self::open(service, limits, factory).await;
         opened.map_err(|(error, _)| error)
     }
     /// [`Self::start`]; a failure comes with its cause in words (no secrets).
+    /// `factory` is called again to take the namespace on a new session when
+    /// the engine's session is lost ([`Owner::start_reacquiring`]).
     pub(super) async fn open<S, F>(
         service: Service,
         limits: Limits,
-        factory: F,
+        mut factory: F,
     ) -> std::result::Result<Self, (Error, String)>
     where
         S: Storage + 'static,
-        F: FnOnce() -> std::result::Result<S, aq_playbook_host::Error> + Send + 'static,
+        F: FnMut() -> std::result::Result<S, aq_playbook_host::Error> + Send + 'static,
     {
         let lost = |error: Error| (error, "the acquired runtime owner was lost".to_string());
         let settings = DriverSettings::new(&limits);
@@ -118,7 +138,7 @@ impl Driver {
             }
             Ok(store)
         };
-        let owner = Owner::start_registered(
+        let owner = Owner::start_reacquiring(
             aq_playbook_host::Registration::new(namespace, limits, service.registry().clone()),
             guarded_factory,
             move |acquired| {
@@ -167,12 +187,19 @@ impl Driver {
             runtime,
             loaded_definitions: std::sync::OnceLock::new(),
             gate: tokio::sync::Mutex::new(0),
+            gate_holder: Mutex::new("none"),
+            capacity: Mutex::default(),
             delivery_recovery: Default::default(),
             binding_gate: tokio::sync::Mutex::new(()),
+            #[cfg(feature = "scoped_playbooks")]
+            scoped_revision: Mutex::default(),
             deadline: settings.deadline,
             tick_deadline: settings.tick_deadline,
             retention: settings.retention,
             pruned: Default::default(),
+            recovered: Default::default(),
+            retention_gate: tokio::sync::Mutex::new(()),
+            retention_report: Mutex::default(),
             reason: Mutex::default(),
             automatic: std::sync::atomic::AtomicU8::new(0),
             stopped_ack: std::sync::atomic::AtomicBool::new(false),
@@ -237,18 +264,15 @@ impl Driver {
             self.service
                 .authorize(&self.runtime, retained.grant_id, retained.grant_revision)
                 .await?;
-            let value = match self
-                .owner
-                .call(
-                    Request::AdmitOnce {
-                        request: Box::new(retained.request),
-                        requested_at_ms: None,
-                        now_ms: self.service.current_time(),
-                    },
-                    self.deadline,
-                )
-                .await
-            {
+            #[cfg(feature = "scoped_playbooks")]
+            let request = self.manual_request(retained.request).await?;
+            #[cfg(not(feature = "scoped_playbooks"))]
+            let request = Request::AdmitOnce {
+                request: Box::new(retained.request),
+                requested_at_ms: None,
+                now_ms: self.service.current_time(),
+            };
+            let value = match self.owner.call(request, self.deadline).await {
                 Ok(value) => value,
                 Err(aq_playbook_host::Error::Stale(_)) => {
                     let _ = self
@@ -277,13 +301,42 @@ impl Driver {
             .await
             .map_err(aq_playbook_domain::driver_outcomes::recover_error)
     }
+    /// `playbook.driver.recover` (task 95309e37): the engine's recovery, then
+    /// the delivery pass over held results whose exact head is published. A
+    /// stale publication fence is resolved with its audit record and counts
+    /// as reconciled; a fence still stalling a published result is listed as
+    /// unresolved with its task, result and marker. For a project supervisor
+    /// (`project`) only that project's results are recovered and reported:
+    /// the engine's recovery is global and stays with the owner.
+    pub async fn recover_report(&self, project: Option<Uuid>) -> Result<serde_json::Value> {
+        use serde_json::json;
+        let mut report = match project {
+            None => self.recover().await?,
+            Some(project) => json!({"scope":{"project_id":project},"engine":"not_run",
+                "reconciled":0,"requeued":0,"attempted":0,"unresolved_count":0,"unresolved":[]}),
+        };
+        let now_ms = self.service.current_time();
+        let delivery =
+            aq_delivery::retained_publication::stale::recover(&self.service.pool, project, now_ms)
+                .await?;
+        let add =
+            |value: &serde_json::Value, n: usize| json!(value.as_u64().unwrap_or(0) + n as u64);
+        report["reconciled"] = add(&report["reconciled"], delivery.resolved.len());
+        report["unresolved_count"] = add(&report["unresolved_count"], delivery.unresolved_count);
+        if let Some(listed) = report["unresolved"].as_array_mut() {
+            listed.extend(delivery.unresolved);
+        }
+        report["delivery"] = json!({"checked":delivery.checked,"resolved":delivery.resolved,
+            "unresolved_count":delivery.unresolved_count});
+        Ok(report)
+    }
     /// Trusted host registration; runtime ownership never crosses worker APIs.
     pub async fn put_schedule(
         &self,
         schedule: super::triggers::DailySchedule,
         expected_revision: i64,
     ) -> Result<i64> {
-        let _guard = self.gate.try_lock().map_err(|_| Error::Overloaded)?;
+        let _guard = self.enter_gate("a schedule write")?;
         self.service
             .put_schedule(&self.runtime, schedule, expected_revision)
             .await
@@ -363,19 +416,10 @@ impl Driver {
     /// Not mounted as an HTTP route or present in ordinary release builds.
     pub async fn test_commit_event_without_aq_ack(&self) -> Result<EventDisposition> {
         let page = self.service.outbox(&self.runtime, 0, 1).await?;
-        let (_, _, event) = page.into_iter().next().ok_or(Error::Invalid)?;
+        let (_, id, event) = page.into_iter().next().ok_or(Error::Invalid)?;
         let value = self
             .owner
-            .call(
-                Request::Event {
-                    authenticated_producer: event.producer.clone(),
-                    epoch: 0,
-                    event: Box::new(event),
-                    requested_at_ms: None,
-                    now_ms: self.service.current_time(),
-                },
-                self.deadline,
-            )
+            .call(self.event_request(id, &event).await?, self.deadline)
             .await
             .map_err(Error::from)?;
         serde_json::from_value(value).map_err(|_| Error::Unknown)

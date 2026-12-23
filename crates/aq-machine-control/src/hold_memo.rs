@@ -43,6 +43,7 @@ pub async fn fingerprint(pool: &PgPool, task: Uuid, project: Uuid) -> Option<Str
  (SELECT string_agg(xmin::text,',' ORDER BY xmin::text) FROM profiled_result_heads WHERE attempt_id IN (SELECT attempt_id FROM a)),\
  (SELECT string_agg(xmin::text,',' ORDER BY xmin::text) FROM profiled_auto_settlements WHERE attempt_id IN (SELECT attempt_id FROM a)),\
  (SELECT string_agg(xmin::text,',' ORDER BY xmin::text) FROM attempt_handoffs WHERE attempt_id IN (SELECT attempt_id FROM a)),\
+ (SELECT string_agg(xmin::text,',' ORDER BY xmin::text) FROM source_transfers WHERE attempt_id IN (SELECT attempt_id FROM a)),\
  (SELECT string_agg(xmin::text,',' ORDER BY xmin::text) FROM hibernation_suspensions WHERE predecessor_attempt_id IN (SELECT attempt_id FROM a)),\
  (SELECT string_agg(i.xmin::text,',' ORDER BY i.xmin::text) FROM agent_wait_resume_intents i JOIN hibernation_suspensions s USING(wait_id) WHERE s.predecessor_attempt_id IN (SELECT attempt_id FROM a)),\
  (SELECT coalesce(string_agg(decision_id::text,',' ORDER BY decision_id),'') FROM question_decisions WHERE attempt_id IN (SELECT attempt_id FROM a) AND state='pending'),\
@@ -52,6 +53,7 @@ pub async fn fingerprint(pool: &PgPool, task: Uuid, project: Uuid) -> Option<Str
  (SELECT string_agg(xmin::text,',' ORDER BY xmin::text) FROM lost_attempt_releases WHERE attempt_id IN (SELECT attempt_id FROM a)),\
  (SELECT string_agg(xmin::text,',' ORDER BY xmin::text) FROM task_fresh_starts WHERE attempt_id IN (SELECT attempt_id FROM a)),\
  (SELECT string_agg(xmin::text,',' ORDER BY xmin::text) FROM task_limit_overrides WHERE task_id=$1),\
+ (SELECT string_agg(xmin::text,',' ORDER BY xmin::text) FROM task_holds WHERE task_id=$1 AND cleared_at IS NULL),\
  (SELECT string_agg(xmin::text,',' ORDER BY xmin::text) FROM owner_task_retry_intents WHERE task_id=$1),\
  (SELECT string_agg(q.xmin::text,',' ORDER BY q.xmin::text) FROM retained_publication_redispatch_requests q \
   JOIN profiled_result_heads h USING(report_id) WHERE h.attempt_id IN (SELECT attempt_id FROM a)),\

@@ -1,0 +1,4927 @@
+{
+  "artifact": "sha256:b4fdddddfae3f8d5f28c6aedda50e900a9c332091e9240b081bb92d898876e93",
+  "entries": {
+    "main": {
+      "input": {
+        "type": "object",
+        "properties": {
+          "project": {
+            "type": "string",
+            "max_length": 4096,
+            "values": []
+          },
+          "result": {
+            "type": "string",
+            "max_length": 4096,
+            "values": []
+          },
+          "task": {
+            "type": "string",
+            "max_length": 4096,
+            "values": []
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9223372036854775807
+          }
+        },
+        "required": [
+          "project",
+          "result",
+          "task",
+          "version"
+        ]
+      },
+      "outcomes": {
+        "delivered": {
+          "type": "null"
+        },
+        "ended": {
+          "type": "null"
+        },
+        "failed": {
+          "type": "null"
+        },
+        "held": {
+          "type": "null"
+        },
+        "returned": {
+          "type": "null"
+        }
+      },
+      "start": "read"
+    },
+    "rebuild": {
+      "input": {
+        "type": "object",
+        "properties": {
+          "project": {
+            "type": "string",
+            "max_length": 4096,
+            "values": []
+          }
+        },
+        "required": [
+          "project"
+        ]
+      },
+      "outcomes": {
+        "failed": {
+          "type": "null"
+        },
+        "rebuilt": {
+          "type": "null"
+        },
+        "reported": {
+          "type": "null"
+        },
+        "unchanged": {
+          "type": "null"
+        }
+      },
+      "start": "rebuild"
+    }
+  },
+  "steps": [
+    {
+      "id": "admit",
+      "kind": "invoke",
+      "title": "environment.admit",
+      "raw": {
+        "op": {
+          "kind": "invoke",
+          "command": {
+            "name": "environment.admit",
+            "fingerprint": "sha256:37ddd1a1f966073d8c9154e5a10e2d6c79201427029f4f24a2549ab88b2c4a2b"
+          },
+          "input": {
+            "op": "object",
+            "fields": {
+              "builds": {
+                "op": "ref",
+                "root": "build",
+                "path": [
+                  "b",
+                  "output",
+                  "builds"
+                ]
+              },
+              "subject": {
+                "op": "object",
+                "fields": {
+                  "id": {
+                    "op": "ref",
+                    "root": "input",
+                    "path": [
+                      "task"
+                    ]
+                  },
+                  "revision": {
+                    "op": "ref",
+                    "root": "input",
+                    "path": [
+                      "version"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "bind": "admit_op",
+          "retry": null
+        },
+        "edges": {
+          "accepted": "await_admit",
+          "admitted": "complete",
+          "refused": "notify_admit"
+        },
+        "on_error": "failed"
+      },
+      "exits": [
+        {
+          "label": "accepted",
+          "when": "The step reports accepted",
+          "to": "await_admit",
+          "ends_run": false
+        },
+        {
+          "label": "admitted",
+          "when": "The step reports admitted",
+          "to": "complete",
+          "ends_run": false
+        },
+        {
+          "label": "refused",
+          "when": "The step reports refused",
+          "to": "notify_admit",
+          "ends_run": false
+        }
+      ],
+      "error_exit": {
+        "to": "failed"
+      },
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "answers": [
+          "accepted",
+          "admitted",
+          "refused"
+        ],
+        "bind": "admit_op",
+        "command": {
+          "fingerprint": "sha256:37ddd1a1f966073d8c9154e5a10e2d6c79201427029f4f24a2549ab88b2c4a2b",
+          "name": "environment.admit"
+        },
+        "input": [
+          {
+            "formula": {
+              "expr": {
+                "op": "ref",
+                "path": [
+                  "b",
+                  "output",
+                  "builds"
+                ],
+                "root": "build"
+              },
+              "names": [],
+              "refs": [
+                {
+                  "name": "build",
+                  "written_by": "await_build"
+                }
+              ],
+              "text": "build.b.output.builds"
+            },
+            "name": "builds",
+            "required": {
+              "items": {
+                "properties": {
+                  "digest": {
+                    "max_length": 128,
+                    "type": "string",
+                    "values": []
+                  },
+                  "name": {
+                    "max_length": 128,
+                    "type": "string",
+                    "values": []
+                  },
+                  "recipe_hash": {
+                    "max_length": 128,
+                    "type": "string",
+                    "values": []
+                  },
+                  "toolchains": {
+                    "items": {
+                      "properties": {
+                        "name": {
+                          "max_length": 128,
+                          "type": "string",
+                          "values": []
+                        },
+                        "version": {
+                          "max_length": 128,
+                          "type": "string",
+                          "values": []
+                        }
+                      },
+                      "required": [
+                        "name",
+                        "version"
+                      ],
+                      "type": "object"
+                    },
+                    "max_items": 32,
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "digest",
+                  "name",
+                  "recipe_hash",
+                  "toolchains"
+                ],
+                "type": "object"
+              },
+              "max_items": 32,
+              "type": "array"
+            }
+          },
+          {
+            "formula": {
+              "expr": {
+                "fields": {
+                  "id": {
+                    "op": "ref",
+                    "path": [
+                      "task"
+                    ],
+                    "root": "input"
+                  },
+                  "revision": {
+                    "op": "ref",
+                    "path": [
+                      "version"
+                    ],
+                    "root": "input"
+                  }
+                },
+                "op": "object"
+              },
+              "names": [],
+              "refs": [
+                {
+                  "name": "input",
+                  "written_by": null
+                }
+              ],
+              "text": "{\"id\": input.task, \"revision\": input.version}"
+            },
+            "name": "subject",
+            "required": {
+              "properties": {
+                "id": {
+                  "max_length": 4096,
+                  "type": "string",
+                  "values": []
+                },
+                "revision": {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "id",
+                "revision"
+              ],
+              "type": "object"
+            }
+          }
+        ],
+        "input_expr": {
+          "expr": {
+            "fields": {
+              "builds": {
+                "op": "ref",
+                "path": [
+                  "b",
+                  "output",
+                  "builds"
+                ],
+                "root": "build"
+              },
+              "subject": {
+                "fields": {
+                  "id": {
+                    "op": "ref",
+                    "path": [
+                      "task"
+                    ],
+                    "root": "input"
+                  },
+                  "revision": {
+                    "op": "ref",
+                    "path": [
+                      "version"
+                    ],
+                    "root": "input"
+                  }
+                },
+                "op": "object"
+              }
+            },
+            "op": "object"
+          },
+          "names": [],
+          "refs": [
+            {
+              "name": "build",
+              "written_by": "await_build"
+            },
+            {
+              "name": "input",
+              "written_by": null
+            }
+          ],
+          "text": "{\"builds\": build.b.output.builds, \"subject\": {\"id\": input.task, \"revision\": input.version}}"
+        },
+        "retry": null
+      }
+    },
+    {
+      "id": "await_admit",
+      "kind": "join",
+      "title": "join",
+      "raw": {
+        "op": {
+          "kind": "join",
+          "members": [
+            {
+              "op": "ref",
+              "root": "admit_op",
+              "path": []
+            }
+          ],
+          "member_keys": [
+            "a"
+          ],
+          "mode": "all",
+          "accepted_outcomes": [
+            "admitted"
+          ],
+          "deadline_ms": 300000,
+          "remaining": "track",
+          "bind": "admitted"
+        },
+        "edges": {
+          "completed": "complete",
+          "no_match": "notify_admit",
+          "timeout": "notify_admit"
+        },
+        "on_error": "failed"
+      },
+      "exits": [
+        {
+          "label": "completed",
+          "when": "All members have accepted outcomes",
+          "to": "complete",
+          "ends_run": false
+        },
+        {
+          "label": "no_match",
+          "when": "All members have completed and at least one has no accepted outcome",
+          "to": "notify_admit",
+          "ends_run": false
+        },
+        {
+          "label": "timeout",
+          "when": "The deadline expires",
+          "to": "notify_admit",
+          "ends_run": false
+        }
+      ],
+      "error_exit": {
+        "to": "failed"
+      },
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "accepted_outcomes": [
+          "admitted"
+        ],
+        "bind": "admitted",
+        "deadline_ms": 300000,
+        "member_keys": [
+          "a"
+        ],
+        "members": [
+          {
+            "command": "environment.admit",
+            "formula": {
+              "expr": {
+                "op": "ref",
+                "path": [],
+                "root": "admit_op"
+              },
+              "names": [],
+              "refs": [
+                {
+                  "name": "admit_op",
+                  "written_by": "admit"
+                }
+              ],
+              "text": "admit_op"
+            },
+            "key": "a",
+            "playbook_id": null,
+            "value": "admit_op",
+            "written_by": "admit"
+          }
+        ],
+        "mode": "all",
+        "remaining": "track"
+      }
+    },
+    {
+      "id": "await_build",
+      "kind": "join",
+      "title": "join",
+      "raw": {
+        "op": {
+          "kind": "join",
+          "members": [
+            {
+              "op": "ref",
+              "root": "build_op",
+              "path": []
+            }
+          ],
+          "member_keys": [
+            "b"
+          ],
+          "mode": "all",
+          "accepted_outcomes": [
+            "built"
+          ],
+          "deadline_ms": 1860000,
+          "remaining": "track",
+          "bind": "build"
+        },
+        "edges": {
+          "completed": "land",
+          "no_match": "await_failure",
+          "timeout": "park"
+        },
+        "on_error": "failed"
+      },
+      "exits": [
+        {
+          "label": "completed",
+          "when": "All members have accepted outcomes",
+          "to": "land",
+          "ends_run": false
+        },
+        {
+          "label": "no_match",
+          "when": "All members have completed and at least one has no accepted outcome",
+          "to": "await_failure",
+          "ends_run": false
+        },
+        {
+          "label": "timeout",
+          "when": "The deadline expires",
+          "to": "park",
+          "ends_run": false
+        }
+      ],
+      "error_exit": {
+        "to": "failed"
+      },
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "accepted_outcomes": [
+          "built"
+        ],
+        "bind": "build",
+        "deadline_ms": 1860000,
+        "member_keys": [
+          "b"
+        ],
+        "members": [
+          {
+            "command": "environment.build",
+            "formula": {
+              "expr": {
+                "op": "ref",
+                "path": [],
+                "root": "build_op"
+              },
+              "names": [],
+              "refs": [
+                {
+                  "name": "build_op",
+                  "written_by": "build"
+                }
+              ],
+              "text": "build_op"
+            },
+            "key": "b",
+            "playbook_id": null,
+            "value": "build_op",
+            "written_by": "build"
+          }
+        ],
+        "mode": "all",
+        "remaining": "track"
+      }
+    },
+    {
+      "id": "await_failure",
+      "kind": "join",
+      "title": "join",
+      "raw": {
+        "op": {
+          "kind": "join",
+          "members": [
+            {
+              "op": "ref",
+              "root": "build_op",
+              "path": []
+            }
+          ],
+          "member_keys": [
+            "f"
+          ],
+          "mode": "all",
+          "accepted_outcomes": [
+            "failed"
+          ],
+          "deadline_ms": 60000,
+          "remaining": "track",
+          "bind": "failure"
+        },
+        "edges": {
+          "completed": "may_return_build",
+          "no_match": "u_land",
+          "timeout": "park"
+        },
+        "on_error": "failed"
+      },
+      "exits": [
+        {
+          "label": "completed",
+          "when": "All members have accepted outcomes",
+          "to": "may_return_build",
+          "ends_run": false
+        },
+        {
+          "label": "no_match",
+          "when": "All members have completed and at least one has no accepted outcome",
+          "to": "u_land",
+          "ends_run": false
+        },
+        {
+          "label": "timeout",
+          "when": "The deadline expires",
+          "to": "park",
+          "ends_run": false
+        }
+      ],
+      "error_exit": {
+        "to": "failed"
+      },
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "accepted_outcomes": [
+          "failed"
+        ],
+        "bind": "failure",
+        "deadline_ms": 60000,
+        "member_keys": [
+          "f"
+        ],
+        "members": [
+          {
+            "command": "environment.build",
+            "formula": {
+              "expr": {
+                "op": "ref",
+                "path": [],
+                "root": "build_op"
+              },
+              "names": [],
+              "refs": [
+                {
+                  "name": "build_op",
+                  "written_by": "build"
+                }
+              ],
+              "text": "build_op"
+            },
+            "key": "f",
+            "playbook_id": null,
+            "value": "build_op",
+            "written_by": "build"
+          }
+        ],
+        "mode": "all",
+        "remaining": "track"
+      }
+    },
+    {
+      "id": "await_publish",
+      "kind": "join",
+      "title": "join",
+      "raw": {
+        "op": {
+          "kind": "join",
+          "members": [
+            {
+              "op": "ref",
+              "root": "pub_op",
+              "path": []
+            }
+          ],
+          "member_keys": [
+            "p"
+          ],
+          "mode": "all",
+          "accepted_outcomes": [
+            "published"
+          ],
+          "deadline_ms": 300000,
+          "remaining": "track",
+          "bind": "pub"
+        },
+        "edges": {
+          "completed": "build",
+          "no_match": "failed",
+          "timeout": "failed"
+        },
+        "on_error": "failed"
+      },
+      "exits": [
+        {
+          "label": "completed",
+          "when": "All members have accepted outcomes",
+          "to": "build",
+          "ends_run": false
+        },
+        {
+          "label": "no_match",
+          "when": "All members have completed and at least one has no accepted outcome",
+          "to": "failed",
+          "ends_run": false
+        },
+        {
+          "label": "timeout",
+          "when": "The deadline expires",
+          "to": "failed",
+          "ends_run": false
+        }
+      ],
+      "error_exit": {
+        "to": "failed"
+      },
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "accepted_outcomes": [
+          "published"
+        ],
+        "bind": "pub",
+        "deadline_ms": 300000,
+        "member_keys": [
+          "p"
+        ],
+        "members": [
+          {
+            "command": "branch.publish",
+            "formula": {
+              "expr": {
+                "op": "ref",
+                "path": [],
+                "root": "pub_op"
+              },
+              "names": [],
+              "refs": [
+                {
+                  "name": "pub_op",
+                  "written_by": "publish"
+                }
+              ],
+              "text": "pub_op"
+            },
+            "key": "p",
+            "playbook_id": null,
+            "value": "pub_op",
+            "written_by": "publish"
+          }
+        ],
+        "mode": "all",
+        "remaining": "track"
+      }
+    },
+    {
+      "id": "build",
+      "kind": "invoke",
+      "title": "environment.build",
+      "raw": {
+        "op": {
+          "kind": "invoke",
+          "command": {
+            "name": "environment.build",
+            "fingerprint": "sha256:2c8a5e5b2695ba4be89fca6cacb13863a300c2817f9034e47f2370bd32d2dc29"
+          },
+          "input": {
+            "op": "object",
+            "fields": {
+              "subject": {
+                "op": "object",
+                "fields": {
+                  "id": {
+                    "op": "ref",
+                    "root": "input",
+                    "path": [
+                      "task"
+                    ]
+                  },
+                  "revision": {
+                    "op": "ref",
+                    "root": "input",
+                    "path": [
+                      "version"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "bind": "build_op",
+          "retry": null
+        },
+        "edges": {
+          "accepted": "await_build",
+          "built": "failed",
+          "failed": "failed",
+          "unchanged": "failed"
+        },
+        "on_error": "failed"
+      },
+      "exits": [
+        {
+          "label": "accepted",
+          "when": "The step reports accepted",
+          "to": "await_build",
+          "ends_run": false
+        },
+        {
+          "label": "built",
+          "when": "The step reports built",
+          "to": "failed",
+          "ends_run": false
+        },
+        {
+          "label": "failed",
+          "when": "The step reports failed",
+          "to": "failed",
+          "ends_run": false
+        },
+        {
+          "label": "unchanged",
+          "when": "The step reports unchanged",
+          "to": "failed",
+          "ends_run": false
+        }
+      ],
+      "error_exit": {
+        "to": "failed"
+      },
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "answers": [
+          "accepted",
+          "built",
+          "failed",
+          "unchanged"
+        ],
+        "bind": "build_op",
+        "command": {
+          "fingerprint": "sha256:2c8a5e5b2695ba4be89fca6cacb13863a300c2817f9034e47f2370bd32d2dc29",
+          "name": "environment.build"
+        },
+        "input": [
+          {
+            "formula": {
+              "expr": {
+                "fields": {
+                  "id": {
+                    "op": "ref",
+                    "path": [
+                      "task"
+                    ],
+                    "root": "input"
+                  },
+                  "revision": {
+                    "op": "ref",
+                    "path": [
+                      "version"
+                    ],
+                    "root": "input"
+                  }
+                },
+                "op": "object"
+              },
+              "names": [],
+              "refs": [
+                {
+                  "name": "input",
+                  "written_by": null
+                }
+              ],
+              "text": "{\"id\": input.task, \"revision\": input.version}"
+            },
+            "name": "subject",
+            "required": {
+              "properties": {
+                "id": {
+                  "max_length": 4096,
+                  "type": "string",
+                  "values": []
+                },
+                "revision": {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "id",
+                "revision"
+              ],
+              "type": "object"
+            }
+          }
+        ],
+        "input_expr": {
+          "expr": {
+            "fields": {
+              "subject": {
+                "fields": {
+                  "id": {
+                    "op": "ref",
+                    "path": [
+                      "task"
+                    ],
+                    "root": "input"
+                  },
+                  "revision": {
+                    "op": "ref",
+                    "path": [
+                      "version"
+                    ],
+                    "root": "input"
+                  }
+                },
+                "op": "object"
+              }
+            },
+            "op": "object"
+          },
+          "names": [],
+          "refs": [
+            {
+              "name": "input",
+              "written_by": null
+            }
+          ],
+          "text": "{\"subject\": {\"id\": input.task, \"revision\": input.version}}"
+        },
+        "retry": null
+      }
+    },
+    {
+      "id": "complete",
+      "kind": "invoke",
+      "title": "work.complete",
+      "raw": {
+        "op": {
+          "kind": "invoke",
+          "command": {
+            "name": "work.complete",
+            "fingerprint": "sha256:e4421395ce9ca8b30cc3336ff6c112ccea6288f6171edbc5b28100e0cf6bdb34"
+          },
+          "input": {
+            "op": "object",
+            "fields": {
+              "result_id": {
+                "op": "ref",
+                "root": "input",
+                "path": [
+                  "result"
+                ]
+              },
+              "task": {
+                "op": "ref",
+                "root": "input",
+                "path": [
+                  "task"
+                ]
+              }
+            }
+          },
+          "bind": "done_op",
+          "retry": null
+        },
+        "edges": {
+          "completed": "delivered",
+          "refused": "failed"
+        },
+        "on_error": "failed"
+      },
+      "exits": [
+        {
+          "label": "completed",
+          "when": "The step reports completed",
+          "to": "delivered",
+          "ends_run": false
+        },
+        {
+          "label": "refused",
+          "when": "The step reports refused",
+          "to": "failed",
+          "ends_run": false
+        }
+      ],
+      "error_exit": {
+        "to": "failed"
+      },
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "answers": [
+          "completed",
+          "refused"
+        ],
+        "bind": "done_op",
+        "command": {
+          "fingerprint": "sha256:e4421395ce9ca8b30cc3336ff6c112ccea6288f6171edbc5b28100e0cf6bdb34",
+          "name": "work.complete"
+        },
+        "input": [
+          {
+            "formula": {
+              "expr": {
+                "op": "ref",
+                "path": [
+                  "result"
+                ],
+                "root": "input"
+              },
+              "names": [],
+              "refs": [
+                {
+                  "name": "input",
+                  "written_by": null
+                }
+              ],
+              "text": "input.result"
+            },
+            "name": "result_id",
+            "required": {
+              "max_length": 4096,
+              "type": "string",
+              "values": []
+            }
+          },
+          {
+            "formula": {
+              "expr": {
+                "op": "ref",
+                "path": [
+                  "task"
+                ],
+                "root": "input"
+              },
+              "names": [],
+              "refs": [
+                {
+                  "name": "input",
+                  "written_by": null
+                }
+              ],
+              "text": "input.task"
+            },
+            "name": "task",
+            "required": {
+              "max_length": 4096,
+              "type": "string",
+              "values": []
+            }
+          }
+        ],
+        "input_expr": {
+          "expr": {
+            "fields": {
+              "result_id": {
+                "op": "ref",
+                "path": [
+                  "result"
+                ],
+                "root": "input"
+              },
+              "task": {
+                "op": "ref",
+                "path": [
+                  "task"
+                ],
+                "root": "input"
+              }
+            },
+            "op": "object"
+          },
+          "names": [],
+          "refs": [
+            {
+              "name": "input",
+              "written_by": null
+            }
+          ],
+          "text": "{\"result_id\": input.result, \"task\": input.task}"
+        },
+        "retry": null
+      }
+    },
+    {
+      "id": "delivered",
+      "kind": "return",
+      "title": "Return delivered",
+      "raw": {
+        "op": {
+          "kind": "return",
+          "outcome": "delivered",
+          "output": {
+            "op": "literal",
+            "value": null
+          }
+        },
+        "edges": {},
+        "on_error": null
+      },
+      "exits": [
+        {
+          "label": "delivered",
+          "when": "Return delivered",
+          "to": null,
+          "ends_run": true
+        }
+      ],
+      "error_exit": null,
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "outcome": "delivered",
+        "output": {
+          "expr": {
+            "op": "literal",
+            "value": null
+          },
+          "names": [],
+          "refs": [],
+          "text": "null"
+        }
+      }
+    },
+    {
+      "id": "ended",
+      "kind": "return",
+      "title": "Return ended",
+      "raw": {
+        "op": {
+          "kind": "return",
+          "outcome": "ended",
+          "output": {
+            "op": "literal",
+            "value": null
+          }
+        },
+        "edges": {},
+        "on_error": null
+      },
+      "exits": [
+        {
+          "label": "ended",
+          "when": "Return ended",
+          "to": null,
+          "ends_run": true
+        }
+      ],
+      "error_exit": null,
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "outcome": "ended",
+        "output": {
+          "expr": {
+            "op": "literal",
+            "value": null
+          },
+          "names": [],
+          "refs": [],
+          "text": "null"
+        }
+      }
+    },
+    {
+      "id": "failed",
+      "kind": "return",
+      "title": "Return failed",
+      "raw": {
+        "op": {
+          "kind": "return",
+          "outcome": "failed",
+          "output": {
+            "op": "literal",
+            "value": null
+          }
+        },
+        "edges": {},
+        "on_error": null
+      },
+      "exits": [
+        {
+          "label": "failed",
+          "when": "Return failed",
+          "to": null,
+          "ends_run": true
+        }
+      ],
+      "error_exit": null,
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "outcome": "failed",
+        "output": {
+          "expr": {
+            "op": "literal",
+            "value": null
+          },
+          "names": [],
+          "refs": [],
+          "text": "null"
+        }
+      }
+    },
+    {
+      "id": "held",
+      "kind": "return",
+      "title": "Return held",
+      "raw": {
+        "op": {
+          "kind": "return",
+          "outcome": "held",
+          "output": {
+            "op": "literal",
+            "value": null
+          }
+        },
+        "edges": {},
+        "on_error": null
+      },
+      "exits": [
+        {
+          "label": "held",
+          "when": "Return held",
+          "to": null,
+          "ends_run": true
+        }
+      ],
+      "error_exit": null,
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "outcome": "held",
+        "output": {
+          "expr": {
+            "op": "literal",
+            "value": null
+          },
+          "names": [],
+          "refs": [],
+          "text": "null"
+        }
+      }
+    },
+    {
+      "id": "hold",
+      "kind": "invoke",
+      "title": "work.hold",
+      "raw": {
+        "op": {
+          "kind": "invoke",
+          "command": {
+            "name": "work.hold",
+            "fingerprint": "sha256:f99f3e6c6ae5b0fc12a3240ae4efca3573b5c2ebe3a430d56745491441a5c3e7"
+          },
+          "input": {
+            "op": "object",
+            "fields": {
+              "reason": {
+                "op": "literal",
+                "value": "returns_exhausted"
+              },
+              "result_id": {
+                "op": "ref",
+                "root": "input",
+                "path": [
+                  "result"
+                ]
+              },
+              "task": {
+                "op": "ref",
+                "root": "input",
+                "path": [
+                  "task"
+                ]
+              }
+            }
+          },
+          "bind": "hold_op",
+          "retry": null
+        },
+        "edges": {
+          "held": "notify"
+        },
+        "on_error": "failed"
+      },
+      "exits": [
+        {
+          "label": "held",
+          "when": "The step reports held",
+          "to": "notify",
+          "ends_run": false
+        }
+      ],
+      "error_exit": {
+        "to": "failed"
+      },
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "answers": [
+          "held"
+        ],
+        "bind": "hold_op",
+        "command": {
+          "fingerprint": "sha256:f99f3e6c6ae5b0fc12a3240ae4efca3573b5c2ebe3a430d56745491441a5c3e7",
+          "name": "work.hold"
+        },
+        "input": [
+          {
+            "formula": {
+              "expr": {
+                "op": "literal",
+                "value": "returns_exhausted"
+              },
+              "names": [],
+              "refs": [],
+              "text": "\"returns_exhausted\""
+            },
+            "name": "reason",
+            "required": {
+              "max_length": 64,
+              "type": "string",
+              "values": [
+                "checks_failed",
+                "checks_timed_out",
+                "merge_conflict",
+                "not_mergeable",
+                "policy",
+                "publish_conflict",
+                "pull_request_closed",
+                "returns_exhausted"
+              ]
+            }
+          },
+          {
+            "formula": {
+              "expr": {
+                "op": "ref",
+                "path": [
+                  "result"
+                ],
+                "root": "input"
+              },
+              "names": [],
+              "refs": [
+                {
+                  "name": "input",
+                  "written_by": null
+                }
+              ],
+              "text": "input.result"
+            },
+            "name": "result_id",
+            "required": {
+              "max_length": 4096,
+              "type": "string",
+              "values": []
+            }
+          },
+          {
+            "formula": {
+              "expr": {
+                "op": "ref",
+                "path": [
+                  "task"
+                ],
+                "root": "input"
+              },
+              "names": [],
+              "refs": [
+                {
+                  "name": "input",
+                  "written_by": null
+                }
+              ],
+              "text": "input.task"
+            },
+            "name": "task",
+            "required": {
+              "max_length": 4096,
+              "type": "string",
+              "values": []
+            }
+          }
+        ],
+        "input_expr": {
+          "expr": {
+            "fields": {
+              "reason": {
+                "op": "literal",
+                "value": "returns_exhausted"
+              },
+              "result_id": {
+                "op": "ref",
+                "path": [
+                  "result"
+                ],
+                "root": "input"
+              },
+              "task": {
+                "op": "ref",
+                "path": [
+                  "task"
+                ],
+                "root": "input"
+              }
+            },
+            "op": "object"
+          },
+          "names": [],
+          "refs": [
+            {
+              "name": "input",
+              "written_by": null
+            }
+          ],
+          "text": "{\"reason\": \"returns_exhausted\", \"result_id\": input.result, \"task\": input.task}"
+        },
+        "retry": null
+      }
+    },
+    {
+      "id": "land",
+      "kind": "call",
+      "title": "Call aq.deliver_with_children.land / main",
+      "raw": {
+        "op": {
+          "kind": "call",
+          "dependency": "land",
+          "entry": "main",
+          "input": {
+            "op": "object",
+            "fields": {
+              "expected_head_sha": {
+                "op": "ref",
+                "root": "pub",
+                "path": [
+                  "p",
+                  "output",
+                  "head"
+                ]
+              },
+              "task": {
+                "op": "ref",
+                "root": "input",
+                "path": [
+                  "task"
+                ]
+              }
+            }
+          },
+          "mode": "wait",
+          "bind": "landing"
+        },
+        "edges": {
+          "cancelled": "failed",
+          "checks_failed": "may_return",
+          "failed": "failed",
+          "held": "park",
+          "merged": "admit"
+        },
+        "on_error": "failed"
+      },
+      "exits": [
+        {
+          "label": "cancelled",
+          "when": "The step reports cancelled",
+          "to": "failed",
+          "ends_run": false
+        },
+        {
+          "label": "checks_failed",
+          "when": "The step reports checks_failed",
+          "to": "may_return",
+          "ends_run": false
+        },
+        {
+          "label": "failed",
+          "when": "The step reports failed",
+          "to": "failed",
+          "ends_run": false
+        },
+        {
+          "label": "held",
+          "when": "The step reports held",
+          "to": "park",
+          "ends_run": false
+        },
+        {
+          "label": "merged",
+          "when": "The step reports merged",
+          "to": "admit",
+          "ends_run": false
+        }
+      ],
+      "error_exit": {
+        "to": "failed"
+      },
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "bind": "landing",
+        "dependency": "land",
+        "entry": "main",
+        "input": [
+          {
+            "formula": {
+              "expr": {
+                "op": "ref",
+                "path": [
+                  "p",
+                  "output",
+                  "head"
+                ],
+                "root": "pub"
+              },
+              "names": [],
+              "refs": [
+                {
+                  "name": "pub",
+                  "written_by": "await_publish"
+                }
+              ],
+              "text": "pub.p.output.head"
+            },
+            "name": "expected_head_sha",
+            "required": {
+              "max_length": 128,
+              "type": "string",
+              "values": []
+            }
+          },
+          {
+            "formula": {
+              "expr": {
+                "op": "ref",
+                "path": [
+                  "task"
+                ],
+                "root": "input"
+              },
+              "names": [],
+              "refs": [
+                {
+                  "name": "input",
+                  "written_by": null
+                }
+              ],
+              "text": "input.task"
+            },
+            "name": "task",
+            "required": {
+              "max_length": 4096,
+              "type": "string",
+              "values": []
+            }
+          }
+        ],
+        "input_expr": {
+          "expr": {
+            "fields": {
+              "expected_head_sha": {
+                "op": "ref",
+                "path": [
+                  "p",
+                  "output",
+                  "head"
+                ],
+                "root": "pub"
+              },
+              "task": {
+                "op": "ref",
+                "path": [
+                  "task"
+                ],
+                "root": "input"
+              }
+            },
+            "op": "object"
+          },
+          "names": [],
+          "refs": [
+            {
+              "name": "pub",
+              "written_by": "await_publish"
+            },
+            {
+              "name": "input",
+              "written_by": null
+            }
+          ],
+          "text": "{\"expected_head_sha\": pub.p.output.head, \"task\": input.task}"
+        },
+        "mode": "wait",
+        "outcomes": [
+          {
+            "exit": "may_return",
+            "name": "checks_failed",
+            "returns": {
+              "type": "null"
+            }
+          },
+          {
+            "exit": "failed",
+            "name": "failed",
+            "returns": {
+              "type": "null"
+            }
+          },
+          {
+            "exit": "park",
+            "name": "held",
+            "returns": {
+              "type": "null"
+            }
+          },
+          {
+            "exit": "admit",
+            "name": "merged",
+            "returns": {
+              "type": "null"
+            }
+          }
+        ],
+        "playbook_id": "aq.deliver_with_children.land",
+        "playbook_name": "aq.deliver_with_children.land"
+      }
+    },
+    {
+      "id": "may_return",
+      "kind": "decide",
+      "title": "decide",
+      "raw": {
+        "op": {
+          "kind": "decide",
+          "predicate": {
+            "op": "lt",
+            "left": {
+              "op": "ref",
+              "root": "facts_of",
+              "path": [
+                "facts",
+                "returns"
+              ]
+            },
+            "right": {
+              "op": "ref",
+              "root": "definitions",
+              "path": [
+                "max_returns"
+              ]
+            }
+          }
+        },
+        "edges": {
+          "false": "hold",
+          "true": "send_back",
+          "unknown": "failed"
+        },
+        "on_error": null
+      },
+      "exits": [
+        {
+          "label": "false",
+          "when": "The condition is false",
+          "to": "hold",
+          "ends_run": false
+        },
+        {
+          "label": "true",
+          "when": "The condition is true",
+          "to": "send_back",
+          "ends_run": false
+        },
+        {
+          "label": "unknown",
+          "when": "The condition is unknown when a value it reads is missing or unknown",
+          "to": "failed",
+          "ends_run": false
+        }
+      ],
+      "error_exit": null,
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "condition": {
+          "expr": {
+            "left": {
+              "op": "ref",
+              "path": [
+                "facts",
+                "returns"
+              ],
+              "root": "facts_of"
+            },
+            "op": "lt",
+            "right": {
+              "op": "ref",
+              "path": [
+                "max_returns"
+              ],
+              "root": "definitions"
+            }
+          },
+          "names": [],
+          "refs": [
+            {
+              "name": "facts_of",
+              "written_by": "read"
+            },
+            {
+              "name": "definitions",
+              "written_by": null
+            }
+          ],
+          "text": "(facts_of.facts.returns is less than definitions.max_returns)"
+        },
+        "predicate": {
+          "left": {
+            "op": "ref",
+            "path": [
+              "facts",
+              "returns"
+            ],
+            "root": "facts_of"
+          },
+          "op": "lt",
+          "right": {
+            "op": "ref",
+            "path": [
+              "max_returns"
+            ],
+            "root": "definitions"
+          }
+        }
+      }
+    },
+    {
+      "id": "may_return_build",
+      "kind": "decide",
+      "title": "decide",
+      "raw": {
+        "op": {
+          "kind": "decide",
+          "predicate": {
+            "op": "lt",
+            "left": {
+              "op": "ref",
+              "root": "facts_of",
+              "path": [
+                "facts",
+                "returns"
+              ]
+            },
+            "right": {
+              "op": "ref",
+              "root": "definitions",
+              "path": [
+                "max_returns"
+              ]
+            }
+          }
+        },
+        "edges": {
+          "false": "hold",
+          "true": "send_back_build",
+          "unknown": "failed"
+        },
+        "on_error": null
+      },
+      "exits": [
+        {
+          "label": "false",
+          "when": "The condition is false",
+          "to": "hold",
+          "ends_run": false
+        },
+        {
+          "label": "true",
+          "when": "The condition is true",
+          "to": "send_back_build",
+          "ends_run": false
+        },
+        {
+          "label": "unknown",
+          "when": "The condition is unknown when a value it reads is missing or unknown",
+          "to": "failed",
+          "ends_run": false
+        }
+      ],
+      "error_exit": null,
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "condition": {
+          "expr": {
+            "left": {
+              "op": "ref",
+              "path": [
+                "facts",
+                "returns"
+              ],
+              "root": "facts_of"
+            },
+            "op": "lt",
+            "right": {
+              "op": "ref",
+              "path": [
+                "max_returns"
+              ],
+              "root": "definitions"
+            }
+          },
+          "names": [],
+          "refs": [
+            {
+              "name": "facts_of",
+              "written_by": "read"
+            },
+            {
+              "name": "definitions",
+              "written_by": null
+            }
+          ],
+          "text": "(facts_of.facts.returns is less than definitions.max_returns)"
+        },
+        "predicate": {
+          "left": {
+            "op": "ref",
+            "path": [
+              "facts",
+              "returns"
+            ],
+            "root": "facts_of"
+          },
+          "op": "lt",
+          "right": {
+            "op": "ref",
+            "path": [
+              "max_returns"
+            ],
+            "root": "definitions"
+          }
+        }
+      }
+    },
+    {
+      "id": "notify",
+      "kind": "invoke",
+      "title": "supervisor.notify",
+      "raw": {
+        "op": {
+          "kind": "invoke",
+          "command": {
+            "name": "supervisor.notify",
+            "fingerprint": "sha256:087ff38f7647a5b01bd83a7fd8da75ac3bfe918a2932c5da0fd781d3d4021907"
+          },
+          "input": {
+            "op": "object",
+            "fields": {
+              "identity": {
+                "op": "ref",
+                "root": "input",
+                "path": [
+                  "result"
+                ]
+              },
+              "project": {
+                "op": "ref",
+                "root": "input",
+                "path": [
+                  "project"
+                ]
+              },
+              "text": {
+                "op": "literal",
+                "value": "A task's checks keep failing and it has been sent back the most times the document allows. It is held for you."
+              }
+            }
+          },
+          "bind": "notify_op",
+          "retry": null
+        },
+        "edges": {
+          "duplicate": "held",
+          "sent": "held"
+        },
+        "on_error": "failed"
+      },
+      "exits": [
+        {
+          "label": "duplicate",
+          "when": "The step reports duplicate",
+          "to": "held",
+          "ends_run": false
+        },
+        {
+          "label": "sent",
+          "when": "The step reports sent",
+          "to": "held",
+          "ends_run": false
+        }
+      ],
+      "error_exit": {
+        "to": "failed"
+      },
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "answers": [
+          "duplicate",
+          "sent"
+        ],
+        "bind": "notify_op",
+        "command": {
+          "fingerprint": "sha256:087ff38f7647a5b01bd83a7fd8da75ac3bfe918a2932c5da0fd781d3d4021907",
+          "name": "supervisor.notify"
+        },
+        "input": [
+          {
+            "formula": {
+              "expr": {
+                "op": "ref",
+                "path": [
+                  "result"
+                ],
+                "root": "input"
+              },
+              "names": [],
+              "refs": [
+                {
+                  "name": "input",
+                  "written_by": null
+                }
+              ],
+              "text": "input.result"
+            },
+            "name": "identity",
+            "required": {
+              "max_length": 4096,
+              "type": "string",
+              "values": []
+            }
+          },
+          {
+            "formula": {
+              "expr": {
+                "op": "ref",
+                "path": [
+                  "project"
+                ],
+                "root": "input"
+              },
+              "names": [],
+              "refs": [
+                {
+                  "name": "input",
+                  "written_by": null
+                }
+              ],
+              "text": "input.project"
+            },
+            "name": "project",
+            "required": {
+              "max_length": 4096,
+              "type": "string",
+              "values": []
+            }
+          },
+          {
+            "formula": {
+              "expr": {
+                "op": "literal",
+                "value": "A task's checks keep failing and it has been sent back the most times the document allows. It is held for you."
+              },
+              "names": [],
+              "refs": [],
+              "text": "\"A task's checks keep failing and it has been sent back the most times the document allows. It is held for you.\""
+            },
+            "name": "text",
+            "required": {
+              "max_length": 2048,
+              "type": "string",
+              "values": []
+            }
+          }
+        ],
+        "input_expr": {
+          "expr": {
+            "fields": {
+              "identity": {
+                "op": "ref",
+                "path": [
+                  "result"
+                ],
+                "root": "input"
+              },
+              "project": {
+                "op": "ref",
+                "path": [
+                  "project"
+                ],
+                "root": "input"
+              },
+              "text": {
+                "op": "literal",
+                "value": "A task's checks keep failing and it has been sent back the most times the document allows. It is held for you."
+              }
+            },
+            "op": "object"
+          },
+          "names": [],
+          "refs": [
+            {
+              "name": "input",
+              "written_by": null
+            }
+          ],
+          "text": "{\"identity\": input.result, \"project\": input.project, \"text\": \"A task's checks keep failing and it has been sent back the most times the document allows. It is held for you.\"}"
+        },
+        "retry": null
+      }
+    },
+    {
+      "id": "notify_admit",
+      "kind": "invoke",
+      "title": "supervisor.notify",
+      "raw": {
+        "op": {
+          "kind": "invoke",
+          "command": {
+            "name": "supervisor.notify",
+            "fingerprint": "sha256:087ff38f7647a5b01bd83a7fd8da75ac3bfe918a2932c5da0fd781d3d4021907"
+          },
+          "input": {
+            "op": "object",
+            "fields": {
+              "identity": {
+                "op": "ref",
+                "root": "input",
+                "path": [
+                  "result"
+                ]
+              },
+              "project": {
+                "op": "ref",
+                "root": "input",
+                "path": [
+                  "project"
+                ]
+              },
+              "text": {
+                "op": "literal",
+                "value": "A task's pull request was merged, but its environments could not be admitted. The project keeps the environments it has."
+              }
+            }
+          },
+          "bind": "notify_admit_op",
+          "retry": null
+        },
+        "edges": {
+          "duplicate": "complete",
+          "sent": "complete"
+        },
+        "on_error": "failed"
+      },
+      "exits": [
+        {
+          "label": "duplicate",
+          "when": "The step reports duplicate",
+          "to": "complete",
+          "ends_run": false
+        },
+        {
+          "label": "sent",
+          "when": "The step reports sent",
+          "to": "complete",
+          "ends_run": false
+        }
+      ],
+      "error_exit": {
+        "to": "failed"
+      },
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "answers": [
+          "duplicate",
+          "sent"
+        ],
+        "bind": "notify_admit_op",
+        "command": {
+          "fingerprint": "sha256:087ff38f7647a5b01bd83a7fd8da75ac3bfe918a2932c5da0fd781d3d4021907",
+          "name": "supervisor.notify"
+        },
+        "input": [
+          {
+            "formula": {
+              "expr": {
+                "op": "ref",
+                "path": [
+                  "result"
+                ],
+                "root": "input"
+              },
+              "names": [],
+              "refs": [
+                {
+                  "name": "input",
+                  "written_by": null
+                }
+              ],
+              "text": "input.result"
+            },
+            "name": "identity",
+            "required": {
+              "max_length": 4096,
+              "type": "string",
+              "values": []
+            }
+          },
+          {
+            "formula": {
+              "expr": {
+                "op": "ref",
+                "path": [
+                  "project"
+                ],
+                "root": "input"
+              },
+              "names": [],
+              "refs": [
+                {
+                  "name": "input",
+                  "written_by": null
+                }
+              ],
+              "text": "input.project"
+            },
+            "name": "project",
+            "required": {
+              "max_length": 4096,
+              "type": "string",
+              "values": []
+            }
+          },
+          {
+            "formula": {
+              "expr": {
+                "op": "literal",
+                "value": "A task's pull request was merged, but its environments could not be admitted. The project keeps the environments it has."
+              },
+              "names": [],
+              "refs": [],
+              "text": "\"A task's pull request was merged, but its environments could not be admitted. The project keeps the environments it has.\""
+            },
+            "name": "text",
+            "required": {
+              "max_length": 2048,
+              "type": "string",
+              "values": []
+            }
+          }
+        ],
+        "input_expr": {
+          "expr": {
+            "fields": {
+              "identity": {
+                "op": "ref",
+                "path": [
+                  "result"
+                ],
+                "root": "input"
+              },
+              "project": {
+                "op": "ref",
+                "path": [
+                  "project"
+                ],
+                "root": "input"
+              },
+              "text": {
+                "op": "literal",
+                "value": "A task's pull request was merged, but its environments could not be admitted. The project keeps the environments it has."
+              }
+            },
+            "op": "object"
+          },
+          "names": [],
+          "refs": [
+            {
+              "name": "input",
+              "written_by": null
+            }
+          ],
+          "text": "{\"identity\": input.result, \"project\": input.project, \"text\": \"A task's pull request was merged, but its environments could not be admitted. The project keeps the environments it has.\"}"
+        },
+        "retry": null
+      }
+    },
+    {
+      "id": "park",
+      "kind": "invoke",
+      "title": "work.hold",
+      "raw": {
+        "op": {
+          "kind": "invoke",
+          "command": {
+            "name": "work.hold",
+            "fingerprint": "sha256:f99f3e6c6ae5b0fc12a3240ae4efca3573b5c2ebe3a430d56745491441a5c3e7"
+          },
+          "input": {
+            "op": "object",
+            "fields": {
+              "reason": {
+                "op": "literal",
+                "value": "policy"
+              },
+              "result_id": {
+                "op": "ref",
+                "root": "input",
+                "path": [
+                  "result"
+                ]
+              },
+              "task": {
+                "op": "ref",
+                "root": "input",
+                "path": [
+                  "task"
+                ]
+              }
+            }
+          },
+          "bind": "park_op",
+          "retry": null
+        },
+        "edges": {
+          "held": "held"
+        },
+        "on_error": "failed"
+      },
+      "exits": [
+        {
+          "label": "held",
+          "when": "The step reports held",
+          "to": "held",
+          "ends_run": false
+        }
+      ],
+      "error_exit": {
+        "to": "failed"
+      },
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "answers": [
+          "held"
+        ],
+        "bind": "park_op",
+        "command": {
+          "fingerprint": "sha256:f99f3e6c6ae5b0fc12a3240ae4efca3573b5c2ebe3a430d56745491441a5c3e7",
+          "name": "work.hold"
+        },
+        "input": [
+          {
+            "formula": {
+              "expr": {
+                "op": "literal",
+                "value": "policy"
+              },
+              "names": [],
+              "refs": [],
+              "text": "\"policy\""
+            },
+            "name": "reason",
+            "required": {
+              "max_length": 64,
+              "type": "string",
+              "values": [
+                "checks_failed",
+                "checks_timed_out",
+                "merge_conflict",
+                "not_mergeable",
+                "policy",
+                "publish_conflict",
+                "pull_request_closed",
+                "returns_exhausted"
+              ]
+            }
+          },
+          {
+            "formula": {
+              "expr": {
+                "op": "ref",
+                "path": [
+                  "result"
+                ],
+                "root": "input"
+              },
+              "names": [],
+              "refs": [
+                {
+                  "name": "input",
+                  "written_by": null
+                }
+              ],
+              "text": "input.result"
+            },
+            "name": "result_id",
+            "required": {
+              "max_length": 4096,
+              "type": "string",
+              "values": []
+            }
+          },
+          {
+            "formula": {
+              "expr": {
+                "op": "ref",
+                "path": [
+                  "task"
+                ],
+                "root": "input"
+              },
+              "names": [],
+              "refs": [
+                {
+                  "name": "input",
+                  "written_by": null
+                }
+              ],
+              "text": "input.task"
+            },
+            "name": "task",
+            "required": {
+              "max_length": 4096,
+              "type": "string",
+              "values": []
+            }
+          }
+        ],
+        "input_expr": {
+          "expr": {
+            "fields": {
+              "reason": {
+                "op": "literal",
+                "value": "policy"
+              },
+              "result_id": {
+                "op": "ref",
+                "path": [
+                  "result"
+                ],
+                "root": "input"
+              },
+              "task": {
+                "op": "ref",
+                "path": [
+                  "task"
+                ],
+                "root": "input"
+              }
+            },
+            "op": "object"
+          },
+          "names": [],
+          "refs": [
+            {
+              "name": "input",
+              "written_by": null
+            }
+          ],
+          "text": "{\"reason\": \"policy\", \"result_id\": input.result, \"task\": input.task}"
+        },
+        "retry": null
+      }
+    },
+    {
+      "id": "publish",
+      "kind": "invoke",
+      "title": "branch.publish",
+      "raw": {
+        "op": {
+          "kind": "invoke",
+          "command": {
+            "name": "branch.publish",
+            "fingerprint": "sha256:6077e9c41d4f8bb1b12a5469c3b7a9e27cac7ec0e0c81261f52cd10e3f3e2d68"
+          },
+          "input": {
+            "op": "object",
+            "fields": {
+              "task": {
+                "op": "ref",
+                "root": "input",
+                "path": [
+                  "task"
+                ]
+              }
+            }
+          },
+          "bind": "pub_op",
+          "retry": null
+        },
+        "edges": {
+          "accepted": "await_publish",
+          "conflict": "failed",
+          "published": "failed",
+          "refused": "failed"
+        },
+        "on_error": "failed"
+      },
+      "exits": [
+        {
+          "label": "accepted",
+          "when": "The step reports accepted",
+          "to": "await_publish",
+          "ends_run": false
+        },
+        {
+          "label": "conflict",
+          "when": "The step reports conflict",
+          "to": "failed",
+          "ends_run": false
+        },
+        {
+          "label": "published",
+          "when": "The step reports published",
+          "to": "failed",
+          "ends_run": false
+        },
+        {
+          "label": "refused",
+          "when": "The step reports refused",
+          "to": "failed",
+          "ends_run": false
+        }
+      ],
+      "error_exit": {
+        "to": "failed"
+      },
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "answers": [
+          "accepted",
+          "conflict",
+          "published",
+          "refused"
+        ],
+        "bind": "pub_op",
+        "command": {
+          "fingerprint": "sha256:6077e9c41d4f8bb1b12a5469c3b7a9e27cac7ec0e0c81261f52cd10e3f3e2d68",
+          "name": "branch.publish"
+        },
+        "input": [
+          {
+            "formula": {
+              "expr": {
+                "op": "ref",
+                "path": [
+                  "task"
+                ],
+                "root": "input"
+              },
+              "names": [],
+              "refs": [
+                {
+                  "name": "input",
+                  "written_by": null
+                }
+              ],
+              "text": "input.task"
+            },
+            "name": "task",
+            "required": {
+              "max_length": 4096,
+              "type": "string",
+              "values": []
+            }
+          }
+        ],
+        "input_expr": {
+          "expr": {
+            "fields": {
+              "task": {
+                "op": "ref",
+                "path": [
+                  "task"
+                ],
+                "root": "input"
+              }
+            },
+            "op": "object"
+          },
+          "names": [],
+          "refs": [
+            {
+              "name": "input",
+              "written_by": null
+            }
+          ],
+          "text": "{\"task\": input.task}"
+        },
+        "retry": null
+      }
+    },
+    {
+      "id": "rb_failed",
+      "kind": "return",
+      "title": "Return failed",
+      "raw": {
+        "op": {
+          "kind": "return",
+          "outcome": "failed",
+          "output": {
+            "op": "literal",
+            "value": null
+          }
+        },
+        "edges": {},
+        "on_error": null
+      },
+      "exits": [
+        {
+          "label": "failed",
+          "when": "Return failed",
+          "to": null,
+          "ends_run": true
+        }
+      ],
+      "error_exit": null,
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "outcome": "failed",
+        "output": {
+          "expr": {
+            "op": "literal",
+            "value": null
+          },
+          "names": [],
+          "refs": [],
+          "text": "null"
+        }
+      }
+    },
+    {
+      "id": "rb_rebuilt",
+      "kind": "return",
+      "title": "Return rebuilt",
+      "raw": {
+        "op": {
+          "kind": "return",
+          "outcome": "rebuilt",
+          "output": {
+            "op": "literal",
+            "value": null
+          }
+        },
+        "edges": {},
+        "on_error": null
+      },
+      "exits": [
+        {
+          "label": "rebuilt",
+          "when": "Return rebuilt",
+          "to": null,
+          "ends_run": true
+        }
+      ],
+      "error_exit": null,
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "outcome": "rebuilt",
+        "output": {
+          "expr": {
+            "op": "literal",
+            "value": null
+          },
+          "names": [],
+          "refs": [],
+          "text": "null"
+        }
+      }
+    },
+    {
+      "id": "rb_reported",
+      "kind": "return",
+      "title": "Return reported",
+      "raw": {
+        "op": {
+          "kind": "return",
+          "outcome": "reported",
+          "output": {
+            "op": "literal",
+            "value": null
+          }
+        },
+        "edges": {},
+        "on_error": null
+      },
+      "exits": [
+        {
+          "label": "reported",
+          "when": "Return reported",
+          "to": null,
+          "ends_run": true
+        }
+      ],
+      "error_exit": null,
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "outcome": "reported",
+        "output": {
+          "expr": {
+            "op": "literal",
+            "value": null
+          },
+          "names": [],
+          "refs": [],
+          "text": "null"
+        }
+      }
+    },
+    {
+      "id": "rb_unchanged",
+      "kind": "return",
+      "title": "Return unchanged",
+      "raw": {
+        "op": {
+          "kind": "return",
+          "outcome": "unchanged",
+          "output": {
+            "op": "literal",
+            "value": null
+          }
+        },
+        "edges": {},
+        "on_error": null
+      },
+      "exits": [
+        {
+          "label": "unchanged",
+          "when": "Return unchanged",
+          "to": null,
+          "ends_run": true
+        }
+      ],
+      "error_exit": null,
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "outcome": "unchanged",
+        "output": {
+          "expr": {
+            "op": "literal",
+            "value": null
+          },
+          "names": [],
+          "refs": [],
+          "text": "null"
+        }
+      }
+    },
+    {
+      "id": "read",
+      "kind": "invoke",
+      "title": "work.read",
+      "raw": {
+        "op": {
+          "kind": "invoke",
+          "command": {
+            "name": "work.read",
+            "fingerprint": "sha256:680d1a38de3fdfed53e88aabf4a5f36f1bbc0773bd6205ae28c12dbc9b9b783c"
+          },
+          "input": {
+            "op": "object",
+            "fields": {
+              "subject": {
+                "op": "object",
+                "fields": {
+                  "id": {
+                    "op": "ref",
+                    "root": "input",
+                    "path": [
+                      "task"
+                    ]
+                  },
+                  "revision": {
+                    "op": "ref",
+                    "root": "input",
+                    "path": [
+                      "version"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "bind": "facts_of",
+          "retry": null
+        },
+        "edges": {
+          "observed": "publish",
+          "refused": "ended"
+        },
+        "on_error": "failed"
+      },
+      "exits": [
+        {
+          "label": "observed",
+          "when": "The step reports observed",
+          "to": "publish",
+          "ends_run": false
+        },
+        {
+          "label": "refused",
+          "when": "The step reports refused",
+          "to": "ended",
+          "ends_run": false
+        }
+      ],
+      "error_exit": {
+        "to": "failed"
+      },
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "answers": [
+          "observed",
+          "refused"
+        ],
+        "bind": "facts_of",
+        "command": {
+          "fingerprint": "sha256:680d1a38de3fdfed53e88aabf4a5f36f1bbc0773bd6205ae28c12dbc9b9b783c",
+          "name": "work.read"
+        },
+        "input": [
+          {
+            "formula": {
+              "expr": {
+                "fields": {
+                  "id": {
+                    "op": "ref",
+                    "path": [
+                      "task"
+                    ],
+                    "root": "input"
+                  },
+                  "revision": {
+                    "op": "ref",
+                    "path": [
+                      "version"
+                    ],
+                    "root": "input"
+                  }
+                },
+                "op": "object"
+              },
+              "names": [],
+              "refs": [
+                {
+                  "name": "input",
+                  "written_by": null
+                }
+              ],
+              "text": "{\"id\": input.task, \"revision\": input.version}"
+            },
+            "name": "subject",
+            "required": {
+              "properties": {
+                "id": {
+                  "max_length": 4096,
+                  "type": "string",
+                  "values": []
+                },
+                "revision": {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "id",
+                "revision"
+              ],
+              "type": "object"
+            }
+          }
+        ],
+        "input_expr": {
+          "expr": {
+            "fields": {
+              "subject": {
+                "fields": {
+                  "id": {
+                    "op": "ref",
+                    "path": [
+                      "task"
+                    ],
+                    "root": "input"
+                  },
+                  "revision": {
+                    "op": "ref",
+                    "path": [
+                      "version"
+                    ],
+                    "root": "input"
+                  }
+                },
+                "op": "object"
+              }
+            },
+            "op": "object"
+          },
+          "names": [],
+          "refs": [
+            {
+              "name": "input",
+              "written_by": null
+            }
+          ],
+          "text": "{\"subject\": {\"id\": input.task, \"revision\": input.version}}"
+        },
+        "retry": null
+      }
+    },
+    {
+      "id": "rebuild",
+      "kind": "call",
+      "title": "Call aq.deliver_with_children.rebuild / main",
+      "raw": {
+        "op": {
+          "kind": "call",
+          "dependency": "rebuild",
+          "entry": "main",
+          "input": {
+            "op": "object",
+            "fields": {
+              "project": {
+                "op": "ref",
+                "root": "input",
+                "path": [
+                  "project"
+                ]
+              }
+            }
+          },
+          "mode": "wait",
+          "bind": "rebuilding"
+        },
+        "edges": {
+          "cancelled": "rb_failed",
+          "failed": "rb_failed",
+          "rebuilt": "rb_rebuilt",
+          "reported": "rb_reported",
+          "unchanged": "rb_unchanged"
+        },
+        "on_error": "rb_failed"
+      },
+      "exits": [
+        {
+          "label": "cancelled",
+          "when": "The step reports cancelled",
+          "to": "rb_failed",
+          "ends_run": false
+        },
+        {
+          "label": "failed",
+          "when": "The step reports failed",
+          "to": "rb_failed",
+          "ends_run": false
+        },
+        {
+          "label": "rebuilt",
+          "when": "The step reports rebuilt",
+          "to": "rb_rebuilt",
+          "ends_run": false
+        },
+        {
+          "label": "reported",
+          "when": "The step reports reported",
+          "to": "rb_reported",
+          "ends_run": false
+        },
+        {
+          "label": "unchanged",
+          "when": "The step reports unchanged",
+          "to": "rb_unchanged",
+          "ends_run": false
+        }
+      ],
+      "error_exit": {
+        "to": "rb_failed"
+      },
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "bind": "rebuilding",
+        "dependency": "rebuild",
+        "entry": "main",
+        "input": [
+          {
+            "formula": {
+              "expr": {
+                "op": "ref",
+                "path": [
+                  "project"
+                ],
+                "root": "input"
+              },
+              "names": [],
+              "refs": [
+                {
+                  "name": "input",
+                  "written_by": null
+                }
+              ],
+              "text": "input.project"
+            },
+            "name": "project",
+            "required": {
+              "max_length": 4096,
+              "type": "string",
+              "values": []
+            }
+          }
+        ],
+        "input_expr": {
+          "expr": {
+            "fields": {
+              "project": {
+                "op": "ref",
+                "path": [
+                  "project"
+                ],
+                "root": "input"
+              }
+            },
+            "op": "object"
+          },
+          "names": [],
+          "refs": [
+            {
+              "name": "input",
+              "written_by": null
+            }
+          ],
+          "text": "{\"project\": input.project}"
+        },
+        "mode": "wait",
+        "outcomes": [
+          {
+            "exit": "rb_failed",
+            "name": "failed",
+            "returns": {
+              "type": "null"
+            }
+          },
+          {
+            "exit": "rb_rebuilt",
+            "name": "rebuilt",
+            "returns": {
+              "type": "null"
+            }
+          },
+          {
+            "exit": "rb_reported",
+            "name": "reported",
+            "returns": {
+              "type": "null"
+            }
+          },
+          {
+            "exit": "rb_unchanged",
+            "name": "unchanged",
+            "returns": {
+              "type": "null"
+            }
+          }
+        ],
+        "playbook_id": "aq.deliver_with_children.rebuild",
+        "playbook_name": "aq.deliver_with_children.rebuild"
+      }
+    },
+    {
+      "id": "returned",
+      "kind": "return",
+      "title": "Return returned",
+      "raw": {
+        "op": {
+          "kind": "return",
+          "outcome": "returned",
+          "output": {
+            "op": "literal",
+            "value": null
+          }
+        },
+        "edges": {},
+        "on_error": null
+      },
+      "exits": [
+        {
+          "label": "returned",
+          "when": "Return returned",
+          "to": null,
+          "ends_run": true
+        }
+      ],
+      "error_exit": null,
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "outcome": "returned",
+        "output": {
+          "expr": {
+            "op": "literal",
+            "value": null
+          },
+          "names": [],
+          "refs": [],
+          "text": "null"
+        }
+      }
+    },
+    {
+      "id": "send_back",
+      "kind": "invoke",
+      "title": "work.return",
+      "raw": {
+        "op": {
+          "kind": "invoke",
+          "command": {
+            "name": "work.return",
+            "fingerprint": "sha256:19a5ba95d75b64b3d35c0bf908bd9eca434251d2d3186bbb3c33a54fa03afda5"
+          },
+          "input": {
+            "op": "object",
+            "fields": {
+              "reason": {
+                "op": "literal",
+                "value": "checks_failed"
+              },
+              "result_id": {
+                "op": "ref",
+                "root": "input",
+                "path": [
+                  "result"
+                ]
+              },
+              "task": {
+                "op": "ref",
+                "root": "input",
+                "path": [
+                  "task"
+                ]
+              },
+              "update_from_main": {
+                "op": "literal",
+                "value": true
+              }
+            }
+          },
+          "bind": "return_op",
+          "retry": null
+        },
+        "edges": {
+          "refused": "failed",
+          "returned": "returned"
+        },
+        "on_error": "failed"
+      },
+      "exits": [
+        {
+          "label": "refused",
+          "when": "The step reports refused",
+          "to": "failed",
+          "ends_run": false
+        },
+        {
+          "label": "returned",
+          "when": "The step reports returned",
+          "to": "returned",
+          "ends_run": false
+        }
+      ],
+      "error_exit": {
+        "to": "failed"
+      },
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "answers": [
+          "refused",
+          "returned"
+        ],
+        "bind": "return_op",
+        "command": {
+          "fingerprint": "sha256:19a5ba95d75b64b3d35c0bf908bd9eca434251d2d3186bbb3c33a54fa03afda5",
+          "name": "work.return"
+        },
+        "input": [
+          {
+            "formula": {
+              "expr": {
+                "op": "literal",
+                "value": "checks_failed"
+              },
+              "names": [],
+              "refs": [],
+              "text": "\"checks_failed\""
+            },
+            "name": "reason",
+            "required": {
+              "max_length": 64,
+              "type": "string",
+              "values": [
+                "checks_failed",
+                "checks_timed_out",
+                "merge_conflict",
+                "not_mergeable",
+                "policy",
+                "publish_conflict",
+                "pull_request_closed",
+                "returns_exhausted"
+              ]
+            }
+          },
+          {
+            "formula": {
+              "expr": {
+                "op": "ref",
+                "path": [
+                  "result"
+                ],
+                "root": "input"
+              },
+              "names": [],
+              "refs": [
+                {
+                  "name": "input",
+                  "written_by": null
+                }
+              ],
+              "text": "input.result"
+            },
+            "name": "result_id",
+            "required": {
+              "max_length": 4096,
+              "type": "string",
+              "values": []
+            }
+          },
+          {
+            "formula": {
+              "expr": {
+                "op": "ref",
+                "path": [
+                  "task"
+                ],
+                "root": "input"
+              },
+              "names": [],
+              "refs": [
+                {
+                  "name": "input",
+                  "written_by": null
+                }
+              ],
+              "text": "input.task"
+            },
+            "name": "task",
+            "required": {
+              "max_length": 4096,
+              "type": "string",
+              "values": []
+            }
+          },
+          {
+            "formula": {
+              "expr": {
+                "op": "literal",
+                "value": true
+              },
+              "names": [],
+              "refs": [],
+              "text": "true"
+            },
+            "name": "update_from_main",
+            "required": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "input_expr": {
+          "expr": {
+            "fields": {
+              "reason": {
+                "op": "literal",
+                "value": "checks_failed"
+              },
+              "result_id": {
+                "op": "ref",
+                "path": [
+                  "result"
+                ],
+                "root": "input"
+              },
+              "task": {
+                "op": "ref",
+                "path": [
+                  "task"
+                ],
+                "root": "input"
+              },
+              "update_from_main": {
+                "op": "literal",
+                "value": true
+              }
+            },
+            "op": "object"
+          },
+          "names": [],
+          "refs": [
+            {
+              "name": "input",
+              "written_by": null
+            }
+          ],
+          "text": "{\"reason\": \"checks_failed\", \"result_id\": input.result, \"task\": input.task, \"update_from_main\": true}"
+        },
+        "retry": null
+      }
+    },
+    {
+      "id": "send_back_build",
+      "kind": "invoke",
+      "title": "work.return",
+      "raw": {
+        "op": {
+          "kind": "invoke",
+          "command": {
+            "name": "work.return",
+            "fingerprint": "sha256:19a5ba95d75b64b3d35c0bf908bd9eca434251d2d3186bbb3c33a54fa03afda5"
+          },
+          "input": {
+            "op": "object",
+            "fields": {
+              "detail": {
+                "op": "ref",
+                "root": "failure",
+                "path": [
+                  "f",
+                  "output",
+                  "step"
+                ]
+              },
+              "reason": {
+                "op": "literal",
+                "value": "checks_failed"
+              },
+              "result_id": {
+                "op": "ref",
+                "root": "input",
+                "path": [
+                  "result"
+                ]
+              },
+              "task": {
+                "op": "ref",
+                "root": "input",
+                "path": [
+                  "task"
+                ]
+              },
+              "update_from_main": {
+                "op": "literal",
+                "value": true
+              }
+            }
+          },
+          "bind": "return_build_op",
+          "retry": null
+        },
+        "edges": {
+          "refused": "failed",
+          "returned": "returned"
+        },
+        "on_error": "failed"
+      },
+      "exits": [
+        {
+          "label": "refused",
+          "when": "The step reports refused",
+          "to": "failed",
+          "ends_run": false
+        },
+        {
+          "label": "returned",
+          "when": "The step reports returned",
+          "to": "returned",
+          "ends_run": false
+        }
+      ],
+      "error_exit": {
+        "to": "failed"
+      },
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "answers": [
+          "refused",
+          "returned"
+        ],
+        "bind": "return_build_op",
+        "command": {
+          "fingerprint": "sha256:19a5ba95d75b64b3d35c0bf908bd9eca434251d2d3186bbb3c33a54fa03afda5",
+          "name": "work.return"
+        },
+        "input": [
+          {
+            "formula": {
+              "expr": {
+                "op": "ref",
+                "path": [
+                  "f",
+                  "output",
+                  "step"
+                ],
+                "root": "failure"
+              },
+              "names": [],
+              "refs": [
+                {
+                  "name": "failure",
+                  "written_by": "await_failure"
+                }
+              ],
+              "text": "failure.f.output.step"
+            },
+            "name": "detail",
+            "required": {
+              "max_length": 1024,
+              "type": "string",
+              "values": []
+            }
+          },
+          {
+            "formula": {
+              "expr": {
+                "op": "literal",
+                "value": "checks_failed"
+              },
+              "names": [],
+              "refs": [],
+              "text": "\"checks_failed\""
+            },
+            "name": "reason",
+            "required": {
+              "max_length": 64,
+              "type": "string",
+              "values": [
+                "checks_failed",
+                "checks_timed_out",
+                "merge_conflict",
+                "not_mergeable",
+                "policy",
+                "publish_conflict",
+                "pull_request_closed",
+                "returns_exhausted"
+              ]
+            }
+          },
+          {
+            "formula": {
+              "expr": {
+                "op": "ref",
+                "path": [
+                  "result"
+                ],
+                "root": "input"
+              },
+              "names": [],
+              "refs": [
+                {
+                  "name": "input",
+                  "written_by": null
+                }
+              ],
+              "text": "input.result"
+            },
+            "name": "result_id",
+            "required": {
+              "max_length": 4096,
+              "type": "string",
+              "values": []
+            }
+          },
+          {
+            "formula": {
+              "expr": {
+                "op": "ref",
+                "path": [
+                  "task"
+                ],
+                "root": "input"
+              },
+              "names": [],
+              "refs": [
+                {
+                  "name": "input",
+                  "written_by": null
+                }
+              ],
+              "text": "input.task"
+            },
+            "name": "task",
+            "required": {
+              "max_length": 4096,
+              "type": "string",
+              "values": []
+            }
+          },
+          {
+            "formula": {
+              "expr": {
+                "op": "literal",
+                "value": true
+              },
+              "names": [],
+              "refs": [],
+              "text": "true"
+            },
+            "name": "update_from_main",
+            "required": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "input_expr": {
+          "expr": {
+            "fields": {
+              "detail": {
+                "op": "ref",
+                "path": [
+                  "f",
+                  "output",
+                  "step"
+                ],
+                "root": "failure"
+              },
+              "reason": {
+                "op": "literal",
+                "value": "checks_failed"
+              },
+              "result_id": {
+                "op": "ref",
+                "path": [
+                  "result"
+                ],
+                "root": "input"
+              },
+              "task": {
+                "op": "ref",
+                "path": [
+                  "task"
+                ],
+                "root": "input"
+              },
+              "update_from_main": {
+                "op": "literal",
+                "value": true
+              }
+            },
+            "op": "object"
+          },
+          "names": [],
+          "refs": [
+            {
+              "name": "failure",
+              "written_by": "await_failure"
+            },
+            {
+              "name": "input",
+              "written_by": null
+            }
+          ],
+          "text": "{\"detail\": failure.f.output.step, \"reason\": \"checks_failed\", \"result_id\": input.result, \"task\": input.task, \"update_from_main\": true}"
+        },
+        "retry": null
+      }
+    },
+    {
+      "id": "u_land",
+      "kind": "call",
+      "title": "Call aq.deliver_with_children.land / main",
+      "raw": {
+        "op": {
+          "kind": "call",
+          "dependency": "land",
+          "entry": "main",
+          "input": {
+            "op": "object",
+            "fields": {
+              "expected_head_sha": {
+                "op": "ref",
+                "root": "pub",
+                "path": [
+                  "p",
+                  "output",
+                  "head"
+                ]
+              },
+              "task": {
+                "op": "ref",
+                "root": "input",
+                "path": [
+                  "task"
+                ]
+              }
+            }
+          },
+          "mode": "wait",
+          "bind": "u_landing"
+        },
+        "edges": {
+          "cancelled": "failed",
+          "checks_failed": "may_return",
+          "failed": "failed",
+          "held": "park",
+          "merged": "complete"
+        },
+        "on_error": "failed"
+      },
+      "exits": [
+        {
+          "label": "cancelled",
+          "when": "The step reports cancelled",
+          "to": "failed",
+          "ends_run": false
+        },
+        {
+          "label": "checks_failed",
+          "when": "The step reports checks_failed",
+          "to": "may_return",
+          "ends_run": false
+        },
+        {
+          "label": "failed",
+          "when": "The step reports failed",
+          "to": "failed",
+          "ends_run": false
+        },
+        {
+          "label": "held",
+          "when": "The step reports held",
+          "to": "park",
+          "ends_run": false
+        },
+        {
+          "label": "merged",
+          "when": "The step reports merged",
+          "to": "complete",
+          "ends_run": false
+        }
+      ],
+      "error_exit": {
+        "to": "failed"
+      },
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "bind": "u_landing",
+        "dependency": "land",
+        "entry": "main",
+        "input": [
+          {
+            "formula": {
+              "expr": {
+                "op": "ref",
+                "path": [
+                  "p",
+                  "output",
+                  "head"
+                ],
+                "root": "pub"
+              },
+              "names": [],
+              "refs": [
+                {
+                  "name": "pub",
+                  "written_by": "await_publish"
+                }
+              ],
+              "text": "pub.p.output.head"
+            },
+            "name": "expected_head_sha",
+            "required": {
+              "max_length": 128,
+              "type": "string",
+              "values": []
+            }
+          },
+          {
+            "formula": {
+              "expr": {
+                "op": "ref",
+                "path": [
+                  "task"
+                ],
+                "root": "input"
+              },
+              "names": [],
+              "refs": [
+                {
+                  "name": "input",
+                  "written_by": null
+                }
+              ],
+              "text": "input.task"
+            },
+            "name": "task",
+            "required": {
+              "max_length": 4096,
+              "type": "string",
+              "values": []
+            }
+          }
+        ],
+        "input_expr": {
+          "expr": {
+            "fields": {
+              "expected_head_sha": {
+                "op": "ref",
+                "path": [
+                  "p",
+                  "output",
+                  "head"
+                ],
+                "root": "pub"
+              },
+              "task": {
+                "op": "ref",
+                "path": [
+                  "task"
+                ],
+                "root": "input"
+              }
+            },
+            "op": "object"
+          },
+          "names": [],
+          "refs": [
+            {
+              "name": "pub",
+              "written_by": "await_publish"
+            },
+            {
+              "name": "input",
+              "written_by": null
+            }
+          ],
+          "text": "{\"expected_head_sha\": pub.p.output.head, \"task\": input.task}"
+        },
+        "mode": "wait",
+        "outcomes": [
+          {
+            "exit": "may_return",
+            "name": "checks_failed",
+            "returns": {
+              "type": "null"
+            }
+          },
+          {
+            "exit": "failed",
+            "name": "failed",
+            "returns": {
+              "type": "null"
+            }
+          },
+          {
+            "exit": "park",
+            "name": "held",
+            "returns": {
+              "type": "null"
+            }
+          },
+          {
+            "exit": "complete",
+            "name": "merged",
+            "returns": {
+              "type": "null"
+            }
+          }
+        ],
+        "playbook_id": "aq.deliver_with_children.land",
+        "playbook_name": "aq.deliver_with_children.land"
+      }
+    }
+  ],
+  "values": [
+    {
+      "name": "admit_op",
+      "written_by": [
+        "admit"
+      ],
+      "read_by": [
+        {
+          "step_id": "await_admit",
+          "path": "members[0]"
+        }
+      ],
+      "shape": {
+        "type": "object",
+        "properties": {
+          "handle": {
+            "type": "string",
+            "max_length": 1024,
+            "values": []
+          },
+          "reason": {
+            "type": "string",
+            "max_length": 128,
+            "values": [
+              "unknown_build",
+              "unknown_project",
+              "unknown_task",
+              "unreachable"
+            ]
+          },
+          "step": {
+            "type": "string",
+            "max_length": 256,
+            "values": []
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "admitted",
+      "written_by": [
+        "await_admit"
+      ],
+      "read_by": [],
+      "shape": {
+        "type": "object",
+        "properties": {
+          "a": {
+            "type": "object",
+            "properties": {
+              "outcome": {
+                "type": "nullable",
+                "inner": {
+                  "type": "string",
+                  "max_length": 8,
+                  "values": [
+                    "admitted",
+                    "refused"
+                  ]
+                }
+              },
+              "output": {
+                "type": "nullable",
+                "inner": {
+                  "type": "object",
+                  "properties": {
+                    "reason": {
+                      "type": "string",
+                      "max_length": 128,
+                      "values": [
+                        "unknown_build",
+                        "unknown_project",
+                        "unknown_task",
+                        "unreachable"
+                      ]
+                    },
+                    "step": {
+                      "type": "string",
+                      "max_length": 256,
+                      "values": []
+                    }
+                  },
+                  "required": []
+                }
+              },
+              "participant": {
+                "type": "string",
+                "max_length": 128,
+                "values": []
+              }
+            },
+            "required": [
+              "outcome",
+              "output",
+              "participant"
+            ]
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "build",
+      "written_by": [
+        "await_build"
+      ],
+      "read_by": [
+        {
+          "step_id": "admit",
+          "path": "input.builds"
+        }
+      ],
+      "shape": {
+        "type": "object",
+        "properties": {
+          "b": {
+            "type": "object",
+            "properties": {
+              "outcome": {
+                "type": "nullable",
+                "inner": {
+                  "type": "string",
+                  "max_length": 9,
+                  "values": [
+                    "built",
+                    "failed",
+                    "unchanged"
+                  ]
+                }
+              },
+              "output": {
+                "type": "nullable",
+                "inner": {
+                  "type": "object",
+                  "properties": {
+                    "builds": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "digest": {
+                            "type": "string",
+                            "max_length": 128,
+                            "values": []
+                          },
+                          "name": {
+                            "type": "string",
+                            "max_length": 128,
+                            "values": []
+                          },
+                          "recipe_hash": {
+                            "type": "string",
+                            "max_length": 128,
+                            "values": []
+                          },
+                          "toolchains": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "name": {
+                                  "type": "string",
+                                  "max_length": 128,
+                                  "values": []
+                                },
+                                "version": {
+                                  "type": "string",
+                                  "max_length": 128,
+                                  "values": []
+                                }
+                              },
+                              "required": [
+                                "name",
+                                "version"
+                              ]
+                            },
+                            "max_items": 32
+                          }
+                        },
+                        "required": [
+                          "digest",
+                          "name",
+                          "recipe_hash",
+                          "toolchains"
+                        ]
+                      },
+                      "max_items": 32
+                    },
+                    "log": {
+                      "type": "string",
+                      "max_length": 8192,
+                      "values": []
+                    },
+                    "recipe": {
+                      "type": "string",
+                      "max_length": 256,
+                      "values": []
+                    },
+                    "step": {
+                      "type": "string",
+                      "max_length": 256,
+                      "values": []
+                    }
+                  },
+                  "required": []
+                }
+              },
+              "participant": {
+                "type": "string",
+                "max_length": 128,
+                "values": []
+              }
+            },
+            "required": [
+              "outcome",
+              "output",
+              "participant"
+            ]
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "build_op",
+      "written_by": [
+        "build"
+      ],
+      "read_by": [
+        {
+          "step_id": "await_build",
+          "path": "members[0]"
+        },
+        {
+          "step_id": "await_failure",
+          "path": "members[0]"
+        }
+      ],
+      "shape": {
+        "type": "object",
+        "properties": {
+          "builds": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "digest": {
+                  "type": "string",
+                  "max_length": 128,
+                  "values": []
+                },
+                "name": {
+                  "type": "string",
+                  "max_length": 128,
+                  "values": []
+                },
+                "recipe_hash": {
+                  "type": "string",
+                  "max_length": 128,
+                  "values": []
+                },
+                "toolchains": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string",
+                        "max_length": 128,
+                        "values": []
+                      },
+                      "version": {
+                        "type": "string",
+                        "max_length": 128,
+                        "values": []
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "version"
+                    ]
+                  },
+                  "max_items": 32
+                }
+              },
+              "required": [
+                "digest",
+                "name",
+                "recipe_hash",
+                "toolchains"
+              ]
+            },
+            "max_items": 32
+          },
+          "handle": {
+            "type": "string",
+            "max_length": 1024,
+            "values": []
+          },
+          "log": {
+            "type": "string",
+            "max_length": 8192,
+            "values": []
+          },
+          "recipe": {
+            "type": "string",
+            "max_length": 256,
+            "values": []
+          },
+          "step": {
+            "type": "string",
+            "max_length": 256,
+            "values": []
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "definitions",
+      "written_by": [],
+      "read_by": [
+        {
+          "step_id": "may_return",
+          "path": "predicate.lt.right"
+        },
+        {
+          "step_id": "may_return_build",
+          "path": "predicate.lt.right"
+        }
+      ],
+      "shape": {
+        "type": "object",
+        "properties": {
+          "max_returns": {
+            "type": "integer",
+            "minimum": 3,
+            "maximum": 3
+          }
+        },
+        "required": [
+          "max_returns"
+        ]
+      }
+    },
+    {
+      "name": "done_op",
+      "written_by": [
+        "complete"
+      ],
+      "read_by": [],
+      "shape": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": "string",
+            "max_length": 128,
+            "values": [
+              "stale_result",
+              "unknown_result",
+              "unknown_task"
+            ]
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "facts_of",
+      "written_by": [
+        "read"
+      ],
+      "read_by": [
+        {
+          "step_id": "may_return",
+          "path": "predicate.lt.left"
+        },
+        {
+          "step_id": "may_return_build",
+          "path": "predicate.lt.left"
+        }
+      ],
+      "shape": {
+        "type": "object",
+        "properties": {
+          "facts": {
+            "type": "object",
+            "properties": {
+              "base": {
+                "type": "string",
+                "max_length": 128,
+                "values": []
+              },
+              "branch": {
+                "type": "string",
+                "max_length": 256,
+                "values": []
+              },
+              "changed": {
+                "type": "boolean"
+              },
+              "charged_failures": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 1000
+              },
+              "default_environment": {
+                "type": "string",
+                "max_length": 128,
+                "values": []
+              },
+              "description": {
+                "type": "string",
+                "max_length": 8192,
+                "values": []
+              },
+              "ended_attempts": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 1000
+              },
+              "environments": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "max_length": 128,
+                      "values": []
+                    },
+                    "provides": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "max_length": 128,
+                        "values": []
+                      },
+                      "max_items": 64
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "provides"
+                  ]
+                },
+                "max_items": 64
+              },
+              "head": {
+                "type": "string",
+                "max_length": 128,
+                "values": []
+              },
+              "kind": {
+                "type": "string",
+                "max_length": 64,
+                "values": []
+              },
+              "level_hint": {
+                "type": "string",
+                "max_length": 64,
+                "values": [
+                  "",
+                  "complex-high",
+                  "complex-low",
+                  "complex-max",
+                  "complex-medium",
+                  "deep-high",
+                  "deep-low",
+                  "deep-max",
+                  "deep-medium",
+                  "simple-high",
+                  "simple-low",
+                  "simple-max",
+                  "simple-medium",
+                  "standard-high",
+                  "standard-low",
+                  "standard-max",
+                  "standard-medium"
+                ]
+              },
+              "main_head": {
+                "type": "string",
+                "max_length": 128,
+                "values": []
+              },
+              "needs": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "max_length": 128,
+                  "values": []
+                },
+                "max_items": 64
+              },
+              "origin": {
+                "type": "string",
+                "max_length": 128,
+                "values": [
+                  "agent",
+                  "owner",
+                  "playbook",
+                  "supervisor",
+                  "unknown"
+                ]
+              },
+              "outcome": {
+                "type": "string",
+                "max_length": 64,
+                "values": []
+              },
+              "pull_request": {
+                "type": "nullable",
+                "inner": {
+                  "type": "object",
+                  "properties": {
+                    "checks": {
+                      "type": "object",
+                      "properties": {
+                        "failed": {
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "max_length": 256,
+                            "values": []
+                          },
+                          "max_items": 64
+                        },
+                        "state": {
+                          "type": "string",
+                          "max_length": 128,
+                          "values": [
+                            "failed",
+                            "none",
+                            "passed",
+                            "pending"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "failed",
+                        "state"
+                      ]
+                    },
+                    "mergeable": {
+                      "type": "string",
+                      "max_length": 128,
+                      "values": [
+                        "conflicting",
+                        "mergeable",
+                        "unknown"
+                      ]
+                    },
+                    "number": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 1000000000
+                    },
+                    "state": {
+                      "type": "string",
+                      "max_length": 128,
+                      "values": [
+                        "closed",
+                        "merged",
+                        "open"
+                      ]
+                    },
+                    "url": {
+                      "type": "string",
+                      "max_length": 2048,
+                      "values": []
+                    }
+                  },
+                  "required": [
+                    "checks",
+                    "mergeable",
+                    "number",
+                    "state",
+                    "url"
+                  ]
+                }
+              },
+              "returns": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 1000
+              },
+              "route": {
+                "type": "string",
+                "max_length": 128,
+                "values": [
+                  "none",
+                  "owner",
+                  "router"
+                ]
+              },
+              "title": {
+                "type": "string",
+                "max_length": 512,
+                "values": []
+              }
+            },
+            "required": [
+              "base",
+              "branch",
+              "changed",
+              "charged_failures",
+              "default_environment",
+              "description",
+              "ended_attempts",
+              "environments",
+              "head",
+              "kind",
+              "level_hint",
+              "main_head",
+              "needs",
+              "origin",
+              "outcome",
+              "pull_request",
+              "returns",
+              "route",
+              "title"
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "max_length": 128,
+            "values": [
+              "not_on_router",
+              "unknown_task"
+            ]
+          },
+          "reference": {
+            "type": "string",
+            "max_length": 4096,
+            "values": []
+          },
+          "subject": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "max_length": 4096,
+                "values": []
+              },
+              "revision": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9223372036854775807
+              }
+            },
+            "required": [
+              "id",
+              "revision"
+            ]
+          }
+        },
+        "required": [
+          "reference",
+          "subject"
+        ]
+      }
+    },
+    {
+      "name": "failure",
+      "written_by": [
+        "await_failure"
+      ],
+      "read_by": [
+        {
+          "step_id": "send_back_build",
+          "path": "input.detail"
+        }
+      ],
+      "shape": {
+        "type": "object",
+        "properties": {
+          "f": {
+            "type": "object",
+            "properties": {
+              "outcome": {
+                "type": "nullable",
+                "inner": {
+                  "type": "string",
+                  "max_length": 9,
+                  "values": [
+                    "built",
+                    "failed",
+                    "unchanged"
+                  ]
+                }
+              },
+              "output": {
+                "type": "nullable",
+                "inner": {
+                  "type": "object",
+                  "properties": {
+                    "builds": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "digest": {
+                            "type": "string",
+                            "max_length": 128,
+                            "values": []
+                          },
+                          "name": {
+                            "type": "string",
+                            "max_length": 128,
+                            "values": []
+                          },
+                          "recipe_hash": {
+                            "type": "string",
+                            "max_length": 128,
+                            "values": []
+                          },
+                          "toolchains": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "name": {
+                                  "type": "string",
+                                  "max_length": 128,
+                                  "values": []
+                                },
+                                "version": {
+                                  "type": "string",
+                                  "max_length": 128,
+                                  "values": []
+                                }
+                              },
+                              "required": [
+                                "name",
+                                "version"
+                              ]
+                            },
+                            "max_items": 32
+                          }
+                        },
+                        "required": [
+                          "digest",
+                          "name",
+                          "recipe_hash",
+                          "toolchains"
+                        ]
+                      },
+                      "max_items": 32
+                    },
+                    "log": {
+                      "type": "string",
+                      "max_length": 8192,
+                      "values": []
+                    },
+                    "recipe": {
+                      "type": "string",
+                      "max_length": 256,
+                      "values": []
+                    },
+                    "step": {
+                      "type": "string",
+                      "max_length": 256,
+                      "values": []
+                    }
+                  },
+                  "required": []
+                }
+              },
+              "participant": {
+                "type": "string",
+                "max_length": 128,
+                "values": []
+              }
+            },
+            "required": [
+              "outcome",
+              "output",
+              "participant"
+            ]
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "hold_op",
+      "written_by": [
+        "hold"
+      ],
+      "read_by": [],
+      "shape": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    },
+    {
+      "name": "input",
+      "written_by": [],
+      "read_by": [
+        {
+          "step_id": "admit",
+          "path": "input.subject.id"
+        },
+        {
+          "step_id": "admit",
+          "path": "input.subject.revision"
+        },
+        {
+          "step_id": "build",
+          "path": "input.subject.id"
+        },
+        {
+          "step_id": "build",
+          "path": "input.subject.revision"
+        },
+        {
+          "step_id": "complete",
+          "path": "input.result_id"
+        },
+        {
+          "step_id": "complete",
+          "path": "input.task"
+        },
+        {
+          "step_id": "hold",
+          "path": "input.result_id"
+        },
+        {
+          "step_id": "hold",
+          "path": "input.task"
+        },
+        {
+          "step_id": "land",
+          "path": "input.task"
+        },
+        {
+          "step_id": "notify",
+          "path": "input.identity"
+        },
+        {
+          "step_id": "notify",
+          "path": "input.project"
+        },
+        {
+          "step_id": "notify_admit",
+          "path": "input.identity"
+        },
+        {
+          "step_id": "notify_admit",
+          "path": "input.project"
+        },
+        {
+          "step_id": "park",
+          "path": "input.result_id"
+        },
+        {
+          "step_id": "park",
+          "path": "input.task"
+        },
+        {
+          "step_id": "publish",
+          "path": "input.task"
+        },
+        {
+          "step_id": "read",
+          "path": "input.subject.id"
+        },
+        {
+          "step_id": "read",
+          "path": "input.subject.revision"
+        },
+        {
+          "step_id": "rebuild",
+          "path": "input.project"
+        },
+        {
+          "step_id": "send_back",
+          "path": "input.result_id"
+        },
+        {
+          "step_id": "send_back",
+          "path": "input.task"
+        },
+        {
+          "step_id": "send_back_build",
+          "path": "input.result_id"
+        },
+        {
+          "step_id": "send_back_build",
+          "path": "input.task"
+        },
+        {
+          "step_id": "u_land",
+          "path": "input.task"
+        }
+      ],
+      "shape": {
+        "type": "object",
+        "properties": {
+          "project": {
+            "type": "string",
+            "max_length": 4096,
+            "values": []
+          },
+          "result": {
+            "type": "string",
+            "max_length": 4096,
+            "values": []
+          },
+          "task": {
+            "type": "string",
+            "max_length": 4096,
+            "values": []
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9223372036854775807
+          }
+        },
+        "required": [
+          "project"
+        ]
+      }
+    },
+    {
+      "name": "landing",
+      "written_by": [
+        "land"
+      ],
+      "read_by": [],
+      "shape": {
+        "type": "null"
+      }
+    },
+    {
+      "name": "notify_admit_op",
+      "written_by": [
+        "notify_admit"
+      ],
+      "read_by": [],
+      "shape": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    },
+    {
+      "name": "notify_op",
+      "written_by": [
+        "notify"
+      ],
+      "read_by": [],
+      "shape": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    },
+    {
+      "name": "park_op",
+      "written_by": [
+        "park"
+      ],
+      "read_by": [],
+      "shape": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    },
+    {
+      "name": "pub",
+      "written_by": [
+        "await_publish"
+      ],
+      "read_by": [
+        {
+          "step_id": "land",
+          "path": "input.expected_head_sha"
+        },
+        {
+          "step_id": "u_land",
+          "path": "input.expected_head_sha"
+        }
+      ],
+      "shape": {
+        "type": "object",
+        "properties": {
+          "p": {
+            "type": "object",
+            "properties": {
+              "outcome": {
+                "type": "nullable",
+                "inner": {
+                  "type": "string",
+                  "max_length": 9,
+                  "values": [
+                    "conflict",
+                    "published",
+                    "refused"
+                  ]
+                }
+              },
+              "output": {
+                "type": "nullable",
+                "inner": {
+                  "type": "object",
+                  "properties": {
+                    "head": {
+                      "type": "string",
+                      "max_length": 128,
+                      "values": []
+                    },
+                    "reason": {
+                      "type": "string",
+                      "max_length": 128,
+                      "values": [
+                        "no_branch",
+                        "unknown_task",
+                        "unreachable"
+                      ]
+                    }
+                  },
+                  "required": []
+                }
+              },
+              "participant": {
+                "type": "string",
+                "max_length": 128,
+                "values": []
+              }
+            },
+            "required": [
+              "outcome",
+              "output",
+              "participant"
+            ]
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "pub_op",
+      "written_by": [
+        "publish"
+      ],
+      "read_by": [
+        {
+          "step_id": "await_publish",
+          "path": "members[0]"
+        }
+      ],
+      "shape": {
+        "type": "object",
+        "properties": {
+          "handle": {
+            "type": "string",
+            "max_length": 1024,
+            "values": []
+          },
+          "head": {
+            "type": "string",
+            "max_length": 128,
+            "values": []
+          },
+          "reason": {
+            "type": "string",
+            "max_length": 128,
+            "values": [
+              "no_branch",
+              "unknown_task",
+              "unreachable"
+            ]
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "rebuilding",
+      "written_by": [
+        "rebuild"
+      ],
+      "read_by": [],
+      "shape": {
+        "type": "null"
+      }
+    },
+    {
+      "name": "return_build_op",
+      "written_by": [
+        "send_back_build"
+      ],
+      "read_by": [],
+      "shape": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": "string",
+            "max_length": 128,
+            "values": [
+              "stale_result",
+              "unknown_result",
+              "unknown_task"
+            ]
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "return_op",
+      "written_by": [
+        "send_back"
+      ],
+      "read_by": [],
+      "shape": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": "string",
+            "max_length": 128,
+            "values": [
+              "stale_result",
+              "unknown_result",
+              "unknown_task"
+            ]
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "u_landing",
+      "written_by": [
+        "u_land"
+      ],
+      "read_by": [],
+      "shape": {
+        "type": "null"
+      }
+    }
+  ],
+  "chains": [
+    {
+      "label": "build_op",
+      "member": "build_op",
+      "steps": [
+        "await_build",
+        "await_failure"
+      ]
+    }
+  ]
+}

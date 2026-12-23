@@ -1,10 +1,14 @@
 //! Revisioned central project policy. Graph tasks and Git bindings remain external.
 pub use aq_project_policy as domain;
+mod branch;
+#[cfg(feature = "project_environments")]
+mod desktop_pg;
 mod external;
 pub(crate) mod settings;
 
 pub(crate) mod delete;
 pub(crate) mod pause;
+pub(crate) mod submodules;
 pub(crate) mod workspace;
 use crate::{AppState, authz::RequireOwner, error::AppError};
 use axum::{
@@ -45,11 +49,20 @@ struct Page {
     limit: Option<u32>,
 }
 pub fn admin_routes() -> Router<AppState> {
-    let routes = Router::new().merge(workspace::owner_routes());
+    let routes = Router::new()
+        .merge(workspace::owner_routes())
+        .merge(submodules::owner_routes());
+    #[cfg(feature = "project_environments")]
+    let routes = routes.merge(desktop_pg::routes());
 
-    let routes = routes.merge(pause::routes()).merge(delete::routes());
+    let routes = routes
+        .merge(pause::routes())
+        .merge(delete::routes())
+        .merge(branch::routes());
     #[cfg(feature = "research_loops")]
-    let routes = routes.merge(crate::profiled_execution::project_execution::admin_routes());
+    let routes = routes
+        .merge(crate::profiled_execution::project_execution::admin_routes())
+        .merge(crate::research::admin_routes());
     routes
         .route("/api/projects", get(list))
         .route("/api/projects/{id}", get(inspect).post(put))
@@ -405,6 +418,14 @@ async fn mutate_locked(
     }
     let fresh_observation = new.as_ref().map(|(_, o)| o.clone());
     let binding = if let Some((binding, _)) = new {
+        #[cfg(feature = "project_environments")]
+        desktop_pg::check_binding_change(
+            tx,
+            &state.config.projects,
+            old.as_ref().map(|row| row.get("binding")).as_ref(),
+            &binding,
+        )
+        .await?;
         // Spec 0014 §5.4: the defaults and the role notes name documents of
         // the active role snapshot. The lock is held to commit, so a delete
         // of one of them waits and then sees this binding.
@@ -487,7 +508,8 @@ pub(crate) fn role_references(
     use aq_profiles::roles::Kind;
     Box::pin(async move {
         let rows: Vec<Value> = sqlx::query_scalar(
-            "SELECT binding FROM project_execution_bindings ORDER BY project_id",
+            "SELECT binding FROM project_execution_bindings b
+             WHERE to_jsonb(b)->>'deleted' IS NULL ORDER BY project_id",
         )
         .fetch_all(conn)
         .await?;

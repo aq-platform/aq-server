@@ -2,7 +2,12 @@
 //! and `GET /api/v1/commands` on both listeners. One `Caller` is resolved per
 //! request, the grant and scope are checked and audited, and the command's
 //! own route serves it in process (`aq-command-registry` builds the request).
-use crate::{AppState, agent_access::grant_check as grants, authz::CurrentUser, store::Role};
+use crate::{
+    AppState,
+    agent_access::{grant_check as grants, workspace::operation},
+    authz::CurrentUser,
+    store::Role,
+};
 use aq_agent_grants::{AuditEntry, Decision, Refusal, RefusalCode};
 use aq_command_registry::{self as registry, CommandRequest, Principal, Registry};
 use axum::{
@@ -206,7 +211,22 @@ async fn discover(
         _ => None,
     };
     let all = q.get("all").is_some_and(|v| v == "true");
-    let body = registry().discovery(c.principal(), grants, all);
+    let mut body = registry().discovery(c.principal(), grants, all);
+    if matches!(&c, Caller::Supervisor(p) if p.project_id.is_some()) {
+        let commands = body["commands"].as_array_mut().expect("discovery commands");
+        if let Some(index) = commands.iter().position(|c| c["name"] == "host.exec") {
+            let mut entry = commands.remove(index);
+            if let Some(unavailable) = body["unavailable"].as_array_mut() {
+                entry
+                    .as_object_mut()
+                    .expect("discovery entry")
+                    .remove("scope");
+                entry["reason"] = json!(RefusalCode::ScopeDenied);
+                let index = unavailable.partition_point(|c| c["name"].as_str() < Some("host.exec"));
+                unavailable.insert(index, entry);
+            }
+        }
+    }
     (StatusCode::OK, [("Cache-Control", "no-store")], Json(body)).into_response()
 }
 /// `POST /api/v1/commands/{name}`.
@@ -252,19 +272,29 @@ async fn invoke(
             .into_response();
         }
     };
-    let request: CommandRequest = match serde_json::from_slice::<Value>(&body)
-        .ok()
-        .and_then(|v| serde_json::from_value(v).ok())
-    {
-        Some(r) => r,
-        None if body.is_empty() => CommandRequest::default(),
-        None => {
-            return error(
+    let request: CommandRequest = match serde_json::from_slice::<CommandRequest>(&body) {
+        Ok(r) => r,
+        Err(_) if body.is_empty() => CommandRequest::default(),
+        Err(cause) => {
+            let refusal = error(
                 RefusalCode::InvalidRequest,
                 spec.name,
-                "The body must be a CommandRequest.",
+                &format!("The body must be a CommandRequest: {cause}"),
                 request_id,
             );
+            if spec.name == "task.workspace.request"
+                && s.listener == Listener::Machine
+                && let Ok(payload) = serde_json::from_slice::<Value>(&body)
+                && let Ok(agent) = grants::agent_caller(&state, &headers).await
+                && let Some(operation) =
+                    operation::Operation::malformed(agent.ids.attempt_id, payload)
+            {
+                return match operation.retain_refusal(&state, refusal).await {
+                    Ok(response) => response,
+                    Err(e) => e.into_response(),
+                };
+            }
+            return refusal;
         }
     };
     let supervisor_scope = if aq_settings::transport::is_settings(spec.name) {
@@ -283,6 +313,45 @@ async fn invoke(
             );
         }
     };
+    let operation = match &c {
+        Caller::Agent(a) if spec.name == "task.workspace.request" => {
+            operation::Operation::new(a.ids.attempt_id, &request)
+        }
+        _ => None,
+    };
+    if let Some(operation) = &operation {
+        match operation.replay(&state).await {
+            Ok(Some(receipt)) => return receipt.into_response(),
+            Ok(None) => {}
+            Err(e) => return e.into_response(),
+        }
+    }
+    let response = operation::CURRENT
+        .scope(
+            operation.clone(),
+            dispatch(&state, &s, &headers, spec, c, request, request_id),
+        )
+        .await;
+    if let Some(operation) = operation
+        && !response.status().is_success()
+    {
+        return match operation.retain_refusal(&state, response).await {
+            Ok(response) => response,
+            Err(e) => e.into_response(),
+        };
+    }
+    response
+}
+
+async fn dispatch(
+    state: &AppState,
+    s: &Surface,
+    headers: &HeaderMap,
+    spec: &registry::CommandSpec,
+    c: Caller,
+    request: CommandRequest,
+    request_id: Uuid,
+) -> Response {
     let principal = c.principal();
     let operation_id = request.operation_id;
     let record = async |target: Option<&aq_agent_grants::Target>, decision: &Decision| {
@@ -293,8 +362,29 @@ async fn invoke(
             decision,
         };
         let entry = AuditEntry::caller(c.audit_identity(), checked, operation_id, request_id);
-        grants::audit(&state, &entry).await;
+        grants::audit(state, &entry).await;
     };
+    if spec.name == "host.exec" {
+        let refusal = match &c {
+            Caller::Supervisor(p) if p.project_id.is_none() => {
+                if let Some(call) = crate::host_exec::Call::parse(request) {
+                    return crate::host_exec::invoke(state, p.actor_id, request_id, call).await;
+                }
+                Refusal::error(
+                    RefusalCode::InvalidRequest,
+                    spec.name,
+                    "A nonempty command and reason, a non-nil operation_id, and an optional absolute cwd are required.",
+                )
+            }
+            _ => Refusal::error(
+                RefusalCode::ScopeDenied,
+                spec.name,
+                "Only the global supervisor can execute host commands.",
+            ),
+        };
+        record(None, &Decision::Deny(refusal.clone())).await;
+        return refuse(refusal, request_id);
+    }
     let Some(route) = principal.and_then(|p| spec.route(p)) else {
         let code = if matches!(c, Caller::Agent(_)) && spec.owner_only() {
             RefusalCode::OwnerOnly
@@ -314,7 +404,7 @@ async fn invoke(
     let _permit = match &c {
         Caller::Agent(a) => {
             let budgets = aq_agent_grants::budget::shared();
-            let now = crate::execution::api::now(&state);
+            let now = crate::execution::api::now(state);
             match budgets.acquire(a.ids.attempt_id, spec.kind == registry::Kind::Mutation, now) {
                 Ok(p) => Some(p),
                 Err(_) => {
@@ -331,7 +421,7 @@ async fn invoke(
     };
     let binding = match &c {
         Caller::Agent(a) => {
-            let checked = a.authorize(&state, spec, &mut request.params).await;
+            let checked = a.authorize(state, spec, &mut request.params).await;
             record(Some(&checked.1), &checked.0).await;
             if let Decision::Deny(r) = checked.0 {
                 return refuse(r, request_id);
@@ -353,7 +443,7 @@ async fn invoke(
         return (
             StatusCode::OK,
             [("Cache-Control", "no-store")],
-            Json(whoami(&state, &c).await),
+            Json(whoami(state, &c).await),
         )
             .into_response();
     }
@@ -375,7 +465,7 @@ async fn invoke(
         }
     };
     let mut forwarded = Request::builder().method(f.method).uri(&f.uri);
-    for (k, v) in &headers {
+    for (k, v) in headers {
         if !matches!(
             k.as_str(),
             "content-length" | "transfer-encoding" | "content-type" | "host"
@@ -409,6 +499,23 @@ async fn invoke(
     };
     if binding.is_some() && registry::checks_agent_result(spec) && response.status().is_success() {
         response = checked(response, spec, request_id).await;
+    }
+    // Library REST handlers can return a bare status. The JSON command
+    // clients (including supervisor MCP) need a readable result in both cases.
+    #[cfg(feature = "scoped_playbooks")]
+    if spec.name.starts_with("playbook.library.") {
+        if response.status() == StatusCode::NO_CONTENT {
+            response = Json(json!({"ok":true})).into_response();
+        } else if response.status() == StatusCode::FORBIDDEN
+            && axum::body::HttpBody::is_end_stream(response.body())
+        {
+            response = error(
+                RefusalCode::ScopeDenied,
+                spec.name,
+                "The playbook is outside the caller's scope.",
+                request_id,
+            );
+        }
     }
     if let Ok(v) = HeaderValue::from_str(spec.name) {
         response.headers_mut().insert("X-AQ-Command", v);

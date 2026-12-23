@@ -64,7 +64,7 @@ const TARGET_REQUEST: &[(&str, &str)] = &[
 ];
 const OWNER_WORKSPACE_PATH: &str = "/api/projects/{home}/tasks/{task}/workspace";
 const OWNER_WORKSPACE_REQUEST: &str = r##"{"type":"object","additionalProperties":false,"properties":{"home_project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid"},"target_project_id":{"type":"string","format":"uuid"},"access":{"enum":["read","write"]},"service":{"const":"postgres"},"workspace":{"type":"array","minItems":1,"maxItems":17,"uniqueItems":true,"description":"At most 16 distinct target projects and one PostgreSQL request","items":{"$ref":"#/$defs/requirement"}}},"$defs":{"requirement":{"oneOf":[{"type":"object","additionalProperties":false,"properties":{"target_project_id":{"type":"string","format":"uuid"},"access":{"enum":["read","write"]}},"required":["target_project_id","access"]},{"type":"object","additionalProperties":false,"properties":{"service":{"const":"postgres"}},"required":["service"]}]}},"oneOf":[{"required":["target_project_id","access"],"not":{"anyOf":[{"required":["service"]},{"required":["workspace"]}]}},{"required":["service"],"not":{"anyOf":[{"required":["target_project_id"]},{"required":["access"]},{"required":["workspace"]}]}},{"required":["workspace"],"not":{"anyOf":[{"required":["target_project_id"]},{"required":["access"]},{"required":["service"]}]}}],"required":["home_project_id","task_id"]}"##;
-const AGENT_WORKSPACE_REQUEST: &str = r##"{"type":"object","additionalProperties":false,"properties":{"target_project_id":{"type":"string","format":"uuid"},"access":{"enum":["read","write"]},"service":{"const":"postgres"},"workspace":{"type":"array","minItems":1,"maxItems":17,"uniqueItems":true,"description":"At most 16 distinct target projects and one PostgreSQL request","items":{"$ref":"#/$defs/requirement"}}},"$defs":{"requirement":{"oneOf":[{"type":"object","additionalProperties":false,"properties":{"target_project_id":{"type":"string","format":"uuid"},"access":{"enum":["read","write"]}},"required":["target_project_id","access"]},{"type":"object","additionalProperties":false,"properties":{"service":{"const":"postgres"}},"required":["service"]}]}},"oneOf":[{"required":["target_project_id","access"],"not":{"anyOf":[{"required":["service"]},{"required":["workspace"]}]}},{"required":["service"],"not":{"anyOf":[{"required":["target_project_id"]},{"required":["access"]},{"required":["workspace"]}]}},{"required":["workspace"],"not":{"anyOf":[{"required":["target_project_id"]},{"required":["access"]},{"required":["service"]}]}}]}"##;
+const AGENT_WORKSPACE_REQUEST: &str = r##"{"type":"object","additionalProperties":false,"properties":{"operation_id":{"type":"string","format":"uuid"},"target_project_id":{"type":"string","format":"uuid"},"access":{"enum":["read","write"]},"service":{"const":"postgres"},"workspace":{"type":"array","minItems":1,"maxItems":17,"uniqueItems":true,"description":"At most 16 distinct target projects and one PostgreSQL request","items":{"$ref":"#/$defs/requirement"}}},"$defs":{"requirement":{"oneOf":[{"type":"object","additionalProperties":false,"properties":{"target_project_id":{"type":"string","format":"uuid"},"access":{"enum":["read","write"]}},"required":["target_project_id","access"]},{"type":"object","additionalProperties":false,"properties":{"service":{"const":"postgres"}},"required":["service"]}]}},"oneOf":[{"required":["target_project_id","access"],"not":{"anyOf":[{"required":["service"]},{"required":["workspace"]}]}},{"required":["service"],"not":{"anyOf":[{"required":["target_project_id"]},{"required":["access"]},{"required":["workspace"]}]}},{"required":["workspace"],"not":{"anyOf":[{"required":["target_project_id"]},{"required":["access"]},{"required":["service"]}]}}]}"##;
 const AGENT_WORKSPACE_WITHDRAW: &str = r#"{"type":"object","additionalProperties":false,"properties":{"target_project_id":{"type":"string","format":"uuid"},"service":{"const":"postgres"}},"oneOf":[{"required":["target_project_id"],"not":{"required":["service"]}},{"required":["service"],"not":{"required":["target_project_id"]}}]}"#;
 const OWNER_WORKSPACE_WITHDRAW: &str = r#"{"type":"object","additionalProperties":false,"properties":{"target_project_id":{"type":"string","format":"uuid"},"service":{"const":"postgres"},"home_project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid"}},"oneOf":[{"required":["target_project_id"],"not":{"required":["service"]}},{"required":["service"],"not":{"required":["target_project_id"]}}],"required":["home_project_id","task_id"]}"#;
 const OWNER_WORKSPACE_DECISION: &str = r#"{"type":"object","additionalProperties":false,"required":["target_project_id","home_project_id","task_id","project_revision","commit_oid","access","decision"],"properties":{"target_project_id":{"type":"string","format":"uuid"},"home_project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid"},"project_revision":{"type":"integer","minimum":1},"commit_oid":{"type":"string","pattern":"^[0-9a-f]{40}$"},"access":{"enum":["read","write"]},"decision":{"enum":["approved","denied"]}}}"#;
@@ -130,6 +130,16 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             OWNER_WORKSPACE_DECISION,
         ),
     ),
+    owner_write(
+        "workspace.binding.reapprove",
+        "project.admin",
+        "Reapprove a stale retained binding using an answered owner decision; answer JSON must name action workspace.binding.reapprove and the exact home_project_id, task_id, workspace_id, target_project_id and access",
+        post_route(
+            "/api/workspace-bindings/reapprove",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["decision_id","decision_revision","home_project_id","task_id","workspace_id","target_project_id","access"],"properties":{"decision_id":{"type":"string","format":"uuid"},"decision_revision":{"type":"integer","minimum":1},"home_project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid"},"workspace_id":{"type":"string","format":"uuid"},"target_project_id":{"type":"string","format":"uuid"},"access":{"enum":["read","write"]}}}"#,
+        ),
+    ),
     task_create(),
     graph_create(),
     read("task.list", op::TASK_READ, P, "Tasks in a project").with_owner(Some(Route::get(
@@ -184,7 +194,12 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     task(
         "task.work",
         "/api/human/projects/{project}/tasks/{node}/work",
-        "A task's attempts and work",
+        "A task's attempts and work; execution.worker_build captures the node's registered worker_version and worker_commit when offered (null for older attempts); see HumanWorkerBuild in protocol/human-graph/v1/schema.json",
+    ),
+    task(
+        "task.admission.inspect",
+        "/api/human/projects/{project}/tasks/{node}/admission",
+        "Inspect one task's worker admission and exclusion evidence",
     ),
     read(
         "task.overview",
@@ -193,6 +208,25 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "Tasks across projects",
     )
     .with_owner(get("/api/human/overview/tasks")),
+    owner(
+        "task.label_progress",
+        "dashboard.read",
+        "Task counts, story points, percent complete and documents by label across your projects",
+        "/api/human/work/label-progress",
+    ),
+    owner(
+        "task.label_durations",
+        "dashboard.read",
+        "Completed-task durations and remaining story points of one label in one project",
+        "/api/human/work/label-durations",
+    ),
+    read(
+        "task.project_durations",
+        "dashboard.read",
+        P,
+        "Completed-task durations and remaining story points across one project",
+    )
+    .with_owner(get("/api/human/work/project-durations")),
     agent(
         read(
             "comment.list",

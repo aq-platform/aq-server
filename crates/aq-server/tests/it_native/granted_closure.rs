@@ -1129,3 +1129,81 @@ async fn closure_service_provisioning_is_recorded_and_shown_for_the_attempt() {
     }
     assert!(shown["recorded_at_ms"].as_i64().unwrap() > 0);
 }
+
+/// A launch the worker refused before its harness started because a required
+/// service was unavailable proves nonstart through its recorded service
+/// evidence: the closure settles as not started with quiescent effects, even
+/// though its host proof alone (a reaped process) would keep it for an operator.
+#[tokio::test]
+async fn a_closure_refused_for_a_required_service_settles_as_never_started() {
+    use aq_admission::granted_closure::{DriverIntent, HostStoppedProof, StoppedObservation};
+    use aq_server::profiled_execution::closure::settlement::{self, ClosureSettlement};
+    use serde_json::json;
+    let c = closure::setup().await;
+    let mut r = request(&c).await;
+    let running = started(&r, c.request.journal_revision).observation;
+    let intent = DriverIntent {
+        binding: r.binding.clone(),
+        grant_id: r.grant_id,
+        guardian_id: r.guardian_id,
+        reservation_id: r.reservation_id,
+        host: running.guardian.intent.clone(),
+        journal: JournalCheckpoint {
+            revision: c.request.journal_revision + 1,
+            digest: Digest::of(b"synthetic persisted prehook launch intent"),
+        },
+    };
+    let proof = HostStoppedProof {
+        observation: StoppedObservation {
+            guardian: running.guardian,
+            phase: aq_admission::stopped::StoppedPhase::Stopped,
+            pane: None,
+            permit_sequence: 1,
+            permit_deadline_boot_ms: 100,
+            observed_boot_ms: 101,
+            reaped_count: 1,
+            kernel_wait_echild: true,
+            root_status: None,
+            stop_reason: None,
+        },
+    };
+    r.journal.revision = c.request.journal_revision + 2;
+    r.evidence = Evidence::HostStopped {
+        driver_intent: Box::new(intent),
+        proof_digest: proof.digest().unwrap(),
+        proof,
+    };
+    r.validate().unwrap();
+    assert!(!r.evidence.proves_never_started());
+    let p = policy(&c, &r, 1).await;
+    let mut document = json!(r);
+    document["service_provisioning"] = json!({
+        "workspace_required": true, "backend": "docker_local",
+        "services": [{"service":"postgres","status":"unavailable",
+            "reason":"required_service_unavailable",
+            "detail":"required PostgreSQL service was unavailable"}]
+    });
+    let (status, bytes) = post_document(&c, p, document).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    let state = &c.case.env.env.state;
+    let attempt = r.binding.attempt_id;
+    let settled = settlement::settle_and_release(state, attempt, None)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            settled,
+            ClosureSettlement::Settled | ClosureSettlement::Released
+        ),
+        "{settled:?}"
+    );
+    let hot: serde_json::Value =
+        sqlx::query_scalar("SELECT state FROM profiled_authority_hot WHERE attempt_id=$1")
+            .bind(attempt)
+            .fetch_one(&c.case.env.env.pool)
+            .await
+            .unwrap();
+    assert_eq!(hot["stop"]["kind"], "not_started", "{hot}");
+    assert_eq!(hot["effects"]["kind"], "quiescent", "{hot}");
+    assert_eq!(hot["retention"]["kind"], "retained", "{hot}");
+}

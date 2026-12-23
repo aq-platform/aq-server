@@ -41,8 +41,11 @@ pub async fn attempts(
     task: Uuid,
 ) -> Result<(Vec<Value>, bool), sqlx::Error> {
     let attempts = sqlx::query(
-        "SELECT e.attempt_id,e.session_id,e.holds_task,COALESCE(h.state->>'status',e.state->>'status','unknown') AS status \
+        "SELECT e.attempt_id,e.session_id,e.holds_task,e.worker_build,COALESCE(h.state->>'status',e.state->>'status','unknown') AS status, \
+         CASE WHEN s.reason='return_harness_ineligible' THEN s.evidence->'return_fallback' END AS return_fallback \
          FROM execution_attempts e LEFT JOIN profiled_authority_hot h USING(attempt_id) \
+         LEFT JOIN profiled_result_heads r USING(attempt_id) \
+         LEFT JOIN profiled_auto_settlements s ON s.attempt_id=e.attempt_id AND s.report_id=r.report_id \
          WHERE e.task_id=$1 AND e.kind='profiled_v1' \
          AND e.state->'offer'->'manifest'->'bindings'->>'project_id'=$2 \
          ORDER BY e.holds_task DESC,e.attempt_id LIMIT $3",
@@ -65,10 +68,14 @@ pub async fn attempts(
             let attempt: Uuid = row.try_get("attempt_id")?;
             let mut shown = json!({
                 "attempt_id": attempt,
+                "worker_build": row.try_get::<Option<Value>, _>("worker_build")?,
                 "session_id": row.try_get::<Uuid, _>("session_id")?,
                 "holds_task": row.try_get::<bool, _>("holds_task")?,
                 "status": row.try_get::<String, _>("status")?,
             });
+            if let Some(fallback) = row.try_get::<Option<Value>, _>("return_fallback")? {
+                shown["return_fallback"] = fallback;
+            }
             if let Some(summary) = ran_with.get(&attempt) {
                 shown["ran_with"] = json!(summary);
             }
@@ -200,11 +207,11 @@ pub async fn starts(
              FROM owner_task_retry_intents i JOIN dashboard_operations d USING(operation_id)
              WHERE i.task_id=e.task_id AND i.predecessor=pr.attempt_id AND i.released_at IS NOT NULL
              UNION ALL
-             SELECT d.principal_id,CASE d.kind WHEN 'task.dependency.add' THEN 'resume_held' ELSE 'owner_retry' END,
+             SELECT d.principal_id,CASE WHEN d.kind IN ('task.dependency.add','task.dependency.cross_project.add') THEN 'resume_held' ELSE 'owner_retry' END,
                     o.recorded_at_ms
              FROM task_limit_overrides o JOIN dashboard_operations d USING(operation_id)
              WHERE o.task_id=e.task_id AND o.attempt_id=pr.attempt_id
-               AND d.kind IN ('task.retry','task.dependency.add')
+               AND d.kind IN ('task.retry','task.dependency.add','task.dependency.cross_project.add')
            ) actions WHERE at<=launch.at ORDER BY at DESC,reason,actor LIMIT 1
          ) retry ON TRUE
          LEFT JOIN LATERAL (SELECT attempt_id,reason,evidence FROM profiled_auto_settlements \

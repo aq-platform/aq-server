@@ -208,14 +208,41 @@ async fn available_diagnosis_releases_only_the_exact_stopped_claim_after_both_ga
     assert!(gap["result"]["compute_settlement"].is_null());
     assert_eq!(plan_slot().await, (false, false));
 
-    let stop_id = Uuid::new_v4();
-    dispatch(stop_id).await;
+    // A restarted worker must inspect the original sealed journal, while
+    // the live inventory and receiver still have to match each other.
+    let new_boot = Uuid::new_v4();
+    register(&c, 8, Some(new_boot)).await;
+    let now = chrono::Utc::now().timestamp_millis() as u64;
+    aq_swarm::machine::record(pool, node, &machine_report(node, new_boot, now, []), now)
+        .await
+        .unwrap();
+    let auto = post(json!({})).await.1;
+    let stop_id: Uuid = serde_json::from_value(auto["operation_id"].clone()).unwrap();
+    assert_eq!(auto["boot_id"], json!(boot));
+    assert_eq!(auto["expected_attempt_id"], json!(attempt));
+    assert_eq!(auto["slot"], json!(slot));
+    assert_eq!(post(json!({})).await.1, auto);
+    let mut wrong_target = target.clone();
+    wrong_target["boot_id"] = json!(new_boot);
+    assert_eq!(
+        queue(Uuid::new_v4(), wrong_target).await["reason"],
+        "assignment_mismatch"
+    );
+
+    let mut wrong_journal = diagnosis.clone();
+    wrong_journal["available_slot"]["boot_id"] = json!(new_boot);
+    assert_eq!(
+        post(ack(stop_id, wrong_journal)).await.0,
+        StatusCode::CONFLICT
+    );
     let stopped = ack(stop_id, diagnosis);
     let (status, body) = post(stopped.clone()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let observed = show(stop_id).await;
     let evidence = &observed["result"]["diagnosis"]["available_slot"];
     assert_eq!(evidence["state"], "stopped");
+    // Receipt recovery is gone (P56): nothing is replayed after the stop proof.
+    assert!(post(json!({})).await.1["operation_id"].is_null());
     assert_eq!(evidence["slot_reused"], true);
     assert!(evidence.get("reused_by_attempt_id").is_none());
     assert_eq!(
@@ -266,5 +293,120 @@ async fn available_diagnosis_releases_only_the_exact_stopped_claim_after_both_ga
         .unwrap();
     assert_eq!(plan_slot().await, (true, true));
     assert_eq!(authority_state(&c, sibling).await, sibling_before);
+    assert_stored_release(&c).await;
+}
+
+#[tokio::test]
+async fn missing_journal_discloses_only_the_original_guardian_and_requires_fresh_proof() {
+    let mut c = setup().await;
+    let node = c.env.env.node;
+    let boot = c.request.identity.boot_id;
+    set_max_agents(&c, 8).await;
+    register(&c, 8, None).await;
+    c.mode.store(7, Ordering::SeqCst);
+    let offer = offered(&c, 8).await;
+    let start = super::super::lost::running_started(&mut c, &offer).await;
+    let attempt = start.binding.attempt_id;
+    let generation = start.binding.assignment_generation;
+    let state = &c.env.env.state;
+    let pool = &c.env.env.pool;
+    aq_server::profiled_execution::cancellation::cancel(
+        state,
+        attempt,
+        Uuid::new_v4(),
+        "Cancelled before restart",
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE nodes SET machine_key='diagnosis-laptop',slot=1 WHERE id=$1")
+        .bind(node)
+        .execute(pool)
+        .await
+        .unwrap();
+    let current = Uuid::new_v4();
+    register(&c, 8, Some(current)).await;
+    let now = chrono::Utc::now().timestamp_millis() as u64;
+    let report = machine_report(node, current, now, []);
+    aq_swarm::machine::record(pool, node, &report, now)
+        .await
+        .unwrap();
+    let worker = aq_server::build_worker_router(state.clone());
+    let credential = &c.env.env.credential;
+    let fetch = async |boot: Uuid, submit: bool| {
+        let uri = format!("/v1/worker/lost-attempts?boot_id={boot}");
+        let req = if submit {
+            Request::post(uri)
+        } else {
+            Request::get(uri)
+        };
+        let body = if submit {
+            Body::from(serde_json::to_vec(&super::super::lost::crash_request(attempt)).unwrap())
+        } else {
+            Body::empty()
+        };
+        let response = worker
+            .clone()
+            .oneshot(
+                req.header("authorization", format!("Bearer {credential}"))
+                    .header("content-type", "application/json")
+                    .body(body)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+    };
+    let empty = (StatusCode::OK, json!({"schema_version":1,"candidate":null}));
+    assert_eq!(fetch(current, false).await, empty);
+    let auto = diagnostics(&worker, credential, json!({})).await.1;
+    assert_eq!(auto["expected_attempt_id"], json!(attempt));
+    let diagnosis = json!({
+        "schema_version":1,"node_id":node,"slot":8,"observed_at_ms":now,
+        "expected_attempt_id":attempt,"expected_generation":generation,
+        "journal_attempt":null,"missing_evidence":"journal_missing","recovery_owner":"aq_owner",
+        "available_slot":{"state":"unknown","reason":"journal_missing"}
+    });
+    let result = diagnostics(&worker,credential,json!({"operation_id":auto["operation_id"],"report":{
+        "phase":"held_slot_diagnosis","ok":true,"details":{"status":"observed","diagnosis":diagnosis}
+    }})).await;
+    assert_eq!(result.0, StatusCode::OK, "{result:?}");
+    assert_eq!(fetch(boot, false).await, empty);
+    assert_eq!(
+        fetch(current, false).await,
+        (
+            StatusCode::OK,
+            json!({"schema_version":1,"candidate":{
+                "attempt_id":attempt,"boot_id":boot,"slot":8,"assignment_generation":generation,
+                "guardian":start.observation.guardian
+            }})
+        )
+    );
+    assert_eq!(fetch(boot, true).await.0, StatusCode::CONFLICT);
+    // A hold arriving between discovery and POST invalidates the candidate.
+    aq_swarm::machine::record(
+        pool,
+        node,
+        &machine_report(node, current, now + 1, [8]),
+        now + 1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fetch(current, false).await, empty);
+    assert_eq!(fetch(current, true).await.0, StatusCode::CONFLICT);
+    assert_eq!(
+        authority_state(&c, attempt).await["stop"]["kind"],
+        "running"
+    );
+    let later = chrono::Utc::now().timestamp_millis() as u64;
+    aq_swarm::machine::record(pool, node, &machine_report(node, current, later, []), later)
+        .await
+        .unwrap();
+    let release = fetch(current, true).await;
+    assert_eq!(release.0, StatusCode::OK, "{release:?}");
+    assert_eq!(release.1["attempt_id"], json!(attempt));
+    assert_eq!(fetch(current, false).await, empty);
+    assert_eq!(fetch(current, true).await, release);
     assert_stored_release(&c).await;
 }

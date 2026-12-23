@@ -2,7 +2,10 @@
 
 mod balancing;
 pub mod classify;
+pub mod visibility;
 pub use balancing::BalancingPolicy;
+mod qualification;
+pub use qualification::{Locality, Qualification, Risk};
 
 use std::fmt;
 use std::str::FromStr;
@@ -194,6 +197,9 @@ pub struct CompactRoute {
     /// a later attempt ended is routed again (spec 0011 §4).
     #[serde(default)]
     pub a: u64,
+    /// An edit changed the text the router used before an attempt could run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub input_changed: bool,
     /// The routed environment ([`Route::environment`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub e: Option<String>,
@@ -202,6 +208,10 @@ pub struct CompactRoute {
 /// Retained route lists and the explicit balancing policy for selection.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteLimits {
+    /// Sequence of the exact compact route used for this decision. Do not
+    /// add the field on replay of earlier decisions: their digest is sealed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balancing: Option<BalancingPolicy>,
     /// Current owner routes order eligible compositions by this harness list.
@@ -233,6 +243,7 @@ impl Route {
             s: self.source,
             n: sequence,
             a: self.ended_attempts,
+            input_changed: false,
             e: self.environment.clone(),
         };
         let bytes = serde_json::to_vec(&compact)
@@ -263,13 +274,17 @@ pub fn preferred_harnesses(prefer: &[String], harnesses: &[String]) -> Vec<Strin
 }
 
 impl CompactRoute {
-    /// A router route written before the task's latest attempt ended. A
-    /// route that requires harnesses is not outdated by an ended attempt:
-    /// routing it again could only swap the requirement for harnesses that
-    /// cannot satisfy the task (task e3a91f5c), so it stays and placement
-    /// parks the task while no node advertises the harness.
-    fn predates_attempt(&self, ended_attempts: u64) -> bool {
-        self.s == Source::Router && self.a < ended_attempts && self.required_harnesses().is_empty()
+    /// Apply the same ownership, harness and locality rules as a router clear.
+    pub fn can_refresh(&self) -> bool {
+        may_replace(Some(self), Source::Router)
+            && keeps_required_harnesses(Some(self), Source::Router, None)
+    }
+
+    fn local_only(&self) -> bool {
+        self.balancing
+            .as_deref()
+            .and_then(|policy| policy.qualification.as_ref())
+            .is_some_and(|q| q.locality == Locality::LocalOnly)
     }
 
     /// The harnesses placement requires for this route (its valid balancing
@@ -302,6 +317,7 @@ impl CompactRoute {
 
     pub fn limits(&self) -> RouteLimits {
         RouteLimits {
+            sequence: Some(self.n),
             balancing: self.policy(),
             preferred_harnesses: if self.s == Source::Owner && self.i == ProviderIntent::Any {
                 self.preferred_harnesses()
@@ -359,8 +375,8 @@ impl Placement {
     /// The placement of a task with `metadata` under a binding on an automatic
     /// router or not. A route that exists is honored with routing off too.
     /// With routing on, a router route written before the task's latest
-    /// attempt ended (`a < ended_attempts`) is routed again: the task was
-    /// retried, and a failure may change the level. An owner route stays.
+    /// attempt ended or before its routing inputs changed needs a fresh
+    /// judgment. Owner routes and explicit constraints stay in effect.
     pub fn of(
         automatic_router: bool,
         routing_on: bool,
@@ -372,7 +388,11 @@ impl Placement {
         }
         match CompactRoute::from_metadata(metadata) {
             Err(_) => Placement::Reroute,
-            Ok(Some(route)) if routing_on && route.predates_attempt(ended_attempts) => {
+            Ok(Some(route))
+                if routing_on
+                    && (route.input_changed || route.a < ended_attempts)
+                    && route.can_refresh() =>
+            {
                 Placement::Reroute
             }
             Ok(Some(route)) => Placement::Routed(route),
@@ -416,6 +436,14 @@ pub fn keeps_required_harnesses(
     by: Source,
     next: Option<&CompactRoute>,
 ) -> bool {
+    // Automatic retries must not silently permit remote inference. As for
+    // required harnesses, only the owner may lift this restriction.
+    if by == Source::Router
+        && stored.is_some_and(CompactRoute::local_only)
+        && !next.is_some_and(CompactRoute::local_only)
+    {
+        return false;
+    }
     let required = stored.map(CompactRoute::required_harnesses);
     let required = required.unwrap_or_default();
     if by == Source::Owner || required.is_empty() {
@@ -664,6 +692,27 @@ mod tests {
         r
     }
 
+    #[test]
+    fn changed_routing_input_obeys_the_switch_and_cannot_clear_constraints() {
+        let mut route = requiring(&[]).compact(1).unwrap();
+        assert!(
+            serde_json::to_value(&route)
+                .unwrap()
+                .get("input_changed")
+                .is_none()
+        );
+        route.input_changed = true;
+        let metadata = json!({"aq:route":route});
+        assert_eq!(Placement::of(true, true, &metadata, 0), Placement::Reroute);
+        assert_eq!(
+            Placement::of(true, false, &metadata, 0),
+            Placement::Routed(route.clone())
+        );
+        route.s = Source::Owner;
+        assert!(!route.can_refresh());
+        assert!(!requiring(&["codex"]).compact(1).unwrap().can_refresh());
+    }
+
     // Task e3a91f5c: a held task whose route required opencode was retried
     // after a delivery hold expired; its router route predated the ended
     // attempt, so it was cleared and routed again to claude/codex.
@@ -686,6 +735,36 @@ mod tests {
         assert!(invalid.required_harnesses().is_empty());
         let md = json!({"aq:route": serde_json::to_value(&invalid).unwrap()});
         assert_eq!(Placement::of(true, true, &md, 2), Placement::Reroute);
+    }
+
+    #[test]
+    fn automatic_retries_never_drop_local_only_but_an_owner_can_clear_it() {
+        let mut r = requiring(&[]);
+        r.balancing.as_mut().unwrap().qualification = Some(Qualification {
+            risk: Risk::Low,
+            capabilities: vec![],
+            locality: Locality::LocalOnly,
+        });
+        let local = r.compact(1).unwrap();
+        let md = json!({"aq:route": local});
+        assert_eq!(
+            Placement::of(true, true, &md, 10),
+            Placement::Routed(local.clone())
+        );
+        let remote = route().compact(2).unwrap();
+        for next in [None, Some(&remote)] {
+            assert!(!keeps_required_harnesses(
+                Some(&local),
+                Source::Router,
+                next
+            ));
+            assert!(keeps_required_harnesses(Some(&local), Source::Owner, next));
+        }
+        assert!(keeps_required_harnesses(
+            Some(&local),
+            Source::Router,
+            Some(&local)
+        ));
     }
 
     #[test]

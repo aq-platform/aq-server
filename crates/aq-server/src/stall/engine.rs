@@ -39,12 +39,19 @@ pub async fn tick(
         .map_err(|e| AppError::BadRequest(e.into()))?;
     let ep = store::open(pool, target, policy, now).await?;
     if let Some((id, intent)) = store::pending(pool, ep.episode_id).await? {
-        if intent.is_destructive()
-            && !matches!(intent, Intent::SilenceStop { .. })
-            && ports.evidence(target, policy, now).await?.explanation
-                == Some(super::evidence::Explanation::ObservationsUnavailable)
-        {
-            return Ok(None);
+        // A refused ingress cannot advance a pending nudge/notification either.
+        // Silence stops have their own final SQL recheck before cancellation.
+        if !matches!(
+            intent,
+            Intent::MonitoringIncident { .. } | Intent::SilenceStop { .. }
+        ) {
+            let explanation = ports.evidence(target, policy, now).await?.explanation;
+            if explanation == Some(super::evidence::Explanation::TelemetryIngressRefused)
+                || (intent.is_destructive()
+                    && explanation.is_some_and(super::evidence::Explanation::observations_missing))
+            {
+                return Ok(None);
+            }
         }
         let action = Action::new(id, &intent);
         let outcome = ports.effect(target, action, tick).await?;

@@ -135,6 +135,129 @@ fn merges(fake: &Fake) -> usize {
 }
 
 #[tokio::test]
+async fn a_green_owner_commit_does_not_replace_the_recorded_publication_head() {
+    let (h, fake) = harness().await;
+    h.limits(DeliveryLimits {
+        pr_head_owner_id: Some(42),
+        ..DeliveryLimits::default()
+    })
+    .await;
+    let (task, _) = h.stopped(h.scope.project_id, "success");
+    h.pull_request(task, "passed", json!([])).await;
+    *fake.pr_head.lock().unwrap() = oid('f');
+    *fake.checks.lock().unwrap() = (ChecksState::Passed, vec![]);
+    let check = h
+        .accepted(
+            "pull_request.await_checks",
+            json!({"task":task,"deadline_ms":600_000}),
+        )
+        .await;
+    assert_eq!(h.pass().await, 1);
+    assert_eq!(h.completions().await[0].1["outcome"], "passed");
+    let pool = h.pool().await;
+    let proof: Value = sqlx::query_scalar(
+        "SELECT request->'head_evidence' FROM playbook_host_operations WHERE operation_id=$1",
+    )
+    .bind(Uuid::parse_str(&check).unwrap())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let checked = oid('f');
+    assert_eq!(proof["head"], checked);
+    assert_eq!(proof["owner_commits"], 1);
+
+    for legacy in [false, true] {
+        let merge = h
+            .accepted(
+                "pull_request.merge",
+                json!({"task":task,"method":"merge","expected_head_sha":oid('a')}),
+            )
+            .await;
+        if legacy {
+            // An operation frozen before the fix could hold the checked head.
+            sqlx::query(
+                "UPDATE playbook_host_operations SET request=request ||
+                         jsonb_build_object('pull_request_head',$2::text) WHERE operation_id=$1",
+            )
+            .bind(Uuid::parse_str(&merge).unwrap())
+            .bind(&checked)
+            .execute(&pool)
+            .await
+            .unwrap();
+            // A request to refresh that head is not evidence of publication.
+            sqlx::query(
+                "INSERT INTO delivery_branch_refreshes(task_id,project_id,repository_id,result_head,from_head,
+                 base_head,refreshes,queued_at_ms,seen_at_ms,requested_at_ms)
+                 VALUES($1,$2,$3,$4,$5,$6,1,$7,$7,$7)",
+            )
+            .bind(task)
+            .bind(h.scope.project_id)
+            .bind(default_target().git.repository_id)
+            .bind(oid('a'))
+            .bind(&checked)
+            .bind(oid('b'))
+            .bind(h.clock())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        assert_eq!(h.pass().await, 1);
+        let (_, answer) = h
+            .completions()
+            .await
+            .into_iter()
+            .find(|(id, _)| *id == merge)
+            .unwrap();
+        assert_eq!(
+            answer,
+            json!({"outcome":"refused","output":{"reason":"head_changed"}})
+        );
+    }
+    assert_eq!(merges(&fake), 0);
+}
+
+#[tokio::test]
+async fn a_base_merge_proof_does_not_allow_a_different_head_or_result() {
+    let (h, fake) = harness().await;
+    let (task, _) = h.stopped(h.scope.project_id, "success");
+    h.pull_request(task, "passed", json!([])).await;
+    *fake.pr_head.lock().unwrap() = oid('e');
+    *fake.checks.lock().unwrap() = (ChecksState::Passed, vec![]);
+    h.accepted(
+        "pull_request.await_checks",
+        json!({"task":task,"deadline_ms":600_000}),
+    )
+    .await;
+    assert_eq!(h.pass().await, 1);
+    assert_eq!(h.completions().await[0].1["outcome"], "passed");
+
+    let frozen = h
+        .accepted(
+            "pull_request.merge",
+            json!({"task":task,"method":"merge","expected_head_sha":oid('a')}),
+        )
+        .await;
+    let pin: String = sqlx::query_scalar(
+        "SELECT request->>'pull_request_head' FROM playbook_host_operations WHERE operation_id=$1",
+    )
+    .bind(Uuid::parse_str(&frozen).unwrap())
+    .fetch_one(&h.pool().await)
+    .await
+    .unwrap();
+    assert_eq!(pin, oid('e'));
+    *fake.pr_head.lock().unwrap() = oid('f');
+    assert_eq!(h.pass().await, 1);
+    let refused = json!({"outcome":"refused","output":{"reason":"head_changed"}});
+    assert!(h.completions().await.contains(&(frozen, refused.clone())));
+
+    *fake.pr_head.lock().unwrap() = oid('e');
+    new_result(&h, task, &oid('a'));
+    merge(&h, task).await;
+    assert_eq!(h.completions().await[2].1, refused);
+    assert_eq!(merges(&fake), 0);
+}
+
+#[tokio::test]
 async fn a_new_delivery_pending_result_holds_after_supervisor_dequeue() {
     let (h, fake) = harness().await;
     let (task, old) = h.stopped(h.scope.project_id, "success");

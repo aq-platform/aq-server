@@ -48,6 +48,7 @@ pub(super) fn machine(
                 })
             })
             .transpose()?,
+        cli_fetch_progress: vec![],
         nodes: group.into_iter().map(|b| b.node).collect(),
     })
 }

@@ -83,6 +83,7 @@ fn reports<S: Host<E>, E: IntoResponse + Send + 'static>(projects: &ProjectConfi
             post(complete::<S, E>).layer(DefaultBodyLimit::disable()),
         )
         .layer(Extension(builders))
+        .merge(crate::qualify::routes::<S, E>())
 }
 type Builders = Arc<[Uuid]>;
 
@@ -183,7 +184,7 @@ async fn admitted<S: Host<E>, E: IntoResponse>(State(host): State<S>, headers: H
     let catalog = Catalog::load(host.as_ref(), &boot)
         .await
         .map_err(|e| refused(internal("read", node, None, e)))?;
-    Ok(Json(json!({"environments": catalog.admitted_for_nodes()})).into_response())
+    Ok(Json(json!({"environments": catalog.admitted_for_node(node)})).into_response())
 }
 
 #[derive(Deserialize)]
@@ -199,10 +200,11 @@ async fn ready<S: Host<E>, E: IntoResponse>(
     let node = node(&host, &headers).await?;
     let report: Ready = parse(&body)?;
     let kept: Value = sqlx::query_scalar(
-        "INSERT INTO environment_ready(node_id,digests,reported_at) \
-         SELECT $1,COALESCE(jsonb_agg(DISTINCT template_digest ORDER BY template_digest),'[]'),now() \
+        "INSERT INTO environment_ready(node_id,digests,reported_at,boot_id) \
+         SELECT $1,COALESCE(jsonb_agg(DISTINCT template_digest ORDER BY template_digest),'[]'),now(), \
+                (SELECT (state#>>'{identity,boot_id}')::uuid FROM execution_nodes WHERE node_id=$1 FOR SHARE) \
          FROM environment_versions WHERE template_digest=ANY($2) \
-         ON CONFLICT(node_id) DO UPDATE SET digests=excluded.digests,reported_at=excluded.reported_at \
+         ON CONFLICT(node_id) DO UPDATE SET digests=excluded.digests,reported_at=excluded.reported_at,boot_id=excluded.boot_id \
          RETURNING digests",
     )
     .bind(node)

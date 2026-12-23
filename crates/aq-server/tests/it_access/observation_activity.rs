@@ -11,7 +11,7 @@ use crate::common;
 use aq_server::profiled_execution::{started, stopped};
 use axum::http::StatusCode;
 use common::{
-    native_started::{context, setup, stop_request},
+    native_started::{activate_observation_transport, context, setup, stop_request},
     profiled::{Fixture, NOW},
 };
 use serde_json::{Value, json};
@@ -67,6 +67,7 @@ impl Case {
 /// registered terminal whose peer has just made contact.
 async fn case() -> Case {
     let (f, start) = setup(true).await;
+    activate_observation_transport(&f).await;
     let auth = context(&f).await;
     started::record(&f.state, &auth, &start).await.unwrap();
     let pool = f.db.pool().await;
@@ -122,6 +123,57 @@ async fn heartbeat(c: &Case, now: u64) {
         .record_heartbeat(c.f.node.node_id, "fixture-worker", 2, (c.f.state.clock)())
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn stall_sweep_observes_a_setting_changed_without_restart() {
+    use aq_server::stall::{runtime::Sweep, settings};
+    use aq_settings::{Actor, Backends, Caller, Service, Set};
+    let c = case().await;
+    let mut sweep = Sweep::default();
+    let now = NOW + 3 * MIN;
+    heartbeat(&c, now).await;
+    c.terminal(now, NOW).await;
+    sweep.tick_current(&c.f.state, now).await.unwrap();
+    assert_eq!(
+        common::native_started::state(&c.f, &c.start).await["status"],
+        "granted"
+    );
+    let service = Service::new(&c.pool).with(Backends::new(
+        settings::PATTERNS,
+        vec![Box::new(settings::Store(c.pool.clone()))],
+    ));
+    let key = "global.stall_limits.harness_silence_secs";
+    let read = service.get(Caller::Owner, key, None).await.unwrap();
+    service
+        .set(
+            Actor {
+                caller: Caller::Owner,
+                id: Uuid::new_v4(),
+                on_behalf_of: None,
+            },
+            &Set {
+                key: key.into(),
+                value: json!(120),
+                expected_revision: read["revision"].as_str().unwrap().into(),
+                operation_id: Uuid::new_v4(),
+                reason: Some("Runtime sweep test".into()),
+            },
+            now as i64,
+        )
+        .await
+        .unwrap();
+    // Same state, sweep, clock and evidence; only the setting changed.
+    for _ in 0..4 {
+        // The bounded sweep wraps its page cursor on every other call.
+        sweep.tick_current(&c.f.state, now).await.unwrap();
+    }
+    let work = aq_human_work::holding_executions(&c.pool, c.project, &[c.task])
+        .await
+        .unwrap();
+    assert_eq!(work[0]["status"], "cancelling");
+    assert_eq!(work[0]["stall"]["reason"], "harness_silence");
+    assert_eq!(work[0]["stall"]["silence_bound_ms"], 120000);
 }
 
 #[tokio::test]
@@ -187,7 +239,7 @@ async fn harness_silence_holds_a_heartbeating_attempt_without_releasing_its_clai
         .unwrap();
     assert_eq!(
         (hold.attempt_id, hold.reason.as_str()),
-        (c.attempt, "stall_quarantined")
+        (Some(c.attempt), "stall_quarantined")
     );
     let reason =
         aq_human_work::recorded_hold(&c.pool, c.project, c.task, Some(&hold), &work_before_stop)
@@ -311,18 +363,110 @@ async fn pending_silence_stop_rechecks_output_before_cancelling() {
 }
 
 #[tokio::test]
+async fn inactive_transport_is_signal_missing_and_blocks_pending_silence_stop() {
+    use aq_observation_admission::CursorGap;
+    use aq_server::{
+        observations::transport,
+        stall::{
+            engine::{self, Ports, Target, Tick},
+            evidence::Explanation,
+            ladder::{self, Intent},
+            policy::ExecutionPolicy,
+            ports::DbPorts,
+            store,
+        },
+    };
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let c = case().await;
+    let target = Target {
+        attempt_id: c.attempt,
+        session_id: c.session,
+        task_id: c.task,
+        project_id: c.project,
+        workspace_id: c.f.selection.lineage.workspace_id,
+        generation: 1,
+    };
+    let policy = ExecutionPolicy::v1();
+    let now = NOW + policy.silence_bound_ms;
+    heartbeat(&c, now).await;
+    let ports = DbPorts {
+        state: c.f.state.clone(),
+    };
+    let ep = store::open(&c.pool, &target, &policy, now).await.unwrap();
+    let evidence = ports.evidence(&target, &policy, now).await.unwrap();
+    assert_eq!(evidence.explanation, Some(Explanation::SessionSilent));
+    let (next, intent) = ladder::step(&ep, &evidence, &policy, now);
+    let intent = intent.unwrap();
+    assert_eq!(intent, Intent::SilenceStop { ordinal: 2 });
+    let action = engine::Action::new(Uuid::new_v4(), &intent);
+    assert!(
+        store::commit(&c.pool, (&next, ep.revision), Some(action), now)
+            .await
+            .unwrap()
+    );
+
+    let status = transport::status(&c.f.state, c.f.node.node_id)
+        .await
+        .unwrap();
+    let owner = status.owner.unwrap();
+    let report = CursorGap {
+        node_id: c.f.node.node_id,
+        owner_id: owner.marker.owner_id,
+        store_id: owner.marker.store_id,
+        admitted_boot_id: status.admitted_node_boot_id,
+        server_owner_revision: owner.revision,
+        worker_owner_revision: owner.revision,
+        server_through: status.accepted_through,
+        worker_acknowledged_through: 1,
+        retained: None,
+    };
+    let response = c
+        .machine
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/worker/observations/transport/cursor-gap")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", c.f.credential))
+                .body(Body::from(serde_json::to_vec(&report).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let evidence = ports.evidence(&target, &policy, now).await.unwrap();
+    assert_eq!(evidence.explanation, Some(Explanation::SignalMissing));
+    assert_eq!(evidence.silence_since_ms, None);
+    let (_, intent) = ladder::step(&ep, &evidence, &policy, now);
+    assert!(matches!(intent, Some(Intent::MonitoringIncident { .. })));
+
+    // The stored intent was created while the signal was active. Its effect
+    // must recheck the transport and clear the old silence observation.
+    engine::tick(&c.pool, &ports, &target, Tick::new(&policy, now))
+        .await
+        .unwrap();
+    let receipt: Value = sqlx::query_scalar("SELECT receipt FROM stall_actions WHERE action_id=$1")
+        .bind(action.id)
+        .fetch_one(&c.pool)
+        .await
+        .unwrap();
+    assert_eq!(receipt["kind"], "silence_cleared");
+    let effects: (i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM profiled_cancellations WHERE attempt_id=$1),(SELECT count(*) FROM stall_quarantines WHERE attempt_id=$1)")
+        .bind(c.attempt).fetch_one(&c.pool).await.unwrap();
+    assert_eq!(effects, (0, 0));
+}
+
+#[tokio::test]
 async fn digest_reports_silence_from_a_live_worker_without_a_transcript_source() {
     use aq_playbook_domain::supervisor_digest::{
         self as digest, Scope, Settings, Signal, WorkerScope,
     };
 
     let c = case().await;
-    // The Started fixture's synthetic spec omits the lifecycle section used by
-    // the digest. Install that projection after recording the real start.
-    let mut tx = common::sealed::replica(&c.pool).await;
-    sqlx::query("UPDATE profiled_launches SET execution_spec=execution_spec || jsonb_build_object('lifecycle',jsonb_build_object('project_id',$2::uuid)) WHERE attempt_id=$1")
-        .bind(c.attempt).bind(c.project).execute(&mut *tx).await.unwrap();
-    tx.commit().await.unwrap();
+    project_launch(&c).await;
     let limits = aq_role_settings::supervisor::SupervisorLimits::default();
     let now = NOW + limits.digest_no_progress_ms;
     let settings = Settings {
@@ -335,6 +479,8 @@ async fn digest_reports_silence_from_a_live_worker_without_a_transcript_source()
             now as i64,
             &settings.limits,
             WorkerScope {
+                #[cfg(feature = "project_environments")]
+                boot: None,
                 projects: &c.f.state.config.projects,
                 offline_after_secs: c.f.state.config.workers.offline_after_secs,
             },
@@ -358,6 +504,96 @@ async fn digest_reports_silence_from_a_live_worker_without_a_transcript_source()
     let active = gather().await.unwrap();
     let findings = digest::compose(Scope::Project(c.project), now as i64, &settings, &active);
     assert!(findings.iter().all(|f| f.signal != Signal::NoProgress));
+}
+
+// The Started fixture's synthetic spec omits the lifecycle section read
+// by the digest. Install that projection after recording the real start.
+async fn project_launch(c: &Case) {
+    let mut tx = common::sealed::replica(&c.pool).await;
+    sqlx::query("UPDATE profiled_launches SET execution_spec=execution_spec || jsonb_build_object('lifecycle',jsonb_build_object('project_id',$2::uuid)) WHERE attempt_id=$1")
+        .bind(c.attempt).bind(c.project).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn parser_refusal_and_quota_exhaustion_keep_live_peers_out_of_quarantine() {
+    use aq_playbook_domain::supervisor_digest::{
+        self as digest, Scope, Settings, Signal, WorkerScope,
+    };
+    use aq_server::stall::{policy::ExecutionPolicy, runtime::Sweep};
+
+    let settings = Settings {
+        limits: Default::default(),
+        longest_merge_queue_wait_ms: 0,
+    };
+    let policy = ExecutionPolicy::v1();
+    let now = NOW
+        + policy
+            .silence_bound_ms
+            .max(settings.limits.digest_no_progress_ms)
+        + 1;
+    for cause in ["observation_quota_exhausted", "observation_refused: parser"] {
+        let c = case().await;
+        project_launch(&c).await;
+        heartbeat(&c, now).await;
+        c.terminal(now, NOW + 1).await;
+        let events = if cause == "observation_quota_exhausted" {
+            aq_role_settings::observation::ObservationLimits::default().max_events_per_node as i64
+        } else {
+            0
+        };
+        sqlx::query("INSERT INTO observation_nodes(node_id,event_count) VALUES($1,$2) ON CONFLICT(node_id) DO UPDATE SET event_count=$2")
+            .bind(c.f.node.node_id).bind(events).execute(&c.pool).await.unwrap();
+        if events == 0 {
+            let source = Uuid::new_v4();
+            sqlx::query("INSERT INTO observation_sources(node_id,source_id,generation,attempt_id,authority,authority_digest) VALUES($1,$2,1,$3,'{}',$4)")
+                .bind(c.f.node.node_id).bind(source).bind(c.attempt).bind("0".repeat(64))
+                .execute(&c.pool).await.unwrap();
+            sqlx::query("INSERT INTO observation_source_refusals(node_id,source_id,generation,reason,message_id,sequence,refused_at_ms) VALUES($1,$2,1,'parser',$3,1,$4)")
+                .bind(c.f.node.node_id).bind(source).bind(Uuid::new_v4()).bind((NOW + 1) as i64)
+                .execute(&c.pool).await.unwrap();
+        }
+        let scope = WorkerScope {
+            #[cfg(feature = "project_environments")]
+            boot: None,
+            projects: &c.f.state.config.projects,
+            offline_after_secs: c.f.state.config.workers.offline_after_secs,
+        };
+        let sources = digest::store::gather(&c.pool, now as i64, &settings.limits, scope)
+            .await
+            .unwrap();
+        assert!(
+            sources
+                .active
+                .iter()
+                .any(|a| a.attempt == c.attempt && a.worker_heartbeating)
+        );
+        let findings = digest::compose(Scope::Project(c.project), now as i64, &settings, &sources);
+        assert!(findings.iter().any(|f| f.cause == cause), "{findings:?}");
+        assert!(
+            findings.iter().all(|f| f.signal != Signal::NoProgress),
+            "{findings:?}"
+        );
+        assert_eq!(
+            Sweep::default()
+                .tick(&c.f.state, &policy, now)
+                .await
+                .unwrap(),
+            1
+        );
+        let quarantined: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM stall_quarantines WHERE attempt_id=$1)",
+        )
+        .bind(c.attempt)
+        .fetch_one(&c.pool)
+        .await
+        .unwrap();
+        assert!(!quarantined, "{cause}");
+        assert_eq!(
+            common::native_started::state(&c.f, &c.start).await["status"],
+            "granted"
+        );
+    }
 }
 
 /// Another attempt copied from `from` with fresh identities, holding `task`,
@@ -763,4 +999,129 @@ async fn other_projects_and_manual_sessions(c: &Case) {
     assert_eq!(attempts.len(), 1, "{body}");
     assert_eq!(attempts[0]["attempt_id"], json!(foreign));
     assert!(!body.to_string().contains(&c.project.to_string()));
+}
+
+#[tokio::test]
+async fn refused_ingress_with_a_live_peer_and_fresh_output_holds_the_stall_ladder() {
+    use aq_server::stall::{
+        engine::{self, Ports, Target, Tick},
+        evidence::Explanation,
+        ladder::Intent,
+        policy::ExecutionPolicy,
+        ports::DbPorts,
+    };
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let mut c = case().await;
+    let policy = ExecutionPolicy::v1();
+    let now = NOW + 2 * policy.silence_bound_ms;
+    heartbeat(&c, now).await;
+    c.token = common::supervisor::supervisor_token(&c.f.state, &c.pool, Some(c.project)).await;
+    c.terminal(now, now).await;
+    let upload_pool = c.f.state.store.terminal_upload_pool_for_testing();
+    let mut held = Vec::new();
+    for _ in 0..upload_pool.options().get_max_connections() {
+        held.push(upload_pool.acquire().await.unwrap());
+    }
+    // Body extraction happens before authentication's bounded pool acquisition.
+    let request = json!({
+        "version":1,"capability":"terminal-relay-v1", "exchange_id":Uuid::new_v4(),"cursor":0,
+        "peer":{"kind":"remote","node_id":c.f.node.node_id,"boot_id":c.f.node.boot_id},
+        "receipts":[],"epoch_receipts":[],"resize_receipts":[],"fence_acks":[],"frames":[],"snapshots":[],
+        "gaps":[{"terminal":{"terminal_id":Uuid::new_v4(),"epoch":1,
+            "session":{"kind":"remote","node_id":c.f.node.node_id,"boot_id":c.f.node.boot_id,
+                "attempt_id":c.attempt,"session_id":c.session,"assignment_generation":1}},
+            "first_missing":1,"last_missing":1}]
+    });
+    let response = c
+        .machine
+        .clone()
+        .oneshot(
+            Request::post("/v1/terminal-relay/upload")
+                .header("authorization", format!("Bearer {}", c.f.credential))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&request).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    drop(held);
+    let activity = c.own().await;
+    assert_eq!(activity["activity"]["peer_live"], true);
+    assert_eq!(activity["activity"]["output_age_ms"], 0);
+    assert_eq!(activity["activity"]["reason"], "telemetry_ingress_refused");
+    assert_eq!(
+        activity["activity"]["telemetry_ingress_refusal"]["reason"],
+        "database_busy"
+    );
+    assert_eq!(
+        activity["activity"]["telemetry_ingress_refusal"]["identity"],
+        "claimed"
+    );
+
+    let target = Target {
+        attempt_id: c.attempt,
+        session_id: c.session,
+        task_id: c.task,
+        project_id: c.project,
+        workspace_id: c.f.selection.lineage.workspace_id,
+        generation: 1,
+    };
+    let ports = DbPorts {
+        state: c.f.state.clone(),
+    };
+    let evidence = ports.evidence(&target, &policy, now).await.unwrap();
+    assert_eq!(
+        evidence.explanation,
+        Some(Explanation::TelemetryIngressRefused)
+    );
+    for time in [
+        now,
+        now + policy.evidence_window_ms,
+        now + 2 * policy.evidence_window_ms,
+    ] {
+        heartbeat(&c, time).await;
+        c.terminal(time, time).await;
+        let intent = engine::tick(&c.pool, &ports, &target, Tick::new(&policy, time))
+            .await
+            .unwrap();
+        assert!(intent.is_none() || matches!(intent, Some(Intent::MonitoringIncident { .. })));
+    }
+    let rung: String = sqlx::query_scalar("SELECT rung FROM stall_episodes WHERE attempt_id=$1")
+        .bind(c.attempt)
+        .fetch_one(&c.pool)
+        .await
+        .unwrap();
+    assert_eq!(rung, "observing");
+
+    // A crash may have left a nudge intent pending before the refusal arrived.
+    // Resuming it must not advance the ladder while ingress is unavailable.
+    let time = now + 2 * policy.evidence_window_ms;
+    let ep = aq_server::stall::store::open(&c.pool, &target, &policy, time)
+        .await
+        .unwrap();
+    let nudge = Intent::Nudge {
+        ordinal: 1,
+        defer: false,
+    };
+    let action = engine::Action::new(Uuid::new_v4(), &nudge);
+    assert!(
+        aq_server::stall::store::commit(&c.pool, (&ep, ep.revision), Some(action), time)
+            .await
+            .unwrap()
+    );
+    assert!(
+        engine::tick(&c.pool, &ports, &target, Tick::new(&policy, time))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        aq_server::stall::store::pending(&c.pool, ep.episode_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
 }

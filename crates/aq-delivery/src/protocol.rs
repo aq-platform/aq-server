@@ -34,6 +34,53 @@ pub struct RetainedSource {
     pub oid: ObjectId,
     pub retention_handle: Uuid,
 }
+/// Git submodules M9: the one trusted submodule pin transition aq-git's
+/// `candidate.create` accepts (`git.gitlink_protection =
+/// "authorized_pin_update_v1"`). All nine fields are part of the operation
+/// payload; `delivery_receipt_id` is the completed `repo.retain_commit`
+/// operation of the child repository that retains `delivered_oid`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinUpdate {
+    pub parent_repository_id: Uuid,
+    pub parent_commit: ObjectId,
+    pub modules_blob_oid: ObjectId,
+    pub path: String,
+    pub old_oid: ObjectId,
+    pub child_repository_id: Uuid,
+    pub child_binding_generation: u64,
+    pub delivered_oid: ObjectId,
+    pub delivery_receipt_id: Uuid,
+}
+impl PinUpdate {
+    /// Well formed: typed nonzero OIDs, distinct repositories, a real
+    /// transition and a relative literal path.
+    pub fn valid(&self) -> bool {
+        let oids = [
+            &self.parent_commit,
+            &self.modules_blob_oid,
+            &self.old_oid,
+            &self.delivered_oid,
+        ];
+        let path = !self.path.is_empty()
+            && self.path.len() <= 4096
+            && !self.path.starts_with('/')
+            && !self.path.contains('\0')
+            && self
+                .path
+                .split('/')
+                .all(|c| !c.is_empty() && c != "." && c != "..");
+        oids.iter()
+            .all(|oid| oid.validate().is_ok() && oid.hex.bytes().any(|b| b != b'0'))
+            && !self.parent_repository_id.is_nil()
+            && !self.child_repository_id.is_nil()
+            && self.parent_repository_id != self.child_repository_id
+            && self.child_binding_generation > 0
+            && self.old_oid != self.delivered_oid
+            && !self.delivery_receipt_id.is_nil()
+            && path
+    }
+}
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CandidateState {
@@ -56,6 +103,9 @@ pub struct CandidateResult {
     pub conflicting_paths: Vec<ConflictPath>,
     pub conflict_paths_truncated: bool,
     pub conflict_path_count: usize,
+    /// The authorized pin transition aq-git echoes for a pin-update candidate.
+    #[serde(default)]
+    pub pin_update: Option<PinUpdate>,
 }
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]

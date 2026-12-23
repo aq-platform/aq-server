@@ -124,7 +124,7 @@ pub(crate) const GROUPS: &[Spec] = &[
     spec(
         Group::SourceRetention,
         "global.source_retention_limits",
-        "Source-retention byte limits",
+        "Source-retention byte limits and GC socket deadline",
         Some("settings.source_retention_limits.show"),
         Some("/api/settings/source-retention-limits"),
     ),
@@ -187,6 +187,9 @@ fn selection_value(defaults: &SelectionDefaults) -> Result<Value> {
     value["launch_retry_backoff"] = json(&defaults.launch_retry_backoff)?;
     value["launch_deadline_ms"] = json!(defaults.launch_deadline_ms);
     value["source_export_orphan_age_ms"] = json!(defaults.source_export_orphan_age_ms);
+    value["launch_failure_streak_limit"] = json!(defaults.launch_failure_streak_limit);
+    value["offer_window_ms"] = json!(defaults.offer_window_ms);
+    value["preparation_window_ms"] = json!(defaults.preparation_window_ms);
     Ok(value)
 }
 

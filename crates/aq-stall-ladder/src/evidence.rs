@@ -18,8 +18,21 @@ pub enum Explanation {
     /// Observations are missing or gapped: raise a monitoring incident, never
     /// recover destructively.
     ObservationsUnavailable,
+    /// Server ingress refused telemetry; its absence cannot justify escalation.
+    TelemetryIngressRefused,
+    /// The node's observation transport is inactive.
+    SignalMissing,
     /// A running attempt on a heartbeating worker has stopped sending evidence.
     SessionSilent,
+}
+
+impl Explanation {
+    pub fn observations_missing(self) -> bool {
+        matches!(
+            self,
+            Self::ObservationsUnavailable | Self::TelemetryIngressRefused | Self::SignalMissing
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -302,6 +302,8 @@ pub struct Transition {
 }
 mod transition;
 pub use transition::{Retained, apply};
+mod cursor_gap;
+pub use cursor_gap::{CursorGap, RetainedRange};
 
 /// A read-only status response is deliberately a different type from Reply.
 /// It can authorize resuming an existing matching store through an owner adapter;

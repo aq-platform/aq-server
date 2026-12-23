@@ -4,6 +4,7 @@ use super::{engine::Target, evidence::HARNESS_SILENCE, policy::ExecutionPolicy, 
 use crate::{
     AppState,
     error::{AppError, db},
+    observations::quota,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -49,6 +50,7 @@ pub(crate) async fn sample(
          FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id)
          JOIN profiled_launches l USING(attempt_id) JOIN profiled_started_receipts s USING(attempt_id)
          JOIN nodes n ON n.id=a.node_id JOIN execution_nodes x ON x.node_id=n.id
+         JOIN observation_active_transports transport ON transport.node_id=n.id
          LEFT JOIN terminal_sessions t ON t.attempt_id=a.attempt_id AND t.node_id=n.id
             AND t.session_id=a.session_id AND t.boot_id::text=l.launch_binding#>>'{session,boot_id}'
          LEFT JOIN LATERAL (SELECT node_id,source_id,generation FROM observation_sources
@@ -75,12 +77,15 @@ pub(crate) async fn sample(
     .await
     .map_err(db)?;
     Ok(row.and_then(|r| {
+        if r.get::<bool, _>("refused") {
+            return None;
+        }
         let ms = |c| u64::try_from(r.get::<Option<i64>, _>(c)?).ok();
         let started_at_ms = ms("started_ms")?;
         let heartbeat_at_ms = ms("heartbeat_ms").filter(|&at| at >= started_at_ms)?;
         let source = if r.get::<bool, _>("terminal") {
             "terminal_output"
-        } else if r.get::<bool, _>("refused") || r.get::<bool, _>("gap") {
+        } else if r.get::<bool, _>("gap") {
             return None;
         } else if r.get::<bool, _>("transcript") {
             "transcript"
@@ -114,8 +119,11 @@ pub(crate) async fn hold(
     else {
         return Ok(false);
     };
-    if ports::input_state(tx, target.attempt_id).await?
-        == super::evidence::InputState::HumanControlled
+    if quota::blocked(tx, state, sample.node_id, policy.grace_ms)
+        .await
+        .map_err(db)?
+        || ports::input_state(tx, target.attempt_id).await?
+            == super::evidence::InputState::HumanControlled
     {
         return Ok(false);
     }

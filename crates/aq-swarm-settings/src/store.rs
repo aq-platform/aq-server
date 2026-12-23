@@ -32,8 +32,8 @@ pub(crate) async fn settings(conn: &mut PgConnection, locked: bool) -> Result<Se
     })
 }
 /// The classes are the level documents of the active role snapshot (spec 0014
-/// §5.2): one cell per provider a level's candidates name. Model names never
-/// define a class.
+/// §5.2): one cell per limit provider a level's candidates name. Model names
+/// never define a class.
 pub async fn levels(conn: &mut PgConnection) -> Result<Vec<LevelCell>> {
     let bytes: Option<Vec<u8>> = sqlx::query_scalar(
         "SELECT s.snapshot FROM role_settings r JOIN role_snapshots s ON s.digest=r.active_digest WHERE r.singleton",
@@ -46,11 +46,20 @@ pub async fn levels(conn: &mut PgConnection) -> Result<Vec<LevelCell>> {
     let snapshot = RoleSnapshot::from_stored_bytes(&bytes).map_err(|_| Error::Internal)?;
     let mut cells = std::collections::BTreeMap::new();
     for level in snapshot.intelligence_profiles() {
-        for candidate in &level.candidates {
+        for (candidate, harness) in level
+            .candidates
+            .iter()
+            .flat_map(|c| c.harnesses.iter().map(move |h| (c, h)))
+        {
+            let provider = aq_selection::antigravity_quota::limit_provider(
+                &candidate.provider,
+                harness,
+                &candidate.model,
+            );
             cells
-                .entry((candidate.provider.clone(), level.id.clone()))
+                .entry((provider.to_owned(), level.id.clone()))
                 .or_insert_with(|| LevelCell {
-                    provider: candidate.provider.clone(),
+                    provider: provider.to_owned(),
                     intelligence_class: level.id.clone(),
                     display_name: if level.name.trim().is_empty() {
                         level.id.clone()
@@ -237,7 +246,7 @@ pub async fn set_limits(
             .sort_by(|a, b| a.provider.cmp(&b.provider));
     }
     if let Some(policy) = request.balancing {
-        if !policy.valid() {
+        if policy.qualification.is_some() || !policy.valid() {
             return Err(invalid("Invalid routing balancing policy"));
         }
         settings.limits.balancing = policy;
