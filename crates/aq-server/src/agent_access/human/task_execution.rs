@@ -1,5 +1,6 @@
 //! Explicit retry over the B4 replacement owner.
 pub(crate) mod recovery_notice;
+mod retained_revision;
 use super::graph_actions::{Claim, OwnerRead, current};
 use super::*;
 use crate::dashboard_api::{
@@ -30,6 +31,26 @@ fn explicit_reason(request: &ActionRequest) -> bool {
         let reason = reason.trim();
         !reason.is_empty() && reason.chars().count() <= holds::REASON_MAX
     })
+}
+
+// Publication can refuse an exhausted integration even when no successor
+// started. Classify that fresh scheduling state only for the explicit retry.
+async fn retry_assessment(
+    state: &AppState,
+    task: Uuid,
+    now: u64,
+    revision: u64,
+) -> Result<replacement::Assessment> {
+    let assessment = replacement::assess_task_for_revision(state, task, now, revision).await?;
+    if matches!(assessment, replacement::Assessment::Fresh) {
+        let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
+        if crate::profiled_execution::local_integration::exhausted(&mut conn, task).await? {
+            return Ok(replacement::Assessment::Blocked(
+                "retained_integration_attempt_exhausted",
+            ));
+        }
+    }
+    Ok(assessment)
 }
 
 async fn authorize(
@@ -63,9 +84,7 @@ async fn authorize(
             .parse()
             .map_err(|_| ApiError::invalid())?;
         let revision = crate::project_bindings::current(state, p.project_id).await?;
-        let assessment =
-            replacement::assess_task_for_revision(state, task, now(state)?, revision.revision)
-                .await?;
+        let assessment = retry_assessment(state, task, now(state)?, revision.revision).await?;
         if assessment.blocked() == Some(replacement::OWNER_QUESTION_PENDING) {
             return Err(ApiError::new(
                 axum::http::StatusCode::UNPROCESSABLE_ENTITY,
@@ -75,13 +94,17 @@ async fn authorize(
             .with_message("Answer the pending owner question before retrying this task."));
         }
         let held = assessment.blocked().filter(|code| holds::is_hold(code));
-        if held == Some("stall_quarantined") && !explicit_reason(request) {
+        if matches!(
+            held,
+            Some("stall_quarantined" | "retained_integration_attempt_exhausted")
+        ) && !explicit_reason(request)
+        {
             return Err(ApiError::new(
                 axum::http::StatusCode::UNPROCESSABLE_ENTITY,
-                "stall_quarantined",
+                held.unwrap(),
                 "",
             )
-            .with_message(&holds::retry_refusal("stall_quarantined")));
+            .with_message(&holds::retry_refusal(held.unwrap())));
         }
         let abandoned = if p.fresh && matches!(assessment, replacement::Assessment::Fresh) {
             let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
@@ -430,6 +453,12 @@ pub(crate) async fn record_retry_release(
     created: bool,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<bool> {
+    // A retained-integration override creates a new bounded release even if
+    // the exhausted predecessor already lost its claim. Keep its operation
+    // unresolved until the Graph revision receipt is recorded too.
+    let retained: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM task_limit_overrides WHERE operation_id=$1 AND hold_code='retained_integration_attempt_exhausted')")
+        .bind(operation).fetch_one(&mut **tx).await.map_err(crate::error::db)?;
+    let created = created || retained;
     let existing = if created {
         None
     } else {
@@ -654,14 +683,32 @@ async fn settle(
     .fetch_optional(&state.store.pool)
     .await
     .map_err(crate::error::db)?;
-    Ok(match receipt {
+    let outcome = match receipt {
         None => None,
         Some((true, Some(predecessor), _)) => Some(released(predecessor, true)),
         Some((_, _, true)) => Some(override_confirmed(task)),
         Some(_) => Some(Outcome::conflict(
             [("task".to_string(), live.to_string())].into(),
         )),
-    })
+    };
+    let Some(outcome) = outcome else {
+        return Ok(None);
+    };
+    if !retained_revision::applies(state, op.operation_id).await? {
+        return Ok(Some(outcome));
+    }
+    let request: Value =
+        sqlx::query_scalar("SELECT request FROM owner_task_retry_intents WHERE operation_id=$1")
+            .bind(op.operation_id)
+            .fetch_one(&state.store.pool)
+            .await
+            .map_err(crate::error::db)?;
+    let request: ActionRequest = serde_json::from_value(request).map_err(|_| AppError::Internal)?;
+    let p: Retry =
+        serde_json::from_value(request.payload.clone()).map_err(|_| AppError::Internal)?;
+    Ok(Some(
+        retained_revision::record(state, &request, &p, outcome).await?,
+    ))
 }
 
 /// `task.dependency.add` with `resume_held`: the subject's limit hold is checked before `edge`
@@ -794,18 +841,26 @@ async fn execute(
         }
         // Conflicts need a worker; rerunnable holds stay with delivery.
         let now = now(state)?;
-        let mut assessment =
-            replacement::assess_task_for_revision(state, task, now, revision).await?;
+        let mut assessment = retry_assessment(state, task, now, revision).await?;
         let exhausted = if explicit_reason(request) {
             holds::current(&state.store.pool, p.project_id, task)
                 .await
                 .map_err(|_| AppError::Internal)?
-                .is_some_and(|h| h.reason == "lineage_retry_budget_exhausted")
+                .is_some_and(|h| {
+                    matches!(
+                        h.reason.as_str(),
+                        "lineage_retry_budget_exhausted" | "retained_integration_attempt_exhausted"
+                    )
+                })
                 || assessment.blocked() == Some("lineage_retry_budget_exhausted")
         } else {
             false
         };
-        let worker_repair = held_conflict_needs_worker(state, task).await? || exhausted;
+        let retained = assessment.blocked() == Some("retained_integration_attempt_exhausted");
+        if retained && !explicit_reason(request) {
+            return Ok(Outcome::refused("retained_integration_attempt_exhausted"));
+        }
+        let worker_repair = held_conflict_needs_worker(state, task).await? || exhausted || retained;
         // A held result whose attempt sits on a node with no fresh slot report: no worker
         // reports or settles it again, so a delivery rerun alone would only hold it again.
         let offline = if !p.fresh && !worker_repair && held_delivery(state, task).await? {
@@ -869,7 +924,7 @@ async fn execute(
                 ),
             )
             .await?;
-            assessment = replacement::assess_task_for_revision(state, task, now, revision).await?;
+            assessment = retry_assessment(state, task, now, revision).await?;
         }
         if fresh {
             return fresh_start(
@@ -896,6 +951,16 @@ async fn execute(
             _ => limit,
         };
         if let Some(code) = limit {
+            if code == "retained_integration_attempt_exhausted" {
+                if !explicit_reason(request) {
+                    return Ok(Outcome::refused(code));
+                }
+                if let Some(code) =
+                    retained_revision::refusal(state, p.project_id, task, &raw).await?
+                {
+                    return Ok(Outcome::refused(code));
+                }
+            }
             let reason = request.reason.as_deref().map(str::trim);
             let reason = reason.filter(|r| !r.is_empty()).unwrap_or(NO_REASON);
             let predecessor = anchor.as_ref().and_then(|a| a.predecessor);
@@ -903,6 +968,8 @@ async fn execute(
             let at = (p.project_id, workspace, task, revision);
             assessment = Box::pin(override_limit(state, user, o, at, code)).await?;
         }
+        let retained_override = limit == Some("retained_integration_attempt_exhausted")
+            || (prior_override && retained_revision::applies(state, p.operation_id).await?);
         // Startup text can exceed its limit before the first attempt or after
         // a delivery return adds comments. Override it whenever retry is allowed.
         let startup = matches!(
@@ -929,6 +996,27 @@ async fn execute(
                         Outcome::refused(code)
                     },
                 );
+            }
+            // Fresh scheduling already proved that no current execution needs
+            // replacement. Record the renewed integration permission itself.
+            replacement::Assessment::Fresh if retained_override => {
+                let Some(predecessor) = predecessor else {
+                    return Ok(Outcome::refused(
+                        "retained_integration_predecessor_unavailable",
+                    ));
+                };
+                let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
+                let created = record_retry_release(
+                    &mut tx,
+                    p.operation_id,
+                    task,
+                    predecessor,
+                    false,
+                    (state.clock)(),
+                )
+                .await?;
+                tx.commit().await.map_err(crate::error::db)?;
+                return Ok(released(predecessor, created));
             }
             replacement::Assessment::Fresh if limit.is_some() || prior_override || startup => {
                 return Ok(override_confirmed(task));
@@ -980,7 +1068,12 @@ async fn execute(
         let outcome = released_by(&mut conn, p.operation_id, r.predecessor, created).await?;
         with_admission_wait(&mut conn, task, (state.clock)(), outcome).await
     };
-    run.await.unwrap_or_else(|error| {
+    let outcome = async {
+        let outcome = run.await?;
+        retained_revision::record(state, request, &p, outcome).await
+    }
+    .await;
+    outcome.unwrap_or_else(|error| {
         if let AppError::Conflict(reason) = &error
             && reason == replacement::OWNER_QUESTION_PENDING
         {
