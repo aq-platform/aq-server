@@ -1214,11 +1214,17 @@ async fn no_change_home_only_refusals_name_missing_report_and_workspace_evidence
     let mut unspecified = no_change_decision(&c, &basis);
     unspecified.as_object_mut().unwrap().remove("no_change");
     c.refuses(unspecified, "no_change must be true").await;
-    sqlx::query("UPDATE delivery_pushed_results SET head=repeat('4',40) WHERE report_id=$1")
-        .bind(c.held.env.report.report_id)
-        .execute(&c.pool)
-        .await
-        .unwrap();
+    let inserted = sqlx::query(
+        "INSERT INTO delivery_pushed_results(report_id,attempt_id,task_ref,head)
+        VALUES($1,$2,$3,repeat('4',40)) ON CONFLICT(report_id) DO UPDATE SET head=EXCLUDED.head",
+    )
+    .bind(c.held.env.report.report_id)
+    .bind(c.held.env.report.binding.attempt_id)
+    .bind(format!("refs/heads/aq/{}", c.task))
+    .execute(&c.pool)
+    .await
+    .unwrap();
+    assert_eq!(inserted.rows_affected(), 1);
     c.refuses(no_change_decision(&c, &basis), "no_change.sources")
         .await;
 }
