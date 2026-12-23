@@ -459,7 +459,8 @@ class ImageBackend:
 
     def image_inputs(self):
         return {"revision": self.run(["git", "rev-parse", "--verify", "HEAD"], label="server-revision").strip(),
-                "cargo_profile": self.env.get("AQ_IMAGE_CARGO_PROFILE", "ci-image")}
+                "cargo_profile": self.env.get("AQ_IMAGE_CARGO_PROFILE", "ci-image"),
+                "cargo_features": self.env.get("AQ_IMAGE_CARGO_FEATURES", "")}
 
     def save_images(self, group, directory):
         """Build one group of this stack's images and save each with its identity."""
@@ -544,6 +545,7 @@ class ImageBackend:
         inputs = self.image_inputs()
         return self.image("server", self.prepared["AQ_SERVER_IMAGE"], lambda: self.compose(
             "build", "--build-arg", f"CARGO_PROFILE={inputs['cargo_profile']}", "--build-arg",
+            f"CARGO_FEATURES={inputs['cargo_features']}", "--build-arg",
             f"AQ_SOURCE_REVISION={inputs['revision']}", "server", label="server-build", timeout=None))
 
     def graph_image(self):
@@ -590,7 +592,8 @@ class ImageBackend:
         self.prepared = self.dev.prepare()
         inputs = self.image_inputs()
         self.ids["stack"] = {"project": self.project, "source_revision": inputs["revision"],
-                             "cargo_profile": inputs["cargo_profile"], "server_image_id": self.server_image()}
+                             "cargo_profile": inputs["cargo_profile"], "cargo_features": inputs["cargo_features"],
+                             "server_image_id": self.server_image()}
         # The caller may name a Graph image instead.
         graph = self.env.get("AQ_DEV_GRAPH_IMAGE")
         if not graph:

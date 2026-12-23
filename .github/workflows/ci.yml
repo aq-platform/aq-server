@@ -921,6 +921,9 @@ jobs:
     if: needs.postgres-only.outputs.scope == 'full' || needs.postgres-only.outputs.images == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # The deployed server's features (server-image.yml), not the plain CI build.
+    env: &lfs-server-features
+      AQ_IMAGE_CARGO_FEATURES: project_environments,supervisor_full_access,provider_records,scoped_playbooks
     strategy:
       matrix:
         group: [worker, server, graph]
@@ -955,6 +958,7 @@ jobs:
     if: needs.postgres-only.outputs.scope == 'full' || needs.postgres-only.outputs.images == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env: *lfs-server-features
     strategy:
       fail-fast: false
       matrix:
@@ -990,6 +994,7 @@ jobs:
     if: needs.postgres-only.outputs.scope == 'full' || needs.postgres-only.outputs.images == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env: *lfs-server-features
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
