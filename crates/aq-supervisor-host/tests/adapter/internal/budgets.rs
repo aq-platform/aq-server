@@ -54,9 +54,10 @@ async fn codex_killed_at_the_candidate_budget_is_deadline_exceeded() {
 /// budgets, without depending on subprocess startup or database wall time.
 #[tokio::test]
 async fn a_native_that_never_answers_is_reported_by_the_runner_before_the_sweep() {
+    // Stay alive until killed, even if the host stalls while time is paused.
     let f = Fixture::with_claude(
-        "touch \"$rec/started\"\nsleep 30",
-        "touch \"$rec/claude-started\"\nsleep 30",
+        "touch \"$rec/started\"\nwhile :; do sleep 30; done",
+        "touch \"$rec/claude-started\"\nwhile :; do sleep 30; done",
     )
     .await;
     let short = Request {
