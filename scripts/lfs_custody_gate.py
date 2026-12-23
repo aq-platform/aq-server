@@ -7,7 +7,6 @@ service and discard the held reply. Control is only for isolated CI fixtures.
 No headers or arbitrary bodies are retained in the event log.
 """
 import argparse
-import collections
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -36,8 +35,9 @@ class Coordinator:
         self.lock = threading.Lock()
         self.rule = None
         self.events = []
-        # Diagnostics only: method, path without query, status. Never headers or bodies.
-        self.requests = collections.deque(maxlen=400)
+        # Method, path without query, status; never headers or bodies. Every request of
+        # the run is kept: the publication scenario counts object transfers from it.
+        self.requests = []
         self.release = threading.Event()
         self.aborted = False
 
