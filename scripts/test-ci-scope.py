@@ -83,6 +83,12 @@ class Selection(unittest.TestCase):
         self.assertEqual(left(sha, run, jobs("success")), set())
         # The queue skipped only the image and lifecycle exercises: main runs those.
         self.assertEqual(left(sha, run, jobs("skipped")), full_only)
+        # GitHub lists a skipped matrix once, under its unexpanded name.
+        unexpanded = [job for job in jobs("skipped") if not job["name"].startswith("LFS ")] + [
+            {"name": f"{title} (${{{{ matrix.{key} }}}})", "conclusion": "skipped"}
+            for title, key in (("LFS checkpoint custody", "boundary"), ("LFS custody images", "group"))]
+        self.assertEqual(left(sha, run, unexpanded), full_only)
+        self.assertIsNone(left(sha, run, unexpanded[:-1]))
         for change in [{"head_sha": "b" * 40}, {"event": "pull_request"}, {"conclusion": "failure"},
                        {"path": ".github/workflows/other.yml"}]:
             self.assertIsNone(left(sha, {**run, **change}, jobs("success")))
@@ -104,6 +110,7 @@ class Selection(unittest.TestCase):
                 "checkpoint-runtime": "native checkpoint test runtime", "checkpoint-handoff": "two-worker recovery"}
         lfs = {f"LFS checkpoint custody ({point})" for point in
                ("none", "pre-acceptance", "git-accepted", "receipt-recorded")}
+        lfs |= {f"LFS custody images ({group})" for group in ("worker", "server", "graph")}
         self.assertEqual(module["FULL_ONLY"], set(jobs.values()) | lfs)
         needs = re.search(r"\n  tests:\n.*?\n    needs: \[([^\]]*)\]", workflow, re.S)[1].split(", ")
         for job, name in jobs.items():
@@ -118,6 +125,12 @@ class Selection(unittest.TestCase):
         self.assertNotIn("continue-on-error", section)
         self.assertIn("--require-all", section)
         self.assertIn("if-no-files-found: error", section)
+        # A failed image build skips the matrix, which the aggregate refuses.
+        self.assertIn("needs: [postgres-only, lfs-custody-images]", section)
+        images = workflow.split("\n  lfs-custody-images:\n", 1)[1].split("\n  lfs-custody:\n", 1)[0]
+        self.assertIn("group: [worker, server, graph]", images)
+        self.assertNotIn("continue-on-error", images)
+        self.assertEqual(re.search(r"^    if: .+$", images, re.M)[0], re.search(r"^    if: .+$", section, re.M)[0])
 
     def test_lfs_matrix_is_selected_for_full_pull_requests(self):
         workflow = (SCRIPT.parents[1] / ".github/workflows/ci.yml").read_text()
