@@ -150,6 +150,40 @@ A barrier-based cancellation test verifies that ledger progress survives an
 interrupted central source read and a new sweep completes it. These exercise real
 server owners and PostgreSQL, not a physical worker.
 
+## PostgreSQL 17 verification after main integration
+
+AQ prepared main `f3cd1baba7b00a627de89593b00475fed2ab12d0` in the managed
+checkout. The overlapping settlement-test conflict was resolved by keeping both
+the terminal-custody regression and main's fresh/stale worker-restart tests.
+The restart tests now expect immediate effects reconciliation while retaining
+the existing source boundary. No conflict markers remain in the listed path.
+The repository renumbering tool moved the new migration to provisional 0349,
+after main's retained-publication migration 0348.
+
+With `CARGO_HOME=/tmp/aq-cargo`, `CARGO_TARGET_DIR=/tmp/aq-target` and nextest on
+`PATH`, the PostgreSQL 17.12 sandbox passed:
+
+```sh
+cargo test -p aq-server --locked --test it_native native_offers::node_slots::stopped_settlement:: -- --nocapture
+# 8 passed, 0 failed, 0 ignored
+cargo nextest run -p aq-server --locked --test it_native --test it_profiled -E 'test(/^native_offers::node_slots::stopped_settlement::/) | test(/^native_offers::readoption::/) | test(/^profiled_results::pushed_ref::stopped_result::/)'
+# 19 passed, 0 failed, 0 ignored; 1171 outside the selected scope
+cargo fmt --all --check
+cargo clippy -p aq-server --lib --test it_native --test it_profiled --locked -- -D warnings
+cargo clippy -p aq-server --lib --test it_native --test it_profiled --all-features --locked -- -D warnings
+# both Clippy configurations pass with warnings denied
+python3 scripts/check-test-targets.py
+python3 scripts/renumber-migrations.py --check
+python3 scripts/migration_catalog.py
+# formatting and discovery pass; no renumbering needed; catalog format 349
+```
+
+The renumbering check used a temporary verifier's Git metadata with AQ's
+prepared commit as HEAD and its supplied main as origin/main. This did not
+publish or update the task branch. AQ owns publication and integration of any
+main revision newer than the supplied snapshot; migration numbering remains
+provisional until delivery. Hosted CI and deployed-revision checks remain pending.
+
 ## Separate limitation noticed during review
 
 The existing 4096-operation / 32 MiB inspection bounds exceed the settlement

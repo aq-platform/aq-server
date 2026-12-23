@@ -512,7 +512,6 @@ async fn an_expired_execution_deadline_settles_a_handed_off_stopped_attempt() {
     );
 }
 
-<<<<<<< HEAD
 /// A terminal custody acknowledgement is independent of the agent channel and
 /// of hot retention. Once the unchanged worker has finished retaining its source,
 /// it can confirm the existing input export while its slot is still finishing.
@@ -585,7 +584,23 @@ async fn terminal_custody_confirmation_does_not_steal_a_finishing_workers_report
     report_slots(&c, now, []).await;
     let progress = stopped_settlement::Sweep::default()
         .tick(state)
-=======
+        .await
+        .unwrap();
+    assert_eq!(
+        (progress.inspected, progress.closed, progress.refused),
+        (1, 1, 0)
+    );
+    let view = show(&c, attempt).await;
+    assert_eq!(view["effects"]["kind"], "quiescent", "{view}");
+    assert_eq!(view["retention"]["kind"], "retained", "{view}");
+    assert_eq!(view["stopped_settlement"]["trigger"], "slot_freed");
+    assert_eq!(
+        view["stopped_settlement"]["evidence"]["terminal_retention_confirmed"],
+        true
+    );
+    assert_eq!(blockers(&view), Vec::<String>::new());
+}
+
 /// The worker process restarted: the node now runs a new boot, and its fresh
 /// slot report of that boot still lists the stopped attempt's slot as
 /// unavailable. The process that ran the attempt is gone, so the slot counts
@@ -604,7 +619,7 @@ async fn a_restarted_worker_frees_the_slot_and_settles_the_stopped_attempt() {
     report_slots(&c, now - 2, [1]).await;
     assert_eq!(
         stopped_settlement::settle(&state, attempt).await.unwrap(),
-        Settlement::NotDue("slot_still_held")
+        Settlement::Partial
     );
 
     // The worker restarts under a new boot and reports slot 1 unavailable.
@@ -612,29 +627,16 @@ async fn a_restarted_worker_frees_the_slot_and_settles_the_stopped_attempt() {
     report_slots_from(&c, new_boot, now, now, [1]).await;
     let progress = stopped_settlement::Sweep::default()
         .tick(&state)
->>>>>>> refs/remotes/central/main
         .await
         .unwrap();
     assert_eq!(
         (progress.inspected, progress.closed, progress.refused),
-<<<<<<< HEAD
-        (1, 1, 0)
-=======
         (1, 1, 0),
         "{progress:?}"
->>>>>>> refs/remotes/central/main
     );
     let view = show(&c, attempt).await;
     assert_eq!(view["effects"]["kind"], "quiescent", "{view}");
     assert_eq!(view["retention"]["kind"], "retained", "{view}");
-<<<<<<< HEAD
-    assert_eq!(view["stopped_settlement"]["trigger"], "slot_freed");
-    assert_eq!(
-        view["stopped_settlement"]["evidence"]["terminal_retention_confirmed"],
-        true
-    );
-    assert_eq!(blockers(&view), Vec::<String>::new());
-=======
     assert_eq!(blockers(&view), Vec::<String>::new(), "{view}");
     let settled = &view["stopped_settlement"];
     assert_eq!(settled["trigger"], "slot_freed", "{view}");
@@ -678,7 +680,7 @@ async fn a_stale_slot_report_from_a_new_boot_does_not_free_the_slot() {
     );
     assert_eq!(
         stopped_settlement::settle(&state, attempt).await.unwrap(),
-        Settlement::NotDue("slot_still_held")
+        Settlement::Partial
     );
     let progress = stopped_settlement::Sweep::default()
         .tick(&state)
@@ -686,8 +688,12 @@ async fn a_stale_slot_report_from_a_new_boot_does_not_free_the_slot() {
         .unwrap();
     assert_eq!(progress.closed, 0, "{progress:?}");
     let view = show(&c, attempt).await;
-    assert!(view["stopped_settlement"].is_null(), "{view}");
-    assert_eq!(view["effects"]["kind"], "unknown", "{view}");
+    assert_eq!(
+        view["stopped_settlement"]["trigger"], "stop_recorded",
+        "{view}"
+    );
+    assert_eq!(view["effects"]["kind"], "quiescent", "{view}");
+    assert_eq!(view["retention"]["kind"], "pending", "{view}");
 
     // A fresh report of the new boot makes the same state settle.
     report_slots_from(&c, new_boot, now, now, [1]).await;
@@ -699,5 +705,4 @@ async fn a_stale_slot_report_from_a_new_boot_does_not_free_the_slot() {
         show(&c, attempt).await["stopped_settlement"]["evidence"]["slot"]["reason"],
         "worker_boot_changed"
     );
->>>>>>> refs/remotes/central/main
 }
