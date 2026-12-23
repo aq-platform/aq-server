@@ -372,3 +372,78 @@ async fn a_launch_refused_for_a_required_service_settles_as_a_closed_launch_and_
     );
     retried(&c, attempt).await;
 }
+
+/// Task 0643291e: an attempt stopped with a native stop receipt and handed
+/// off. Its worker reported the slot held and then went quiet, so no fresh
+/// slot report ever freed it, and its report was not yet overdue. Once the
+/// execution deadline passed, nothing about it could change any more, yet
+/// effects stayed `unknown` and retention `pending` with no settlement row.
+/// The expired deadline now makes it due: one sweep page settles it.
+#[tokio::test]
+async fn an_expired_execution_deadline_settles_a_handed_off_stopped_attempt() {
+    let mut c = setup().await;
+    let start = stopped(&mut c).await;
+    let attempt = start.binding.attempt_id;
+    let pool = c.env.env.pool.clone();
+    sqlx::query(
+        "INSERT INTO attempt_handoffs(attempt_id,node_id,reason,requested_at) VALUES($1,$2,'owner_stop',now())",
+    )
+    .bind(attempt)
+    .bind(c.env.env.node)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (deadline, stopped_at): (i64, i64) = sqlx::query_as(
+        "SELECT (h.state->>'execution_deadline_ms')::bigint,
+                (convert_from(s.receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::bigint
+         FROM profiled_authority_hot h JOIN profiled_stopped_receipts s USING(attempt_id)
+         WHERE attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let (deadline, stopped_at) = (deadline as u64, stopped_at as u64);
+    let overdue_at = stopped_at + stopped_settlement::REPORT_OVERDUE_MS;
+    assert!(deadline < overdue_at, "{deadline} {overdue_at}");
+    // The worker's last report still lists the slot; then it goes quiet.
+    report_slots(&c, stopped_at, [1]).await;
+    let at = |ms: u64| {
+        let mut state = c.env.env.state.clone();
+        state.clock = std::sync::Arc::new(move || {
+            chrono::DateTime::from_timestamp_millis(ms as i64).unwrap()
+        });
+        state
+    };
+    // Before the deadline the slot may still be held: not due, nothing recorded.
+    assert_eq!(
+        stopped_settlement::settle(&at(deadline - 1), attempt)
+            .await
+            .unwrap(),
+        Settlement::NotDue("slot_still_held")
+    );
+    assert!(show(&c, attempt).await["stopped_settlement"].is_null());
+
+    let state = at(deadline);
+    let progress = stopped_settlement::Sweep::default()
+        .tick(&state)
+        .await
+        .unwrap();
+    assert_eq!(
+        (progress.inspected, progress.closed, progress.refused),
+        (1, 1, 0),
+        "{progress:?}"
+    );
+    let view = show(&c, attempt).await;
+    assert_eq!(view["effects"]["kind"], "quiescent", "{view}");
+    assert_eq!(view["retention"]["kind"], "retained", "{view}");
+    assert_eq!(blockers(&view), Vec::<String>::new(), "{view}");
+    let settled = &view["stopped_settlement"];
+    assert_eq!(settled["trigger"], "execution_deadline_expired", "{view}");
+    assert_eq!(settled["effects_disposition"], "reconciled", "{view}");
+    assert_eq!(settled["source_disposition"], "input_export", "{view}");
+    assert_eq!(
+        stopped_settlement::settle(&state, attempt).await.unwrap(),
+        Settlement::Unchanged
+    );
+}

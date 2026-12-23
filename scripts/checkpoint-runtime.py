@@ -34,6 +34,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -242,15 +243,40 @@ class Session:
     def sandbox(self, *args):
         return ["docker", "--host", "unix://" + self.socket, *args]
 
+    def remove_sandbox_containers(self):
+        """Remove agents left for re-adoption by a stopped worker, before removing images.
+
+        The loaded template tags belong to this session. Restrict removal to their
+        containers, including stopped ones; never prune the host or another template.
+        A concurrent --rm or an in-progress Podman removal can make rm fail, so the
+        next inventory, rather than rm's exit code, determines whether to retry.
+        """
+        for attempt in range(4):
+            left = set()
+            for index, image in enumerate(self.sandbox_images):
+                left.update(self.run(self.sandbox("ps", "-aq", "--filter", "ancestor=" + image),
+                                     label=f"cleanup-owned-{attempt}-{index}").split())
+            if not left or attempt == 3:
+                break
+            for container in sorted(left):
+                self.run(self.sandbox("rm", "-f", container),
+                         label=f"cleanup-sandbox-container-{container}-{attempt}", check=False)
+            time.sleep(1)
+
     def cleanup(self):
         report = {}
         for container in self.containers:
             self.run(["docker", "rm", "-f", container], label="cleanup-container", check=False)
         if self.socket:
+            try:
+                self.remove_sandbox_containers()
+                left = self.run(self.sandbox("ps", "-aq"), label="cleanup-sandbox-containers").split()
+                report["sandbox_containers_remaining"] = len(left)
+                report["sandbox_container_ids_remaining"] = left
+            except (InputError, OSError, subprocess.SubprocessError) as error:
+                report["sandbox_cleanup_error"] = str(error)
             for image in self.sandbox_images:
                 self.run(self.sandbox("rmi", "-f", image), label="cleanup-sandbox-image", check=False)
-            left = self.run(self.sandbox("ps", "-aq"), label="cleanup-sandbox-containers", check=False).split()
-            report["sandbox_containers_remaining"] = len(left)
         for image in self.host_images:
             self.run(["docker", "rmi", "-f", image], label="cleanup-host-image", check=False)
         report["removed"] = {"containers": self.containers, "sandbox_images": self.sandbox_images,

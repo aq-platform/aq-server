@@ -20,8 +20,9 @@
 //!
 //! This owner settles such an attempt from server-owned facts once the worker
 //! no longer holds its slot (a fresh slot report without it, or a newer boot),
-//! once its report is [`REPORT_OVERDUE_MS`] overdue, or at once for a launch
-//! refused before its harness started:
+//! once its report is [`REPORT_OVERDUE_MS`] overdue, once its execution
+//! deadline has passed (no fresh slot report or stop time is needed then), or
+//! at once for a launch refused before its harness started:
 //!
 //! - **effects**: always terminal. `reconciled` when every AQ Graph operation of
 //!   the attempt is final at its dispatch owner (mail commits with its mailbox
@@ -73,6 +74,8 @@ pub const REPORT_OVERDUE_MS: u64 = 1_800_000;
 /// A checkpoint import updated this recently may still be retained.
 const IMPORT_GRACE_MS: i64 = 300_000;
 const PAGE: i64 = 8;
+/// The bound of one attempt's settlement within a sweep page.
+const SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 const MAX_OPERATIONS: i64 = super::settlement::effects::MAX_OPERATIONS as i64;
 const MAX_INSPECTION_BYTES: i64 = super::settlement::effects::MAX_INSPECTION_BYTES as i64;
 
@@ -99,6 +102,9 @@ pub enum Settlement {
 enum Trigger {
     SlotFreed,
     ReportOverdue,
+    /// The attempt's execution deadline passed: no grant lets its worker run,
+    /// push or report a result any more, whatever its slot report says.
+    DeadlineExpired,
     LaunchRefused,
 }
 impl Trigger {
@@ -106,9 +112,17 @@ impl Trigger {
         match self {
             Self::SlotFreed => "slot_freed",
             Self::ReportOverdue => "report_overdue",
+            Self::DeadlineExpired => "execution_deadline_expired",
             Self::LaunchRefused => "launch_refused",
         }
     }
+}
+
+/// One settlement pass: done, or due and still missing the aq-git read of the
+/// task branch (taken outside any transaction, then the pass runs again).
+enum Pass {
+    Done(Settlement),
+    ReadBranch,
 }
 
 fn db(error: sqlx::Error) -> AppError {
@@ -174,7 +188,16 @@ impl Sweep {
         for attempt in attempts {
             self.after = Some(attempt);
             progress.inspected += 1;
-            match settle(state, attempt).await {
+            // Each attempt has its own bound, so one slow attempt (a lock wait
+            // or an aq-git read) never keeps the rest of the page from settling.
+            let settled = tokio::time::timeout(SETTLE_TIMEOUT, settle(state, attempt))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(AppError::UpdatesUnavailable(
+                        "stopped attempt settlement timed out".into(),
+                    ))
+                });
+            match settled {
                 Ok(Settlement::Settled) => {
                     tracing::info!(%attempt, "stopped attempt settled: effects terminal, source retained");
                     progress.closed += 1;
@@ -188,7 +211,7 @@ impl Sweep {
                 }
                 Ok(Settlement::Unchanged) => {}
                 Err(error) => {
-                    tracing::debug!(%attempt, ?error, "stopped attempt settlement deferred");
+                    tracing::warn!(%attempt, ?error, "stopped attempt settlement deferred");
                     progress.refused += 1;
                 }
             }
@@ -246,23 +269,40 @@ async fn read_branch(state: &AppState, attempt: Uuid) -> Result<Option<Branch>, 
 
 /// Settles one stopped attempt, with no result or a result that names no
 /// pending effect (see the module comment).
+///
+/// The aq-git read of the task branch is remote I/O, so it is taken only once
+/// the attempt is due (a first pass under the locks says so), never for an
+/// attempt that is not due yet.
 pub async fn settle(state: &AppState, attempt: Uuid) -> Result<Settlement, AppError> {
-    let pre: Option<(Uuid, Value)> = sqlx::query_as(
-        "SELECT a.node_id,h.state FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id)
-         WHERE a.attempt_id=$1 AND a.kind='profiled_v1'",
+    let node: Option<Uuid> = sqlx::query_scalar(
+        "SELECT node_id FROM execution_attempts WHERE attempt_id=$1 AND kind='profiled_v1'",
     )
     .bind(attempt)
     .fetch_optional(&state.store.pool)
     .await
     .map_err(db)?;
-    let Some((node, hot)) = pre else {
+    let Some(node) = node else {
         return Ok(Settlement::NotDue("not_a_profiled_attempt"));
     };
-    let branch = if hot["retention"]["kind"] != "retained" {
-        read_branch(state, attempt).await?
-    } else {
-        None
-    };
+    match settle_pass(state, (attempt, node), None).await? {
+        Pass::Done(settlement) => Ok(settlement),
+        Pass::ReadBranch => {
+            let branch = read_branch(state, attempt).await?;
+            match settle_pass(state, (attempt, node), Some(branch)).await? {
+                Pass::Done(settlement) => Ok(settlement),
+                Pass::ReadBranch => Err(AppError::Internal),
+            }
+        }
+    }
+}
+
+/// One pass under the locks. `branch` is `None` until the task branch was read.
+async fn settle_pass(
+    state: &AppState,
+    (attempt, node): (Uuid, Uuid),
+    branch: Option<Option<Branch>>,
+) -> Result<Pass, AppError> {
+    let done = |settlement: Settlement| -> Result<Pass, AppError> { Ok(Pass::Done(settlement)) };
     let now = now_ms(state)?;
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     for sql in [
@@ -293,20 +333,20 @@ pub async fn settle(state: &AppState, attempt: Uuid) -> Result<Settlement, AppEr
         return Err(AppError::Internal);
     }
     let Some(stopped_at) = stop_proven_locked(&mut tx, attempt, &hot).await? else {
-        return Ok(Settlement::NotDue("stop_not_proven"));
+        return done(Settlement::NotDue("stop_not_proven"));
     };
     if !row.get::<bool, _>("holds_task") {
-        return Ok(Settlement::NotDue("claim_released"));
+        return done(Settlement::NotDue("claim_released"));
     }
     let reported = match result_locked(&mut tx, attempt).await? {
         Ok(reported) => reported,
-        Err(why) => return Ok(Settlement::NotDue(why)),
+        Err(why) => return done(Settlement::NotDue(why)),
     };
     let effects_settled = matches!(hot.effects, Effects::Quiescent { .. });
     let retained = matches!(hot.retention, Retention::Retained { .. });
     if effects_settled && retained {
         tx.commit().await.map_err(db)?;
-        return Ok(Settlement::Unchanged);
+        return done(Settlement::Unchanged);
     }
     // A reported result proves the harness ran: it is never a refused launch.
     let refused = match &reported {
@@ -320,12 +360,22 @@ pub async fn settle(state: &AppState, attempt: Uuid) -> Result<Settlement, AppEr
             (false, slot) if stopped_at.is_some_and(|at| now >= at + REPORT_OVERDUE_MS) => {
                 (Trigger::ReportOverdue, slot)
             }
+            // Without a fresh slot report or a readable stop time the attempt
+            // was never due; its expired execution deadline makes it due.
+            (false, slot) if hot.execution_deadline_ms.is_some_and(|at| now >= at) => {
+                (Trigger::DeadlineExpired, slot)
+            }
             (false, _) => {
                 tx.commit().await.map_err(db)?;
-                return Ok(Settlement::NotDue("slot_still_held"));
+                return done(Settlement::NotDue("slot_still_held"));
             }
         },
     };
+    // The attempt is due. Read its task branch outside the locks first.
+    if !retained && branch.is_none() {
+        tx.rollback().await.map_err(db)?;
+        return Ok(Pass::ReadBranch);
+    }
     let stop = match &hot.stop {
         Stop::Stopped { receipt } => receipt.clone(),
         _ => return Err(AppError::Internal),
@@ -370,7 +420,7 @@ pub async fn settle(state: &AppState, attempt: Uuid) -> Result<Settlement, AppEr
             &mut tx,
             (&binding, attempt),
             (refused.is_some(), reported.as_ref()),
-            branch,
+            branch.flatten(),
             now,
         )
         .await?;
@@ -407,7 +457,7 @@ pub async fn settle(state: &AppState, attempt: Uuid) -> Result<Settlement, AppEr
             source = ?source_disposition, result = reported.is_some(),
             "stopped attempt settled by the server");
     }
-    Ok(match (changed, settled) {
+    done(match (changed, settled) {
         (true, true) => Settlement::Settled,
         (true, false) => Settlement::Partial,
         (false, _) => Settlement::Unchanged,
@@ -980,4 +1030,112 @@ async fn record_locked(
     .await
     .map_err(db)?;
     Ok(())
+}
+
+/// The claiming attempt of a task as `task.retry` reads it when that attempt's node has no
+/// fresh slot report (the node or its worker is offline): no worker will report or settle it,
+/// so only server-owned stop, effects, source and publication facts decide what a retry does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OfflineHolder {
+    pub attempt: Uuid,
+    pub node: Uuid,
+    /// The node's slot report state (never fresh).
+    pub report_state: aq_machine_control::slot_availability::SlotAvailabilityState,
+    /// The attempt's state names a Stopped (or NotStarted) receipt, the stop proof B4's
+    /// replacement owner requires.
+    pub stop_proven: bool,
+    pub effects_quiescent: bool,
+    pub source_retained: bool,
+    /// Delivery's current result is merged, on an open pull request, or has a running
+    /// publication or a merge that did not fail.
+    pub live_publication: bool,
+}
+impl OfflineHolder {
+    /// Stop, effects and source are proven and nothing is published: the retained result and
+    /// source are what a successor reuses, so the claim can be released for replacement.
+    pub fn releasable(&self) -> bool {
+        self.stop_proven && self.effects_quiescent && self.source_retained && !self.live_publication
+    }
+}
+
+/// The profiled attempt holding `task` when its node is offline, else `None`: its slot report
+/// is stale or from another boot, or it never reported slots and its heartbeat is offline.
+pub(crate) async fn offline_holder(
+    state: &AppState,
+    task: Uuid,
+) -> Result<Option<OfflineHolder>, AppError> {
+    use aq_machine_control::slot_availability::{SlotAvailabilityState, latest};
+    let now = now_ms(state)?;
+    let mut tx = state.store.pool.begin().await.map_err(db)?;
+    let row = sqlx::query(
+        "SELECT a.attempt_id,a.node_id,h.state FROM execution_attempts a
+         JOIN profiled_authority_hot h USING(attempt_id)
+         WHERE a.task_id=$1 AND a.holds_task AND a.kind='profiled_v1'
+         ORDER BY a.attempt_id LIMIT 1",
+    )
+    .bind(task)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let (attempt, node): (Uuid, Uuid) = (row.get("attempt_id"), row.get("node_id"));
+    let observation = latest(&mut tx, node, now)
+        .await
+        .map_err(crate::machine_api::mapped)?;
+    // A node that never reported its slots may be an online worker that does not report
+    // them; it is offline only once its heartbeat is too (`admin_api::worker_status`).
+    let offline_after = i64::try_from(state.config.workers.offline_after_secs.saturating_mul(1000))
+        .map_err(internal)?;
+    let heartbeat_offline: bool = sqlx::query_scalar(
+        "SELECT revoked_at IS NOT NULL OR last_seen_at IS NULL
+           OR last_seen_at < to_timestamp(($2::bigint-$3::bigint)/1000.0)
+         FROM nodes WHERE id=$1",
+    )
+    .bind(node)
+    .bind(i64::try_from(now).map_err(internal)?)
+    .bind(offline_after)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db)?
+    .unwrap_or(true);
+    let offline = match observation.state {
+        SlotAvailabilityState::Fresh => false,
+        SlotAvailabilityState::Unreported => heartbeat_offline,
+        SlotAvailabilityState::Stale | SlotAvailabilityState::SupersededBoot => true,
+    };
+    if !offline {
+        return Ok(None);
+    }
+    let hot: HotState = serde_json::from_value(row.get("state")).map_err(internal)?;
+    // The stop receipt B4's replacement owner releases on (it verifies it again under its locks).
+    let stop_proven = matches!(hot.stop, Stop::Stopped { .. } | Stop::NotStarted { .. });
+    let live_publication: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM profiled_result_heads h WHERE h.attempt_id=$2 AND (
+             EXISTS(SELECT 1 FROM playbook_host_operations o WHERE o.subject_id=$1::text
+               AND o.request#>>'{result_ready,result_id}'=h.report_id::text
+               AND (o.status='running' OR (o.command_name='pull_request.merge'
+                 AND o.status NOT IN ('conflict','refused','not_mergeable','failed'))))
+          OR EXISTS(SELECT 1 FROM delivery_merge_evidence m WHERE m.task_id=$1
+               AND m.result_id=h.report_id AND m.attempt_id=$2)
+          OR EXISTS(SELECT 1 FROM delivery_ancestry_receipts d WHERE d.task_id=$1
+               AND d.report_id=h.report_id AND d.attempt_id=$2)))
+         OR EXISTS(SELECT 1 FROM delivery_pull_requests p WHERE p.task_id=$1 AND p.state='open')",
+    )
+    .bind(task)
+    .bind(attempt)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    Ok(Some(OfflineHolder {
+        attempt,
+        node,
+        report_state: observation.state,
+        stop_proven,
+        effects_quiescent: matches!(hot.effects, Effects::Quiescent { .. }),
+        source_retained: matches!(hot.retention, Retention::Retained { .. }),
+        live_publication,
+    }))
 }

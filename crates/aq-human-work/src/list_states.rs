@@ -37,7 +37,8 @@ pub fn is_readiness_filter(filter: &str) -> bool {
 /// `waiting` names the unsatisfied prerequisites first
 /// (`blockers_unsatisfied`), then the hierarchy code, then the first
 /// readiness reason (such as a swarm or harness wait). `held` and `running` name the first readiness reason; a `task_held` hold also carries
-/// its `hold_reason`. A live queue observation takes precedence on held rows.
+/// its `hold_reason`. Fresh queue/checks observations take precedence on held rows,
+/// with queue membership ahead of awaiting checks.
 pub fn reason(readiness: &Value) -> Option<Value> {
     let first_reason = || {
         let r = readiness["reasons"].as_array()?.first()?;
@@ -69,6 +70,9 @@ pub fn reason(readiness: &Value) -> Option<Value> {
         }
         "held" if readiness["merge_queued_until_ms"].is_i64() => Some(json!({
             "code":"merge_queued", "valid_until_ms":readiness["merge_queued_until_ms"]
+        })),
+        "held" if readiness["awaiting_checks_until_ms"].is_i64() => Some(json!({
+            "code":"awaiting_checks", "valid_until_ms":readiness["awaiting_checks_until_ms"]
         })),
         "held" | "running" => first_reason(),
         _ => None,
@@ -176,6 +180,19 @@ mod tests {
             updated_at: at(s),
             state,
         }
+    }
+
+    #[test]
+    fn awaiting_checks_reason_and_queue_precedence() {
+        let mut readiness = json!({"state":"held","reasons":[],"awaiting_checks_until_ms":60000});
+        assert_eq!(
+            reason(&readiness),
+            Some(json!({"code":"awaiting_checks","valid_until_ms":60000}))
+        );
+        readiness["merge_queued_until_ms"] = json!(70000);
+        assert_eq!(reason(&readiness).unwrap()["code"], "merge_queued");
+        readiness["state"] = json!("running");
+        assert_eq!(reason(&readiness), None);
     }
 
     #[test]

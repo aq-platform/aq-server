@@ -14,7 +14,10 @@ namespace and a new UUID incarnation. Reopening with another live connection is
 refused. MemoryStorage is for tests/development, not cross-process fencing.
 
 Requests and response serialization have bounded envelopes (default256KiB,
-hard1MiB). Work/control queues are separate (default32/8, hard128/32). Tick is
+hard1MiB). Work/control/read queues are separate (default32/8/8, hard128/32/32);
+read-only requests (`Inspect`, `Runs`, `Binding`, `InstalledArtifact`, the
+catalog and active artifacts) wait on the read queue, served after control and
+ahead of work, so a full work queue never refuses an inspection. Tick is
 explicit and bounded (default8 transitions, hard64); `Drive` takes its own bounds
 (transitions up to 4096, and a time budget) and hands each command a transition
 created to the host before the next transition. There is no unbounded polling
@@ -99,7 +102,7 @@ unchanged model/compiler0.1.0). The new additive
 through the existing owner thread and delegates to that Engine's actual storage.
 Existing public Request and Error enum variants and serialization are unchanged;
 `CatalogCallError` preserves typed catalog conflicts/unsupported results without
-adding a legacy wire operation. Reads use the bounded work queue and cannot
+adding a legacy wire operation. Reads use the bounded read queue and cannot
 starve stop/cancellation control priority.
 
 A single actual bounded query after Engine acquisition establishes

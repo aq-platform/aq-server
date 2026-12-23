@@ -588,6 +588,29 @@ async fn a_truncated_context_settles_blockers_from_graphs_aggregate() {
     assert!(unknown.get("blocker_counts").is_none());
 }
 
+/// A remote prerequisite is outside the complete local Context and may also
+/// be outside the reader's authority to name. Its counts still gate the task.
+#[tokio::test]
+async fn complete_local_context_keeps_cross_project_prerequisite_counts() {
+    let x = setup().await;
+    let id = Uuid::new_v4();
+    x.put_context(id, alone(&task(id, x.w(), "Remote dependency", "active")));
+    x.put_readiness(
+        id,
+        json!({"ready":false,"total_blockers":1,"satisfied_blockers":0,
+        "unsatisfied_blocker_ids":[],"unsatisfied_blockers_truncated":true}),
+    );
+    let work = x.work(id).await;
+    let readiness = &work["readiness"];
+    assert_eq!(readiness["state"], "waiting", "{work}");
+    assert_eq!(readiness["complete"], true);
+    assert_eq!(readiness["blockers"], json!([]));
+    assert_eq!(
+        readiness["blocker_counts"],
+        json!({"total":"1","satisfied":"0","unsatisfied":"1"})
+    );
+}
+
 /// A truncated Context's graph read reports the relationships it left out.
 #[tokio::test]
 async fn graph_reports_the_true_edge_count_of_a_truncated_context() {

@@ -561,8 +561,11 @@ cause in the effect row, and run inspection shows it as the rejected effect's
 announces the result again after `decision_repeat_ms`. For `stale_authority`
 or `permanent`, a supervisor is told once per command and code for the task.
 Run inspection does not wait for the namespace lock that host commands hold.
-When the owner is busy with a quantum, inspection answers 429
-`playbook_capacity_exhausted` (retryable), not 503.
+Inspection reads wait on the engine owner's own read queue, ahead of queued
+admissions, events and drives, so a full work queue never refuses them
+(task 04507839). When the owner does not answer within 2 s (one long
+operation in progress) or the read queue or read gate is full, inspection
+answers 429 `playbook_capacity_exhausted` (retryable), not 503.
 
 ## 8. Rolling records
 
@@ -663,6 +666,23 @@ without end; one that is back is not touched again. `last_error`
 usually a 500 ms lock wait on the namespace row while the drive works through
 recovery or a backlog. It clears by itself. A different error that stays needs
 a look. This `status` does not change the top-level readiness `status`.
+
+9.4b. **Capacity and rolling deletion.** The status read's `capacity` says
+whether the last quantum was refused or cut short with
+`playbook_capacity_exhausted` (`last_quantum_exhausted`), how often since
+start (`exhausted_quanta`), and when and why the last time
+(`last_exhausted_at_ms`, `last_exhausted_reason`). The reason names the driver
+gate and who held it (`a quantum`, `a schedule write`, `a manual admission`),
+or the quantum stages refused for capacity (for example `delivering events`
+or `reconciling delivery decisions`). `retention` shows the rolling deletion
+of finished bridge rows: `keep_finished`, `delete_batch`, whether a pass runs
+now, and for each table its last pass (`last_at_ms`, `last_duration_ms`,
+`last_deleted`, `last_error`) and totals (`passes`, `failures`, `deleted`,
+`max_duration_ms`). A pass runs after each quantum, outside the driver gate,
+and never holds the namespace row lock, so a slow or failing pass no longer
+refuses delivery work (task 38ec75aa). A table whose `last_error` stays, or
+whose `last_duration_ms` nears the bridge's 2 s statement timeout, needs a
+look.
 
 9.5. **503 `playbooks_unavailable`.** Every `/api/playbooks/…` route answers
 `{"error":"playbooks_unavailable","message":"playbooks unavailable: <reason>"}`

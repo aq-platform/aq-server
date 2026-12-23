@@ -82,6 +82,7 @@ assets, duplicate child identities, unsafe/overlapping paths, changed staged
 pins, archive shapes, empty/unknown/partial selection and teardown on command
 failure. They are fixture results, not evidence that a real peer or Docker ran.
 
+<<<<<<< HEAD
 The protected custody script also explicitly selects these M10 server cases:
 
 - `native_initial_grant::published::actual_git::pin_candidate::delivered_mixed_child_restores_a_and_c_offline_under_independent_custody`
@@ -121,3 +122,33 @@ retention and Graph integration cases remain in place; passing them separately
 does not establish that full joined scenario. Hosted results for the new
 real-peer and container replay cases must be reported separately from local
 fixture results.
+=======
+## Child-first delivery (M10 joined real-peer case)
+
+`native_initial_grant::published::actual_git::pin_candidate::authorized_pin_update_is_published_only_through_the_real_aq_git_candidate`
+runs in the same script against the pinned aq-git. Its child is a mixed child:
+`design/brand logo.bin` is LFS-tracked, A holds revision 1 and the task's
+squash delivery C holds revision 2 (`revision 2` appended). The case:
+
+- keeps the parent unavailable (`delivery_ancestry_wait`, no authorization)
+  while the child's Graph task is open, then offers it once the task completes;
+- removes the child upstream and restarts aq-git before the offer, so C, its
+  bundle and its asset come from central custody only;
+- restores C in a fresh receiver under the child's own read grant and reads
+  the revision 2 asset by digest and size; a revoked share (403) or missing
+  bytes block only that read while the parent source stays readable, and
+  repair recovers the same read;
+- refuses a pushed pin change, builds exactly one A -> C candidate (replays,
+  lost answers, an interrupted creation and a lost publication answer reuse it),
+  keeps both pins when main moves the pin itself, and publishes a parent tree
+  with the gitlink at C and no expanded child files;
+- restarts the server (fresh in-memory state over the same database) and aq-git,
+  replays the result and publication, and checks that the child repository's
+  refs, its delivery intents (zero) and the single pin authorization are
+  unchanged: no child republish.
+
+It prints an `m10-child-first` evidence line. The child's delivery is a
+recorded merge-evidence row and the Graph dependency is the offer gate's task
+state, not a live aq-graph; the packaged two-worker image suite does not yet
+run submodule cases. Report those parts separately from this real-peer result.
+>>>>>>> refs/remotes/central/main

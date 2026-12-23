@@ -195,7 +195,7 @@ async fn status(
     // Where each active authored playbook is on its way back into the engine
     // after this start (task 7817fa9e); `degraded` until delivery is back.
     let reinstall = state.internal_work.authoring().reinstalls().view();
-    let mut status = json!({"namespace":d.service.namespace,"catalog_digest":digest(&registry)?,"registered_commands":registry.commands.keys().collect::<Vec<_>>(),"automatic_driver":d.automatic_state()!="manual","automatic_driver_state":d.automatic_state(),"automatic_driver_reason":d.drive_reason(),"synchronous_calls_interruptible":false,"playbook_reinstall":reinstall});
+    let mut status = json!({"namespace":d.service.namespace,"catalog_digest":digest(&registry)?,"registered_commands":registry.commands.keys().collect::<Vec<_>>(),"automatic_driver":d.automatic_state()!="manual","automatic_driver_state":d.automatic_state(),"automatic_driver_reason":d.drive_reason(),"capacity":d.capacity_status(),"retention":d.retention_status(),"synchronous_calls_interruptible":false,"playbook_reinstall":reinstall});
     match supervisor_project(supervisor) {
         // Held events carry no project: they stay with the owner and the
         // global supervisor (task 95309e37).

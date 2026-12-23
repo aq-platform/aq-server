@@ -1056,8 +1056,11 @@ class ImageBackend:
         if self.session:
             report = self.session.cleanup()
             self.ids["cleanup"] = report
+            if report.get("sandbox_cleanup_error"):
+                errors.append(report["sandbox_cleanup_error"])
             if report.get("sandbox_containers_remaining"):
-                errors.append(f"{report['sandbox_containers_remaining']} sandbox containers remain")
+                errors.append(f"{report['sandbox_containers_remaining']} sandbox containers remain: "
+                              + ", ".join(report["sandbox_container_ids_remaining"]))
         shutil.rmtree(self.work, ignore_errors=True)
         for root in self.runtime_roots:
             shutil.rmtree(root, ignore_errors=True)

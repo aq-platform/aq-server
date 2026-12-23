@@ -160,6 +160,11 @@ pub enum Error {
 pub struct Limits {
     pub work_queue: usize,
     pub control_queue: usize,
+    /// Read-only requests (inspection, runs, bindings, installed artifacts,
+    /// the catalog) wait on their own queue, served ahead of `work_queue`: a
+    /// full work queue of admissions, events and drives never refuses a read
+    /// as `Overloaded` (task 04507839).
+    pub read_queue: usize,
     pub request_bytes: usize,
     pub response_bytes: usize,
     pub transitions: usize,
@@ -176,6 +181,7 @@ impl Default for Limits {
         Self {
             work_queue: 32,
             control_queue: 8,
+            read_queue: 8,
             request_bytes: 262_144,
             response_bytes: 262_144,
             transitions: 8,
@@ -195,6 +201,7 @@ impl Limits {
     fn queues_valid(&self) -> bool {
         (1..=128).contains(&self.work_queue)
             && (1..=32).contains(&self.control_queue)
+            && (1..=32).contains(&self.read_queue)
             && (1024..=1_048_576).contains(&self.request_bytes)
             && (1024..=1_048_576).contains(&self.response_bytes)
             && (1..=64).contains(&self.transitions)
@@ -371,6 +378,17 @@ impl Request {
                 | Self::Stop
         )
     }
+    /// Read-only requests: they change nothing and are served on the read
+    /// queue, so they never take the capacity that admits work.
+    fn read(&self) -> bool {
+        matches!(
+            self,
+            Self::Inspect { .. }
+                | Self::Runs { .. }
+                | Self::Binding { .. }
+                | Self::InstalledArtifact { .. }
+        )
+    }
 }
 
 enum Envelope {
@@ -399,7 +417,16 @@ pub enum CatalogCallError {
 struct Queues {
     work: VecDeque<Envelope>,
     control: VecDeque<Envelope>,
+    /// Read-only requests; see [`Limits::read_queue`].
+    read: VecDeque<Envelope>,
     closing: bool,
+}
+impl Queues {
+    fn clear(&mut self) {
+        self.work.clear();
+        self.control.clear();
+        self.read.clear();
+    }
 }
 struct Shared {
     queues: Mutex<Queues>,
@@ -463,8 +490,7 @@ impl Drop for ThreadExit {
     fn drop(&mut self) {
         let mut q = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
         q.closing = true;
-        q.work.clear();
-        q.control.clear();
+        q.clear();
         self.0.wake.notify_all();
     }
 }
@@ -675,6 +701,8 @@ impl Owner {
             }
             let (queue, bound) = if request.control() {
                 (&mut q.control, self.shared.limits.control_queue)
+            } else if request.read() {
+                (&mut q.read, self.shared.limits.read_queue)
             } else {
                 (&mut q.work, self.shared.limits.work_queue)
             };
@@ -704,10 +732,10 @@ impl Owner {
             if q.closing {
                 return Err(Error::Stopped);
             }
-            if q.work.len() >= self.shared.limits.work_queue {
+            if q.read.len() >= self.shared.limits.read_queue {
                 return Err(Error::Overloaded);
             }
-            q.work.push_back(Envelope::ActiveArtifacts {
+            q.read.push_back(Envelope::ActiveArtifacts {
                 bindings: bindings.to_vec(),
                 reply,
             });
@@ -749,10 +777,10 @@ impl Owner {
             if queues.closing {
                 return Err(Error::Stopped.into());
             }
-            if queues.work.len() >= self.shared.limits.work_queue {
+            if queues.read.len() >= self.shared.limits.read_queue {
                 return Err(Error::Overloaded.into());
             }
-            queues.work.push_back(Envelope::Catalog { query, reply });
+            queues.read.push_back(Envelope::Catalog { query, reply });
             self.shared.wake.notify_one();
         }
         tokio::time::timeout(deadline, receiver)
