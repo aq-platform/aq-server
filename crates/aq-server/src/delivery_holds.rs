@@ -100,7 +100,78 @@ async fn show(
     Path(key): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Value>, AppError> {
     authorize(&state, key).await?;
-    Ok(Json(json!({"holds": inspect(&state, key.0, key.1).await?})))
+    Ok(Json(json!({
+        "holds": inspect(&state, key.0, key.1).await?,
+        "integration_recovery": integration_recovery(&state, key.1).await?,
+    })))
+}
+
+/// The admitted integration attempt has not started yet; it waits on admission.
+pub(crate) const INTEGRATION_ADMISSION_WAIT: &str = "integration_admission_wait";
+/// The admitted integration attempt has not started yet; the next worker poll offers it.
+pub(crate) const INTEGRATION_ADMISSION_PENDING: &str = "integration_admission_pending";
+
+/// The integration attempt that `task.retry` admitted for a result delivery held on a
+/// source conflict ([`aq_delivery::git_grant::source_conflict`]) while it has not started:
+/// the task's latest attempt is that released predecessor and none holds the task. With an
+/// admission wait recorded by the scheduler (for example `swarm_concurrency_limit_reached`)
+/// it names that wait as `reason`. The scheduler offers the attempt by itself once the wait
+/// ends; no further retry is needed. `None` otherwise.
+pub(crate) async fn integration_recovery(
+    state: &AppState,
+    task: Uuid,
+) -> Result<Option<Value>, AppError> {
+    let mut conn = state.store.pool.acquire().await.map_err(db)?;
+    let latest = aq_machine_control::holds::latest_attempt(&mut conn, task)
+        .await
+        .map_err(|_| AppError::Internal)?;
+    let Some(predecessor) = latest else {
+        return Ok(None);
+    };
+    let held: Option<(Uuid, Option<String>)> = sqlx::query_as(
+        "SELECT h.report_id,d.reason FROM profiled_replacement_releases r
+         JOIN execution_attempts a ON a.attempt_id=r.attempt_id AND a.task_id=r.task_id AND NOT a.holds_task
+         JOIN profiled_result_heads h ON h.attempt_id=r.attempt_id
+         JOIN delivery_decisions d ON d.result_id=h.report_id AND d.task_id=r.task_id AND d.decision='held'
+         WHERE r.attempt_id=$1 AND r.task_id=$2",
+    )
+    .bind(predecessor)
+    .bind(task)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db)?;
+    let Some((result, hold)) = held else {
+        return Ok(None);
+    };
+    if !aq_delivery::git_grant::source_conflict(&mut *conn, task, result)
+        .await
+        .map_err(db)?
+    {
+        return Ok(None);
+    }
+    let now = (state.clock)().timestamp_millis();
+    let wait = aq_swarm_settings::admission::task_wait(&mut conn, task, now)
+        .await
+        .map_err(db)?;
+    let admitted = format!(
+        "task.retry admitted one integration attempt for held result {result} from the retained task branch head of attempt {predecessor}. It has not started."
+    );
+    Ok(Some(match wait {
+        Some(wait) => {
+            let reason = wait.view();
+            let detail = reason["message"].as_str().unwrap_or_default();
+            json!({"code": INTEGRATION_ADMISSION_WAIT, "predecessor_attempt_id": predecessor,
+                "result_id": result, "hold_reason": hold, "reason": reason,
+                "blocker_owner": "aq_scheduler", "wake_condition": "admission_capacity",
+                "message": format!("{admitted} {detail} No further task.retry is needed.")})
+        }
+        None => {
+            json!({"code": INTEGRATION_ADMISSION_PENDING, "predecessor_attempt_id": predecessor,
+            "result_id": result, "hold_reason": hold, "reason": null,
+            "blocker_owner": "aq_scheduler", "wake_condition": "worker_poll",
+            "message": format!("{admitted} AQ offers it on the next worker poll.")})
+        }
+    }))
 }
 
 fn actor(owner: Uuid) -> Value {
