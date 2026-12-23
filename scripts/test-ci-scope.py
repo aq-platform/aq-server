@@ -84,7 +84,7 @@ class Selection(unittest.TestCase):
         # The queue skipped only the image and lifecycle exercises: main runs those.
         self.assertEqual(left(sha, run, jobs("skipped")), full_only)
         # GitHub lists a skipped matrix once, under its unexpanded name.
-        unexpanded = [job for job in jobs("skipped") if not job["name"].startswith("LFS ")] + [
+        unexpanded = [job for job in jobs("skipped") if not job["name"].startswith(("LFS checkpoint", "LFS custody"))] + [
             {"name": f"{title} (${{{{ matrix.{key} }}}})", "conclusion": "skipped"}
             for title, key in (("LFS checkpoint custody", "boundary"), ("LFS custody images", "group"))]
         self.assertEqual(left(sha, run, unexpanded), full_only)
@@ -110,7 +110,8 @@ class Selection(unittest.TestCase):
                 "checkpoint-runtime": "native checkpoint test runtime", "checkpoint-handoff": "two-worker recovery"}
         lfs = {f"LFS checkpoint custody ({point})" for point in
                ("none", "pre-acceptance", "git-accepted", "receipt-recorded")}
-        lfs |= {f"LFS custody images ({group})" for group in ("worker", "server", "graph")}
+        lfs |= {f"LFS custody images ({group})" for group in ("worker", "server", "graph")} | {
+            "LFS protected publication"}
         self.assertEqual(module["FULL_ONLY"], set(jobs.values()) | lfs)
         needs = re.search(r"\n  tests:\n.*?\n    needs: \[([^\]]*)\]", workflow, re.S)[1].split(", ")
         for job, name in jobs.items():
@@ -120,7 +121,7 @@ class Selection(unittest.TestCase):
                 self.assertIn(job, needs)
                 self.assertIn(f'"{job}"', re.search(r'expected\.update\((\["smoke".*?\])\)', workflow, re.S)[1])
         self.assertIn("lfs-custody", needs)
-        section = workflow.split("\n  lfs-custody:\n", 1)[1].split("\n  recovery-smoke:", 1)[0]
+        section = workflow.split("\n  lfs-custody:\n", 1)[1].split("\n  lfs-publication:\n", 1)[0]
         self.assertIn("boundary: [none, pre-acceptance, git-accepted, receipt-recorded]", section)
         self.assertNotIn("continue-on-error", section)
         self.assertIn("--require-all", section)
@@ -130,11 +131,17 @@ class Selection(unittest.TestCase):
         images = workflow.split("\n  lfs-custody-images:\n", 1)[1].split("\n  lfs-custody:\n", 1)[0]
         self.assertIn("group: [worker, server, graph]", images)
         self.assertNotIn("continue-on-error", images)
-        self.assertEqual(re.search(r"^    if: .+$", images, re.M)[0], re.search(r"^    if: .+$", section, re.M)[0])
+        publication = workflow.split("\n  lfs-publication:\n", 1)[1].split("\n  recovery-smoke:\n", 1)[0]
+        self.assertIn("lfs-publication", needs)
+        for part in ("needs: [postgres-only, lfs-custody-images]", "--require-all", "if-no-files-found: error"):
+            self.assertIn(part, publication)
+        self.assertNotIn("continue-on-error", publication)
+        condition = re.search(r"^    if: .+$", section, re.M)[0]
+        self.assertEqual({re.search(r"^    if: .+$", job, re.M)[0] for job in (images, publication)}, {condition})
 
     def test_lfs_matrix_is_selected_for_full_pull_requests(self):
         workflow = (SCRIPT.parents[1] / ".github/workflows/ci.yml").read_text()
-        section = workflow.split("\n  lfs-custody:\n", 1)[1].split("\n  recovery-smoke:", 1)[0]
+        section = workflow.split("\n  lfs-custody:\n", 1)[1].split("\n  lfs-publication:\n", 1)[0]
         condition = re.search(r"^    if: (.+)$", section, re.M)[1]
         for event in ("pull_request", "merge_group", "push", "workflow_dispatch"):
             for scope in ("full", "rust", "domains", "docs"):
@@ -184,7 +191,7 @@ class Selection(unittest.TestCase):
                 if scope != "docs":
                     selected.update({"git-qualification", "git-rollout", "worker-image"})
                 if scope == "full" or images == "true":
-                    selected.add("lfs-custody")
+                    selected.update({"lfs-custody", "lfs-publication"})
                 states = {name: {"result": "success" if name in selected else "skipped", "outputs": {}}
                           for name in needs}
                 states["postgres-only"]["outputs"] = {"scope": scope, "images": images}
