@@ -1700,6 +1700,57 @@ fn credential_reload_command_reaches_owner_and_global_supervisor_with_its_operat
 }
 
 #[test]
+fn worker_capability_refresh_reaches_the_owner_and_the_global_supervisor_only() {
+    let registry = Registry::new(&actions()).unwrap();
+    let refresh = registry.get("worker.capabilities.refresh").unwrap();
+    let show = registry.get("worker.capabilities.refresh.show").unwrap();
+    assert_eq!((refresh.kind, show.kind), (Kind::Mutation, Kind::Read));
+    for command in [refresh, show] {
+        assert_eq!(command.grant, Some("worker.control"));
+        assert!(command.owner_only() && command.agent.is_none());
+        assert!(available(command, Some(Principal::Owner), None).is_ok());
+        assert_eq!(
+            available(command, Some(Principal::Supervisor), None).is_ok(),
+            cfg!(feature = "supervisor_full_access")
+        );
+        assert!(available(command, Some(Principal::Agent), None).is_err());
+    }
+    assert_eq!(refresh.cli(), ["worker", "capabilities", "refresh"]);
+    let route = refresh.owner.unwrap();
+    assert_eq!(
+        (route.method, route.path),
+        ("POST", "/api/worker-nodes/capabilities/refresh")
+    );
+    if let Some(route) = refresh.supervisor {
+        assert_eq!(
+            route.path,
+            "/v1/supervisor/owner/api/worker-nodes/capabilities/refresh"
+        );
+    }
+    let params = json!({"operation_id": Uuid::new_v4(), "node_id": Uuid::new_v4(),
+        "reason": "stale environment list"});
+    let forwarded = refresh
+        .forward(&route, &request(params.clone()), None)
+        .unwrap();
+    assert_eq!(forwarded.body, Some(params));
+    let operation = Uuid::new_v4();
+    let read = show
+        .forward(
+            show.owner.as_ref().unwrap(),
+            &request(json!({"operation_id": operation})),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        (read.method, read.uri),
+        (
+            "GET",
+            format!("/api/worker-nodes/capabilities/refreshes/{operation}")
+        )
+    );
+}
+
+#[test]
 fn project_delete_reaches_the_owner_and_the_global_supervisor_bridge_only() {
     let registry = Registry::new(&actions()).unwrap();
     let command = registry.get("project.delete").unwrap();

@@ -92,6 +92,14 @@ async fn project_body(
         )
         .into_response()
     };
+    // worker.capabilities.refresh acts on a node every project shares.
+    if uri.path().starts_with("/api/worker-nodes/") {
+        return Err(crate::read::Refused(
+            StatusCode::FORBIDDEN,
+            "Only the owner or the global supervisor can refresh a worker node's capabilities",
+        )
+        .into_response());
+    }
     if crate::admin::library(uri.path()) {
         // The library reads its scope from the database, never a supplied project id.
         return Ok(body);
@@ -443,6 +451,42 @@ mod tests {
                     axum::http::StatusCode::FORBIDDEN
                 );
             }
+        }
+    }
+
+    /// `worker.capabilities.refresh` and its receipt read are for the owner and
+    /// the global supervisor: a project supervisor gets a refusal naming them.
+    #[tokio::test]
+    async fn worker_capability_refresh_refuses_a_project_supervisor_with_its_reason() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql://localhost/unused")
+            .unwrap();
+        for (method, path) in [
+            (Method::POST, "/api/worker-nodes/capabilities/refresh".to_owned()),
+            (
+                Method::GET,
+                format!("/api/worker-nodes/capabilities/refreshes/{Q}"),
+            ),
+        ] {
+            assert!(!names_only(P, &method, &path, None));
+            let mut uri = path.parse().unwrap();
+            let refused = super::project_body(
+                &pool,
+                P,
+                (&method, &mut uri),
+                axum::body::Body::empty(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(refused.status(), axum::http::StatusCode::FORBIDDEN);
+            let body = axum::body::to_bytes(refused.into_body(), 4096)
+                .await
+                .unwrap();
+            let text = String::from_utf8(body.to_vec()).unwrap();
+            assert!(
+                text.contains("Only the owner or the global supervisor can refresh"),
+                "{text}"
+            );
         }
     }
 
