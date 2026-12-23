@@ -921,9 +921,10 @@ jobs:
     if: needs.postgres-only.outputs.scope == 'full' || needs.postgres-only.outputs.images == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # The deployed server's features (server-image.yml), not the plain CI build.
+    # The deployed server's features (server-image.yml), less provider_records:
+    # it imports the provider config at first start, before this stack has one.
     env: &lfs-server-features
-      AQ_IMAGE_CARGO_FEATURES: project_environments,supervisor_full_access,provider_records,scoped_playbooks
+      AQ_IMAGE_CARGO_FEATURES: project_environments,supervisor_full_access,scoped_playbooks
     strategy:
       matrix:
         group: [worker, server, graph]

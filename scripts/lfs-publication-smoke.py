@@ -63,6 +63,14 @@ FOLLOW_MAIN = custody.PROFILED_LFS.replace("print(", "make=profiled.profiled_con
                "'reference':profiled.TARGET}), c)[1]; profiled.profiled_config=lambda *a: follow(make(*a)); print(")
 
 
+def delivery_catalogue(settlement):
+    """The host catalogue and scope of a live server, so the shipped playbooks install and run."""
+    old, inspection = 'profile = "human_review_v2"\n', "[[playbooks.deployments]]"
+    if settlement.count(old) != 1 or settlement.count(inspection) != 1:
+        raise hs.ScenarioError("the development playbook configuration changed shape")
+    return settlement.split(inspection)[0].replace(old, 'profile = "host_v10"\ninstallation_routing = true\n')
+
+
 def openssl(*args):
     subprocess.run(["openssl", *map(str, args)], check=True, capture_output=True)
 
@@ -158,6 +166,8 @@ class ImageBackend(custody.ImageBackend):
             mutation=str(uuid.uuid4()))
         os.environ.update(DEV_SCRATCH_REPO_URL=URL, DEV_SCRATCH_BASE_BRANCH="main", DEV_SCRATCH_CREDENTIAL_REF="none")
         self.seeded = self.dev.seed()
+        settlement = self.dev.settlement_config
+        self.dev.settlement_config = lambda *args: delivery_catalogue(settlement(*args))
         self.dev.enable_settlement()
         # It recreated central Git from the plain stack files, without the forge's authority.
         self.compose("up", "-d", "--no-build", "--wait", "--wait-timeout", "120", "aq-git", label="forge-trust")

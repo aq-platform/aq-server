@@ -136,10 +136,10 @@ class Selection(unittest.TestCase):
         for part in ("needs: [postgres-only, lfs-custody-images]", "--require-all", "if-no-files-found: error"):
             self.assertIn(part, publication)
         self.assertNotIn("continue-on-error", publication)
-        # The LFS scenarios run the server as it is deployed.
+        # The LFS scenarios run the deployed features, but take provider config from their TOML.
         deployed = (SCRIPT.parents[1] / ".github/workflows/server-image.yml").read_text()
         self.assertEqual(re.search(r"AQ_IMAGE_CARGO_FEATURES: (.+)", images)[1],
-                         re.search(r"^  CARGO_FEATURES: (.+)$", deployed, re.M)[1])
+                         re.search(r"^  CARGO_FEATURES: (.+)$", deployed, re.M)[1].replace("provider_records,", ""))
         for job in (section, publication):
             self.assertIn("    env: *lfs-server-features\n", job)
         condition = re.search(r"^    if: .+$", section, re.M)[0]
