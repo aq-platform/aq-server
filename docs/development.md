@@ -194,6 +194,14 @@ does not read a sibling checkout. `AQ_WORKER_BIN=/absolute/path/to/aq-worker`
 explicitly selects a development executable; the command prints that override.
 Official artifact checks reject local executable/source overrides.
 
+Run `python3 scripts/test-worker-merge-checkpoint.py --checks` after refreshing
+the worker pin. It verifies and extracts that archive into `/tmp`, adds only
+aq-server's regression tests, and runs the channel and node suites with the
+locked dependencies. The tests cover clean merges with migrations and both
+parents, failure diagnostics, task-ref reconciliation and idempotent retries.
+`--checks` also checks worker formatting and strict Clippy. Cargo output and
+downloads stay under `/tmp`; the checkpoint runtime CI job runs the suites too.
+
 ## Re-pin the aq sandbox template or session-host helper
 
 On the `aq` stack the sandbox template image digest and the session-host
