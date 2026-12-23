@@ -130,6 +130,16 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             OWNER_WORKSPACE_DECISION,
         ),
     ),
+    owner_write(
+        "workspace.binding.reapprove",
+        "project.admin",
+        "Reapprove a stale retained binding using an answered owner decision; answer JSON must name action workspace.binding.reapprove and the exact home_project_id, task_id, workspace_id, target_project_id and access",
+        post_route(
+            "/api/workspace-bindings/reapprove",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["decision_id","decision_revision","home_project_id","task_id","workspace_id","target_project_id","access"],"properties":{"decision_id":{"type":"string","format":"uuid"},"decision_revision":{"type":"integer","minimum":1},"home_project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid"},"workspace_id":{"type":"string","format":"uuid"},"target_project_id":{"type":"string","format":"uuid"},"access":{"enum":["read","write"]}}}"#,
+        ),
+    ),
     task_create(),
     graph_create(),
     read("task.list", op::TASK_READ, P, "Tasks in a project").with_owner(Some(Route::get(
