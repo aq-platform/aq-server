@@ -179,6 +179,22 @@ fn expected_catalog(supported: u32) -> Result<serde_json::Value> {
             }}),
         ]);
     }
+    const MANAGED_CHECKPOINT_FORMAT: u32 = 351;
+    if supported >= MANAGED_CHECKPOINT_FORMAT {
+        expected.as_array_mut().ok_or_else(corrupt)?.extend([
+            serde_json::json!({"kind":"column","name":"source_transfers.checkpoint_sequence","body":{
+                "type":"bigint","notnull":false,"generated":"","identity":"","default":null
+            }}),
+            serde_json::json!({"kind":"constraint","name":"source_transfers.source_transfers_checkpoint_sequence_check","body":{
+                "kind":"c","validated":true,"deferrable":false,"deferred":false,
+                "definition":"CHECK ((checkpoint_sequence > 0))"
+            }}),
+            serde_json::json!({"kind":"index","name":"source_transfers_checkpoint_sequence","body":{
+                "definition":"CREATE UNIQUE INDEX source_transfers_checkpoint_sequence ON public.source_transfers USING btree (attempt_id, checkpoint_sequence) WHERE (checkpoint_sequence IS NOT NULL)",
+                "valid":true,"ready":true,"live":true,"primary":false,"unique":true,"immediate":true,"nulls_not_distinct":false
+            }}),
+        ]);
+    }
     Ok(expected)
 }
 

@@ -44,6 +44,12 @@ pub(crate) async fn prepare(state: &AppState, c: Custody<'_>) -> Result<(), AppE
     if !available(state).await {
         return Ok(());
     }
+    prepare_checkpoint(state, c).await
+}
+
+/// A managed checkpoint must confirm its repository's LFS profile before
+/// custody advances, including when the capability service is unavailable.
+pub(crate) async fn prepare_checkpoint(state: &AppState, c: Custody<'_>) -> Result<(), AppError> {
     let show = request(Some(c.repo), "repo.show", json!({}));
     let info = outcome(state, show, Duration::from_secs(6))
         .await?
@@ -52,8 +58,10 @@ pub(crate) async fn prepare(state: &AppState, c: Custody<'_>) -> Result<(), AppE
     {
         return Err(refusal(&c, "binding_generation_mismatch", None));
     }
-    if info["feature_profile"] == "no_attributes_v1" {
-        return Ok(());
+    match info["feature_profile"].as_str() {
+        Some("no_attributes_v1") => return Ok(()),
+        Some("lfs_v1") => {}
+        _ => return Err(refusal(&c, "feature_profile_unverified", None)),
     }
     let (inventory, objects) = super::inventory(state, c.repo, c.head).await?;
     if objects.is_empty() {
