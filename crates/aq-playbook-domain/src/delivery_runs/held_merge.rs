@@ -164,7 +164,7 @@ impl DeliveryRuns<'_> {
              SET request=request || jsonb_build_object('next_held_merge_probe_ms',$3::bigint)
              WHERE operation_id=$1 AND status='running' AND command_name='pull_request.merge'
              AND request=$2 AND subject_id=$4::uuid::text
-             AND EXISTS (SELECT 1 FROM delivery_admission_holds h
+             AND EXISTS (SELECT 1 FROM delivery_admission_active_holds h
                          WHERE h.task_id=$4 AND h.project_id=$5 AND h.mode='queue')
              AND NOT EXISTS (SELECT 1 FROM delivery_decisions WHERE result_id=$6)
              AND NOT EXISTS (SELECT 1 FROM delivery_approved_merge_dispatches WHERE result_id=$6)
