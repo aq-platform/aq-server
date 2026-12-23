@@ -41,9 +41,13 @@ fn renders_every_section_with_the_policy_label_and_commands() {
         "### Unread task mail",
         "`aq question show <decision_id>`",
         "whoami, comment.list, task.comment.add",
+        // The sandbox may lack the CLI: name the channel route it uses.
+        "--unix-socket \"${AQ_CHANNEL#unix:}\"",
+        "http://aq/api/v1/commands/<name>",
     ] {
         assert!(text.contains(part), "{part}\n{text}");
     }
+    assert!(!text.contains("The `aq` command is available"), "{text}");
     assert!(!text.contains("left out"));
 }
 

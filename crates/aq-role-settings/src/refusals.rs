@@ -123,6 +123,15 @@ pub enum OfferRefusal {
         reason: String,
         action: String,
     },
+    /// The task is bound to pull request `pull_request` (`git-pr:<number>`),
+    /// and AQ cannot pin that pull request's head from central aq-git for the
+    /// attempt's Git history, so no attempt starts without it. `reason` is
+    /// the server reason code and `action` the next action.
+    PullRequestHeadUnavailable {
+        pull_request: u64,
+        reason: String,
+        action: String,
+    },
     /// Node `node_id` has not passed the project's `sandbox_check` for
     /// `harness` at its current boot and worker build: its qualification job
     /// is queued or running (`output_tail` absent), or the commands failed
@@ -400,6 +409,7 @@ impl OfferRefusal {
             Self::SubmoduleSource { .. } => "submodule_source",
             Self::HandoffCandidateNotReady { .. } => "handoff_candidate_not_ready",
             Self::VerificationResultUnavailable { .. } => "verification_result_unavailable",
+            Self::PullRequestHeadUnavailable { .. } => "pull_request_head_unavailable",
         }
     }
     /// Which of the two limits is the one exceeded.
@@ -509,6 +519,13 @@ impl OfferRefusal {
                 action,
             } => format!(
                 "AQ holds this task: its verification input, retained result {result_id}, cannot be pinned from central AQ Git ({reason}). AQ does not publish the result to provide it. Next: {action}"
+            ),
+            Self::PullRequestHeadUnavailable {
+                pull_request,
+                reason,
+                action,
+            } => format!(
+                "AQ holds this task: it is bound to pull request #{pull_request}, whose head cannot be pinned from central AQ Git ({reason}), so no attempt starts without it. Next: {action}"
             ),
             Self::NodeNotQualified {
                 node_id,
@@ -711,13 +728,13 @@ pub async fn clear(pool: &PgPool, task: Uuid) {
 /// Composition resolves startup refusals. Keep an ancestry wait until the
 /// current Graph prerequisites and the exact export pass the publication fence,
 /// and keep source, slot, hosted workspace, handoff candidate and verification
-/// result refusals until publication (the handoff hold also clears once its candidate is ready).
+/// result and pull request head refusals until publication (the handoff hold also clears once its candidate is ready).
 pub async fn clear_after_compose(pool: &PgPool, task: Uuid) {
     clear_matching(pool, task, false).await;
 }
 
 async fn clear_matching(pool: &PgPool, task: Uuid, include_ancestry: bool) {
-    let cleared = sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND ($2 OR refusal->>'code' NOT IN ('delivery_ancestry_wait','slot_resources_short','node_not_qualified','source_observation','hosted_workspace_capacity_unavailable','workspace_source_unavailable','submodule_source','handoff_candidate_not_ready','verification_result_unavailable'))")
+    let cleared = sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND ($2 OR refusal->>'code' NOT IN ('delivery_ancestry_wait','slot_resources_short','node_not_qualified','source_observation','hosted_workspace_capacity_unavailable','workspace_source_unavailable','submodule_source','handoff_candidate_not_ready','verification_result_unavailable','pull_request_head_unavailable'))")
         .bind(task)
         .bind(include_ancestry)
         .execute(pool)
@@ -916,6 +933,30 @@ mod tests {
         let message = shown["message"].as_str().unwrap();
         assert!(message.contains(&result_id.to_string()), "{message}");
         assert!(message.contains("does not publish"), "{message}");
+        assert!(super::is_refusal(&hold.refusal()));
+        assert_eq!(
+            serde_json::from_value::<super::OfferRefusal>(serde_json::to_value(&hold).unwrap())
+                .unwrap(),
+            hold
+        );
+    }
+
+    #[test]
+    fn pull_request_head_hold_names_the_pull_request_reason_and_action() {
+        let hold = super::OfferRefusal::PullRequestHeadUnavailable {
+            pull_request: 585,
+            reason: "head_unavailable".into(),
+            action: "Restore the branch.".into(),
+        };
+        let shown = hold.shown(9);
+        assert_eq!(shown["code"], "pull_request_head_unavailable");
+        assert_eq!(shown["pull_request"], 585);
+        assert_eq!(shown["reason"], "head_unavailable");
+        assert_eq!(shown["action"], "Restore the branch.");
+        assert_eq!(shown["recorded_at_ms"], 9);
+        let message = shown["message"].as_str().unwrap();
+        assert!(message.contains("#585"), "{message}");
+        assert!(message.contains("no attempt starts"), "{message}");
         assert!(super::is_refusal(&hold.refusal()));
         assert_eq!(
             serde_json::from_value::<super::OfferRefusal>(serde_json::to_value(&hold).unwrap())

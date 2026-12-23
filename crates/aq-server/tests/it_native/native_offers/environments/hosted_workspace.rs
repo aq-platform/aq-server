@@ -1571,3 +1571,164 @@ async fn a_result_aq_git_cannot_pin_is_a_typed_hold_not_a_publication() {
         assert_eq!(publication_rows(&c).await, published);
     }
 }
+
+/// Pull request `number` that AQ recorded for another task of this project's
+/// Home repository (`state`), with that task's launch row. Nothing dispatched.
+async fn recorded_pull_request(c: &Case, number: i64, state: &str) -> Uuid {
+    let pool = &c.env.env.pool;
+    let binding = &c.env.frozen.project.binding;
+    let [attempt, task] = std::array::from_fn(|_| Uuid::new_v4());
+    let spec = json!({
+        "task": {"task_id": task},
+        "lifecycle": {"project_id": c.env.lineage.project_id},
+        "source": {"repository_id": binding.repository_id,
+            "repository_binding_generation": binding.repository_binding_generation},
+    });
+    let digest = "0".repeat(64);
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO profiled_launches(attempt_id,decision_id,source_observation_id,launch_binding,
+         launch_manifest,manifest_digest,execution_spec,execution_spec_digest,graph_task_observation,
+         source_binding,offer_expires_at_ms) VALUES($1,$2,$2,'{}','{}',$3,$4,$3,'{}','{}',1)",
+    )
+    .bind(attempt)
+    .bind(Uuid::new_v4())
+    .bind(&digest)
+    .bind(&spec)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO delivery_pull_requests(task_id,number,url,state,mergeable,checks_state,updated_at_ms)
+         VALUES($1,$2,$3,$4,'mergeable','passed',1)",
+    )
+    .bind(task)
+    .bind(number)
+    .bind(format!("https://example.test/pull/{number}"))
+    .bind(state)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    task
+}
+
+#[tokio::test]
+async fn a_task_bound_to_an_open_pull_request_gets_its_head_as_a_named_ref() {
+    use aq_delivery::main_sync::{self, Scope};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let mut c = standard_worker().await;
+    let pr_task = recorded_pull_request(&c, 585, "open").await;
+    let published = publication_rows(&c).await;
+    c.labels.lock().unwrap().push("git-pr:585".into());
+    let offer = workspace_successor_with_history(&mut c, true).await;
+    assert!(offer.workspace_required);
+    let attempt = offer.native.offered.offer.binding.attempt_id;
+    let (status, grant) = get_grant_with_history(&c, &c.env.env.credential, attempt, true).await;
+    assert_eq!(status, 200, "{grant}");
+    assert_eq!(grant["optional_history"], false);
+
+    // The pin is the head central aq-git retained for the pull request's branch.
+    let binding = &c.env.frozen.project.binding;
+    let scope = Scope::new(
+        c.env.lineage.project_id,
+        binding.repository_id,
+        binding.repository_binding_generation,
+        &format!("refs/heads/aq/{pr_task}"),
+    );
+    let synced = main_sync::latest(&c.env.env.pool, &scope)
+        .await
+        .unwrap()
+        .expect("the pull request branch was retained");
+    // The synthetic aq-git retains every ref at a{40}.
+    assert_eq!(synced.head, "a".repeat(40));
+    assert_eq!(
+        grant["branches"],
+        json!({"requested/pull/585": {
+            "head": synced.head, "retention_handle": synced.retention_handle
+        }})
+    );
+
+    // The node fetches the pinned head through its own attempt grant, and nothing else.
+    let fetch = |retained: Uuid| {
+        axum::http::Request::post(format!("/v1/git/{}/git-upload-pack", binding.repository_id))
+            .header("authorization", format!("Bearer {}", c.env.env.credential))
+            .header("AQ-Attempt", attempt.to_string())
+            .header("AQ-Fetch-Retained", retained.to_string())
+            .body(axum::body::Body::empty())
+            .unwrap()
+    };
+    let router = aq_server::build_worker_router(c.env.env.state.clone());
+    let response = router
+        .clone()
+        .oneshot(fetch(synced.retention_handle))
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_ne!(status, 403, "{}", String::from_utf8_lossy(&body));
+    let response = router.oneshot(fetch(Uuid::new_v4())).await.unwrap();
+    assert_eq!(response.status(), 403);
+
+    // Pinning the head published nothing.
+    assert_eq!(publication_rows(&c).await, published);
+}
+
+#[tokio::test]
+async fn a_pull_request_head_aq_cannot_pin_is_a_typed_hold_not_a_silent_start() {
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../../../../protocol/human-graph/v1/schema.json"
+    ))
+    .unwrap();
+    for (state, reason) in [
+        // AQ has no record of the pull request for this repository.
+        (None, "pull_request_not_recorded"),
+        // The recorded pull request is no longer open.
+        (Some("merged"), "pull_request_not_open"),
+    ] {
+        let mut c = standard_worker().await;
+        if let Some(state) = state {
+            recorded_pull_request(&c, 588, state).await;
+        }
+        c.labels.lock().unwrap().push("git-pr:588".into());
+        let mut held = None;
+        for _ in 0..5 {
+            c.request.operation_id = Uuid::new_v4();
+            let body = workspace_poll_with_history(&c, true).await;
+            assert_eq!(body["body"]["offers"], json!([]), "{body}");
+            native_offer::assembled(&c).await;
+            let work = super::full_work(&c, c.env.lineage.task_id).await;
+            let reasons = work["readiness"]["reasons"].as_array().cloned();
+            held = reasons
+                .into_iter()
+                .flatten()
+                .find(|r| r["code"] == "pull_request_head_unavailable");
+            if held.is_some() {
+                break;
+            }
+        }
+        let held = held.expect("pull_request_head_unavailable hold");
+        assert_eq!(held["pull_request"], 588, "{held}");
+        assert_eq!(held["reason"], reason, "{held}");
+        let shape = &schema["components"]["schemas"]["HumanWork"]["properties"]["readiness"]["properties"]
+            ["reasons"]["items"];
+        assert!(aq_agent_api::check(&schema, shape, &held), "{held}");
+        let launches: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM profiled_launches WHERE execution_spec#>>'{task,task_id}'=$1",
+        )
+        .bind(c.env.lineage.task_id.to_string())
+        .fetch_one(&c.env.env.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            launches, 0,
+            "no attempt starts without the pull request head"
+        );
+    }
+}
