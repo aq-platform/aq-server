@@ -453,6 +453,92 @@ async fn submit(state: &AppState, call: Call) -> Result<(StatusCode, Json<Value>
     Ok((StatusCode::ACCEPTED, Json(view(&row))))
 }
 
+/// How a sealed playbook's request is recorded: `requested_via` `playbook`,
+/// beside `owner` and `supervisor` (migration `self_healing_commands`).
+const PLAYBOOK: &str = "playbook";
+
+/// What a sealed playbook's `server.deploy` or `worker.rollout.start` (host
+/// catalog 2.15.0) did: the operation it recorded, or the refusal's code and
+/// the server's message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PlaybookAnswer {
+    Requested(Uuid),
+    Refused(&'static str, String),
+}
+
+/// `server.deploy` for a sealed playbook, through the same admission as the
+/// owner's request: the owner Setting `server_deploy_enabled`, host control,
+/// the cool-down, one open operation and the commit's ancestry on main all
+/// still apply. Runs as `actor` (the playbook namespace's owner) and records
+/// `requested_via` `playbook`. `Err` is an internal failure: retry with the
+/// same `operation_id`.
+pub(crate) async fn playbook_deploy(
+    state: &AppState,
+    actor: Uuid,
+    operation_id: Uuid,
+    commit: String,
+    reason: String,
+) -> Result<PlaybookAnswer, AppError> {
+    let call = Call {
+        kind: Kind::Deploy,
+        operation_id,
+        commit: Some(commit),
+        reason,
+        actor,
+        via: PLAYBOOK,
+    };
+    match submit(state, call).await {
+        Ok(_) => Ok(PlaybookAnswer::Requested(operation_id)),
+        Err(Failure::Refused { code, message, .. }) => {
+            let reason = match code {
+                ErrorCode::Disabled
+                | ErrorCode::NotConfigured
+                | ErrorCode::InProgress
+                | ErrorCode::CoolingDown
+                | ErrorCode::InvalidCommit
+                | ErrorCode::NotOnMain
+                | ErrorCode::FetchFailed => code.as_str(),
+                _ => ErrorCode::HostUnavailable.as_str(),
+            };
+            Ok(PlaybookAnswer::Refused(reason, message))
+        }
+        Err(Failure::App(error)) => app_refusal(error),
+    }
+}
+
+/// `worker.rollout.start` for a sealed playbook, as [`playbook_deploy`].
+pub(crate) async fn playbook_rollout(
+    state: &AppState,
+    actor: Uuid,
+    operation_id: Uuid,
+    canary_node_id: Uuid,
+    revision: String,
+    reason: String,
+) -> Result<PlaybookAnswer, AppError> {
+    let start = worker_rollout::Start {
+        operation_id,
+        canary_node_id,
+        revision,
+        reason,
+    };
+    match worker_rollout::begin(state, actor, PLAYBOOK, start).await {
+        Ok((_, rollout)) => Ok(PlaybookAnswer::Requested(rollout.operation_id)),
+        Err(AppError::Forbidden(message)) => Ok(PlaybookAnswer::Refused("disabled", message)),
+        Err(AppError::Maintenance(message)) => {
+            Ok(PlaybookAnswer::Refused("not_configured", message))
+        }
+        Err(error) => app_refusal(error),
+    }
+}
+
+fn app_refusal(error: AppError) -> Result<PlaybookAnswer, AppError> {
+    match error {
+        AppError::BadRequest(message) => Ok(PlaybookAnswer::Refused("invalid_request", message)),
+        AppError::Conflict(message) => Ok(PlaybookAnswer::Refused("conflict", message)),
+        error => Err(error),
+    }
+}
+
 /// Gives an open operation its outcome. True when this call did, so exactly
 /// one caller tells the owner.
 async fn end(

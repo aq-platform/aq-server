@@ -637,3 +637,12 @@ After the fixed revision rolls out, `worker.slot.recover` queues a retained
 reconciliation archive on its original node and slot. Pass the node ID, slot,
 and archive ID from the repair evidence. The worker picks up the archive when
 the slot is idle.
+
+### Sealed playbooks
+
+A sealed playbook can run `server.deploy`, `worker.rollout.start`,
+`worker.slot.release`, `worker.slot.recover` and `owner.escalate` (host catalog
+2.15.0) and react to `aq.recovery.failure_signature` and
+`aq.recovery.no_progress`. Each command needs its own owner Setting
+(`playbook_*_enabled`, off by default) besides the checks above; see
+[self-healing host commands](self-healing-host-commands.md).

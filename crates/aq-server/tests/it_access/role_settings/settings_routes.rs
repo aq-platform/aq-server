@@ -368,7 +368,14 @@ async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
         "diagnostics_log_lines": 200, "diagnostics_query_chars": 200,
         "mail_retained_messages": 5000, "server_restart_enabled": 0,
         "server_deploy_enabled": 0, "host_exec_enabled": 0, "server_control_cooldown_ms": 300000,
+        "playbook_server_deploy_enabled": 0, "playbook_worker_rollout_enabled": 0,
+        "playbook_slot_release_enabled": 0, "playbook_slot_recover_enabled": 0,
+        "playbook_owner_escalate_enabled": 0,
         "server_control_health_timeout_ms": 120000, "server_control_timeout_ms": 1800000,
+        "digest_dependency_wait_ms": 1800000, "repair_failure_count": 2,
+        "repair_failure_window_ms": 1800000, "repair_no_progress_ms": 1800000,
+        "repair_tasks_per_tick": 8, "repair_evidence_rows": 12, "repair_project": null,
+        "repair_workspace_projects": [],
         "github_profile": null, "github_projects_enabled": false});
     let (status, body) = f.owner().get(PATH).await;
     assert_eq!(status, StatusCode::OK, "{body}");

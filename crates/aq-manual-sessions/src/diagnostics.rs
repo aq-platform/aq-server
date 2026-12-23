@@ -83,6 +83,42 @@ impl Request {
             && row.get::<Option<Uuid>, _>("archive_id") == self.archive_id
     }
 }
+/// A worker job a sealed playbook orders (host catalog 2.15.0): a slot
+/// release, which archives the slot's state, or a recovery from a
+/// reconciliation archive. The same admission as the owner's request applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerJob {
+    /// `slot_release_v1` for a slot the worker reports held.
+    SlotRelease { slot: u32 },
+    /// `slot_recover_archive_v1` of one archive on its original slot.
+    SlotRecover { slot: u32, archive_id: Uuid },
+}
+
+/// Queues `job` on `node` for `actor` under `operation_id`, as the owner's
+/// `POST /api/worker-diagnostics/{node}` does. A repeat with the same
+/// operation answers the same job. The error is the owner route's.
+pub async fn order_worker_job(
+    pool: &sqlx::PgPool,
+    actor: Uuid,
+    node: Uuid,
+    operation_id: Uuid,
+    job: WorkerJob,
+) -> Result<Uuid> {
+    let (kind, slot, archive_id) = match job {
+        WorkerJob::SlotRelease { slot } => (SLOT_RELEASE, slot, None),
+        WorkerJob::SlotRecover { slot, archive_id } => (SLOT_RECOVER, slot, Some(archive_id)),
+    };
+    let req = Request {
+        operation_id,
+        kind: kind.into(),
+        installer_sha256: None,
+        slot: Some(slot),
+        archive_id,
+    };
+    order(pool, actor, node, req).await?;
+    Ok(operation_id)
+}
+
 async fn request(
     State(s): State<Service>,
     headers: HeaderMap,
@@ -90,13 +126,18 @@ async fn request(
     Json(req): Json<Request>,
 ) -> Result<Json<Value>> {
     let actor = (s.owner)(headers).await?;
+    let operation_id = order(&s.pool, actor, node, req).await?;
+    Ok(Json(json!({"operation_id":operation_id})))
+}
+
+async fn order(pool: &sqlx::PgPool, actor: Uuid, node: Uuid, req: Request) -> Result<Uuid> {
     valid_id(req.operation_id)?;
     if !req.valid() {
         return Err(bad(
             "Choose a supported worker check, pinned receiver update, service restart or slot release",
         ));
     }
-    let mut tx = s.pool.begin().await?;
+    let mut tx = pool.begin().await?;
     lock_operation(&mut tx, req.operation_id).await?;
     aq_machine_control::allocation::lock(&mut tx, node)
         .await
@@ -114,7 +155,7 @@ async fn request(
                 "Operation was used for a different worker request",
             ));
         }
-        return Ok(Json(json!({"operation_id":req.operation_id})));
+        return Ok(req.operation_id);
     }
     let held_slot: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM held_slot_diagnostics WHERE operation_id=$1
@@ -153,7 +194,7 @@ async fn request(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(Json(json!({"operation_id":req.operation_id})))
+    Ok(req.operation_id)
 }
 async fn lock_operation(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")

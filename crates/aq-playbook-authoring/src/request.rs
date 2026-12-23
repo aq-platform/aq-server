@@ -98,6 +98,9 @@ fn legacy_pinned_catalog(record: &SourceRecord) -> Result<Registry> {
     if research_source(&record.commands, &record.events) {
         return catalog_2_11();
     }
+    if self_healing_source(&record.commands, &record.events) {
+        return catalog_2_15();
+    }
     #[cfg(feature = "project_environments")]
     if environment_delivery(record) {
         return catalog_2_5_delivery();
@@ -149,7 +152,8 @@ pub fn catalog_2_14() -> Result<Registry> {
 /// The catalog a registration names its commands and events in, and its
 /// capabilities: the one its source will be authored against
 /// ([`pinned_catalog`]), catalog 2.11.0 when it names a research command or
-/// event and the pinned catalog 2.2.0 otherwise.
+/// event, catalog 2.15.0 when it names a self-healing command or recovery
+/// event ([`self_healing_source`]) and the pinned catalog 2.2.0 otherwise.
 pub fn registration_catalog(
     commands: &BTreeSet<String>,
     events: &BTreeSet<String>,
@@ -157,12 +161,51 @@ pub fn registration_catalog(
     #[cfg(feature = "research_loops")]
     let catalog = match research_source(commands, events) {
         true => catalog_2_11()?,
+        false if self_healing_source(commands, events) => catalog_2_15()?,
         false => docs::catalog_registry(),
     };
     #[cfg(not(feature = "research_loops"))]
-    let catalog = docs::catalog_registry();
+    let catalog = match self_healing_source(commands, events) {
+        true => catalog_2_15()?,
+        false => docs::catalog_registry(),
+    };
     draft::retain_registry(&catalog, commands, events)
         .map_err(|e| Error::Invalid(format!("{e}; name commands and events of the catalog")))
+}
+
+/// Catalog 2.15.0 (task 3924b7cf): 2.14.0 with the self-healing commands
+/// `server.deploy`, `worker.rollout.start`, `worker.slot.release`,
+/// `worker.slot.recover` and `owner.escalate`, and the events
+/// `aq.recovery.failure_signature` and `aq.recovery.no_progress`.
+pub const CATALOG_2_15_REGISTRY: &str =
+    include_str!("../../../vendor/aq-host-catalog-2.15.0/registry.json");
+const CATALOG_2_15_NOTES: &str = include_str!("../../../vendor/aq-host-catalog-2.15.0/notes.json");
+
+pub fn catalog_2_15() -> Result<Registry> {
+    serde_json::from_str(CATALOG_2_15_REGISTRY)
+        .map_err(|_| Error::Invalid("catalog 2.15.0 does not parse".into()))
+}
+
+/// The commands and events catalog 2.15.0 adds to 2.14.0.
+pub const SELF_HEALING_COMMANDS: [&str; 5] = [
+    "server.deploy",
+    "worker.rollout.start",
+    "worker.slot.release",
+    "worker.slot.recover",
+    "owner.escalate",
+];
+pub const SELF_HEALING_EVENTS: [&str; 2] =
+    ["aq.recovery.failure_signature", "aq.recovery.no_progress"];
+
+/// Whether a source names any of catalog 2.15.0's self-healing commands or
+/// recovery events: such a source is authored against catalog 2.15.0.
+pub fn self_healing_source(commands: &BTreeSet<String>, events: &BTreeSet<String>) -> bool {
+    commands
+        .iter()
+        .any(|c| SELF_HEALING_COMMANDS.contains(&c.as_str()))
+        || events
+            .iter()
+            .any(|e| SELF_HEALING_EVENTS.contains(&e.as_str()))
 }
 
 /// Catalog 2.11.0 (epic research-loops): 2.10.0 with the research loop
@@ -249,6 +292,9 @@ fn catalog_notes(record: &SourceRecord, _catalog: &Registry) -> Result<String> {
     #[cfg(feature = "research_loops")]
     if research_source(&record.commands, &record.events) {
         return render_notes(record, _catalog, CATALOG_2_11_NOTES);
+    }
+    if self_healing_source(&record.commands, &record.events) {
+        return render_notes(record, _catalog, CATALOG_2_15_NOTES);
     }
     #[cfg(feature = "project_environments")]
     if environment_delivery(record) {

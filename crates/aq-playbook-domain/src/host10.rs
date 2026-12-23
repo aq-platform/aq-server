@@ -1371,6 +1371,110 @@ mod tests {
         }
     }
 
+    /// Catalog 2.15.0 is 2.14.0 with the self-healing commands and recovery
+    /// events added: its fixtures agree with its registry, its compatibility
+    /// section with the fingerprints, and every other contract and event is
+    /// 2.14.0's. The Host10 delivery namespace takes exactly the additions,
+    /// and a Host10 grant may name their capabilities.
+    #[test]
+    fn catalog_2_15_0_fixtures_agree_with_its_registry() {
+        use crate::review_domain::{CatalogProfile, SELF_HEALING_CAPABILITIES};
+        let commands = aq_playbook_host::SELF_HEALING_COMMANDS;
+        let events = aq_playbook_host::SELF_HEALING_EVENTS;
+        let (registry, v2_14) = (vendored("2.15.0"), vendored("2.14.0"));
+        let root = format!(
+            "{}/../../vendor/aq-host-catalog-2.15.0",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let read = |name: &str| -> Value {
+            serde_json::from_str(&std::fs::read_to_string(format!("{root}/{name}")).unwrap())
+                .unwrap()
+        };
+        let (fixtures, manifest) = (read("fixtures.json"), read("manifest.json"));
+        let cases = fixtures["cases"].as_array().unwrap();
+        assert!(cases.len() >= 16);
+        for (i, case) in cases.iter().enumerate() {
+            let contract = &registry.commands[case["contract"].as_str().unwrap()];
+            let schema = match case["kind"].as_str().unwrap() {
+                "input" => &contract.input,
+                _ => &contract.outcomes[case["outcome"].as_str().unwrap()],
+            };
+            let valid = schema.validate(&case["value"]).is_ok();
+            assert_eq!(valid, case["valid"].as_bool().unwrap(), "case {i}");
+        }
+        let fingerprint = aq_playbook_host::model::digest(&("2.15.0", &registry)).unwrap();
+        assert_eq!(manifest["fingerprint"], fingerprint);
+        assert_eq!(manifest["version"], "2.15.0");
+        let v2_14_fingerprint = aq_playbook_host::model::digest(&("2.14.0", &v2_14)).unwrap();
+        assert_eq!(manifest["supersedes"]["fingerprint"], v2_14_fingerprint);
+        let mut sorted = commands.to_vec();
+        sorted.sort();
+        assert_eq!(manifest["commands_added"], json!(sorted));
+        let mut sorted = events.to_vec();
+        sorted.sort();
+        assert_eq!(manifest["events_added"], json!(sorted));
+        let compatibility = &fixtures["compatibility"];
+        assert_eq!(compatibility["base"]["version"], "2.14.0");
+        assert_eq!(compatibility["base"]["fingerprint"], v2_14_fingerprint);
+        for name in commands {
+            let added = &compatibility["added_commands"][name];
+            let contract = &registry.commands[name];
+            assert_eq!(added["fingerprint"], contract.fingerprint().unwrap(), "{name}");
+            assert_eq!(added["capabilities"], json!([name]), "{name}");
+            assert_eq!(contract.version, "1.0.0", "{name}");
+            assert!(contract.asynchronous.is_none(), "{name}");
+            assert!(!v2_14.commands.contains_key(name), "{name}");
+        }
+        for name in events {
+            let added = &compatibility["added_events"][name];
+            let contract = &registry.events[name];
+            assert_eq!(added["fingerprint"], contract.fingerprint().unwrap(), "{name}");
+            assert_eq!(
+                contract.trusted_producers,
+                ["aq.host.bridge@1".to_string()].into(),
+                "{name}"
+            );
+            assert!(!v2_14.events.contains_key(name), "{name}");
+        }
+        let unchanged = compatibility["unchanged_commands"].as_object().unwrap();
+        assert_eq!(unchanged.len() + commands.len(), registry.commands.len());
+        for (name, contract) in &v2_14.commands {
+            assert_eq!(&registry.commands[name], contract, "{name}");
+            assert_eq!(unchanged[name], contract.fingerprint().unwrap(), "{name}");
+        }
+        let unchanged = compatibility["unchanged_events"].as_object().unwrap();
+        assert_eq!(unchanged.len() + events.len(), registry.events.len());
+        for (name, contract) in &v2_14.events {
+            assert_eq!(&registry.events[name], contract, "{name}");
+            assert_eq!(unchanged[name], contract.fingerprint().unwrap(), "{name}");
+        }
+        // The delivery namespace (catalog 2.3.0) takes the additions as they
+        // are, and nothing changed under the same name.
+        let host10 = CatalogProfile::Host10.registry();
+        for name in commands {
+            let contract = &registry.commands[name];
+            assert!(aq_playbook_host::accepts_command(&host10, contract), "{name}");
+            let mut changed = contract.clone();
+            changed.version = "1.0.1".into();
+            assert!(!aq_playbook_host::accepts_command(&host10, &changed), "{name}");
+        }
+        for name in events {
+            let contract = &registry.events[name];
+            assert!(aq_playbook_host::accepts_event(&host10, contract), "{name}");
+        }
+        // A catalog 2.x grant may name the capabilities; a review profile's may not.
+        let scope = crate::GrantScope {
+            workspace_id: Uuid::new_v4(),
+            project_id: Uuid::new_v4(),
+            recipients: vec![],
+            capabilities: SELF_HEALING_CAPABILITIES.iter().map(|c| c.to_string()).collect(),
+        };
+        for profile in [CatalogProfile::Host9, CatalogProfile::Host10, CatalogProfile::Host11] {
+            assert!(profile.validate_scope(&scope).is_ok(), "{profile:?}");
+        }
+        assert!(CatalogProfile::HumanReview2.validate_scope(&scope).is_err());
+    }
+
     #[test]
     fn final_message_is_the_text_of_the_attempts_final_message_comment() {
         let attempt = Uuid::new_v4();

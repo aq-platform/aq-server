@@ -15,11 +15,11 @@ pub(super) fn routes() -> Router<AppState> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Start {
-    operation_id: Uuid,
-    canary_node_id: Uuid,
-    revision: String,
-    reason: String,
+pub(super) struct Start {
+    pub(super) operation_id: Uuid,
+    pub(super) canary_node_id: Uuid,
+    pub(super) revision: String,
+    pub(super) reason: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -53,8 +53,8 @@ struct Proof {
 }
 
 #[derive(Deserialize, Serialize)]
-struct Rollout {
-    operation_id: Uuid,
+pub(super) struct Rollout {
+    pub(super) operation_id: Uuid,
     revision: String,
     canary_node_id: Uuid,
     reason: String,
@@ -97,6 +97,20 @@ async fn start(
     parts: Parts,
     crate::admin_api::ApiJson(body): crate::admin_api::ApiJson<Start>,
 ) -> Result<(StatusCode, Json<Rollout>), AppError> {
+    let (status, rollout) = begin(&state, user.id, via(&parts), body).await?;
+    Ok((status, Json(rollout)))
+}
+
+/// Records a rollout for `actor`, as `worker.rollout.start` does: the owner's
+/// and the global supervisor's request over HTTP, and a sealed playbook's
+/// (host catalog 2.15.0, `via` `playbook`). A repeat of the same request
+/// answers the recorded rollout.
+pub(super) async fn begin(
+    state: &AppState,
+    actor: Uuid,
+    via: &'static str,
+    body: Start,
+) -> Result<(StatusCode, Rollout), AppError> {
     let reason = body.reason.trim();
     if body.operation_id.is_nil()
         || body.canary_node_id.is_nil()
@@ -127,10 +141,10 @@ async fn start(
     if let Some(DbJson(previous)) = previous {
         if previous.revision == body.revision
             && previous.canary_node_id == body.canary_node_id
-            && previous.requested_by == user.id
+            && previous.requested_by == actor
             && previous.reason == reason
         {
-            return Ok((StatusCode::OK, Json(previous)));
+            return Ok((StatusCode::OK, previous));
         }
         return Err(AppError::Conflict(
             "the operation_id was used for another request".into(),
@@ -211,11 +225,11 @@ async fn start(
         "INSERT INTO worker_rollouts (operation_id,revision,canary_node_id,reason,requested_by,requested_via,requested_at_ms,step_timeout_ms,state,targets) \
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'canary',$9) RETURNING to_jsonb(worker_rollouts)",
     ).bind(body.operation_id).bind(&body.revision).bind(body.canary_node_id).bind(reason)
-        .bind(user.id).bind(via(&parts)).bind((state.clock)().timestamp_millis())
+        .bind(actor).bind(via).bind((state.clock)().timestamp_millis())
         .bind(settings.server_control_timeout_ms as i64).bind(DbJson(targets))
         .fetch_one(&mut *tx).await.map_err(internal)?;
     tx.commit().await.map_err(internal)?;
-    Ok((StatusCode::ACCEPTED, Json(rollout)))
+    Ok((StatusCode::ACCEPTED, rollout))
 }
 
 pub(super) async fn tick(state: &AppState) -> Result<(), sqlx::Error> {

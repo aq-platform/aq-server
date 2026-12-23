@@ -138,6 +138,20 @@ limits! {
     server_deploy_enabled: 0, 0, 1;
     /// 1 lets the global supervisor run `host.exec`. Turning it off cancels active calls.
     host_exec_enabled: 0, 0, 1;
+    /// 1 lets a sealed playbook run `server.deploy` (host catalog 2.15.0);
+    /// `server_deploy_enabled` must be on too. Off (0) by default.
+    playbook_server_deploy_enabled: 0, 0, 1;
+    /// 1 lets a sealed playbook run `worker.rollout.start`;
+    /// `server_deploy_enabled` must be on too. Off (0) by default.
+    playbook_worker_rollout_enabled: 0, 0, 1;
+    /// 1 lets a sealed playbook run `worker.slot.release`, which archives a
+    /// held slot's state and frees the slot. Off (0) by default.
+    playbook_slot_release_enabled: 0, 0, 1;
+    /// 1 lets a sealed playbook run `worker.slot.recover` from a
+    /// reconciliation archive. Off (0) by default.
+    playbook_slot_recover_enabled: 0, 0, 1;
+    /// 1 lets a sealed playbook run `owner.escalate`. Off (0) by default.
+    playbook_owner_escalate_enabled: 0, 0, 1;
     /// The least time from one `server.restart` or `server.deploy` request to
     /// the next, whatever the first one's outcome; 0 is no cool-down.
     server_control_cooldown_ms: 300_000, 0, DAY_MS;
@@ -300,6 +314,11 @@ mod tests {
                 d.server_restart_enabled,
                 d.server_deploy_enabled,
                 d.host_exec_enabled,
+                d.playbook_server_deploy_enabled,
+                d.playbook_worker_rollout_enabled,
+                d.playbook_slot_release_enabled,
+                d.playbook_slot_recover_enabled,
+                d.playbook_owner_escalate_enabled,
                 d.server_control_cooldown_ms,
                 d.server_control_health_timeout_ms,
                 d.server_control_timeout_ms,
@@ -307,7 +326,7 @@ mod tests {
             [
                 600_000, 600_000, 1_800_000, 5, 900_000, 21_600_000, 50, 3_600_000, 3, 30, 2, 3,
                 150_000, 3_600_000, 120_000, 65_536, 50, 100, 16_384, 200, 200, 5000, 0, 0, 0,
-                300_000, 120_000, 1_800_000
+                0, 0, 0, 0, 0, 300_000, 120_000, 1_800_000
             ]
         );
         assert_eq!(d.document_max_bytes, 16_384);
@@ -326,6 +345,11 @@ mod tests {
             "server_restart_enabled",
             "server_deploy_enabled",
             "host_exec_enabled",
+            "playbook_server_deploy_enabled",
+            "playbook_worker_rollout_enabled",
+            "playbook_slot_release_enabled",
+            "playbook_slot_recover_enabled",
+            "playbook_owner_escalate_enabled",
             "server_control_cooldown_ms",
         ];
         let whole = serde_json::to_value(SupervisorLimits::default()).unwrap();

@@ -1168,6 +1168,74 @@ pub fn research_event(registry: &Registry, name: &str) -> Option<&'static model:
     catalog_2_11().events.get(name)
 }
 
+/// Catalog 2.15.0 (task 3924b7cf): deploys a commit of main through the host.
+pub const SERVER_DEPLOY: &str = "server.deploy";
+/// Catalog 2.15.0: starts a worker revision rollout, canary first.
+pub const WORKER_ROLLOUT_START: &str = "worker.rollout.start";
+/// Catalog 2.15.0: archives a held slot's state and frees the slot.
+pub const WORKER_SLOT_RELEASE: &str = "worker.slot.release";
+/// Catalog 2.15.0: recovers held work from a reconciliation archive.
+pub const WORKER_SLOT_RECOVER: &str = "worker.slot.recover";
+/// Catalog 2.15.0: asks the owner for a decision with choices.
+pub const OWNER_ESCALATE: &str = "owner.escalate";
+/// The self-healing commands catalog 2.15.0 adds to 2.14.0. Each answers at
+/// once and needs its own capability and owner Setting.
+pub const SELF_HEALING_COMMANDS: [&str; 5] = [
+    SERVER_DEPLOY,
+    WORKER_ROLLOUT_START,
+    WORKER_SLOT_RELEASE,
+    WORKER_SLOT_RECOVER,
+    OWNER_ESCALATE,
+];
+/// Catalog 2.15.0: a failure signature reached the owner's repair threshold.
+pub const FAILURE_SIGNATURE: &str = "aq.recovery.failure_signature";
+/// Catalog 2.15.0: a recovery episode made no progress in the owner's time.
+pub const NO_PROGRESS: &str = "aq.recovery.no_progress";
+/// The events catalog 2.15.0 adds to 2.14.0.
+pub const SELF_HEALING_EVENTS: [&str; 2] = [FAILURE_SIGNATURE, NO_PROGRESS];
+
+/// Host catalog 2.15.0, vendored: 2.14.0 with the self-healing commands and
+/// recovery events.
+pub fn catalog_2_15() -> &'static Registry {
+    static CATALOG: OnceLock<Registry> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        serde_json::from_str(include_str!(
+            "../../../vendor/aq-host-catalog-2.15.0/registry.json"
+        ))
+        .expect("vendored AQ host catalog parses")
+    })
+}
+
+/// A namespace pinned to a catalog older than 2.15.0 takes its self-healing
+/// commands and events when it is a host catalog namespace: it has
+/// `operation.get`, as for the research commands.
+fn self_healing_namespace(registry: &Registry) -> bool {
+    registry.commands.contains_key("operation.get")
+}
+
+/// Catalog 2.15.0's self-healing command `name`, when `registry`'s namespace
+/// takes it ([`accepts_command`]).
+pub fn self_healing_command(
+    registry: &Registry,
+    name: &str,
+) -> Option<&'static CommandContract> {
+    if !SELF_HEALING_COMMANDS.contains(&name) || !self_healing_namespace(registry) {
+        return None;
+    }
+    catalog_2_15().commands.get(name)
+}
+
+/// Catalog 2.15.0's recovery event `name`, when `registry`'s namespace takes it.
+pub fn self_healing_event(
+    registry: &Registry,
+    name: &str,
+) -> Option<&'static model::EventContract> {
+    if !SELF_HEALING_EVENTS.contains(&name) || !self_healing_namespace(registry) {
+        return None;
+    }
+    catalog_2_15().events.get(name)
+}
+
 /// The async delivery operations and the locally fenced delivery effects.
 /// A receipt or pending record commits before any change outside that transaction.
 pub const DELIVERY_RECOVERY_COMMANDS: [&str; 12] = [
@@ -1442,7 +1510,9 @@ fn accepts_base(registry: &Registry, artifact: &Registry) -> bool {
 
 /// Exact host events: the namespace's catalog's, and (with the feature
 /// `research_loops`) on a namespace pinned to an older catalog, catalog
-/// 2.11.0's `aq.research.round_started` and `aq.research.batch_completed`.
+/// 2.11.0's `aq.research.round_started` and `aq.research.batch_completed`,
+/// and on a host catalog namespace catalog 2.15.0's recovery events
+/// ([`self_healing_event`]).
 pub fn accepts_event(registry: &Registry, contract: &model::EventContract) -> bool {
     let same = |current: &model::EventContract| {
         #[cfg(feature = "scoped_playbooks")]
@@ -1459,10 +1529,10 @@ pub fn accepts_event(registry: &Registry, contract: &model::EventContract) -> bo
         return true;
     }
     #[cfg(feature = "research_loops")]
-    if current.is_none() {
+    if current.is_none() && research_event(registry, &contract.name).is_some() {
         return research_event(registry, &contract.name).is_some_and(same);
     }
-    false
+    current.is_none() && self_healing_event(registry, &contract.name).is_some_and(same)
 }
 
 /// The contract a namespace on `registry` serves under the command `name`:
@@ -1478,6 +1548,9 @@ pub fn served_command<'a>(registry: &'a Registry, name: &str) -> Option<&'a Comm
     }
     #[cfg(feature = "research_loops")]
     if let Some(contract) = research_command(registry, name) {
+        return Some(contract);
+    }
+    if let Some(contract) = self_healing_command(registry, name) {
         return Some(contract);
     }
     if name != RENUMBER_MIGRATIONS && name != RERUN_CHECKS {
@@ -1518,7 +1591,7 @@ pub fn served_event<'a>(registry: &'a Registry, name: &str) -> Option<&'a model:
     if let Some(contract) = research_event(registry, name) {
         return Some(contract);
     }
-    None
+    self_healing_event(registry, name)
 }
 
 /// [`model::validate_event`] against the contract [`served_event`] finds.
@@ -1531,6 +1604,11 @@ pub fn validate_served_event(
         && research_event(registry, &event.contract.name).is_some()
     {
         return model::validate_event(event, catalog_2_11());
+    }
+    if !registry.events.contains_key(&event.contract.name)
+        && self_healing_event(registry, &event.contract.name).is_some()
+    {
+        return model::validate_event(event, catalog_2_15());
     }
     model::validate_event(event, registry)
 }
@@ -1547,7 +1625,9 @@ pub mod project_scopes;
 /// A delivery namespace (2.3.0, or 2.5.0 with environments) also takes catalog
 /// 2.10.0's `branch.renumber_migrations`, the one command 2.10.0 adds. With
 /// the feature `research_loops`, a namespace that has `operation.get` takes
-/// catalog 2.11.0's research commands ([`research_command`]).
+/// catalog 2.11.0's research commands ([`research_command`]), and every host
+/// catalog namespace takes catalog 2.15.0's self-healing commands
+/// ([`self_healing_command`]).
 pub fn accepts_command(registry: &Registry, contract: &CommandContract) -> bool {
     #[cfg(feature = "scoped_playbooks")]
     if let Some(legacy) = project_scopes::legacy_command(contract) {
@@ -1592,6 +1672,9 @@ pub fn accepts_command(registry: &Registry, contract: &CommandContract) -> bool 
     #[cfg(feature = "research_loops")]
     if RESEARCH_COMMANDS.contains(&contract.name.as_str()) {
         return research_command(registry, &contract.name) == Some(contract);
+    }
+    if SELF_HEALING_COMMANDS.contains(&contract.name.as_str()) {
+        return self_healing_command(registry, &contract.name) == Some(contract);
     }
     if contract.name == "work.read" {
         let pinned = |catalog: &'static OnceLock<Registry>, json: &str| {
@@ -1750,4 +1833,95 @@ fn cancel_effect<S: Storage>(
         )
         .map_err(engine_error)?
         .is_some())
+}
+
+#[cfg(test)]
+mod self_healing_tests {
+    use super::*;
+
+    fn vendored(version: &str) -> Registry {
+        let path = format!(
+            "{}/../../vendor/aq-host-catalog-{version}/registry.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    /// Catalog 2.15.0 is pinned byte for byte, and a host catalog namespace
+    /// (one that has `operation.get`) takes exactly its seven added contracts.
+    #[test]
+    fn catalog_2_15_0_is_pinned_and_a_host_namespace_takes_its_additions() {
+        let root = format!("{}/../../vendor", env!("CARGO_MANIFEST_DIR"));
+        let pin: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(format!("{root}/aq-host-catalog-2.15.0-source.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        let files = pin["files"].as_array().unwrap();
+        let dir = format!("{root}/aq-host-catalog-2.15.0");
+        assert_eq!(files.len(), std::fs::read_dir(&dir).unwrap().count());
+        for file in files {
+            let bytes = std::fs::read(format!("{dir}/{}", file["path"].as_str().unwrap())).unwrap();
+            assert_eq!(file["bytes"], bytes.len());
+            assert_eq!(
+                format!("sha256:{}", file["sha256"].as_str().unwrap()),
+                model::hash_bytes(&bytes)
+            );
+        }
+        let catalog = catalog_2_15();
+        assert_eq!(
+            model::digest(&("2.15.0", catalog)).unwrap(),
+            pin["catalog_fingerprint"].as_str().unwrap()
+        );
+        // Every 2.14.0 contract is unchanged; only the self-healing ones are new.
+        let v2_14 = catalog_2_14();
+        for (name, contract) in &catalog.commands {
+            match v2_14.commands.get(name) {
+                Some(old) => assert_eq!(old, contract, "{name}"),
+                None => assert!(SELF_HEALING_COMMANDS.contains(&name.as_str()), "{name}"),
+            }
+        }
+        for (name, contract) in &catalog.events {
+            match v2_14.events.get(name) {
+                Some(old) => assert_eq!(old, contract, "{name}"),
+                None => assert!(SELF_HEALING_EVENTS.contains(&name.as_str()), "{name}"),
+            }
+        }
+        assert_eq!(catalog.commands.len(), v2_14.commands.len() + 5);
+        assert_eq!(catalog.events.len(), v2_14.events.len() + 2);
+        // Each command answers at once and needs exactly its own capability.
+        for name in SELF_HEALING_COMMANDS {
+            let contract = &catalog.commands[name];
+            assert!(contract.asynchronous.is_none(), "{name}");
+            assert_eq!(contract.capabilities, [name.to_string()].into(), "{name}");
+            assert!(contract.outcomes.contains_key("refused"), "{name}");
+        }
+        // Older host catalogs (2.2.0, the delivery 2.3.0) take them; a
+        // registry without operation.get (catalog 1.0.0) does not.
+        for version in ["2.2.0", "2.3.0", "2.14.0"] {
+            let registry = vendored(version);
+            for name in SELF_HEALING_COMMANDS {
+                let contract = &catalog.commands[name];
+                assert!(accepts_command(&registry, contract), "{version} {name}");
+                assert_eq!(served_command(&registry, name), Some(contract));
+                let mut altered = contract.clone();
+                altered.capabilities.clear();
+                assert!(!accepts_command(&registry, &altered), "{version} {name}");
+            }
+            for name in SELF_HEALING_EVENTS {
+                let contract = &catalog.events[name];
+                assert!(accepts_event(&registry, contract), "{version} {name}");
+                assert_eq!(served_event(&registry, name), Some(contract));
+            }
+        }
+        let host5 = vendored("1.0.0");
+        assert!(!host5.commands.contains_key("operation.get"));
+        for name in SELF_HEALING_COMMANDS {
+            assert!(!accepts_command(&host5, &catalog.commands[name]), "{name}");
+            assert!(served_command(&host5, name).is_none());
+        }
+        for name in SELF_HEALING_EVENTS {
+            assert!(!accepts_event(&host5, &catalog.events[name]), "{name}");
+        }
+    }
 }
