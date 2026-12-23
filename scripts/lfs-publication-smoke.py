@@ -14,6 +14,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import uuid
 
@@ -453,9 +454,11 @@ def concurrent_and_returned(ctx, first):
         b.until("delivery to send the result back", lambda task=task: [
             d for d in b.decisions(task) if d["decision"] == "returned"])
     ctx.equal(b.forge()["main"], main, "neither return changed main")
+    started = time.monotonic()
     b.start(second)
     again = b.running(code, second, after=[coder["attempt_id"]])
     ctx.equal(b.observed(again, 0)["asset"], asset.facts(asset.revision(4)), "the return builds main's new asset bytes")
+    ctx.measure("cold_worker_start_to_restored_sandbox_ms", round((time.monotonic() - started) * 1000))
     b.step(again, build=True, message="Rebuild with the current asset")
     b.step(again, conclude=conclusion(asset.BUILD))
     rebuilt = b.until("the returned head on the same pull request",
