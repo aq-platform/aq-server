@@ -1154,6 +1154,11 @@ async fn no_change_home_only_verifier_accepts_without_abandon_or_patch_survival(
         let basis = c.show().await["basis"].clone();
         assert_eq!(basis["no_change"]["kind"], "no_change_workspace");
         assert_eq!(basis["no_change"]["sources"].as_object().unwrap().len(), 1);
+        if overlapping_later_edit {
+            // A change-range decision still needs the path review it names.
+            // The verifier's explicit no-change decision has no such range.
+            c.refuses(c.decision(&basis), "reviewed_paths").await;
+        }
         let decision = no_change_decision(&c, &basis);
         let offset = c.held.git.requests.lock().unwrap().len();
         let (status, accepted) = c.call(Some(decision.clone())).await;
