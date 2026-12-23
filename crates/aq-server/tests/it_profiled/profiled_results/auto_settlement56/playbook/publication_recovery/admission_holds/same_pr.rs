@@ -130,7 +130,10 @@ async fn owner_withdrawal_is_audited_and_permanent() {
         StatusCode::CONFLICT
     );
     assert_eq!(host.pass().await, 0);
-    assert_eq!(*c.forge.enqueues.lock().unwrap(), [c.id.head.clone()]);
+    assert_eq!(
+        c.forge.enqueues.lock().unwrap().as_slice(),
+        std::slice::from_ref(&c.id.head)
+    );
     let work = apply(
         &c,
         "task.work",
@@ -142,11 +145,13 @@ async fn owner_withdrawal_is_audited_and_permanent() {
         "/../../protocol/human-graph/v1/schema.json"
     )))
     .unwrap();
-    assert!(
-        aq_agent_api::check(&schema, &schema, &work),
-        "schema: {work}"
-    );
-    assert_eq!(work["data"]["delivery_holds"][0]["withdrawal"], saved);
+    let audit = &work["data"]["delivery_holds"][0]["withdrawal"];
+    assert!(aq_agent_api::check(
+        &schema,
+        &schema["components"]["schemas"]["HumanDeliveryHoldWithdrawal"],
+        audit,
+    ));
+    assert_eq!(*audit, saved);
     let task = aq_delivery::admission_holds::Task {
         project: c.id.project_id,
         task: c.id.task_id,
