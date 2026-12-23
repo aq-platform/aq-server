@@ -68,7 +68,7 @@ def delivery_catalogue(settlement):
     old, inspection = 'profile = "human_review_v2"\n', "[[playbooks.deployments]]"
     if settlement.count(old) != 1 or settlement.count(inspection) != 1:
         raise hs.ScenarioError("the development playbook configuration changed shape")
-    return settlement.split(inspection)[0].replace(old, 'profile = "host_v10"\ninstallation_routing = true\n')
+    return settlement.split(inspection)[0].replace(old, 'profile = "host_v10"\ninstallation_routing = true\ndeployments = []\n')
 
 
 def openssl(*args):
@@ -178,11 +178,18 @@ class ImageBackend(custody.ImageBackend):
             "expected_binding_generation": 1, "github": {"owner": OWNER, "name": NAME}, "remote_url": URL,
             "default_branch": "main"})
         self.setting("delivery.required_checks", [CHECK])
+        self.wait("the shipped playbooks", self.playbooks_ready, 120)
 
     def configure_execution(self):
         super().configure_execution()
         # After the definitions are generated: workers meet the asset only through main.
         self.advance({asset.PATH: asset.revision(1)}, "Brand asset revision 1")
+
+    def playbooks_ready(self):
+        installed = self.http(self.server + "/api/playbooks/status")[1]["playbook_reinstall"]
+        if (installed or {}).get("status") != "ready":
+            raise hs.ScenarioError(json.dumps(installed)[:900])
+        return installed
 
     def forge_ready(self):
         try:
