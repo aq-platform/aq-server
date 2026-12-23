@@ -33,6 +33,26 @@ fn explicit_reason(request: &ActionRequest) -> bool {
     })
 }
 
+// Publication can refuse an exhausted integration even when no successor
+// started. Classify that fresh scheduling state only for the explicit retry.
+async fn retry_assessment(
+    state: &AppState,
+    task: Uuid,
+    now: u64,
+    revision: u64,
+) -> Result<replacement::Assessment> {
+    let assessment = replacement::assess_task_for_revision(state, task, now, revision).await?;
+    if matches!(assessment, replacement::Assessment::Fresh) {
+        let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
+        if crate::profiled_execution::local_integration::exhausted(&mut conn, task).await? {
+            return Ok(replacement::Assessment::Blocked(
+                "retained_integration_attempt_exhausted",
+            ));
+        }
+    }
+    Ok(assessment)
+}
+
 async fn authorize(
     state: &AppState,
     runtime: &ReadRuntime,
@@ -64,9 +84,7 @@ async fn authorize(
             .parse()
             .map_err(|_| ApiError::invalid())?;
         let revision = crate::project_bindings::current(state, p.project_id).await?;
-        let assessment =
-            replacement::assess_task_for_revision(state, task, now(state)?, revision.revision)
-                .await?;
+        let assessment = retry_assessment(state, task, now(state)?, revision.revision).await?;
         if assessment.blocked() == Some(replacement::OWNER_QUESTION_PENDING) {
             return Err(ApiError::new(
                 axum::http::StatusCode::UNPROCESSABLE_ENTITY,
@@ -807,13 +825,17 @@ async fn execute(
         }
         // Conflicts need a worker; rerunnable holds stay with delivery.
         let now = now(state)?;
-        let mut assessment =
-            replacement::assess_task_for_revision(state, task, now, revision).await?;
+        let mut assessment = retry_assessment(state, task, now, revision).await?;
         let exhausted = if explicit_reason(request) {
             holds::current(&state.store.pool, p.project_id, task)
                 .await
                 .map_err(|_| AppError::Internal)?
-                .is_some_and(|h| h.reason == "lineage_retry_budget_exhausted")
+                .is_some_and(|h| {
+                    matches!(
+                        h.reason.as_str(),
+                        "lineage_retry_budget_exhausted" | "retained_integration_attempt_exhausted"
+                    )
+                })
                 || assessment.blocked() == Some("lineage_retry_budget_exhausted")
         } else {
             false
@@ -886,7 +908,7 @@ async fn execute(
                 ),
             )
             .await?;
-            assessment = replacement::assess_task_for_revision(state, task, now, revision).await?;
+            assessment = retry_assessment(state, task, now, revision).await?;
         }
         if fresh {
             return fresh_start(
@@ -913,6 +935,16 @@ async fn execute(
             _ => limit,
         };
         if let Some(code) = limit {
+            if code == "retained_integration_attempt_exhausted" {
+                if !explicit_reason(request) {
+                    return Ok(Outcome::refused(code));
+                }
+                if let Some(code) =
+                    retained_revision::refusal(state, p.project_id, task, &raw).await?
+                {
+                    return Ok(Outcome::refused(code));
+                }
+            }
             let reason = request.reason.as_deref().map(str::trim);
             let reason = reason.filter(|r| !r.is_empty()).unwrap_or(NO_REASON);
             let predecessor = anchor.as_ref().and_then(|a| a.predecessor);
@@ -920,6 +952,8 @@ async fn execute(
             let at = (p.project_id, workspace, task, revision);
             assessment = Box::pin(override_limit(state, user, o, at, code)).await?;
         }
+        let retained_override = limit == Some("retained_integration_attempt_exhausted")
+            || (prior_override && retained_revision::applies(state, p.operation_id).await?);
         // Startup text can exceed its limit before the first attempt or after
         // a delivery return adds comments. Override it whenever retry is allowed.
         let startup = matches!(
@@ -946,6 +980,27 @@ async fn execute(
                         Outcome::refused(code)
                     },
                 );
+            }
+            // Fresh scheduling already proved that no current execution needs
+            // replacement. Record the renewed integration permission itself.
+            replacement::Assessment::Fresh if retained_override => {
+                let Some(predecessor) = predecessor else {
+                    return Ok(Outcome::refused(
+                        "retained_integration_predecessor_unavailable",
+                    ));
+                };
+                let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
+                let created = record_retry_release(
+                    &mut tx,
+                    p.operation_id,
+                    task,
+                    predecessor,
+                    false,
+                    (state.clock)(),
+                )
+                .await?;
+                tx.commit().await.map_err(crate::error::db)?;
+                return Ok(released(predecessor, created));
             }
             replacement::Assessment::Fresh if limit.is_some() || prior_override || startup => {
                 return Ok(override_confirmed(task));

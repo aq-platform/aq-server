@@ -3,7 +3,7 @@
 CREATE TABLE retained_local_integration_retry_attempts (
  operation_id UUID PRIMARY KEY REFERENCES task_limit_overrides(operation_id),
  integration_operation UUID NOT NULL REFERENCES retained_local_integrations(operation_id),
- predecessor UUID NOT NULL UNIQUE REFERENCES execution_attempts(attempt_id),
+ predecessor UUID NOT NULL REFERENCES execution_attempts(attempt_id),
  attempt_id UUID NOT NULL UNIQUE REFERENCES execution_attempts(attempt_id)
 );
 CREATE INDEX retained_local_integration_retry_attempts_integration

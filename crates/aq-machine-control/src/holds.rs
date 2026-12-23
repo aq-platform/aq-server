@@ -162,8 +162,8 @@ pub fn retry_refusal(code: &str) -> String {
     if code == "stall_quarantined" {
         return "Retry refused: the stall ladder quarantined it. Retry with an explicit reason to release the quarantine; stop proof and retained source are still required.".into();
     }
-    // Holds requiring a new source name the fresh retry option.
-    if crate::fresh::supports(code) {
+    // These holds carry their specific fresh-start or reasoned retry instruction.
+    if crate::fresh::supports(code) || code == "retained_integration_attempt_exhausted" {
         return format!("Retry refused: {}.", phrase(code));
     }
     format!(

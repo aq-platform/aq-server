@@ -265,6 +265,8 @@ pub async fn resumable(
 ) -> Result<Result<&'static str, &'static str>, aq_machine_control::Error> {
     Ok(
         match (limit_hold(pool, at, assessment).await?, assessment) {
+            // Retained integration needs task.retry with an explicit owner reason.
+            (Some(code @ "retained_integration_attempt_exhausted"), _) => Err(code),
             (Some(code), _) => Ok(code),
             (None, crate::replacement::Assessment::Blocked(code)) => Err(code),
             (None, _) => Err("task_not_held"),

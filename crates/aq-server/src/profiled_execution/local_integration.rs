@@ -292,14 +292,15 @@ async fn retry_slot(
     sqlx::query_as("SELECT o.operation_id,o.attempt_id FROM task_limit_overrides o
         WHERE o.task_id=$1 AND o.attempt_id=$2 AND o.hold_code='retained_integration_attempt_exhausted'
         AND (EXISTS(SELECT 1 FROM retained_local_integration_attempts a WHERE a.operation_id=$3 AND a.attempt_id=o.attempt_id)
-          OR EXISTS(SELECT 1 FROM retained_local_integration_retry_attempts a WHERE a.integration_operation=$3 AND a.attempt_id=o.attempt_id))
-        AND NOT EXISTS(SELECT 1 FROM retained_local_integration_retry_attempts a WHERE a.predecessor=o.attempt_id)
+          OR EXISTS(SELECT 1 FROM retained_local_integration_retry_attempts a WHERE a.integration_operation=$3 AND a.attempt_id=o.attempt_id)
+          OR o.attempt_id=$4 OR profiled_never_granted_valid(o.attempt_id))
+        AND NOT EXISTS(SELECT 1 FROM retained_local_integration_retry_attempts a WHERE a.operation_id=o.operation_id)
         ORDER BY o.recorded_at_ms,o.operation_id LIMIT 1")
-        .bind(plan.task.task_id).bind(predecessor).bind(plan.operation)
+        .bind(plan.task.task_id).bind(predecessor).bind(plan.operation).bind(plan.predecessor)
         .fetch_optional(db).await.map_err(crate::error::db)
 }
 
-pub(super) async fn retries_available(db: &mut PgConnection) -> Result<bool, AppError> {
+pub(crate) async fn retries_available(db: &mut PgConnection) -> Result<bool, AppError> {
     sqlx::query_scalar("SELECT value::int >= $1 FROM meta WHERE key='state_format_version'")
         .bind(OWNER_RETRIES_FORMAT)
         .fetch_one(db)
@@ -314,7 +315,7 @@ pub(super) async fn owner_retry_ready(db: &mut PgConnection, task: Uuid) -> Resu
     Ok(retry_slot(db, &plan, None).await?.is_some())
 }
 
-pub(super) async fn exhausted(db: &mut PgConnection, task: Uuid) -> Result<bool, AppError> {
+pub(crate) async fn exhausted(db: &mut PgConnection, task: Uuid) -> Result<bool, AppError> {
     let Some(plan) = active(db, task).await? else {
         return Ok(false);
     };

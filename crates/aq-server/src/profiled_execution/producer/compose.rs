@@ -250,7 +250,7 @@ pub async fn compile(
         let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
         super::super::local_integration::active(&mut conn, context.revision.task_id).await?
     };
-    let retained_retry = if predecessor.is_some() && integration.is_some() {
+    let retained_retry = if integration.is_some() {
         let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
         super::super::local_integration::owner_retry_ready(&mut conn, context.revision.task_id)
             .await?
