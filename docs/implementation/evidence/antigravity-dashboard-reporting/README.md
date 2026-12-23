@@ -74,6 +74,16 @@ The first run of the added HTTP test failed on an integer-versus-floating-point
 JSON assertion for the existing OpenAI row. The assertion was corrected and
 the full quota module rerun successfully; no production behavior changed.
 
+AQ's authorized `workspace/fetch` for `main` returned
+`337ffda13b443415a0cde0cc69dc304c7c3a4e10`, already the supplied base.
+`git -C /tmp/aq-sync merge --no-edit origin/main` reported already up to date
+with the complete coverage tree overlaid. AQ's `Merge main` recording retained
+`0f15016187c7e2038428c656e48716d54ae4eb7a`. The resolved tree matches the
+workspace; `git -C /tmp/aq-sync diff --check` passed. No unresolved paths or
+new migrations exist. `python3 scripts/renumber-migrations.py --root /tmp/aq-sync --base origin/main --check`
+reported no renumbering needed, and `python3 scripts/migration_catalog.py`
+passed. A later main advance still requires AQ synchronization before delivery.
+
 AQ recorded the initial coverage/evidence tree as
 `2e1160f0777037d698f93d0fb902b1a68c594f6c`. Starting the hosted `checks`
 playbook through `POST /v1/agent/playbooks/start` returned `overloaded`,
@@ -102,6 +112,10 @@ atomic-replacement/mount diagnostic requests are retained as `7156` and
 they do not identify the cause of the Google reporting failure. No Settings
 or controller credentials were changed. The task remains open for the normal
 refresh and Dashboard readback.
+Session message `b49509d0-2753-4458-9a3e-b6b0c7ef082e` rechecked the live
+nulls at 19:18 UTC and reports the controller's quota reset at 22:00 UTC.
+There is no open owner question for this task; the missing input is the
+authorized operator's diagnostics, rather than an unrequested rollout approval.
 
 After identifying and repairing the live cause under existing rollout
 approvals, record one normal refresh and the resulting Google API row with
