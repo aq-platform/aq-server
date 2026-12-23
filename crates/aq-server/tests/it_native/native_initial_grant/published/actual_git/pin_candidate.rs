@@ -60,42 +60,17 @@ async fn commit_file(dir: &Path, name: &str, text: &str, message: &str) -> Strin
 }
 
 /// A child remote: main A -> B -> C, where C squashes the task tip T onto B.
-<<<<<<< HEAD
 async fn child_remote(mixed: bool) -> ChildCommits {
     let upstream = tempfile::tempdir().unwrap();
     let dir = upstream.path();
     git(dir, &["init", "-q", "-b", "main"]).await;
-    if mixed {
-        mixed_custody::write_pointer(dir, &mixed_custody::asset(false));
-        git(dir, &["add", "design"]).await;
-    }
-    let a = commit_file(dir, "shared.txt", "child A\n", "A").await;
-    let b = commit_file(dir, "shared.txt", "child main B\n", "B").await;
-    git(dir, &["switch", "-q", "-c", "task"]).await;
-    if mixed {
-        mixed_custody::write_pointer(dir, &mixed_custody::asset(true));
-        git(dir, &["add", "design"]).await;
-    }
-=======
-/// A tracks the LFS asset at revision 1; T (so C) changes it to revision 2.
-async fn child_remote() -> ChildCommits {
-    let upstream = tempfile::tempdir().unwrap();
-    let dir = upstream.path();
-    git(dir, &["init", "-q", "-b", "main"]).await;
-    std::fs::create_dir(dir.join("design")).unwrap();
-    std::fs::write(
-        dir.join("design/.gitattributes"),
-        "*.bin filter=lfs diff=lfs merge=lfs -text\n",
-    )
-    .unwrap();
-    std::fs::write(dir.join(ASSET), pointer(&asset(false))).unwrap();
+    mixed_custody::write_pointer(dir, &asset(false));
     git(dir, &["add", "design"]).await;
     let a = commit_file(dir, "shared.txt", "child A\n", "A").await;
     let b = commit_file(dir, "shared.txt", "child main B\n", "B").await;
     git(dir, &["switch", "-q", "-c", "task"]).await;
-    std::fs::write(dir.join(ASSET), pointer(&asset(true))).unwrap();
+    mixed_custody::write_pointer(dir, &asset(true));
     git(dir, &["add", "design"]).await;
->>>>>>> refs/remotes/central/main
     let t = commit_file(dir, "shared.txt", "child task T\n", "T").await;
     git(dir, &["switch", "-q", "main"]).await;
     git(dir, &["merge", "-q", "--squash", "task"]).await;
@@ -331,12 +306,7 @@ async fn qualify_pin_update(mixed: bool, count: usize) {
     let (child_project, child_repository) = (Uuid::new_v4(), Uuid::new_v4());
     rpc(&socket, child_repository, "repo.register", json!({
         "identity":"pin-update-child-fixture","mode":"central","remote_url":child.upstream.path(),
-<<<<<<< HEAD
-        "allow_file_transport":true,"allowed_refs":["refs/heads/main"],
-        "feature_profile":if mixed {"lfs_v1"} else {"no_attributes_v1"}
-=======
         "allow_file_transport":true,"allowed_refs":["refs/heads/main"],"feature_profile":"lfs_v1"
->>>>>>> refs/remotes/central/main
     }))
     .await;
     // Seed verified central LFS bytes for both revisions, as the custody

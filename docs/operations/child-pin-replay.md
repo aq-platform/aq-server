@@ -82,7 +82,6 @@ assets, duplicate child identities, unsafe/overlapping paths, changed staged
 pins, archive shapes, empty/unknown/partial selection and teardown on command
 failure. They are fixture results, not evidence that a real peer or Docker ran.
 
-<<<<<<< HEAD
 The protected custody script also explicitly selects these M10 server cases:
 
 - `native_initial_grant::published::actual_git::pin_candidate::delivered_mixed_child_restores_a_and_c_offline_under_independent_custody`
@@ -122,7 +121,7 @@ retention and Graph integration cases remain in place; passing them separately
 does not establish that full joined scenario. Hosted results for the new
 real-peer and container replay cases must be reported separately from local
 fixture results.
-=======
+
 ## Child-first delivery (M10 joined real-peer case)
 
 `native_initial_grant::published::actual_git::pin_candidate::authorized_pin_update_is_published_only_through_the_real_aq_git_candidate`
@@ -151,4 +150,3 @@ It prints an `m10-child-first` evidence line. The child's delivery is a
 recorded merge-evidence row and the Graph dependency is the offer gate's task
 state, not a live aq-graph; the packaged two-worker image suite does not yet
 run submodule cases. Report those parts separately from this real-peer result.
->>>>>>> refs/remotes/central/main
