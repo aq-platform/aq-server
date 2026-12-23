@@ -887,8 +887,24 @@ pub(super) async fn poll_slot(
             },
         );
     }
+    // A zero-slot or contended poll never reaches `offers`, which checks the
+    // runtime and records it in full. Renewing the boot's last full poll keeps
+    // a node whose slots are busy or held, or that is answered again after
+    // 503 `database_busy`, from being reported `poll_stale` (task 5753153e).
+    let (workspace, answered_at) = (support.workspace, page.server_time_ms as i64);
+    let renew = || {
+        if auth.id() == request.identity.node_id {
+            aq_machine_control::worker_runtime::renew(
+                auth.id(),
+                request.identity.boot_id,
+                workspace,
+                answered_at,
+            );
+        }
+    };
     // Zero-capacity polls deliver cancellation without depending on inventory.
     if request.available.slots == 0 {
+        renew();
         // A node whose inventory the server last refused advertises nothing to offer
         // against; that is the reason, not the zero it then reports.
         let reason = inventory_rejection_reason(state, auth).unwrap_or("zero_available_slots");
@@ -899,6 +915,7 @@ pub(super) async fn poll_slot(
     }
     // Retain one assembler per node/slot across polls.
     let Some(permit) = aq_machine_control::offer_assembly::enter(auth.id(), slot) else {
+        renew();
         diagnostics.record(None, "offer_assembly_contention");
         return Ok(page);
     };
