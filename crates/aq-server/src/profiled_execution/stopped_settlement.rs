@@ -1036,7 +1036,7 @@ fn source_pending(attempt: Uuid) -> (&'static str, Option<ArtifactRef>, Value) {
                 "attempt_id": attempt,
                 "request": "On the assigned worker, run aq-worker --config <worker.toml> reconcile-native --native-config <native.json> --attempt-id <attempt_id>. Resolve any reported retention quota or service refusal and replay the same command."
             },
-            "detail": "The stopped worker has not freed its slot. AQ reconciles effects and checks central source on each pass; local work is still protected."
+            "detail": "The server has no proof that the stopped worker freed its slot. AQ reconciles effects and checks central source on each pass; local work is still protected."
         }),
     )
 }
