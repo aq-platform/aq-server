@@ -5,17 +5,23 @@ The server reads harness facts from one vendored copy of aq-worker's
 `aq-harness-catalog` crate:
 
 - The workspace dependency and crates.io patch select
-  `vendor/aq-harness-catalog-0.1.3` at `=0.1.3`. All five files come from
-  aq-worker at the revision in the source pin below, produced by that
-  revision's `scripts/vendor-harness-catalog.py`. Their sizes and SHA-256
-  digests are in `vendor/aq-harness-catalog-0.1.3-source.json`.
-- `vendor/admission-contract.json` pins admission 0.3.8 from the aq-worker
-  revision it names (slot readoption's `last_output_sequence`, WS2). Its
-  extracted source retains the server's opt-in shared-build-cache capability.
-  The manifest names the five files carrying that extension.
-  Both upstream archives and release manifests are retained in `vendor/`.
-  Admission 0.3.7 remains intact for the preceding release, and catalog 0.1.2
-  and admission 0.3.6 for the one before it.
+  `vendor/aq-harness-catalog-0.1.6` at `=0.1.6`. All five files come from
+  aq-worker `174df47fda8f689b96edf379c0d091e7d3f97bf3` (the merge of
+  "Bump opencode CLI 1.18.35 to 1.19.6", aq-worker #381), produced by that
+  revision's `scripts/vendor-harness-catalog.py`. They are byte-identical to
+  its `aq-harness-catalog-0.1.6` release archive. Their sizes and SHA-256
+  digests are in `vendor/aq-harness-catalog-0.1.6-source.json`. Catalog 0.1.6
+  pins OpenCode 1.19.6 and also carries the worker's earlier Claude 2.1.357
+  (0.1.4) and Codex 0.180.0 (0.1.5) bumps, which the server had not vendored
+  separately. Antigravity is unchanged.
+- `vendor/admission-contract.json` pins admission 0.3.11 from the same
+  revision. Upstream 0.3.11 differs from 0.3.8 only in its version and its
+  exact catalog dependency. Its extracted source retains the server's opt-in
+  shared-build-cache capability. The manifest names the five files carrying
+  that extension. Both upstream archives and release manifests are retained in
+  `vendor/`. Catalog 0.1.3 and admission 0.3.8 remain intact for the preceding
+  release, admission 0.3.7 for the one before it, and catalog 0.1.2 and
+  admission 0.3.6 for the one before that.
 - Catalog 0.1.1 remains available to the retained admission 0.3.5 source.
   Profile validation and selection still refuse the eleven retired Gemini 3
   Antigravity model IDs.
@@ -98,11 +104,18 @@ the next signed server deployment. Restore the previous config together
 with the previous server image on rollback. Older images reject the new
 setting. Keep all prior retained definitions and observations.
 
-### Previous recipe exports
+### Recipe exports
 
-The image and bundle Definition exports in `protocol/harness-catalog-rollout/v2/`
-still match both recipe modes in catalog 0.1.2. The four CLI versions, recipe
-bodies, bundle pins, adapters and profiles are identical to 0.1.1.
+`protocol/harness-catalog-rollout/v3/` holds the `aq-worker ms1-definitions`
+exports of aq-worker `174df47f`, built without default features (image
+recipes) and with `provider_records` (bundle recipes). They match catalog
+0.1.6 in both recipe modes and are byte-identical to that revision's
+`docs/implementation/evidence/opencode-cli-1.19.6/definitions-*.json`.
+The v2 exports are retained unchanged; they match catalog 0.1.2 and 0.1.3.
+
+The OpenCode Ollama and Magnitude route qualification bodies keep
+`cli_version` 1.18.35, matching the bytes that worker revision's node service
+advertises (`crates/aq-node-service/src/ollama_inventory.rs`).
 
 Antigravity node reports advertise the union of runnable models. Selection
 checks the model against the chosen Google credential route as well as the
