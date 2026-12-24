@@ -1,6 +1,7 @@
 //! Durable scoped mail. No terminal, node delivery or human-notification effects.
 use super::*;
 use axum::routing::post;
+pub(crate) mod delivery;
 pub mod global;
 pub(crate) mod session_action;
 
@@ -300,6 +301,11 @@ async fn send(
         at,
     )
     .await?;
+    // Session mail has one recipient attempt: record its delivery intent now, so
+    // an unclaimed message is a pending delivery rather than no record at all.
+    if let Recipient::Session { attempt_id, .. } = request.recipient {
+        delivery::record_intent(tx, request.message_id, attempt_id, at).await?;
+    }
     let response = json!({"api_version":1,"operation_id":request.operation_id,"message_id":request.message_id,"recipient":request.recipient,"thread_id":request.thread_id,"cursor":cursor.to_string(),"disposition":"queued","node_delivery":"not_attempted","harness_delivery":"not_attempted","notification_delivery":"not_attempted"});
     receipt(tx, &actor, request.operation_id, &payload, &response).await?;
     Ok(response)
@@ -734,6 +740,40 @@ fn recipients(b: &Value) -> Result<[Recipient; 2]> {
         },
     ])
 }
+/// Whether the attempt may be handed mail: `message.read` in its frozen profile
+/// or in its sealed launch grants under the project's current ceiling, the same
+/// rule its own inbox read applies. Native launches carry the grant, not the
+/// profile capability.
+async fn may_read_mail(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    attempt: Uuid,
+    binding: &Value,
+    profile: &Value,
+) -> Result<bool> {
+    if profile["capabilities"]
+        .as_array()
+        .is_some_and(|c| c.contains(&json!("message.read")))
+    {
+        return Ok(true);
+    }
+    if !super::grant_check::grant_tables(state) {
+        return Ok(false);
+    }
+    let sealed: Option<Value> =
+        sqlx::query_scalar("SELECT grants FROM agent_launch_grants WHERE attempt_id=$1")
+            .bind(attempt)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let grants = super::grant_check::narrow(
+        state,
+        tx,
+        id(binding, "project_id")?,
+        super::grant_check::sealed(sealed)?,
+    )
+    .await?;
+    Ok(grants.get(aq_agent_grants::op::MESSAGE_READ).is_some())
+}
 async fn node_poll(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -758,10 +798,7 @@ async fn node_poll(
             .bind(r.attempt.attempt_id)
             .fetch_one(&mut *tx)
             .await?;
-    if !profile["capabilities"]
-        .as_array()
-        .is_some_and(|c| c.contains(&json!("message.read")))
-    {
+    if !may_read_mail(&state, &mut tx, r.attempt.attempt_id, &b, &profile).await? {
         return Err(Error("unsupported_capability"));
     }
     let recipients = recipients(&b)?;
