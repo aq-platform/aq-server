@@ -1086,9 +1086,11 @@ class ImageBackend:
             log = re.sub(r"\x1b\[[0-9;]*m", "", self.compose("logs", "--no-color", "server",
                                                              label=f"server-log-{case}", check=False))
             found["server_log_tail"] = log[-6000:]
-            # Distinct refusal checks the server logged (one line each, without the timestamp).
+            # Distinct refusal checks the server logged (one line each, without the timestamp), and
+            # the reason of each native control refusal: the node only sees a redacted 409 `conflict`.
             found["server_refusals"] = sorted({line.split("Z ", 1)[-1][:400] for line in log.splitlines()
-                                               if "aq_refusal" in line})[:20]
+                                               if "aq_refusal" in line
+                                               or "native control request refused" in line})[:20]
             found["handoffs"] = self.rows("SELECT row_to_json(h) FROM attempt_handoffs h", label="all-handoffs")
             found["refusals"] = self.rows("SELECT row_to_json(r) FROM task_offer_refusals r", label="all-refusals")
             # The server's own refusal checks (target aq_refusal), from the owner's platform diagnostics ring.
