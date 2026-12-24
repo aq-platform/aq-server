@@ -584,18 +584,14 @@ async fn reclaim(
         Some((_, true)) => {
             return Err(AppError::DeliveryHoldRefused(
                 RESULT_NOT_HELD,
-                format!(
-                    "hold {} was withdrawn; it cannot approve retained result {result}",
-                    hold
-                ),
+                format!("hold {hold} was withdrawn; it cannot approve retained result {result}"),
             ));
         }
         _ => {
             return Err(AppError::DeliveryHoldRefused(
                 RESULT_NOT_HELD,
                 format!(
-                    "hold {} did not hold retained result {result} of attempt {attempt}; only the hold that names it can approve it",
-                    hold
+                    "hold {hold} did not hold retained result {result} of attempt {attempt}; only the hold that names it can approve it"
                 ),
             ));
         }
@@ -618,7 +614,7 @@ async fn reclaim(
     aq_profiled_state::replacement_sql::lock_release(&mut *tx, task.task, attempt)
         .await
         .map_err(db)?;
-    let (holder, claim_revision): (Option<Uuid>, i64) = sqlx::query_as(
+    let (holder, claim_revision): (Option<Uuid>, Option<i64>) = sqlx::query_as(
         "SELECT (SELECT b.attempt_id FROM execution_attempts b WHERE b.task_id=$1 AND b.holds_task),
            (SELECT record_revision FROM execution_attempts WHERE attempt_id=$2 AND NOT holds_task)",
     )
@@ -635,6 +631,8 @@ async fn reclaim(
             ),
         ));
     }
+    let claim_revision =
+        claim_revision.ok_or_else(|| conflict("retained result's attempt claim changed"))?;
     sqlx::query(
         "INSERT INTO delivery_admission_reclaims
          (operation_id,hold_id,result_id,attempt_id,claim_revision,actor,recorded_at_ms)
