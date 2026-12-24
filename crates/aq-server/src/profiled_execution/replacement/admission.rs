@@ -7,7 +7,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 /// The store format that records delivery hold reclaims.
-const RECLAIM_FORMAT: i32 = 355;
+const RECLAIM_FORMAT: i32 = 356;
 
 pub(crate) async fn result_hold(
     conn: &mut PgConnection,
