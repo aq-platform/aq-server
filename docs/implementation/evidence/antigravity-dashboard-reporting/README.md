@@ -43,6 +43,51 @@ handling, admission policy and provider reporting remain unchanged by this
 task. The delivered changes consist of the collector subprocess regression,
 the database-backed Dashboard regression and this evidence record.
 
+### Delivery sandbox checks and integration
+
+This attempt starts from retained `a53b54e6bd4ca50695c5074ceb2d057419e93f35`.
+The authorized AQ main fetch returned
+`af67d848d84843f63fd0a3b4c1aa8499b9fba306`. After recording the live evidence
+as `9f4ee92ecc8e67cd50080eea918b30a64e97862e`, the temporary verifier merged
+main without conflicts and the complete resolved tree was copied back.
+AQ's merge endpoint recorded `98aaf2ae684bce942bf79f93285f939a2fe962f5`,
+whose two parents were independently verified after fetching the retained
+task branch: the evidence commit and that main revision. The full tracked
+workspace matched the reviewed merged tree. The diff against main contains
+only the two regression tests and this note; no production changes need to
+be retained for this task. There are no unresolved paths or conflict markers.
+
+All checks below ran after integration, on PostgreSQL 17.12, with
+`CARGO_TARGET_DIR=/tmp/aq-target`, `CARGO_HOME=/tmp/aq-cargo` and
+`PYTHONDONTWRITEBYTECODE=1`. Build output and caches remain outside the
+returned workspace. Test discovery initially failed because `HOME` was unset;
+it passed after explicitly configuring the Cargo cache under `/tmp`.
+
+| Command | Result |
+| --- | --- |
+| `python3 scripts/test_provider_usage.py` | 16 passed |
+| `cargo test -p aq-server --locked --test it_dashboard -- dashboard_aggregation::quota::` | 3 passed |
+| `cargo test -p aq-provider-quota --locked` | 16 passed; doc tests passed (0 cases) |
+| `cargo test -p aq-selection --locked --test selection -- antigravity::` | 8 passed |
+| `cargo fmt --all --check` | Passed |
+| `cargo clippy -p aq-server --test it_dashboard --locked -- -D warnings` | Passed |
+| `cargo clippy -p aq-server --test it_dashboard --all-features --locked -- -D warnings` | Passed |
+| `python3 scripts/check-test-targets.py` | All integration entry points have targets |
+| `python3 scripts/check-dashboard-candidate.py` | Passed; 91 bundled files verified (archive integrity, not a live UI check) |
+| `python3 scripts/renumber-migrations.py --root /tmp/aq-sync --base origin/main --check` | No renumbering needed; no task migrations; main newest 0358 |
+| `python3 scripts/migration_catalog.py` | Passed (358) |
+| `git -C /tmp/aq-sync diff --check origin/main` | Passed |
+| `git -c safe.directory=/aq/git-source --git-dir=/aq/git-source merge-base --is-ancestor main 98aaf2ae684bce942bf79f93285f939a2fe962f5` | Passed |
+| `git -c safe.directory=/aq/git-source --git-dir=/aq/git-source diff --check main 98aaf2ae684bce942bf79f93285f939a2fe962f5` | Passed |
+
+No build or test remains running. The earlier hosted-check admission with
+unknown outcome was not duplicated; hosted CI and publication remain for AQ.
+No new deployment, credential change or rollout approval was needed here.
+The owner-supplied live readback above is the installation verification;
+the sandbox tests provide deterministic regression coverage. Migration and
+version numbers remain provisional until delivery. AQ must integrate any
+main advance after the final authorized fetch.
+
 ## Observation path
 
 The owner-reported response has the two Google pools and four null windows.
