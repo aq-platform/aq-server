@@ -5,6 +5,44 @@ Initial server base and deployed revision reported by
 `GET /v1/agent/server/deployment`: `337ffda13b443415a0cde0cc69dc304c7c3a4e10`.
 No credentials or provider login files were read during this investigation.
 
+## Delivery readback (2026-12-24)
+
+The earlier missing-diagnostics and open-task statements below are historical.
+Owner/global-supervisor comment `5c1e6601-5f8a-47bc-96e2-5dfa60fb25b2`
+(2026-12-24 21:40:38 UTC) supplies the authorized live installation recheck
+and directs delivery of the retained regression tests without changing the
+server collection path.
+
+The owner reports that AQ Worker task `20fa9c9b`, “Antigravity login runs
+register no observation source, so events, model and usage are never
+recorded,” is completed. The previous null API readings were missing
+observations, not a server read bug. The earlier bundled Dashboard v0.1.8
+that discarded quota pools has been superseded, and the owner now sees
+Antigravity usage and both pools in the Dashboard header. These are the
+operator's live findings; this sandbox did not inspect credentials or
+perform a separate production refresh or browser capture.
+
+Redacted `dashboard.provider_usage` readback at **2026-12-24T21:38:36Z**,
+provider `google`, field `antigravity_quota_pools`, for the configured account:
+
+| Pool ID / label | Window | Remaining percent | Resets at (UTC) |
+| --- | --- | --- | --- |
+| `gemini` / Gemini Models | `five_hour` | 100 | 2026-12-25T02:38:36Z |
+| `gemini` / Gemini Models | `weekly` | 96.49 | 2026-12-31T01:11:10Z |
+| `claude_and_gpt` / Claude and GPT models | `five_hour` | 100 | null (not reported) |
+| `claude_and_gpt` / Claude and GPT models | `weekly` | 7.49 | 2026-12-27T22:56:44Z |
+
+Every window has observation source `antigravity_cli_usage`, quality
+`reported`, coverage `complete`, and `fresh_until = observed_at + 2 minutes`.
+These readings were fresh at the operator's readback; this record does not
+extend their freshness. No reset is inferred for the unreported reset.
+Account identity and login material are omitted. This evidence closes the
+previous operator-input gap for criteria 1, 2 and 6 under the existing rollout
+approvals, as explicitly directed by the owner. Server collection, credential
+handling, admission policy and provider reporting remain unchanged by this
+task. The delivered changes consist of the collector subprocess regression,
+the database-backed Dashboard regression and this evidence record.
+
 ## Observation path
 
 The owner-reported response has the two Google pools and four null windows.
