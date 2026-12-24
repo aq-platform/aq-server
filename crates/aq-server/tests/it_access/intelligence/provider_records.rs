@@ -6,6 +6,7 @@ use aq_selection::InstalledHarness;
 use aq_server::profiled_execution::producer::result_startup_accepts;
 
 mod cutover;
+mod sign_in;
 
 const STARTUP: &str = include_str!("../../fixtures/agent-result-startup-v1.md");
 
@@ -688,6 +689,12 @@ async fn login_import_versions_refusals_and_private_receipts() {
     let (status, first) = call(&app, path, Some(command(body.clone())), Session::Owner).await;
     assert_eq!(status, StatusCode::OK, "{first}");
     assert_eq!(first["version"], 1);
+    // Google has no qualified read-only probe: explicitly unknown.
+    assert_eq!(
+        first["sign_in"],
+        json!({"state": "unknown", "reason": "no_live_probe",
+            "evidence_at_ms": null, "fresh_until_ms": null})
+    );
     let (_, replay) = call(&app, path, Some(command(body.clone())), Session::Owner).await;
     assert_eq!(replay, first);
     let mut newer = login.clone();

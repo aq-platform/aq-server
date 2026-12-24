@@ -12,9 +12,20 @@ pub(crate) fn project(
         now,
     )
 }
+/// The inventory's copy of a credential's sign-in state.
+pub(crate) fn quota_sign_in(sign_in: aq_login_store::sign_in::SignIn) -> aq_provider_quota::SignIn {
+    let ms = |at: Option<i64>| at.and_then(|at| u64::try_from(at).ok());
+    aq_provider_quota::SignIn {
+        state: sign_in.state.code(),
+        reason: sign_in.reason.map(|r| r.code()),
+        evidence_at_ms: ms(sign_in.evidence_at_ms),
+        fresh_until_ms: ms(sign_in.fresh_until_ms),
+    }
+}
 /// [`project`] plus the typed `needs_reload` state of each credential profile
 /// (and its account) whose stored login the provider refused
-/// (`provider.credential.reload` clears it).
+/// (`provider.credential.reload` clears it), and the sign-in state of each
+/// profile and account (`aq_login_store::sign_in`).
 pub(crate) async fn project_with_state(
     state: &AppState,
     now: u64,
@@ -26,6 +37,21 @@ pub(crate) async fn project_with_state(
         return Ok(accounts);
     };
     let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
+    let now_ms = i64::try_from(now).map_err(|_| AppError::Internal)?;
+    let signs = aq_login_store::sign_in::states(&mut conn, registry, now_ms).await?;
+    for (credential, sign_in) in registry.credentials.iter().zip(signs) {
+        aq_provider_quota::inventory::set_sign_in(
+            &mut accounts,
+            (&credential.provider, &credential.account_reference),
+            (
+                &aq_login_store::identity(&credential.profile),
+                credential.revision,
+            ),
+            quota_sign_in(sign_in),
+        );
+    }
+    aq_provider_quota::inventory::summarize_sign_in(&mut accounts);
+    accounts.sign_in_fresh_for_ms = Some(aq_login_store::sign_in::FRESH_FOR_MS as u64);
     for marked in aq_login_store::rotation::needs_reload(&mut conn, registry).await? {
         let credential = &registry.credentials[marked.index];
         aq_provider_quota::inventory::mark_needs_reload(
