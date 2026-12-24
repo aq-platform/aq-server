@@ -576,7 +576,9 @@ pub async fn record_release(
     release: &crate::replacement::Replacement,
     now: u64,
 ) -> Result<(), aq_machine_control::Error> {
-    sqlx::query("INSERT INTO profiled_replacement_releases(attempt_id,task_id,reason,stop_receipt_digest,retained_source_receipt_digest,effect_reconciliation_receipt_digest,attempts_started,recorded_at_ms) VALUES($1,$2,'failed_attempt_replacement',$3,$4,$5,$6,$7)")
+    // A delivery hold release can reclaim a released claim (Task aaa2b304).
+    // Its first immutable release record then authorizes this release too.
+    sqlx::query("INSERT INTO profiled_replacement_releases(attempt_id,task_id,reason,stop_receipt_digest,retained_source_receipt_digest,effect_reconciliation_receipt_digest,attempts_started,recorded_at_ms) VALUES($1,$2,'failed_attempt_replacement',$3,$4,$5,$6,$7) ON CONFLICT (attempt_id) DO NOTHING")
             .bind(release.predecessor)
             .bind(task)
             .bind(release.stop_receipt.digest.as_str())
