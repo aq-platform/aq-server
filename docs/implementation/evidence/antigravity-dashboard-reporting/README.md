@@ -278,3 +278,34 @@ registration does not issue the explicit Owner-only suspension request
 `aa2041ac-a914-4c64-833d-efc62396baab` requests that operational action or
 continuation instructions. The wait remains pending; AQ must account for it
 at handoff. No diagnostic reply or suspension instruction has arrived.
+
+### Later main integration
+
+A subsequent authorized main fetch returned
+`1424e7608fd9b169452e217d18eedaee5e06af00`, advancing beyond the earlier
+`c3bf8b40` checks above. Its worker capability-refresh change adds migration
+0352 and does not modify quota collection, projection or admission. The
+temporary verifier merged that target without conflicts, preserving the
+latest investigation notes. AQ recorded the resolved tree with both parents
+as `0382e403ce653a4e7ca4b36fa94db60a626e2716` before further edits.
+
+Post-integration checks:
+
+| Command | Result |
+| --- | --- |
+| `python3 scripts/renumber-migrations.py --root /tmp/aq-sync --base origin/main --check` | No renumbering needed; no new task migrations |
+| `python3 scripts/migration_catalog.py` | Passed (352) |
+| `cargo fmt --all --check` | Passed |
+| `cargo test -p aq-server --locked --test it_dashboard -- dashboard_aggregation::quota::` | 3 passed on PostgreSQL 17.12 |
+
+The post-integration test rebuild completed in 10m32s; the quota tests then
+finished in 5.41s. All builds and tests were allowed to finish. The collector,
+provider-quota and selection sources are unchanged by this main advance;
+their earlier focused results above remain applicable.
+
+`cargo clippy -p aq-server --test it_dashboard --all-features --locked -- -D warnings`
+also passed on the integrated tree (4m27s). No build or test remains running.
+The supervisor's operational suspension/continuation instruction requested
+in `aa2041ac-a914-4c64-833d-efc62396baab` is still missing, as are the selected
+operator's diagnostics. The original owner question remains answered. No
+live reporting repair or successful native parking is claimed.
