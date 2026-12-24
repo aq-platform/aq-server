@@ -428,6 +428,13 @@ had no journal. Only an operator's replay of the original aq-git request
 (the same operation UUID, source and target ref, commit and absent-branch lease)
 completed it. Even then no pull request was opened until the operator opened one.
 
+A publication with Git LFS objects uploads them before it dispatches. If that
+upload fails, its journal stays pending at `phase: lfs_range_validated` without
+an error, so the cause comes from the failed reply. The operation then stays
+`running` with `lfs_publication_wait`, and the host sends the same aq-git request
+again every `github_poll_interval_ms` until the upload succeeds. This phase counts
+as a pre-dispatch intent below.
+
 Journal reads now report `phase: "intent"`, and an aq-git `operation_not_found`
 reads as `state: "absent"` instead of `unavailable`. When the selected journal
 proves nothing (a pre-dispatch intent, absent or unreadable), the host's
