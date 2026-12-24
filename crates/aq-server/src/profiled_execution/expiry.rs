@@ -245,6 +245,7 @@ pub async fn run(state: AppState, stop: watch::Receiver<bool>) {
             return std::future::pending::<()>().await;
         }
         let mut sweep = super::stopped_settlement::Sweep::default();
+        let mut reboots = super::reboot_stop::Sweep::default();
         let mut ticks = tokio::time::interval_at(
             tokio::time::Instant::now() + STOPPED_SWEEP_EVERY,
             STOPPED_SWEEP_EVERY,
@@ -252,6 +253,16 @@ pub async fn run(state: AppState, stop: watch::Receiver<bool>) {
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticks.tick().await;
+            // A rebooted node's released slot proves its old attempts stopped;
+            // the settlement page below then settles their effects and source.
+            match reboots.tick(&stopped_state).await {
+                Ok(progress) if progress.closed > 0 => tracing::info!(
+                    proven = progress.closed,
+                    "reboot stops proven for attempts of rebooted nodes"
+                ),
+                Ok(_) => {}
+                Err(error) => tracing::warn!(?error, "reboot stop sweep deferred"),
+            }
             match sweep.tick(&stopped_state).await {
                 Ok(progress) => tracing::debug!(
                     inspected = progress.inspected,
