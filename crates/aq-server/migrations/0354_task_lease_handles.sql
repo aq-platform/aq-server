@@ -20,4 +20,4 @@ CREATE UNIQUE INDEX task_lease_handles_live
     WHERE released_at_ms IS NULL;
 SET LOCAL lock_timeout TO DEFAULT;
 
-UPDATE meta SET value='353' WHERE key='state_format_version';
+UPDATE meta SET value='354' WHERE key='state_format_version';
