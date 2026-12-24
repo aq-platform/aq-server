@@ -21,7 +21,7 @@ fn long() -> PhasePolicy {
 fn claude(capabilities: &[&str]) -> LaunchManifest {
     let mut m = manifest();
     m.harness.harness = Text::new("claude").unwrap();
-    m.harness.cli_version = Text::new("2.1.318").unwrap();
+    m.harness.cli_version = Text::new(aq_harness_catalog::CLAUDE_CLI_VERSION).unwrap();
     m.harness.adapter.id = Text::new("aq.claude-result-local-adapter").unwrap();
     m.terminal.input_enabled = false;
     m.harness.required_capabilities = capabilities
@@ -62,8 +62,10 @@ fn long_phase_claude_manifest_requires_container_confinement() {
         "terminal input"
     );
     let mut other = with(&[container]);
-    other.harness.cli_version = Text::new("2.1.319").unwrap();
-    assert!(long().validate_for_manifest(&other).is_err(), "other CLI");
+    for version in ["2.1.318", "2.1.319"] {
+        other.harness.cli_version = Text::new(version).unwrap();
+        assert!(long().validate_for_manifest(&other).is_err(), "{version}");
+    }
 }
 
 fn codex_sandbox(capabilities: &[&str]) -> LaunchManifest {
