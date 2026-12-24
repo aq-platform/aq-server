@@ -177,6 +177,30 @@ pub(crate) async fn fence_for_preparation(
         .fence(state, tx, decision)
         .await
 }
+/// A new initial grant is an admission decision. Swarm limits lowered after
+/// the offer (a provider limit set to zero included) refuse it; the offered
+/// reservation itself is not counted. Preparation alone stays admitted, and an
+/// exact grant replay is not a new grant.
+pub(crate) async fn fence_capacity_for_grant(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    decision: &Decision,
+    attempt: Uuid,
+) -> Result<()> {
+    let choice = &decision
+        .outcome
+        .resolved
+        .as_ref()
+        .ok_or_else(|| conflict("decision has no eligible selection"))?
+        .choice;
+    let cell = aq_swarm_settings::placement::cell(&decision.inputs, choice);
+    match aq_swarm_settings::admission::check_reservation(tx, Some(&cell), attempt)
+        .await
+        .map_err(db)?
+    {
+        Some(reason) => Err(conflict(reason)),
+        None => Ok(()),
+    }
+}
 async fn fence_retained_decision(
     state: &AppState,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,

@@ -239,7 +239,7 @@ pub async fn override_budget(
     }
     let anchored = !o.attempt_id.is_nil();
     let known = (code != super::local_integration::ATTEMPT_CONFLICT || anchored)
-        && (holds::is_budget_hold(code) || code == "stall_quarantined")
+        && holds::overridable(code)
         && holds::has_overrides(&mut tx).await.map_err(internal)?;
     let latest = if anchored {
         aq_machine_control::owner_retry::predecessor(&mut tx, task).await
