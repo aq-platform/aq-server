@@ -945,3 +945,24 @@ inbox shows the same receipt, and AQ resumes eligible work through the
 original wait. Repeated requests for the same publication revision share
 one recipient comment. Approval questions, retry holds, and retained
 source custody continue through their own flows.
+
+### Approve existing Home branches
+
+The owner and global supervisor may use `project.binding.refs.add` or
+`project.binding.refs.remove` with `project.admin`, a `project_id`, the current
+`expected_revision` from `project.show`, a short exact `branch`, and an
+`operation_id`. Replay the same ID and arguments after an uncertain response.
+Read the authoritative approvals with `project.binding.refs.show`. These
+commands change only source `allowed_refs`; publication `allowed_targets` stay
+unchanged. Project supervisors must request approval from the owner or global
+supervisor rather than perform it themselves.
+
+The remote must already have an added branch (`branch_not_found` otherwise).
+Patterns, invalid names and try refs are refused (`invalid_branch`). Removal
+protects `main` and the project's target (`protected_branch`); stale revisions
+return `revision_conflict`. A binding change advances its generation and the
+project revision, records an audit receipt, and lets held `git-branch` tasks
+re-evaluate on their next scheduling pass without editing their labels.
+For owner-authored PRs held as `pull_request_not_recorded`, approve the Home
+branch with `project.binding.refs.add`, then replace `git-pr:<number>` with
+`git-branch:<branch>`. See [task workspaces](task-workspaces.md) for commands.

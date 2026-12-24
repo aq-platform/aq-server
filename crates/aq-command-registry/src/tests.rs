@@ -2850,3 +2850,33 @@ fn workspace_approval_choice_is_published_on_supervisor_questions() {
     }
     assert!(published["commands"].as_array().unwrap().contains(expected));
 }
+
+#[test]
+fn home_ref_commands_forward_exact_branch_mutations_and_reads() {
+    let registry = Registry::new(&actions()).unwrap();
+    let project = Uuid::new_v4();
+    for action in ["add", "remove"] {
+        let name = format!("project.binding.refs.{action}");
+        let command = registry.get(&name).unwrap();
+        assert_eq!(command.kind, Kind::Mutation);
+        assert!(available(command, Some(Principal::Owner), None).is_ok());
+        assert!(available(command, Some(Principal::Agent), None).is_err());
+        let route = command.owner.unwrap();
+        let forwarded = command
+            .forward(
+                &route,
+                &request(json!({"project_id":project,
+            "operation_id":Uuid::new_v4(),"expected_revision":1,"branch":"release/foo"})),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            forwarded.uri,
+            format!("/api/projects/{project}/binding/refs/{action}")
+        );
+        assert_eq!(forwarded.body.unwrap()["branch"], "release/foo");
+    }
+    let read = registry.get("project.binding.refs.show").unwrap();
+    assert_eq!(read.kind, Kind::Read);
+    assert_eq!(read.owner.unwrap().path, "/api/projects/{id}/binding/refs");
+}
