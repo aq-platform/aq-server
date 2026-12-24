@@ -18,8 +18,15 @@
 //! that delivery has confirmed or is completing, and a result whose task
 //! completion is recorded; those owners keep it.
 //!
-//! A verified stop without a result immediately reconciles the ledger and checks central
-//! source custody. A typed recovery blocker protects a worker that may still be
+//! A verified stop, with or without a result, immediately reconciles the ledger.
+//! The Stopped route runs that first pass before it acknowledges the stop
+//! ([`settle_at_stop`]); the worker frees its slot only after the
+//! acknowledgement, so effects known at the stop are recorded before the slot
+//! release. An operation still in flight at the stop is recorded by the sweep
+//! once its dispatch owner finishes it, whether or not the slot is free by then.
+//! Each row's `recorded_at_ms` is when its current trigger was recorded, never
+//! earlier than the evidence that trigger cites (`trigger_at_ms`).
+//! A typed recovery blocker protects a worker that may still be
 //! copying final work or reporting its result: neither an intermediate pushed
 //! branch nor terminal custody confirmation ends that finishing interval.
 //! That fallback is allowed once the worker
@@ -304,6 +311,42 @@ pub async fn settle(state: &AppState, attempt: Uuid) -> Result<Settlement, AppEr
     }
 }
 
+/// The bound of the effects pass the Stopped route runs before it answers.
+const AT_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The first settlement pass of a just-recorded stop, run by the Stopped route
+/// before it acknowledges the stop. The worker frees its slot only after that
+/// acknowledgement, so effects known at the stop (every operation final, or
+/// none) are recorded before the slot release. It reads no aq-git: source stays
+/// with the sweep. A refusal, a timeout or an operation still in flight leaves
+/// the effects to the sweep, which records them once they are known.
+pub async fn settle_at_stop(state: &AppState, attempt: Uuid) -> Result<Settlement, AppError> {
+    let pass = async {
+        let node: Option<Uuid> = sqlx::query_scalar(
+            "SELECT node_id FROM execution_attempts WHERE attempt_id=$1 AND kind='profiled_v1'",
+        )
+        .bind(attempt)
+        .fetch_optional(&state.store.pool)
+        .await
+        .map_err(db)?;
+        let Some(node) = node else {
+            return Ok(Settlement::NotDue("not_a_profiled_attempt"));
+        };
+        Ok(match settle_pass(state, (attempt, node), None).await? {
+            Pass::Done(settlement) => settlement,
+            Pass::ReadBranch { changed: true } => Settlement::Partial,
+            Pass::ReadBranch { changed: false } => Settlement::Unchanged,
+        })
+    };
+    tokio::time::timeout(AT_STOP_TIMEOUT, pass)
+        .await
+        .unwrap_or_else(|_| {
+            Err(AppError::UpdatesUnavailable(
+                "stopped attempt settlement timed out".into(),
+            ))
+        })
+}
+
 /// One pass under the locks. `branch` is `None` until the task branch was read.
 async fn settle_pass(
     state: &AppState,
@@ -373,7 +416,11 @@ async fn settle_pass(
             (false, slot) if hot.execution_deadline_ms.is_some_and(|at| now >= at) => {
                 (Trigger::DeadlineExpired, slot)
             }
-            (false, slot) if reported.is_none() => (Trigger::StopRecorded, slot),
+            // Effects are reconciled from the verified stop on, with or
+            // without a result, so they never wait for the slot release.
+            (false, slot) if reported.is_none() || !effects_settled => {
+                (Trigger::StopRecorded, slot)
+            }
             (false, _) => {
                 tx.commit().await.map_err(db)?;
                 return done(Settlement::NotDue("slot_still_held"));
@@ -400,9 +447,18 @@ async fn settle_pass(
         _ => return Err(AppError::Internal),
     };
     let mut changed = false;
+    // The server time of the fact the trigger cites. It is never later than
+    // `now`, the row's `recorded_at_ms` when the trigger is first recorded.
+    let trigger_at = match trigger {
+        Trigger::StopRecorded => stopped_at,
+        Trigger::SlotFreed => slot["report_received_at_ms"].as_u64(),
+        Trigger::ReportOverdue => stopped_at.map(|at| at + REPORT_OVERDUE_MS),
+        Trigger::DeadlineExpired => hot.execution_deadline_ms,
+        Trigger::LaunchRefused => refused.as_ref().and_then(|r| r["recorded_at_ms"].as_u64()),
+    };
     let mut evidence = json!({
-        "attempt_id": attempt, "trigger": trigger.name(), "stopped": stop,
-        "stopped_at_ms": stopped_at, "slot": slot, "observed_at_ms": now,
+        "attempt_id": attempt, "trigger": trigger.name(), "trigger_at_ms": trigger_at,
+        "stopped": stop, "stopped_at_ms": stopped_at, "slot": slot, "observed_at_ms": now,
         "terminal_retention_confirmed": custody_confirmed,
     });
     if let Some(reported) = &reported {
@@ -436,7 +492,9 @@ async fn settle_pass(
     let source_disposition = if retained {
         Some("retained")
     } else if !source_ready {
-        let (disposition, _, fact) = source_pending(attempt, custody_confirmed);
+        // A reported result is not owed any more; only its source may be.
+        let (disposition, _, fact) =
+            source_pending(attempt, custody_confirmed && reported.is_none());
         evidence["source"] = fact;
         Some(disposition)
     } else if needs_branch {
@@ -740,10 +798,16 @@ async fn slot_freed_locked(
         }
         (Some(_), Some(_)) => (true, "slot_reported_free"),
     };
+    // `observed_at_ms` is the worker's clock; `report_received_at_ms` is the
+    // server's and is what a `slot_freed` trigger cites.
+    let received = report
+        .and(observation.age_ms)
+        .map(|age| now.saturating_sub(age));
     Ok((
         freed,
         json!({"slot": slot, "report_state": observation.state, "report_age_ms": observation.age_ms,
-            "report_observed_at_ms": report.map(|r| r.observed_at_ms), "reason": reason}),
+            "report_observed_at_ms": report.map(|r| r.observed_at_ms),
+            "report_received_at_ms": received, "reason": reason}),
     ))
 }
 
@@ -1085,6 +1149,13 @@ async fn end_push_owed(
 }
 
 /// Upserts the attempt's row when its trigger or a disposition changed.
+///
+/// `recorded_at_ms` is when the row's current trigger was recorded: a new
+/// trigger rewrites it, and while the trigger is unchanged the evidence it
+/// cites (`slot`, `trigger_at_ms`) is kept from that pass. So the row is never
+/// older than its trigger evidence, even when a pass before the slot release
+/// first created it as `stop_recorded`. A row written before `trigger_at_ms`
+/// existed is rewritten like a new trigger.
 async fn record_locked(
     tx: &mut Transaction<'_, Postgres>,
     (attempt, task): (Uuid, Uuid),
@@ -1101,8 +1172,15 @@ async fn record_locked(
          ON CONFLICT(attempt_id) DO UPDATE SET trigger=EXCLUDED.trigger,
             effects_disposition=EXCLUDED.effects_disposition,
             source_disposition=EXCLUDED.source_disposition,
-            evidence=stopped_attempt_settlements.evidence || EXCLUDED.evidence,
-            updated_at_ms=GREATEST(stopped_attempt_settlements.recorded_at_ms,EXCLUDED.updated_at_ms)
+            evidence=stopped_attempt_settlements.evidence || CASE
+              WHEN stopped_attempt_settlements.trigger=EXCLUDED.trigger
+                AND stopped_attempt_settlements.evidence->'trigger_at_ms' IS NOT NULL
+              THEN EXCLUDED.evidence - 'slot' - 'trigger_at_ms' ELSE EXCLUDED.evidence END,
+            recorded_at_ms=CASE WHEN stopped_attempt_settlements.trigger=EXCLUDED.trigger
+                AND stopped_attempt_settlements.evidence->'trigger_at_ms' IS NOT NULL
+              THEN stopped_attempt_settlements.recorded_at_ms ELSE EXCLUDED.recorded_at_ms END,
+            updated_at_ms=GREATEST(stopped_attempt_settlements.recorded_at_ms,EXCLUDED.recorded_at_ms,
+              EXCLUDED.updated_at_ms)
          WHERE (NOT $8 OR stopped_attempt_settlements.effects_disposition
                    IS DISTINCT FROM EXCLUDED.effects_disposition
                    OR stopped_attempt_settlements.source_disposition IN ('worker_source_pending','worker_report_pending'))
