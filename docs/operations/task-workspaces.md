@@ -69,8 +69,34 @@ and slash-separated components. Patterns and try refs are refused.
 AQ retains each additional branch through the current repository binding.
 Its `allowed_refs` must include the full name, such as
 `refs/heads/release/foo`. An unapproved request produces a readiness reason
-on the requesting task. Check the branch name and binding or remove the
-request. An offer freezes the approved heads and handles. Changing a label
+on the requesting task. The owner or global supervisor can approve an existing
+remote branch with `project.binding.refs.add` (`project.admin`):
+
+```sh
+aq run project.show --param project_id=<project-id>
+aq run project.binding.refs.add --param project_id=<project-id> \
+  --param operation_id=<new-uuid> --param expected_revision:=<revision> \
+  --param branch=release/foo
+aq run project.binding.refs.show --param project_id=<project-id>
+```
+
+Use the revision returned by `project.show`. Repeat an uncertain mutation with
+exactly the same `operation_id` and arguments; replay is a no-op. A stale
+revision returns `revision_conflict`. Patterns, invalid names and `aq-try/`
+refs return `invalid_branch`; a missing remote branch returns `branch_not_found`
+and the original approvals are restored. Retry after pushing it with a new
+operation ID and the current revision.
+
+`project.binding.refs.remove` takes the same arguments and removes an exact
+approval. Removing `main` or the project's publication target returns
+`protected_branch`. Both mutations preserve `allowed_targets`: they approve
+source history only, never another publication destination. Binding generations
+and project revisions advance when the binding changes. Held tasks re-evaluate
+on the next scheduling pass; their existing `git-branch` labels need no edit.
+Project supervisors can request approval from the owner or global supervisor,
+but cannot perform these mutations.
+
+An offer freezes the approved heads and handles. Changing a label
 or advancing a branch cannot extend an existing offer.
 
 ### Retained results as verification input
@@ -100,6 +126,11 @@ Otherwise the task is held with `verification_result_unavailable`, whose
 The hold stays until an offer of the task is published.
 
 ### Pull request heads
+
+For an owner-authored PR that AQ did not open, `pull_request_not_recorded`
+points to `project.binding.refs.add`: have the owner or global supervisor
+approve its Home branch, then replace `git-pr:<number>` with
+`git-branch:<branch>`. This does not import fork heads.
 
 A task that works on an open pull request (a rebase or repair of its branch)
 names it with `git-pr:<number>`, the plain decimal pull request number. The

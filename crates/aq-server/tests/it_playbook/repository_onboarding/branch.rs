@@ -8,12 +8,12 @@ use aq_delivery::{project_execution, repository_onboarding::derived};
 
 const RELEASE: &str = "release/v1.4.0";
 
-struct Project {
-    o: Onboarding,
-    id: Uuid,
+pub(super) struct Project {
+    pub(super) o: Onboarding,
+    pub(super) id: Uuid,
 }
 impl Project {
-    async fn registered() -> Self {
+    pub(super) async fn registered() -> Self {
         let o = project_fixture().await;
         let op = Uuid::new_v4();
         let (status, saved) = call(&o.app, PATH, Some(request_body(op, "existing")), OWNER).await;
@@ -25,7 +25,12 @@ impl Project {
             id: derived(op, "project"),
         }
     }
-    async fn post(&self, suffix: &str, body: &Value, email: &str) -> (StatusCode, Value) {
+    pub(super) async fn post(
+        &self,
+        suffix: &str,
+        body: &Value,
+        email: &str,
+    ) -> (StatusCode, Value) {
         let uri = format!("/api/projects/{}/{suffix}", self.id);
         call(&self.o.app, &uri, Some(body.clone()), email).await
     }
@@ -37,7 +42,7 @@ impl Project {
         let (status, paused) = self.post("pause", &body, OWNER).await;
         assert_eq!(status, StatusCode::OK, "{paused}");
     }
-    async fn record(&self) -> Value {
+    pub(super) async fn record(&self) -> Value {
         let uri = format!("/api/projects/{}", self.id);
         call(&self.o.app, &uri, None, OWNER).await.1
     }
