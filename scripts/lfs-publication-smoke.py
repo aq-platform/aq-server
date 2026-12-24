@@ -92,6 +92,7 @@ def openssl(*args):
 class ImageBackend(custody.ImageBackend):
     slots = 2
     profiled_code = FOLLOW_MAIN
+    available = False
 
     def identities(self):
         return {**super().identities(), "scenario": "lfs-publication/v1",
@@ -233,9 +234,21 @@ class ImageBackend(custody.ImageBackend):
 
     def profiled(self, command):
         # The primary source is main's current commit: fetch it before every use.
-        if command == "observe":
-            super().profiled("sync")
-        return super().profiled(command)
+        if command != "observe":
+            return super().profiled(command)
+        super().profiled("sync")
+        # Production attests availability with the owner's switch. A posted observation goes stale
+        # in 30 s, and each renewal refuses every launch it falls into (offered, not yet proposed).
+        if not self.available:
+            operation = str(uuid.uuid4())
+            self.http(f"{self.server}/api/v1/actions", {
+                "operation_id": operation, "kind": "swarm.availability.set", "expected_versions": {},
+                "subject": {"type": "swarm", "id": "owner-availability"},
+                "payload": {"operation_id": operation, "available": True, "expected_generation": "1"}},
+                expected=(200, 201, 202))
+            self.available = self.rows("SELECT to_json(available) FROM owner_availability",
+                                       label="publication-available") == [True]
+        return None
 
     # Attempts --------------------------------------------------------------
 
