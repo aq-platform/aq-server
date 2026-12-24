@@ -81,7 +81,7 @@ pub struct Operation {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[schemars(extend("maxProperties" = 32))]
     pub current_versions: BTreeMap<String, String>,
-    /// Why a `rejected` operation was refused, when its domain owner names a reason (absent
+    /// Why a non-confirmed operation did not confirm, when its domain owner names a reason (absent
     /// otherwise). `busy`: the owner's rows were contended, nothing was changed, and a new
     /// submission may succeed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,7 +118,7 @@ impl Operation {
                         .all(|(k, v)| safe(k, 128) && revision(v))))
             && outcome
                 .reason
-                .is_none_or(|r| outcome.disposition == Disposition::Rejected && valid_reason(r))
+                .is_none_or(|r| outcome.disposition != Disposition::Confirmed && valid_reason(r))
             && outcome.activation.is_none_or(|counts| {
                 outcome.disposition == Disposition::Confirmed
                     && counts.activated as usize == outcome.affected_entities.len()
@@ -235,7 +235,7 @@ pub struct Outcome {
     pub affected_entities: Vec<EntityRef>,
     /// Conflict evidence only: the live versions a caller must refresh to.
     pub current_versions: BTreeMap<String, String>,
-    /// Rejection only: the reason code the operation records (see [`Operation::reason`]).
+    /// Reason code for a non-confirmed operation (see [`Operation::reason`]).
     pub reason: Option<&'static str>,
     pub activation: Option<ActivationCounts>,
 }
