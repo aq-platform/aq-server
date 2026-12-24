@@ -1,13 +1,91 @@
 use super::*;
 
-fn tables(_state: &AppState) -> bool {
+fn tables(state: &AppState) -> bool {
+    since(state, 315)
+}
+
+fn since(_state: &AppState, _format: u32) -> bool {
     #[cfg(feature = "test-support")]
     return _state
         .store
         .fixture_profile
-        .is_none_or(|version| version >= 315);
+        .is_none_or(|version| version >= _format);
     #[cfg(not(feature = "test-support"))]
     true
+}
+
+/// Retain the task's leased commit under a recorded handle. The row precedes
+/// the Git operation of the same ID, so a repeat after a crash or a lost reply
+/// completes that operation instead of retaining the commit twice.
+pub(super) async fn hold_lease(state: &AppState, parent: Parent<'_>) -> Result<Uuid> {
+    let handle: Uuid = sqlx::query_scalar(
+        "INSERT INTO task_lease_handles AS h
+           (handle,task_id,repository_id,binding_generation,commit_oid,used_at_ms)
+         VALUES ($1,$2,$3,$4,$5,$6)
+         ON CONFLICT (task_id,repository_id,binding_generation,commit_oid) WHERE released_at_ms IS NULL
+         DO UPDATE SET used_at_ms=GREATEST(h.used_at_ms,EXCLUDED.used_at_ms) RETURNING handle",
+    )
+    .bind(Uuid::new_v4())
+    .bind(parent.task)
+    .bind(parent.repository.id)
+    .bind(parent.repository.generation as i64)
+    .bind(parent.commit)
+    .bind((state.clock)().timestamp_millis())
+    .fetch_one(&state.store.pool)
+    .await
+    .map_err(crate::error::db)?;
+    let target = aq_delivery::commands::GitTarget {
+        repository_id: parent.repository.id,
+        binding_generation: parent.repository.generation,
+    };
+    aq_delivery::commands::SocketGit::new(&runtime(state)?.config.git_socket)
+        .retain_source(&target, handle, parent.commit)
+        .await
+        .map_err(|error| {
+            tracing::warn!(%handle, task = %parent.task, ?error, "leased commit was not retained");
+            pending()
+        })?;
+    Ok(handle)
+}
+
+/// Release the lease handles of tasks that no attempt holds, whose LFS custody
+/// finished and that no offer used for the retention age.
+async fn release_leases(state: &AppState) -> Result<()> {
+    use crate::profiled_execution::git_grant::workspaces::extensions::registered;
+    let now = (state.clock)().timestamp_millis();
+    let max_age = i64::try_from(runtime(state)?.config.max_age)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1000);
+    let rows: Vec<(Uuid, Uuid, i64)> = sqlx::query_as(
+        "SELECT h.handle,h.repository_id,h.binding_generation FROM task_lease_handles h
+         WHERE h.released_at_ms IS NULL AND h.used_at_ms <= $1
+           AND NOT EXISTS (SELECT 1 FROM execution_attempts a WHERE a.task_id=h.task_id AND a.holds_task)
+           AND NOT EXISTS (SELECT 1 FROM lfs_source_receipts r
+                           WHERE r.task_id=h.task_id AND r.released_at_ms IS NULL)
+         ORDER BY h.used_at_ms,h.handle LIMIT 8",
+    )
+    .bind(now.saturating_sub(max_age))
+    .fetch_all(&state.store.pool)
+    .await
+    .map_err(crate::error::db)?;
+    for (handle, id, generation) in rows {
+        let repo = Repository {
+            id,
+            generation: generation as u64,
+        };
+        let reason = "AQ task lease custody finished";
+        if let Err(error) = registered::release(state, repo, handle, Uuid::new_v4(), reason).await {
+            tracing::warn!(%handle, ?error, "task lease retention release deferred");
+            continue;
+        }
+        sqlx::query("UPDATE task_lease_handles SET released_at_ms=$2 WHERE handle=$1")
+            .bind(handle)
+            .bind(now)
+            .execute(&state.store.pool)
+            .await
+            .map_err(crate::error::db)?;
+    }
+    Ok(())
 }
 
 /// Called by the settled-task sweep. A retained result/checkpoint or live base
@@ -40,6 +118,9 @@ pub(crate) async fn collect(state: &AppState, task: Uuid) -> Result<()> {
 pub(crate) async fn reconcile(state: &AppState) -> Result<()> {
     if !tables(state) {
         return Ok(());
+    }
+    if since(state, 353) {
+        release_leases(state).await?;
     }
     let now = (state.clock)().timestamp_millis();
     let pins: Vec<Uuid> = sqlx::query_scalar(
