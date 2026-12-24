@@ -1101,12 +1101,13 @@ async fn a_result_after_its_agents_check_run_merges_its_pull_request() {
 
 /// The repository refresh slot of the test target, held by another session,
 /// as by a delivery step of another driver whose transaction still runs.
-async fn hold_refresh_slot(pool: &sqlx::PgPool) -> sqlx::pool::PoolConnection<sqlx::Postgres> {
-    let mut holder = pool.acquire().await.unwrap();
+async fn hold_refresh_slot(pool: &sqlx::PgPool) -> sqlx::PgConnection {
+    // Detached: a pooled connection keeps its session lock when it is returned.
+    let mut holder = pool.acquire().await.unwrap().detach();
     let key = format!("aq.delivery.refresh/{}", Uuid::from_u128(1));
     sqlx::query("SELECT pg_advisory_lock(hashtextextended($1,0))")
         .bind(&key)
-        .execute(&mut *holder)
+        .execute(&mut holder)
         .await
         .unwrap();
     holder
@@ -1151,7 +1152,7 @@ async fn green_checks_pass_while_another_step_holds_the_refresh_slot() {
         !log.iter().any(|l| l.starts_with("update-branch ")),
         "{log:?}"
     );
-    drop(holder);
+    sqlx::Connection::close(holder).await.unwrap();
 
     let mut merged = false;
     for _ in 0..20 {
@@ -1195,7 +1196,10 @@ async fn a_wait_past_its_deadline_times_out_while_the_refresh_slot_is_held() {
             break;
         }
     }
-    assert_eq!(r.operations("pull_request.await_checks").await[0].1, "running");
+    assert_eq!(
+        r.operations("pull_request.await_checks").await[0].1,
+        "running"
+    );
     let pool = r.h.pool().await;
     let holder = hold_refresh_slot(&pool).await;
     r.h.later(1_800_000 + poll as i64);
@@ -1207,6 +1211,6 @@ async fn a_wait_past_its_deadline_times_out_while_the_refresh_slot_is_held() {
     }
     let waits = r.operations("pull_request.await_checks").await;
     assert_eq!(waits[0].1, "timeout", "{waits:?}");
-    drop(holder);
+    sqlx::Connection::close(holder).await.unwrap();
     r.driver.stop().await.unwrap();
 }
