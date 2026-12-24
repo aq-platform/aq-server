@@ -36,6 +36,8 @@ mod launch_health;
 mod launches;
 #[path = "native_offers/lost.rs"]
 mod lost;
+#[path = "native_offers/migration_conflict_retry.rs"]
+mod migration_conflict_retry;
 #[path = "native_offers/placement.rs"]
 mod placement;
 #[cfg(feature = "research_loops")]
