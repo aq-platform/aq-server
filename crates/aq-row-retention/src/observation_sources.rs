@@ -179,9 +179,11 @@ impl Supersession {
     }
 }
 
-/// The source a batch event names, as ingest checks it: `None` when it is unknown or was
-/// released with its final drain over before `now_ms`. The row carries
-/// `authority`, `authority_digest`, `revoked` and `refused` (a durable source refusal).
+/// The source a batch event names, as ingest checks it: `None` when it is unknown.
+/// The row carries `authority`, `authority_digest`, `revoked`, `refused` (a
+/// durable source refusal) and `expired`: the source was released and its
+/// final drain ended before `now_ms`. Ingest refuses an expired source as
+/// unknown and keeps its records in quarantine.
 pub async fn for_ingest(
     conn: &mut PgConnection,
     key: SourceKey,
@@ -190,12 +192,12 @@ pub async fn for_ingest(
     sqlx::query(
         "SELECT s.authority,s.authority_digest,r.node_id IS NOT NULL AS revoked,\
          EXISTS(SELECT 1 FROM observation_source_refusals x WHERE x.node_id=s.node_id \
-         AND x.source_id=s.source_id AND x.generation=s.generation) AS refused \
+         AND x.source_id=s.source_id AND x.generation=s.generation) AS refused,\
+         EXISTS(SELECT 1 FROM observation_source_releases x WHERE x.node_id=s.node_id \
+         AND x.source_id=s.source_id AND x.generation=s.generation AND x.accept_until_ms<$4) AS expired \
          FROM observation_sources s \
          LEFT JOIN observation_source_revocations r USING(node_id,source_id,generation) \
-         WHERE s.node_id=$1 AND s.source_id=$2 AND s.generation=$3 AND NOT EXISTS(\
-         SELECT 1 FROM observation_source_releases x WHERE x.node_id=s.node_id AND x.source_id=s.source_id \
-         AND x.generation=s.generation AND x.accept_until_ms<$4)",
+         WHERE s.node_id=$1 AND s.source_id=$2 AND s.generation=$3",
     )
     .bind(key.node).bind(key.source).bind(key.generation).bind(now_ms).fetch_optional(conn).await
 }

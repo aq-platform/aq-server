@@ -200,3 +200,45 @@ pub async fn register_attempt(state: &AppState, attempt: Uuid, node: Option<Uuid
     register_source(state, &source).await?;
     Ok(true)
 }
+
+/// The launch-time source of a never-enrolled attempt. The retained offer
+/// pins the source entry, and only the initial generation is issued by the
+/// offer. A later generation needs retained enrollment authority.
+pub async fn derive_at(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    attempt: Uuid,
+    generation: u64,
+) -> Result<Option<OwnerSource>> {
+    if generation != 1 {
+        return Ok(None);
+    }
+    let Some(registry) = state.intelligence() else {
+        return Ok(None);
+    };
+    let Some(row) = sqlx::query(
+        "SELECT a.state,s.selection FROM execution_attempts a JOIN intelligence_attempt_selections s USING(attempt_id) WHERE a.attempt_id=$1 AND a.kind='profiled_v1'",
+    )
+    .bind(attempt)
+    .fetch_optional(&mut **tx)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let profiled = parse::<crate::execution::profiled::ProfiledState>(row.get("state"));
+    let selection = parse::<aq_selection::ResolvedSelection>(row.get("selection"));
+    let (Ok(profiled), Ok(selection)) = (profiled, selection) else {
+        return Ok(None);
+    };
+    let Ok(binding) = aq_admission::transport::lifecycle_binding(&profiled.offer) else {
+        return Ok(None);
+    };
+    let Ok(Some(pinned)) = observation_source::entry(&profiled.offer.manifest.modules) else {
+        return Ok(None);
+    };
+    match owner_source(&registry, binding, &selection, generation) {
+        Ok(Some(source)) if source.policy.reference != pinned => Ok(None),
+        Err(Error::Invalid) => Ok(None),
+        derived => derived,
+    }
+}

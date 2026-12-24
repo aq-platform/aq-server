@@ -455,7 +455,7 @@ jobs:
           -E 'test(/^commands::/) | test(/^supervisor_turns::/)
           | test(/^dashboard_worker_actions::cli_updates::/)
           | test(/^intelligence::provider_records::/) | test(/^worker_api::control_.*(bundle_report|machine_scope)/)
-          | test(/^native_placement::(bundle|desired_scope)/)'
+          | test(/^native_placement::(bundle|desired_scope)/) | test(/^observations::quarantine::/)'
 
   # Run the project-scoped library and delivery checks against the published
   # image features. The default Cargo build still covers legacy installations.
