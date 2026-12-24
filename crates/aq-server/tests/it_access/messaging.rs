@@ -20,6 +20,7 @@ mod limits;
 mod playbook_runs;
 mod read_lock;
 mod receipts;
+mod session_delivery;
 mod successor;
 mod supervisor;
 pub(crate) use crate::agent_launch::send;

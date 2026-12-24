@@ -2734,3 +2734,6 @@ async fn grouped_review_only_exposes_the_waiting_tasks_schedule() {
     assert!(recovery["last_checked_at"].is_string());
     assert!(recovery.get("last_progress_at").is_none());
 }
+
+#[path = "holds/dependency_add.rs"]
+mod dependency_add;
