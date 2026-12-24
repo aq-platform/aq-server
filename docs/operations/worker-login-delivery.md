@@ -247,18 +247,77 @@ assigned to its original receiver. That receiver can replay a cached
 receipt when the slot clears. If a new hold replaces the old one, inspect
 the receiver's saved receipt and reconcile the original operation before
 requesting any further releases. A changed hold never causes automatic
-completion of a running order.
+completion of a running order. The order expires after its deadline
+instead (see "Stuck checks" below).
+
+A release is refused while an attempt on that slot still holds its task.
+Settle the attempt first.
 
 Roll out the server before submitting releases. Older servers lack these
 dispatch checks. The receiver wire format is unchanged and carries only
 the slot number as the target. The server can compare reported holds up
 to dispatch. It cannot detect a change on the worker after its last report.
 
+### Stuck checks: listing, expiry and cancel
+
+A node runs one owner check at a time. While a check is `queued` or
+`running`, every new check for the node is refused with "A worker check is
+already queued or running" (`manual_session_refused` through the command
+bridge). This includes `worker.slot.release`. Before migration 0356 nothing
+but a receipt closed a check, so any of these blocked the node forever:
+
+- a kind that no receiver on the node advertises (for example the default
+  `sandbox_startup_v1` on a node with only a `local_diagnosis` receiver)
+- a release whose hold changed after a receiver claimed it (the claimant is
+  not handed it again)
+- an order without a target from before migration 0297 whose slot stays held
+- a receiver that restarted and lost its claim
+
+`worker.check.list` (`GET /api/worker-checks`, owner or global supervisor)
+lists every queued or running check on each node: `operation_id`, `kind`,
+`requested_by` (`actor_id`, `caller_kind`, `supervisor_id`), `node_id`,
+`boot_id` (the node's boot at request time) next to `current_boot_id`,
+`slot`, `state`, `age_ms`, `last_progress_at_ms`, `expires_at_ms`,
+`expiry_due` and `progressing`. It also returns the latest 50 closure
+receipts. `platform.diagnostics` returns the same list under
+`worker_checks.active`.
+
+A check expires when one of these holds:
+
+- `no_progress`: 15 minutes (`no_progress_ms`) pass after its request while
+  it is queued, or after its claim while it is running.
+- `boot_gone`: the check is running and the node is on a boot other than
+  the one the check was requested on. A queued check can still go to the
+  new boot's receiver. A queued release is checked against the new boot's
+  report when it is dispatched.
+- `node_revoked`: the node is revoked.
+
+Expiry runs when a check is requested for the node, on the node's receiver
+polls and on the server's minute sweep. The check's status becomes `expired`
+and its result is `{"ok":false,"phase":"expired","error":<reason_code>}`.
+
+`worker.check.cancel` (`POST /api/worker-checks/{operation_id}/cancel` with
+a `reason`, owner or global supervisor) cancels one check. A repeat answers
+the same receipt. A repeat with another reason is a conflict. Cancelling an
+already expired check answers its expiry receipt. The command refuses a
+check that already finished with a receipt (HTTP 409). It also refuses a
+check that is progressing, meaning claimed, within its deadline, and its
+claimant polled in the last two minutes (HTTP 409). Wait for that check's
+receipt or deadline.
+
+Expiry and cancellation each write an immutable receipt to
+`worker_check_closures`: the outcome, `reason_code`, the reason, who closed
+the check (`server`, `owner` or `global_supervisor`), the previous status,
+the receiver and the times. The server refuses a late receipt for a closed
+check with HTTP 404. A claimed release that is closed this way may still
+run on the worker. Check the worker's next slot report before you order
+another release.
+
 ### Receiver polling
 
 The enrolled receiver polls `/v1/worker/diagnostics`, executes its built-in check,
 and returns a bounded typed receipt. A missing/offline receiver leaves the job
-queued. Results include rootless/cgroup settings, image presence, recent-session
+queued until it expires (see below). Results include rootless/cgroup settings, image presence, recent-session
 metadata, and the exact create/start/tmux failure of an isolated probe using the
 agent's Docker API settings. Provider files, node credentials, arbitrary host
 commands and existing agent logs are excluded. The probe's uniquely named

@@ -371,6 +371,22 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             r#"{"type":"object","additionalProperties":false,"required":["node_id","operation_id","kind","slot"],"properties":{"node_id":{"type":"string","format":"uuid","description":"The worker node, as worker.list shows it"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"kind":{"const":"slot_release_v1"},"slot":{"type":"integer","minimum":1,"maximum":1024,"description":"The held slot's number on that node"}}}"#,
         ),
     ),
+    owner(
+        "worker.check.list",
+        "worker.admin",
+        "Owner worker checks queued or running on each node (sandbox startup, receiver update, service restart, slot release): operation_id, kind, requested_by, node_id, boot_id, slot, state, age_ms, the last progress, when it expires (expires_at_ms, expiry_due) and whether it is progressing, plus the latest expiry and cancel receipts. One active check blocks the node's next check, worker.slot.release included; a check with no progress for no_progress_ms, or whose boot is gone, expires by itself (owner or global supervisor)",
+        "/api/worker-checks",
+    ),
+    owner_write(
+        "worker.check.cancel",
+        "worker.admin",
+        "Cancel one owner worker check that blocks its node (worker.check.list), by its operation_id, with a reason kept in the receipt. Refuses a check that is progressing (claimed and its receiver still polling) or that already finished. Repeating it answers the same receipt (owner or global supervisor)",
+        post_route(
+            "/api/worker-checks/{check}/cancel",
+            &[("check", "operation_id")],
+            r#"{"type":"object","additionalProperties":false,"required":["operation_id","reason"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"The check's operation ID, as worker.check.list shows it"},"reason":{"type":"string","minLength":1,"maxLength":2048,"description":"Why; recorded in the cancel receipt"}}}"#,
+        ),
+    ),
     owner_write(
         "worker.enroll",
         "worker.admin",

@@ -40,6 +40,20 @@ async fn current(conn: &mut PgConnection, node: Uuid, slot: u32) -> Result<Hold>
 }
 
 pub(super) async fn target(conn: &mut PgConnection, node: Uuid, slot: u32) -> Result<Value> {
+    // A release archives the slot's state: never while an attempt there holds its task.
+    let holds_task: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM execution_attempt_slots s JOIN execution_attempts a USING(attempt_id)
+         WHERE s.node_id=$1 AND s.slot=$2 AND a.node_id=$1 AND a.holds_task)",
+    )
+    .bind(node)
+    .bind(slot as i32)
+    .fetch_one(&mut *conn)
+    .await?;
+    if holds_task {
+        return Err(conflict(
+            "An attempt on this slot still holds its task; settle it before releasing the slot",
+        ));
+    }
     match current(conn, node, slot).await? {
         Hold::Held(target) => Ok(target),
         _ => Err(conflict("The worker does not report this slot as held")),
