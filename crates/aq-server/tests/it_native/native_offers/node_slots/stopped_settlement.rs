@@ -706,3 +706,142 @@ async fn a_stale_slot_report_from_a_new_boot_does_not_free_the_slot() {
         "worker_boot_changed"
     );
 }
+
+/// `state` with its clock fixed at `ms`.
+fn at_ms(c: &Case, ms: u64) -> aq_server::AppState {
+    let mut state = c.env.env.state.clone();
+    state.clock =
+        std::sync::Arc::new(move || chrono::DateTime::from_timestamp_millis(ms as i64).unwrap());
+    state
+}
+
+/// The settlement row's own times and the server time of the evidence its
+/// trigger cites.
+fn row_times(view: &Value) -> (u64, u64, u64) {
+    let settled = &view["stopped_settlement"];
+    (
+        settled["recorded_at_ms"].as_u64().unwrap(),
+        settled["updated_at_ms"].as_u64().unwrap(),
+        settled["evidence"]["trigger_at_ms"].as_u64().unwrap(),
+    )
+}
+
+/// Task d1f7587e, first ordering: the worker reports Stopped through the
+/// route, and only after the acknowledgement does it free the slot. Effects
+/// known at the stop are recorded before the route answers, so they precede
+/// the slot release; the slot release later only adds its trigger and source.
+#[tokio::test]
+async fn effects_known_at_the_stop_are_recorded_before_the_slot_is_released() {
+    let mut c = setup().await;
+    super::super::holds::owner_actions(&mut c).await;
+    set_max_agents(&c, 2).await;
+    register(&c, 2, None).await;
+    let offer = offered(&c, 1).await;
+    let start = super::super::lost::running_started(&mut c, &offer).await;
+    let attempt = start.binding.attempt_id;
+    aq_server::profiled_execution::stopped::report_stop(
+        &c.env.env.state,
+        &auth(&c).await,
+        &common::native_started::stop_request(&start),
+    )
+    .await
+    .unwrap();
+    // Acknowledged: effects are already terminal, while the slot is still held.
+    let acked = show(&c, attempt).await;
+    assert_eq!(acked["effects"]["kind"], "quiescent", "{acked}");
+    assert_eq!(acked["retention"]["kind"], "pending", "{acked}");
+    let receipt = acked["effects"]["receipt"].clone();
+    let settled = &acked["stopped_settlement"];
+    assert_eq!(settled["trigger"], "stop_recorded", "{acked}");
+    assert_eq!(settled["effects_disposition"], "reconciled", "{acked}");
+    let (recorded, _, cited) = row_times(&acked);
+    assert_eq!(
+        json!(cited),
+        settled["evidence"]["stopped_at_ms"],
+        "{acked}"
+    );
+    assert!(recorded >= cited, "{acked}");
+
+    // The worker frees the slot after the acknowledgement; the sweep settles source.
+    let freed = recorded + 26_000;
+    report_slots(&c, freed, []).await;
+    let state = at_ms(&c, freed + 4_000);
+    let progress = stopped_settlement::Sweep::default()
+        .tick(&state)
+        .await
+        .unwrap();
+    assert_eq!(
+        (progress.inspected, progress.closed),
+        (1, 1),
+        "{progress:?}"
+    );
+    let view = show(&c, attempt).await;
+    assert_eq!(
+        view["effects"]["receipt"], receipt,
+        "effects predate the release"
+    );
+    assert_eq!(view["retention"]["kind"], "retained", "{view}");
+    assert_eq!(
+        view["stopped_settlement"]["trigger"], "slot_freed",
+        "{view}"
+    );
+    let (recorded, updated, cited) = row_times(&view);
+    assert_eq!(cited, freed, "{view}");
+    assert_eq!(
+        view["stopped_settlement"]["evidence"]["slot"]["report_received_at_ms"],
+        json!(freed)
+    );
+    assert!(recorded >= cited && updated >= recorded, "{view}");
+}
+
+/// Task d1f7587e, second ordering (attempt f3a5f4d9): a pass while the slot
+/// was still held created the row as `stop_recorded`; the slot release was
+/// received 26 s later. The `slot_freed` row must not keep the earlier record
+/// time: `recorded_at_ms` is when its current trigger was recorded, never
+/// before the slot report it cites, and a later unchanged pass keeps the
+/// cited report.
+#[tokio::test]
+async fn a_slot_freed_settlement_is_never_recorded_before_the_report_it_cites() {
+    let mut c = setup().await;
+    let start = stopped(&mut c).await;
+    let attempt = start.binding.attempt_id;
+    let t = (c.env.env.state.clock)().timestamp_millis() as u64;
+    report_slots(&c, t, [1]).await;
+    assert_eq!(
+        stopped_settlement::settle(&at_ms(&c, t + 1_000), attempt)
+            .await
+            .unwrap(),
+        Settlement::Partial
+    );
+    let early = show(&c, attempt).await;
+    assert_eq!(early["stopped_settlement"]["trigger"], "stop_recorded");
+    assert_eq!(early["effects"]["kind"], "quiescent", "{early}");
+    assert_eq!(row_times(&early).0, t + 1_000);
+
+    let freed = t + 26_000;
+    report_slots(&c, freed, []).await;
+    assert_eq!(
+        stopped_settlement::settle(&at_ms(&c, t + 30_000), attempt)
+            .await
+            .unwrap(),
+        Settlement::Settled
+    );
+    let view = show(&c, attempt).await;
+    let settled = &view["stopped_settlement"];
+    assert_eq!(settled["trigger"], "slot_freed", "{view}");
+    assert_eq!(settled["evidence"]["slot"]["reason"], "slot_reported_free");
+    let (recorded, updated, cited) = row_times(&view);
+    assert_eq!(cited, freed, "{view}");
+    assert_eq!((recorded, updated), (t + 30_000, t + 30_000), "{view}");
+
+    // A newer report changes nothing: the row keeps its trigger evidence.
+    report_slots(&c, t + 40_000, []).await;
+    assert_eq!(
+        stopped_settlement::settle(&at_ms(&c, t + 41_000), attempt)
+            .await
+            .unwrap(),
+        Settlement::Unchanged
+    );
+    let again = show(&c, attempt).await;
+    assert_eq!(row_times(&again), (recorded, updated, cited), "{again}");
+}
