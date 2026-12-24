@@ -20,8 +20,12 @@ confirmation without creating either a release or an attempt.
 
 Admission now recognizes an owner-retried lineage from durable retry intents
 and assignment generations (including retries that only overrode a limit). A
-new delivery return cannot authorize its next start. Selection, release, and final publication also fence previously recorded
-returns and reject stale predecessors once a later start consumed the release.
+failure of that start does not authorize the next one. Delivery's recorded
+`work.return` of its result does: the playbook counts returns and stops at the
+project's `max_returns` (changed 2026-12-24; until then the server refused such
+a return as `stale_result`, and each failed check became a hold). Selection,
+release, and final publication also reject stale predecessors once a later start
+consumed the release.
 An explicit retry of the exact predecessor remains valid; intervening
 never-granted offers do not consume it. Fresh starts and stopped dispositions
 separate lineages. Retry receipts distinguish a new release from an existing

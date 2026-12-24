@@ -213,6 +213,92 @@ async fn owner_draft_holds_an_actorless_result_until_explicit_publication() {
     r.driver.stop().await.unwrap();
 }
 
+/// Plan R9: an owner draft hold ends by itself. Every announcement asks the
+/// forge again, so once the pull request is ready the same result is published
+/// with no command from an owner. A forge that still shows the draft keeps it.
+#[tokio::test]
+async fn an_owner_draft_hold_ends_when_the_pull_request_is_ready() {
+    let r = opening().await;
+    let repeat = aq_role_settings::delivery::DeliveryLimits::default().decision_repeat_ms as i64;
+    *r.fake.owner_draft.lock().unwrap() = true;
+    r.assert_protected_hold(aq_delivery::result_guard::OWNER_DRAFT)
+        .await;
+    let pool = r.h.pool().await;
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE profiled_launches SET execution_spec=jsonb_set(execution_spec,'{task}',jsonb_build_object('workspace_id',$2::uuid)) WHERE attempt_id=$1")
+        .bind(r.original.attempt_id).bind(r.original.workspace_id)
+        .execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let digest = || async {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT facts_digest FROM delivery_decisions WHERE result_id=$1 AND decision='held'",
+        )
+        .bind(r.original.result_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    // Still a draft: announced again, held again, now under a digest.
+    r.h.later(repeat + 1);
+    for _ in 0..40 {
+        r.driver.quantum().await.unwrap();
+    }
+    assert!(digest().await.is_some_and(|d| !d.is_empty()));
+    let wait = r.task_read().await;
+    assert_eq!(wait["hold_reason"], aq_delivery::result_guard::OWNER_DRAFT);
+    assert_eq!(wait["wake_condition"], "pull_request_ready_for_review");
+    assert!(r.pushes().is_empty());
+
+    *r.fake.owner_draft.lock().unwrap() = false;
+    r.h.later(repeat + 1);
+    let mut published = false;
+    for _ in 0..40 {
+        r.driver.quantum().await.unwrap();
+        published = !r.pushes().is_empty();
+        if published {
+            break;
+        }
+    }
+    assert!(published, "{:?}", r.task_read().await);
+    assert_eq!(r.dispatched(r.original.result_id).await.len(), 1);
+    r.driver.stop().await.unwrap();
+}
+
+/// Plan R9: tasks 581b4ab2 and 3924b7cf were held `owner_draft` on the draft
+/// AQ itself had opened for their agents' check runs. That draft is not an
+/// owner's, and it ends such a hold; any other draft still holds.
+#[tokio::test]
+async fn aqs_own_check_run_draft_is_no_owner_hold() {
+    use aq_delivery::result_guard::{OWNER_DRAFT, hold_if_protected};
+    let r = opening().await;
+    let pool = r.h.pool().await;
+    let mut db = pool.acquire().await.unwrap();
+    *r.fake.owner_draft.lock().unwrap() = true;
+    let delivery = aq_delivery::commands::Delivery::new(r.fake.clone(), r.fake.clone());
+    let target = default_target();
+    let scope = (r.task, r.original.attempt_id, r.original.result_id);
+    let forge = Some((&delivery, &target));
+    let held = hold_if_protected(&mut db, scope, forge, r.h.clock()).await;
+    assert_eq!(held.unwrap(), Some(OWNER_DRAFT));
+    sqlx::query("INSERT INTO delivery_pull_requests(task_id,number,url,state,mergeable,checks_state,checks_draft,updated_at_ms)
+        VALUES($1,7,'https://example.test/pr/7','open','mergeable','failed',TRUE,$2)")
+        .bind(r.task).bind(r.h.clock()).execute(&mut *db).await.unwrap();
+    let held = hold_if_protected(&mut db, scope, forge, r.h.clock()).await;
+    assert_eq!(held.unwrap(), None);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM delivery_decisions WHERE task_id=$1")
+        .bind(r.task)
+        .fetch_one(&mut *db)
+        .await
+        .unwrap();
+    assert_eq!(left, 0, "the recorded hold ended");
+    drop(db);
+    r.driver.stop().await.unwrap();
+}
+
 #[tokio::test]
 async fn legacy_unattributed_retry_is_held_on_a_ready_pr() {
     let r = opening().await;
