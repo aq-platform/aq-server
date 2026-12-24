@@ -111,6 +111,29 @@ also passed; no new task migrations or version changes exist. The Dashboard
 test rebuild finished in 6m40s, followed by 1.87s for the three tests. No build
 or test remains running. Only the evidence note changed after these checks.
 
+#### Final ref-check limit
+
+After AQ retained the successful-check note as
+`4290e2616ed38edb2bc69403bb58a9291f66bf79`, a final main fetch failed with
+`fetch_failed`, `effect: not_applied`: “the node could not fetch the branch;
+retry” (request `3ffa8c05-09b4-4f63-9a39-805399d0fdc1`). Two retries were
+refused because a try, commit or fetch was already in progress for this
+attempt (requests `118a3099-330d-43cf-bdef-6c69397d53d9` and
+`24727cb3-735b-461b-b6f8-b1554f121104`). There is no pending local process,
+but the backend operation needs reconciliation. The last successfully
+fetched and integrated main remains `da6aba905`; no newer tip is confirmed.
+AQ must reconcile the workspace operation, refresh main and integrate any
+advance before publication. No unresolved conflict paths are known.
+
+A supervisor notification requesting that reconciliation and hosted-check
+follow-up was refused with `invalid_request`, `effect: not_applied`,
+“agent access request refused” (request
+`39741e9f-5354-4509-aec9-a06f0247ae0b`); no delivery of that notification
+is claimed. This final note and result handoff retain the sync requirement.
+No owner decision or live operator evidence remains missing. Publication,
+hosted CI and final target confirmation remain for AQ; the code/test work
+and the owner-directed live evidence record are complete.
+
 ## Observation path
 
 The owner-reported response has the two Google pools and four null windows.
