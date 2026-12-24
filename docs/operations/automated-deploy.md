@@ -710,6 +710,56 @@ retained installers after the previous server is back.
 Check the previous image's readiness, then restore owner availability. Resume
 each timer once its tracked image is approved for the restored stack.
 
+## Compatibility feature label
+
+The host-owned release adapter (`release.py build`, `prepare_fleet`) compares
+both images' `io.agent-q.supervisor-features` label with a feature string it
+hard-codes. The installed adapter expects the string the last deployed server
+(`a09fb704`) was built with:
+
+```text
+project_environments,supervisor_full_access,provider_records,scoped_playbooks
+```
+
+PR #1018 retired `supervisor_full_access` and dropped it from
+`server-image.yml`'s `CARGO_FEATURES`, so main's images were labelled
+`project_environments,provider_records,scoped_playbooks`. From then on, every
+server deploy failed at the adapter's label comparison (line 122,
+`RuntimeError: Unexpected supervisor feature set`), reported as
+`build_failed`, and production stayed on `a09fb704`. The adapter is maintained
+on the host ([host-control.md](host-control.md)) and nobody could edit it.
+
+For compatibility only, the repository therefore keeps `supervisor_full_access`
+as an inert Cargo feature. It is `[]` in aq-server, and aq-supervisor-host
+only forwards it. `CARGO_FEATURES` in `server-image.yml` is again the
+four-feature string above, in that order. Both Dockerfiles label their image
+from that build argument, so the server and supervisor base images carry the
+string the adapter expects. The release receipts, `release-pair.py
+check-image` and `release-images.py publish` compare the same value. No
+supervisor full-access behaviour is restored: no code is gated on the feature.
+`python3 scripts/check-compat-features.py` runs in the `deploy tests` job and
+fails if any Rust source mentions the feature, if a manifest makes it do
+anything but forward itself, or if the workflow string or a Dockerfile label
+changes.
+
+Dropping the flag needs one host adapter edit. Change the expected feature
+string that `prepare_fleet` compares (line 122) to the label the images
+actually carry without the flag:
+
+```python
+features = "project_environments,provider_records,scoped_playbooks"
+```
+
+Apply the edit and the repository change together. Pause the server deploy
+timer, merge a PR that removes `supervisor_full_access` from `CARGO_FEATURES`,
+from both crate manifests and from `ci.yml`, and changes `EXPECTED_LABEL` in
+`scripts/check-compat-features.py` and `HOST_ADAPTER_FEATURES` in
+`scripts/test-release-pair.py`. Edit the adapter once that build's images are
+published, then resume the timer. If only one side changes, every deploy fails
+the same comparison. The installed adapter's source and the exact form of its
+`features` value have not been read from this repository; check them on the
+host before editing.
+
 ## Day to day
 
 - Status: `python3 -I ~/.local/share/aq/deploy/bin/deploy.py status`

@@ -8,6 +8,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import re
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -20,6 +21,10 @@ spec.loader.exec_module(release)
 COMMIT = "1" * 40
 PRE_CUTOVER_FEATURES = "project_environments,scoped_playbooks"
 FEATURES = PRE_CUTOVER_FEATURES + ",provider_records"
+# The label the installed host release adapter requires of both production
+# images, and the one main produced after supervisor_full_access was retired.
+HOST_ADAPTER_FEATURES = "project_environments,supervisor_full_access,provider_records,scoped_playbooks"
+RETIRED_FLAG_FEATURES = "project_environments,provider_records,scoped_playbooks"
 SERVER = "sha256:" + "2" * 64
 BASE = "sha256:" + "3" * 64
 SERVER_ID = "sha256:" + "4" * 64
@@ -208,6 +213,21 @@ class ReleaseTests(unittest.TestCase):
                 else:
                     self.assertEqual([call[:3] for call in world.docker_calls],
                                      [("docker", "pull", "--quiet"), ("docker", "image", "inspect")])
+
+    def test_production_label_matches_the_installed_host_adapter(self):
+        workflow = (Path(__file__).resolve().parents[1] / release.WORKFLOW).read_text()
+        self.assertEqual(re.findall(r"^  CARGO_FEATURES: (.*)$", workflow, re.MULTILINE), [HOST_ADAPTER_FEATURES])
+        for label, accepted in ((HOST_ADAPTER_FEATURES, True), (RETIRED_FLAG_FEATURES, False)):
+            world = World()
+            for image in (SERVER_ID, BASE_ID):
+                world.images[image]["Config"]["Labels"][release.FEATURES_LABEL] = label
+            for kind, digest, image in (("server", SERVER, SERVER_ID), ("supervisor", BASE, BASE_ID)):
+                with self.subTest(label=label, kind=kind), patch.object(release, "command", world.command):
+                    if accepted:
+                        self.assertEqual(release.pull_image(kind, digest, COMMIT, HOST_ADAPTER_FEATURES), image)
+                    else:
+                        with self.assertRaisesRegex(ValueError, f"{kind} image feature set mismatch"):
+                            release.pull_image(kind, digest, COMMIT, HOST_ADAPTER_FEATURES)
 
     def test_both_images_must_match_the_receipt_and_expected_labels(self):
         for image in (SERVER_ID, BASE_ID):
