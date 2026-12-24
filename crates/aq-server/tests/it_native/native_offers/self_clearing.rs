@@ -383,9 +383,6 @@ async fn command(
     request: &Value,
 ) -> (axum::http::StatusCode, Value) {
     let state = c.env.env.state.clone();
-    #[cfg(not(feature = "supervisor_full_access"))]
-    let machine = aq_server::build_worker_router(state);
-    #[cfg(feature = "supervisor_full_access")]
     let machine = aq_server::build_worker_router_with_owner_app(
         state.clone(),
         aq_server::build_admin_router(state),

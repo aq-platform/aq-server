@@ -686,7 +686,6 @@ async fn stale_source_holds_a206_and_6bb00370_are_reobserved_without_workers() {
     }
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn source_capacity_at_creation_records_no_reservation_and_retry_is_idempotent() {
     use aq_role_settings::refusals;

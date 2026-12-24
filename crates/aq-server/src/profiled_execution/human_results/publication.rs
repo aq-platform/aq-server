@@ -182,7 +182,6 @@ async fn redispatch(
         result => result,
     }
     .map_err(error)?;
-    #[cfg(feature = "supervisor_full_access")]
     let expected = crate::stall::followthrough::RECOVERY
         .try_with(|recovery| {
             (recovery.operation == q.operation_id)
@@ -191,8 +190,6 @@ async fn redispatch(
         })
         .ok()
         .flatten();
-    #[cfg(not(feature = "supervisor_full_access"))]
-    let expected = None;
     let receipt = publication::authorize_redispatch_for(
         &s.store.pool,
         &id,

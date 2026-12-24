@@ -215,9 +215,6 @@ async fn global_supervisor_may_refresh_and_a_project_supervisor_may_not() {
     record(&c, &c.request).await;
     heartbeat(&c).await;
     let (state, pool) = (&c.c.env.env.state, &c.c.env.env.pool);
-    #[cfg(not(feature = "supervisor_full_access"))]
-    let machine = aq_server::build_worker_router(state.clone());
-    #[cfg(feature = "supervisor_full_access")]
     let machine = aq_server::build_worker_router_with_owner_app(
         state.clone(),
         aq_server::build_admin_router(state.clone()),
@@ -233,7 +230,6 @@ async fn global_supervisor_may_refresh_and_a_project_supervisor_may_not() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    #[cfg(feature = "supervisor_full_access")]
     assert!(
         body.to_string()
             .contains("Only the owner or the global supervisor can refresh"),
@@ -248,19 +244,15 @@ async fn global_supervisor_may_refresh_and_a_project_supervisor_may_not() {
         params(operation),
     )
     .await;
-    if cfg!(feature = "supervisor_full_access") {
-        // The node commits nothing within wait_ms 0: a recorded refusal by the supervisor.
-        assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert_eq!(body["reason_code"], "no_new_inventory", "{body}");
-        assert_eq!(
-            receipt_row(&c, operation).await,
-            (
-                "refused".into(),
-                Some("no_new_inventory".into()),
-                "global_supervisor".into()
-            )
-        );
-    } else {
-        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    }
+    // The node commits nothing within wait_ms 0: a recorded refusal by the supervisor.
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["reason_code"], "no_new_inventory", "{body}");
+    assert_eq!(
+        receipt_row(&c, operation).await,
+        (
+            "refused".into(),
+            Some("no_new_inventory".into()),
+            "global_supervisor".into()
+        )
+    );
 }

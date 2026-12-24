@@ -804,7 +804,6 @@ mod tests {
         assert_eq!(forward.body, Some(action));
     }
 
-    #[cfg(feature = "supervisor_full_access")]
     #[test]
     fn retry_help_describes_both_requests_accepted_by_the_scoped_owner_bridge() {
         use aq_command_registry::{CommandRequest, Principal};
@@ -858,7 +857,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(feature = "project_environments", feature = "supervisor_full_access"))]
+    #[cfg(feature = "project_environments")]
     #[test]
     fn task_needs_help_describes_the_postgres_service_payload() {
         use serde_json::json;
@@ -996,13 +995,11 @@ mod tests {
         assert_eq!(all.url().query(), None);
     }
 
-    #[cfg(feature = "supervisor_full_access")]
     #[test]
     fn removed_settings_name_has_no_description() {
         assert!(describe(&serde_json::json!({"name":"settings.node_limits.show"})).is_err());
     }
 
-    #[cfg(feature = "supervisor_full_access")]
     #[test]
     fn every_settings_command_describes_its_request_with_an_example() {
         use serde_json::json;
