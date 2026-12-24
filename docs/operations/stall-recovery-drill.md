@@ -15,12 +15,23 @@ The drill runs only in a disposable project with two disposable tasks, on one
 disposable worker that runs the existing `fixture` harness, the scripted agent
 of the [two-worker recovery test](two-worker-recovery.md)
 (`scripts/handoff-fixture-agent.py`). No other project, user task, worker or
-setting is written. After the operator stops A's attempt, nobody settles,
-retries, abandons or disposes of anything. The deployed owners do that work:
+setting is written. After the operator stops A's attempt, no person settles,
+abandons or disposes of anything. The deployed owners do that work:
 the offer poll and housekeeping (`check_attempt_recovery`), the stopped-attempt
 sweep (`profiled_execution::stopped_settlement`) and the stall detector
 (`stall::followthrough`, the `aq_stall_ladder::followthrough` engine described in
 [supervisors.md](supervisors.md#stall-follow-through-across-projects)).
+
+For a stopped claim the stall detector does not replace the attempt itself.
+It notifies the finding's owner: the drill project's supervisor when one is
+enabled, else the global supervisor, which it also escalates to after 30
+minutes of review. The finding's next action reads "Recover stop, source and
+effect receipts from the original attempt. Verify delivery or the existing
+disposition before replacing it." That supervisor replaces A's settled attempt
+with `task.retry`, and the replacement's start is the downstream Started
+receipt. This is the supervisor recovery that task 895362f1 verifies. Without
+it, a settled stopped attempt stays unreplaced, which is what production boot
+6164f49e showed.
 
 The automated version is
 `native_offers::node_slots::recovery_drill::stalled_dependency_yields_finding_recovery_and_started_receipts`
@@ -33,6 +44,11 @@ cargo nextest run -p aq-server --test it_native -E 'test(/recovery_drill::/)'
 cargo test -p aq-server --test it_native recovery_drill -- --nocapture
 ```
 
+The test moves the server clock past the 30-minute windows for the
+settlement sweep, the stall detector and the supervisor's `task.retry`. It
+then sets the clock back to the fixture's window for the worker's return,
+because the fixture's worker inputs (inventory, liveness, credentials) are
+fresh only there. A deployed worker refreshes those itself when it comes back.
 The test prints its receipts on one `drill receipts:` line. It also asserts
 that no task other than A appears in attempt, recovery, settlement or hold
 rows, that every finding belongs to the drill project, that no Graph edge was
@@ -204,10 +220,11 @@ Stop the drill worker's service so that nothing is offered A's replacement:
 kill -TERM <aq-worker run pid>        # graceful; the agent is already stopped
 ```
 
-From here on, run nothing except the read-only queries below. Do not run
-`task.retry`, `attempt.abandon`, `worker.slot.release`, `reconcile-native`
-or any manual settlement. Within one housekeeping pass the recovery manager
-records A's recovery:
+From here on, the operator runs nothing except the read-only queries below.
+Do not run `task.retry` as owner, and do not run `attempt.abandon`,
+`worker.slot.release`, `reconcile-native` or any manual settlement. Within
+one housekeeping pass the recovery manager records A's recovery, and the
+supervisor receives its notice (the recovery receipt's operation id, step 8):
 
 ```sql
 SELECT owner, action, blocker FROM task_attempt_recovery
@@ -217,9 +234,11 @@ SELECT owner, action, blocker FROM task_attempt_recovery
 
 ### 6. Wait for settlement and the stall finding (≥ 31 minutes after step 4)
 
-The stopped-attempt sweep settles A's stopped attempt, and once A's hold is
-older than 30 minutes the stall detector opens a finding on A with B as its
-waiter:
+With the worker away, the slot is never reported free, so the stopped-attempt
+sweep settles A's stopped attempt at the 30-minute report boundary (`trigger`
+= `report_overdue`; `slot_freed` if the node reported the slot free before
+it stopped). Once A's hold is older than 30 minutes, the stall detector opens
+a finding on A with B as its waiter:
 
 ```sql
 SELECT trigger, effects_disposition FROM stopped_attempt_settlements
@@ -233,18 +252,36 @@ SELECT f.key AS finding_id, f.value #> '{cause}' AS cause, f.value -> 'status' A
 
 The finding's `cause.project` must be `$PROJECT`, its `cause.stage` must be
 `attempt` and its evidence must name `$ATTEMPT_A`. `affected.$TASK_B.state`
-must be `waiting`. If no finding appears 45 minutes after step 4, abort.
+must be `waiting`. Its `next_action` names the replacement check quoted
+above. If no finding appears 45 minutes after step 4, abort.
 
-### 7. Bring the worker back
+### 7. The supervisor replaces A; bring the worker back
+
+The notified supervisor (or, when the drill is run with no supervisor
+session, the global supervisor acting on the escalation) checks the settled
+receipts (`attempt.show`, `task.work`) and replaces the attempt as itself:
+
+```sh
+aq task retry --param project_id=$PROJECT --param task_id=$TASK_A \
+  --param expected_version=<A's version> --param operation_id=$(uuidgen) \
+  --param reason="stall-recovery drill $DRILL: replace the settled stopped attempt"
+```
+
+The answer's `disposition` must be `confirmed`. Record who issued it: the
+supervisor's `supervisor.actions` entry is part of the recovery evidence. If
+the supervisor does not act within 30 minutes of the escalation, record that
+as the drill's finding and abort. Do not issue the retry as owner instead.
+
+Then start the drill worker again:
 
 ```sh
 aq-worker run --service-config "$CONFIG/service.toml" &
 ```
 
-The node's next poll is offered A's replacement, which the server creates. The
-fixture agent sees the checkpointed edit, concludes as successor, and A
-delivers. B then becomes ready and the same node starts it as the dependent.
-Record the first new Started receipt:
+The node's next poll is offered A's replacement. The fixture agent sees the
+checkpointed edit, concludes as successor, and A delivers. B then becomes
+ready and the same node starts it as the dependent. Record the first new
+Started receipt:
 
 ```sql
 SELECT a.task_id, r.attempt_id, r.operation_id FROM profiled_started_receipts r
@@ -263,7 +300,7 @@ Post them as one comment on task 895362f1:
 | --- | --- | --- |
 | Stall finding | finding id, `cause.task` = A, the stopped attempt id | `supervisor_followthrough` query, step 6 |
 | Automatic recovery | supervisor-notice operation id, pair `aq_server`/`settle_stopped_effects`, settlement `trigger` | query below, plus steps 5 and 6 |
-| Downstream Started | replacement or dependent attempt id, Started `operation_id`, task id | step 7 |
+| Downstream Started | replacement or dependent attempt id, Started `operation_id`, task id, and the supervisor's `task.retry` operation id | step 7 |
 
 The recovery notice's operation id:
 

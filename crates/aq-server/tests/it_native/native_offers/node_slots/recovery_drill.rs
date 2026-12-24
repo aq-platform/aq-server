@@ -6,9 +6,11 @@
 //! From there only the server's own owners act, through the functions their
 //! deployed loops call: the offer poll's recovery tracking, `check_attempt_recovery`
 //! (housekeeping), `stopped_settlement::Sweep` (its own loop) and
-//! `stall::followthrough::sweep` (the stall detector). Nothing settles,
-//! abandons or retries the attempt by hand. The drill then reads its three
-//! receipts from durable rows:
+//! `stall::followthrough::sweep` (the stall detector). The finding's next action
+//! for a stopped claim is the notified supervisor's: it replaces the settled
+//! attempt with `task.retry`, as a supervisor session. Nothing settles or
+//! abandons the attempt by hand. The drill then reads its three receipts from
+//! durable rows:
 //!
 //! 1. the stall finding for A's stopped attempt (`supervisor_followthrough`);
 //! 2. the recovery receipt: the supervisor notice operation for
@@ -45,6 +47,24 @@ async fn untouched(pool: &sqlx::PgPool) -> Value {
     .unwrap()
 }
 
+/// Replaces the case's clock with one the drill moves by hand, starting at `at`.
+fn drill_clock(c: &mut Case, at: i64) -> Arc<AtomicI64> {
+    let clock = Arc::new(AtomicI64::new(at));
+    let now = clock.clone();
+    c.env.env.state.clock = Arc::new(move || {
+        chrono::DateTime::from_timestamp_millis(now.load(Ordering::SeqCst)).unwrap()
+    });
+    clock
+}
+
+async fn attempt_task(pool: &sqlx::PgPool, attempt: Uuid) -> Uuid {
+    sqlx::query_scalar("SELECT task_id FROM execution_attempts WHERE attempt_id=$1")
+        .bind(attempt)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
 async fn finding_for(pool: &sqlx::PgPool, task: Uuid) -> Value {
     let findings: Option<Value> = sqlx::query_scalar(
         "SELECT ledger->'findings' FROM supervisor_followthrough WHERE singleton",
@@ -71,21 +91,18 @@ async fn stalled_dependency_yields_finding_recovery_and_started_receipts() {
     let (pool, project) = (c.env.env.pool.clone(), c.env.lineage.project_id);
     let (a, b) = (c.env.lineage.task_id, c.second_task);
     c.dependents.lock().unwrap().push(b);
-    let clock = Arc::new(AtomicI64::new((c.env.env.state.clock)().timestamp_millis()));
-    c.env.env.state.clock = {
-        let clock = clock.clone();
-        Arc::new(move || {
-            chrono::DateTime::from_timestamp_millis(clock.load(Ordering::SeqCst)).unwrap()
-        })
-    };
-    let t0 = clock.load(Ordering::SeqCst);
-    // The installation's supervisor, which the stall detector reports to.
-    crate::common::supervisor::session_token(&pool, None, (t0 + 31 * MINUTE) as u64).await;
 
     // The synthetic worker starts A on slot 1 and stops it without a result.
     let stopped = super::stopped_settlement::stopped(&mut c).await;
     let first = stopped.binding.attempt_id;
-    assert_eq!(stopped.binding.task_id, a);
+    // The preparation fixture installs its own frozen clock; the drill's clock
+    // takes over from it, so the deployed windows can be crossed.
+    let t0 = (c.env.env.state.clock)().timestamp_millis();
+    let clock = drill_clock(&mut c, t0);
+    // The installation's supervisor, which the stall detector reports to.
+    let supervisor =
+        crate::common::supervisor::session_token(&pool, None, (t0 + 31 * MINUTE) as u64).await;
+    assert_eq!(attempt_task(&pool, first).await, a);
     let before = untouched(&pool).await;
 
     // Its next poll (slot 2) is offered nothing: A is held by the stopped
@@ -154,12 +171,32 @@ async fn stalled_dependency_yields_finding_recovery_and_started_receipts() {
     );
     let finding_id: Uuid = serde_json::from_value(finding["id"].clone()).unwrap();
 
+    // For a stopped claim the finding's next action is the supervisor's: it
+    // reads the settled receipts and replaces the attempt with task.retry.
+    // Nothing is settled or abandoned by hand.
+    assert!(
+        finding["next_action"]
+            .as_str()
+            .unwrap()
+            .contains("Verify delivery or the existing disposition before replacing it"),
+        "{finding}"
+    );
+    let retry = json!({"operation_id":Uuid::new_v4(),"reason":"stall-recovery drill: replace the settled stopped attempt",
+        "params":{"project_id":project,"task_id":a,"expected_version":"1"}});
+    let receipt =
+        super::super::holds::supervisor_command(&c, &supervisor, "task.retry", &retry).await;
+    assert_eq!(receipt["data"]["disposition"], "confirmed", "{receipt}");
+
     // The worker returns: its poll is offered A's replacement, and it starts.
+    // Slot 1 still lists the stopped attempt's work; slot 2 polls. The
+    // fixture's worker inputs (inventory, liveness, credentials, quota) are
+    // fresh only near its own clock, so the case clock goes back for the
+    // worker's return (synthetic, as in `holds`).
+    clock.store(t0 + 1, Ordering::SeqCst);
     register(&c, 2, None).await;
-    let offer = offered(&c, 1).await;
-    let binding = &offer.offered.offer.binding;
-    assert_eq!(binding.task_id, a);
-    let replacement = binding.attempt_id;
+    let offer = offered(&c, 2).await;
+    let replacement = offer.offered.offer.binding.attempt_id;
+    assert_eq!(attempt_task(&pool, replacement).await, a);
     assert_ne!(replacement, first);
     let started = super::super::lost::running_started(&mut c, &offer).await;
     let started_operation: Uuid = sqlx::query_scalar(
@@ -173,7 +210,10 @@ async fn stalled_dependency_yields_finding_recovery_and_started_receipts() {
     assert!(!super::super::holds::holds_claim(&c, first).await);
 
     // The stall detector sees A picked up again and stops recovering.
-    clock.store(t0 + 32 * MINUTE, Ordering::SeqCst);
+    // (Starting the replacement installed the fixture's clock again.)
+    drill_clock(&mut c, t0 + 32 * MINUTE);
+    let state = c.env.env.state.clone();
+    let admin = aq_server::build_admin_router(state.clone());
     followthrough::sweep(&state, &admin).await.unwrap();
     let verified = finding_for(&pool, a).await;
     assert_eq!(verified["id"], json!(finding_id));
