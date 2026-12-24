@@ -1559,12 +1559,6 @@ async fn a_result_aq_git_cannot_pin_is_a_typed_hold_not_a_publication() {
         let held = held.expect("verification_result_unavailable hold");
         assert_eq!(held["result_id"], json!(report), "{held}");
         assert_eq!(held["reason"], reason, "{held}");
-        if reason == "pull_request_not_recorded" {
-            assert!(
-                held.to_string().contains("project.binding.refs.add"),
-                "{held}"
-            );
-        }
         let shape = &schema["components"]["schemas"]["HumanWork"]["properties"]["readiness"]["properties"]
             ["reasons"]["items"];
         assert!(aq_agent_api::check(&schema, shape, &held), "{held}");

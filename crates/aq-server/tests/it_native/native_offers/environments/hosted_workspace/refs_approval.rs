@@ -33,6 +33,8 @@ async fn binding_peer(c: &mut Case) -> Arc<Mutex<Value>> {
         "feature_profile":"no_attributes_v1","allowed_refs":["refs/heads/main"],"allowed_targets":["refs/heads/main"]}),
     ));
     let peer = binding.clone();
+    let branch_handle = Uuid::new_v4();
+    let now = (c.env.env.state.clock)().timestamp_millis();
     c.env.env.tasks.push(tokio::spawn(async move {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
@@ -57,9 +59,19 @@ async fn binding_peer(c: &mut Case) -> Arc<Mutex<Value>> {
                         Some(next)
                     }
                     "repo.sync" => Some(json!({"binding_generation":generation,"availability":"available",
-                        "refs":{"refs/heads/owner/topic":"a".repeat(40)}})),
+                        "refs":{"refs/heads/owner/topic":"b".repeat(40)}})),
                     "repo.retain_ref" if !current["allowed_refs"].as_array().unwrap().contains(&r["params"]["ref"]) => {
                         Some(json!({"refused":{"code":"ref_not_allowed","message":"branch unapproved","details":{},"retry":"refresh_inputs"}}))
+                    }
+                    "repo.retain_ref" if r["params"]["ref"] == "refs/heads/owner/topic" => {
+                        Some(json!({"ref":"refs/heads/owner/topic","head":{"algorithm":"sha1","hex":"b".repeat(40)},
+                            "retention_handle":branch_handle,"synced_at_ms":now}))
+                    }
+                    "retention.inspect" if r["params"]["handle_id"] == json!(branch_handle) => {
+                        Some(json!({"version":1,"id":branch_handle,"repository_id":repository,
+                            "binding_generation":generation,"generation":1,"state":"active",
+                            "refs":[{"name":"refs/aq-git/retained/topic","oid":"b".repeat(40)}],
+                            "release_operation":null,"release_reason":null}))
                     }
                     _ => None,
                 };
@@ -151,7 +163,7 @@ async fn approving_a_labelled_branch_releases_its_hold_and_pins_the_head() {
     assert_eq!(status, 200, "{grant}");
     assert_eq!(
         grant["branches"]["requested/owner/topic"]["head"],
-        "a".repeat(40)
+        "b".repeat(40)
     );
     assert_eq!(
         c.labels.lock().unwrap().as_slice(),

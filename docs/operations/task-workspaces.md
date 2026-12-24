@@ -84,7 +84,7 @@ Use the revision returned by `project.show`. Repeat an uncertain mutation with
 exactly the same `operation_id` and arguments; replay is a no-op. A stale
 revision returns `revision_conflict`. Patterns, invalid names and `aq-try/`
 refs return `invalid_branch`; a missing remote branch returns `branch_not_found`
-and its temporary approval is restored. Retry after pushing it with a new
+and the original approvals are restored. Retry after pushing it with a new
 operation ID and the current revision.
 
 `project.binding.refs.remove` takes the same arguments and removes an exact
@@ -131,7 +131,6 @@ For an owner-authored PR that AQ did not open, `pull_request_not_recorded`
 points to `project.binding.refs.add`: have the owner or global supervisor
 approve its Home branch, then replace `git-pr:<number>` with
 `git-branch:<branch>`. This does not import fork heads.
-
 
 A task that works on an open pull request (a rebase or repair of its branch)
 names it with `git-pr:<number>`, the plain decimal pull request number. The
