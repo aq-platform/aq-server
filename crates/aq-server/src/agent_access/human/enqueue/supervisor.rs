@@ -346,6 +346,8 @@ async fn delivery_merge(
         recovery,
         current_versions: Default::default(),
         reason: row.try_get("reason")?,
+        blocking_refs: vec![],
+        settle_command: None,
         activation: None,
         delivery: None,
     }))
@@ -449,6 +451,8 @@ fn retain_operation(
         recovery,
         current_versions: Default::default(),
         reason,
+        blocking_refs: vec![],
+        settle_command: None,
         activation: None,
         delivery: None,
     }))

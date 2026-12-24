@@ -81,6 +81,25 @@ mod tests {
                 assert!(next.reason.is_some());
                 assert!(retained(kind, original.clone()).reason.is_some());
             }
+            let attempt = super::super::existing::entity("execution_attempt", Uuid::new_v4(), None);
+            let named = Outcome::refused("task_held_by_attempt")
+                .blocked_by(vec![attempt.clone()], Some("attempt.cancel"));
+            let next = original
+                .with_outcome(named, "stamp".into(), aq_machine_control::holds::valid_code)
+                .unwrap();
+            assert_eq!(next.blocking_refs, vec![attempt.clone()]);
+            assert_eq!(next.settle_command.as_deref(), Some("attempt.cancel"));
+            // Blockers never explain a confirmed effect, and a settling command is a command name.
+            for bad in [
+                Outcome::confirmed(vec![], vec![]).blocked_by(vec![attempt.clone()], None),
+                Outcome::refused("busy").blocked_by(vec![], Some("Not A Command")),
+            ] {
+                let next = original
+                    .with_outcome(bad, "stamp".into(), aq_machine_control::holds::valid_code)
+                    .unwrap();
+                assert_eq!(next.disposition, Disposition::Unknown);
+                assert!(next.blocking_refs.is_empty() && next.settle_command.is_none());
+            }
         }
     }
 }

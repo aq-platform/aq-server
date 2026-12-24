@@ -191,6 +191,28 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             r#"{"type":"object","additionalProperties":false,"required":["project_id","operation_id","reason"],"properties":{"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"reason":{"type":"string","minLength":1,"maxLength":4096,"description":"Why the project is paused; the owner and the digest show it"}}}"#,
         ),
     ),
+    read("project.binding.refs.show", "project.admin", TargetRule::Project("project_id"), "Read the authoritative Home aq-git allowed_refs and allowed_targets")
+        .with_owner(Some(Route::get("/api/projects/{id}/binding/refs", &[("id", "project_id")]))),
+    owner_write(
+        "project.binding.refs.add",
+        "project.admin",
+        "Add an exact Home source branch approval (owner or global supervisor). Preserves allowed_targets. Retry with the same operation_id; expected_revision is from project.show",
+        post_route(
+            "/api/projects/{id}/binding/refs/add",
+            &[("id", "project_id")],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","operation_id","expected_revision","branch"],"properties":{"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"expected_revision":{"type":"integer","minimum":1,"description":"The project's current revision (project.show)"},"branch":{"type":"string","minLength":1,"maxLength":255,"description":"The branch name, such as main or release/v1.4.0, without refs/heads/"}}}"#,
+        ),
+    ),
+    owner_write(
+        "project.binding.refs.remove",
+        "project.admin",
+        "Remove an exact Home source branch approval (owner or global supervisor). Preserves allowed_targets. Retry with the same operation_id; expected_revision is from project.show",
+        post_route(
+            "/api/projects/{id}/binding/refs/remove",
+            &[("id", "project_id")],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","operation_id","expected_revision","branch"],"properties":{"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"expected_revision":{"type":"integer","minimum":1,"description":"The project's current revision (project.show)"},"branch":{"type":"string","minLength":1,"maxLength":255,"description":"The branch name, such as main or release/v1.4.0, without refs/heads/"}}}"#,
+        ),
+    ),
     owner_write(
         "project.branch.change",
         "project.admin",

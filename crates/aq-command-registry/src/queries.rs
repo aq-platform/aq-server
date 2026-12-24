@@ -556,6 +556,7 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         }
         // project_bindings.rs::inspect, ::history
         "/api/projects/{id}"
+        | "/api/projects/{id}/binding/refs"
         | "/api/projects/{id}/admission-capacity"
         | "/api/projects/{id}/revisions/{revision}"
         | "/api/projects/{home}/tasks/{task}/workspace"

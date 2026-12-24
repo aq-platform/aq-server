@@ -105,14 +105,27 @@ override you can authorize; it can reject a finished-result hold as
 `task_not_held`. Delivery decides again when a held result's dependency clears.
 Verify pickup after the prerequisite clears.
 
-Every non-confirmed disposition from these two commands includes `reason`:
+This includes a paused task whose stopped attempt keeps a blocked or failed
+result that has no delivery decision yet: the edge is added, and the retained
+result, its branch, its delivery state and the pause are unchanged.
+
+Every non-confirmed disposition from these two commands includes `reason`.
+When a subject blocks the edit, `blocking_refs` names it, and `settle_command`
+names the command that settles it, when one exists:
 
 - `version_mismatch`: refresh the task version and review before submitting again.
 - `task_held_by_attempt`: a running attempt prevents a cross-project edit.
-- `blocker_not_visible`: the blocker project binding is unavailable. A local
-  blocker outside the project is refused before admission as `blocker_not_in_project`.
+  `blocking_refs` names the `execution_attempt`. `settle_command` is
+  `attempt.cancel`, or wait for the attempt to stop.
+- `blocker_not_visible`: the blocker project binding is unavailable.
+  `blocking_refs` names the blocker `project` and `task`. A local blocker
+  outside the project is refused before admission as `blocker_not_in_project`.
+- `project_disabled`: the subject or blocker project's execution binding is
+  disabled. `blocking_refs` names that `project`.
+- `busy`: another dependency edit or offer held the task at that moment.
+  Nothing changed. Submit again under a new operation ID.
 - `graph_rejected`: Graph refused the edge (for example, a cycle or inaccessible blocker).
-- `dependency_conflict`: local contention or project state prevents the edit.
+- `dependency_conflict`: other local state prevents the edit.
 - `invalid_dependency`: the dependency is invalid.
 - `operation_pending` or `effect_unknown`: look up the original operation ID;
   do not submit a second operation to resolve an uncertain effect.
@@ -988,3 +1001,24 @@ inbox shows the same receipt, and AQ resumes eligible work through the
 original wait. Repeated requests for the same publication revision share
 one recipient comment. Approval questions, retry holds, and retained
 source custody continue through their own flows.
+
+### Approve existing Home branches
+
+The owner and global supervisor may use `project.binding.refs.add` or
+`project.binding.refs.remove` with `project.admin`, a `project_id`, the current
+`expected_revision` from `project.show`, a short exact `branch`, and an
+`operation_id`. Replay the same ID and arguments after an uncertain response.
+Read the authoritative approvals with `project.binding.refs.show`. These
+commands change only source `allowed_refs`; publication `allowed_targets` stay
+unchanged. Project supervisors must request approval from the owner or global
+supervisor rather than perform it themselves.
+
+The remote must already have an added branch (`branch_not_found` otherwise).
+Patterns, invalid names and try refs are refused (`invalid_branch`). Removal
+protects `main` and the project's target (`protected_branch`); stale revisions
+return `revision_conflict`. A binding change advances its generation and the
+project revision, records an audit receipt, and lets held `git-branch` tasks
+re-evaluate on their next scheduling pass without editing their labels.
+For owner-authored PRs held as `pull_request_not_recorded`, approve the Home
+branch with `project.binding.refs.add`, then replace `git-pr:<number>` with
+`git-branch:<branch>`. See [task workspaces](task-workspaces.md) for commands.
