@@ -1,8 +1,8 @@
-//! Apply an explicit owner answer without widening a retained workspace pin.
+//! Apply a scoped owner choice or explicit answer without widening a workspace pin.
 use super::*;
 
-/// The owner answers with this JSON object. Free prose is deliberately not an
-/// authorization format: every approved dimension must be unambiguous.
+/// Legacy explicit structured-answer format. Scoped choices carry their
+/// authorization on the stored option, independently of the display label.
 #[derive(Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Approval {
@@ -61,8 +61,8 @@ pub(super) async fn reapprove(
     store::lock_task(&mut tx, body.home_project_id, body.task_id).await?;
     store::fence(&mut tx, body.home_project_id, home.revision).await?;
     store::fence(&mut tx, body.target_project_id, target.revision).await?;
-    let answer: Option<String> = sqlx::query_scalar(
-        "SELECT answer FROM question_decisions WHERE decision_id=$1 AND decision_revision=$2
+    let decision = sqlx::query(
+        "SELECT * FROM question_decisions WHERE decision_id=$1 AND decision_revision=$2
          AND state='answered' AND answered_by=$3 AND project_id=$4 AND task_id=$5 AND workspace_id=$6 FOR SHARE",
     ).bind(body.decision_id).bind(body.decision_revision).bind(actor.id)
         .bind(body.home_project_id).bind(body.task_id).bind(body.workspace_id)
@@ -75,12 +75,45 @@ pub(super) async fn reapprove(
         target_project_id: body.target_project_id,
         access: body.access,
     };
-    let approved = answer
-        .as_deref()
-        .and_then(|a| serde_json::from_str::<Approval>(a).ok());
-    if approved.as_ref() != Some(&expected) {
+    let approved = decision.as_ref().is_some_and(|row| {
+        let answer = row.get::<Option<String>, _>("answer");
+        if row.get::<Option<String>, _>("selected_option_id").is_some() {
+            let options = row.get::<Option<Value>, _>("options").and_then(|v| {
+                serde_json::from_value::<Vec<aq_wait_engine::question::ChoiceOption>>(v).ok()
+            });
+            let selected = row.get::<Option<String>, _>("selected_option_id");
+            let scope = options
+                .as_deref()
+                .filter(|options| aq_wait_engine::question::valid_options(options))
+                .and_then(|options| {
+                    options
+                        .iter()
+                        .find(|o| Some(&o.option_id) == selected.as_ref())
+                })
+                .filter(|o| Some(&o.label) == answer.as_ref())
+                .and_then(|o| o.workspace_approval.as_ref());
+            return row.get::<Option<String>, _>("asked_by").is_some()
+                && scope.is_some_and(|scope| {
+                    scope.home_project_id == body.home_project_id
+                        && scope.task_id == body.task_id
+                        && scope.workspace_id == body.workspace_id
+                        && scope.target_project_id == body.target_project_id
+                        && scope.target_project_revision == target.revision
+                        && scope.access == "read"
+                        && body.access == Access::Read
+                });
+        }
+        // Keep the explicit structured-answer format for existing callers.
+        // A displayed choice label never falls back to prose/JSON parsing.
+        answer
+            .as_deref()
+            .and_then(|a| serde_json::from_str::<Approval>(a).ok())
+            .as_ref()
+            == Some(&expected)
+    });
+    if !approved {
         return Err(AppError::Forbidden(
-            "matching answered owner decision required; answer must be the exact approval JSON"
+            "matching answered owner decision required; answer must be the exact approval JSON or a scoped owner choice"
                 .into(),
         ));
     }
@@ -97,6 +130,33 @@ pub(super) async fn reapprove(
     .await
     .map_err(db)?;
     let previous = previous.ok_or_else(|| conflict("workspace source request not found"))?;
+    if previous["project_revision"] == json!(target.revision) {
+        let applied: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM command_audit WHERE command='workspace.binding.reapprove'
+             AND decision='allow' AND task_id=$1 AND project_id=$2 AND target @> $3)",
+        )
+        .bind(body.task_id)
+        .bind(body.home_project_id)
+        .bind(json!({"scope":expected,"decision_id":body.decision_id,
+                "decision_revision":body.decision_revision,"project_revision":target.revision,
+                "answered_by":actor.id}))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
+        if applied
+            && previous["state"] == "approved"
+            && previous["access"] == json!(body.access)
+            && previous["repository_id"] == json!(target.binding.repository_id)
+            && previous["binding_generation"] == json!(target.binding.repository_binding_generation)
+        {
+            let mut response = store::view_on(&mut tx, body.home_project_id, body.task_id).await?;
+            response["approval"] = json!({"decision_id":body.decision_id,
+                "decision_revision":body.decision_revision,"scope":expected,
+                "target_project_revision":target.revision,"answered_by":actor.id});
+            tx.commit().await.map_err(db)?;
+            return Ok(Json(response));
+        }
+    }
     if previous["state"] != "approved"
         || previous["access"] != json!(body.access)
         || previous["repository_id"] != json!(target.binding.repository_id)
@@ -142,7 +202,10 @@ pub(super) async fn reapprove(
         .bind(json!({"scope":expected,"decision_id":body.decision_id,"decision_revision":body.decision_revision,
             "previous":previous,"project_revision":target.revision,"answered_by":actor.id}))
         .execute(&mut *tx).await.map_err(db)?;
-    let response = store::view_on(&mut tx, body.home_project_id, body.task_id).await?;
+    let mut response = store::view_on(&mut tx, body.home_project_id, body.task_id).await?;
+    response["approval"] = json!({"decision_id":body.decision_id,
+        "decision_revision":body.decision_revision,"scope":expected,
+        "target_project_revision":target.revision,"answered_by":actor.id});
     tx.commit().await.map_err(db)?;
     aq_machine_control::skip_memo::forget(body.task_id);
     Ok(Json(response))

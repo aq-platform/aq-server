@@ -76,6 +76,13 @@ python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-
      | test(/^native_initial_grant::published::actual_git::returned_checkouts::returned_branch_takes_mains_new_asset_and_direct_child_together$/)
      | test(/^native_initial_grant::published::actual_git::returned_checkouts::conflicting_return_moves_nothing_and_an_old_peer_command_is_refused$/)'
 
+# M10's fixtures come only from it_native. When the changed domains skip that
+# binary there is nothing to replay; otherwise --require-all stays strict.
+if ! python3 scripts/ci-feature-run.py --selects it_native; then
+    echo "Skipped child bundle replay: it_native fixture runs are outside changed integration domains."
+    exit 0
+fi
+
 # M10: export authenticated one/six-child bundles after upstream loss and a
 # service restart. The mixed child is read under its independent LFS grant.
 # Keep portable inputs when CI supplies a directory; otherwise teardown owns them.

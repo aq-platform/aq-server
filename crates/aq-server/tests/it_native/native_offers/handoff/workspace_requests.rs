@@ -704,3 +704,310 @@ async fn binding_reapproval_refuses_replacement_repository_and_project_superviso
     assert_eq!(status, 409, "{response}");
     f.unchanged().await;
 }
+
+#[cfg(feature = "supervisor_full_access")]
+impl ReapprovalFixture {
+    fn question(&self) -> Value {
+        let mut scope = self.approval.clone();
+        scope.as_object_mut().unwrap().remove("action");
+        scope["target_project_revision"] = json!(2);
+        json!({"project_id":self.params["home_project_id"],
+            "task_id":self.params["task_id"],"operation_id":Uuid::new_v4(),
+            "question":"Re-pin this task's read-only source?",
+            "choices":["Approve read-only re-pin", "Keep blocked"],
+            "recommended_choice":"Approve read-only re-pin",
+            "workspace_approval":{"option_id":"c1","scope":scope}})
+    }
+
+    async fn ask(&mut self, question: Value) -> Value {
+        let (status, out) = crate::common::supervisor::supervised(
+            &self.machine,
+            &self.token,
+            "question.ask",
+            question,
+        )
+        .await;
+        assert_eq!(status.as_u16(), 200, "{out}");
+        self.params["decision_id"] = out["decision_id"].clone();
+        out
+    }
+
+    // A synthetic owner's authenticated browser, through the same command
+    // and action adapter as the ordinary owner UI. No answer is seeded by SQL.
+    async fn choose(&self, revision: &str, reply: Value) -> (u16, Value) {
+        let mut params = json!({"decision_id":self.params["decision_id"],
+            "expected_revision":revision});
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(reply.as_object().unwrap().clone());
+        let response = aq_server::build_admin_router(self.fixture.c.env.env.state.clone())
+            .oneshot(
+                Request::post("/api/v1/commands/question.answer")
+                    .header("x-aq-dev-email", "owner@localhost")
+                    .header("x-aq-request", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"operation_id":Uuid::new_v4(),"params":params}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+}
+
+#[cfg(feature = "supervisor_full_access")]
+#[tokio::test]
+async fn binding_reapproval_normal_owner_choice_is_scoped_revision_bound_and_idempotent() {
+    let mut f = ReapprovalFixture::new().await;
+    let question_text = "q".repeat(600);
+    let mut question = f.question();
+    question["question"] = json!(format!("{question_text}?"));
+    let (status, out) = crate::common::supervisor::supervised(
+        &f.machine,
+        &f.token,
+        "question.ask",
+        question.clone(),
+    )
+    .await;
+    assert_eq!(status.as_u16(), 400, "{out}");
+    question["question"] = json!(question_text);
+    let scope = question["workspace_approval"]["scope"].clone();
+    let asked = f.ask(question.clone()).await;
+    assert_eq!(asked["decision_revision"], "1");
+    let (status, shown) = crate::common::supervisor::supervised(
+        &f.machine,
+        &f.token,
+        "question.show",
+        json!({"decision_id":f.params["decision_id"]}),
+    )
+    .await;
+    assert_eq!(status.as_u16(), 200, "{shown}");
+    assert_eq!(shown["item"]["options"][0]["workspace_approval"], scope);
+    let (shown_question, shown_scope) = shown["item"]["question"]
+        .as_str()
+        .unwrap()
+        .split_once(" Choice c1 authorizes workspace.binding.reapprove: ")
+        .unwrap();
+    assert_eq!(shown_question, question_text);
+    assert_eq!(serde_json::from_str::<Value>(shown_scope).unwrap(), scope);
+    f.ask(question.clone()).await;
+    // Changing an option's scope under the same operation cannot replace the
+    // authorization the owner was shown.
+    let mut changed = question.clone();
+    changed["workspace_approval"]["option_id"] = json!("c2");
+    let mut removed = question.clone();
+    removed
+        .as_object_mut()
+        .unwrap()
+        .remove("workspace_approval");
+    for retry in [changed, removed] {
+        let (status, out) =
+            crate::common::supervisor::supervised(&f.machine, &f.token, "question.ask", retry)
+                .await;
+        assert_eq!(status.as_u16(), 409, "{out}");
+    }
+    assert_eq!(f.apply(f.params.clone()).await.0, 403);
+    let (_, stale_answer) = f.choose("2", json!({"option_id":"c1"})).await;
+    assert_ne!(
+        stale_answer["data"]["disposition"], "confirmed",
+        "{stale_answer}"
+    );
+    assert_ne!(f.choose("1", json!({"option_id":"unknown"})).await.0, 200);
+    let (status, answer) = f.choose("1", json!({"option_id":"c1"})).await;
+    assert_eq!(status, 200, "{answer}");
+    let episode_open: bool = sqlx::query_scalar(
+        "SELECT open FROM notification_episodes WHERE kind='supervisor.owner_escalation' AND subject=$1",
+    )
+    .bind(format!("{}@1", f.params["decision_id"].as_str().unwrap()))
+    .fetch_one(&f.fixture.c.env.env.pool)
+    .await
+    .unwrap();
+    assert!(!episode_open);
+    let stored: (String, String, i64, Value, Option<Uuid>) = sqlx::query_as(
+        "SELECT answer,selected_option_id,decision_revision,options,task_id FROM question_decisions WHERE decision_id=$1",
+    ).bind(f.params["decision_id"].as_str().unwrap().parse::<Uuid>().unwrap())
+        .fetch_one(&f.fixture.c.env.env.pool).await.unwrap();
+    assert_eq!(stored.0, "Approve read-only re-pin");
+    assert_eq!(stored.1, "c1");
+    assert_eq!(stored.2, 2);
+    assert_eq!(stored.3[0]["workspace_approval"], scope);
+    assert_eq!(json!(stored.4), f.params["task_id"]);
+    let mut stale = f.params.clone();
+    stale["decision_revision"] = json!(1);
+    assert_eq!(f.apply(stale).await.0, 403);
+    let mut widened = f.params.clone();
+    widened["access"] = json!("write");
+    assert_ne!(f.apply(widened).await.0, 200);
+    let (status, out) = f.apply(f.params.clone()).await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out["approval"]["decision_id"], f.params["decision_id"]);
+    assert_eq!(out["approval"]["decision_revision"], 2);
+    assert_eq!(out["approval"]["scope"], f.approval);
+    assert_eq!(out["sources"][0]["project_revision"], 2);
+    assert_eq!(out["sources"][0]["access"], "read");
+    assert_eq!(out["sources"][0]["commit_oid"], "a".repeat(40));
+    let (status, replay) = f.apply(f.params.clone()).await;
+    assert_eq!(status, 200, "{replay}");
+    assert_eq!(replay, out);
+    let audits: Vec<Value> = sqlx::query_scalar(
+        "SELECT target FROM command_audit WHERE command='workspace.binding.reapprove' AND decision='allow' AND target ? 'decision_id'",
+    ).fetch_all(&f.fixture.c.env.env.pool).await.unwrap();
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0]["decision_id"], f.params["decision_id"]);
+    assert_eq!(audits[0]["decision_revision"], 2);
+    assert_eq!(audits[0]["answered_by"], json!(f.owner));
+    // A later target revision needs a new owner question, even with the same
+    // repository and read access.
+    sqlx::query("UPDATE project_execution_bindings SET revision=3 WHERE project_id=$1")
+        .bind(f.fixture.target)
+        .execute(&f.fixture.c.env.env.pool)
+        .await
+        .unwrap();
+    assert_eq!(f.apply(f.params.clone()).await.0, 403);
+}
+
+#[cfg(feature = "supervisor_full_access")]
+#[tokio::test]
+async fn binding_reapproval_normal_owner_path_refuses_deny_and_prose() {
+    let mut f = ReapprovalFixture::new().await;
+    let question = f.question();
+    f.ask(question).await;
+    let (status, out) = f.choose("1", json!({"option_id":"c2"})).await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(f.apply(f.params.clone()).await.0, 403);
+    f.unchanged().await;
+    let question = f.question();
+    f.ask(question).await;
+    let (status, out) = f
+        .choose("1", json!({"answer":"Yes, read-only is fine"}))
+        .await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(f.apply(f.params.clone()).await.0, 403);
+    f.unchanged().await;
+    // Reproduce the historical shape: a selected display string on a
+    // supervisor decision with no task or pre-bound structured authorization.
+    let mut question = f.question();
+    question
+        .as_object_mut()
+        .unwrap()
+        .remove("workspace_approval");
+    question.as_object_mut().unwrap().remove("task_id");
+    f.ask(question).await;
+    let (status, out) = f.choose("1", json!({"option_id":"c1"})).await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(f.apply(f.params.clone()).await.0, 403);
+    f.unchanged().await;
+}
+
+#[cfg(feature = "supervisor_full_access")]
+#[tokio::test]
+async fn binding_reapproval_question_refuses_mismatched_and_stale_scope() {
+    let f = ReapprovalFixture::new().await;
+    for field in [
+        "home_project_id",
+        "task_id",
+        "workspace_id",
+        "target_project_id",
+        "target_project_revision",
+        "access",
+    ] {
+        let mut question = f.question();
+        question["workspace_approval"]["scope"][field] = match field {
+            "access" => json!("write"),
+            "target_project_revision" => json!(1),
+            _ => json!(Uuid::new_v4()),
+        };
+        let (status, out) =
+            crate::common::supervisor::supervised(&f.machine, &f.token, "question.ask", question)
+                .await;
+        assert_eq!(status.as_u16(), 400, "{field}: {out}");
+        f.unchanged().await;
+    }
+    let mut question = f.question();
+    question.as_object_mut().unwrap().remove("task_id");
+    let (status, out) =
+        crate::common::supervisor::supervised(&f.machine, &f.token, "question.ask", question).await;
+    assert_eq!(status.as_u16(), 400, "{out}");
+    f.unchanged().await;
+}
+
+#[cfg(feature = "supervisor_full_access")]
+#[tokio::test]
+async fn binding_reapproval_escalation_shows_stored_scope_even_with_other_display_text() {
+    let f = ReapprovalFixture::new().await;
+    let scope = f.question()["workspace_approval"]["scope"].clone();
+    // An existing scoped decision, before any escalation has been presented.
+    // This also covers an unscoped ask racing the scoped question's insert.
+    let options = json!([
+        {"option_id":"c1","label":"Approve", "workspace_approval":scope},
+        {"option_id":"c2","label":"Deny"}
+    ]);
+    sqlx::query(
+        "UPDATE question_decisions SET options=$2,recommended_option_id='c1' WHERE decision_id=$1",
+    )
+    .bind(
+        f.params["decision_id"]
+            .as_str()
+            .unwrap()
+            .parse::<Uuid>()
+            .unwrap(),
+    )
+    .bind(options)
+    .execute(&f.fixture.c.env.env.pool)
+    .await
+    .unwrap();
+    let decision_text = "d".repeat(600);
+    let mut escalation = json!({
+        "project_id":f.params["home_project_id"],"task_id":f.params["task_id"],
+        "decision_id":f.params["decision_id"],"revision":1,
+        "decision":format!("{decision_text}?"), "choices":["Approve","Deny"],
+        "recommended_choice":"Approve"
+    });
+    let (status, out) = crate::common::supervisor::supervised(
+        &f.machine,
+        &f.token,
+        "supervisor.owner_escalate",
+        escalation.clone(),
+    )
+    .await;
+    assert_eq!(status.as_u16(), 400, "{out}");
+    escalation["decision"] = json!(decision_text);
+    for _ in 0..2 {
+        let (status, out) = crate::common::supervisor::supervised(
+            &f.machine,
+            &f.token,
+            "supervisor.owner_escalate",
+            escalation.clone(),
+        )
+        .await;
+        assert_eq!(status.as_u16(), 200, "{out}");
+    }
+    let content: String = sqlx::query_scalar(
+        "SELECT content FROM owner_decision_escalations WHERE decision_id=$1 AND revision=1",
+    )
+    .bind(
+        f.params["decision_id"]
+            .as_str()
+            .unwrap()
+            .parse::<Uuid>()
+            .unwrap(),
+    )
+    .fetch_one(&f.fixture.c.env.env.pool)
+    .await
+    .unwrap();
+    assert!(content.contains(&decision_text), "{content}");
+    let shown_scope = content
+        .lines()
+        .find_map(|line| line.strip_prefix("Choice c1 authorizes workspace.binding.reapprove: "))
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(shown_scope).unwrap(), scope);
+    let (status, out) = f.choose("1", json!({"option_id":"c1"})).await;
+    assert_eq!(status, 200, "{out}");
+    let (status, out) = f.apply(f.params.clone()).await;
+    assert_eq!(status, 200, "{out}");
+}

@@ -92,7 +92,7 @@ impl Policy {
     /// Records the escalation (or its resolution) and answers the outcome with
     /// the route and delivery state. A retry of the same revision replays.
     pub async fn escalate_to_owner(&self, request: OwnerEscalation) -> Result<Value> {
-        self.escalate_to_owner_linked(request, None).await
+        self.escalate_to_owner_linked(request, None, None).await
     }
 
     /// [`Self::escalate_to_owner`] with the AQ link of the actual decision,
@@ -101,6 +101,7 @@ impl Policy {
         &self,
         request: OwnerEscalation,
         decision_link: Option<String>,
+        decision_detail: Option<&str>,
     ) -> Result<Value> {
         let request = request.normalized(crate::scrub)?;
         let row = sqlx::query("SELECT binding->>'name' AS name,(binding->>'graph_workspace_id')::uuid AS workspace_id FROM project_execution_bindings WHERE project_id=$1 AND binding->>'enabled'='true'")
@@ -121,7 +122,7 @@ impl Policy {
             project_name: name.as_deref().unwrap_or_default(),
             link: &link,
         };
-        let event = request.event(&context)?;
+        let event = request.event_with_detail(&context, decision_detail)?;
         let observed = self.observe(event).await?;
         let mut answer = self
             .owner_escalation(request.decision_id, request.revision)

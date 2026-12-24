@@ -1224,3 +1224,47 @@ async fn a_machine_api_refusal_logs_the_real_path_node_and_code() {
     );
     assert!(!text.contains("route=(unmatched)"), "{text}");
 }
+
+#[tokio::test]
+async fn machine_report_accepts_and_persists_held_slot_identities() {
+    let h = harness().await;
+    let enrolled = enroll(&h).await;
+    let pool = h._db.pool().await;
+    let boot = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO delegated_node_boots(node_id,boot_id,registration) VALUES($1,$2,'{}')",
+    )
+    .bind(enrolled.node_id)
+    .bind(boot)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut report = machine_report(100);
+    let observed = report["observed_at_ms"].as_u64().unwrap();
+    report["slot_availability"] = json!({
+        "node_id":enrolled.node_id,"boot_id":boot,"observed_at_ms":observed,
+        "unavailable":[
+            {"slot":1,"code":"local_recovery","since_ms":observed,
+             "identity":{"status":"known","attempt_id":uuid::Uuid::new_v4(),
+                "assignment_generation":u64::MAX,"boot_id":uuid::Uuid::new_v4()}},
+            {"slot":2,"code":"local_recovery","since_ms":observed,
+             "identity":{"status":"unknown","missing_evidence":"recovery_in_progress"}},
+            {"slot":4,"code":"local_recovery","since_ms":observed}
+        ]
+    });
+    let (status, body) = post_machine(&h, &enrolled.credential, report.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stored: Value =
+        sqlx::query_scalar("SELECT report FROM node_machine_reports WHERE node_id=$1")
+            .bind(enrolled.node_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, report);
+    let mut conn = pool.acquire().await.unwrap();
+    let slots =
+        aq_machine_control::slot_availability::latest(&mut conn, enrolled.node_id, now_ms(&h))
+            .await
+            .unwrap();
+    assert_eq!(json!(slots.report.unwrap()), report["slot_availability"]);
+}
