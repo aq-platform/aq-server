@@ -359,3 +359,29 @@ fn result_refuses_an_unsafe_channel_or_request() {
     let (exit, _, _) = aq(Some(&outbox), &["result", "status"]);
     assert_eq!(exit, 15);
 }
+
+/// aq-worker 5b7e2c1a: a result report the server kept refusing with a retryable failure is
+/// kept on the node and acknowledged as `needs_reconciliation` / `report_upload_pending`.
+/// `aq result status` parses it and reports the claim as held (exit 13), never as recorded.
+#[test]
+fn result_status_reports_a_report_upload_pending_claim_as_held() {
+    let binding = binding();
+    let outbox = Outbox::new(&wire::encode(&binding).unwrap(), &binding);
+    outbox.write("submissions/request.json", &input("claim"));
+    let (exit, _, _) = aq(
+        Some(&outbox),
+        &["result", "submit", "--request-file", "$REQUEST"],
+    );
+    assert_eq!(exit, 10, "pending until the worker acknowledges it");
+    let code = wire::RecoveryCode::ReportUploadPending;
+    let bytes = ack(&outbox.submission(), Phase::NeedsReconciliation { code });
+    assert!(String::from_utf8_lossy(&bytes).contains(r#""code":"report_upload_pending""#));
+    outbox.write("ack.json", &bytes);
+    let (exit, stdout, stderr) = aq(Some(&outbox), &["--json", "result", "status"]);
+    assert_eq!(exit, 13, "{stdout}{stderr}");
+    let doc: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        doc["data"]["phase"],
+        json!({"kind":"needs_reconciliation","code":"report_upload_pending"})
+    );
+}

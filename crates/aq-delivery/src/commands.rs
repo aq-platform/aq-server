@@ -146,6 +146,9 @@ pub struct Completion {
     /// What failed, in words, retained after the diagnostic (`<diagnostic>: <detail>`).
     /// Only on completions whose diagnostic no query matches exactly.
     pub detail: Option<String>,
+    /// aq-git's code of a Git LFS upload that failed before any push. aq-git keeps
+    /// that publication pending and does not journal the code, so only this says why.
+    pub lfs_failure: Option<&'static str>,
     /// Ancestry of the pull request head whose required checks passed.
     pub head_evidence: Option<Box<HeadEvidence>>,
 }
@@ -157,6 +160,7 @@ impl Completion {
             pull_request: None,
             diagnostic: None,
             detail: None,
+            lfs_failure: None,
             head_evidence: None,
         }
     }
@@ -326,6 +330,19 @@ fn failure_diagnostic(failure: &git::GitFailure) -> &'static str {
     }
 }
 
+fn lfs_failure(failure: &git::GitFailure) -> Option<&'static str> {
+    [
+        "lfs_object_unavailable",
+        "lfs_object_corrupt",
+        "lfs_credentials_unavailable",
+        "lfs_grant_revoked",
+        "lfs_remote_denied",
+        "lfs_remote_unavailable",
+    ]
+    .into_iter()
+    .find(|code| *code == failure.code)
+}
+
 impl Delivery {
     /// Exact original aq-git journal, bounded to structured diagnostics. Never resends publish.
     /// aq-git's own `operation_not_found` answer is `absent`: it holds no journal of that
@@ -482,6 +499,11 @@ impl Delivery {
         self.github.as_ref()
     }
 
+    /// The central aq-git port, for calls outside the catalog commands.
+    pub(crate) fn git_port(&self) -> &dyn GitPort {
+        self.git.as_ref()
+    }
+
     pub fn new(git: Arc<dyn GitPort>, github: Arc<dyn GitHubAdapter>) -> Self {
         Self {
             git,
@@ -565,6 +587,7 @@ impl Delivery {
             Ok(RefPublication::Moved) => Completion::new("conflict", json!({})),
             Err(e) => Completion {
                 diagnostic: Some(failure_diagnostic(&e)),
+                lfs_failure: lfs_failure(&e),
                 ..Completion::refused("unreachable")
             },
         };

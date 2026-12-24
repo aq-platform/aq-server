@@ -94,6 +94,7 @@ async fn supervisor_held_slot_diagnosis_uses_the_enrolled_receiver_wire() {
             slot,
             code: "local_recovery".into(),
             since_ms: now - 5_000,
+            identity: None,
         }],
     });
     aq_swarm::machine::record(&pool, node, &report, now)
@@ -385,6 +386,59 @@ async fn supervisor_held_slot_diagnosis_uses_the_enrolled_receiver_wire() {
         assert_eq!(hosted(missing_ack).await.0, StatusCode::CONFLICT);
     }
 
+    // A mismatch names the worker's actual binding, including its originating
+    // boot, rather than repeating or inferring the requested assignment.
+    for expected in [
+        json!({"status":"known","attempt_id":Uuid::new_v4(),
+            "assignment_generation":generation + 1,"boot_id":Uuid::new_v4()}),
+        json!({"status":"unknown","missing_evidence":"journal_missing"}),
+    ] {
+        let mismatch_id = Uuid::new_v4();
+        assert_eq!(
+            queue(
+                &supervisor,
+                json!({"operation_id":mismatch_id,"target":target})
+            )
+            .await
+            .1["status"],
+            "queued"
+        );
+        assert_eq!(
+            compatible_poll(&worker, &f.credential).await["operation_id"],
+            json!(mismatch_id)
+        );
+        let details = json!({"status":"assignment_mismatch","expected_identity":expected});
+        let mismatch = json!({"operation_id":mismatch_id,"report":{
+            "phase":"held_slot_diagnosis","ok":false,"details":details
+        }});
+        let (status, body) = receipt(mismatch.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let shown = read(&supervisor, json!({"operation_id":mismatch_id})).await;
+        assert_eq!(shown.0, StatusCode::OK, "{}", shown.1);
+        assert_eq!(shown.1["status"], "unavailable");
+        assert_eq!(shown.1["result"], details);
+        let stored: Value =
+            sqlx::query_scalar("SELECT result FROM held_slot_diagnostics WHERE operation_id=$1")
+                .bind(mismatch_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, details);
+        assert_eq!(receipt(mismatch.clone()).await.0, StatusCode::OK);
+        let mut changed = mismatch;
+        changed["report"]["details"]["expected_identity"] =
+            json!({"status":"unknown","missing_evidence":"hold_unreadable"});
+        assert_eq!(receipt(changed).await.0, StatusCode::CONFLICT);
+        let proof: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM held_slot_stop_proofs WHERE operation_id=$1)",
+        )
+        .bind(mismatch_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(!proof);
+    }
+
     let late_id = Uuid::new_v4();
     assert_eq!(
         queue(&supervisor, json!({"operation_id":late_id,"target":target}))
@@ -484,6 +538,7 @@ async fn report_release_hold(pool: &sqlx::PgPool, node: Uuid) {
             slot: 3,
             code: "recovery_exhausted".into(),
             since_ms: now - 5_000,
+            identity: None,
         }],
     });
     aq_swarm::machine::record(pool, node, &report, now)
