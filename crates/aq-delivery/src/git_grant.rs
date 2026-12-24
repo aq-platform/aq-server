@@ -24,7 +24,9 @@ pub mod fake;
 pub mod prepared;
 mod unchanged;
 pub(crate) use unchanged::repaired_base;
-pub use unchanged::{changed_nothing, recover_unchanged, reports_no_changes};
+pub use unchanged::{
+    changed_nothing, concludes_changes_none, recover_unchanged, reports_no_changes,
+};
 #[cfg(test)]
 mod tests;
 

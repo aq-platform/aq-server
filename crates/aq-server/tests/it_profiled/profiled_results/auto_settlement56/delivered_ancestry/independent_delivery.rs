@@ -31,11 +31,17 @@ impl Case {
     }
 
     async fn with_report(outcome: transport::ProcessOutcome, no_change: bool) -> Self {
-        let mut held = Box::pin(granted_report(
+        let conclusion =
+            no_change.then_some("Changes: none; Checks: verification passed; Limits: none");
+        Box::pin(Self::concluding(outcome, conclusion)).await
+    }
+
+    async fn concluding(outcome: transport::ProcessOutcome, unchanged: Option<&str>) -> Self {
+        let mut held = Box::pin(granted_report_concluding(
             fixture().await,
             outcome,
             Some(read_only_profile()),
-            no_change,
+            unchanged,
         ))
         .await;
         let pool = held.env.f.db.pool().await;
@@ -1227,6 +1233,56 @@ async fn no_change_home_only_refusals_name_missing_report_and_workspace_evidence
     assert_eq!(inserted.rows_affected(), 1);
     c.refuses(no_change_decision(&c, &basis), "no_change.sources")
         .await;
+}
+
+/// Workers write `Changes: none` as one field of an inline conclusion, in
+/// any position and separated by `;` or line breaks (task 363a2982). A
+/// conclusion that reports a change, or has no Changes field, is refused with
+/// the expected field form.
+#[tokio::test]
+async fn no_change_accept_reads_an_inline_changes_none_field() {
+    for conclusion in [
+        "Outcome: done; Changes: none; Final tree matches attempt base",
+        "Outcome: done\nChanges: none; Checks: verification passed; Limits: none",
+        "Outcome: done; Checks: verification passed; Changes: none",
+    ] {
+        let c = Box::pin(Case::concluding(
+            transport::ProcessOutcome::Success,
+            Some(conclusion),
+        ))
+        .await;
+        let env = &c.held.env;
+        super::super::replacement::seed_agent_binding(env, &read_only_profile()).await;
+        env.recovery.cas.store(true, Ordering::SeqCst);
+        let basis = c.show().await["basis"].clone();
+        assert_eq!(
+            basis["no_change"]["kind"], "no_change_workspace",
+            "{conclusion:?}: {basis}"
+        );
+        let (status, accepted) = c.call(Some(no_change_decision(&c, &basis))).await;
+        assert_eq!(status, StatusCode::OK, "{conclusion:?}: {accepted}");
+        assert_eq!(
+            accepted["receipt"]["attempt_disposition"],
+            "accepted_no_change"
+        );
+    }
+    for conclusion in [
+        "Outcome: done; Changes: edited dashboard.sql; Checks: verification passed",
+        "Outcome: done; Final tree matches attempt base",
+    ] {
+        let c = Box::pin(Case::concluding(
+            transport::ProcessOutcome::Success,
+            Some(conclusion),
+        ))
+        .await;
+        let basis = c.show().await["basis"].clone();
+        c.refuses(
+            no_change_decision(&c, &basis),
+            // The JSON detail escapes the quoted field form.
+            r#"include the field \"Changes: none\""#,
+        )
+        .await;
+    }
 }
 
 #[tokio::test]
