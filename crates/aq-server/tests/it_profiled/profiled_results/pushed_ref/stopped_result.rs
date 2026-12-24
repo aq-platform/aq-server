@@ -72,7 +72,24 @@ async fn a_stopped_result_with_a_moved_task_branch_is_settled_without_a_worker_r
         blockers(&before).contains(&"effects_unknown".to_owned()),
         "{before}"
     );
-    // While the slot may still be held, the worker may still push.
+    // Task d1f7587e: the result came before the slot release. Effects are
+    // recorded now; source waits, since the worker may still push.
+    assert_eq!(
+        stopped_settlement::settle(&f.state, attempt).await.unwrap(),
+        Settlement::Partial
+    );
+    let held = show(&f, attempt).await;
+    assert_eq!(held["effects"]["kind"], "quiescent", "{held}");
+    assert_eq!(held["retention"]["kind"], "pending", "{held}");
+    let receipt = held["effects"]["receipt"].clone();
+    let early = &held["stopped_settlement"];
+    assert_eq!(early["trigger"], "stop_recorded", "{held}");
+    assert_eq!(early["source_disposition"], "worker_source_pending");
+    assert_eq!(
+        early["evidence"]["source"]["blocker"], "stopped_source_recovery_required",
+        "a reported result is not owed again"
+    );
+    // With effects recorded and the slot held, a further pass is not due.
     assert_eq!(
         stopped_settlement::settle(&f.state, attempt).await.unwrap(),
         Settlement::NotDue("slot_still_held")
@@ -98,10 +115,21 @@ async fn a_stopped_result_with_a_moved_task_branch_is_settled_without_a_worker_r
             .starts_with(EFFECTS_RECONCILED),
         "{view}"
     );
+    assert_eq!(view["effects"]["receipt"], receipt, "{view}");
     assert_eq!(view["retention"]["kind"], "retained", "{view}");
     assert_eq!(blockers(&view), Vec::<String>::new(), "{view}");
     let settled = &view["stopped_settlement"];
     assert_eq!(settled["trigger"], "report_overdue", "{view}");
+    // The row is recorded with its new trigger, never before the overdue time.
+    let cited = settled["evidence"]["trigger_at_ms"].as_u64().unwrap();
+    assert_eq!(
+        json!(cited - stopped_settlement::REPORT_OVERDUE_MS),
+        settled["evidence"]["stopped_at_ms"]
+    );
+    assert!(
+        settled["recorded_at_ms"].as_u64().unwrap() >= cited,
+        "{view}"
+    );
     assert_eq!(settled["effects_disposition"], "reconciled", "{view}");
     assert_eq!(
         settled["source_disposition"], "task_branch_pushed",
