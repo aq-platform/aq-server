@@ -660,7 +660,6 @@ async fn verify_retained_parking_handoff(wait_deadline_reached: bool) {
     assert_eq!(p.question().await["state"], "pending");
     if wait_deadline_reached {
         verify_question_readiness(&p, p.decision_id).await;
-        #[cfg(feature = "supervisor_full_access")]
         verify_supervisor_retry_refused(&mut p).await;
     } else {
         let now = p.clock.load(Ordering::SeqCst) as u64;
@@ -910,7 +909,6 @@ async fn seed_checkpoint_question(p: &Parked, report: Uuid) -> Uuid {
     .unwrap()
 }
 
-#[cfg(feature = "supervisor_full_access")]
 async fn verify_supervisor_retry_refused(p: &mut Parked) {
     super::holds::owner_actions(&mut p.c).await;
     let token = crate::common::supervisor::supervisor_token(p.state(), p.pool(), None).await;

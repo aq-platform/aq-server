@@ -40,6 +40,16 @@ view and approval without another reapproval audit. A later target revision
 requires a fresh question. Repository or binding-generation changes remain
 refused; reapproval changes only the retained project revision.
 
+The same answered choice also approves a pending expansion request. When the
+task is held on `workspace_expansion_approval_pending` and its source request
+for the target is pending at the scope's `target_project_revision`, with the
+current repository, binding generation and the scope's read access,
+`workspace.binding.reapprove` with that scope sets the request to approved,
+keeps its pinned commit and audits the decision as the authority. The task
+then wakes on `workspace_request_approved`. A pending request for write
+access, at another target revision or for another task is refused with a
+409 naming the mismatch, or 403 when the decision does not match.
+
 Choosing a denial option, free-text assent, an unanswered decision, a stale
 revision or another task's decision cannot authorize this operation. Explicit
 exact approval JSON remains supported for existing callers; a selected

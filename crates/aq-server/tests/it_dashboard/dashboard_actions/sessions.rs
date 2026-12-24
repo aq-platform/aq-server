@@ -51,10 +51,63 @@ async fn session_message_send_enqueues_to_bound_session_mailbox() {
     assert_eq!(result["data"]["disposition"], "confirmed");
     assert_eq!(result["data"]["affected_entities"][0]["type"], "message");
     assert_eq!(result["data"]["affected_entities"][0]["id"], json!(message));
+    // Confirmed is acceptance only; delivery is reported separately.
+    let delivery = &result["data"]["delivery"];
+    assert_eq!(delivery["message_id"], json!(message), "{result}");
+    assert_eq!(delivery["state"], "queued");
+    assert!(delivery.get("reason").is_none() && delivery.get("receipt").is_none());
     let (_, replay) = submit(&app, &request).await;
     assert_eq!(replay["data"], result["data"]);
     let (_, lookup) = get(&app, &format!("/api/v1/operations/{op}")).await;
     assert_eq!(lookup["data"], result["data"]);
+    let pending: String = sqlx::query_scalar(
+        "SELECT disposition FROM mailbox_deliveries WHERE message_id=$1 AND attempt_id=$2",
+    )
+    .bind(message)
+    .bind(attempt)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(pending, "pending", "acceptance records the delivery intent");
+    // Unclaimed past the claim bound: expired, with a reason.
+    sqlx::query(
+        "UPDATE mailbox_messages SET created_at_ms=created_at_ms-120000 WHERE message_id=$1",
+    )
+    .bind(message)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (_, lookup) = get(&app, &format!("/api/v1/operations/{op}")).await;
+    assert_eq!(lookup["data"]["disposition"], "confirmed");
+    assert_eq!(lookup["data"]["delivery"]["state"], "expired", "{lookup}");
+    assert_eq!(lookup["data"]["delivery"]["reason"], "not_claimed");
+    // Handed to the harness, then the agent's receipt: delivered.
+    sqlx::query(
+        "UPDATE mailbox_deliveries SET disposition='handed_to_harness' WHERE message_id=$1",
+    )
+    .bind(message)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (_, lookup) = get(&app, &format!("/api/v1/operations/{op}")).await;
+    assert_eq!(lookup["data"]["delivery"]["state"], "handed_to_harness");
+    sqlx::query("INSERT INTO mailbox_receipts(message_id,attempt_id,disposition,acknowledged_at_ms) VALUES($1,$2,'read',$3)")
+        .bind(message)
+        .bind(attempt)
+        .bind(chrono::Utc::now().timestamp_millis())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (_, lookup) = get(&app, &format!("/api/v1/operations/{op}")).await;
+    assert_eq!(lookup["data"]["delivery"]["state"], "delivered", "{lookup}");
+    assert_eq!(lookup["data"]["delivery"]["receipt"], "read");
+    // The session read reports the same delivery state.
+    let (status, ops) = get(&app, &format!("{path}/operations")).await;
+    assert_eq!(status, StatusCode::OK, "{ops}");
+    assert_eq!(
+        ops["data"]["messages"][0], lookup["data"]["delivery"],
+        "{ops}"
+    );
     let changed = action("1", "changed", op, message);
     assert_eq!(submit(&app, &changed).await.0, StatusCode::CONFLICT);
     let queued: Value =
@@ -94,6 +147,8 @@ async fn session_nudge_action_uses_the_stall_nudge_path() {
     assert_eq!(result["data"]["disposition"], "confirmed");
     let message = Uuid::new_v5(&op, b"stall-nudge-message");
     assert_eq!(result["data"]["affected_entities"][0]["id"], json!(message));
+    assert_eq!(result["data"]["delivery"]["message_id"], json!(message));
+    assert_eq!(result["data"]["delivery"]["state"], "queued", "{result}");
     let (_, replay) = submit(&app, &request).await;
     assert_eq!(replay["data"], result["data"]);
     let (inbox_only, sender): (bool, Value) = sqlx::query_as("SELECT n.inbox_only,m.sender FROM stall_nudges n JOIN mailbox_messages m USING(message_id) WHERE n.message_id=$1")

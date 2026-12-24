@@ -200,16 +200,10 @@ async fn retained_head(
     .ok_or_else(|| refused("no retained pushed result head"))
 }
 
-#[cfg(feature = "supervisor_full_access")]
 fn recovering() -> bool {
     crate::stall::followthrough::RECOVERY
         .try_with(|_| ())
         .is_ok()
-}
-
-#[cfg(not(feature = "supervisor_full_access"))]
-fn recovering() -> bool {
-    false
 }
 
 async fn recovery_gate(
@@ -404,7 +398,6 @@ pub(super) async fn locked_scope(
     scope_for(state, r, project, binding).await
 }
 
-#[cfg(feature = "supervisor_full_access")]
 pub(crate) async fn recovery_candidate(
     state: &AppState,
     s: &Subject<'_>,

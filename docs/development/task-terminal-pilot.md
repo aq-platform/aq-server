@@ -74,7 +74,7 @@ Stop the runner with Ctrl-C. It stops its test server, tmux session, and the dis
 ## Workspace request and review
 
 Use a server source revision containing the workspace resource and checkpoint
-migrations. Add `--features delivery_playbook,project_environments,supervisor_full_access`
+migrations. Add `--features delivery_playbook,project_environments`
 to the build command and use the executable from that build. In a second terminal, stage a private aq-git socket and two local
 repository identities.
 

@@ -212,5 +212,27 @@ async fn report(
     crate::admin_api::ApiJson(request): crate::admin_api::ApiJson<Request>,
 ) -> Result<axum::Json<Receipt>, AppError> {
     let node = crate::worker_api::authenticate_context(&state, &headers).await?;
-    Ok(axum::Json(record(&state, &node, &request).await?))
+    Ok(axum::Json(report_stop(&state, &node, &request).await?))
+}
+
+/// Records the stop and, before the worker sees the acknowledgement (and so
+/// before it can free the slot), reconciles the attempt's known effects
+/// (`stopped_settlement::settle_at_stop`). The stop stays recorded when that
+/// pass is refused; the housekeeping sweep then reconciles the effects.
+pub async fn report_stop(
+    state: &AppState,
+    node: &AuthenticatedNode,
+    request: &Request,
+) -> Result<Receipt, AppError> {
+    let receipt = record(state, node, request).await?;
+    let attempt = request.evidence.binding.attempt_id;
+    match super::stopped_settlement::settle_at_stop(state, attempt).await {
+        Ok(settlement) => {
+            tracing::debug!(%attempt, ?settlement, "stopped attempt effects pass at stop")
+        }
+        Err(error) => {
+            tracing::warn!(%attempt, ?error, "stopped attempt effects deferred to the sweep")
+        }
+    }
+    Ok(receipt)
 }

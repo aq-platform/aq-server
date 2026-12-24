@@ -269,6 +269,7 @@ dependencies = [
  "aq-dashboard-contract",
  "aq-machine-control",
  "aq-role-settings",
+ "aq-task-comments",
  "aq-worker-protocol",
  "async-trait",
  "axum",

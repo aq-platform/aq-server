@@ -50,7 +50,7 @@ ARG AQ_SOURCE_REVISION=unknown
 # Cargo profile: release images use `release` (ThinLTO). CI-only images pass
 # --build-arg CARGO_PROFILE=ci-image (no LTO, low optimization; Cargo.toml).
 ARG CARGO_PROFILE=release
-# Optional cargo features for aq-server, e.g. supervisor_full_access.
+# Optional cargo features for aq-server, e.g. project_environments.
 ARG CARGO_FEATURES=""
 ENV AQ_SOURCE_REVISION=${AQ_SOURCE_REVISION}
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./

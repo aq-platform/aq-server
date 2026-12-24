@@ -86,9 +86,37 @@ fn mapped(error: cross::Error) -> AppError {
     match error {
         cross::Error::Invalid => invalid(),
         cross::Error::Missing => AppError::NotFound(error.to_string()),
-        cross::Error::Conflict => AppError::Conflict(error.to_string()),
+        cross::Error::Conflict
+        | cross::Error::AttemptHoldsTask(_)
+        | cross::Error::Busy
+        | cross::Error::ProjectDisabled(_) => AppError::Conflict(error.to_string()),
         cross::Error::Unavailable => unavailable(),
     }
+}
+
+/// A typed refusal naming what blocks the edit and, when one exists, the command that settles it.
+fn refusal(error: cross::Error, blocker: Option<(Uuid, Uuid)>) -> Result<Outcome> {
+    Ok(match (error, blocker) {
+        // A running attempt holds the task: stopping it settles the refusal.
+        (cross::Error::AttemptHoldsTask(attempt), _) => Outcome::refused("task_held_by_attempt")
+            .blocked_by(
+                vec![existing::entity("execution_attempt", attempt, None)],
+                Some("attempt.cancel"),
+            ),
+        (cross::Error::Missing, Some((project, task))) => Outcome::refused("blocker_not_visible")
+            .blocked_by(
+                vec![
+                    existing::entity("project", project, None),
+                    existing::entity("task", task, None),
+                ],
+                None,
+            ),
+        // Another edit holds the task lock; resubmitting with a new operation may succeed.
+        (cross::Error::Busy, _) => Outcome::refused("busy"),
+        (cross::Error::ProjectDisabled(project), _) => Outcome::refused("project_disabled")
+            .blocked_by(vec![existing::entity("project", project, None)], None),
+        (error, _) => return Err(mapped(error)),
+    })
 }
 
 pub(super) fn valid_intent(raw: &Value, id: Uuid) -> bool {
@@ -126,10 +154,21 @@ pub(super) async fn execute(
     if scope.workspace != workspace {
         return Err(invalid());
     }
-    let dependency = edit
+    let blocker = match &edit {
+        Edit::Add {
+            blocker_project_id,
+            blocker_id,
+            ..
+        } => Some((*blocker_project_id, *blocker_id)),
+        Edit::Remove { .. } => None,
+    };
+    let dependency = match edit
         .body_for_resume(&mut tx, &scope, project, task, resume.is_some())
         .await
-        .map_err(mapped)?;
+    {
+        Ok(body) => body,
+        Err(error) => return refusal(error, blocker),
+    };
     let bytes = serde_json::to_vec(
         &json!({"idempotency_key":format!("aq-dashboard-action:{}",request.operation_id),
         "dependency":dependency,"request":request}),

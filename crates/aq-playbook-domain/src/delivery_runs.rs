@@ -657,6 +657,7 @@ impl DeliveryRuns<'_> {
                 && matches!(command, "pull_request.await_checks" | "pull_request.close"));
         let mut guarded_merge = false;
         let mut deferred = false;
+        let mut requeue = false;
         if result_required {
             let Ok(origin) = serde_json::from_value::<ResultReady>(request["result_ready"].clone())
             else {
@@ -839,9 +840,14 @@ impl DeliveryRuns<'_> {
                 return Ok(Some(receipt));
             }
             match merge {
-                MergeReadiness::Proceed => {}
+                MergeReadiness::Proceed => {
+                    // Task daa6cfd5: the hold this operation withdrew its
+                    // entry for has cleared, at the head it pins.
+                    requeue = request["queue_withdrawal"].is_object();
+                }
                 MergeReadiness::PendingEvidence => return Ok(None),
                 MergeReadiness::Held(reason) => {
+                    use aq_delivery::queue_withdrawals;
                     // Task 5b1f3e0e: a hold that appears after this operation
                     // enqueued the pull request must take it back out, or the
                     // forge's merge queue lands the held result anyway. Until
@@ -855,6 +861,51 @@ impl DeliveryRuns<'_> {
                         };
                         if commands.withdraw_from_queue(target, pr).await.is_err() {
                             return Ok(None);
+                        }
+                        // Task daa6cfd5: GitHub reports the withdrawal as a
+                        // manual removal. Record it for supervisors.
+                        let enqueue = &request["queue_enqueue"];
+                        queue_withdrawals::record(
+                            db,
+                            &queue_withdrawals::Withdrawal {
+                                operation,
+                                enqueued_at_ms: enqueue["enqueued_at_ms"].as_i64().unwrap_or(0),
+                                project,
+                                task: origin.task_id,
+                                attempt: origin.attempt_id,
+                                result: origin.result_id,
+                                task_version: origin.version,
+                                pull_request: pr,
+                                head: enqueue["head"]
+                                    .as_str()
+                                    .or(enqueue_head)
+                                    .unwrap_or("unknown"),
+                                reason,
+                                now_ms: now,
+                            },
+                        )
+                        .await?;
+                        if queue_withdrawals::transient(reason) {
+                            // The operation keeps its pinned head and waits
+                            // for the hold to clear. Its withdrawn entry no
+                            // longer counts as its own enqueue.
+                            sqlx::query(
+                                "UPDATE playbook_host_operations
+                                 SET request=(request - 'queue_enqueue')
+                                     || jsonb_build_object('queue_withdrawal',request->'queue_enqueue')
+                                 WHERE operation_id=$1 AND status='running'",
+                            )
+                            .bind(operation)
+                            .execute(&mut **db)
+                            .await?;
+                            return Ok(None);
+                        }
+                    } else if request["queue_withdrawal"].is_object() {
+                        if queue_withdrawals::transient(reason) {
+                            return Ok(None);
+                        }
+                        if reason != "supervisor_dequeued" {
+                            queue_withdrawals::escalate(db, operation, reason).await?;
                         }
                     }
                     delivery_decisions::record(
@@ -914,6 +965,44 @@ impl DeliveryRuns<'_> {
             timing = request.clone();
             timing["queued_since_ms"] = marker["queued_since_ms"].clone();
             timing["queue_deadline_at_ms"] = marker["queue_deadline_at_ms"].clone();
+        }
+        if requeue {
+            // Task daa6cfd5: the merge gate's transient hold cleared. Queue
+            // events count from now, after the withdrawal, so the next look
+            // enqueues the same pinned head once, with a fresh queue wait.
+            let mut marker = json!({"queued_since_ms": now});
+            if let (Some(since), Some(deadline)) = (
+                request["queued_since_ms"].as_i64(),
+                request["queue_deadline_at_ms"].as_i64(),
+            ) {
+                marker["queue_deadline_at_ms"] =
+                    json!(now.saturating_add(deadline.saturating_sub(since)));
+            }
+            let mut tx = self.pool.begin().await?;
+            let moved = sqlx::query(
+                "UPDATE playbook_host_operations SET request=(request - 'queue_withdrawal') || $2
+                 WHERE operation_id=$1 AND status='running' AND request?'queue_withdrawal'",
+            )
+            .bind(operation)
+            .bind(&marker)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if moved == 0 {
+                return Ok(None);
+            }
+            aq_delivery::queue_withdrawals::re_enqueued(&mut tx, operation, now).await?;
+            tx.commit().await?;
+            if timing.is_null() {
+                timing = request.clone();
+            }
+            if let Some(fields) = timing.as_object_mut() {
+                fields.remove("queue_withdrawal");
+                fields.remove("queue_enqueue");
+            }
+            for (key, value) in marker.as_object().into_iter().flatten() {
+                timing[key] = value.clone();
+            }
         }
         if matches!(
             command,

@@ -61,7 +61,6 @@ async fn stopped_attempt() -> (Fixture, aq_admission::started::Request) {
     (f, start)
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn project_supervisor_abandons_only_an_attempt_launched_in_its_own_project() {
     let (f, start) = stopped_attempt().await;

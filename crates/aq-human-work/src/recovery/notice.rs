@@ -54,7 +54,7 @@ pub fn action(blocker: &str, delivery: bool) -> Option<Action> {
         "replacement_prior_execution_uncertain" => (
             "aq_worker",
             "verify_stop",
-            "Ask the worker to verify the original execution and recover its stop receipt.",
+            "Ask the worker to verify the original execution and recover its stop receipt. After a node reboot AQ proves the stop itself once the newer boot no longer reports the slot held and the slot was released (worker.slot.release); task.work stop_evidence and attempt.show stop_evidence name the exact missing evidence and the command that supplies it.",
         ),
         "replacement_source_retention_unknown" => (
             "aq_server",
