@@ -241,7 +241,7 @@ async fn pull_request_pin(
         return Err(gap(
             "pull_request_not_recorded",
             format!(
-                "AQ has no record of pull request #{number} for a task of this project's Home repository. Name a pull request AQ opened for this project, For an owner-authored PR, ask the owner or global supervisor to approve its branch with project.binding.refs.add, then replace git-pr with git-branch:<name>."
+                "AQ has no record of pull request #{number} for a task of this project's Home repository. Name a pull request AQ opened for this project. For an owner-authored PR, ask the owner or global supervisor to approve its branch with project.binding.refs.add, then replace git-pr with git-branch:<name>."
             ),
         ));
     };
