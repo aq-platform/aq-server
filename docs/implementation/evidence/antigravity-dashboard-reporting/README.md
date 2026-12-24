@@ -88,6 +88,29 @@ the sandbox tests provide deterministic regression coverage. Migration and
 version numbers remain provisional until delivery. AQ must integrate any
 main advance after the final authorized fetch.
 
+#### Final target advance
+
+The handoff fetch advanced main to
+`da6aba9050b2653b8c8c46d7423a2b896055750b` (Home branch approval work).
+That target was merged without conflicts and AQ recorded both parents as
+`81afff845e74a069628c80a97d9c14cad0550dcc`. After fetching the retained task
+branch, its parents were verified as the prior evidence/check commit
+`ff1e4e0965105d05336d408d17dd8d5545dcca25` and that main revision.
+`git -c safe.directory=/aq/git-source --git-dir=/aq/git-source merge-base --is-ancestor main 81afff845e74a069628c80a97d9c14cad0550dcc`
+and
+`git -c safe.directory=/aq/git-source --git-dir=/aq/git-source diff --check main 81afff845e74a069628c80a97d9c14cad0550dcc`
+both passed. There are no unresolved paths; the diff against this target
+still contains only the two tests and this note.
+
+All commands in the delivery check table were rerun after this integration
+(using the new merge commit for the two ancestry/diff commands), with the
+same successful outcomes: collector 16, PostgreSQL Dashboard quota 3,
+provider-quota 16 and selection 8 tests; formatting and both strict Clippy
+configurations passed. Discovery, archive integrity and migration checks
+also passed; no new task migrations or version changes exist. The Dashboard
+test rebuild finished in 6m40s, followed by 1.87s for the three tests. No build
+or test remains running. Only the evidence note changed after these checks.
+
 ## Observation path
 
 The owner-reported response has the two Google pools and four null windows.
