@@ -127,7 +127,10 @@ impl<T: ActionKind> Adapter for Typed<T> {
         user: &User,
         operation: &Operation,
     ) -> Result<Option<Outcome>, ApiError> {
-        self.0.reconcile(state, user, operation).await
+        self.0
+            .reconcile(state, user, operation)
+            .await
+            .map(|outcome| outcome.map(|o| dependency::explain(T::KIND, o)))
     }
     async fn execute(&self, state: &AppState, user: &User, request: &ActionRequest) -> Outcome {
         match serde_json::from_value::<T::Payload>(request.payload.clone()) {

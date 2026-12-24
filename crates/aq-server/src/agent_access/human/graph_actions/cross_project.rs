@@ -86,7 +86,9 @@ fn mapped(error: cross::Error) -> AppError {
     match error {
         cross::Error::Invalid => invalid(),
         cross::Error::Missing => AppError::NotFound(error.to_string()),
-        cross::Error::Conflict => AppError::Conflict(error.to_string()),
+        cross::Error::Conflict | cross::Error::AttemptHoldsTask => {
+            AppError::Conflict(error.to_string())
+        }
         cross::Error::Unavailable => unavailable(),
     }
 }
@@ -126,10 +128,17 @@ pub(super) async fn execute(
     if scope.workspace != workspace {
         return Err(invalid());
     }
-    let dependency = edit
+    let dependency = match edit
         .body_for_resume(&mut tx, &scope, project, task, resume.is_some())
         .await
-        .map_err(mapped)?;
+    {
+        Ok(body) => body,
+        Err(cross::Error::AttemptHoldsTask) => {
+            return Ok(Outcome::refused("task_held_by_attempt"));
+        }
+        Err(cross::Error::Missing) => return Ok(Outcome::refused("blocker_not_visible")),
+        Err(error) => return Err(mapped(error)),
+    };
     let bytes = serde_json::to_vec(
         &json!({"idempotency_key":format!("aq-dashboard-action:{}",request.operation_id),
         "dependency":dependency,"request":request}),
