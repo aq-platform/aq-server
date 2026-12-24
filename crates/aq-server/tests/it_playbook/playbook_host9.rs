@@ -1994,7 +1994,7 @@ mod delivery {
     }
 
     /// An answer the table refuses blocks its run for good: the effect happened,
-    /// but no receipt of it can be kept (`pull_request.rerun_checks` before 0352).
+    /// but no receipt of it can be kept (`pull_request.rerun_checks` before 0353).
     #[tokio::test]
     async fn every_answer_of_a_served_command_can_be_recorded() {
         let f = common::profiled::fixture().await;

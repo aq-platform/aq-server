@@ -119,7 +119,7 @@ pub(crate) async fn reconcile(state: &AppState) -> Result<()> {
     if !tables(state) {
         return Ok(());
     }
-    if since(state, 353) {
+    if since(state, 354) {
         release_leases(state).await?;
     }
     let now = (state.clock)().timestamp_millis();

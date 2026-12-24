@@ -34,4 +34,4 @@ ALTER TABLE playbook_effects ADD CONSTRAINT playbook_effects_status_check CHECK 
 );
 SET LOCAL lock_timeout TO DEFAULT;
 
-UPDATE meta SET value='352' WHERE key='state_format_version';
+UPDATE meta SET value='353' WHERE key='state_format_version';
