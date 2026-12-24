@@ -45,7 +45,7 @@ async fn binding_peer(c: &mut Case) -> Arc<Mutex<Value>> {
                 let mut line = Vec::new();
                 reader.read_until(b'\n', &mut line).await.unwrap();
                 if line.is_empty() { return; }
-                let mut r: Value = serde_json::from_slice(&line).unwrap();
+                let r: Value = serde_json::from_slice(&line).unwrap();
                 let current = peer.lock().unwrap().clone();
                 let generation = current["binding_generation"].as_u64().unwrap();
                 let operation = r["operation"].as_str().unwrap().to_owned();
@@ -81,7 +81,6 @@ async fn binding_peer(c: &mut Case) -> Arc<Mutex<Value>> {
                         None => json!({"protocol_version":1,"request_id":r["request_id"],"ok":true,"result":result}),
                     }
                 } else {
-                    r["expected_binding_generation"] = json!(1);
                     let mut request = serde_json::to_vec(&r).unwrap();
                     request.push(b'\n');
                     let mut stream = tokio::net::UnixStream::connect(&upstream).await.unwrap();
