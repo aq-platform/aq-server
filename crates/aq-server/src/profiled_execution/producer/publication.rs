@@ -190,6 +190,7 @@ pub(super) async fn publish(
         // export of the configured source for a changed repository or stale base.
         // A fresh research export is authorized by its batch base evidence.
         let predecessor = replacement.predecessor_attempt_id;
+        let checkpoint = crate::source_retention::lost_checkpoint(&mut tx, predecessor).await?;
         let reselected = matches!(
             built.source.admission.selection,
             aq_admission::SourceSelection::NamedRef { .. }
@@ -204,7 +205,13 @@ pub(super) async fn publish(
         let reselected = reselected
             || aq_research::base::Origin::from_observation(&built.source.bytes)
                 .is_some_and(|origin| origin.task == built.spec.task.task_id);
-        if !shared
+        if let Some(checkpoint) = checkpoint {
+            if checkpoint.task_id != built.spec.task.task_id
+                || !checkpoint.matches_export(export.request())
+            {
+                return Err(refused("replacement managed checkpoint pin mismatch"));
+            }
+        } else if !shared
             && !reselected
             && !super::super::handoff::export_is_handoff(&mut tx, predecessor, export.request())
                 .await?
@@ -312,8 +319,25 @@ pub(super) async fn publish(
         aq_session_protocol::SessionIdentity::Remote { session_id, .. } => session_id,
         _ => return Err(refused("launch session must be remote")),
     };
+    // Freeze the budget anchor before the candidate's claim becomes latest.
+    let integration_predecessor = if predecessor.is_none()
+        && super::super::local_integration::owner_retry_ready(&mut tx, task).await?
+    {
+        aq_machine_control::owner_retry::predecessor(&mut tx, task)
+            .await
+            .map_err(|_| AppError::Internal)?
+    } else {
+        predecessor
+    };
     sqlx::query("INSERT INTO execution_attempts(attempt_id,task_id,node_id,offer_id,session_id,kind,state) VALUES($1,$2,$3,$4,$5,'profiled_v1',$6)").bind(binding.attempt_id).bind(built.spec.task.task_id).bind(node).bind(binding.offer_id).bind(session_id).bind(serde_json::to_value(&built.state).map_err(|_|AppError::Internal)?).execute(&mut *tx).await.map_err(db)?;
-    match super::super::local_integration::bind(&mut tx, task, binding.attempt_id).await {
+    match super::super::local_integration::bind(
+        &mut tx,
+        task,
+        binding.attempt_id,
+        integration_predecessor,
+    )
+    .await
+    {
         Err(AppError::Conflict(reason))
             if reason == super::super::local_integration::ATTEMPT_CONFLICT =>
         {

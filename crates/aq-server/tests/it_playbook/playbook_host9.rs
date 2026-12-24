@@ -3458,6 +3458,8 @@ mod delivery {
         // Task 6e732601: a rejected first read recovers on the timer to one publication.
         mod queue_recovery;
         mod read_recovery;
+        // Task 384d1ac2: a conflicted publication re-leased onto the forge head.
+        mod re_lease;
         mod retired_pr;
 
         fn oid(c: char) -> String {
@@ -3494,6 +3496,8 @@ mod delivery {
             dependencies_unmet: Mutex<bool>,
             repair_branch: Mutex<Option<String>>,
             queue: Mutex<Option<queue_recovery::Queue>>,
+            /// Central aq-git's `contains` answer (`None`: the ancestor is not there).
+            descends: Mutex<Option<bool>>,
         }
         #[async_trait::async_trait]
         impl GitPort for Fake {
@@ -3514,6 +3518,40 @@ mod delivery {
                 )
             }
 
+            async fn contains(
+                &self,
+                _: &GitTarget,
+                ancestor: &str,
+                descendant: &str,
+            ) -> std::result::Result<bool, GitFailure> {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("contains {ancestor} {descendant}"));
+                (*self.descends.lock().unwrap()).ok_or_else(|| GitFailure {
+                    code: "object_unavailable".into(),
+                    message: "no such commit".into(),
+                    transient: false,
+                    details: Value::Null,
+                })
+            }
+            async fn publish_fast_forward(
+                &self,
+                _: Uuid,
+                _: &GitTarget,
+                reference: &str,
+                expected_old: &str,
+                expected_source: &str,
+                _: Option<aq_delivery::commands::CheckpointCandidate<'_>>,
+            ) -> std::result::Result<RefPublication, GitFailure> {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("fast-forward {reference} lease {expected_old}"));
+                Ok(RefPublication::Published {
+                    head: expected_source.into(),
+                })
+            }
             async fn retain_ref(
                 &self,
                 _: Uuid,
@@ -3935,6 +3973,7 @@ mod delivery {
                 dependencies_unmet: Mutex::default(),
                 repair_branch: Mutex::default(),
                 queue: Mutex::default(),
+                descends: Mutex::default(),
             });
             // By value: the port of a shared (cloned) service is not replaced.
             h.service = h

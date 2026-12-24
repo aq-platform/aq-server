@@ -482,6 +482,11 @@ impl Delivery {
         self.github.as_ref()
     }
 
+    /// The central aq-git port, for calls outside the catalog commands.
+    pub(crate) fn git_port(&self) -> &dyn GitPort {
+        self.git.as_ref()
+    }
+
     pub fn new(git: Arc<dyn GitPort>, github: Arc<dyn GitHubAdapter>) -> Self {
         Self {
             git,

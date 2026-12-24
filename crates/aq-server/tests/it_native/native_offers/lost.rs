@@ -17,6 +17,9 @@ use serde_json::Value;
 use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
+#[path = "lost/managed_checkpoints.rs"]
+mod managed_checkpoints;
+
 async fn auth(c: &Case) -> AuthenticatedNode {
     let mut headers = axum::http::HeaderMap::new();
     let bearer = format!("Bearer {}", c.env.env.credential);
