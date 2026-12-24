@@ -335,15 +335,9 @@ profiles are under `global.intelligence.profiles`. Global settings require a
 global supervisor. Read the revision before changing a value, echo it as the
 string `expected_revision`, and supply a fresh outer `operation_id`.
 
-The limited supervisor admin nest `/v1/supervisor/admin` on the machine listener
-keeps only these owner-handler paths, with the supervisor bearer and no CSRF
-header:
-
-- `/api/internal-work/` (runs, a run, retry, escalate and resolve)
-- `/api/playbooks/sources` (the source list and source lifecycle below it)
-
-Every `/api/settings/*` path in this nest returns 404. Playbook-source writes
-require a global supervisor. The credential needs the `settings` scope. New
-supervisor credentials carry this scope; older credentials need to be reissued
-when the next supervisor session starts. A save is recorded under the user id
-of the owner who approved the supervisor.
+A supervisor reaches the internal-work runs (`/api/internal-work/`: runs, a
+run, retry, escalate and resolve) through the owner bridge
+`/v1/supervisor/owner` on the machine listener, with the supervisor bearer and
+its `owner` scope. These paths name no project, so only the global supervisor
+is told about failed runs and can follow them. A save is recorded under the
+user id of the owner who approved the supervisor.

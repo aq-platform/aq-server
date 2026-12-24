@@ -44,7 +44,9 @@ struct Rejected {
 /// `provider.credential.report_rejection`: the provider refused the stored
 /// login, so the credential is marked `needs_reload` (visible in
 /// `provider.accounts` and the digest, and not selected) until it is
-/// reloaded. Nothing is retried. Answers with the typed state only.
+/// reloaded, or for a login imported without a source file
+/// (`provider.login.import`), until a newer one is imported. Nothing is
+/// retried. Answers with the typed state only.
 async fn rejected(
     State(state): State<AppState>,
     RequireOwner(_): RequireOwner,
@@ -192,22 +194,29 @@ async fn reload(
 }
 
 /// Stores the newest login of each configured source the owner's CLI
-/// refreshed, so subsequent leases can use the current shared login. Runs
-/// until `stop`; a failed pass is retried at the next one.
+/// refreshed, so subsequent leases can use the current shared login, then
+/// probes each stored login whose sign-in evidence is due
+/// (`aq_login_store::sign_in::validate_due`), imported ones included. Reads
+/// the live registry at every pass, so provider records added since start
+/// are covered. Runs until `stop`; a failed pass is retried at the next one.
 pub(crate) async fn run(state: AppState, mut stop: tokio::sync::watch::Receiver<bool>) {
     const EVERY: std::time::Duration = std::time::Duration::from_secs(60);
-    let Some(registry) = state.intelligence() else {
-        return;
-    };
     loop {
         tokio::select! {
             _ = stop.wait_for(|stopped| *stopped) => return,
             () = tokio::time::sleep(EVERY) => {}
         }
+        let Some(registry) = state.intelligence() else {
+            continue;
+        };
         let now = (state.clock)().timestamp_millis().max(1);
         let reloaded = rotation::sync_sources(&state.store.pool, &registry, now).await;
         if reloaded > 0 {
             tracing::info!(reloaded, "stored a newer login from its configured source");
+        }
+        let probed = aq_login_store::sign_in::validate_due(&state.store.pool, &registry, now).await;
+        if probed > 0 {
+            tracing::debug!(probed, "recorded provider sign-in evidence");
         }
     }
 }

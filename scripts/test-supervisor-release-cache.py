@@ -13,7 +13,7 @@ import unittest
 SCRIPTS = Path(__file__).resolve().parent
 ROOT = SCRIPTS.parent
 POLICY_SCRIPT = SCRIPTS / "supervisor-release-cache.py"
-FEATURES = "project_environments,supervisor_full_access"
+FEATURES = "project_environments,scoped_playbooks"
 TREE_A = "a" * 40
 TREE_B = "b" * 40
 
@@ -91,7 +91,7 @@ class PolicyTests(unittest.TestCase):
 
     def test_feature_order_and_duplicates_share_the_cache(self):
         base = self.content_id(self.tree())
-        same = self.content_id(self.tree(), features="supervisor_full_access, project_environments,supervisor_full_access")
+        same = self.content_id(self.tree(), features="scoped_playbooks, project_environments,scoped_playbooks")
         self.assertEqual(same, base)
 
     def test_toolchain_features_recipe_and_scheme_changes_get_a_new_cache(self):

@@ -73,6 +73,9 @@ pub enum OfferRefusal {
     /// The selected profile cannot expand the actual grant or provision tools.
     RouteToolUnavailable {
         tool: String,
+        /// An actionable explanation while `tool` remains a capability ID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
     },
     /// Spec 0017 §5.4: `environment` lacks the `missing` labels of the
     /// task's `aq:needs`.
@@ -474,9 +477,9 @@ impl OfferRefusal {
             Self::SourceObservation { reason, .. } => reason.message().into(),
             Self::WorkspaceSourceUnavailable { detail } => detail.clone(),
             Self::RouteApprovalMissing => "Check that the level allows automatic routing and a candidate is approved for this route's risk and capabilities in Settings.".into(),
-            Self::RouteToolUnavailable { tool } => format!(
+            Self::RouteToolUnavailable { tool, message } => message.clone().unwrap_or_else(|| format!(
                 "This route requires {tool}. Check the task's workspace, execution environment and role permissions."
-            ),
+            )),
             Self::HostedEnvironmentIdentityConflict { environment } => format!("AQ has already used {environment} for a different environment definition. An owner must approve a new, unused version of the admitted PostgreSQL 17 image in the project settings."),
             Self::HostedWorkspaceCapacityUnavailable => "AQ is waiting for a Git Home worktree and a multi-UID rootless DockerLocal worker with workspace bind paths and the admitted PostgreSQL 17 template ready on its current boot.".into(),
             #[cfg(feature = "project_environments")]
@@ -1095,6 +1098,29 @@ mod tests {
         assert!(
             !message.contains("cpu") && !message.contains("disk"),
             "{message}"
+        );
+    }
+    #[test]
+    fn git_history_refusals_keep_the_capability_separate_from_the_explanation() {
+        let legacy: super::OfferRefusal = serde_json::from_value(serde_json::json!({
+            "code":"route_tool_unavailable","tool":"git_history"
+        }))
+        .unwrap();
+        assert!(legacy.message().contains("This route requires git_history"));
+        let refusal = super::OfferRefusal::RouteToolUnavailable {
+            tool: "git_history".into(),
+            message: Some(
+                "Approve the branch in Home allowed_refs with project.binding.refs.add".into(),
+            ),
+        };
+        let shown = refusal.shown(7);
+        assert_eq!(shown["tool"], "git_history");
+        assert_eq!(shown["message"], refusal.message());
+        assert_eq!(shown["recorded_at_ms"], 7);
+        assert_eq!(
+            serde_json::from_value::<super::OfferRefusal>(serde_json::to_value(&refusal).unwrap())
+                .unwrap(),
+            refusal
         );
     }
 }

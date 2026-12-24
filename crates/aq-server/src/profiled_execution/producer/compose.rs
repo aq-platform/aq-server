@@ -303,7 +303,10 @@ pub async fn compile(
             ..Default::default()
         };
         if let Some(tool) = tools.missing(requirements) {
-            let reason = refusals::OfferRefusal::RouteToolUnavailable { tool };
+            let reason = refusals::OfferRefusal::RouteToolUnavailable {
+                tool,
+                message: None,
+            };
             return Err(crate::role_settings::offer_refused(
                 state,
                 context.revision.task_id,

@@ -527,6 +527,54 @@
       "HumanGraph": {
         "type": "object",
         "properties": {
+          "cross_project_blockers": {
+            "type": "array",
+            "maxItems": 1024,
+            "description": "Live cross-project blocks edges into the root task, from Graph's dependency list. Absent when that read failed; truncated is then true.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "edge_id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "blocker_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "uuid"
+                },
+                "blocker_project_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "uuid"
+                },
+                "task_state": {
+                  "enum": [
+                    "draft",
+                    "active",
+                    "completed",
+                    "canceled",
+                    null
+                  ]
+                },
+                "satisfied": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "edge_id",
+                "blocker_id",
+                "blocker_project_id",
+                "task_state",
+                "satisfied"
+              ],
+              "additionalProperties": false
+            }
+          },
           "root_id": {
             "type": "string",
             "format": "uuid"
@@ -2075,6 +2123,14 @@
                         "boolean",
                         "null"
                       ]
+                    },
+                    "project_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "uuid",
+                      "description": "Present for a cross-project blocker: the prerequisite's project. Its title is then null."
                     }
                   },
                   "required": [
@@ -2346,6 +2402,9 @@
                     },
                     {
                       "$ref": "#/components/schemas/HumanDeliveryHoldReason"
+                    },
+                    {
+                      "$ref": "#/components/schemas/HumanMergeGateWithdrawalReason"
                     },
                     {
                       "$ref": "#/components/schemas/HumanOwnerRetryWait"
@@ -3670,9 +3729,58 @@
               { "type": "null" },
               { "$ref": "#/components/schemas/HumanDeliveryHoldRelease" }
             ]
-          }
+          },
+          "retained_result": { "$ref": "#/components/schemas/HumanDeliveryHoldRetained" },
+          "custody_reclaimed": { "$ref": "#/components/schemas/HumanDeliveryHoldReclaim" }
         },
         "required": ["hold_id", "project_id", "task_id", "mode", "reason", "release_condition", "owner", "activation", "recorded_at_ms", "active", "current_revision", "release"],
+        "additionalProperties": false
+      },
+      "HumanDeliveryHoldRetained": {
+        "type": "object",
+        "description": "Present when the task's newest result is retained but its attempt no longer holds the task (for example after task.retry), so it is not the current revision. released: no newer attempt started; task.delivery.release of this result by the hold that names it gives the task claim back to its attempt and approves it (refused with delivery_result_successor_offered while successor_attempt_id holds the task), or task.delivery.settle settles it as not deliverable. superseded: a newer attempt started; it can only be settled. settled_not_deliverable: this hold settled it.",
+        "properties": {
+          "result_id": { "type": "string", "format": "uuid" },
+          "attempt_id": { "type": "string", "format": "uuid" },
+          "successor_attempt_id": { "type": ["string", "null"], "format": "uuid" },
+          "state": { "enum": ["released", "superseded", "settled_not_deliverable"] },
+          "settlement": {
+            "anyOf": [
+              { "type": "null" },
+              { "$ref": "#/components/schemas/HumanDeliveryHoldSettlement" }
+            ]
+          }
+        },
+        "required": ["result_id", "attempt_id", "successor_attempt_id", "state", "settlement"],
+        "additionalProperties": false
+      },
+      "HumanDeliveryHoldSettlement": {
+        "type": "object",
+        "properties": {
+          "operation_id": { "type": "string", "format": "uuid" },
+          "hold_id": { "type": "string", "format": "uuid" },
+          "result_id": { "type": "string", "format": "uuid" },
+          "attempt_id": { "type": "string", "format": "uuid" },
+          "evidence": { "type": "string", "minLength": 1, "maxLength": 2048 },
+          "actor": { "$ref": "#/components/schemas/HumanDeliveryHoldActor" },
+          "recorded_at_ms": { "type": "integer", "minimum": 1 }
+        },
+        "required": ["operation_id", "hold_id", "result_id", "attempt_id", "evidence", "actor", "recorded_at_ms"],
+        "additionalProperties": false
+      },
+      "HumanDeliveryHoldReclaim": {
+        "type": "object",
+        "description": "A release of this hold gave the task claim back to the released attempt of its retained result, so that result became the current revision again. claim_revision is the released claim's record revision.",
+        "properties": {
+          "operation_id": { "type": "string", "format": "uuid" },
+          "hold_id": { "type": "string", "format": "uuid" },
+          "result_id": { "type": "string", "format": "uuid" },
+          "attempt_id": { "type": "string", "format": "uuid" },
+          "claim_revision": { "type": "integer", "minimum": 1 },
+          "actor": { "$ref": "#/components/schemas/HumanDeliveryHoldActor" },
+          "recorded_at_ms": { "type": "integer", "minimum": 1 }
+        },
+        "required": ["operation_id", "hold_id", "result_id", "attempt_id", "claim_revision", "actor", "recorded_at_ms"],
         "additionalProperties": false
       },
       "HumanDeliveryHoldReason": {
@@ -3687,6 +3795,31 @@
           "wake_condition": { "type": "string", "minLength": 1, "maxLength": 512 }
         },
         "required": ["code", "hold_id", "mode", "result_id", "message", "blocker_owner", "wake_condition"],
+        "additionalProperties": false
+      },
+      "HumanMergeGateWithdrawalReason": {
+        "type": "object",
+        "description": "AQ's merge gate withdrew this task's pull request from the merge queue (GitHub reports a manual removal); not an owner or supervisor dequeue.",
+        "properties": {
+          "code": { "const": "aq_merge_gate_withdrawal" },
+          "blocker_owner": { "const": "aq_delivery" },
+          "hold_code": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "hold_reason": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "transient": { "type": "boolean" },
+          "task_id": { "type": "string", "format": "uuid" },
+          "result_id": { "type": "string", "format": "uuid" },
+          "result_revision": { "type": ["string", "null"], "maxLength": 128 },
+          "task_version": { "type": "integer", "minimum": 0 },
+          "attempt_id": { "type": "string", "format": "uuid" },
+          "operation_id": { "type": "string", "format": "uuid" },
+          "pull_request": { "type": "integer", "minimum": 1 },
+          "head": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "withdrawn_at_ms": { "type": "integer" },
+          "wake_condition": { "enum": ["merge_gate_hold_clears", "owner_action"] },
+          "required_action": { "type": "string", "minLength": 1, "maxLength": 1024 },
+          "message": { "type": "string", "minLength": 1, "maxLength": 1024 }
+        },
+        "required": ["code", "blocker_owner", "hold_code", "transient", "task_id", "result_id", "operation_id", "pull_request", "head", "withdrawn_at_ms", "wake_condition", "required_action", "message"],
         "additionalProperties": false
       },
       "HumanResultHoldReason": {

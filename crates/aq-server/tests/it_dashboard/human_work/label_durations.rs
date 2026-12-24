@@ -208,7 +208,6 @@ async fn project_durations_require_one_owned_project_and_allow_empty_history() {
     assert_eq!(body["samples"], json!([]));
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn project_durations_supervisors_read_only_projects_in_their_scope() {
     use common::supervisor::{supervised, supervisor_token};

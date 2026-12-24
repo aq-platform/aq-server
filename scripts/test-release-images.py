@@ -15,7 +15,7 @@ release = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(release)
 
 COMMIT = "a" * 40
-PRE_CUTOVER_FEATURES = "project_environments,supervisor_full_access"
+PRE_CUTOVER_FEATURES = "project_environments,scoped_playbooks"
 FEATURES = PRE_CUTOVER_FEATURES + ",provider_records"
 STATE_FORMAT = "235"
 SERVER_MANIFEST = b'{"schemaVersion":2}'

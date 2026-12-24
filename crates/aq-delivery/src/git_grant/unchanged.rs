@@ -20,6 +20,24 @@ pub fn reports_no_changes(report: &ResultReport) -> bool {
     }
 }
 
+/// A reviewer's independent no-change decision reads the conclusion as a
+/// list of fields separated by `;` or line breaks, in any position. Every
+/// `Changes:` field must say `none`, and at least one must be present. Driver
+/// copy-back evidence keeps the stricter [`reports_no_changes`] form.
+pub fn concludes_changes_none(conclusion: &str) -> bool {
+    let mut found = false;
+    for field in conclusion.split([';', '\n']).map(str::trim) {
+        let Some(value) = field.strip_prefix("Changes:") else {
+            continue;
+        };
+        match value.trim() {
+            "none" | "none (copy-back refused)" => found = true,
+            _ => return false,
+        }
+    }
+    found
+}
+
 /// The result left no source to keep: its report says nothing changed, or the
 /// agent never took a turn. Its source custody is not required (P54).
 pub fn changed_nothing(report: &ResultReport) -> bool {

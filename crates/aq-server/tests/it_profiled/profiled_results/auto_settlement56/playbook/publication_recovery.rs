@@ -259,6 +259,12 @@ struct Forge {
     enqueues: Mutex<Vec<String>>,
     /// Pull requests withdrawn from the merge queue (task 5b1f3e0e).
     dequeues: Mutex<Vec<u64>>,
+    /// The head of the live merge queue entry (task daa6cfd5).
+    queued: Mutex<Option<String>>,
+    /// When the last withdrawal took the entry out, on the test clock.
+    removed_at_ms: Mutex<Option<i64>>,
+    /// The test clock, when the case set one.
+    clock: Mutex<Option<Arc<std::sync::atomic::AtomicI64>>>,
 }
 impl Forge {
     fn pull_request(number: u64, head: &str) -> PullRequest {
@@ -271,6 +277,13 @@ impl Forge {
             state: aq_delivery::PullRequestState::Open,
             mergeability: aq_delivery::Mergeability::Unknown,
         }
+    }
+    fn now(&self) -> i64 {
+        self.clock
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(NOW as i64, |clock| clock.load(Ordering::SeqCst))
     }
 }
 fn unread<T>() -> GitHubResult<T> {
@@ -391,17 +404,41 @@ impl GitHubAdapter for Forge {
         _: MergeMethod,
         head: &str,
         _: &str,
-        _: QueueWait<'_>,
+        queue: QueueWait<'_>,
     ) -> GitHubResult<MergeOutcome> {
         let checks = self.checks(repo, number, None).await?;
         assert_eq!(checks.pull_request.head_sha, head);
+        let mut queued = self.queued.lock().unwrap();
+        if queued.as_deref() == Some(head) {
+            return Ok(MergeOutcome::Queued);
+        }
+        // As GitHub's timeline does: a removal at or after the operation's
+        // bound is the last queue event the operation sees.
+        if let Some(removed_at_ms) = *self.removed_at_ms.lock().unwrap() {
+            let bound = queue
+                .enqueued_at_ms
+                .map_or(queue.since_ms, |at| at.saturating_sub(1000));
+            if removed_at_ms >= bound {
+                return Ok(MergeOutcome::QueueRemovedManually {
+                    removal: aq_delivery::QueueRemoval {
+                        actor: Some("aq-app".into()),
+                        actor_id: None,
+                        removed_at_ms,
+                        provenance: aq_delivery::RemovalProvenance::Unknown,
+                    },
+                });
+            }
+        }
         self.enqueues.lock().unwrap().push(head.into());
+        *queued = Some(head.into());
         Ok(MergeOutcome::Enqueued {
-            enqueued_at_ms: NOW as i64,
+            enqueued_at_ms: self.now(),
         })
     }
     async fn dequeue(&self, _: &GitHubRepository, number: u64) -> GitHubResult<bool> {
         self.dequeues.lock().unwrap().push(number);
+        *self.queued.lock().unwrap() = None;
+        *self.removed_at_ms.lock().unwrap() = Some(self.now());
         Ok(true)
     }
     async fn close(&self, _: &GitHubRepository, _: u64) -> GitHubResult<PullRequest> {
@@ -533,6 +570,7 @@ impl Case {
             publish_barriers: Mutex::default(),
         });
         let forge = Arc::new(Forge::default());
+        *forge.clock.lock().unwrap() = Some(env.f.time.clone());
         let delivery = Delivery::new(journal.clone(), forge.clone());
         let ns = Uuid::new_v4();
         sqlx::query("INSERT INTO playbook_namespaces(namespace_id,generation,name,workspace_id,project_id,owner_user_id,catalog_digest,source_digest) VALUES($1,1,'recovery',$2,$3,$4,repeat('a',64),repeat('b',64))")
@@ -1531,7 +1569,6 @@ async fn reconcile_settles_whatever_redispatch_refuses_as_already_published() {
 
 #[path = "publication_recovery/claim.rs"]
 mod claim;
-#[cfg(feature = "supervisor_full_access")]
 #[path = "publication_recovery/followthrough.rs"]
 mod followthrough;
 #[path = "publication_recovery/intent.rs"]
@@ -1850,7 +1887,6 @@ async fn redispatch_requeues_a_result_with_no_publication_and_pushes_once() {
     );
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn project_supervisor_publication_recovery_is_scoped_to_its_own_result() {
     use crate::common::supervisor::{supervised, supervisor_token};
