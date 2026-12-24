@@ -49,6 +49,8 @@ async fn seed_operations(f: &common::profiled::Fixture) -> Vec<String> {
             recovery: Recovery::LookupOriginal,
             current_versions: Default::default(),
             reason: None,
+            blocking_refs: vec![],
+            settle_command: None,
             activation: None,
             delivery: None,
         };
