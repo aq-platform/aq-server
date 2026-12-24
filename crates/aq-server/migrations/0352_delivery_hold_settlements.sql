@@ -14,4 +14,4 @@ CREATE TABLE delivery_admission_settlements (
     UNIQUE (hold_id, result_id)
 );
 CREATE INDEX delivery_admission_settlements_result ON delivery_admission_settlements(result_id);
-UPDATE meta SET value='346' WHERE key='state_format_version';
+UPDATE meta SET value='352' WHERE key='state_format_version';
