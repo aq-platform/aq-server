@@ -128,7 +128,9 @@ fn dependency_page(
         return None;
     }
     let path = uri.path();
-    let outgoing = uri.query().is_some_and(|q| q.contains("direction=outgoing"));
+    let outgoing = uri
+        .query()
+        .is_some_and(|q| q.contains("direction=outgoing"));
     let edge = |dependent: &Uuid| {
         json!({"id":Uuid::new_v5(dependent, b"aq.test.dependent"),"workspace_id":workspace,
             "source":task,"target":dependent,"edge_type":"blocks","source_revision":null,
@@ -147,7 +149,11 @@ fn dependency_page(
         .iter()
         .find(|d| path.contains(&format!("/nodes/{d}/")))?;
     if path.ends_with("/relationships") {
-        return Some(page(if outgoing { vec![] } else { vec![edge(dependent)] }));
+        return Some(page(if outgoing {
+            vec![]
+        } else {
+            vec![edge(dependent)]
+        }));
     }
     // The task completes only in mode 10; until then it blocks its dependents.
     let open: Vec<Uuid> = (mode != 10).then_some(task).into_iter().collect();
