@@ -119,6 +119,49 @@ async fn typed_admission_races_are_recorded_without_harness_failures() {
     assert_eq!(poll_offers(&body).len(), 1);
 }
 
+/// Two-worker recovery (task 5b943b35): on a loaded runner the selection an offer rests on
+/// (fresh for 30 s) expired before the node's `/v1/worker/profiled-v2/proposal`, whose
+/// admission fence answered a redacted `409 Conflict`. The node declined each attempt with
+/// that 409 and the pair was excluded as `node_harness_launch_failing` after three, so the
+/// task never started. A 409 the fence still gives the attempt is an admission race: it is
+/// recorded but never counts toward the streak, and the pair keeps getting offers.
+#[tokio::test]
+async fn preparation_conflicts_the_admission_fence_still_refuses_are_not_launch_failures() {
+    let c = setup().await;
+    // One more than the streak limit (3): counted, these would stop offers to the pair.
+    for _ in 0..4 {
+        let (status, body) = poll_offered(&c).await;
+        assert_eq!(status, 200, "{body}");
+        let attempt = poll_offers(&body)[0].offered.offer.binding.attempt_id;
+        c.env.env.time.fetch_add(30_001, Ordering::SeqCst);
+        // What the node sends after the fence refused its proposal (aq-node-service
+        // `LaunchFailure::decline` of "attempt .. failed at preparation: <error>").
+        let body = serde_json::json!({"attempt_id": attempt, "stage": "preparation",
+            "error": "native endpoint returned 409 Conflict"});
+        let response = post(
+            &c.env.env.state,
+            &c.env.env.credential,
+            "/v2/worker/launch-failure",
+            serde_json::to_vec(&body).unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), 200);
+        c.env.env.time.fetch_sub(30_001, Ordering::SeqCst);
+        let detail: String = sqlx::query_scalar(
+            "SELECT detail FROM profiled_never_granted_closures WHERE attempt_id=$1 AND reason='worker_declined'",
+        ).bind(attempt).fetch_one(&c.env.env.pool).await.unwrap();
+        assert_eq!(detail, "preparation: native endpoint returned 409 Conflict");
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM node_harness_launch_health")
+            .fetch_one(&c.env.env.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0, "an admission refusal is not a launch failure");
+    }
+    let (status, body) = poll_offered(&c).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(poll_offers(&body).len(), 1, "the pair is not excluded");
+}
+
 #[tokio::test]
 async fn unrelated_preparation_conflicts_still_count_as_harness_failures() {
     let c = setup().await;
