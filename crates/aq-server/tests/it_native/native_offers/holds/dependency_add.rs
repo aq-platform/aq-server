@@ -1,6 +1,26 @@
 use super::*;
 use serde_json::json;
 
+async fn can_add(c: &Case) -> bool {
+    use aq_human_work::cross_project::{Page, bindings};
+    let (task, project) = (c.env.lineage.task_id, c.env.lineage.project_id);
+    let mut conn = c.env.env.pool.acquire().await.unwrap();
+    let scope = bindings(&mut conn, &[project])
+        .await
+        .unwrap()
+        .remove(&project)
+        .unwrap();
+    let page: Page = serde_json::from_value(json!({
+        "task_id":task,"version":"1","can_add":true,"items":[],"next_cursor":null
+    }))
+    .unwrap();
+    page.response(&mut conn, &scope, project, Some(task))
+        .await
+        .unwrap()["can_add"]
+        .as_bool()
+        .unwrap()
+}
+
 #[tokio::test]
 async fn finished_holders_accept_dependencies_and_next_admission_waits() {
     for cross in [false, true] {
@@ -27,6 +47,10 @@ async fn finished_holders_accept_dependencies_and_next_admission_waits() {
             } else {
                 "replacement_facts_ready"
             };
+            assert!(
+                can_add(&c).await,
+                "a finished holder permits adding a blocker"
+            );
             let readiness = work(&c, task).await;
             assert!(
                 readiness["reasons"]
@@ -124,6 +148,10 @@ async fn dependency_refusals_name_the_holding_attempt() {
     let request = json!({"operation_id":Uuid::new_v4(),"params":{
         "project_id":project,"task_id":task,"expected_version":"1",
         "blocker_project_id":remote,"blocker_id":c.second_task}});
+    assert!(
+        !can_add(&c).await,
+        "a live holder still prevents a cross-project add"
+    );
     let result =
         supervisor_command(&c, &token, "task.dependency.cross_project.add", &request).await;
     assert_eq!(result["data"]["disposition"], "rejected", "{result}");

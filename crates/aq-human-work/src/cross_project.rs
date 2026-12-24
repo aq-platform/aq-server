@@ -306,7 +306,7 @@ impl Page {
             }
             let can_add = self.can_add.ok_or(Error::Unavailable)?
                 && scope.enabled
-                && !busy(conn, task).await?;
+                && !busy_for_add(conn, task).await?;
             json!({"task_id":task,"version":v,"can_add":can_add})
         } else {
             if self.project_id != Some(project) {
