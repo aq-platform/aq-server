@@ -2,9 +2,9 @@
 use super::{Result, StoreError};
 use sqlx::{Postgres, Transaction};
 const EXTERNAL: &str = include_str!("../../migrations/0251_profiled_external_settlements.sql");
-/// Format 352 lets a delivery hold release reclaim a released claim (Task aaa2b304).
-const RECLAIM: &str = include_str!("../../migrations/0352_delivery_hold_settlements.sql");
-const RECLAIM_FORMAT: u32 = 352;
+/// Format 355 lets a delivery hold release reclaim a released claim (Task aaa2b304).
+const RECLAIM: &str = include_str!("../../migrations/0355_delivery_hold_settlements.sql");
+const RECLAIM_FORMAT: u32 = 355;
 
 fn corrupt() -> StoreError {
     StoreError::Corrupt("stopped disposition66 storage drift".into())
