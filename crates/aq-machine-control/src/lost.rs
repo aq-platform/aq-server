@@ -2,6 +2,7 @@
 //! SQL facts behind the release: ownership, the uncertain hold, the outside proof checked
 //! against the attempt's own Started record, and the release record.
 mod candidate;
+pub mod reboot;
 use crate::{Error, holds};
 use aq_protocol::{LostAttemptRelease, LostReason, StopProof};
 pub use candidate::{Receiver, candidate};

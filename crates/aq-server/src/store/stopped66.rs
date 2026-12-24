@@ -43,17 +43,25 @@ pub(super) fn guard_overrides(supported: u32) -> Result<Vec<(&'static str, &'sta
     Ok(guards)
 }
 pub(super) async fn validate(tx: &mut Transaction<'_, Postgres>, supported: u32) -> Result<()> {
-    // Format 133 widens the owner's disposition to a launch closed before it started.
+    // Format 133 widens the owner's disposition to a launch closed before it
+    // started; format 356 to a stop its lost-attempt release proves.
     let closed = include_str!("../../migrations/0133_abandon_closed_launch.sql");
+    let reboot = include_str!("../../migrations/0356_reboot_slot_release_stop.sql");
     for name in [
         "profiled_stopped_disposition_guard",
         "profiled_stopped_disposition_committed",
     ] {
         let body: Option<String> = sqlx::query_scalar("SELECT p.prosrc FROM pg_proc p JOIN pg_language l ON l.oid=p.prolang WHERE p.oid=to_regprocedure($1) AND NOT p.prosecdef AND p.proconfig IS NULL AND l.lanname='plpgsql' AND p.prorettype=to_regtype('trigger')")
             .bind(format!("{name}()")).fetch_optional(&mut **tx).await?;
-        let widened =
-            (supported >= 133).then(|| aq_profiled_state::sql_function_body(closed, name));
-        let expected = match widened.flatten() {
+        let released = (supported >= aq_machine_control::lost::reboot::REBOOT_STOP_FORMAT)
+            .then(|| aq_profiled_state::sql_function_body(reboot, name))
+            .flatten();
+        let widened = released.or_else(|| {
+            (supported >= 133)
+                .then(|| aq_profiled_state::sql_function_body(closed, name))
+                .flatten()
+        });
+        let expected = match widened {
             Some(body) => body,
             None => function_body(name)?,
         };

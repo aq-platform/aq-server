@@ -410,6 +410,24 @@ async fn inspect_replacement(
     {
         view["slot_recovery_candidate"] = candidate;
     }
+    // An owed but unproven stop (cancelled, or past its execution deadline)
+    // names the exact missing evidence and the command that supplies it, or
+    // the reboot proof AQ records on its next pass.
+    let owed = hot["status"] == "cancelling"
+        || hot["execution_deadline_ms"]
+            .as_u64()
+            .is_some_and(|deadline| now >= deadline);
+    if holds_task
+        && let Some(evidence) =
+            aq_machine_control::lost::reboot::evidence(conn, attempt, now).await?
+        && (owed
+            || matches!(
+                evidence,
+                aq_machine_control::lost::reboot::Evidence::Proven(_)
+            ))
+    {
+        view["stop_evidence"] = evidence.view();
+    }
     if let Some(settled) = stopped_settlement(conn, attempt).await? {
         view["stopped_settlement"] = settled;
     }
