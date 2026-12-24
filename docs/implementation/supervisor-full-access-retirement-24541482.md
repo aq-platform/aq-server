@@ -32,7 +32,7 @@ Registered cleanup task: `bb7973a7-d73a-455e-b002-60c1e0d1a8cb`,
 completed, content revision 12.
 [PR #1018](https://github.com/aq-platform/aq-server/pull/1018) merged as
 `854d6f1e6203e493658e9211cd36a454ad53f011` on 2026-12-24.
-The tested main is `c7dd3944184be55f7d41afcced4a392f9736aa80`, which contains
+The initial tested main, `c7dd3944184be55f7d41afcced4a392f9736aa80`, contains
 that merge. Phase 2 repository reads are also present in the owner-bridge
 suite, including bound-repository fetch, project isolation and push refusal.
 
@@ -49,8 +49,12 @@ before compilation because the sandbox has no `HOME`; setting the dedicated
 
 `cargo test -p aq-server --locked -j 1 --test it_dashboard supervisor_turns::owner:: -- --test-threads=2`
 exited 0: 73 passed, 0 failed, 0 ignored, 341 filtered out; test execution
-took 82.79 seconds. The first test build took 81m48s including its wait for
-the ordinary build's Cargo lock. This is the integrated acceptance receipt
+took 82.79 seconds initially. After integrating the newer main described
+below, the same command passed again: 73 passed, 0 failed, 0 ignored,
+341 filtered out, in 84.89 seconds. The ordinary build also passed again
+(3.86 seconds), as did formatting and test discovery. The first test build
+took 81m48s including its wait for the ordinary build's Cargo lock. This is
+the integrated acceptance receipt
 for the combined ordinary server, registry, supervisor-control and Git-read
 paths at the tested revision. It includes both supervisor scopes' owner
 effects and replay, audit attribution, refusal without an owner effect,
@@ -68,10 +72,21 @@ supervisor-control sources and published route inventory.
 
 ## Integration and completion boundary
 
-AQ's workspace fetch returned main
+The initial AQ workspace fetch returned main
 `c7dd3944184be55f7d41afcced4a392f9736aa80`, identical to this attempt's
-base and head. No newer target changes or prepared conflict paths were
-supplied. Publication and any later target integration belong to AQ.
+base and head. After recording the receipt document as
+`5f353c3956ed4f268b77bf0d4fcbb6cb719a043a`, another fetch returned
+`92694834c23f290577aed3ceccf358797144c8ae`. This added supervisor-host
+deadline-clock changes and host/CLI test adjustments, without changing the
+server or registry sources. A temporary checkout merged that main cleanly;
+the complete resolved tree was copied back, and AQ recorded the two-parent
+merge as `e4e239ad748fd787129df069da3b95ae0b69f5ca`.
+
+The ordinary build and integrated check above were rerun on that merged tree.
+The final diff against fetched main contains only this receipt document.
+Diff whitespace checks pass, no conflict markers remain in the integrated
+paths, and no migrations or versions changed. Publication and any later
+target integration belong to AQ.
 
 Keep the epic open until the approval, cleanup merge, passing ordinary build
 and passing integrated check are all recorded. A completed task status alone
