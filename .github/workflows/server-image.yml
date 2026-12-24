@@ -27,6 +27,9 @@ env:
   SUPERVISOR_REPO: ghcr.io/aq-platform/aq-supervisor-host
   # The compile-time epic flags aq runs with. Drop one here when its epic
   # is confirmed and the flag is removed (docs/operations/epic-feature-retirement.md).
+  # The host release adapter pins this exact string: change PRODUCTION_FEATURES
+  # in scripts/release-pair.py with it (CI checks) and have the owner update the
+  # adapter before the deploy (docs/operations/host-control.md).
   CARGO_FEATURES: project_environments,provider_records,scoped_playbooks
   # The profile aq's images have always used (AGENTS.md "Docker images");
   # release.yml builds `release`.
