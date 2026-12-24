@@ -1,7 +1,9 @@
 # Releasing project-scoped playbooks
 
 The published server and supervisor images use the same ordered feature list
-`project_environments,provider_records,scoped_playbooks`.
+`project_environments,supervisor_full_access,provider_records,scoped_playbooks`
+(`supervisor_full_access` is an inert host-adapter compatibility flag, see
+[Compatibility feature label](automated-deploy.md#compatibility-feature-label)).
 The matching dashboard bundle is built with `VITE_SCOPED_PLAYBOOKS=true`.
 A local Cargo build still needs the features selected explicitly.
 
