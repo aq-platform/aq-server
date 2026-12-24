@@ -13,6 +13,7 @@ pub mod allocation;
 pub mod attempts;
 pub mod closed_launch;
 pub mod connections;
+pub mod dead_node;
 pub mod failed_checkpoint;
 pub mod fresh;
 mod handoffs;
