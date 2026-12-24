@@ -2672,12 +2672,14 @@ mod tests {
                 started: 1,
                 history: 1,
                 never_granted: 0,
+                admission_races: 0,
                 max_never_granted: 8,
             },
             AttemptCounts {
                 started: 0,
                 history: 8,
                 never_granted: 8,
+                admission_races: 0,
                 max_never_granted: 8,
             },
             // An owner-verified never-granted closure may retry below the cap.
@@ -2685,6 +2687,7 @@ mod tests {
                 started: 0,
                 history: 1,
                 never_granted: 1,
+                admission_races: 0,
                 max_never_granted: 8,
             },
         ];
@@ -2943,6 +2946,7 @@ mod tests {
             started: 1,
             history: 1,
             never_granted: 0,
+            admission_races: 0,
             max_never_granted: 8,
         };
         assert!(replacement::precheck(&held).is_none());

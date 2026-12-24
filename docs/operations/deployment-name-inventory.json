@@ -1,5 +1,9 @@
 [
+<<<<<<< HEAD
   {"path": ".github/workflows/server-image.yml", "lines": [250, 261, 262], "filename": false, "reason": "Publishes the legacy artifact and receipt for the unmigrated host alongside the new names."},
+=======
+  {"path": ".github/workflows/server-image.yml", "lines": [247, 258, 259], "filename": false, "reason": "Publishes the legacy artifact and receipt for the unmigrated host alongside the new names."},
+>>>>>>> refs/remotes/central/main
   {"path": ".trail/learnings/2026-11-23-a-delivery-return-can-get-stuck-jack.md", "lines": [21], "filename": false, "reason": "Dated historical research, plan, retrospective or handoff; preserve the original record."},
   {"path": ".trail/learnings/2026-11-23-an-online-worker-needs-a-verified-jack.md", "lines": [5, 29], "filename": false, "reason": "Dated historical research, plan, retrospective or handoff; preserve the original record."},
   {"path": ".trail/learnings/2026-11-23-keep-the-assembled-offer-when-postgresql-jack.md", "lines": [19], "filename": false, "reason": "Dated historical research, plan, retrospective or handoff; preserve the original record."},
