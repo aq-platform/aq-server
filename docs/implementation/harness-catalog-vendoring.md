@@ -5,17 +5,22 @@ The server reads harness facts from one vendored copy of aq-worker's
 `aq-harness-catalog` crate:
 
 - The workspace dependency and crates.io patch select
-  `vendor/aq-harness-catalog-0.1.3` at `=0.1.3`. All five files come from
-  aq-worker at the revision in the source pin below, produced by that
-  revision's `scripts/vendor-harness-catalog.py`. Their sizes and SHA-256
-  digests are in `vendor/aq-harness-catalog-0.1.3-source.json`.
-- `vendor/admission-contract.json` pins admission 0.3.8 from the aq-worker
-  revision it names (slot readoption's `last_output_sequence`, WS2). Its
-  extracted source retains the server's opt-in shared-build-cache capability.
-  The manifest names the five files carrying that extension.
+  `vendor/aq-harness-catalog-0.1.5` at `=0.1.5`. All five files come from
+  aq-worker at the revision in the source pin below. They are byte-identical to
+  that revision's `scripts/vendor-harness-catalog.py` output and to its
+  `protocol/releases/aq-harness-catalog-0.1.5.tar.gz`. Their sizes and SHA-256
+  digests are in `vendor/aq-harness-catalog-0.1.5-source.json`. Catalog 0.1.5
+  pins Codex 0.180.0 and Claude Code 2.1.357 (worker catalog 0.1.4). OpenCode,
+  Antigravity, IDs, routes and models are unchanged.
+- `vendor/admission-contract.json` pins admission 0.3.10 from the same aq-worker
+  revision. 0.3.10 differs from 0.3.8 only in its own version and the exact
+  catalog dependency. Its extracted source retains the server's opt-in
+  shared-build-cache capability. The manifest names the five files carrying that
+  extension.
   Both upstream archives and release manifests are retained in `vendor/`.
-  Admission 0.3.7 remains intact for the preceding release, and catalog 0.1.2
-  and admission 0.3.6 for the one before it.
+  Catalog 0.1.3 and admission 0.3.8 remain intact for the preceding release,
+  admission 0.3.7 for the one before it, and catalog 0.1.2 and admission 0.3.6
+  for the one before that.
 - Catalog 0.1.1 remains available to the retained admission 0.3.5 source.
   Profile validation and selection still refuse the eleven retired Gemini 3
   Antigravity model IDs.
@@ -101,8 +106,10 @@ setting. Keep all prior retained definitions and observations.
 ### Previous recipe exports
 
 The image and bundle Definition exports in `protocol/harness-catalog-rollout/v2/`
-still match both recipe modes in catalog 0.1.2. The four CLI versions, recipe
-bodies, bundle pins, adapters and profiles are identical to 0.1.1.
+are the `aq-worker ms1-definitions` output (default and `provider_records`
+builds) for catalog 0.1.5. They carry the Codex 0.180.0 and Claude Code 2.1.357
+recipe bodies, and the bundle export includes the Antigravity version 3 native
+recipe. Every recipe body hashes to its catalog 0.1.5 digest.
 
 Antigravity node reports advertise the union of runnable models. Selection
 checks the model against the chosen Google credential route as well as the
