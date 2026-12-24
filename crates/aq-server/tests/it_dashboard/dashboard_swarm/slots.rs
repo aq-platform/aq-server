@@ -411,6 +411,7 @@ async fn allocation_json_distinguishes_live_claims_from_local_holds() {
                     slot,
                     code: "local_recovery".into(),
                     since_ms: now - 1000,
+                    identity: None,
                 })
                 .collect(),
         });

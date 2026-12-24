@@ -333,6 +333,56 @@ project supervisor (`supervisor_hold_waits`) with the redispatch command named.
 Automatic `not_landed` re-dispatches since the last authorized one are bounded
 by the same Setting.
 
+## Re-lease a conflicted publication onto the forge branch head
+
+A result held on `publish_conflict` stays held while its recorded lease names a
+head the forge branch has left. `result.publication.redispatch` pushes again
+only under that recorded lease, and `result.publication.reconcile` cannot prove
+a push that never landed. In task 27ccd63b the lease named 44056beb, the forge
+branch was at 727a9dc7 and the retained head 18f8fa48 existed only in central
+aq-git, so its ancestry could not be checked from outside.
+
+The owner, global supervisor or project supervisor can run
+`result.publication.re_lease` for the exact result (task 384d1ac2):
+
+```sh
+aq run result.publication.re_lease \
+  --param project_id="$project" \
+  --param repository_id="$repository" \
+  --param report_id="$report" \
+  --param revision="$revision" \
+  --param operation_id="$operation" --json
+```
+
+The command reads the forge task branch head, then asks central aq-git
+(`contains`, strict commit ancestry) whether the retained head descends from
+it. When it does, the command records that head as the result's new lease
+(`retained_publication_leases`, committed before Git is called) and publishes
+the exact retained commit as a fast-forward of it. The aq-git request carries
+no `update: replace`, so a remote that moved, or one that is not in the retained
+head's history, is refused. Nothing is forced. The receipt
+(`retained_publication_lease_receipts`) is a publication receipt of the result
+and the task's lease for later publications. The hold stays, and delivery's
+next recheck of the `publish_conflict` hold resumes the result. An open pull
+request of the branch follows the new head.
+
+The command refuses with a typed error code, and the message names the forge
+branch head and the retained head:
+
+- `retained_head_not_descendant`: the retained head does not descend from the
+  forge branch head, or central aq-git does not have that head. Nothing is
+  recorded or pushed.
+- `forge_branch_absent`: the forge has no task branch.
+- `forge_branch_at_result`: the forge branch already has the result; the
+  recheck resumes delivery.
+- `forge_branch_moved` or `not_fast_forward`: the lease was recorded, but the
+  forge branch moved before the push, or the push was refused as not a
+  fast-forward. Run the command again with a new operation ID.
+
+Repeating the operation ID returns the same receipt, or retries the push under
+the lease that operation recorded. Only a result held on `publish_conflict`,
+with no publication in flight and not yet published, is eligible.
+
 ## Recover from a permanent playbook host refusal
 
 Use `result.publication.show` for the exact report and revision. The
@@ -639,6 +689,18 @@ merge. Its release can still name the receipt's exact `pull_request` and
 Once every hold is released for that tuple, delivery reconciliation settles
 the result from the recorded merge through the normal gates. A merge wait for
 the same pull request and head then answers `merged`.
+
+When a corrected result publishes to the same task branch and its existing
+open PR, `current_revision` binds the new result's publication head to that
+PR immediately. Approve that exact tuple with `task.delivery.release`;
+an approval for the previous result or head does not carry over.
+
+To cancel the hold permanently, its recorded owner or a global supervisor
+can call `task.delivery.withdraw` with `project_id`, `task_id`, `hold_id`,
+a fresh `operation_id` and a non-empty `reason`. Repeat the same request to
+recover the receipt. `task.delivery.show` retains the hold and its withdrawal
+reason, actor and timestamp, with `active: false`. Withdrawal applies to
+future revisions too; other holds still require their own approval or withdrawal.
 
 ## An amended pull request merged while queue approval was pending
 

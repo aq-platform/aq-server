@@ -424,7 +424,7 @@ fn project_legacy(
 
 /// The attempt's boot is the node's current one, or the current boot re-adopted
 /// the attempt's live host after a worker restart (WS2).
-async fn require_current_boot(
+pub(crate) async fn require_current_boot(
     tx: &mut Transaction<'_, Postgres>,
     identity: &NodeIdentity,
     attempt: Uuid,

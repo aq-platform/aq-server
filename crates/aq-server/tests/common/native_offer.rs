@@ -1046,7 +1046,7 @@ async fn setup_with(
             "capabilities" if lfs.source_exchange.load(Ordering::SeqCst) =>
                 json!({"git":{"lfs":{"source_exchange":"verified_range_v1"}}}),
             "capabilities" => json!({}),
-            "repo.show"=>json!({"repository_id":child_repo.unwrap_or(repository),"binding_generation":1,"identity":"synthetic-native-repository","mode":"central","object_format":"sha1"}),
+            "repo.show"=>json!({"repository_id":child_repo.unwrap_or(repository),"binding_generation":1,"identity":"synthetic-native-repository","mode":"central","object_format":"sha1","feature_profile":"no_attributes_v1"}),
             "repo.retain_ref"=>json!({"ref":r["params"]["ref"],"head":{"algorithm":"sha1","hex":"a".repeat(40)},"retention_handle":handle,"synced_at_ms":export_clock.load(Ordering::SeqCst)}),
             "repo.observation"=>{let at=export_clock.load(Ordering::SeqCst);json!({"observation_id":Uuid::new_v4(),"started_at_ms":at-1,"completed_at_ms":at,"binding_generation":1,"covered_refs":["refs/heads/main"],"last_refresh_error":null,"refs":{"refs/heads/main":"a".repeat(40)}})},
             "inspect" if export_mode.load(Ordering::SeqCst) == GIT_BUSY_AFTER_EXPORT
@@ -1189,6 +1189,15 @@ async fn setup_with(
                 json!({"operation_id":r["operation_id"],"attempt_id":p["attempt_id"],"base":p["base"],
                     "source":p["source"],"binding_generation":r["expected_binding_generation"],
                     "repository_id":r["repository_id"],"retention_state":"active","historical":false})
+            }
+            "artifact.import" => {
+                let result = import_checkpoint(&root, &r, producer).await;
+                if result.get("refused").is_none() {
+                    let handle = result["retention_handle"].as_str().unwrap().to_owned();
+                    let head = result["source"]["hex"].as_str().unwrap().to_owned();
+                    retained.lock().unwrap().insert(handle, (false, head));
+                }
+                result
             }
             "retention.release" => {
                 lfs.return_operations.lock().unwrap().push(r.clone());
@@ -1487,6 +1496,34 @@ fn create_git_directory(path: &std::path::Path) {
         .mode(0o700)
         .create(path)
         .unwrap();
+}
+
+/// Import the test worker's bundle into the central fixture's real Git store.
+async fn import_checkpoint(root: &std::path::Path, request: &Value, installation: Uuid) -> Value {
+    use aq_delivery::source_transport::GitManifest;
+    let handle = request["params"]["artifact_handle"].as_str().unwrap();
+    let repository = request["repository_id"].as_str().unwrap();
+    let incoming = root.join("artifacts/incoming").join(handle);
+    let manifest: GitManifest =
+        serde_json::from_slice(&std::fs::read(incoming.join("manifest.json")).unwrap()).unwrap();
+    let reference = format!("refs/aq-git/transfers/{handle}");
+    let output = tokio::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(root.join("git-http-repositories").join(repository))
+        .args(["fetch", "--no-tags", "--no-write-fetch-head"])
+        .arg(incoming.join("objects.bundle"))
+        .arg(format!("{reference}:{reference}"))
+        .output()
+        .await
+        .unwrap();
+    if !output.status.success() {
+        return json!({"refused":{"code":"invalid_bundle","message":"fixture Git rejected bundle","retry":"never"}});
+    }
+    let canonical = serde_json::to_vec(&manifest).unwrap();
+    json!({"repository_id":repository,"binding_generation":manifest.binding_generation,
+        "transfer_id":handle,"retention_handle":handle,"source":manifest.source,
+        "manifest_digest":Digest::of(&canonical),"receiver_installation_id":installation,
+        "retention_state":"active","historical":false})
 }
 
 fn write_git_file(path: std::path::PathBuf, bytes: impl AsRef<[u8]>) {

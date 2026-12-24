@@ -730,8 +730,9 @@ async fn issue(
         })?;
     let a = lock_attempt(&state, &mut tx, request.attempt.attempt_id, node.id()).await?;
     // A re-adopted attempt's channel reopens under the boot that re-adopted it (WS2).
-    let rebound = aq_machine_control::readoption::boot(&mut tx, node.id(), a.attempt.attempt_id);
-    let boot = rebound.await?.unwrap_or(a.identity.boot_id);
+    let rebound =
+        aq_machine_control::readoption::boot(&mut tx, node.id(), a.attempt.attempt_id).await?;
+    let boot = rebound.unwrap_or(a.identity.boot_id);
     if boot != request.identity.boot_id || a.attempt != request.attempt {
         return Err(Error("stale_generation"));
     }
@@ -739,7 +740,12 @@ async fn issue(
     if row.get::<bool, _>("revoked") {
         return Err(Error("session_revoked"));
     }
-    let old: i64 = row.get("credential_version");
+    let mut old: i64 = row.get("credential_version");
+    // The re-adopting service never held the earlier credential, so it starts from 0. The boot
+    // check above already fenced out the service that did; the new verifier replaces its token.
+    if rebound.is_some() && request.expected_credential_version == 0 {
+        old = 0;
+    }
     if request.expected_credential_version != old as u64 || old == i64::MAX {
         return Err(Error("id_conflict"));
     }

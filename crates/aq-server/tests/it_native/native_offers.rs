@@ -12,6 +12,8 @@ use tower::ServiceExt;
 use uuid::Uuid;
 #[path = "native_offers/ancestry.rs"]
 mod ancestry;
+#[path = "native_offers/conflict_retry.rs"]
+mod conflict_retry;
 #[cfg(feature = "project_environments")]
 #[path = "native_offers/environments.rs"]
 pub(crate) mod environments;

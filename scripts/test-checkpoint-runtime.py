@@ -169,10 +169,12 @@ class Inputs(unittest.TestCase):
         def without_native_evidence(text):
             for addition in additions:
                 text = text.replace(addition, '')
-            return text
+            # Only product stages are frozen by this test. The following
+            # checkpoint and handoff templates are explicitly CI fixtures.
+            return text.split("# CI-only managed checkpoint test runtime", 1)[0]
 
-        self.assertTrue(without_native_evidence(current).startswith(without_native_evidence(main.read_text())),
-                        'product changes are limited to native source verification')
+        self.assertEqual(without_native_evidence(current), without_native_evidence(main.read_text()),
+                         'product changes are limited to native source verification')
 
 
 class FixtureTests(unittest.TestCase):

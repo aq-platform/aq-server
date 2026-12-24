@@ -3633,6 +3633,18 @@
         "required": ["operation_id", "hold_id", "result_id", "pull_request", "published_head", "evidence", "actor", "recorded_at_ms"],
         "additionalProperties": false
       },
+      "HumanDeliveryHoldWithdrawal": {
+        "type": "object",
+        "properties": {
+          "operation_id": { "type": "string", "format": "uuid" },
+          "hold_id": { "type": "string", "format": "uuid" },
+          "reason": { "type": "string", "minLength": 1, "maxLength": 2048 },
+          "actor": { "$ref": "#/components/schemas/HumanDeliveryHoldActor" },
+          "recorded_at_ms": { "type": "integer", "minimum": 1 }
+        },
+        "required": ["operation_id", "hold_id", "reason", "actor", "recorded_at_ms"],
+        "additionalProperties": false
+      },
       "HumanDeliveryHold": {
         "type": "object",
         "properties": {
@@ -3647,6 +3659,12 @@
           "recorded_at_ms": { "type": "integer", "minimum": 1 },
           "active": { "type": "boolean" },
           "current_revision": { "$ref": "#/components/schemas/HumanDeliveryHoldRevision" },
+          "withdrawal": {
+            "anyOf": [
+              { "type": "null" },
+              { "$ref": "#/components/schemas/HumanDeliveryHoldWithdrawal" }
+            ]
+          },
           "release": {
             "anyOf": [
               { "type": "null" },
@@ -4605,6 +4623,45 @@
             "required": [
               "code",
               "result_id",
+              "reason",
+              "action",
+              "message",
+              "recorded_at_ms"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "description": "The task is bound to pull request `pull_request` (`git-pr:<number>` label) and AQ cannot pin that pull request's head from central aq-git for the attempt's Git history, so no attempt starts without it. `reason` is the server reason code and `action` the next action. `recorded_at_ms` is the last change.",
+            "properties": {
+              "code": {
+                "const": "pull_request_head_unavailable"
+              },
+              "pull_request": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 96
+              },
+              "action": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "message": {
+                "type": "string",
+                "maxLength": 1024
+              },
+              "recorded_at_ms": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "code",
+              "pull_request",
               "reason",
               "action",
               "message",

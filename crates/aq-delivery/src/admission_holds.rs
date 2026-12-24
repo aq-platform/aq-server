@@ -243,8 +243,9 @@ impl Task {
         db: &mut PgConnection,
         result: Uuid,
     ) -> sqlx::Result<Option<(i64, String)>> {
-        // Only an observation or an open operation of this report can attach
-        // the task's PR to it. A correction may reuse the same branch/number.
+        // Publication proves the exact report/head on the deterministic task
+        // branch. Its existing open PR follows that branch even before the
+        // corrected report has an opening or check operation of its own.
         sqlx::query_as(
             "SELECT p.number, COALESCE(r.merged_head, b.head) FROM delivery_pull_requests p
              JOIN LATERAL (
@@ -266,22 +267,7 @@ impl Task {
              LEFT JOIN delivery_branch_refreshes r ON r.task_id=p.task_id AND r.project_id::text=$2
                AND r.result_head=b.head
              WHERE p.task_id=$1 AND p.state='open' AND b.head IS NOT NULL
-               AND NOT EXISTS (SELECT 1 FROM delivery_external_merges WHERE report_id=$3::text::uuid)
-               AND (EXISTS (
-                   SELECT 1 FROM playbook_host_operations o
-                   WHERE o.subject_id=$1::uuid::text AND o.request->>'project'=$2
-                     AND o.request#>>'{result_ready,result_id}'=$3
-                     AND ((o.command_name='pull_request.open' AND o.status='opened'
-                             AND o.output->>'number'=p.number::text)
-                       OR (o.command_name='pull_request.await_checks'
-                             AND o.request->>'pull_request'=p.number::text
-                             AND o.request#>>'{head_evidence,head}'=p.checks_head))
-               ) OR EXISTS (
-                   SELECT 1 FROM retained_pull_request_openings f
-                   WHERE f.task_id=p.task_id AND f.report_id=$3::text::uuid
-                     AND f.response->>'state'='opened' AND f.response->>'number'=p.number::text
-                     AND f.response->>'head'=b.head
-               ))",
+               AND NOT EXISTS (SELECT 1 FROM delivery_external_merges WHERE report_id=$3::text::uuid)",
         )
         .bind(self.task)
         .bind(self.project.to_string())
@@ -305,7 +291,7 @@ impl Task {
                 AND (h.mode='publish' OR (r.pull_request IS NOT DISTINCT FROM $4
                                          AND r.published_head IS NOT DISTINCT FROM $5))
              )), false), COALESCE(bool_or(h.mode='queue'), false)
-             FROM delivery_admission_holds h
+             FROM delivery_admission_active_holds h
              WHERE h.project_id=$1 AND h.task_id=$2 AND ($6 OR h.mode='publish')",
         )
         .bind(self.project)
@@ -325,11 +311,13 @@ impl Task {
     ) -> sqlx::Result<Vec<Value>> {
         sqlx::query_scalar(
             "SELECT to_jsonb(h) || jsonb_build_object(
-                'active', approval.operation_id IS NULL,
+                'active', approval.operation_id IS NULL AND withdrawal.operation_id IS NULL,
+                'withdrawal', to_jsonb(withdrawal),
                 'release', to_jsonb(approval),
                 'current_revision', $6::jsonb
              )
              FROM delivery_admission_holds h
+             LEFT JOIN delivery_admission_withdrawals withdrawal USING(hold_id)
              LEFT JOIN LATERAL (
                  SELECT r.* FROM delivery_admission_releases r
                  WHERE r.hold_id=h.hold_id AND r.result_id=$3

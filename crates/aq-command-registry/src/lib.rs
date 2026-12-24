@@ -381,6 +381,45 @@ pub fn digest(value: &Value) -> String {
     )
 }
 
+/// One principal's published route for `c` (`commands.json`'s
+/// `principals.<principal>`): its route, body, params schema and digest.
+/// Discovery answers it for a named command, so a caller describes the
+/// command from the server that listed it.
+pub fn route_entry(
+    c: &CommandSpec,
+    p: Principal,
+    action_schemas: &std::collections::BTreeMap<String, Value>,
+) -> Option<Value> {
+    let r = c.route(p)?;
+    let schema = params_schema(r, action_schemas, c.name);
+    let mut entry = json!({"route":{"method":r.method,"path":r.path},
+        "body":body_name(r.body),"params_digest":digest(&schema)});
+    // A graph read's query kind, the defaults for omitted fields
+    // and the params sent under another query field name.
+    if let Body::GraphRead(Some(kind), defaults) = r.body {
+        let renamed: Map<String, Value> = r
+            .rename
+            .iter()
+            .map(|(f, p)| ((*p).into(), json!(f)))
+            .collect();
+        entry["graph_query"] =
+            json!({"kind":kind,"defaults":graph_defaults(defaults),"rename":renamed});
+    }
+    // How the action's subject follows from the params.
+    if r.body == Body::Action
+        && let Some(rule) = subjects::subject(c.name)
+    {
+        entry["subject"] = rule.describe();
+    }
+    if matches!(r.params, Params::Ref(_) | Params::Inline(_) | Params::Path) {
+        entry["params_schema"] = schema;
+    } else {
+        entry["params_schema"] =
+            json!({"$ref":format!("protocol/dashboard-actions/v1/schema.json#kind={}", c.name)});
+    }
+    Some(entry)
+}
+
 /// `protocol/commands/v1/commands.json`: generated from the registry.
 pub fn document(
     registry: &Registry,
@@ -392,29 +431,9 @@ pub fn document(
         .map(|c| {
             let mut principals = Map::new();
             for p in [Principal::Owner, Principal::Supervisor, Principal::Agent] {
-                let Some(r) = c.route(p) else { continue };
-                let schema = params_schema(r, action_schemas, c.name);
-                let mut entry = json!({"route":{"method":r.method,"path":r.path},
-                    "body":body_name(r.body),"params_digest":digest(&schema)});
-                // A graph read's query kind, the defaults for omitted fields
-                // and the params sent under another query field name.
-                if let Body::GraphRead(Some(kind), defaults) = r.body {
-                    let renamed: Map<String, Value> =
-                        r.rename.iter().map(|(f, p)| ((*p).into(), json!(f))).collect();
-                    entry["graph_query"] = json!({"kind":kind,"defaults":graph_defaults(defaults),"rename":renamed});
+                if let Some(entry) = route_entry(c, p, action_schemas) {
+                    principals.insert(p.as_str().into(), entry);
                 }
-                // How the action's subject follows from the params.
-                if r.body == Body::Action
-                    && let Some(rule) = subjects::subject(c.name)
-                {
-                    entry["subject"] = rule.describe();
-                }
-                if matches!(r.params, Params::Ref(_) | Params::Inline(_) | Params::Path) {
-                    entry["params_schema"] = schema;
-                } else {
-                    entry["params_schema"] = json!({"$ref":format!("protocol/dashboard-actions/v1/schema.json#kind={}", c.name)});
-                }
-                principals.insert(p.as_str().into(), entry);
             }
             let mut command = json!({"name":c.name,"kind":c.kind,"grant":c.grant,"owner_only":c.owner_only(),
                 "target":c.target.describe(),"summary":c.summary,"cli":c.cli(),"principals":principals});

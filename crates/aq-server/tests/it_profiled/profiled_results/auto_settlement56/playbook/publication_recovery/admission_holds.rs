@@ -887,3 +887,6 @@ mod held_custody;
 
 #[path = "admission_holds/retained_retry.rs"]
 mod retained_retry;
+
+#[path = "admission_holds/same_pr.rs"]
+mod same_pr;

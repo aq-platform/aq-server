@@ -1078,6 +1078,21 @@ pub struct QuestionOption {
     /// The button text and, once chosen, the recorded answer (1..200 bytes).
     #[schemars(length(min = 1, max = 200))]
     pub label: String,
+    /// Exact reapproval scope attached before presentation; choosing another
+    /// option or answering in free text does not authorize this scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_approval: Option<QuestionWorkspaceApproval>,
+}
+/// Workspace authorization offered by one supervisor question choice.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionWorkspaceApproval {
+    pub home_project_id: Uuid,
+    pub task_id: Uuid,
+    pub workspace_id: Uuid,
+    pub target_project_id: Uuid,
+    pub target_project_revision: u64,
+    pub access: String,
 }
 /// The link from a question to one exact result revision.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]

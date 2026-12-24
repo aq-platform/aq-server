@@ -19,6 +19,8 @@ pub(in crate::diagnostics) struct Report {
 pub(super) struct Details {
     pub(super) status: ReportStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
+    expected_identity: Option<aq_dashboard_contract::HeldSlotIdentity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     diagnosis: Option<Diagnosis>,
     #[serde(skip_serializing_if = "Option::is_none")]
     missing_evidence: Option<UnavailableReason>,
@@ -32,6 +34,7 @@ pub(super) enum ReportStatus {
     StaleBoot,
     StaleAttempt,
     WrongGeneration,
+    AssignmentMismatch,
     Unavailable,
     Unsupported,
     InvalidScope,
@@ -47,6 +50,16 @@ impl Details {
     ) -> Result<()> {
         if ok != (self.status == ReportStatus::Observed) {
             return Err(bad("Inconsistent held-slot diagnostic status"));
+        }
+        if self.status == ReportStatus::AssignmentMismatch {
+            let Some(expected) = &self.expected_identity else {
+                return Err(bad("Assignment mismatch lacks expected identity"));
+            };
+            if !expected.validate() {
+                return Err(bad("Invalid held-slot expected identity"));
+            }
+        } else if self.expected_identity.is_some() {
+            return Err(bad("Unexpected held-slot expected identity"));
         }
         if let Some(reason) = &self.missing_evidence {
             if self.status != ReportStatus::Unavailable {
@@ -402,6 +415,54 @@ mod available_tests {
                 "generation":2,"journal_revision":17,"stop_proof_digest":"a".repeat(64),
                 "reused_by_attempt_id":Uuid::from_u128(4),"inventory_stale":null}
         }})
+    }
+
+    #[test]
+    fn assignment_mismatch_requires_typed_identity_and_cannot_supply_stop_evidence() {
+        for identity in [
+            json!({"status":"known","attempt_id":Uuid::from_u128(99),
+                "assignment_generation":u64::MAX,"boot_id":Uuid::from_u128(98)}),
+            json!({"status":"unknown","missing_evidence":"hold_unreadable"}),
+        ] {
+            let raw = json!({"status":"assignment_mismatch","expected_identity":identity});
+            let details: Details = serde_json::from_value(raw.clone()).unwrap();
+            assert!(details.verify(false, &target(), Uuid::nil(), false).is_ok());
+            assert!(details.verify(true, &target(), Uuid::nil(), false).is_err());
+            assert!(!details.proves_stop());
+            assert_eq!(json!(details), raw);
+            let mut with_diagnosis = raw.clone();
+            with_diagnosis["diagnosis"] = receipt(&target())["diagnosis"].clone();
+            let details: Details = serde_json::from_value(with_diagnosis).unwrap();
+            assert!(
+                details
+                    .verify(false, &target(), Uuid::nil(), false)
+                    .is_err()
+            );
+        }
+        let missing: Details =
+            serde_json::from_value(json!({"status":"assignment_mismatch"})).unwrap();
+        assert!(
+            missing
+                .verify(false, &target(), Uuid::nil(), false)
+                .is_err()
+        );
+        let invalid: Details = serde_json::from_value(json!({"status":"assignment_mismatch",
+            "expected_identity":{"status":"known","attempt_id":Uuid::nil(),
+                "assignment_generation":1,"boot_id":Uuid::from_u128(2)}}))
+        .unwrap();
+        assert!(
+            invalid
+                .verify(false, &target(), Uuid::nil(), false)
+                .is_err()
+        );
+        let unexpected: Details = serde_json::from_value(json!({"status":"unavailable",
+            "expected_identity":{"status":"unknown","missing_evidence":"hold_absent"}}))
+        .unwrap();
+        assert!(
+            unexpected
+                .verify(false, &target(), Uuid::nil(), false)
+                .is_err()
+        );
     }
 
     #[test]

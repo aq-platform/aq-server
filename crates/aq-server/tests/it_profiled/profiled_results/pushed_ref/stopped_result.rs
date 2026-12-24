@@ -269,3 +269,203 @@ async fn the_retired_receipt_inventory_route_answers_gone() {
         assert_eq!(body["error"], ROUTE_RETIRED, "{body}");
     }
 }
+
+/// Re-adoption can lose the agent channel's commands and final claim. Reproduce
+/// that server boundary: a verified stop, no result, no new slot report and no
+/// worker effects submission. An intermediate pushed branch must not release
+/// final local work while custody is still unconfirmed. The existing overdue
+/// boundary remains available to a legacy worker that cannot confirm custody.
+#[tokio::test]
+async fn a_stop_with_lost_worker_commands_settles_when_recovery_pushes_its_source() {
+    let (mut f, _, mut report) = prepare(true, true).await;
+    let served = task_ref(&mut f, &mut report).await;
+    let attempt = report.binding.attempt_id;
+    assert_eq!(
+        stopped_settlement::settle(&f.state, attempt).await.unwrap(),
+        Settlement::Partial
+    );
+    let pending = show(&f, attempt).await;
+    assert_eq!(pending["effects"]["kind"], "quiescent", "{pending}");
+    assert_eq!(pending["retention"]["kind"], "pending", "{pending}");
+    assert_eq!(
+        pending["stopped_settlement"]["source_disposition"],
+        "worker_source_pending"
+    );
+    assert_eq!(
+        pending["stopped_settlement"]["evidence"]["source"]["next_action"]["command"],
+        "aq-worker reconcile-native"
+    );
+    let head = "8".repeat(40);
+    *served.at.lock().unwrap() = Some(head.clone());
+    assert_eq!(
+        stopped_settlement::settle(&f.state, attempt).await.unwrap(),
+        Settlement::Unchanged
+    );
+    let protected = show(&f, attempt).await;
+    assert_eq!(protected["retention"]["kind"], "pending", "{protected}");
+    assert_eq!(
+        protected["stopped_settlement"]["source_disposition"],
+        "worker_source_pending"
+    );
+    overdue(&f);
+    let progress = stopped_settlement::Sweep::default()
+        .tick(&f.state)
+        .await
+        .unwrap();
+    assert_eq!(
+        (progress.inspected, progress.closed, progress.refused),
+        (1, 1, 0)
+    );
+    let settled = show(&f, attempt).await;
+    assert_eq!(settled["effects"]["kind"], "quiescent", "{settled}");
+    assert_eq!(settled["retention"]["kind"], "retained", "{settled}");
+    assert_eq!(settled["stopped_settlement"]["trigger"], "report_overdue");
+    assert_eq!(
+        settled["stopped_settlement"]["evidence"]["source"]["head"],
+        head
+    );
+    let reports: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM profiled_result_reports WHERE attempt_id=$1")
+            .bind(attempt)
+            .fetch_one(&f.db.pool().await)
+            .await
+            .unwrap();
+    assert_eq!(
+        reports, 0,
+        "settlement must not fabricate a result or final message"
+    );
+}
+
+#[tokio::test]
+async fn database_busy_terminal_ingress_does_not_prevent_stopped_settlement() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+    let (mut f, _, mut report) = prepare(true, true).await;
+    let served = task_ref(&mut f, &mut report).await;
+    let attempt = report.binding.attempt_id;
+    let pool = f.state.store.terminal_upload_pool_for_testing();
+    let mut held = Vec::new();
+    for _ in 0..pool.options().get_max_connections() {
+        held.push(pool.acquire().await.unwrap());
+    }
+    let peer = json!({"kind":"remote", "node_id":report.identity.node_id,"boot_id":report.identity.boot_id});
+    let aq_admission::SessionIdentity::Remote { session_id, .. } = report.binding.session else {
+        unreachable!()
+    };
+    let body = json!({"version":1,"capability":"terminal-relay-v1","exchange_id":Uuid::new_v4(),"cursor":0,
+        "peer":peer,"receipts":[],"epoch_receipts":[],"resize_receipts":[],"fence_acks":[],"frames":[],"snapshots":[],
+        "gaps":[{"terminal":{"terminal_id":Uuid::new_v4(),"epoch":1,
+            "session":{"kind":"remote","node_id":report.identity.node_id,"boot_id":report.identity.boot_id,
+                "attempt_id":attempt,"session_id":session_id,"assignment_generation":report.binding.assignment_generation}},
+            "first_missing":1,"last_missing":1}]});
+    let response = aq_server::build_worker_router(f.state.clone())
+        .oneshot(
+            Request::post("/v1/terminal-relay/upload")
+                .header("authorization", format!("Bearer {}", f.credential))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        f.state
+            .store
+            .admission_for_testing()
+            .terminal_upload_refusals()["database_busy"],
+        1
+    );
+    drop(held);
+    // The live boot has not freed its slot or confirmed terminal custody.
+    // Reconcile effects now; the legacy overdue boundary later settles source.
+    *served.at.lock().unwrap() = Some("9".repeat(40));
+    assert_eq!(
+        stopped_settlement::settle(&f.state, attempt).await.unwrap(),
+        Settlement::Partial
+    );
+    assert_eq!(show(&f, attempt).await["effects"]["kind"], "quiescent");
+    assert_eq!(show(&f, attempt).await["retention"]["kind"], "pending");
+    overdue(&f);
+    let progress = stopped_settlement::Sweep::default()
+        .tick(&f.state)
+        .await
+        .unwrap();
+    assert_eq!(
+        (progress.inspected, progress.closed, progress.refused),
+        (1, 1, 0)
+    );
+    let settled = show(&f, attempt).await;
+    assert_eq!(settled["effects"]["kind"], "quiescent", "{settled}");
+    assert_eq!(settled["retention"]["kind"], "retained", "{settled}");
+    assert_eq!(settled["stopped_settlement"]["trigger"], "report_overdue");
+}
+
+/// A sweep cancelled during aq-git I/O must leave durable ledger progress and
+/// a visible source blocker. Use an I/O barrier, not an eight-second sleep.
+#[tokio::test]
+async fn cancelling_a_central_source_read_keeps_effects_reconciled_and_retries() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let (mut f, _, mut report) = prepare(true, true).await;
+    let _served = task_ref(&mut f, &mut report).await;
+    let attempt = report.binding.attempt_id;
+    overdue(&f);
+    let socket = &f.state.source_retention.as_ref().unwrap().config.git_socket;
+    std::fs::remove_file(socket).unwrap();
+    let listener = tokio::net::UnixListener::bind(socket).unwrap();
+    let state = f.state.clone();
+    let mut pending =
+        tokio::spawn(async move { stopped_settlement::settle(&state, attempt).await });
+    let (blocked, _) = tokio::select! {
+        accepted = listener.accept() => accepted.unwrap(),
+        outcome = &mut pending => panic!("expected central source inspection, got {outcome:?}"),
+    };
+    let during = show(&f, attempt).await;
+    assert_eq!(during["effects"]["kind"], "quiescent", "{during}");
+    assert_eq!(during["retention"]["kind"], "pending", "{during}");
+    assert_eq!(
+        during["stopped_settlement"]["source_disposition"],
+        "task_branch_read_pending"
+    );
+    assert_eq!(
+        during["stopped_settlement"]["evidence"]["source"]["blocker"],
+        "stopped_source_inspection_pending"
+    );
+    pending.abort();
+    assert!(pending.await.unwrap_err().is_cancelled());
+    drop(blocked);
+    // A restarted/disposable cursor retries the same source read. The ledger
+    // evidence from the committed first pass survives the second pass too.
+    let answer = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut reader = tokio::io::BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        let request: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["operation"], "ref.show");
+        let reply = json!({"protocol_version":1,"request_id":request["request_id"],"ok":true,
+            "result":{"ref":request["params"]["ref"],"oid":{"algorithm":"sha1","hex":"7".repeat(40)}}});
+        reader
+            .get_mut()
+            .write_all(format!("{reply}\n").as_bytes())
+            .await
+            .unwrap();
+    };
+    let mut sweep = stopped_settlement::Sweep::default();
+    let (progress, ()) = tokio::join!(sweep.tick(&f.state), answer);
+    let progress = progress.unwrap();
+    assert_eq!(
+        (progress.inspected, progress.closed, progress.refused),
+        (1, 1, 0)
+    );
+    let settled = show(&f, attempt).await;
+    assert_eq!(settled["effects"]["kind"], "quiescent", "{settled}");
+    assert_eq!(settled["retention"]["kind"], "retained", "{settled}");
+    assert_eq!(
+        settled["stopped_settlement"]["evidence"]["effects"]["graph_operations"],
+        0
+    );
+}

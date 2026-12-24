@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
+pub mod re_lease;
 pub(crate) mod resume;
 pub mod stale;
 type Result<T> = std::result::Result<T, DeliveryError>;
@@ -433,7 +434,7 @@ const ACTIVE_MARKERS: &str = "WITH running AS MATERIALIZED (
                      AND x.receipt#>>'{merged,pull_request_head}'=
                          COALESCE(o.request->>'pull_request_head',m.expected_head_sha)
                  ))
-                 AND NOT EXISTS (SELECT 1 FROM delivery_admission_holds h
+                 AND NOT EXISTS (SELECT 1 FROM delivery_admission_active_holds h
                      WHERE h.project_id=m.project_id AND h.task_id=m.task_id
                        AND NOT EXISTS (SELECT 1 FROM delivery_admission_releases r
                            WHERE r.hold_id=h.hold_id AND r.result_id=m.result_id
@@ -950,7 +951,8 @@ async fn publication_proof(
     Ok(proof)
 }
 /// Whether AQ already holds proof that the exact result commit is published: a
-/// recovered receipt, a recorded outside merge or the host's own completed publication.
+/// recovered receipt, a recorded outside merge, a fast-forward re-lease receipt
+/// ([`re_lease`]) or the host's own completed publication.
 pub async fn exact_published(
     db: &mut PgConnection,
     report: Uuid,
@@ -961,6 +963,7 @@ pub async fn exact_published(
            AND evidence#>>'{observation,state}'='published' AND evidence#>>'{identity,head}'=$2)
          OR EXISTS(SELECT 1 FROM delivery_external_merges WHERE report_id=$1
            AND receipt#>>'{identity,head}'=$2)
+         OR EXISTS(SELECT 1 FROM retained_publication_lease_receipts WHERE report_id=$1 AND head=$2)
          OR EXISTS(SELECT 1 FROM playbook_host_operations WHERE command_name='branch.publish'
            AND status='published' AND request#>>'{result_ready,result_id}'=$1::text AND output->>'head'=$2)",
     )
