@@ -25,7 +25,12 @@ fn retained(row: &sqlx::postgres::PgRow, principal: Uuid) -> Result<Operation, A
     {
         return Err(retired(row.try_get("operation_id")?));
     }
-    serde_json::from_value(row.try_get("response")?).map_err(|_| ApiError::unavailable())
+    let operation =
+        serde_json::from_value(row.try_get("response")?).map_err(|_| ApiError::unavailable())?;
+    Ok(dependency::retained(
+        &row.try_get::<String, _>("kind")?,
+        operation,
+    ))
 }
 pub(crate) struct Lookup {
     pub kind: String,
@@ -56,7 +61,10 @@ pub(crate) async fn lookup_for_authorization(
             .map_err(|_| ApiError::unavailable())?,
         operation: row
             .try_get::<Option<serde_json::Value>, _>("response")?
-            .map(serde_json::from_value)
+            .map(|raw| {
+                serde_json::from_value(raw)
+                    .map(|op| dependency::retained(&row.get::<String, _>("kind"), op))
+            })
             .transpose()
             .map_err(|_| ApiError::unavailable())?,
     }))
@@ -82,7 +90,7 @@ pub(in crate::dashboard_api) async fn lookup(
     id: Uuid,
 ) -> Result<Operation, ApiError> {
     let mut tx = transaction(pool).await?;
-    let row = sqlx::query("SELECT operation_id,principal_id,response,retired_at FROM dashboard_operations WHERE operation_id=$1 AND principal_id=$2")
+    let row = sqlx::query("SELECT operation_id,principal_id,kind,response,retired_at FROM dashboard_operations WHERE operation_id=$1 AND principal_id=$2")
         .bind(id).bind(principal).fetch_optional(&mut *tx).await?.ok_or_else(||ApiError::for_status(StatusCode::NOT_FOUND))?;
     retained(&row, principal)
 }
@@ -100,7 +108,9 @@ impl<'a> NewEntry<'a> {
         now: DateTime<Utc>,
     ) -> Self {
         let stamp = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let operation = Operation::pending(request, scope, digest, stamp);
+        let mut operation = Operation::pending(request, scope, digest, stamp);
+        operation.reason =
+            dependency::reason(&request.kind, operation.disposition, false).map(str::to_owned);
         Self {
             request,
             kind: &request.kind,
@@ -193,7 +203,7 @@ impl<'a> NewEntry<'a> {
         tx: &mut Transaction<'_, Postgres>,
         principal: Uuid,
     ) -> Result<Operation, ApiError> {
-        let row = sqlx::query("SELECT operation_id,principal_id,request_digest,response,retired_at FROM dashboard_operations WHERE operation_id=$1")
+        let row = sqlx::query("SELECT operation_id,principal_id,kind,request_digest,response,retired_at FROM dashboard_operations WHERE operation_id=$1")
         .bind(self.operation.operation_id).fetch_one(&mut **tx).await?;
         if row.try_get::<Uuid, _>("principal_id")? != principal {
             return Err(ApiError::for_status(StatusCode::NOT_FOUND));

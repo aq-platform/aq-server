@@ -50,9 +50,9 @@ impl Outcome {
         original: &Operation,
         valid_reason: impl FnOnce(&str) -> bool,
     ) -> Option<Operation> {
-        let reason_matches = self
-            .reason
-            .is_none_or(|reason| self.disposition == Disposition::Rejected && valid_reason(reason));
+        let reason_matches = self.reason.is_none_or(|reason| {
+            self.disposition != Disposition::Confirmed && valid_reason(reason)
+        });
         let mut next = original.clone();
         let evidence_matches = self.valid_references() && self.valid_versions();
         let details_match = reason_matches && self.valid_activation();

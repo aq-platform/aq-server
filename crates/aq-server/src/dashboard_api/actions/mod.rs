@@ -1,5 +1,6 @@
 //! Durable finite action boundary backed by existing domain owners.
 pub mod contract;
+mod dependency;
 pub(crate) mod existing;
 pub mod journal;
 pub(crate) mod json;

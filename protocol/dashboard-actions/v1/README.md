@@ -55,7 +55,7 @@ both return neutral 404. A missing row means **admission unknown**. Preserve the
 original ID and request bytes. Operation responses identify the digest, scope,
 created/updated timestamps, subject refs, receipt refs, affected entities and
 permitted recovery. Confirmed means only the effects named in that receipt.
-A `rejected` operation may carry a `reason` code when its domain owner names
+A non-confirmed operation may carry a `reason` code when its domain owner names
 one. `busy` means the owner's rows were contended (for example a machine
 action's 1 s lock timeout): nothing was changed, and a new submission under a
 new operation ID may succeed.
@@ -239,7 +239,12 @@ subject revision and the single `expected_versions` entry (`task` or
   returns a `conflict`.
 - `task.dependency.add` adds a `blocks` edge from `blocker_id`;
   `task.dependency.remove` removes `edge_id` at `edge_version`. With
-  `resume_held: true`, a task held at a limit an owner retry overrides (a
+  `resume_held: false` (the default), local and cross-project additions accept
+  stopped or finished holders, including `result_ready` and
+  `replacement_facts_ready`, preserving the claim and gating the next admission.
+  Every non-confirmed addition includes a reason code; see
+  [supervisor operations](../../../docs/operations/supervisors.md#investigating-a-delivery-hold).
+  With `resume_held: true`, a task held at a limit an owner retry overrides (a
   budget, or delivery's return limit) waits on the blocker instead: the edge
   is added first, then the hold's override is recorded under the operation's
   id, and the ordinary poll replaces the stopped attempt once the blocker
