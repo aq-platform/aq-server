@@ -9,6 +9,13 @@ The admission source retains the existing server shared-build-cache extension;
 `vendor/admission-contract.json` inventories it separately from the archive.
 Prior publications remain unchanged.
 
+| Release file | SHA-256 |
+| --- | --- |
+| `aq-harness-catalog-0.1.4.tar.gz` | `6c7c6641824f84708caa04ef32770af6ff3810740f4e1b50f234ef511c3380a8` |
+| `aq-harness-catalog-0.1.4.json` | `1287365cb6e93d1a36adf2eb24d15a01a3ff6df4b868503fff77908a17abdf28` |
+| `aq-admission-0.3.9.tar.gz` | `72ece77846bf7420309fd07d3be959fa12fdda2d943a4cbd9573abdd5c6ac615` |
+| `aq-admission-0.3.9.json` | `39de665da24273ba20fa545137b631c5cf297fd979f3e7d8a7435a506dd9439c` |
+
 `protocol/harness-catalog-rollout/v3/` contains compiled `ms1-definitions`
 exports from that same worker revision, without default features and with
 `provider_records` respectively. The catalog/export test checks recipe bodies,

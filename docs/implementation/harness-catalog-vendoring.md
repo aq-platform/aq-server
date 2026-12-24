@@ -182,5 +182,5 @@ server follows it:
 
 The [earlier Codex rollout pin record](codex-cli-0.177.3-rollout.md) preserves
 the release hashes and Definition exports for catalog 0.1.0. The current
-preparation families use the CLI pin from catalog 0.1.2. The historical
+preparation families use the CLI pin from catalog 0.1.4. The historical
 one-hour dialect retains its original version rules and receipt digests.
