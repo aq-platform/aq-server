@@ -40,13 +40,22 @@ async fn current(conn: &mut PgConnection, node: Uuid, slot: u32) -> Result<Hold>
 }
 
 pub(super) async fn target(conn: &mut PgConnection, node: Uuid, slot: u32) -> Result<Value> {
-    // A release archives the slot's state: never while an attempt there holds its task.
+    let Hold::Held(target) = current(conn, node, slot).await? else {
+        return Err(conflict("The worker does not report this slot as held"));
+    };
+    // A release archives the slot's state: never while an attempt there holds
+    // its task on the boot that reports the hold (or on an unknown boot). An
+    // attempt launched on an older boot cannot outlive the reboot; releasing
+    // its slot from the newer boot is how its stop is proven (reboot_stop).
     let holds_task: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM execution_attempt_slots s JOIN execution_attempts a USING(attempt_id)
-         WHERE s.node_id=$1 AND s.slot=$2 AND a.node_id=$1 AND a.holds_task)",
+         LEFT JOIN profiled_launches l ON l.attempt_id=a.attempt_id
+         WHERE s.node_id=$1 AND s.slot=$2 AND a.node_id=$1 AND a.holds_task
+           AND COALESCE(l.launch_binding#>>'{session,boot_id}'=$3, true))",
     )
     .bind(node)
     .bind(slot as i32)
+    .bind(target["boot_id"].as_str().unwrap_or_default())
     .fetch_one(&mut *conn)
     .await?;
     if holds_task {
@@ -54,10 +63,7 @@ pub(super) async fn target(conn: &mut PgConnection, node: Uuid, slot: u32) -> Re
             "An attempt on this slot still holds its task; settle it before releasing the slot",
         ));
     }
-    match current(conn, node, slot).await? {
-        Hold::Held(target) => Ok(target),
-        _ => Err(conflict("The worker does not report this slot as held")),
-    }
+    Ok(target)
 }
 
 pub(super) async fn dispatchable(

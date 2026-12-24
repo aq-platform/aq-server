@@ -275,7 +275,7 @@ to dispatch. It cannot detect a change on the worker after its last report.
 A node runs one owner check at a time. While a check is `queued` or
 `running`, every new check for the node is refused with "A worker check is
 already queued or running" (`manual_session_refused` through the command
-bridge). This includes `worker.slot.release`. Before migration 0357 nothing
+bridge). This includes `worker.slot.release`. Before migration 0358 nothing
 but a receipt closed a check, so any of these blocked the node forever:
 
 - a kind that no receiver on the node advertises (for example the default

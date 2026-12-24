@@ -1,6 +1,6 @@
 //! Owner worker checks are listed, bounded and cancellable, so a check no
 //! receiver takes or answers no longer blocks `worker.slot.release`.
-use super::held_slot::report_hold;
+use super::held_slot::{report_hold, report_hold_on};
 use super::{StatusCode, Uuid, Value, build_worker_router, call, common, json, receiver_poll};
 use crate::common::supervisor::{supervised, supervisor_token};
 use aq_manual_sessions::worker_checks::{NO_PROGRESS_MS, PROGRESS_WINDOW_MS};
@@ -385,9 +385,23 @@ async fn cancel_refuses_a_progressing_check_and_release_refuses_a_slot_holding_a
             2
         }
     };
-    report_hold(&pool, node, slot as u32).await;
+    // The attempt's own boot reports the hold, so the attempt may still run.
+    let launched: String = sqlx::query_scalar(
+        "SELECT launch_binding#>>'{session,boot_id}' FROM profiled_launches WHERE attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    report_hold_on(&pool, node, launched.parse().unwrap(), slot as u32).await;
     let order = json!({"operation_id":Uuid::new_v4(),"kind":"slot_release_v1","slot":slot});
     let (status, refusal) = call(&admin, &path, Some(order), None, true).await;
     assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
     assert!(refusal.to_string().contains("holds its task"), "{refusal}");
+    // A newer boot reports the hold: the attempt cannot have outlived the
+    // reboot, so the release is admitted (it is how the stop is proven).
+    report_hold(&pool, node, slot as u32).await;
+    let order = json!({"operation_id":Uuid::new_v4(),"kind":"slot_release_v1","slot":slot});
+    let (status, body) = call(&admin, &path, Some(order), None, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }
