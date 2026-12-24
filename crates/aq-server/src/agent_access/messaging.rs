@@ -1,6 +1,7 @@
 //! Durable scoped mail. No terminal, node delivery or human-notification effects.
 use super::*;
 use axum::routing::post;
+pub(crate) mod delivery;
 pub mod global;
 pub(crate) mod session_action;
 
@@ -300,6 +301,11 @@ async fn send(
         at,
     )
     .await?;
+    // Session mail has one recipient attempt: record its delivery intent now, so
+    // an unclaimed message is a pending delivery rather than no record at all.
+    if let Recipient::Session { attempt_id, .. } = request.recipient {
+        delivery::record_intent(tx, request.message_id, attempt_id, at).await?;
+    }
     let response = json!({"api_version":1,"operation_id":request.operation_id,"message_id":request.message_id,"recipient":request.recipient,"thread_id":request.thread_id,"cursor":cursor.to_string(),"disposition":"queued","node_delivery":"not_attempted","harness_delivery":"not_attempted","notification_delivery":"not_attempted"});
     receipt(tx, &actor, request.operation_id, &payload, &response).await?;
     Ok(response)
@@ -471,6 +477,37 @@ async fn injectable(
         .bind(limit)
         .fetch_all(&mut **tx)
         .await?)
+}
+/// The sender of a node mail delivery in the published `MessageNodeDelivery`
+/// shape. A supervisor session lease has no central generation: its principal
+/// carries the sentinel generation 0 (which `manual_agents` fences on) and the
+/// stored sender keeps it, because the stored sender is part of the message's
+/// payload digest and the sender's operation-replay key. aq-agent-api requires
+/// `generation >= 1` and a `conversation_id` for a supervisor sender, so a
+/// stored generation below 1 is emitted as 1 and a sender stored before
+/// `conversation_id` was recorded is given its actor's conversation.
+async fn node_sender(tx: &mut Transaction<'_, Postgres>, mut sender: Value) -> Result<Value> {
+    if sender["kind"] != "central_supervisor" {
+        return Ok(sender);
+    }
+    if sender["generation"].as_u64().is_none_or(|g| g < 1) {
+        sender["generation"] = json!(1);
+    }
+    if sender.get("conversation_id").is_none()
+        && let Some(actor) = sender["actor_id"]
+            .as_str()
+            .and_then(|s| s.parse::<Uuid>().ok())
+    {
+        let conversation: Option<Uuid> =
+            sqlx::query_scalar("SELECT conversation_id FROM supervisor_controls WHERE actor_id=$1")
+                .bind(actor)
+                .fetch_optional(&mut **tx)
+                .await?;
+        if let Some(conversation) = conversation {
+            sender["conversation_id"] = json!(conversation);
+        }
+    }
+    Ok(sender)
 }
 /// Message IDs `node_poll` would hand this attempt's harness now.
 pub(crate) async fn injectable_ids(
@@ -734,6 +771,40 @@ fn recipients(b: &Value) -> Result<[Recipient; 2]> {
         },
     ])
 }
+/// Whether the attempt may be handed mail: `message.read` in its frozen profile
+/// or in its sealed launch grants under the project's current ceiling, the same
+/// rule its own inbox read applies. Native launches carry the grant, not the
+/// profile capability.
+async fn may_read_mail(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    attempt: Uuid,
+    binding: &Value,
+    profile: &Value,
+) -> Result<bool> {
+    if profile["capabilities"]
+        .as_array()
+        .is_some_and(|c| c.contains(&json!("message.read")))
+    {
+        return Ok(true);
+    }
+    if !super::grant_check::grant_tables(state) {
+        return Ok(false);
+    }
+    let sealed: Option<Value> =
+        sqlx::query_scalar("SELECT grants FROM agent_launch_grants WHERE attempt_id=$1")
+            .bind(attempt)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let grants = super::grant_check::narrow(
+        state,
+        tx,
+        id(binding, "project_id")?,
+        super::grant_check::sealed(sealed)?,
+    )
+    .await?;
+    Ok(grants.get(aq_agent_grants::op::MESSAGE_READ).is_some())
+}
 async fn node_poll(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -758,10 +829,7 @@ async fn node_poll(
             .bind(r.attempt.attempt_id)
             .fetch_one(&mut *tx)
             .await?;
-    if !profile["capabilities"]
-        .as_array()
-        .is_some_and(|c| c.contains(&json!("message.read")))
-    {
+    if !may_read_mail(&state, &mut tx, r.attempt.attempt_id, &b, &profile).await? {
         return Err(Error("unsupported_capability"));
     }
     let recipients = recipients(&b)?;
@@ -782,7 +850,7 @@ async fn node_poll(
             .get::<Option<Uuid>, _>("delivery_id")
             .unwrap_or_else(Uuid::new_v4);
         sqlx::query("INSERT INTO mailbox_deliveries(delivery_id,message_id,attempt_id,disposition,updated_at_ms) VALUES($1,$2,$3,'pending',$4) ON CONFLICT(message_id,attempt_id) DO NOTHING").bind(delivery).bind(message).bind(r.attempt.attempt_id).bind(now(&state) as i64).execute(&mut *tx).await?;
-        deliveries.push(json!({"delivery_id":delivery,"message_id":message,"recipient":row.get::<Value,_>("recipient"),"thread_id":row.get::<Uuid,_>("thread_id"),"cursor":row.get::<i64,_>("cursor").to_string(),"body":row.get::<String,_>("body"),"payload_digest":row.get::<String,_>("payload_digest"),"sender":row.get::<Value,_>("sender"),"disposition":row.get::<Option<String>,_>("disposition").unwrap_or_else(||"pending".into())}));
+        deliveries.push(json!({"delivery_id":delivery,"message_id":message,"recipient":row.get::<Value,_>("recipient"),"thread_id":row.get::<Uuid,_>("thread_id"),"cursor":row.get::<i64,_>("cursor").to_string(),"body":row.get::<String,_>("body"),"payload_digest":row.get::<String,_>("payload_digest"),"sender":node_sender(&mut tx,row.get("sender")).await?,"disposition":row.get::<Option<String>,_>("disposition").unwrap_or_else(||"pending".into())}));
     }
     node_authority(&state, &auth, &mut tx, &r.identity, &r.attempt).await?;
     tx.commit().await?;

@@ -909,6 +909,9 @@ pub struct SessionOperations {
     pub semantic_progress: Option<ProgressObservation>,
     pub wait: Option<WaitObservation>,
     pub nudges: Vec<NudgeObservation>,
+    /// Newest session-mailbox messages (at most 50) and how far each got.
+    #[serde(default)]
+    pub messages: Vec<action_contract::MessageDelivery>,
     pub lineage_usage: Option<LineageUsage>,
     pub instructions: Option<InstructionProvenance>,
     /// Absent when the attempt has no summary.

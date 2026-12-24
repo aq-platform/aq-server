@@ -3967,6 +3967,71 @@
       ],
       "type": "object"
     },
+    "DeliveryReason": {
+      "description": "Why a message is held, expired or failed.",
+      "oneOf": [
+        {
+          "const": "not_claimed",
+          "description": "No worker claimed the message before `claim_deadline`.",
+          "type": "string"
+        },
+        {
+          "const": "attempt_ended",
+          "description": "The recipient attempt ended or its launch binding was revoked first.",
+          "type": "string"
+        },
+        {
+          "const": "delivery_unknown",
+          "description": "The worker reported that the harness may or may not have received it.",
+          "type": "string"
+        },
+        {
+          "const": "inbox_only",
+          "description": "A nudge stored inbox-only: input was unknown or a human held the pane.",
+          "type": "string"
+        }
+      ]
+    },
+    "DeliveryState": {
+      "description": "Where one session-addressed mailbox message is on its way to the agent.",
+      "oneOf": [
+        {
+          "const": "queued",
+          "description": "Accepted and waiting for the session's worker to claim it.",
+          "type": "string"
+        },
+        {
+          "const": "claimed",
+          "description": "The worker received it and has not yet handed it to the harness.",
+          "type": "string"
+        },
+        {
+          "const": "handed_to_harness",
+          "description": "The worker handed it to the harness; the agent has not acknowledged it.",
+          "type": "string"
+        },
+        {
+          "const": "delivered",
+          "description": "The agent recorded a `received` or `read` receipt.",
+          "type": "string"
+        },
+        {
+          "const": "held",
+          "description": "Kept in the inbox and never injected (see `reason`).",
+          "type": "string"
+        },
+        {
+          "const": "expired",
+          "description": "Not claimed within the claim bound. A later claim still moves it on.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "It will not reach the session automatically (see `reason`).",
+          "type": "string"
+        }
+      ]
+    },
     "Dependency": {
       "additionalProperties": false,
       "properties": {
@@ -4166,6 +4231,61 @@
       ],
       "description": "One scalar run input."
     },
+    "MessageDelivery": {
+      "additionalProperties": false,
+      "properties": {
+        "accepted_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "claim_deadline": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "When a message still unclaimed is reported `expired`."
+        },
+        "message_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DeliveryReason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "receipt": {
+          "description": "The agent's receipt (`received` or `read`), when one exists.",
+          "pattern": "^(received|read)$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/DeliveryState"
+        },
+        "updated_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When the current state was recorded (handoff, receipt or failure)."
+        }
+      },
+      "required": [
+        "message_id",
+        "state",
+        "accepted_at",
+        "claim_deadline"
+      ],
+      "type": "object"
+    },
     "MilestoneCaptureInput": {
       "additionalProperties": false,
       "properties": {
@@ -4249,6 +4369,17 @@
           "maxProperties": 32,
           "type": "object"
         },
+        "delivery": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MessageDelivery"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Delivery of the message a confirmed `session.message.send` or `session.nudge`\nqueued, observed when the operation is returned. `confirmed` means only that\nthe message is queued in the session mailbox; this says whether it reached\nthe session. Absent for other kinds. Never part of the retained receipt."
+        },
         "disposition": {
           "$ref": "#/$defs/Disposition"
         },
@@ -4257,7 +4388,7 @@
           "type": "string"
         },
         "reason": {
-          "description": "Why a `rejected` operation was refused, when its domain owner names a reason (absent\notherwise). `busy`: the owner's rows were contended, nothing was changed, and a new\nsubmission may succeed.",
+          "description": "Why a non-confirmed operation did not confirm, when its domain owner names a reason (absent\notherwise). `busy`: the owner's rows were contended, nothing was changed, and a new\nsubmission may succeed.",
           "maxLength": 64,
           "minLength": 1,
           "pattern": "^[a-z][a-z0-9_]*$",
