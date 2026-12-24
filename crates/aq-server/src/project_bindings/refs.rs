@@ -207,11 +207,6 @@ async fn change(
     }
     let repository = current.binding.repository_id;
     let generation = current.binding.repository_binding_generation;
-    let onboarded: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM repository_onboardings WHERE project_id=$1 AND repository_id=$2 AND step='bound')")
-        .bind(id).bind(repository).fetch_one(&mut *tx).await.map_err(db)?;
-    if !onboarded {
-        return Err(conflict("project has no Home repository onboarding"));
-    }
     let mut intent = if let Some(saved) = saved {
         saved
     } else {

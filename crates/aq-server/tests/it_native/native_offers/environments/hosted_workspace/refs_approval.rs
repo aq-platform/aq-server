@@ -113,12 +113,6 @@ async fn approving_a_labelled_branch_releases_its_hold_and_pins_the_head() {
     let mut c = standard_worker().await;
     let binding = binding_peer(&mut c).await;
     let project = c.env.lineage.project_id;
-    let repository = c.env.frozen.project.binding.repository_id;
-    let now = (c.env.env.state.clock)().timestamp_millis();
-    sqlx::query("INSERT INTO repository_onboardings(operation_id,actor_id,request_digest,project_id,repository_id,step,state,created_at_ms,updated_at_ms) VALUES($1,$2,repeat('b',64),$3,$4,'bound',$5,$6,$6)")
-        .bind(Uuid::new_v4()).bind(c.env.actor).bind(project).bind(repository)
-        .bind(json!({"binding_generation":1,"default_branch":"main"})).bind(now)
-        .execute(&c.env.env.pool).await.unwrap();
     c.labels
         .lock()
         .unwrap()
@@ -141,6 +135,7 @@ async fn approving_a_labelled_branch_releases_its_hold_and_pins_the_head() {
         }
     }
     let held = held.expect("unapproved branch readiness reason");
+    assert_eq!(held["tool"], "git_history");
     assert!(held.to_string().contains("allowed_refs"), "{held}");
     let app = aq_server::build_admin_router(c.env.env.state.clone());
     let (_, record) = selection::call(

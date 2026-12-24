@@ -138,3 +138,26 @@ async fn a_failed_remote_read_resumes_the_original_binding_update() {
     assert_eq!(p.o.fake.lock().unwrap().binding_updates.len(), 1);
     assert_eq!(done.1["revision"], 2);
 }
+
+#[tokio::test]
+async fn a_host_registered_home_needs_no_onboarding_record_to_approve_sources() {
+    let p = Project::registered().await;
+    sqlx::query("DELETE FROM repository_onboardings WHERE project_id=$1")
+        .bind(p.id)
+        .execute(&p.o.env.pool)
+        .await
+        .unwrap();
+    let changed = approve(&p, &body(1, "release/v1.4.0")).await;
+    assert_eq!(changed.0, StatusCode::OK, "{}", changed.1);
+    assert_eq!(changed.1["revision"], 2);
+    let binding = shown(&p).await;
+    assert_eq!(
+        binding["allowed_refs"],
+        json!(["refs/heads/trunk", "refs/heads/release/v1.4.0"])
+    );
+    assert_eq!(binding["allowed_targets"], json!(["refs/heads/trunk"]));
+    assert_eq!(
+        p.record().await["binding"]["repository_binding_generation"],
+        binding["binding_generation"]
+    );
+}

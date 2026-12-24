@@ -119,8 +119,11 @@ fn writable(permissions: &[Permission], repository: Uuid) -> bool {
     })
 }
 
-fn tool(tool: String) -> OfferRefusal {
-    OfferRefusal::RouteToolUnavailable { tool }
+fn tool(message: String) -> OfferRefusal {
+    OfferRefusal::RouteToolUnavailable {
+        tool: "git_history".into(),
+        message: Some(message),
+    }
 }
 
 pub(crate) async fn offer(
