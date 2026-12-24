@@ -190,6 +190,7 @@ pub(super) async fn publish(
         // export of the configured source for a changed repository or stale base.
         // A fresh research export is authorized by its batch base evidence.
         let predecessor = replacement.predecessor_attempt_id;
+        let checkpoint = crate::source_retention::lost_checkpoint(&mut tx, predecessor).await?;
         let reselected = matches!(
             built.source.admission.selection,
             aq_admission::SourceSelection::NamedRef { .. }
@@ -204,7 +205,13 @@ pub(super) async fn publish(
         let reselected = reselected
             || aq_research::base::Origin::from_observation(&built.source.bytes)
                 .is_some_and(|origin| origin.task == built.spec.task.task_id);
-        if !shared
+        if let Some(checkpoint) = checkpoint {
+            if checkpoint.task_id != built.spec.task.task_id
+                || !checkpoint.matches_export(export.request())
+            {
+                return Err(refused("replacement managed checkpoint pin mismatch"));
+            }
+        } else if !shared
             && !reselected
             && !super::super::handoff::export_is_handoff(&mut tx, predecessor, export.request())
                 .await?

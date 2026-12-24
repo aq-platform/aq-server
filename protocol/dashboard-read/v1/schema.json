@@ -3617,6 +3617,17 @@
         "option_id": {
           "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
           "type": "string"
+        },
+        "workspace_approval": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QuestionWorkspaceApproval"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Exact reapproval scope attached before presentation; choosing another\noption or answering in free text does not authorize this scope."
         }
       },
       "required": [
@@ -3650,6 +3661,45 @@
         "answered"
       ],
       "type": "string"
+    },
+    "QuestionWorkspaceApproval": {
+      "additionalProperties": false,
+      "description": "Workspace authorization offered by one supervisor question choice.",
+      "properties": {
+        "access": {
+          "type": "string"
+        },
+        "home_project_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "target_project_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "target_project_revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "task_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "workspace_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "home_project_id",
+        "task_id",
+        "workspace_id",
+        "target_project_id",
+        "target_project_revision",
+        "access"
+      ],
+      "type": "object"
     },
     "QuotaState": {
       "enum": [
