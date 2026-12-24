@@ -189,6 +189,12 @@ impl Fixture {
                     json!({"node":node,"nodes":[],"edges":[],"pinned_revisions":[],"truncated":false,"omitted_relationships":{}})
                 } else if uri.path().ends_with("/nodes") {
                     json!({"items":[], "next_cursor":null})
+                } else if uri.path().ends_with("/cross-project-dependencies") {
+                    // No cross-project edges: echo the queried task, as Graph does.
+                    let queried = uri.query().and_then(|q| {
+                        q.split('&').find_map(|kv| kv.strip_prefix("task_id="))
+                    });
+                    json!({"task_id":queried,"version":"1","can_add":true,"items":[],"next_cursor":null})
                 } else {
                     root.clone()
                 };
