@@ -67,8 +67,16 @@ queue/lock contention, metadata/bundle work, or server scheduling pressure.
 The reported 386 bundles / 81.3 GB and concurrent slow SQL/Graph failures are
 context, not proof of one of those causes. Service-side timing evidence was
 requested from the supervisor in message
-`35466bc6-60bb-4251-a3ff-225527920396`; do not treat the synthetic queue delay as
-proof of the live service bottleneck.
+`35466bc6-60bb-4251-a3ff-225527920396`. The global supervisor replied that none
+is obtainable: platform diagnostics keep about three minutes of server log, the
+server restarted at 06:35Z (boot `8e1eabab`), and the diagnostics surface has no
+per-handle aq-git timings. Its later snapshot (387 bundles / 80.9 GB, no failed
+or pending deletions, a 277 s `COPY` on `admission_artifacts`, upload refusals
+under load, an `Overloaded` supervisor digest) suggests server-side load
+contention, but is not proof for handle `66835849`. The recorded cause is
+therefore the hard-coded five-second inspection deadline under load; the exact
+share of Git queueing versus server scheduling remains unmeasured. Do not treat
+the synthetic queue delay as proof of the live service bottleneck.
 
 Protected CI and deployed pickup of Marketplace task `1e2a777c` from retained
 result `1b009ff8` remain delivery/global-supervisor verification.
