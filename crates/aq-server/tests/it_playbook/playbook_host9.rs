@@ -3691,6 +3691,11 @@ mod delivery {
             async fn branch_has_draft(&self, _: &GitHubRepository, _: &str) -> GitHubResult<bool> {
                 Ok(*self.owner_draft.lock().unwrap())
             }
+            async fn ready_for_review(&self, _: &GitHubRepository, pr: u64) -> GitHubResult<()> {
+                *self.owner_draft.lock().unwrap() = false;
+                self.log.lock().unwrap().push(format!("ready {pr}"));
+                Ok(())
+            }
 
             async fn open_or_find(
                 &self,
