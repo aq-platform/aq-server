@@ -25,4 +25,4 @@ CREATE TABLE delivery_queue_withdrawals (
  PRIMARY KEY (operation_id, enqueued_at_ms)
 );
 CREATE INDEX delivery_queue_withdrawals_task ON delivery_queue_withdrawals(task_id, withdrawn_at_ms);
-UPDATE meta SET value='357' WHERE key='state_format_version';
+UPDATE meta SET value='358' WHERE key='state_format_version';
