@@ -55,6 +55,9 @@ A conditional or mixed reply asks for an explicit choice.
 
 ## Escalated decisions
 
+For a read-only workspace re-pin, attach structured scope before asking the
+owner; see [Task-scoped workspace binding reapproval](workspace-binding-owner-approval.md).
+
 When `supervisor.owner_escalate` names the ID of an open owner question or
 startup exception, AQ checks it against the decision itself: the escalation's
 project and task (if given) must be the decision's, and its `revision` must be

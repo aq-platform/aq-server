@@ -4,6 +4,15 @@ use aq_routing::{Locality, Qualification, Risk};
 
 fn mixed() -> (Fx, SelectionInputs) {
     let (mut fx, mut input) = ollama_fixture();
+    // Ordinary OpenCode work uses the exact qualified Qwen4 Magnitude model.
+    fx.intelligence.candidates[0].model = MAGNITUDE_QWEN4.into();
+    input.node.harnesses[0].ollama_models = vec![MAGNITUDE_QWEN4.into()];
+    input.node.harnesses[0]
+        .template_harness_qualifications
+        .insert(
+            OPENCODE_MAGNITUDE.into(),
+            opencode_magnitude_qualification(),
+        );
     // A single authenticated worker can run a remote model or a local one.
     // The remote model is first in the profile and would win an exact tie.
     let (remote, _) = fixture();
@@ -47,18 +56,20 @@ fn chosen(fx: &Fx, input: &SelectionInputs) -> String {
 }
 
 #[test]
-fn low_risk_preference_is_bounded_by_policy_and_existing_owner_choices() {
+fn approved_local_preference_is_bounded_by_policy_and_existing_owner_choices() {
     let (fx, mut input) = mixed();
-    assert_eq!(chosen(&fx, &input), "qwen3.8:27b-96k");
-    let selected = select(&fx, &input).unwrap().resolved.unwrap();
-    assert!(
-        selected.traces[0]
-            .reason_codes
-            .contains(&"route_prefers_local_inference".into())
-    );
-    policy(&mut input).qualification.as_mut().unwrap().risk = Risk::Medium;
-    assert_eq!(chosen(&fx, &input), "model-a");
-    policy(&mut input).qualification.as_mut().unwrap().risk = Risk::Low;
+    for risk in [Risk::Low, Risk::Medium] {
+        policy(&mut input).qualification.as_mut().unwrap().risk = risk;
+        let selected = select(&fx, &input).unwrap().resolved.unwrap();
+        assert!(selected.choice.is_local_ollama());
+        assert_eq!(selected.choice.model, MAGNITUDE_QWEN4);
+        assert!(selected.choice.manifest_credentials().is_empty());
+        assert!(
+            selected.traces[0]
+                .reason_codes
+                .contains(&"route_prefers_local_inference".into())
+        );
+    }
     policy(&mut input).qualification.as_mut().unwrap().locality = Locality::Balanced;
     assert_eq!(chosen(&fx, &input), "model-a");
     policy(&mut input).qualification.as_mut().unwrap().locality = Locality::PreferLocal;
@@ -67,14 +78,39 @@ fn low_risk_preference_is_bounded_by_policy_and_existing_owner_choices() {
     input.route.as_mut().unwrap().preferred_harnesses.clear();
     policy(&mut input).required_providers = vec!["fixture-a".into()];
     assert_eq!(chosen(&fx, &input), "model-a");
+    policy(&mut input).required_providers.clear();
+    // An active owner account preference retains its precedence over locality.
+    input.balancing = Some(BalancingSnapshot {
+        policy: BalancingPolicy::default(),
+        providers: vec![ProviderMeasurement {
+            provider: "fixture-a".into(),
+            account_reference: input.credentials[0].account_reference.clone(),
+            prepaid_credits: Some(PrepaidCreditMeasurement {
+                has_credits: true,
+                unlimited: false,
+                balance: Some(1.0),
+                observed_at_ms: input.now_ms,
+            }),
+            credit_preference_ends_at_ms: Some(input.now_ms + 1000),
+            ..Default::default()
+        }],
+    });
+    assert_eq!(chosen(&fx, &input), "model-a");
     input.route = None;
     assert_eq!(chosen(&fx, &input), "model-a");
 }
 
 #[test]
 fn soft_preference_falls_back_but_local_only_waits_and_rechecks_the_exact_worker() {
-    let (fx, input) = mixed();
-    for unavailable in ["busy", "model", "delivery", "cooldown", "node"] {
+    let (fx, mut input) = mixed();
+    policy(&mut input).qualification.as_mut().unwrap().risk = Risk::Medium;
+    for (unavailable, reason) in [
+        ("busy", "swarm_concurrency_limit_reached"),
+        ("model", "node_does_not_advertise_magnitude_model"),
+        ("delivery", "credential_profile_unregistered"),
+        ("cooldown", "provider_cooldown_or_unavailable"),
+        ("node", "node_does_not_advertise_opencode_on_ollama"),
+    ] {
         let mut changed = input.clone();
         match unavailable {
             "busy" => {
@@ -99,7 +135,19 @@ fn soft_preference_falls_back_but_local_only_waits_and_rechecks_the_exact_worker
                 changed.node.harnesses.remove(0);
             }
         }
-        assert_eq!(chosen(&fx, &changed), "model-a", "{unavailable}");
+        let out = select(&fx, &changed).unwrap();
+        assert_eq!(
+            out.resolved.unwrap().choice.model,
+            "model-a",
+            "{unavailable}"
+        );
+        assert!(
+            out.traces
+                .iter()
+                .any(|t| { t.provider == "ollama" && t.reason_codes == [reason] }),
+            "{unavailable}: {:?}",
+            out.traces
+        );
         policy(&mut changed)
             .qualification
             .as_mut()
@@ -112,7 +160,7 @@ fn soft_preference_falls_back_but_local_only_waits_and_rechecks_the_exact_worker
                 .iter()
                 .any(|t| t.reason_codes == ["route_requires_local_inference"])
         );
-        assert_eq!(chosen(&fx, &input), "qwen3.8:27b-96k");
+        assert_eq!(chosen(&fx, &input), MAGNITUDE_QWEN4);
     }
 }
 
@@ -146,18 +194,46 @@ fn missing_scope_and_unapproved_risk_cannot_be_overridden_by_local_availability(
             .iter()
             .any(|t| t.reason_codes == ["route_risk_not_approved"])
     );
+    // A capability supported only by the remote candidate preserves that route.
+    fx.intelligence.candidates[1].routing = Some(RoutingApproval {
+        max_risk: "medium".into(),
+        capabilities: vec![],
+    });
+    let requirements = policy(&mut input).qualification.as_mut().unwrap();
+    requirements.risk = Risk::Medium;
+    requirements.capabilities = vec!["git_history".into()];
+    assert_eq!(chosen(&fx, &input), "model-a");
     // Approval in another profile cannot satisfy this level.
     input.project.intelligence_profile = "simple-high".into();
     assert!(select(&fx, &input).is_err());
 }
 
 #[test]
-fn magnitude_is_local_only_when_the_worker_qualifies_the_exact_engine_and_model() {
+fn higher_risk_work_keeps_its_approved_remote_route() {
     let (mut fx, mut input) = mixed();
-    fx.intelligence.candidates[1].model = MAGNITUDE_QWEN4.into();
+    fx.intelligence.candidates[0]
+        .routing
+        .as_mut()
+        .unwrap()
+        .max_risk = "very_high".into();
+    for risk in [Risk::High, Risk::VeryHigh] {
+        policy(&mut input).qualification.as_mut().unwrap().risk = risk;
+        let out = select(&fx, &input).unwrap();
+        assert_eq!(out.resolved.unwrap().choice.model, "model-a");
+        assert!(
+            out.traces.iter().any(|t| {
+                t.harness == "opencode" && t.reason_codes == ["route_risk_not_approved"]
+            })
+        );
+    }
+}
+
+#[test]
+fn magnitude_is_local_only_when_the_worker_qualifies_the_exact_engine_and_model() {
+    let (fx, mut input) = mixed();
     input.node.harnesses[0]
-        .ollama_models
-        .push(MAGNITUDE_QWEN4.into());
+        .template_harness_qualifications
+        .remove(OPENCODE_MAGNITUDE);
     assert_eq!(chosen(&fx, &input), "model-a");
     input.node.harnesses[0]
         .template_harness_qualifications
@@ -208,7 +284,7 @@ fn qualified_routes_retain_swarm_scoring_and_cannot_widen_its_requirements() {
     );
     // Legacy routes retain their original explicit balancing behavior.
     policy(&mut input).qualification = None;
-    assert_eq!(chosen(&fx, &input), "qwen3.8:27b-96k");
+    assert_eq!(chosen(&fx, &input), MAGNITUDE_QWEN4);
 }
 
 #[test]

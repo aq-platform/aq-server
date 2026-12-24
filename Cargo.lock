@@ -578,6 +578,7 @@ dependencies = [
 name = "aq-manual-sessions"
 version = "0.1.0"
 dependencies = [
+ "aq-dashboard-contract",
  "aq-human-http",
  "aq-machine-control",
  "aq-profiles",

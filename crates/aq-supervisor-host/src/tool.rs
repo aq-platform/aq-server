@@ -244,7 +244,12 @@ fn prepare(
     // Owner attachment contents are larger than command responses.
     let mut bound = 2097152;
     let request = if name == "commands" {
-        client.get(url.join("api/v1/commands")?)
+        let discover = client.get(url.join("api/v1/commands")?);
+        // A named command comes with the server's published params schema.
+        match argument {
+            Some(command) => discover.query(&[("name", command)]),
+            None => discover,
+        }
     } else if name == "attachment-text" {
         let id: uuid::Uuid = argument
             .context("usage: aq-supervisor-host tool attachment-text ID")?
@@ -315,19 +320,35 @@ fn describe(command: &Value) -> Result<Value> {
     let protocol: Value =
         serde_json::from_str(include_str!("../../../protocol/commands/v1/schema.json"))?;
     let mut request = protocol["$defs"]["CommandRequest"].clone();
-    let spec = aq_server::commands::registry()
-        .get(name)
-        .context("installed command schema")?;
-    let route = spec
-        .route(aq_command_registry::Principal::Supervisor)
-        .context("installed supervisor command route")?;
-    let instructions = if route.body == aq_command_registry::Body::Action {
+    // The server that listed the command publishes its route and params
+    // schema (`commands NAME` asks for them). The registry compiled into this
+    // binary is only the fallback: a host older than the server does not know
+    // a command the server added, and must still describe it (task dde1c08d).
+    let published = command
+        .get("published")
+        .filter(|p| p["params_schema"].is_object());
+    let spec = aq_server::commands::registry().get(name);
+    let action = match published {
+        Some(published) => published["body"] == "action_request",
+        None => {
+            spec.context("installed command schema")?
+                .route(aq_command_registry::Principal::Supervisor)
+                .context("installed supervisor command route")?
+                .body
+                == aq_command_registry::Body::Action
+        }
+    };
+    let instructions = if action {
         describe_action(&mut request, name)?
     } else {
-        let catalog = aq_server::commands::document();
-        let entry = find_command(&catalog, name).context("installed command schema")?;
-        request["properties"]["params"] =
-            entry["principals"]["supervisor"]["params_schema"].clone();
+        request["properties"]["params"] = match published {
+            Some(published) => published["params_schema"].clone(),
+            None => {
+                let catalog = aq_server::commands::document();
+                let entry = find_command(&catalog, name).context("installed command schema")?;
+                entry["principals"]["supervisor"]["params_schema"].clone()
+            }
+        };
         let mut text = String::from(
             "Submit one CommandRequest JSON object on stdin. Use the params schema for this command.",
         );
@@ -338,10 +359,14 @@ fn describe(command: &Value) -> Result<Value> {
     };
     let mut help =
         serde_json::json!({"command":command,"request_schema":request,"instructions":instructions});
+    // The published route is folded into request_schema; do not repeat it.
+    if let Some(shown) = help["command"].as_object_mut() {
+        shown.remove("published");
+    }
     if name.starts_with("settings.") {
         describe_settings(&mut help, name);
     }
-    if let Some(replacement) = spec.replaced_by {
+    if let Some(replacement) = spec.and_then(|spec| spec.replaced_by) {
         let mut params = serde_json::json!({});
         let field = if replacement.command == "settings.list" {
             "prefix"
@@ -865,6 +890,115 @@ mod tests {
         );
     }
 
+<<<<<<< HEAD
+=======
+    /// Discovery may list only commands this host can describe: every
+    /// command a supervisor is offered has an installed schema and a request
+    /// schema naming its params (task dde1c08d, `result.pull_request.open`).
+    #[test]
+    fn every_command_supervisor_discovery_lists_is_describable() {
+        use aq_command_registry::Principal;
+        let discovery =
+            aq_server::commands::registry().discovery(Some(Principal::Supervisor), None, false);
+        let listed = discovery["commands"].as_array().unwrap();
+        assert!(!listed.is_empty());
+        let mut failed = Vec::new();
+        for command in listed {
+            let name = command["name"].as_str().unwrap();
+            match describe(command) {
+                Ok(help) if help["request_schema"]["properties"]["params"].is_object() => {}
+                Ok(help) => failed.push(format!("{name}: no params schema: {help}")),
+                Err(e) => failed.push(format!("{name}: {e:#}")),
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+        let open = listed
+            .iter()
+            .find(|c| c["name"] == "result.pull_request.open")
+            .expect("result.pull_request.open is listed for supervisors");
+        let help = describe(open).unwrap();
+        assert_open_params(&help);
+    }
+
+    fn assert_open_params(help: &Value) {
+        let params = &help["request_schema"]["properties"]["params"];
+        for field in [
+            "project_id",
+            "report_id",
+            "revision",
+            "repository_id",
+            "operation_id",
+        ] {
+            assert!(params["properties"].get(field).is_some(), "{params}");
+            assert!(
+                params["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&serde_json::json!(field)),
+                "{params}"
+            );
+        }
+        assert_eq!(params["additionalProperties"], false, "{params}");
+    }
+
+    /// Live 2026-12-22: discovery (the server) listed `result.pull_request.open`
+    /// but `aq_describe` failed with "installed command schema": describe read
+    /// the schema only from the registry compiled into this host binary, which
+    /// lacked it. Describe now uses the route and params schema the server
+    /// publishes with a named listing, so a host never lists what it cannot
+    /// describe.
+    #[test]
+    fn a_command_the_server_publishes_is_described_without_this_hosts_registry() {
+        use aq_command_registry::Principal;
+        let spec = aq_server::commands::registry()
+            .get("result.pull_request.open")
+            .unwrap();
+        let published = aq_command_registry::route_entry(
+            spec,
+            Principal::Supervisor,
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap();
+        // A command a newer server added after this host was built.
+        let name = "result.pull_request.reopen";
+        assert!(aq_server::commands::registry().get(name).is_none());
+        let command = serde_json::json!({"name":name,"kind":"mutation","published":published});
+        let help = describe(&command).unwrap();
+        assert_open_params(&help);
+        assert!(help["command"].get("published").is_none(), "{help}");
+        assert_eq!(help["command"]["name"], name);
+        // Without a published schema an unknown command still cannot be described.
+        assert!(describe(&serde_json::json!({"name":name})).is_err());
+    }
+
+    /// `commands NAME` asks the server for that command's published schema.
+    #[test]
+    fn describing_a_command_asks_discovery_for_it_by_name() {
+        let client = reqwest::Client::new();
+        let url = origin("http://127.0.0.1:9/").unwrap();
+        let call = prepare(
+            &client,
+            &url,
+            "commands",
+            Some("result.pull_request.open"),
+            &[],
+        )
+        .unwrap()
+        .request
+        .build()
+        .unwrap();
+        assert_eq!(call.url().path(), "/api/v1/commands");
+        assert_eq!(call.url().query(), Some("name=result.pull_request.open"));
+        let all = prepare(&client, &url, "commands", None, &[])
+            .unwrap()
+            .request
+            .build()
+            .unwrap();
+        assert_eq!(all.url().query(), None);
+    }
+
+    #[cfg(feature = "supervisor_full_access")]
+>>>>>>> refs/remotes/central/main
     #[test]
     fn removed_settings_name_has_no_description() {
         assert!(describe(&serde_json::json!({"name":"settings.node_limits.show"})).is_err());

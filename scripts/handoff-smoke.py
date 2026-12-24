@@ -162,9 +162,17 @@ def refused_grant(kind):
             # Runs after the stop below: the revoked node's agent outlives its service.
             ctx.defer("remove the revoked node's sandboxes", lambda: b.remove_sandboxes(first))
         ctx.defer("stop " + first["name"], lambda: b.stop(first))
-        # The fixture holds this attempt open; retire the task before its node stops.
+        # Keep the fixture task out of later cases.
         ctx.defer("retire the held task", lambda: b.retire_task(task))
         attempt = b.wait_running(task, first)
+        if kind == "wrong":
+            # Worker one is reused. An owner stop records the held attempt's
+            # result before the service exits, so it has no agent to re-adopt.
+            def hand_off_held_attempt():
+                b.checkpoint(attempt, repo.facts["edit"])
+                b.graceful_stop(first, attempt)
+
+            ctx.defer("hand off the held attempt", hand_off_held_attempt)
         # D1 fast-forward delivery issues no node Git grant, so the owner may read 404 "no git grant";
         # either way it is never refused for authority (401/403). The statuses are recorded as evidence.
         own = b.grant(attempt, first)
