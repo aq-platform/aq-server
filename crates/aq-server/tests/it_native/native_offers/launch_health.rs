@@ -2,6 +2,7 @@
 //! pair stop back-to-back offers to it; the task itself is never held for them.
 use super::*;
 use crate::common::native_offer::{Case, post};
+use aq_server::profiled_execution::no_grant;
 
 async fn decline(c: &Case, attempt: Uuid) {
     let body = serde_json::json!({"attempt_id": attempt, "stage": "preparation",
@@ -46,7 +47,7 @@ async fn legacy_admission_races_do_not_count_as_harness_failures() {
         let detail: String = sqlx::query_scalar(
             "SELECT detail FROM profiled_never_granted_closures WHERE attempt_id=$1 AND reason='worker_declined'",
         ).bind(attempt).fetch_one(&c.env.env.pool).await.unwrap();
-        assert_eq!(detail, format!("preparation: {error}"));
+        assert_eq!(detail, format!("admission_race: preparation: {error}"));
         assert_eq!(health(&c).await, before, "{reason}");
         // Replaying a decline must not change the classification or streak.
         let replay = post(
@@ -150,7 +151,10 @@ async fn preparation_conflicts_the_admission_fence_still_refuses_are_not_launch_
         let detail: String = sqlx::query_scalar(
             "SELECT detail FROM profiled_never_granted_closures WHERE attempt_id=$1 AND reason='worker_declined'",
         ).bind(attempt).fetch_one(&c.env.env.pool).await.unwrap();
-        assert_eq!(detail, "preparation: native endpoint returned 409 Conflict");
+        assert_eq!(
+            detail,
+            "admission_race: preparation: native endpoint returned 409 Conflict"
+        );
         let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM node_harness_launch_health")
             .fetch_one(&c.env.env.pool)
             .await
@@ -160,6 +164,80 @@ async fn preparation_conflicts_the_admission_fence_still_refuses_are_not_launch_
     let (status, body) = poll_offered(&c).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(poll_offers(&body).len(), 1, "the pair is not excluded");
+}
+
+/// Two-worker recovery, failed-handoff (task cf4810ab, run 51580828204): the node declined
+/// eight preparations in a row with the fence's 409. Each was kept out of the pair's launch
+/// health, but its never-granted closure still counted toward `max_never_granted_offers` (8),
+/// so the task was held as `never_granted_retry_bound_exhausted` and never started. Races do
+/// not count toward that bound; real launch failures of the same task still exhaust it.
+#[tokio::test]
+async fn admission_races_do_not_exhaust_the_never_granted_bound_but_launch_failures_do() {
+    let mut c = setup().await;
+    // A small task bound, and the pair's launch health off, so only the task bound decides.
+    common::native_offer::pin_policy(&mut c, |d| {
+        d.max_never_granted_offers = 2;
+        d.launch_failure_streak_limit = 0;
+    })
+    .await;
+    let tasks = [c.env.lineage.task_id, c.second_task];
+    let pool = c.env.env.pool.clone();
+    let counts = |task| {
+        let pool = pool.clone();
+        async move { no_grant::attempt_counts(&pool, task).await.unwrap() }
+    };
+    // Five races, more than the bound of two: the task keeps getting offers.
+    for race in 1..=5 {
+        let (status, body) = poll_offered(&c).await;
+        assert_eq!(status, 200, "{body}");
+        let attempt = poll_offers(&body)[0].offered.offer.binding.attempt_id;
+        c.env.env.time.fetch_add(30_001, Ordering::SeqCst);
+        let body = serde_json::json!({"attempt_id": attempt, "stage": "preparation",
+            "error": "native endpoint returned 409 Conflict"});
+        let response = post(
+            &c.env.env.state,
+            &c.env.env.credential,
+            "/v2/worker/launch-failure",
+            serde_json::to_vec(&body).unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), 200);
+        c.env.env.time.fetch_sub(30_001, Ordering::SeqCst);
+        let mut races = 0;
+        for task in tasks {
+            let n = counts(task).await;
+            assert_eq!(n.never_granted, 0, "a race is not a never-granted offer");
+            assert!(
+                !n.never_granted_bound_exhausted(),
+                "a race excluded the task"
+            );
+            races += n.admission_races;
+        }
+        assert_eq!(races, race);
+    }
+    // Real launch failures: the task offered is excluded at its bound of two.
+    let mut failed = std::collections::BTreeSet::new();
+    for _ in 0..2 {
+        let (status, body) = poll_offered(&c).await;
+        assert_eq!(status, 200, "{body}");
+        let attempt = poll_offers(&body)[0].offered.offer.binding.attempt_id;
+        let task: Uuid =
+            sqlx::query_scalar("SELECT task_id FROM execution_attempts WHERE attempt_id=$1")
+                .bind(attempt)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        failed.insert(task);
+        decline(&c, attempt).await;
+    }
+    // The fixture offers its first ready task only, so both failures are of that one.
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    let task = *failed.first().unwrap();
+    let n = counts(task).await;
+    assert_eq!(n.never_granted, 2, "only real launch failures count");
+    assert!(n.admission_races > 0, "the task also had the races");
+    assert!(n.never_granted_bound_exhausted());
+    not_offered(&c).await;
 }
 
 #[tokio::test]

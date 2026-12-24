@@ -4,6 +4,7 @@ mod branch;
 #[cfg(feature = "project_environments")]
 mod desktop_pg;
 mod external;
+mod refs;
 pub(crate) mod settings;
 
 pub(crate) mod delete;
@@ -58,7 +59,8 @@ pub fn admin_routes() -> Router<AppState> {
     let routes = routes
         .merge(pause::routes())
         .merge(delete::routes())
-        .merge(branch::routes());
+        .merge(branch::routes())
+        .merge(refs::routes());
     #[cfg(feature = "research_loops")]
     let routes = routes
         .merge(crate::profiled_execution::project_execution::admin_routes())

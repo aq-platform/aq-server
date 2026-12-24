@@ -44,6 +44,7 @@ pub struct NodeExtra {
     pub id: Uuid,
     pub worker_version: String,
     pub sandbox_templates: Vec<String>,
+    pub sandbox_template_inventory: SandboxTemplateInventory,
     pub measurement: Option<HoldCode>,
     /// The server-held machine key (`nodes.machine_key`) of a service node.
     pub machine_key: Option<String>,
@@ -69,8 +70,9 @@ impl NodeExtra {
         };
         let rows = sqlx::query(&format!("SELECT n.id, n.worker_version, {key} AS machine_key, b.registration->'backend'->'templates' AS templates, e.state->'native'->'request'->'runtime' AS runtime, e.state->'native'->'qualification' AS qualification FROM nodes n LEFT JOIN delegated_node_boots b ON b.node_id=n.id LEFT JOIN execution_nodes e ON e.node_id=n.id WHERE n.id = ANY($1)"))
             .bind(ids)
-            .fetch_all(conn)
+            .fetch_all(&mut *conn)
             .await?;
+        let inventories = crate::template_inventory::load(conn, ids).await?;
         Ok(rows
             .iter()
             .map(|r| {
@@ -90,6 +92,10 @@ impl NodeExtra {
                         .flatten()
                         .filter_map(|t| t["digest"].as_str().map(|d| format!("sha256:{d}")))
                         .collect(),
+                    sandbox_template_inventory: inventories
+                        .get(&r.get::<Uuid, _>("id"))
+                        .cloned()
+                        .unwrap_or_default(),
                     measurement: measurement(
                         windows,
                         registered.as_ref().map(|(r, q)| (r, q)),

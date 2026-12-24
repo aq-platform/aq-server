@@ -108,7 +108,15 @@ credential profile: `credential` (`id@version`, the value
 `provider.credential.reload` and `report_rejection` take), `id`, `version`,
 `revision`, `enabled`, `provisionable` and `needs_reload`; never login bytes,
 paths or endpoints. Contract `-2` only adds `profiles`; every `-1` field,
-including the `credential_profiles` count, is unchanged. The global supervisor digest has a
+including the `credential_profiles` count, is unchanged. Contract
+`human-provider-accounts-3` (`schema_version` 3) only adds a `sign_in` object
+to each profile and account and a top-level `sign_in_fresh_for_ms`. The
+object is `verified`, `needs_reload` or `unknown` with a `reason`,
+`evidence_at_ms` and `fresh_until_ms`. An account takes its first refused
+enabled profile, else its verified one with the newest evidence, else its
+first profile. See
+[provider-records.md](../implementation/provider-records.md#sign-in-state)
+for the states, the freshness bound and how evidence is collected. The global supervisor digest has a
 "Provider logins needing a reload" finding. Any newer stored version (a reload,
 `import-login`, or a refresh) clears it in the same transaction. The server
 never calls the provider's token endpoint itself. A refusal observed by a
@@ -118,7 +126,8 @@ worker/CLI can also be reported by the owner or global supervisor:
 `credential`, `revision`, the provider's `provider_message` (only those two
 answers are accepted; the text is classified and not stored) and optionally the
 stored `version` it was seen on; a report about a superseded version changes
-nothing. A source rejected by the probe is remembered by digest and is not probed
+nothing. It also marks a login imported with `provider.login.import` that has
+no source file. A newer import clears that mark. A source rejected by the probe is remembered by digest and is not probed
 again until its contents change. Log in again with the CLI on the source host,
 then reload with a new operation ID.
 
@@ -170,6 +179,9 @@ the refresh token.
 Unlike Codex/Claude, no read-only Google validation endpoint is qualified by
 this task. Google reload validates the file locally, without a network probe
 or server-side token refresh; provider acceptance is checked by `agy`.
+A Google login's sign-in state is therefore `unknown` with reason
+`no_live_probe`, unless it was refused (`needs_reload`). A local format check
+is not recorded as sign-in evidence.
 If the refresh token no longer works, sign in again on the host and import or
 reload the new file. Sharing is coordinated through AQ's existing source-file
 rules; it cannot prevent an unrelated host CLI from refreshing concurrently.

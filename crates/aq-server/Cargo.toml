@@ -115,6 +115,11 @@ project_environments = ["aq-agent-grants/project_environments", "aq-playbook-aut
 provider_records = ["dep:aq-provider-records", "aq-command-registry/provider_records", "aq-swarm-settings/provider_records"]
 # Epic research-loops (Part B): unattended research loops, off by default.
 research_loops = ["aq-research/research_loops", "aq-command-registry/research_loops", "aq-delivery/research_loops", "aq-manual-sessions/research_loops", "aq-playbook-authoring/research_loops", "aq-playbook-domain/research_loops", "aq-playbook-host/research_loops", "aq-role-settings/research_loops"]
+# Host-adapter compatibility flag only: no code is gated on it (checked by
+# scripts/check-compat-features.py). The installed host release adapter compares
+# the image feature label with a string that still names it; see
+# docs/operations/automated-deploy.md#compatibility-feature-label.
+supervisor_full_access = []
 test-support = ["aq-notifications/test-support", "aq-delivery/test-support", "aq-login-store/test-support"]
 # Instrumented disposable recovery fixture only; absent from release builds.
 recovery-test-support = ["test-support"]

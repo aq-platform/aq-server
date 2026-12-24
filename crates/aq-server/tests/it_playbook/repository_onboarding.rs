@@ -46,6 +46,7 @@ struct Fake {
     extra_refs: Vec<String>,
     /// Accepted `repo.binding-update` params, and their replies by operation.
     binding_updates: Vec<Value>,
+    binding: Option<Value>,
     updated: std::collections::BTreeMap<String, Value>,
     /// The next `repo.sync` fails once.
     fail_sync: bool,
@@ -332,3 +333,4 @@ async fn delivery_target(
 mod adoption;
 mod branch;
 mod cli;
+mod refs;
