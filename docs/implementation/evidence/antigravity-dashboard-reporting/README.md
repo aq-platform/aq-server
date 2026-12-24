@@ -157,3 +157,106 @@ approvals, record one normal refresh and the resulting Google API row with
 its pool IDs, percentages, reset times and observation freshness, followed by
 the Dashboard display. Redact account identity and omit all login material.
 A fresh sandbox fixture is not evidence of a production refresh or UI render.
+
+## Resumed investigation (2026-12-24)
+
+The successor started from AQ's retained head
+`dbe051d99072626775130e88b1960d2b96c6e9ff`. Before new work,
+`git -c safe.directory=/aq/git-source --git-dir=/aq/git-source merge-base --is-ancestor c5398d91 head`
+returned success, confirming custody of the prior coverage and evidence.
+Owner question `1f8ccedf-ad2b-432f-aba1-cf462460e853`, revision 2, is answered:
+“Authorized operator supplies the diagnostics (recommended).” The earlier
+open-question status above is historical; no new rollout approval is required.
+
+Supervisor message `81e54274-c4f7-4b12-9b31-1984b285c396` requests those
+diagnostics and the normal refresh/readback, referring to existing requests
+`7156`/`7160`. It also requests reconciliation of the previous unknown hosted
+checks admission before retrying. AQ accepted the message as queued; that
+receipt does not establish execution or receipt of diagnostic evidence.
+
+The authorized main fetch returned
+`c3bf8b40e7321ede28a2e29236a62d00ba3bcd1b` again. Its ancestry check against
+the retained head succeeded. In a separate clone of the read-only history,
+`git -C /tmp/aq-sync merge --no-edit origin/main` reported “Already up to date.”
+There are no unresolved paths. The live `server.deployment` read reports both
+`source_revision` and `deployed_commit` at this same main revision, with the
+last deploy succeeded and no open operation. Deployment revision alone does
+not verify quota collection or Dashboard rendering.
+
+### Bundled Dashboard comparison
+
+The prior server quota-pool task
+`7d2e9a41-5c8b-4f13-b6e0-3a9c1d4e8f72` links Dashboard header follow-up
+`5098fd1d-2e4a-4f48-972d-a52bdb16ff1c` in its retained comments. That
+Dashboard task is outside this attempt's graph projection.
+
+The current server `Dockerfile` installs the checked-in
+`vendor/aq-dashboard-v0.1.8.tar.gz`, pinned by
+`vendor/dashboard-candidate.json` to source
+`e6af47d8bb13d1bf5fece8925450def9705d309e`. The pin last changed in
+`58432265b` on 2026-11-29, before the quota-pool implementation.
+`python3 scripts/check-dashboard-candidate.py` passed archive, manifest,
+asset and Dockerfile integrity checks (91 files).
+
+Inspection of the archive's `assets/index-CYbEgJ1l.js` confirms that its
+provider-usage decoder (`function Py`) returns `windows`,
+`preferredWindowId` and `resetCredits`, with no pool projection. None of the
+bundled JavaScript contains `antigravity_quota_pools` or `remaining_percent`.
+Thus this bundled UI cannot show the new pool readings even if the API
+supplies them. This is a source-level display gap, not proof that the live
+installation uses that bundle, and cannot explain null API observations.
+
+Supervisor message `b06ac698-b251-46ea-84d0-54b25b2edcb0` requests Dashboard
+coordination: identify the completed header's official release and compare
+the live manifest/mount before selecting a replacement pin. No unverified
+release or arbitrary Dashboard source was substituted. Collector, snapshot
+and account-mapping evidence remains necessary to establish the API failure.
+
+Read-only comparison with publicly readable Dashboard `main` at
+`eeae196f790b7c00147ffaad1d3584881b684397` confirms the newer implementation
+already projects the server's pool IDs, `five_hour` and `weekly` readings,
+nullable reset and observation metadata. Its adapter applies the pool's
+actual freshness deadline without the legacy polling grace, and its strip
+shows unavailable readings honestly. Relevant sources are
+`src/api/adapters/providerUsage.ts` and
+`src/components/ProviderUsageStrip/ProviderUsageStrip.tsx`; these were read
+at the exact revision through `raw.githubusercontent.com`, under `/tmp`,
+without changing the Dashboard repository or running its tests.
+
+The public GitHub latest-release API currently returns `v0.1.9`, published
+2026-11-30, with release metadata source
+`87fc98e9d9238dc025483fbef8963643fc80c3db`. That release predates the pool
+work too. Selecting it solely because it is newer than the current pin
+would not establish support for the completed header. The live Dashboard
+manifest and an official release containing the header are still needed.
+
+### Successor sandbox checks
+
+The following were rerun in this PostgreSQL 17.12 sandbox with
+`CARGO_TARGET_DIR=/tmp/aq-target`, `CARGO_HOME=/tmp/aq-cargo`, and
+`PYTHONDONTWRITEBYTECODE=1`. Build output and fetched comparison sources
+remain outside the returned worktree.
+
+| Command | Result |
+| --- | --- |
+| `python3 scripts/test_provider_usage.py` | 16 passed |
+| `cargo test -p aq-provider-quota --locked` | 15 passed; doc tests passed (0 cases) |
+| `cargo test -p aq-server --locked --test it_dashboard -- dashboard_aggregation::quota::` | 3 passed on PostgreSQL 17.12 |
+| `cargo test -p aq-selection --locked --test selection -- antigravity::` | 8 passed |
+| `cargo fmt --all --check` | Passed |
+| `python3 scripts/check-test-targets.py` | All integration entry points have targets |
+| `python3 scripts/renumber-migrations.py --root /tmp/aq-sync --base origin/main --check` | No renumbering needed; no new migrations |
+| `python3 scripts/migration_catalog.py` | Passed (351) |
+| `python3 scripts/check-dashboard-candidate.py` | Passed; 91 bundled files verified |
+| `cargo clippy -p aq-server --test it_dashboard --all-features --locked -- -D warnings` | Passed |
+
+The first cold server test build took 20m48s; the three quota tests then
+finished in 6.19s. No test process was stopped for build duration.
+Strict all-feature Clippy completed successfully in 11m26s.
+
+No new collector, snapshot, account-mapping or live Dashboard evidence has
+arrived in this attempt's task or session mailbox. The API cause and
+functional repair remain unverified. The next action belongs to the
+authorized operator selected in the answered question, with Dashboard
+release coordination if the installed UI is the old bundled build. The
+task remains open for those diagnostics and the normal refresh/readback.
