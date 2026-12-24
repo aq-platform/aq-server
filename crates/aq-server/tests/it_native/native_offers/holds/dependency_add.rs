@@ -82,7 +82,7 @@ async fn finished_holders_accept_dependencies_and_next_admission_waits() {
             blockers.lock().unwrap().push((c.second_task, "active"));
             // Settlement returns the result for rework; its new blocker must gate replacement.
             record_delivery_return_settlement(&c.env.env.pool, predecessor, report).await;
-            sqlx::query("UPDATE delivery_decisions SET decision='returned' WHERE result_id=$1")
+            sqlx::query("UPDATE delivery_decisions SET decision='returned',update_from_main=false WHERE result_id=$1")
                 .bind(report)
                 .execute(&c.env.env.pool)
                 .await
