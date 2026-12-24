@@ -70,6 +70,21 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         ),
     ),
     owner_write(
+        "worker.capabilities.refresh",
+        "worker.control",
+        "Get a fresh capability inventory from one online worker node on its current boot, without stopping, draining or handing off its running attempts. Refuses with node_offline, boot_mismatch (boot_id names another boot), observation_quota_full or node_not_registered, then waits up to wait_ms for the node's next inventory commit and answers the newer inventory_revision, or no_new_inventory. Give a reason for the audit receipt (worker.capabilities.refresh.show). Retry with the same operation_id (owner or global supervisor)",
+        post_route(
+            "/api/worker-nodes/capabilities/refresh",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["operation_id","node_id","reason"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"Your ID for this refresh; repeat it to retry safely and read the original receipt"},"node_id":{"type":"string","format":"uuid","description":"The worker node (worker.list)"},"boot_id":{"type":"string","format":"uuid","description":"The boot you expect the node to be on; omit for its current boot"},"reason":{"type":"string","minLength":1,"maxLength":2048,"description":"Why; recorded in the audit receipt"},"wait_ms":{"type":"integer","minimum":0,"maximum":35000,"description":"How long to wait for the node's next inventory commit (default 35000)"}}}"#,
+        ),
+    ),
+    read("worker.capabilities.refresh.show", "worker.control", TargetRule::Own, "The audit receipt of one worker.capabilities.refresh by its operation_id: who asked, the node and boot, the reason, the outcome and the inventory revisions (owner or global supervisor)")
+        .with_owner(Some(Route::get(
+            "/api/worker-nodes/capabilities/refreshes/{operation_id}",
+            &[("operation_id", "operation_id")],
+        ))),
+    owner_write(
         "pull_request.close",
         "pull_request.admin",
         "Close a pull request of the project's onboarded GitHub repository without merging it, with AQ's GitHub App; a close also takes it out of the merge queue. Give a reason: it is kept in the audit log and the receipt. An AQ publication the pull request backs is settled: its running pull request waits complete on the delivery driver's next pass and the playbook holds the result. Retry with the same operation_id (owner or global supervisor)",
@@ -109,6 +124,16 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             "/api/projects/{project_id}/tasks/{task_id}/delivery-holds/release",
             &[],
             r#"{"type":"object","additionalProperties":false,"required":["project_id","task_id","operation_id","hold_id","result_id","evidence"],"properties":{"project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"hold_id":{"type":"string","format":"uuid"},"result_id":{"type":"string","format":"uuid"},"pull_request":{"type":"integer","minimum":1,"maximum":1000000000},"published_head":{"type":"string","pattern":"^[0-9a-f]{40}([0-9a-f]{24})?$"},"evidence":{"type":"string","minLength":1,"maxLength":2048}}}"#,
+        ),
+    ),
+    owner_write(
+        "task.delivery.withdraw",
+        "project.admin",
+        "Permanently withdraw a delivery hold with an audited reason. Only the hold owner or global supervisor may withdraw it. Retry with the same operation ID.",
+        post_route(
+            "/api/projects/{project_id}/tasks/{task_id}/delivery-holds/withdraw",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","task_id","operation_id","hold_id","reason"],"properties":{"project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"hold_id":{"type":"string","format":"uuid"},"reason":{"type":"string","minLength":1,"maxLength":2048}}}"#,
         ),
     ),
     read("task.delivery.show", "project.admin", T, "Inspect a task's delivery holds and exact current approval")

@@ -61,6 +61,11 @@ pub(crate) struct Decision {
 
 impl Decision {
     fn validate(&self) -> Result<()> {
+        if !self.no_change && self.delivered_base == self.delivered_head {
+            return Err(refused(
+                "no_change must be true for an unchanged delivered_base..delivered_head; supply a successful no-change report and no_change.sources evidence",
+            ));
+        }
         let heads = [
             &self.published_head,
             &self.delivered_base,
@@ -246,7 +251,11 @@ async fn eligible_locked(
     {
         return Err(refused("another settlement path owns the attempt"));
     }
-    check_workspace(state, tx, r).await?;
+    if d.is_some_and(|d| d.no_change) {
+        crate::task_workspace_delivery::require_no_change_evidence(state, tx, r).await?;
+    } else {
+        check_workspace(state, tx, r).await?;
+    }
     // The task's policy names the human owner as its reviewer: a supervisor
     // cannot give that approval, the owner's own decision is it.
     if supervisor && r.outcome.review == aq_admission::outcome::ReviewRequirement::HumanOwner {
@@ -571,8 +580,7 @@ pub(crate) async fn accept(
     eligible_locked(state, &mut tx, &r, s, Some(d), supervisor).await?;
     let frozen = freeze(state, &mut tx, &r).await?;
     let no_change = if d.no_change {
-        Some(crate::task_workspace_delivery::no_change_evidence(state, &mut tx, &r)
-            .await?.ok_or_else(|| refused("a complete unchanged workspace and a successful no-change report are required"))?)
+        Some(crate::task_workspace_delivery::require_no_change_evidence(state, &mut tx, &r).await?)
     } else {
         None
     };

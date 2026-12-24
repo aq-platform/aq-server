@@ -405,6 +405,7 @@ impl StoppedUpload {
             bundle_bytes: bundle.len() as u64,
         };
         let begin = aq_server::source_retention::BeginRequest {
+            checkpoint_sequence: None,
             identity,
             operation_id: Uuid::new_v4(),
             manifest,

@@ -24,6 +24,10 @@ pub(crate) fn routes() -> Router<AppState> {
             "/api/projects/{project_id}/tasks/{task_id}/delivery-holds/release",
             post(release),
         )
+        .route(
+            "/api/projects/{project_id}/tasks/{task_id}/delivery-holds/withdraw",
+            post(withdraw),
+        )
 }
 
 #[derive(Deserialize)]
@@ -100,7 +104,78 @@ async fn show(
     Path(key): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Value>, AppError> {
     authorize(&state, key).await?;
-    Ok(Json(json!({"holds": inspect(&state, key.0, key.1).await?})))
+    Ok(Json(json!({
+        "holds": inspect(&state, key.0, key.1).await?,
+        "integration_recovery": integration_recovery(&state, key.1).await?,
+    })))
+}
+
+/// The admitted integration attempt has not started yet; it waits on admission.
+pub(crate) const INTEGRATION_ADMISSION_WAIT: &str = "integration_admission_wait";
+/// The admitted integration attempt has not started yet; the next worker poll offers it.
+pub(crate) const INTEGRATION_ADMISSION_PENDING: &str = "integration_admission_pending";
+
+/// The integration attempt that `task.retry` admitted for a result delivery held on a
+/// source conflict ([`aq_delivery::git_grant::source_conflict`]) while it has not started:
+/// the task's latest attempt is that released predecessor and none holds the task. With an
+/// admission wait recorded by the scheduler (for example `swarm_concurrency_limit_reached`)
+/// it names that wait as `reason`. The scheduler offers the attempt by itself once the wait
+/// ends; no further retry is needed. `None` otherwise.
+pub(crate) async fn integration_recovery(
+    state: &AppState,
+    task: Uuid,
+) -> Result<Option<Value>, AppError> {
+    let mut conn = state.store.pool.acquire().await.map_err(db)?;
+    let latest = aq_machine_control::holds::latest_attempt(&mut conn, task)
+        .await
+        .map_err(|_| AppError::Internal)?;
+    let Some(predecessor) = latest else {
+        return Ok(None);
+    };
+    let held: Option<(Uuid, Option<String>)> = sqlx::query_as(
+        "SELECT h.report_id,d.reason FROM profiled_replacement_releases r
+         JOIN execution_attempts a ON a.attempt_id=r.attempt_id AND a.task_id=r.task_id AND NOT a.holds_task
+         JOIN profiled_result_heads h ON h.attempt_id=r.attempt_id
+         JOIN delivery_decisions d ON d.result_id=h.report_id AND d.task_id=r.task_id AND d.decision='held'
+         WHERE r.attempt_id=$1 AND r.task_id=$2",
+    )
+    .bind(predecessor)
+    .bind(task)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db)?;
+    let Some((result, hold)) = held else {
+        return Ok(None);
+    };
+    if !aq_delivery::git_grant::source_conflict(&mut *conn, task, result)
+        .await
+        .map_err(db)?
+    {
+        return Ok(None);
+    }
+    let now = (state.clock)().timestamp_millis();
+    let wait = aq_swarm_settings::admission::task_wait(&mut conn, task, now)
+        .await
+        .map_err(db)?;
+    let admitted = format!(
+        "task.retry admitted one integration attempt for held result {result} from the retained task branch head of attempt {predecessor}. It has not started."
+    );
+    Ok(Some(match wait {
+        Some(wait) => {
+            let reason = wait.view();
+            let detail = reason["message"].as_str().unwrap_or_default();
+            json!({"code": INTEGRATION_ADMISSION_WAIT, "predecessor_attempt_id": predecessor,
+                "result_id": result, "hold_reason": hold, "reason": reason,
+                "blocker_owner": "aq_scheduler", "wake_condition": "admission_capacity",
+                "message": format!("{admitted} {detail} No further task.retry is needed.")})
+        }
+        None => {
+            json!({"code": INTEGRATION_ADMISSION_PENDING, "predecessor_attempt_id": predecessor,
+            "result_id": result, "hold_reason": hold, "reason": null,
+            "blocker_owner": "aq_scheduler", "wake_condition": "worker_poll",
+            "message": format!("{admitted} AQ offers it on the next worker poll.")})
+        }
+    }))
 }
 
 fn actor(owner: Uuid) -> Value {
@@ -339,6 +414,74 @@ async fn release(
         .execute(&mut *tx)
         .await
         .map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    Ok(Json(saved))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Withdraw {
+    operation_id: Uuid,
+    hold_id: Uuid,
+    reason: String,
+}
+
+async fn withdraw(
+    State(state): State<AppState>,
+    RequireOwner(user): RequireOwner,
+    Path(key): Path<(Uuid, Uuid)>,
+    Json(input): Json<Withdraw>,
+) -> Result<Json<Value>, AppError> {
+    validate(input.operation_id, &[(&input.reason, 2048)])?;
+    let task = authorize(&state, key).await?;
+    let mut tx = mutation(&state, task, input.operation_id).await?;
+    let owner: Value = sqlx::query_scalar(
+        "SELECT owner FROM delivery_admission_holds WHERE hold_id=$1 AND project_id=$2 AND task_id=$3",
+    ).bind(input.hold_id).bind(task.project).bind(task.task)
+     .fetch_optional(&mut *tx).await.map_err(db)?
+     .ok_or_else(|| AppError::NotFound("delivery hold for this task".into()))?;
+    let actor = actor(user.id);
+    let global = aq_supervisor_control::read::acting_supervisor()
+        .is_some_and(|supervisor| supervisor.project_id.is_none());
+    if (owner["kind"] != actor["kind"] || owner["id"] != actor["id"]) && !global {
+        return Err(AppError::Forbidden(
+            "only the hold owner or global supervisor can withdraw it".into(),
+        ));
+    }
+    let existing: Option<Value> = sqlx::query_scalar(
+        "SELECT to_jsonb(w) FROM delivery_admission_withdrawals w WHERE operation_id=$1 OR hold_id=$2",
+    ).bind(input.operation_id).bind(input.hold_id).fetch_optional(&mut *tx).await.map_err(db)?;
+    if let Some(saved) = existing {
+        if saved["operation_id"] == json!(input.operation_id)
+            && saved["hold_id"] == json!(input.hold_id)
+            && saved["reason"] == input.reason
+            && saved["actor"] == actor
+        {
+            return Ok(Json(saved));
+        }
+        return Err(conflict(
+            "hold already withdrawn or operation ID reused with changed withdrawal",
+        ));
+    }
+    let now = (state.clock)().timestamp_millis().max(1);
+    let saved: Value = sqlx::query_scalar(
+        "INSERT INTO delivery_admission_withdrawals AS w
+         (operation_id,hold_id,reason,actor,recorded_at_ms)
+         VALUES($1,$2,$3,$4,$5) RETURNING to_jsonb(w)",
+    )
+    .bind(input.operation_id)
+    .bind(input.hold_id)
+    .bind(input.reason)
+    .bind(actor)
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db)?;
+    sqlx::query("UPDATE playbook_host_operations SET observed_at_ms=NULL WHERE subject_id=$1::uuid::text AND status='running' AND request->>'project'=$2")
+        .bind(task.task).bind(task.project.to_string()).execute(&mut *tx).await.map_err(db)?;
+    sqlx::query("UPDATE profiled_publication_waiters SET next_check_ms=$2 WHERE report_id IN
+        (SELECT r.report_id FROM profiled_result_reports r JOIN execution_attempts a USING(attempt_id) WHERE a.task_id=$1)")
+        .bind(task.task).bind(now).execute(&mut *tx).await.map_err(db)?;
     tx.commit().await.map_err(db)?;
     Ok(Json(saved))
 }
