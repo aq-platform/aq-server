@@ -70,7 +70,10 @@ pub(super) async fn refresh(
         let healthy = crate::source_retention::profiled_base::probe_retention(state, &request)
             .await
             .is_ok();
-        if healthy {
+        // An explicit owner retry may request one full recheck even if an
+        // orphan's transfer handle has since been collected. Ordinary assembly
+        // still verifies source and retention; this is no launch authority.
+        if healthy || force {
             sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND project_id=$2 AND refusal=$3 AND recorded_at_ms=$4")
                 .bind(task).bind(binding.project_id).bind(value).bind(recorded)
                 .execute(pool).await.map_err(crate::error::db)?;

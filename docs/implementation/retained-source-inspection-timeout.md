@@ -24,6 +24,15 @@ can release either unused reservation. `orphans::next_offer_operation` derives a
 new operation from a released receipt, allowing another reservation and export.
 There was no persisted inspection-specific assembly gate to end that cycle.
 
+The pinned aq-git revision `71a9f7bd3edf807403d548492361b75c4c70a89e`
+uses `lifecycle.rs::inspect_retention` to read one `retention/<handle>.json`
+record (`state/retention.rs::retention`). It does not scan or hash the bundle
+contents for an exact-handle inspection. The request still crosses socket and
+blocking-executor scheduling and binding admission. This rules out a direct
+81.3 GB bundle scan in that handler, but does not measure live queue, metadata
+I/O or scheduling delay. Aq-git also caps its own read execution budget at
+10 seconds; the server's exchange bound leaves additional response room.
+
 The regression tests control the peer response during offer assembly. One
 advances Tokio's clock six seconds before returning a healthy inspection. The
 other advances past the bounded inspection deadline, tests both pending and
@@ -46,7 +55,9 @@ Failed probes retain the hold; successful probes clear it with a comparison
 against the observed hold, allowing ordinary assembly to verify current source
 again. The probe never reserves, exports, releases or rewrites source. An unused
 reservation may still be reaped once; failed probes cannot create hourly export
-cycles. Prepare and continuing-execution retain their existing two-second bounds.
+cycles. An explicit owner `task.retry` can request one full recheck if a reaped
+transfer handle can no longer recover; it does not itself reserve or authorize
+launch. Prepare and continuing-execution retain their existing two-second bounds.
 
 ## Live evidence still needed
 
@@ -61,3 +72,10 @@ proof of the live service bottleneck.
 
 Protected CI and deployed pickup of Marketplace task `1e2a777c` from retained
 result `1b009ff8` remain delivery/global-supervisor verification.
+
+Local verification used the pinned aq-git source revision above (its Cargo.lock
+SHA256 matches `vendor/git-candidate.json`) and Git 2.56.0. The sandbox's older
+preinstalled aq-git rejected a feature during initial source admission; rebuilding
+the pinned candidate allowed the real retained-patch recovery and fast-forward
+scenario to pass. The export-pressure suite passes all 11 tests, including
+receipt reuse, expiry, slow inspection, reaping, and explicit owner retry.

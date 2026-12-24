@@ -154,7 +154,8 @@ async fn stalled_retention_inspection_holds_exact_handle_across_hourly_reaping()
         native_offer::STALLED_INITIAL_INSPECTION,
         native_offer::STALLED_FINAL_INSPECTION,
     ] {
-        let c = setup().await;
+        let mut c = setup().await;
+        super::holds::owner_actions(&mut c).await;
         let task = c.env.lineage.task_id;
         let pool = &c.env.env.pool;
         c.mode.store(mode, Ordering::SeqCst);
@@ -227,6 +228,23 @@ async fn stalled_retention_inspection_holds_exact_handle_across_hourly_reaping()
             .await
             .unwrap();
         assert_eq!(count, 1);
+        #[cfg(feature = "supervisor_full_access")]
+        {
+            // The owner can explicitly request one recheck if a reaped handle
+            // can no longer recover. This must not reserve anything by itself.
+            let token =
+                crate::common::supervisor::supervisor_token(&c.env.env.state, pool, None).await;
+            let request = json!({"operation_id":Uuid::new_v4(),"params":{
+                "project_id":c.env.lineage.project_id,"task_id":task,"expected_version":"1"}});
+            let retry = super::holds::supervisor_command(&c, &token, "task.retry", &request).await;
+            assert_eq!(retry["data"]["disposition"], "confirmed", "{retry}");
+            assert!(
+                aq_role_settings::refusals::shown(pool, task)
+                    .await
+                    .is_none()
+            );
+            assert_eq!(c.export_journal.counts(), (1, 1, 1));
+        }
         c.mode.store(0, Ordering::SeqCst);
         refresh_inspection_holds(&c).await;
         assert!(

@@ -370,7 +370,7 @@ impl SourceFailure {
                 "The source export could not be verified. Check source.exports.show and reconcile any pending operation; AQ rechecks this task automatically."
             }
             Self::RetentionInspectionUnavailable => {
-                "Git retention.inspect could not verify the recorded git_operation_id (retention handle). AQ probes that exact handle before retrying assembly; inspect Git load and source.exports.show. Retained source is unchanged."
+                "Git retention.inspect could not verify the recorded git_operation_id (retention handle). AQ probes that exact handle before retrying assembly; inspect Git load and source.exports.show. After repair, task.retry requests one full recheck. Retained source is unchanged."
             }
             Self::ExportCapacityBusy => {
                 "All source export slots are busy. No new reservation was made; AQ rechecks this task automatically."

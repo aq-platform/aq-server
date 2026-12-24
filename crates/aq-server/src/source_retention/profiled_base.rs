@@ -507,7 +507,7 @@ pub async fn inspect_retained(
     let _slot = aq_machine_control::limits::EXPORT_INSPECTIONS
         .enter()
         .ok_or_else(pending)?;
-    inspect_retained_inner(state, token, fact).await
+    inspect_retained_inner(state, token, fact, false).await
 }
 /// Assembly failures park on an exact handle; worker reads retain their
 /// existing retryable transport error contract.
@@ -516,9 +516,10 @@ pub(crate) async fn inspect_retained_for_offer(
     token: &ReservedExport,
     fact: &VerifiedExport,
 ) -> Result<RetentionObservation> {
-    inspect_retained(state, token, fact)
-        .await
-        .map_err(inspection_error)
+    let _slot = aq_machine_control::limits::EXPORT_INSPECTIONS
+        .enter()
+        .ok_or_else(|| inspection_error(pending()))?;
+    inspect_retained_inner(state, token, fact, true).await
 }
 /// Read-only continuing-execution proof. Cold exports cannot consume this gate.
 /// The caller still owns current assignment/auth and post-lock freshness fences.
@@ -541,7 +542,7 @@ pub(crate) async fn inspect_retained_for_prepare(
 ) -> Result<RetentionObservation> {
     tokio::time::timeout(
         Duration::from_secs(2),
-        inspect_retained_inner(state, token, fact),
+        inspect_retained_inner(state, token, fact, false),
     )
     .await
     .map_err(|_| AppError::PhasePrepareUnavailable {
@@ -561,11 +562,17 @@ async fn inspect_retained_inner(
     state: &AppState,
     token: &ReservedExport,
     fact: &VerifiedExport,
+    for_offer: bool,
 ) -> Result<RetentionObservation> {
     fact.validate_for(token)?;
     let rt = runtime(state)?;
     let start = stamp(state)?;
-    let inspection = inspect(&rt, token.request()).await?;
+    let inspection = inspect(&rt, token.request()).await;
+    let inspection = if for_offer {
+        inspection.map_err(inspection_error)?
+    } else {
+        inspection?
+    };
     let end = stamp(state)?;
     let expires = start.checked_add(30_000).ok_or_else(refused)?;
     if end < start || end >= expires {
