@@ -161,7 +161,9 @@ pub async fn candidates(
            AND h.state#>>'{stop,kind}'='stopped'
            AND (h.state#>>'{effects,kind}' IS DISTINCT FROM 'quiescent'
              OR h.state#>>'{retention,kind}' IS DISTINCT FROM 'retained')
-           AND EXISTS(SELECT 1 FROM profiled_stopped_receipts s WHERE s.attempt_id=a.attempt_id)
+           AND (EXISTS(SELECT 1 FROM profiled_stopped_receipts s WHERE s.attempt_id=a.attempt_id)
+             OR EXISTS(SELECT 1 FROM lost_attempt_releases l WHERE l.attempt_id=a.attempt_id
+                         AND h.state#>>'{stop,receipt,digest}'=l.receipt_digest))
            AND NOT EXISTS(SELECT 1 FROM profiled_stopped_dispositions d WHERE d.attempt_id=a.attempt_id)
            AND NOT EXISTS(SELECT 1 FROM profiled_task_completions c WHERE c.attempt_id=a.attempt_id)
            AND NOT EXISTS(SELECT 1 FROM profiled_result_heads rh JOIN profiled_auto_settlements x
@@ -650,12 +652,19 @@ async fn stop_proven_locked(
     if hot.status != Status::Finished {
         return Ok(None);
     }
+    // The worker's native Stopped receipt, or a lost-attempt release: the
+    // server's own proof of a rebooted node's stop (`reboot_stop`) included.
     let row: Option<(String, Option<i64>)> = sqlx::query_as(
         "SELECT encode(sha256(receipt_bytes),'hex'),
                 (convert_from(receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::bigint
-         FROM profiled_stopped_receipts WHERE attempt_id=$1",
+         FROM profiled_stopped_receipts WHERE attempt_id=$1
+         UNION ALL
+         SELECT receipt_digest,(extract(epoch FROM recorded_at)*1000)::bigint
+         FROM lost_attempt_releases WHERE attempt_id=$1
+           AND $2='aq.lost-attempt-release/'||$1::text",
     )
     .bind(attempt)
+    .bind(receipt.id.as_str())
     .fetch_optional(&mut **tx)
     .await
     .map_err(db)?;

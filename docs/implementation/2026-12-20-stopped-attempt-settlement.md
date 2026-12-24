@@ -206,3 +206,56 @@ results (task 7d3c1e52), was not confirmed. The `reconcile_worker_effects`
 recovery rows suggest an older build. After deploy, check `attempt.show`
 for `stopped_settlement` on both attempts, and check the server log for
 `stopped attempt settlement deferred` warnings.
+
+## Cancelled attempts on a rebooted node (task fce6744f)
+
+### Case
+
+On 2026-12-24 attempt `e571b9dc` was cancelled after its node rebooted from
+boot `6d4f4337` to boot `d28219d5`. The global supervisor released slot 2 with
+`worker.slot.release`. The attempt still showed `cancelling`, stop `running`,
+effects `unknown` and retention `pending`. `attempt.abandon` was refused
+because there was no verified stop proof, and the task's recovery repeated
+`verify_stop` for more than three hours. The old boot can never report again,
+so nothing could prove the stop.
+
+### Change
+
+A process cannot outlive its machine's reboot.
+`profiled_execution::reboot_stop` proves the stop on the server when all of
+these hold:
+
+- the node's fresh slot report comes from a boot other than the attempt's
+  boot, and from a machine boot other than the guardian's;
+- that report does not hold the attempt's slot, and the newer boot has not
+  re-adopted the attempt's host;
+- the slot was released, either by a completed `worker.slot.release` bound to
+  the node's current boot or by the worker's verified held-slot stop
+  diagnosis from a newer boot.
+
+The proof is recorded as a lost-attempt release with proof kind
+`reboot_slot_release` (migration 0356), reason `lost_after_reboot`, not
+charged. Its proof names the old boot, the new boot and the release. The hot
+stop then cites `aq.lost-attempt-release/<attempt>`, which the existing stop,
+compute and incarnation guards already accept. The stopped-attempt settlement
+sweep runs this proof first, then settles effects and source from what AQ holds
+(trigger `slot_freed`, `worker_boot_changed`). After that, B4 replaces the
+attempt from its retained source, or `attempt.abandon` is accepted.
+`attempt.abandon` also tries the proof itself before it checks for a stop.
+
+When the proof is incomplete,
+`aq_machine_control::lost::reboot::evidence` names the missing evidence, who
+supplies it and the command:
+
+| Missing | Owner | Command |
+| --- | --- | --- |
+| `fresh_slot_report_missing` | node operator | `worker.list` |
+| `newer_boot_missing` / `machine_not_rebooted` / `host_readopted` | `aq_worker` | `worker.hold_diagnosis.request` |
+| `slot_reported_held` | global supervisor | `worker.slot.release` |
+| `slot_release_missing` | `aq_worker` | `worker.hold_diagnosis.request` |
+| `slot_reassigned` / `attempt_slot_unknown` | AQ operator | `attempt.show` |
+
+`attempt.show` returns this as `stop_evidence` for a cancelled or expired
+attempt. `task.work` recovery shows it in place of `verify_stop` and changes
+the action to `supply_stop_evidence` or `record_reboot_stop`. The refusal from
+`attempt.abandon` includes it too.

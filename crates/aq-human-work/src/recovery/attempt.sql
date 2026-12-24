@@ -1,6 +1,6 @@
 -- Use the current binding and current claim only. Status reads and periodic
 -- evidence checks must never make a long-stalled task look newly productive.
-SELECT r.owner,r.action,r.blocker,d.reason AS delivery_reason,
+SELECT r.owner,r.action,r.blocker,r.attempt_id,d.reason AS delivery_reason,
        COALESCE(h.comment_id,head.report_id,r.attempt_id) AS identity,
        COALESCE(h.reason,d.reason,'stopped_claim') AS reason,
        r.next_check_at_ms,r.last_checked_at_ms,
