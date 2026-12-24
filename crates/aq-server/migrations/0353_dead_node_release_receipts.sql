@@ -14,4 +14,4 @@ BEGIN
 END $$;
 CREATE TRIGGER dead_node_release_receipt_immutable BEFORE UPDATE OR DELETE ON dead_node_release_receipts
  FOR EACH ROW EXECUTE FUNCTION dead_node_release_receipt_immutable();
-UPDATE meta SET value='352' WHERE key='state_format_version';
+UPDATE meta SET value='353' WHERE key='state_format_version';
