@@ -428,3 +428,60 @@ async fn environment_try_requires_the_commit_at_the_try_ref_tip() {
     not_pushed(post(&e, attested("web")).await);
     assert_eq!(queued(&e).await, 1);
 }
+
+/// Spec 0017 §6.4: the AQ base is admitted from the server's boot config.
+/// Started without `[environment_base]`, `environment try` is refused with
+/// `no_base_template`; started with the deploy example block, the base is
+/// recorded once and a try queues on it.
+#[tokio::test]
+async fn environment_try_builds_on_the_base_the_boot_config_names() {
+    let (mut e, _git) = setup_with(granted()).await;
+    bound(&e, project(&e)).await;
+    let none = crate::common::start_with_environment_base(&mut e.state, None).await;
+    assert!(none.is_none());
+    let (status, body) = post(&e, attested("web")).await;
+    assert_eq!(
+        (status, &body["code"]),
+        (StatusCode::CONFLICT, &json!("no_base_template")),
+        "{body}"
+    );
+    assert_eq!(queued(&e).await, 0);
+
+    let example = Some(crate::common::ENVIRONMENT_BASE_EXAMPLE);
+    let base = crate::common::start_with_environment_base(&mut e.state, example)
+        .await
+        .expect("the example block loads as [environment_base]");
+    assert_eq!(base.id, "aq-base");
+    assert!(
+        base.harnesses
+            .iter()
+            .any(|h| h["harness"] == "claude" && h["version"].is_string()),
+        "{:?}",
+        base.harnesses
+    );
+    // A restart with the same block records no second version.
+    crate::common::start_with_environment_base(&mut e.state, example).await;
+    let recorded: Vec<(String, String, String, Value)> = sqlx::query_as(
+        "SELECT environment_id,version,image,harnesses FROM environment_versions WHERE project_id IS NULL",
+    )
+    .fetch_all(&e.pool)
+    .await
+    .unwrap();
+    let expected = (
+        "aq-base".into(),
+        "1".into(),
+        base.image.clone(),
+        json!(base.harnesses),
+    );
+    assert_eq!(recorded, vec![expected]);
+
+    let (status, body) = post(&e, attested("web")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let template: String =
+        sqlx::query_scalar("SELECT base_template FROM environment_jobs WHERE job_id=$1")
+            .bind(Uuid::parse_str(body["job_id"].as_str().unwrap()).unwrap())
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    assert_eq!(template, base.image);
+}

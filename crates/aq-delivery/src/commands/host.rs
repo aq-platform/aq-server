@@ -755,6 +755,14 @@ pub async fn run_step(
                 if crate::retained_publication::dispatched(pool, operation, identity.report_id)
                     .await?
                 {
+                    if let Some(Step::Done(completion)) =
+                        retained_publication::resume::waiting_upload(
+                            db, delivery, target, &identity, frozen,
+                        )
+                        .await?
+                    {
+                        return Ok(Some(completion));
+                    }
                     return Ok(Some(
                         crate::retained_publication::recover_step(
                             pool, db, delivery, target, frozen, now_ms,
@@ -767,13 +775,25 @@ pub async fn run_step(
                 None
             };
             let refreshing = matches!(command, "pull_request.await_checks" | "branch.publish");
+            // Whether this step may decide and record a branch refresh.
+            let mut refresh_slot = true;
             let with = match task.filter(|_| refreshing && !checks_run) {
                 Some(task) => {
                     // Waits of one repository decide and record their refreshes one at a time.
-                    if !lock_refresh(db, target).await? {
+                    refresh_slot = lock_refresh(db, target).await?;
+                    if !refresh_slot && command == "branch.publish" {
                         return Ok(None);
                     }
-                    Some(with_refresh(db, request, target, task, now_ms).await?)
+                    let mut prepared = with_refresh(db, request, target, task, now_ms).await?;
+                    if !refresh_slot && prepared["refresh"]["allow"].is_boolean() {
+                        // Task 22a14ccd: a wait that yields the refresh slot
+                        // still looks at its pull request and its deadline.
+                        // Returning before the look kept a green wait running
+                        // for as long as the slot stayed contended, and its
+                        // result was never merged. It asks for no refresh.
+                        prepared["refresh"]["allow"] = json!(false);
+                    }
+                    Some(prepared)
                 }
                 // A custom playbook can call the legacy command directly.
                 // Only enable the additional repository hook for a project
@@ -865,7 +885,12 @@ pub async fn run_step(
                 result_guard::record_hold(db, task, report, result_guard::OWNER_DRAFT, now_ms)
                     .await?;
             }
-            if let (Some(task), Some(refreshed)) = (task, &run.refreshed) {
+            if let (Some(task), Some(refreshed)) = (task, &run.refreshed)
+                // Without the slot only GitHub's verified merge of an earlier
+                // refresh is kept: the merge pins its head. A place in the
+                // queue is left to the wait that holds the slot.
+                && (refresh_slot || matches!(refreshed, Refreshed::Merged(_)))
+            {
                 let result = request["result_head"]
                     .as_str()
                     .ok_or(DeliveryError::InvalidInput("result_head"))?;

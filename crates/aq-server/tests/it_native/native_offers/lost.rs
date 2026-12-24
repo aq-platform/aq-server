@@ -17,6 +17,9 @@ use serde_json::Value;
 use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
+#[path = "lost/dead_node.rs"]
+mod dead_node;
+
 #[path = "lost/managed_checkpoints.rs"]
 mod managed_checkpoints;
 

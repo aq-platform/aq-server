@@ -75,10 +75,9 @@ impl ActorPin {
     pub(crate) async fn fence_delegation(
         &self,
         tx: &mut Transaction<'_, Postgres>,
-        _now_ms: i64,
+        now_ms: i64,
     ) -> Result<(), AppError> {
-        #[cfg(feature = "supervisor_full_access")]
-        if aq_supervisor_control::owner::fence(tx, _now_ms as u64)
+        if aq_supervisor_control::owner::fence(tx, now_ms as u64)
             .await
             .map_err(|e| match e.0 {
                 axum::http::StatusCode::UNAUTHORIZED => AppError::InvalidCredential(e.1.into()),

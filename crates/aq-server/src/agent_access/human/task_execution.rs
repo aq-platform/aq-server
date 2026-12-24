@@ -1,6 +1,7 @@
 //! Explicit retry over the B4 replacement owner.
 pub(crate) mod recovery_notice;
 mod retained_revision;
+mod source_conflict;
 use super::graph_actions::{Claim, OwnerRead, current};
 use super::*;
 use crate::dashboard_api::{
@@ -234,6 +235,74 @@ async fn held_conflict_needs_worker(state: &AppState, task: Uuid) -> Result<bool
     aq_delivery::git_grant::source_conflict(&mut *conn, task, result)
         .await
         .map_err(crate::error::db)
+}
+
+/// The migration-number conflict of `task`'s held result that this retry verified against the
+/// latest synced main (`Ok(None)`: none, or none checked), or the refusal of a retry whose
+/// payload asserted a source conflict (`source_conflict`) that the comparison could not
+/// verify or disproved. Only an asserted conflict or an owner reason starts the comparison:
+/// a rerunnable hold without either keeps its delivery rerun.
+async fn held_source_conflict(
+    state: &AppState,
+    request: &ActionRequest,
+    p: &Retry,
+    task: Uuid,
+) -> Result<std::result::Result<Option<source_conflict::Conflict>, Outcome>> {
+    if !p.source_conflict && !explicit_reason(request) {
+        return Ok(Ok(None));
+    }
+    let refusal = |code: &'static str, why: &str| {
+        tracing::info!(%task, code, why, "task.retry refused an asserted source conflict");
+        Err(Outcome::refused(code))
+    };
+    Ok(
+        match source_conflict::verify(state, p.project_id, task).await? {
+            source_conflict::Verified::Conflict(conflict) => Ok(Some(conflict)),
+            source_conflict::Verified::Absent if p.source_conflict => refusal(
+                source_conflict::NOT_FOUND,
+                "no conflict on the latest synced main",
+            ),
+            source_conflict::Verified::Unverifiable(why) if p.source_conflict => {
+                refusal(source_conflict::UNVERIFIABLE, why)
+            }
+            _ => Ok(None),
+        },
+    )
+}
+
+/// The owner's reason with the verified conflict appended, within the recorded bound.
+fn conflict_reason(reason: &str, conflict: &str) -> String {
+    let full = format!("{reason} (verified source conflict: {conflict})");
+    full.chars().take(holds::REASON_MAX).collect()
+}
+
+/// The receipt type naming one verified migration-number conflict of the released result: its
+/// id is the migration path on the retained head.
+const SOURCE_CONFLICT_RECEIPT: &str = "source_conflict";
+/// The receipt naming the migration main already holds under that number.
+const SOURCE_CONFLICT_MAIN_RECEIPT: &str = "source_conflict_main";
+/// The held result (`held_result`), its retained head (`retained_head`, the commit) and the
+/// latest synced main it was compared with (`synced_main`, the commit), then each conflict.
+/// Receipt revisions are versions, so commits are ids of their own receipts.
+fn conflict_receipts(c: &source_conflict::Conflict) -> Vec<actions::EntityRef> {
+    let mut receipts = vec![
+        existing::entity("held_result", c.result, None),
+        existing::entity("retained_head", &c.head, None),
+        existing::entity("synced_main", &c.main, None),
+    ];
+    for collision in &c.collisions {
+        receipts.push(existing::entity(
+            SOURCE_CONFLICT_RECEIPT,
+            &collision.head_path,
+            None,
+        ));
+        receipts.push(existing::entity(
+            SOURCE_CONFLICT_MAIN_RECEIPT,
+            &collision.main_path,
+            None,
+        ));
+    }
+    receipts
 }
 
 /// A disposition ends the lineage. The boolean identifies an expired result
@@ -860,7 +929,17 @@ async fn execute(
         if retained && !explicit_reason(request) {
             return Ok(Outcome::refused("retained_integration_attempt_exhausted"));
         }
-        let worker_repair = held_conflict_needs_worker(state, task).await? || exhausted || retained;
+        let recorded_conflict = held_conflict_needs_worker(state, task).await?;
+        let conflict = if p.fresh || recorded_conflict {
+            None
+        } else {
+            match held_source_conflict(state, request, &p, task).await? {
+                Ok(conflict) => conflict,
+                Err(refusal) => return Ok(refusal),
+            }
+        };
+        let source_conflict = recorded_conflict || conflict.is_some();
+        let worker_repair = source_conflict || exhausted || retained;
         // A held result whose attempt sits on a node with no fresh slot report: no worker
         // reports or settles it again, so a delivery rerun alone would only hold it again.
         let offline = if !p.fresh && !worker_repair && held_delivery(state, task).await? {
@@ -948,6 +1027,13 @@ async fn execute(
             Some("delivery_result_held") if offline_release && limit.is_none() => {
                 Some("delivery_policy_held")
             }
+            // A verified source conflict needs one integration attempt from the retained head,
+            // whatever delivery held the result for. Its override keeps the return count.
+            Some("returns_exhausted" | "delivery_policy_held" | "delivery_result_held")
+                if source_conflict =>
+            {
+                Some(holds::SOURCE_CONFLICT_INTEGRATION)
+            }
             _ => limit,
         };
         if let Some(code) = limit {
@@ -963,8 +1049,23 @@ async fn execute(
             }
             let reason = request.reason.as_deref().map(str::trim);
             let reason = reason.filter(|r| !r.is_empty()).unwrap_or(NO_REASON);
+            let reason = match (code, &conflict) {
+                (holds::SOURCE_CONFLICT_INTEGRATION, Some(c)) => {
+                    conflict_reason(reason, &c.summary())
+                }
+                (holds::SOURCE_CONFLICT_INTEGRATION, None) => conflict_reason(
+                    reason,
+                    "delivery recorded a pull request conflict on the retained head",
+                ),
+                _ => reason.to_owned(),
+            };
             let predecessor = anchor.as_ref().and_then(|a| a.predecessor);
-            let o = (p.operation_id, predecessor.unwrap_or_default(), reason, now);
+            let o = (
+                p.operation_id,
+                predecessor.unwrap_or_default(),
+                reason.as_str(),
+                now,
+            );
             let at = (p.project_id, workspace, task, revision);
             assessment = Box::pin(override_limit(state, user, o, at, code)).await?;
         }
@@ -1065,7 +1166,10 @@ async fn execute(
         .await?;
         let created = replacement::release_counted(state, task, r, None, owner_operation).await?;
         let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
-        let outcome = released_by(&mut conn, p.operation_id, r.predecessor, created).await?;
+        let mut outcome = released_by(&mut conn, p.operation_id, r.predecessor, created).await?;
+        if let Some(conflict) = conflict.as_ref().filter(|_| created) {
+            outcome.receipt_refs.extend(conflict_receipts(conflict));
+        }
         with_admission_wait(&mut conn, task, (state.clock)(), outcome).await
     };
     let outcome = async {

@@ -2,6 +2,8 @@
 //! `verify-manifest` exit codes, and (with `test-verifier`) the test signing
 //! round trip.
 
+mod common;
+
 use aq_release::{
     HistoryEntry, ImageRefs, Outcome, ProtocolRange, ReleaseManifest, Step, UpdateState,
     UpdateStatus,
@@ -329,6 +331,7 @@ fn bad_config_exits_2() {
 
 #[test]
 fn run_once_with_nothing_to_do_publishes_idle_status() {
+    skip_without_spool_group!();
     let h = H::new();
     // A stale marker from a crash, and a malformed request.
     let spool = h.state_dir.join("spool");
@@ -363,6 +366,7 @@ fn assert_idle_rejection(state_dir: &Path, spool: &Path) {
 
 #[test]
 fn run_once_keeps_maintenance_for_needs_operator() {
+    skip_without_spool_group!();
     let h = H::new();
     seed_needs_operator(&h.state_dir);
     let o = h.run(&["run", "--once"]);
@@ -513,6 +517,7 @@ fn status_escapes_control_characters_in_history() {
 
 #[test]
 fn run_once_exits_with_a_stuck_request_entry() {
+    skip_without_spool_group!();
     let h = H::new();
     let requests = h.state_dir.join("spool/requests");
     std::fs::create_dir_all(requests.join("x.json")).unwrap();
@@ -594,6 +599,7 @@ fn spawn_with_path(h: &H, bin: &Path, args: &[&str]) -> std::process::Child {
 /// its outcome is recorded.
 #[test]
 fn install_finishes_through_interrupts() {
+    skip_without_spool_group!();
     let h = H::new();
     let bin = slow_docker(&h.root, "pull");
     let child = spawn_with_path(&h, &bin, &["install", "1.2.3"]);
@@ -630,6 +636,7 @@ fn install_finishes_through_interrupts() {
 /// installed state format (a `docker compose exec`).
 #[test]
 fn restore_previous_finishes_through_interrupts() {
+    skip_without_spool_group!();
     let h = H::new();
     let bin = slow_docker(&h.root, "compose");
     {

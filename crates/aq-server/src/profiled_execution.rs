@@ -76,6 +76,7 @@ pub mod source;
 pub mod started;
 
 pub mod disposition;
+pub mod reboot_stop;
 pub mod stopped;
 pub mod stopped_settlement;
 pub mod terminal_retention;

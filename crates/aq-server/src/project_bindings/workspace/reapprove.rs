@@ -1,4 +1,6 @@
-//! Apply a scoped owner choice or explicit answer without widening a workspace pin.
+//! Apply a scoped owner choice or explicit answer without widening a workspace pin:
+//! re-pin a stale approved binding at the current target revision, or approve
+//! the exact pending expansion request the answered scope names.
 use super::*;
 
 /// Legacy explicit structured-answer format. Scoped choices carry their
@@ -48,7 +50,6 @@ pub(super) async fn reapprove(
     )?;
     let mut tx = s.store.pool.begin().await.map_err(db)?;
     store::owner(&mut tx, actor.id).await?;
-    #[cfg(feature = "supervisor_full_access")]
     if aq_supervisor_control::owner::fence(&mut tx, (s.clock)().timestamp_millis().max(0) as u64)
         .await
         .map_err(|e| AppError::Forbidden(e.1.into()))?
@@ -157,40 +158,69 @@ pub(super) async fn reapprove(
             return Ok(Json(response));
         }
     }
-    if previous["state"] != "approved"
-        || previous["access"] != json!(body.access)
-        || previous["repository_id"] != json!(target.binding.repository_id)
-        || previous["binding_generation"] != json!(target.binding.repository_binding_generation)
-        || previous["project_revision"] == json!(target.revision)
-    {
-        return Err(conflict(
-            "workspace source is not a stale approval for this exact scope",
-        ));
-    }
-    let pin = SourcePin {
-        project_id: body.target_project_id,
-        project_revision: target.revision,
-        repository_id: target.binding.repository_id,
-        binding_generation: target.binding.repository_binding_generation,
-        commit: previous["commit_oid"]
-            .as_str()
-            .ok_or(AppError::Internal)?
-            .into(),
-        access: body.access,
+    let same_pin = |p: &Value| {
+        p["access"] == json!(body.access)
+            && p["repository_id"] == json!(target.binding.repository_id)
+            && p["binding_generation"] == json!(target.binding.repository_binding_generation)
     };
-    pin.validate(&target).map_err(conflict)?;
-    sqlx::query(
-        "UPDATE task_workspace_sources SET project_revision=$4,approved_by=$5
-        WHERE home_project_id=$1 AND task_id=$2 AND target_project_id=$3",
-    )
-    .bind(body.home_project_id)
-    .bind(body.task_id)
-    .bind(body.target_project_id)
-    .bind(target.revision as i64)
-    .bind(actor.id)
-    .execute(&mut *tx)
-    .await
-    .map_err(db)?;
+    if previous["state"] == "pending" {
+        // The answer approves this exact pending expansion request: its pinned
+        // revision, repository, generation, commit and access stay unchanged.
+        if !same_pin(&previous) || previous["project_revision"] != json!(target.revision) {
+            return Err(conflict(
+                "pending workspace request does not match the approved scope",
+            ));
+        }
+        let approved = sqlx::query(
+            "UPDATE task_workspace_sources SET state='approved',approved_by=$5
+             WHERE home_project_id=$1 AND task_id=$2 AND target_project_id=$3
+             AND project_revision=$4 AND state='pending'",
+        )
+        .bind(body.home_project_id)
+        .bind(body.task_id)
+        .bind(body.target_project_id)
+        .bind(target.revision as i64)
+        .bind(actor.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        if approved.rows_affected() != 1 {
+            return Err(conflict("workspace request changed or was already decided"));
+        }
+    } else {
+        if previous["state"] != "approved"
+            || !same_pin(&previous)
+            || previous["project_revision"] == json!(target.revision)
+        {
+            return Err(conflict(
+                "workspace source is not a stale approval or pending request for this exact scope",
+            ));
+        }
+        let pin = SourcePin {
+            project_id: body.target_project_id,
+            project_revision: target.revision,
+            repository_id: target.binding.repository_id,
+            binding_generation: target.binding.repository_binding_generation,
+            commit: previous["commit_oid"]
+                .as_str()
+                .ok_or(AppError::Internal)?
+                .into(),
+            access: body.access,
+        };
+        pin.validate(&target).map_err(conflict)?;
+        sqlx::query(
+            "UPDATE task_workspace_sources SET project_revision=$4,approved_by=$5
+            WHERE home_project_id=$1 AND task_id=$2 AND target_project_id=$3",
+        )
+        .bind(body.home_project_id)
+        .bind(body.task_id)
+        .bind(body.target_project_id)
+        .bind(target.revision as i64)
+        .bind(actor.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    }
     let id = Uuid::new_v4();
     let supervisor = aq_supervisor_control::read::acting_supervisor();
     sqlx::query("INSERT INTO command_audit(audit_id,recorded_at_ms,caller_kind,caller_id,task_id,project_id,

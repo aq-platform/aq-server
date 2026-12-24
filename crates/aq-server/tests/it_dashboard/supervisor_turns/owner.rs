@@ -1,4 +1,3 @@
-#![cfg(feature = "supervisor_full_access")]
 //! The owner bridge (`/v1/supervisor/owner`) on the machine listener: a
 //! supervisor bearer with the `owner` scope reaches the live owner app as the
 //! owner who approved the supervisor, and nothing else does.

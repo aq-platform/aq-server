@@ -15,7 +15,7 @@ release = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(release)
 
 COMMIT = "a" * 40
-PRE_CUTOVER_FEATURES = "project_environments,supervisor_full_access"
+PRE_CUTOVER_FEATURES = "project_environments,scoped_playbooks"
 FEATURES = PRE_CUTOVER_FEATURES + ",provider_records"
 STATE_FORMAT = "235"
 SERVER_MANIFEST = b'{"schemaVersion":2}'
@@ -49,6 +49,8 @@ class ImagePairTests(unittest.TestCase):
         }
         self.server_manifest = SERVER_MANIFEST
         self.receipt_available = True
+        self.not_found = {}
+        self.sleeps = []
         self.signature_valid = True
         self.import_help = b"Usage: aq-server import-provider-config --vault <VAULT>"
         self.ping_response = b'{"jsonrpc":"2.0","id":1,"result":{}}\n'
@@ -58,6 +60,7 @@ class ImagePairTests(unittest.TestCase):
         self.enterContext(redirect_stdout(self.stdout))
         self.enterContext(redirect_stderr(self.stderr))
         self.enterContext(patch.object(release, "run", self.run_command))
+        self.enterContext(patch.object(release.time, "sleep", self.sleeps.append))
 
     @property
     def receipt_ref(self):
@@ -87,6 +90,11 @@ class ImagePairTests(unittest.TestCase):
     def docker(self, *args, input=None):
         self.commands.append(args)
         match args:
+            case ("buildx", "imagetools", "inspect", "--raw", tag) if self.not_found.get(tag, 0):
+                failure = self.not_found[tag]
+                if failure is not True:
+                    self.not_found[tag] -= 1
+                raise subprocess.CalledProcessError(1, args, b"", f"ERROR: {tag}: not found\n".encode())
             case ("buildx", "imagetools", "inspect", "--raw", tag) if tag == RECEIPT_TAG:
                 if not self.receipt_available:
                     raise subprocess.CalledProcessError(1, args)
@@ -253,6 +261,48 @@ class ImagePairTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "receipt does not name the verified supervisor digest"):
             self.publish()
         self.assertEqual(self.stdout.getvalue(), "")
+
+    def inspects(self, tag):
+        return [c for c in self.commands if c[:4] == ("buildx", "imagetools", "inspect", "--raw") and c[4] == tag]
+
+    def test_publish_retries_not_found_reads_until_the_tags_appear(self):
+        self.not_found = {SERVER_TAG: 2, RECEIPT_TAG: 3}
+        self.publish()
+        self.assertEqual(len(self.inspects(SERVER_TAG)), 3)
+        self.assertEqual(len(self.inspects(RECEIPT_TAG)), 4)
+        self.assertEqual(len(self.sleeps), 5)
+        self.assertIn(self.receipt_ref, self.stdout.getvalue())
+
+    def test_publish_gives_up_naming_the_tag_when_not_found_persists(self):
+        for tag in (SERVER_TAG, RECEIPT_TAG):
+            with self.subTest(tag=tag):
+                self.commands.clear()
+                self.sleeps.clear()
+                self.not_found = {tag: True}
+                with self.assertRaisesRegex(ValueError, f"{tag}: still not found"):
+                    self.publish()
+                self.assertEqual(len(self.inspects(tag)), release.PROPAGATION_TRIES)
+                self.assertEqual(len(self.sleeps), release.PROPAGATION_TRIES - 1)
+
+    def test_publish_does_not_retry_other_read_errors(self):
+        self.receipt_available = False
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.publish()
+        self.assertEqual(len(self.inspects(RECEIPT_TAG)), 1)
+        self.assertEqual(self.sleeps, [])
+
+    def test_publish_does_not_retry_a_wrong_digest(self):
+        self.server_manifest = b"{}"
+        with self.assertRaisesRegex(ValueError, "tag does not resolve"):
+            self.publish()
+        self.assertEqual(len(self.inspects(SERVER_TAG)), 1)
+        self.assertEqual(self.sleeps, [])
+
+    def test_resolve_does_not_retry_not_found(self):
+        self.not_found = {RECEIPT_TAG: True}
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.resolve()
+        self.assertEqual(len(self.inspects(RECEIPT_TAG)), 1)
 
 
 if __name__ == "__main__":

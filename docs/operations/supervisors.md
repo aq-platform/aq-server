@@ -95,10 +95,30 @@ supervisor comments or answered questions change, or when an owner question
 is asked or answered. `task.retry` on a held result runs delivery again
 without starting an agent.
 
-For longer repairs, link a real prerequisite with `task.dependency.add`. Use
-`resume_held` only for an eligible override you can authorize. For a held
-result, verify the dependency: delivery decides again when it clears. Verify
-pickup after the prerequisite clears.
+For longer repairs, link a real prerequisite with `task.dependency.add` in the
+same project or `task.dependency.cross_project.add` for another project. Both
+accept a task held by a stopped or finished attempt, including `result_ready`
+and `replacement_facts_ready`. Leave `resume_held` false: the edge preserves
+the existing attempt claim and delivery state, and the next admission waits
+until the blocker is satisfied. Use `resume_held` only for an eligible limit
+override you can authorize; it can reject a finished-result hold as
+`task_not_held`. Delivery decides again when a held result's dependency clears.
+Verify pickup after the prerequisite clears.
+
+Every non-confirmed disposition from these two commands includes `reason`:
+
+- `version_mismatch`: refresh the task version and review before submitting again.
+- `task_held_by_attempt`: a running attempt prevents a cross-project edit.
+- `blocker_not_visible`: the blocker project binding is unavailable. A local
+  blocker outside the project is refused before admission as `blocker_not_in_project`.
+- `graph_rejected`: Graph refused the edge (for example, a cycle or inaccessible blocker).
+- `dependency_conflict`: local contention or project state prevents the edit.
+- `invalid_dependency`: the dependency is invalid.
+- `operation_pending` or `effect_unknown`: look up the original operation ID;
+  do not submit a second operation to resolve an uncertain effect.
+
+An ineligible `resume_held` request carries its specific limit or safety hold
+code, such as `task_not_held` or `stall_quarantined`.
 
 ## Asking the owner
 
@@ -293,7 +313,7 @@ throughout recovery.
 
 ### Claude repository access
 
-With both `supervisor_full_access` and `delivery_playbook` enabled, Claude can
+With `delivery_playbook` enabled, Claude can
 use `repo_sync` to fetch the latest trees of `main` and AQ task branches for an
 authorized project. Run it again to refresh the trees. In the same turn,
 `repo_read` lists a directory or reads one tracked UTF-8 file. Use an empty path
@@ -655,6 +675,49 @@ Automatic delivery continues using its own GraphQL enqueue path; it does not
 invoke this operator command. Successful receipts are retained in the existing
 command audit, and the same operation ID replays the answer.
 
+### Tell an AQ merge-gate withdrawal from a dequeue
+
+GitHub reports every removal from the merge queue that is not a merge, a
+conflict or a failed check as `manual`, with the GitHub App as the actor.
+AQ's own merge gate makes such removals too. A merge gate can hold a result
+after AQ enqueued its pull request: a prerequisite task is not delivered
+(`task_dependencies_unmet`), or Graph refused the task's completion
+(`graph_version_conflict`, `graph_completion_receipt_conflict`). Delivery then
+takes the entry back out, so the queue cannot land a held result. The GitHub
+timeline looks the same for all of these removals. Use AQ's records to tell
+them apart:
+
+| Who removed it | Durable record | Where it shows |
+| --- | --- | --- |
+| AQ's merge gate | `delivery_queue_withdrawals` row and a task comment from `system` (`AQ delivery withdrew pull request #N ...`) | `task.work` readiness reason `aq_merge_gate_withdrawal`, and `result.publication.show` `delivery_holds` |
+| Owner or global supervisor (`pull_request.dequeue`) | `command_audit` row for `pull_request.dequeue` and a `pull_request_interventions` receipt | `task.work` delivery history (`pull_request_interventions`); the merge ends `not_mergeable` with `merge_queue_manual_removal`, and a later merge of the same head holds as `supervisor_dequeued` |
+| Anyone else, for example a click in GitHub's UI | none in AQ | the merge ends `not_mergeable` with `merge_queue_manual_removal` and `provenance unknown` in its detail |
+
+A merge-gate withdrawal record names the task, the result (`result_id`,
+`result_revision`), the task version, the attempt, the merge operation, the
+pull request, the head, the hold (`hold_code`) and `withdrawn_at_ms`. The
+readiness reason has `blocker_owner: aq_delivery` and a `required_action`:
+
+- A transient hold (`transient: true`, `wake_condition:
+  merge_gate_hold_clears`; today only `task_dependencies_unmet`) keeps the
+  merge operation running. When the hold clears and the pull request head
+  has not changed, the same operation puts the same head back in the merge
+  queue once. The record is then resolved as `re_enqueued` and leaves
+  readiness. Nothing needs to be done. If the head changed in the meantime,
+  the merge ends as `head_changed`, as it does for any other moved head.
+- Any other hold (`wake_condition: owner_action`) does not clear on its own.
+  The merge ends `not_mergeable` and the result stays held. Resolve the
+  named hold, then confirm a `task.retry` with enqueue, or use
+  `pull_request.enqueue` on the recorded head. A transient hold whose merge
+  operation ended before the hold cleared shows the same way.
+
+A withdrawal leaves readiness when it is resolved, when its result merges,
+when a later merge operation of the task starts, or when an owner or
+supervisor closes, dequeues or enqueues the pull request after the
+withdrawal. Supervisor dequeues (`supervisor_dequeued`) do not create a
+withdrawal record. They keep their head fenced until a confirmed
+`task.retry` requests enqueue.
+
 ### Reconcile obsolete merge queue runs
 
 When a queue rebuild leaves old runs waiting for runners, run
@@ -875,6 +938,10 @@ server-recorded worker starts.
 ```sh
 cargo test -p aq-server --locked --test it_profiled stalled_repair_survives_restart_and_closes_after_three_worker_starts
 ```
+
+To get a finding, a recovery receipt and a downstream Started receipt from a
+deployed server without touching real work, run the
+[stall-and-recovery drill](stall-recovery-drill.md) on a disposable project.
 
 ## Answer implementation questions
 
