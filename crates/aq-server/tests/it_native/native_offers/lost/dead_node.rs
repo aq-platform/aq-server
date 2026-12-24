@@ -50,6 +50,11 @@ async fn assert_held(c: &Case, attempt: Uuid) {
 async fn global_release_records_evidence_and_repeats_without_another_release() {
     let (mut c, offer) = native_offer::published().await;
     let attempt = running(&mut c, &offer).await;
+    let mut conn = c.env.env.pool.acquire().await.unwrap();
+    aq_machine_control::claim_key(&mut conn, c.env.env.node, "recovery-worker")
+        .await
+        .unwrap();
+    drop(conn);
     let app = machine(&c).await;
     let token = supervisor_token(&c.env.env.state, &c.env.env.pool, None).await;
     heartbeat(&c, 301).await;
@@ -152,10 +157,10 @@ async fn project_supervisor_and_viewer_cannot_release_dead_nodes() {
     assert_held(&c, attempt).await;
     let owner = aq_server::build_admin_router(c.env.env.state.clone());
     let operation = Uuid::new_v4();
-    let machine = target(&c).await;
+    let machine_id = target(&c).await;
     let action = json!({"operation_id":operation,"kind":"worker.revoke",
-        "subject":{"entity_type":"machine","id":machine},"expected_versions":{},
-        "payload":{"operation_id":operation,"machine":machine}});
+        "subject":{"type":"machine","id":machine_id},"expected_versions":{},
+        "payload":{"operation_id":operation,"machine":machine_id}});
     let (status, body) = command(
         &c,
         &machine(&c).await,
@@ -279,6 +284,34 @@ async fn successor(c: &mut Case, predecessor: Uuid) {
         .record_heartbeat(node.id, "0.1.0", 1, now)
         .await
         .unwrap();
+    // Enroll the replacement in this fixture's engineering placement and
+    // synthetic credential policy, just as the original worker was enrolled.
+    let old_node = c.env.env.node;
+    let mut config = (*c.env.env.state.config).clone();
+    config
+        .projects
+        .worker_groups
+        .get_mut("engineering")
+        .unwrap()
+        .push(node.id);
+    let mut intelligence = config.intelligence.as_ref().unwrap().config.clone();
+    intelligence.revision += 1;
+    for credential in &mut intelligence.credentials {
+        if credential.allowed_node_ids.contains(&old_node) {
+            credential.allowed_node_ids.push(node.id);
+        }
+    }
+    crate::common::selection::replace_startup_registry(&mut config, intelligence.load().unwrap());
+    c.env.env.state.config = std::sync::Arc::new(config);
+    let owner_app = aq_server::build_admin_router(c.env.env.state.clone());
+    let registered = crate::common::selection::call(
+        &owner_app,
+        "/api/intelligence/register",
+        Some(json!({})),
+        "owner@localhost",
+    )
+    .await;
+    assert_eq!(registered.0, StatusCode::OK, "{:?}", registered.1);
     c.env.env.node = node.id;
     c.env.env.credential = credential;
     c.request.identity = registration.identity;
