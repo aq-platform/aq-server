@@ -93,6 +93,24 @@ Use an HTTPS Graph origin or a loopback HTTP listener. The owner is the actor pr
 
    Use `request_changes` to leave the approval and cleanup draft. Approval records the verified decision, completes the protected prerequisite and activates the existing cleanup task in one Graph batch. The protected draft closure task keeps the epic open even if the cleanup agent's result settles early. All three tasks have deterministic IDs, or the two explicitly adopted IDs.
 
+## Production feature string in the cleanup
+
+When the retired flag is in AQ Server's production feature string
+(`CARGO_FEATURES` in `.github/workflows/server-image.yml`), the cleanup changes
+how production is built, and the host release adapter pins that string.
+
+1. In the cleanup PR, remove the flag from `CARGO_FEATURES` and from
+   `PRODUCTION_FEATURES` in `scripts/release-pair.py`. The CI lint check
+   (`python3 -I scripts/release-pair.py check-workflow`) fails if only one of
+   them changes.
+2. After it merges, **before the first deploy of the retiring commit**,
+   the owner updates the host adapter's feature string. Follow
+   [Owner steps when `CARGO_FEATURES` changes](host-control.md#owner-steps-when-cargo_features-changes).
+   `server.release_checks` for that commit shows `production_features_changed`
+   until then. A deploy without the update fails `build_failed` in `prepare`.
+3. Update operations documents that quote the old string in the same PR
+   (`docs/operations/host-control.md`, `docs/operations/supervisor-release-cache.md`).
+
 ## Record evidence and close
 
 Use `retirement evidence REGISTRATION evidence.json` for each receipt below. Every manifest includes `kind`, `approval_revision` and `evidence`, an object with the retained `artifact_id` and its content `sha256` as in the decision manifest. These are owner attestations about artifacts inspected by the owner. Graph records the provenance and owner verification. Preserve the referenced bytes separately and confirm they match the cited digests before recording them.

@@ -263,5 +263,44 @@ class ReleaseTests(unittest.TestCase):
             release.verify_fleet(BASE_ID, FLEET_ID, NATIVES)
 
 
+class ProductionFeatureTests(unittest.TestCase):
+    WORKFLOW_TEXT = (
+        "env:\n  SERVER_REPO: ghcr.io/aq-platform/aq-server\n"
+        "  CARGO_FEATURES: {features}\n  CARGO_PROFILE: ci-image\n"
+        "jobs:\n  image:\n    steps:\n      - with:\n          build-args: |\n"
+        "            CARGO_FEATURES=${{{{ env.CARGO_FEATURES }}}}\n"
+    )
+
+    def text(self, features):
+        return self.WORKFLOW_TEXT.format(features=features)
+
+    def test_the_checked_in_workflow_builds_the_production_features(self):
+        workflow = Path(__file__).resolve().parent.parent / release.WORKFLOW
+        self.assertEqual(release.check_workflow(workflow.read_text()), release.PRODUCTION_FEATURES)
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            self.assertEqual(release.main(["check-workflow"]), 0)
+        self.assertEqual(stdout.getvalue(), release.PRODUCTION_FEATURES + "\n")
+
+    def test_a_changed_workflow_feature_string_fails_until_the_constant_follows(self):
+        for features in ("project_environments,scoped_playbooks",
+                         release.PRODUCTION_FEATURES + ",supervisor_full_access"):
+            with self.subTest(features=features), self.assertRaisesRegex(ValueError, "host release adapter"):
+                release.check_workflow(self.text(features))
+        self.assertEqual(release.check_workflow(self.text(f'"{release.PRODUCTION_FEATURES}"')),
+                         release.PRODUCTION_FEATURES)
+
+    def test_missing_or_duplicate_entries_are_refused(self):
+        for text in ("env:\n  CARGO_PROFILE: ci-image\n", self.text("a") + "  CARGO_FEATURES: b\n"):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "one CARGO_FEATURES entry"):
+                release.workflow_features(text)
+
+    def test_features_prints_the_constant(self):
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            self.assertEqual(release.main(["features"]), 0)
+        self.assertEqual(stdout.getvalue(), release.PRODUCTION_FEATURES + "\n")
+
+
 if __name__ == "__main__":
     unittest.main()
