@@ -260,3 +260,12 @@ functional repair remain unverified. The next action belongs to the
 authorized operator selected in the answered question, with Dashboard
 release coordination if the installed UI is the old bundled build. The
 task remains open for those diagnostics and the normal refresh/readback.
+
+AQ accepted operational wait `ba746f2a-72af-4a4c-9b1a-652964a15ff4`
+for the next authorized message on this task's mailbox thread after cursor
+`3`. This waits for operator evidence or an explicit continuation directive;
+it does not reopen or replace the answered owner question. Independent
+checks have finished, and no build or test is left running. The final main
+fetch still returned `c3bf8b40`, whose ancestry was also verified against
+AQ-retained evidence commit `d98e5f9c`. The complete diff passed
+`git -c safe.directory=/aq/git-source --git-dir=/aq/git-source diff --check main d98e5f9c939e875c97aa863e9b92f9c3c4cd76fa`.
