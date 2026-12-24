@@ -37,7 +37,11 @@ env:
   # The host release adapter pins this exact string: change PRODUCTION_FEATURES
   # in scripts/release-pair.py with it (CI checks) and have the owner update the
   # adapter before the deploy (docs/operations/host-control.md).
-  CARGO_FEATURES: project_environments,provider_records,scoped_playbooks
+  # supervisor_full_access is a host-adapter compatibility flag with no code
+  # gated on it: both images' io.agent-q.supervisor-features label must stay
+  # this exact string until the host-owned release adapter expects otherwise
+  # (docs/operations/automated-deploy.md#compatibility-feature-label).
+  CARGO_FEATURES: project_environments,supervisor_full_access,provider_records,scoped_playbooks
   # The profile aq's images have always used (AGENTS.md "Docker images");
   # release.yml builds `release`.
   CARGO_PROFILE: ci-image
@@ -59,6 +63,8 @@ jobs:
       - name: Test release image verification and the deploy script
         run: |
           python3 scripts/check-deployment-names.py
+          python3 scripts/check-compat-features.py
+          python3 scripts/test-compat-features.py
           python3 scripts/test-release-pair.py
           python3 scripts/test-release-images.py
           python3 scripts/test-environment-base.py
