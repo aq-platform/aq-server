@@ -54,3 +54,12 @@ and rechecks the current sharing policy. A changed repository or access needs
 a new source request and review. The audit records the decision ID, answered
 revision, approved scope and previous source. AQ then rechecks the task's
 `workspace_binding_reapproved` wake condition.
+
+The same command approves a **pending** source request (a task held on
+`workspace_expansion_approval_pending`) when the answered scope names it
+exactly: the request must be pending at the current target binding revision,
+with the current repository and binding generation and the same access. AQ
+marks that request approved without changing its pinned commit, records the
+same audit with the pending request as the previous source, and the task
+wakes on `workspace_request_approved`. A pending request for another task,
+another target revision or wider access than the answer approves is refused.
