@@ -110,8 +110,18 @@ async fn inspect(
     let mut evidence = publication::inspect(&s.store.pool, &id, q.after)
         .await
         .map_err(error)?;
-    evidence["delivery_holds"] =
-        serde_json::json!(crate::delivery_holds::inspect(&s, key.0, id.task_id).await?);
+    let mut holds = crate::delivery_holds::inspect(&s, key.0, id.task_id).await?;
+    // Task daa6cfd5: AQ's own merge-gate withdrawals from the merge queue.
+    let mut conn = s.store.pool.acquire().await.map_err(db)?;
+    holds.extend(
+        aq_delivery::queue_withdrawals::open(&mut conn, id.task_id)
+            .await
+            .map_err(db)?
+            .into_iter()
+            .filter(|w| w["result_id"] == serde_json::json!(id.report_id)),
+    );
+    drop(conn);
+    evidence["delivery_holds"] = serde_json::json!(holds);
     if let Some(original) = q.publication_operation_id {
         let operations = ServerDelivery::new(s.clone());
         let target = operations
