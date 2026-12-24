@@ -1159,6 +1159,7 @@ dependencies = [
  "http-body",
  "http-body-util",
  "jsonwebtoken",
+ "log",
  "nix",
  "png",
  "rand 0.8.8",

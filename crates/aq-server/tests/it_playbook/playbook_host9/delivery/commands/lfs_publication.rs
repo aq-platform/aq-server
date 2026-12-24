@@ -53,7 +53,10 @@ impl Publication {
         }
     }
 
-    fn journal(&self, code: &str) -> Value {
+    /// The journal aq-git 71a9f7bd3 keeps after a failed upload: pending at
+    /// `lfs_range_validated`, with no error. Only the failed `publish` reply
+    /// carries the code.
+    fn journal(&self) -> Value {
         let target = default_target();
         let branch = aq_delivery::commands::task_branch(
             self.request["task"].as_str().unwrap().parse().unwrap(),
@@ -64,14 +67,20 @@ impl Publication {
             "expected_old":{"algorithm":"sha1","hex":"0".repeat(40)}}});
         payload.sort_all_objects();
         let digest = aq_admission::Digest::of(&serde_json::to_vec(&payload).unwrap());
-        json!({"version":1,"id":self.operation,"generation":2,"status":"pending","phase":"intent",
+        json!({"version":1,"id":self.operation,"generation":2,"status":"pending","phase":"lfs_range_validated",
             "payload_hash":digest.as_str(),"payload":payload,"result":null,
-            "error":{"code":code,"message":"private fixture response","details":{"url":"https://private.invalid"}},"metadata":{}})
+            "error":null,"metadata":{}})
     }
 
     /// No mutations are allowed: the gate reads only this original journal
     /// and the peer's capability advertisement. Return every request for scope checks.
-    async fn check(&self, journal: Value, request: &Value, at: i64) -> (bool, Vec<Value>) {
+    async fn check(
+        &self,
+        journal: Value,
+        request: &Value,
+        failure: Option<&str>,
+        at: i64,
+    ) -> (bool, Vec<Value>) {
         let socket = self.dir.path().join("git.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -102,6 +111,7 @@ impl Publication {
             &socket,
             &default_target(),
             FrozenCommand::new(self.operation, "branch.publish", request),
+            failure,
             at,
         )
         .await
@@ -195,10 +205,15 @@ async fn lfs_publication_failure_keeps_the_original_operation_and_redacted_recov
     .into_iter()
     .enumerate()
     {
-        let journal = f.journal(code);
+        let journal = f.journal();
         let request = f.request().await;
         let (held, seen) = f
-            .check(journal.clone(), &request, at + index as i64 * 10_000)
+            .check(
+                journal.clone(),
+                &request,
+                Some(code),
+                at + index as i64 * 10_000,
+            )
             .await;
         assert!(held);
         assert_eq!(seen.len(), 3);
@@ -220,10 +235,11 @@ async fn lfs_publication_failure_keeps_the_original_operation_and_redacted_recov
         assert!(wait["next_action"].as_str().unwrap().len() > 20);
         assert!(wait["next_check_at_ms"].as_i64().unwrap() > at);
         assert!(!saved.to_string().contains("private"));
+        // A lost reply names no cause: the wait keeps the one it has.
         // Reconstructing the gate uses durable state and preserves unchanged
         // escalation identity and the original publication payload.
         assert!(
-            f.check(journal, &saved, at + index as i64 * 10_000 + 5000)
+            f.check(journal, &saved, None, at + index as i64 * 10_000 + 5000)
                 .await
                 .0
         );
@@ -256,6 +272,7 @@ async fn lfs_publication_failure_keeps_the_original_operation_and_redacted_recov
             &f.dir.path().join("unavailable.sock"),
             &default_target(),
             FrozenCommand::new(f.operation, "branch.publish", &saved),
+            None,
             at + 100_000,
         )
         .await
@@ -298,11 +315,21 @@ async fn lfs_publication_wait_does_not_authorize_dispatched_stale_or_other_sourc
         ("payload_hash", json!("b".repeat(64))),
         ("id", json!(Uuid::new_v4())),
     ] {
-        let mut journal = f.journal("lfs_remote_denied");
+        let mut journal = f.journal();
         journal[field] = value;
         assert!(
-            !f.check(journal, &f.request, f.h.clock()).await.0,
+            !f.check(journal, &f.request, Some("lfs_remote_denied"), f.h.clock())
+                .await
+                .0,
             "{field}"
+        );
+    }
+    // Neither an unnamed first failure nor an unlisted code starts a wait.
+    for failure in [None, Some("unrecognized_private_error")] {
+        assert!(
+            !f.check(f.journal(), &f.request, failure, f.h.clock())
+                .await
+                .0
         );
     }
     assert!(f.request().await.get("lfs_publication_wait").is_none());
@@ -315,6 +342,7 @@ async fn lfs_publication_wait_does_not_authorize_dispatched_stale_or_other_sourc
             &socket,
             &default_target(),
             FrozenCommand::new(f.operation, "branch.publish", &moved),
+            Some("lfs_remote_denied"),
             f.h.clock()
         )
         .await
