@@ -15,8 +15,15 @@ pub enum Error {
     Missing,
     #[error("project or task cannot be edited now")]
     Conflict,
+    /// The running attempt that holds the task; stopping it settles the refusal.
     #[error("a running attempt holds the task")]
-    AttemptHoldsTask,
+    AttemptHoldsTask(Uuid),
+    /// Another dependency edit or offer holds the task's lock; nothing changed.
+    #[error("another dependency edit holds the task")]
+    Busy,
+    /// The project (subject or blocker) whose binding is disabled.
+    #[error("project execution is disabled")]
+    ProjectDisabled(Uuid),
     #[error("dependency service unavailable")]
     Unavailable,
 }
@@ -122,18 +129,20 @@ pub async fn bindings(conn: &mut PgConnection, ids: &[Uuid]) -> Result<HashMap<U
 
 /// A stopped or finished holder can accept blockers for its next admission.
 /// Unknown execution state remains busy. Keep removals fenced by every claim.
-async fn busy_for_add(conn: &mut PgConnection, task: Uuid) -> Result<bool> {
+/// Returns the holding attempt that still refuses an add.
+async fn busy_for_add(conn: &mut PgConnection, task: Uuid) -> Result<Option<Uuid>> {
     Ok(sqlx::query_scalar(
-        "SELECT EXISTS(SELECT FROM execution_attempts e
+        "SELECT e.attempt_id FROM execution_attempts e
          LEFT JOIN profiled_authority_hot h USING(attempt_id)
          WHERE e.task_id=$1 AND e.holds_task
          AND COALESCE(h.state->>'status',e.state->>'status','unknown')
              NOT IN ('finished','declined','never_granted')
          AND COALESCE(h.state#>>'{stop,kind}',e.state#>>'{stop,kind}','unknown')
-             NOT IN ('stopped','not_started'))",
+             NOT IN ('stopped','not_started')
+         ORDER BY e.attempt_id LIMIT 1",
     )
     .bind(task)
-    .fetch_one(conn)
+    .fetch_optional(conn)
     .await?)
 }
 
@@ -189,8 +198,11 @@ impl Edit {
                     .await?
                     .remove(blocker_project_id)
                     .ok_or(Error::Missing)?;
-                if !scope.enabled || !other.enabled {
-                    return Err(Error::Conflict);
+                if !scope.enabled {
+                    return Err(Error::ProjectDisabled(project));
+                }
+                if !other.enabled {
+                    return Err(Error::ProjectDisabled(*blocker_project_id));
                 }
                 (
                     *operation_id,
@@ -215,20 +227,19 @@ impl Edit {
             return Err(Error::Invalid);
         }
         if !lock_task(conn, task).await? {
-            return Err(Error::Conflict);
+            return Err(if matches!(self, Self::Add { .. }) {
+                Error::Busy
+            } else {
+                Error::Conflict
+            });
         }
         if !resume_held {
-            let held = if matches!(self, Self::Add { .. }) {
-                busy_for_add(conn, task).await?
-            } else {
-                busy(conn, task).await?
-            };
-            if held {
-                return Err(if matches!(self, Self::Add { .. }) {
-                    Error::AttemptHoldsTask
-                } else {
-                    Error::Conflict
-                });
+            if matches!(self, Self::Add { .. }) {
+                if let Some(attempt) = busy_for_add(conn, task).await? {
+                    return Err(Error::AttemptHoldsTask(attempt));
+                }
+            } else if busy(conn, task).await? {
+                return Err(Error::Conflict);
             }
         }
         Ok(
@@ -306,7 +317,7 @@ impl Page {
             }
             let can_add = self.can_add.ok_or(Error::Unavailable)?
                 && scope.enabled
-                && !busy_for_add(conn, task).await?;
+                && busy_for_add(conn, task).await?.is_none();
             json!({"task_id":task,"version":v,"can_add":can_add})
         } else {
             if self.project_id != Some(project) {

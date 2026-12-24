@@ -4358,6 +4358,14 @@
           "maxItems": 100,
           "type": "array"
         },
+        "blocking_refs": {
+          "description": "Non-confirmed only: the subjects that blocked the operation, for example the attempt\nthat holds the task or the blocker that is not visible. Absent when nothing names one.",
+          "items": {
+            "$ref": "#/$defs/EntityRef"
+          },
+          "maxItems": 8,
+          "type": "array"
+        },
         "created_at": {
           "$ref": "#/$defs/Timestamp"
         },
@@ -4413,6 +4421,16 @@
         },
         "scope": {
           "$ref": "#/$defs/Scope"
+        },
+        "settle_command": {
+          "description": "Non-confirmed only: the command that settles the first blocking subject, when one does\n(for example `attempt.cancel` for a running attempt that holds the task).",
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "subject_refs": {
           "items": {

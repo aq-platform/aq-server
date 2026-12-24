@@ -105,14 +105,27 @@ override you can authorize; it can reject a finished-result hold as
 `task_not_held`. Delivery decides again when a held result's dependency clears.
 Verify pickup after the prerequisite clears.
 
-Every non-confirmed disposition from these two commands includes `reason`:
+This includes a paused task whose stopped attempt keeps a blocked or failed
+result that has no delivery decision yet: the edge is added, and the retained
+result, its branch, its delivery state and the pause are unchanged.
+
+Every non-confirmed disposition from these two commands includes `reason`.
+When a subject blocks the edit, `blocking_refs` names it, and `settle_command`
+names the command that settles it, when one exists:
 
 - `version_mismatch`: refresh the task version and review before submitting again.
 - `task_held_by_attempt`: a running attempt prevents a cross-project edit.
-- `blocker_not_visible`: the blocker project binding is unavailable. A local
-  blocker outside the project is refused before admission as `blocker_not_in_project`.
+  `blocking_refs` names the `execution_attempt`. `settle_command` is
+  `attempt.cancel`, or wait for the attempt to stop.
+- `blocker_not_visible`: the blocker project binding is unavailable.
+  `blocking_refs` names the blocker `project` and `task`. A local blocker
+  outside the project is refused before admission as `blocker_not_in_project`.
+- `project_disabled`: the subject or blocker project's execution binding is
+  disabled. `blocking_refs` names that `project`.
+- `busy`: another dependency edit or offer held the task at that moment.
+  Nothing changed. Submit again under a new operation ID.
 - `graph_rejected`: Graph refused the edge (for example, a cycle or inaccessible blocker).
-- `dependency_conflict`: local contention or project state prevents the edit.
+- `dependency_conflict`: other local state prevents the edit.
 - `invalid_dependency`: the dependency is invalid.
 - `operation_pending` or `effect_unknown`: look up the original operation ID;
   do not submit a second operation to resolve an uncertain effect.

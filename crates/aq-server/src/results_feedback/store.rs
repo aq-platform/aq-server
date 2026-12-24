@@ -338,6 +338,8 @@ impl From<StoredOutcome> for Outcome {
             affected_entities: v.affected_entities,
             current_versions: Default::default(),
             reason: None,
+            blocking_refs: vec![],
+            settle_command: None,
             activation: None,
         }
     }

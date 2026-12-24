@@ -87,6 +87,19 @@ pub struct Operation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 64), regex(pattern = "^[a-z][a-z0-9_]*$"))]
     pub reason: Option<String>,
+    /// Non-confirmed only: the subjects that blocked the operation, for example the attempt
+    /// that holds the task or the blocker that is not visible. Absent when nothing names one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 8))]
+    pub blocking_refs: Vec<EntityRef>,
+    /// Non-confirmed only: the command that settles the first blocking subject, when one does
+    /// (for example `attempt.cancel` for a running attempt that holds the task).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        length(min = 1, max = 128),
+        regex(pattern = "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$")
+    )]
+    pub settle_command: Option<String>,
     /// Counts for a confirmed `task.activate.subtree` operation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activation: Option<ActivationCounts>,
@@ -178,6 +191,7 @@ impl Operation {
             && outcome
                 .reason
                 .is_none_or(|r| outcome.disposition != Disposition::Confirmed && valid_reason(r))
+            && outcome.valid_blockers()
             && outcome.activation.is_none_or(|counts| {
                 outcome.disposition == Disposition::Confirmed
                     && counts.activated as usize == outcome.affected_entities.len()
@@ -188,6 +202,8 @@ impl Operation {
             completed.affected_entities = outcome.affected_entities;
             completed.current_versions = outcome.current_versions;
             completed.reason = outcome.reason.map(str::to_owned);
+            completed.blocking_refs = outcome.blocking_refs;
+            completed.settle_command = outcome.settle_command.map(str::to_owned);
             completed.activation = outcome.activation;
         } else {
             completed.disposition = Disposition::Unknown;
@@ -197,6 +213,8 @@ impl Operation {
             && completed.affected_entities == self.affected_entities
             && completed.current_versions == self.current_versions
             && completed.reason == self.reason
+            && completed.blocking_refs == self.blocking_refs
+            && completed.settle_command == self.settle_command
             && completed.activation == self.activation
         {
             return None;
@@ -296,6 +314,10 @@ pub struct Outcome {
     pub current_versions: BTreeMap<String, String>,
     /// Reason code for a non-confirmed operation (see [`Operation::reason`]).
     pub reason: Option<&'static str>,
+    /// Non-confirmed only: what blocked the operation (see [`Operation::blocking_refs`]).
+    pub blocking_refs: Vec<EntityRef>,
+    /// Non-confirmed only: the command that settles the blocker (see [`Operation::settle_command`]).
+    pub settle_command: Option<&'static str>,
     pub activation: Option<ActivationCounts>,
 }
 impl Outcome {
@@ -312,8 +334,28 @@ impl Outcome {
             affected_entities: vec![],
             current_versions: BTreeMap::new(),
             reason: None,
+            blocking_refs: vec![],
+            settle_command: None,
             activation: None,
         }
+    }
+    /// Name the subjects that blocked a non-confirmed outcome and the command that settles them.
+    pub fn blocked_by(
+        mut self,
+        refs: Vec<EntityRef>,
+        settle_command: Option<&'static str>,
+    ) -> Self {
+        self.blocking_refs = refs;
+        self.settle_command = settle_command;
+        self
+    }
+    /// Blockers are bounded, well formed and only explain a non-confirmed outcome.
+    pub fn valid_blockers(&self) -> bool {
+        let named = !self.blocking_refs.is_empty() || self.settle_command.is_some();
+        (!named || self.disposition != Disposition::Confirmed)
+            && self.blocking_refs.len() <= 8
+            && self.blocking_refs.iter().all(EntityRef::valid)
+            && self.settle_command.is_none_or(valid_kind)
     }
     pub fn conflict(current_versions: BTreeMap<String, String>) -> Self {
         Self {

@@ -58,7 +58,11 @@ permitted recovery. Confirmed means only the effects named in that receipt.
 A non-confirmed operation may carry a `reason` code when its domain owner names
 one. `busy` means the owner's rows were contended (for example a machine
 action's 1 s lock timeout): nothing was changed, and a new submission under a
-new operation ID may succeed.
+new operation ID may succeed. A non-confirmed operation may also carry
+`blocking_refs` (up to 8 entity refs that blocked it, for example the
+`execution_attempt` holding the task) and `settle_command` (the command that
+settles the first blocker, for example `attempt.cancel`). Both are absent when
+nothing names a blocker.
 
 Ordinary terminal receipts survive at least 90 days after their last update.
 Pending and unknown operations never expire. Retirement erases response details

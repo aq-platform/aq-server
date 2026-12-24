@@ -55,13 +55,15 @@ impl Outcome {
         });
         let mut next = original.clone();
         let evidence_matches = self.valid_references() && self.valid_versions();
-        let details_match = reason_matches && self.valid_activation();
+        let details_match = reason_matches && self.valid_activation() && self.valid_blockers();
         if evidence_matches && details_match {
             next.disposition = self.disposition;
             next.receipt_refs = self.receipt_refs;
             next.affected_entities = self.affected_entities;
             next.current_versions = self.current_versions;
             next.reason = self.reason.map(str::to_owned);
+            next.blocking_refs = self.blocking_refs;
+            next.settle_command = self.settle_command.map(str::to_owned);
             next.activation = self.activation;
         } else {
             next.disposition = Disposition::Unknown;
@@ -88,6 +90,8 @@ impl Operation {
             recovery: Recovery::LookupOriginal,
             current_versions: Default::default(),
             reason: None,
+            blocking_refs: vec![],
+            settle_command: None,
             activation: None,
             delivery: None,
         }
