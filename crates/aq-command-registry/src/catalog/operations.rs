@@ -104,7 +104,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "task.delivery.release",
         "project.admin",
-        "Attest that a delivery hold's named condition was met for the exact current result and published pull request head. Give evidence and retry with the same operation ID. A result whose attempt no longer holds the task (for example after task.retry) is refused with delivery_result_released, or delivery_result_superseded once a newer attempt started; settle it with task.delivery.settle.",
+        "Attest that a delivery hold's named condition was met for the exact current result and published pull request head. Give evidence and retry with the same operation ID. A hold's retained result, whose attempt task.retry released (task.delivery.show retained_result), is approved by giving the task claim back to that attempt first (custody_reclaimed). Refused with delivery_result_superseded once a newer attempt started, delivery_result_successor_offered while another attempt holds the task, delivery_result_not_held when the hold does not name it or was withdrawn, and delivery_result_already_settled after task.delivery.settle.",
         post_route(
             "/api/projects/{project_id}/tasks/{task_id}/delivery-holds/release",
             &[],
@@ -114,7 +114,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "task.delivery.settle",
         "project.admin",
-        "Settle a delivery hold's retained result as not deliverable: the result whose attempt no longer holds the task (task.delivery.show retained_result, for example after task.retry). Keeps its branch, pull request and retained source. Give evidence and retry with the same operation ID. Refuses the current result (delivery_result_current), any other result (delivery_result_not_retained), a merged one (delivery_result_delivered) and a second settlement (delivery_result_already_settled).",
+        "Settle a delivery hold's retained result as not deliverable: the result whose attempt no longer holds the task (task.delivery.show retained_result, for example after task.retry). Keeps its branch, pull request and retained source. Give evidence and retry with the same operation ID. Before a newer attempt starts, task.delivery.release can deliver it instead. Refuses the current result (delivery_result_current), any other result (delivery_result_not_retained), a merged one (delivery_result_delivered) and a second settlement (delivery_result_already_settled).",
         post_route(
             "/api/projects/{project_id}/tasks/{task_id}/delivery-holds/settle",
             &[],

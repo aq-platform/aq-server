@@ -50,7 +50,7 @@ pub(super) async fn retained_delivery(
     }
     let (result, attempt) = (retained.result_id, retained.attempt_id);
     let message = format!(
-        "{mode} delivery hold {hold} retains result {result} of released attempt {attempt}; see task.delivery.show and settle it with task.delivery.settle first"
+        "{mode} delivery hold {hold} retains result {result} of released attempt {attempt}; see task.delivery.show; approve it with task.delivery.release (which gives the claim back to that attempt) or settle it with task.delivery.settle first"
     );
     Ok(Some(
         crate::dashboard_api::errors::ApiError::new(StatusCode::CONFLICT, RETAINED_DELIVERY, "")

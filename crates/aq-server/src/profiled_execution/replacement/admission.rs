@@ -6,6 +6,9 @@ use aq_delivery::result_guard::RECORDED_POLICY_RETRY_SQL;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+/// The store format that records delivery hold reclaims.
+const RECLAIM_FORMAT: i32 = 352;
+
 pub(crate) async fn result_hold(
     conn: &mut PgConnection,
     task: Uuid,
@@ -13,15 +16,22 @@ pub(crate) async fn result_hold(
 ) -> Result<Option<&'static str>, AppError> {
     // Historical stores retain their original scheduling contract. These
     // joins use the current owner-hold, retry, and checkpoint schema.
-    let current: bool =
-        sqlx::query_scalar("SELECT value::int >= $1 FROM meta WHERE key='state_format_version'")
-            .bind(aq_machine_control::holds::OWNER_HOLDS_FORMAT as i32)
+    let format: i32 =
+        sqlx::query_scalar("SELECT value::int FROM meta WHERE key='state_format_version'")
             .fetch_one(&mut *conn)
             .await
             .map_err(db)?;
-    if !current {
+    if format < aq_machine_control::holds::OWNER_HOLDS_FORMAT as i32 {
         return Ok(None);
     }
+    // A delivery hold release that reclaimed a retried attempt's claim
+    // (Task aaa2b304) withdraws that retry while the attempt holds the task
+    // again: its result waits on delivery as before the retry.
+    let reclaimed = if format >= RECLAIM_FORMAT {
+        "(p.holds_task AND EXISTS(SELECT 1 FROM delivery_admission_reclaims r WHERE r.attempt_id=p.attempt_id))"
+    } else {
+        "FALSE"
+    };
     let single_start = match predecessor {
         Some(attempt) => aq_machine_control::owner_retry::single_start_lineage(conn, task, attempt)
             .await
@@ -31,7 +41,7 @@ pub(crate) async fn result_hold(
     let generation = aq_machine_control::current_lineage_sql!(generation "a");
     let block: Option<Option<String>> = sqlx::query_scalar(&format!(
         "WITH prior AS (
-           SELECT a.attempt_id,{generation} AS generation
+           SELECT a.attempt_id,a.holds_task,{generation} AS generation
            FROM execution_attempts a JOIN profiled_launches l USING(attempt_id)
            WHERE a.task_id=$1 AND ($2::uuid IS NULL OR a.attempt_id=$2)
              AND (a.holds_task OR NOT profiled_never_granted_valid(a.attempt_id))
@@ -43,7 +53,7 @@ pub(crate) async fn result_hold(
            WHEN $2::uuid IS NOT NULL AND EXISTS(SELECT 1 FROM execution_attempts a WHERE a.task_id=$1
              AND a.kind='profiled_v1' AND {generation}>p.generation
              AND (a.holds_task OR NOT profiled_never_granted_valid(a.attempt_id))) THEN 'held'
-           WHEN EXISTS(
+           WHEN (NOT {reclaimed} AND (EXISTS(
              SELECT 1 FROM owner_task_retry_intents i
              WHERE i.task_id=$1 AND i.predecessor=p.attempt_id AND i.released_at IS NOT NULL
            ) OR EXISTS(
@@ -53,7 +63,7 @@ pub(crate) async fn result_hold(
                AND o.recorded_at_ms>=COALESCE((extract(epoch FROM q.created_at)*1000)::bigint,0)
            ) OR EXISTS(
              SELECT 1 FROM task_fresh_starts f WHERE f.task_id=$1 AND f.attempt_id=p.attempt_id
-           ) OR x.attempt_id IS NOT NULL THEN NULL
+           ))) OR x.attempt_id IS NOT NULL THEN NULL
            -- Any disposition ends the lineage, an old hold expiry too: nothing
            -- else would wake its released result.
            WHEN d.decision='held' THEN 'held'

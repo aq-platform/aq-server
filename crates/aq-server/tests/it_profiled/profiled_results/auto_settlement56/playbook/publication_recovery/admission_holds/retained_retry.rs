@@ -3,8 +3,10 @@
 //! The result stayed retained, but no command could deliver or drop it:
 //! `task.needs.set` was refused without detail and `task.delivery.release`
 //! answered a generic conflict. A retained result that is no longer current
-//! is reported, named by the refusals and settled once as not deliverable,
-//! while its branch, pull request and retained source stay in custody.
+//! is reported and named by the refusals. Before a newer attempt exists, its
+//! hold's release gives the claim back to its attempt and delivers it (owner
+//! decision c871db7f, option A); otherwise it is settled once as not
+//! deliverable. Its branch, pull request and retained source stay in custody.
 use super::*;
 use http_body_util::BodyExt;
 
@@ -78,8 +80,9 @@ async fn seed_pinned_export(c: &Case) {
 }
 
 /// A held, green, published result whose queue hold names it, after the
-/// owner's `task.retry` released its attempt. Returns the queue hold.
-async fn retried() -> (Case, Host, Value) {
+/// owner's `task.retry` released its attempt. Returns the queue hold and the
+/// delivery run.
+async fn retried() -> (Case, Host, Value, String) {
     let c = Box::pin(Case::new()).await;
     c.journal.push_allowed.store(true, Ordering::SeqCst);
     c.forge.green_queue.store(true, Ordering::SeqCst);
@@ -134,7 +137,7 @@ async fn retried() -> (Case, Host, Value) {
     };
     assert_eq!(retry["data"]["disposition"], "confirmed", "{retry}");
     assert!(!c.env.holds_task().await, "task.retry released the attempt");
-    (c, host, hold)
+    (c, host, hold, run)
 }
 
 fn settle(c: &Case, hold: &Value, result: Uuid) -> Value {
@@ -166,7 +169,7 @@ async fn assert_custody(c: &Case) {
 
 #[tokio::test]
 async fn a_retained_result_after_retry_is_named_and_settled_as_not_deliverable() {
-    let (c, host, hold) = Box::pin(retried()).await;
+    let (c, host, hold, _run) = Box::pin(retried()).await;
     let scope = json!({"project_id":c.id.project_id,"task_id":c.id.task_id});
 
     // The successor's needs are refused with the hold and result named.
@@ -220,12 +223,6 @@ async fn a_retained_result_after_retry_is_named_and_settled_as_not_deliverable()
     };
     assert!(schema_valid(&show["holds"]), "schema: {show}");
 
-    // Approving the exact old revision names why it cannot be approved.
-    let approval = release(&c, &hold, c.id.report_id, Some(&c.id.head));
-    let (status, refused) = command(&c.env.f.state, "task.delivery.release", approval).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
-    assert_eq!(refused["error"], "delivery_result_released", "{refused}");
-
     // The current revision and an unknown result cannot be settled.
     let other = settle(&c, &hold, Uuid::new_v4());
     let (status, refused) = command(&c.env.f.state, "task.delivery.settle", other).await;
@@ -263,6 +260,19 @@ async fn a_retained_result_after_retry_is_named_and_settled_as_not_deliverable()
     assert_eq!(retained["settlement"], saved);
     assert!(schema_valid(&show["holds"]), "schema: {show}");
 
+    // A settled result is not approved for delivery any more.
+    let approval = release(&c, &hold, c.id.report_id, Some(&c.id.head));
+    let (status, refused) = command(&c.env.f.state, "task.delivery.release", approval).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(
+        refused["error"], "delivery_result_already_settled",
+        "{refused}"
+    );
+    assert!(
+        !c.env.holds_task().await,
+        "the refused release changed no claim"
+    );
+
     // Nothing was published, enqueued, closed or dropped.
     poll_again(&c);
     host.pass().await;
@@ -271,7 +281,7 @@ async fn a_retained_result_after_retry_is_named_and_settled_as_not_deliverable()
 
 #[tokio::test]
 async fn a_retained_result_is_superseded_once_a_newer_attempt_starts() {
-    let (c, _host, hold) = Box::pin(retried()).await;
+    let (c, _host, hold, _run) = Box::pin(retried()).await;
     // A newer attempt of the task, granted after the release.
     let newer = Uuid::new_v4();
     sqlx::query(
@@ -308,5 +318,162 @@ async fn a_retained_result_is_superseded_once_a_newer_attempt_starts() {
     )
     .await;
     assert_eq!(saved["result_id"], json!(c.id.report_id));
+    assert_custody(&c).await;
+}
+
+/// Owner decision c871db7f (option A): before a newer attempt exists, the
+/// hold's release of the retained result gives the task claim back to its
+/// released attempt and approves it, so delivery enqueues the exact PR head.
+#[tokio::test]
+async fn a_released_retained_result_is_reclaimed_and_enqueued_through_its_hold() {
+    use aq_server::profiled_execution::replacement::{self, Assessment};
+    let (c, host, hold, run) = Box::pin(retried()).await;
+    let scope = json!({"project_id":c.id.project_id,"task_id":c.id.task_id});
+
+    // A hold that did not name the result cannot approve it.
+    let later = super::hold(c.id.project_id, c.id.task_id, "queue", "after the retry");
+    let recorded = apply(&c, "task.delivery.hold", later.clone()).await;
+    assert_eq!(recorded["activation"]["result_id"], Value::Null);
+    let other = release(&c, &later, c.id.report_id, Some(&c.id.head));
+    let (status, refused) = command(&c.env.f.state, "task.delivery.release", other).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"], "delivery_result_not_held", "{refused}");
+    // That hold also keeps the queue closed until it is withdrawn.
+    let withdrawal = json!({"project_id":c.id.project_id,"task_id":c.id.task_id,
+        "operation_id":Uuid::new_v4(),"hold_id":later["operation_id"],
+        "reason":"Recorded after the retry; it does not review this result"});
+    apply(&c, "task.delivery.withdraw", withdrawal).await;
+    let withdrawn = release(&c, &later, c.id.report_id, Some(&c.id.head));
+    let (status, refused) = command(&c.env.f.state, "task.delivery.release", withdrawn).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"], "delivery_result_not_held", "{refused}");
+    // A stale head is refused, and the claim is not reclaimed by a refusal.
+    let stale = release(&c, &hold, c.id.report_id, Some(&"5".repeat(40)));
+    let (status, refused) = command(&c.env.f.state, "task.delivery.release", stale).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert!(!c.env.holds_task().await);
+
+    let approval = release(&c, &hold, c.id.report_id, Some(&c.id.head));
+    let saved = apply(&c, "task.delivery.release", approval.clone()).await;
+    assert_eq!(saved["result_id"], json!(c.id.report_id));
+    assert_eq!(saved["published_head"], json!(c.id.head));
+    let reclaimed = &saved["custody_reclaimed"];
+    assert_eq!(reclaimed["attempt_id"], json!(c.id.attempt_id), "{saved}");
+    assert_eq!(reclaimed["result_id"], json!(c.id.report_id));
+    assert_eq!(reclaimed["hold_id"], hold["hold_id"]);
+    assert_eq!(reclaimed["operation_id"], approval["operation_id"]);
+    assert!(c.env.holds_task().await, "the release reclaimed the claim");
+    // Idempotent by operation ID; a changed replay is refused.
+    assert_eq!(
+        apply(&c, "task.delivery.release", approval.clone()).await,
+        saved
+    );
+    let mut changed = approval;
+    changed["evidence"] = json!("A different attestation");
+    let (status, _) = command(&c.env.f.state, "task.delivery.release", changed).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // The result is current again, and the hold reports the reclaim.
+    let show = apply(&c, "task.delivery.show", scope).await;
+    let held = show["holds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["hold_id"] == hold["hold_id"])
+        .unwrap();
+    assert_eq!(held["current_revision"]["result_id"], json!(c.id.report_id));
+    assert!(held.get("retained_result").is_none(), "{held}");
+    assert_eq!(&held["custody_reclaimed"], reclaimed);
+    let schema: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../protocol/human-graph/v1/schema.json"
+    )))
+    .unwrap();
+    let reclaim_schema = json!({"$ref":"#/components/schemas/HumanDeliveryHoldReclaim"});
+    assert!(aq_agent_api::check(&schema, &reclaim_schema, reclaimed));
+    // The settlement of a current result is refused.
+    let (status, refused) = command(
+        &c.env.f.state,
+        "task.delivery.settle",
+        settle(&c, &hold, c.id.report_id),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"], "delivery_result_current");
+
+    // The scheduler does not release the attempt again for the old retry.
+    let state = &c.env.f.state;
+    if let Assessment::Replace(r) = replacement::assess_task(state, c.id.task_id, NOW + 1)
+        .await
+        .unwrap()
+    {
+        let _ = replacement::release(state, c.id.task_id, &r).await;
+    }
+    assert!(
+        c.env.holds_task().await,
+        "the claim stays with the reclaimed attempt"
+    );
+
+    // Delivery enqueues the exact approved head.
+    let merge = host.intent(
+        &c,
+        &run,
+        "pull_request.merge",
+        json!({"method":"merge","expected_head_sha":c.id.head}),
+    );
+    host.accept(&merge).await;
+    poll_again(&c);
+    host.pass().await;
+    assert_eq!(
+        c.forge.enqueues.lock().unwrap().as_slice(),
+        std::slice::from_ref(&c.id.head)
+    );
+}
+
+/// An offer made after the retry holds the task, so the released attempt
+/// cannot take its claim back; nothing changes.
+#[tokio::test]
+async fn a_retained_result_is_not_reclaimed_while_a_successor_offer_holds_the_task() {
+    let (c, _host, hold, _run) = Box::pin(retried()).await;
+    let offered = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO execution_attempts SELECT (jsonb_populate_record(NULL::execution_attempts, to_jsonb(a)
+           || jsonb_build_object('attempt_id',$2::uuid,'offer_id',gen_random_uuid(),'session_id',gen_random_uuid(),
+             'holds_task',true,'kind','legacy_fixture','state',$3::jsonb))).*
+         FROM execution_attempts a WHERE a.attempt_id=$1",
+    )
+    .bind(c.id.attempt_id)
+    .bind(offered)
+    .bind(json!({"status":"offered","grant":null,
+        "offer":{"binding":{"assignment_generation":1_000_000}}}))
+    .execute(&c.pool)
+    .await
+    .unwrap();
+    let scope = json!({"project_id":c.id.project_id,"task_id":c.id.task_id});
+    let show = apply(&c, "task.delivery.show", scope).await;
+    let retained = &show["holds"][0]["retained_result"];
+    assert_eq!(retained["state"], "released", "{show}");
+    assert_eq!(retained["successor_attempt_id"], json!(offered));
+
+    let approval = release(&c, &hold, c.id.report_id, Some(&c.id.head));
+    let (status, refused) = command(&c.env.f.state, "task.delivery.release", approval).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(
+        refused["error"], "delivery_result_successor_offered",
+        "{refused}"
+    );
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&offered.to_string()),
+        "{refused}"
+    );
+    assert!(!c.env.holds_task().await);
+    let reclaims: i64 = sqlx::query_scalar("SELECT count(*) FROM delivery_admission_reclaims")
+        .fetch_one(&c.pool)
+        .await
+        .unwrap();
+    assert_eq!(reclaims, 0);
     assert_custody(&c).await;
 }
