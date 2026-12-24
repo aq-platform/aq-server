@@ -224,7 +224,11 @@ impl Edit {
                 busy(conn, task).await?
             };
             if held {
-                return Err(Error::AttemptHoldsTask);
+                return Err(if matches!(self, Self::Add { .. }) {
+                    Error::AttemptHoldsTask
+                } else {
+                    Error::Conflict
+                });
             }
         }
         Ok(

@@ -207,3 +207,33 @@ async fn both_dependency_add_commands_name_version_mismatch() {
     }
     assert!(x.posts().is_empty());
 }
+
+#[test]
+fn dependency_add_documentation_matches_the_published_command_catalog() {
+    let published: Value = serde_json::from_str(include_str!(
+        "../../../../../../protocol/commands/v1/commands.json"
+    ))
+    .unwrap();
+    let document = aq_server::commands::document();
+    for name in ["task.dependency.add", ADD] {
+        let entry = document["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap();
+        assert!(
+            published["commands"].as_array().unwrap().contains(entry),
+            "{name}"
+        );
+        let summary = entry["summary"].as_str().unwrap();
+        for term in [
+            "result_ready",
+            "replacement_facts_ready",
+            "version_mismatch",
+            "task_held_by_attempt",
+        ] {
+            assert!(summary.contains(term), "{name}: {summary}");
+        }
+    }
+}
