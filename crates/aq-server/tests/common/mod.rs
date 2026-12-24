@@ -264,3 +264,33 @@ pub async fn until_lock_wait(pool: &sqlx::PgPool) {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
 }
+
+/// Spec 0017 §6.4: the deploy example `[environment_base]` block, the shape
+/// server-image.yml emits for the host's vault config.
+#[cfg(feature = "project_environments")]
+pub const ENVIRONMENT_BASE_EXAMPLE: &str =
+    include_str!("../../../../deploy/environment-base.example.toml");
+
+/// Starts `state` as the server starts (`role_settings::install`) with the
+/// vault config `config.toml` holding `block` (`None`: no `[environment_base]`).
+/// The config goes through the server's own loader. Returns the loaded base.
+#[cfg(feature = "project_environments")]
+pub async fn start_with_environment_base(
+    state: &mut aq_server::AppState,
+    block: Option<&str>,
+) -> Option<aq_environments::commands::Base> {
+    const MINIMAL: &str = "format_version = 1\nenvironment = \"development\"\n\n\
+        [server]\nadmin_bind = \"127.0.0.1:0\"\nworker_bind = \"127.0.0.1:0\"\n\
+        public_origin = \"http://127.0.0.1:8080\"\n\n\
+        [auth]\nmode = \"dev\"\ndev_email = \"owner@localhost\"\n\n\
+        [bootstrap]\nenabled = false\n";
+    let vault = tempfile::tempdir().unwrap();
+    let text = format!("{MINIMAL}\n{}", block.unwrap_or_default());
+    std::fs::write(vault.path().join("config.toml"), text).unwrap();
+    let loaded = aq_server::config::load(vault.path()).expect("the vault config loads");
+    let mut config = (*state.config).clone();
+    config.environment_base = loaded.environment_base.clone();
+    state.config = Arc::new(config);
+    aq_server::test_support::start_role_settings(state).await;
+    loaded.environment_base
+}
