@@ -63,6 +63,43 @@ async fn blocker_summary(s: &AppState, w: Uuid, id: Uuid) -> Option<aq_human_wor
     aq_human_work::BlockerSummary::parse(&raw)
 }
 
+/// Adds the task's cross-project blockers to `blockers`, or settles the row
+/// already there for the same prerequisite. False when the read fails or a
+/// blocker is unnamed, so the readiness is not complete.
+async fn cross_project_blockers(
+    s: &AppState,
+    (w, p, id): (Uuid, Uuid, Uuid),
+    blockers: &mut Vec<Value>,
+) -> bool {
+    let Ok(graph) = runtime(s) else {
+        return false;
+    };
+    let edges = graph
+        .cross_project_blockers((w, p, id), s.clock.as_ref())
+        .await;
+    let edges = match edges {
+        Ok(edges) => edges,
+        Err(e) => {
+            tracing::warn!(task = %id, error = %e, "cross-project blockers unavailable");
+            return false;
+        }
+    };
+    let mut complete = true;
+    for edge in edges {
+        let Some(blocker) = edge.blocker_id else {
+            complete = false;
+            continue;
+        };
+        let row = edge.blocker();
+        match blockers.iter().position(|b| b["id"] == json!(blocker)) {
+            Some(known) => blockers[known] = row,
+            None if blockers.len() < MAX_BLOCKERS => blockers.push(row),
+            None => complete = false,
+        }
+    }
+    complete
+}
+
 struct TaskWork<'a> {
     state: &'a AppState,
     pool: &'a PgPool,
@@ -313,6 +350,8 @@ impl TaskWork<'_> {
             blockers = summary.settle(blockers, MAX_BLOCKERS);
             complete = true;
         }
+        // Graph's aggregate can leave out cross-project blockers too.
+        complete &= cross_project_blockers(s, (w, p, id), &mut blockers).await;
         let execution = executions(pool, p, &[id])
             .await?
             .pop()

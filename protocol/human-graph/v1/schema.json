@@ -527,6 +527,54 @@
       "HumanGraph": {
         "type": "object",
         "properties": {
+          "cross_project_blockers": {
+            "type": "array",
+            "maxItems": 1024,
+            "description": "Live cross-project blocks edges into the root task, from Graph's dependency list. Absent when that read failed; truncated is then true.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "edge_id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "blocker_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "uuid"
+                },
+                "blocker_project_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "uuid"
+                },
+                "task_state": {
+                  "enum": [
+                    "draft",
+                    "active",
+                    "completed",
+                    "canceled",
+                    null
+                  ]
+                },
+                "satisfied": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "edge_id",
+                "blocker_id",
+                "blocker_project_id",
+                "task_state",
+                "satisfied"
+              ],
+              "additionalProperties": false
+            }
+          },
           "root_id": {
             "type": "string",
             "format": "uuid"
@@ -2075,6 +2123,14 @@
                         "boolean",
                         "null"
                       ]
+                    },
+                    "project_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "uuid",
+                      "description": "Present for a cross-project blocker: the prerequisite's project. Its title is then null."
                     }
                   },
                   "required": [
