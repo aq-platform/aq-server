@@ -2879,4 +2879,23 @@ fn home_ref_commands_forward_exact_branch_mutations_and_reads() {
     let read = registry.get("project.binding.refs.show").unwrap();
     assert_eq!(read.kind, Kind::Read);
     assert_eq!(read.owner.unwrap().path, "/api/projects/{id}/binding/refs");
+    let generated = document(&registry, &BTreeMap::new());
+    let published: Value =
+        serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json")).unwrap();
+    let entry = |doc: &Value, name: &str| {
+        doc["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    for name in [
+        "project.binding.refs.add",
+        "project.binding.refs.remove",
+        "project.binding.refs.show",
+    ] {
+        assert_eq!(entry(&generated, name), entry(&published, name), "{name}");
+    }
 }
