@@ -27,10 +27,14 @@ use uuid::Uuid;
 pub const HANDOFF_CANDIDATE: &str = "6666666666666666666666666666666666666666";
 pub const GIT_BUSY_AFTER_EXPORT: u8 = 19;
 pub const EXPIRE_EXPORT_INSPECTION: u8 = 21;
+pub const SLOW_FINAL_INSPECTION: u8 = 22;
+pub const STALLED_FINAL_INSPECTION: u8 = 23;
+pub const STALLED_INITIAL_INSPECTION: u8 = 24;
 #[derive(Default)]
 pub struct ExportJournal {
     pub deadlines: AtomicU8,
     pub fail_inspection_after: AtomicU8,
+    pub inspection_deadline_ms: std::sync::atomic::AtomicU64,
     records: Mutex<BTreeMap<Uuid, ExportRecord>>,
 }
 
@@ -1094,6 +1098,16 @@ async fn setup_with(
             inspection_entered.add_permits(1);
             tokio::time::timeout(std::time::Duration::from_secs(4), inspection_resume.acquire())
                 .await.expect("resume final publication inspection").unwrap().forget();
+        }
+        let mode = export_mode.load(Ordering::SeqCst);
+        if export_inspection
+            && matches!(mode, SLOW_FINAL_INSPECTION | STALLED_FINAL_INSPECTION | STALLED_INITIAL_INSPECTION)
+            && retention_inspections.fetch_add(1, Ordering::SeqCst)
+                == u8::from(mode != STALLED_INITIAL_INSPECTION)
+        {
+            journal.inspection_deadline_ms.store(r["deadline_ms"].as_u64().unwrap(), Ordering::SeqCst);
+            inspection_entered.add_permits(1);
+            inspection_resume.acquire().await.unwrap().forget();
         }
         let mut raw = None;
         let requested_repo = r["repository_id"].as_str().and_then(|v| Uuid::parse_str(v).ok());

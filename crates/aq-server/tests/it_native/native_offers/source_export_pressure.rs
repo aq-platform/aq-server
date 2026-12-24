@@ -101,6 +101,144 @@ async fn states(c: &Case, seeded: &[Uuid]) -> Vec<(String, i64)> {
         .unwrap()
 }
 
+// Make the recovery probe due without aging the fixture's node inventory.
+async fn refresh_inspection_holds(c: &Case) {
+    sqlx::query("UPDATE task_offer_refusals SET recorded_at_ms=recorded_at_ms-30000 WHERE refusal->>'reason'='retention_inspection_unavailable'")
+        .execute(&c.env.env.pool).await.unwrap();
+    let mut sweep = aq_server::agent_access::human::offer_waits::Sweep::default();
+    sweep.tick(&c.env.env.state).await.unwrap();
+}
+
+#[tokio::test]
+async fn slow_retention_inspection_during_assembly_uses_configured_bounded_budget() {
+    use std::{sync::atomic::Ordering, time::Duration};
+    let c = setup().await;
+    c.mode
+        .store(native_offer::SLOW_FINAL_INSPECTION, Ordering::SeqCst);
+    let (_, body) = poll(&c).await;
+    assert!(offers(&body).is_empty());
+    c.observation_entered.acquire().await.unwrap().forget();
+    // Only the peer response is held here; all fixture database setup is done.
+    // Simulate a six-second Git queue without adding a real sleep to CI.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::time::resume();
+    tokio::task::yield_now().await;
+    c.observation_resume.add_permits(1);
+    native_offer::assembled(&c).await;
+    assert_eq!(
+        c.export_journal
+            .inspection_deadline_ms
+            .load(Ordering::SeqCst),
+        20_000
+    );
+    let (_, body) = poll(&c).await;
+    let page = offers(&body);
+    assert_eq!(page.len(), 1, "{body}");
+    assert_eq!(
+        page[0].offered.offer.manifest.bindings.task_id,
+        c.env.lineage.task_id
+    );
+    assert_eq!(c.export_journal.counts(), (1, 1, 1));
+    assert!(
+        aq_role_settings::refusals::shown(&c.env.env.pool, c.env.lineage.task_id)
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn stalled_retention_inspection_holds_exact_handle_across_hourly_reaping() {
+    use std::{sync::atomic::Ordering, time::Duration};
+    for mode in [
+        native_offer::STALLED_INITIAL_INSPECTION,
+        native_offer::STALLED_FINAL_INSPECTION,
+    ] {
+        let c = setup().await;
+        let task = c.env.lineage.task_id;
+        let pool = &c.env.env.pool;
+        c.mode.store(mode, Ordering::SeqCst);
+        let (_, body) = poll(&c).await;
+        assert!(offers(&body).is_empty());
+        c.observation_entered.acquire().await.unwrap().forget();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(21)).await;
+        tokio::time::resume();
+        tokio::task::yield_now().await;
+        // Finish the cancelled peer response; it must not authorize an offer.
+        c.observation_resume.add_permits(1);
+        native_offer::assembled(&c).await;
+        let hold = aq_role_settings::refusals::shown(pool, task).await.unwrap();
+        assert_eq!(hold["reason"], "retention_inspection_unavailable", "{hold}");
+        assert!(
+            hold["message"]
+                .as_str()
+                .unwrap()
+                .contains("retention.inspect")
+        );
+        let operation: Uuid =
+            sqlx::query_scalar("SELECT operation_id FROM profiled_source_exports")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(hold["git_operation_id"], json!(operation));
+        let state: String = sqlx::query_scalar("SELECT state FROM profiled_source_exports")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            state,
+            if mode == native_offer::STALLED_INITIAL_INSPECTION {
+                "pending"
+            } else {
+                "verified"
+            }
+        );
+        // Repeated failures of the exact probe do not unlock assembly. The
+        // hourly reaper may release quota once; it must not create a new cycle.
+        c.mode.store(17, Ordering::SeqCst);
+        for hour in 1..=2 {
+            let now = c.env.env.time.fetch_add(3_600_001 * hour, Ordering::SeqCst);
+            aq_server::profiled_execution::source_exports::orphans::reconcile(
+                &c.env.env.state,
+                false,
+                "reaper",
+            )
+            .await
+            .unwrap();
+            c.env.env.time.store(now, Ordering::SeqCst);
+            let state: String = sqlx::query_scalar("SELECT state FROM profiled_source_exports")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            assert_eq!(state, "released");
+            refresh_inspection_holds(&c).await;
+            let (_, body) = poll(&c).await;
+            assert!(offers(&body).is_empty(), "{body}");
+            native_offer::assembled(&c).await;
+            assert_eq!(c.export_journal.counts(), (1, 1, 1));
+            assert_eq!(
+                aq_role_settings::refusals::shown(pool, task).await.unwrap()["git_operation_id"],
+                json!(operation)
+            );
+        }
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM profiled_source_exports")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        c.mode.store(0, Ordering::SeqCst);
+        refresh_inspection_holds(&c).await;
+        assert!(
+            aq_role_settings::refusals::shown(pool, task)
+                .await
+                .is_none()
+        );
+        let (_, body) = poll_offered(&c).await;
+        assert_eq!(offers(&body).len(), 1, "{body}");
+    }
+}
+
 #[tokio::test]
 async fn journaled_export_deadline_and_inspection_replay_admit_two_same_base_tasks() {
     use super::node_slots::{offered, poll_slot, register};
@@ -214,6 +352,7 @@ async fn journaled_export_deadline_and_inspection_replay_admit_two_same_base_tas
     let completed = c.export_journal.show(operation);
     assert_eq!(completed["payload"], intent["payload"]);
 
+    refresh_inspection_holds(&c).await;
     // Let verification finalize, then lose the separate publication inspection.
     // The verified row can be reused without another artifact.export call.
     c.export_journal
@@ -225,6 +364,7 @@ async fn journaled_export_deadline_and_inspection_replay_admit_two_same_base_tas
     assert_eq!(c.export_journal.counts(), (1, 3, 1));
     assert_eq!(c.export_journal.show(operation), completed);
 
+    refresh_inspection_holds(&c).await;
     c.mode.store(7, Ordering::SeqCst);
     let (first, second) = tokio::join!(offered(&c, 1), offered(&c, 2));
     let mut tasks = vec![];
@@ -534,7 +674,7 @@ async fn a_verified_export_survives_assembly_refusals_and_an_ungranted_offer() {
         ),
         (
             17,
-            "source_export_unavailable",
+            "source_retention_inspection_unavailable",
             "retained source inspection",
         ),
         (
@@ -580,6 +720,8 @@ async fn a_verified_export_survives_assembly_refusals_and_an_ungranted_offer() {
         assert_eq!(state, "verified");
         assert!(*charged > 0);
         assert_eq!(*operation.get_or_insert(*id), *id);
+        c.mode.store(0, Ordering::SeqCst);
+        refresh_inspection_holds(&c).await;
     }
 
     c.mode.store(0, Ordering::SeqCst);
