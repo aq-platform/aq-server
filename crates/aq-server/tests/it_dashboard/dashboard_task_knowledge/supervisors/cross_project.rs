@@ -170,6 +170,7 @@ async fn cross_project_lookup_replays_the_retained_native_intent_after_response_
     );
     let (_, unknown) = machine(&x, &token, &path, Some(&request)).await;
     assert_eq!(unknown["data"]["disposition"], "unknown", "{unknown}");
+    assert_eq!(unknown["data"]["reason"], "effect_unknown", "{unknown}");
     let lookup = format!(
         "/api/v1/operations/{}",
         request["operation_id"].as_str().unwrap()
@@ -178,4 +179,31 @@ async fn cross_project_lookup_replays_the_retained_native_intent_after_response_
     assert_eq!(confirmed["data"]["disposition"], "confirmed", "{confirmed}");
     assert_eq!(x.posts().len(), 2);
     assert_eq!(x.posts()[0], x.posts()[1]);
+}
+
+#[tokio::test]
+async fn both_dependency_add_commands_name_version_mismatch() {
+    let x = setup().await;
+    let token = supervisor_token(&x).await;
+    let (task, blocker) = (Uuid::new_v4(), Uuid::new_v4());
+    for id in [task, blocker] {
+        let mut n = node(id, x.workspace(), "task", 2);
+        n["metadata"]["aq:project_id"] = json!(x.project());
+        x.put(n);
+    }
+    for name in ["task.dependency.add", ADD] {
+        let mut params = json!({"blocker_id":blocker});
+        if name == ADD {
+            params["blocker_project_id"] = json!(Uuid::new_v4());
+        }
+        let (path, request) = command(&x, name, task, "1", params);
+        let (status, result) = machine(&x, &token, &path, Some(&request)).await;
+        assert_eq!(status, 200, "{result}");
+        assert_eq!(result["data"]["disposition"], "conflict", "{result}");
+        assert_eq!(result["data"]["reason"], "version_mismatch", "{result}");
+        assert_eq!(result["data"]["current_versions"]["task"], "2", "{result}");
+        let (_, replay) = machine(&x, &token, &path, Some(&request)).await;
+        assert_eq!(replay["data"], result["data"]);
+    }
+    assert!(x.posts().is_empty());
 }

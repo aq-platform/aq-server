@@ -15,6 +15,8 @@ pub enum Error {
     Missing,
     #[error("project or task cannot be edited now")]
     Conflict,
+    #[error("a running attempt holds the task")]
+    AttemptHoldsTask,
     #[error("dependency service unavailable")]
     Unavailable,
 }
@@ -118,6 +120,23 @@ pub async fn bindings(conn: &mut PgConnection, ids: &[Uuid]) -> Result<HashMap<U
     Ok(result)
 }
 
+/// A stopped or finished holder can accept blockers for its next admission.
+/// Unknown execution state remains busy. Keep removals fenced by every claim.
+async fn busy_for_add(conn: &mut PgConnection, task: Uuid) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM execution_attempts e
+         LEFT JOIN profiled_authority_hot h USING(attempt_id)
+         WHERE e.task_id=$1 AND e.holds_task
+         AND COALESCE(h.state->>'status',e.state->>'status','unknown')
+             NOT IN ('finished','declined','never_granted')
+         AND COALESCE(h.state#>>'{stop,kind}',e.state#>>'{stop,kind}','unknown')
+             NOT IN ('stopped','not_started'))",
+    )
+    .bind(task)
+    .fetch_one(conn)
+    .await?)
+}
+
 async fn busy(conn: &mut PgConnection, task: Uuid) -> Result<bool> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT FROM execution_attempts WHERE task_id=$1 AND holds_task)",
@@ -195,8 +214,18 @@ impl Edit {
         if id.is_nil() || task.is_nil() {
             return Err(Error::Invalid);
         }
-        if !lock_task(conn, task).await? || (!resume_held && busy(conn, task).await?) {
+        if !lock_task(conn, task).await? {
             return Err(Error::Conflict);
+        }
+        if !resume_held {
+            let held = if matches!(self, Self::Add { .. }) {
+                busy_for_add(conn, task).await?
+            } else {
+                busy(conn, task).await?
+            };
+            if held {
+                return Err(Error::AttemptHoldsTask);
+            }
         }
         Ok(
             json!({"operation_id":id,"project_id":project,"task_id":task,"expected_version":expected_version,"change":change}),
