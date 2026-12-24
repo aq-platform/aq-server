@@ -62,8 +62,9 @@ impl Outcome {
             next.affected_entities = self.affected_entities;
             next.current_versions = self.current_versions;
             next.reason = self.reason.map(str::to_owned);
-            next.blocking_refs = self.blocking_refs;
-            next.settle_command = self.settle_command.map(str::to_owned);
+            let blockers = self.blockers.map(|b| *b).unwrap_or_default();
+            next.blocking_refs = blockers.refs;
+            next.settle_command = blockers.settle_command.map(str::to_owned);
             next.activation = self.activation;
         } else {
             next.disposition = Disposition::Unknown;

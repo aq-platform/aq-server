@@ -202,8 +202,9 @@ impl Operation {
             completed.affected_entities = outcome.affected_entities;
             completed.current_versions = outcome.current_versions;
             completed.reason = outcome.reason.map(str::to_owned);
-            completed.blocking_refs = outcome.blocking_refs;
-            completed.settle_command = outcome.settle_command.map(str::to_owned);
+            let blockers = outcome.blockers.map(|b| *b).unwrap_or_default();
+            completed.blocking_refs = blockers.refs;
+            completed.settle_command = blockers.settle_command.map(str::to_owned);
             completed.activation = outcome.activation;
         } else {
             completed.disposition = Disposition::Unknown;
@@ -314,11 +315,18 @@ pub struct Outcome {
     pub current_versions: BTreeMap<String, String>,
     /// Reason code for a non-confirmed operation (see [`Operation::reason`]).
     pub reason: Option<&'static str>,
-    /// Non-confirmed only: what blocked the operation (see [`Operation::blocking_refs`]).
-    pub blocking_refs: Vec<EntityRef>,
-    /// Non-confirmed only: the command that settles the blocker (see [`Operation::settle_command`]).
-    pub settle_command: Option<&'static str>,
+    /// Non-confirmed only: what blocked the operation and what settles it. Boxed so that
+    /// `Outcome`, often the `Err` of a `Result`, stays small (`clippy::result_large_err`).
+    pub blockers: Option<Box<Blockers>>,
     pub activation: Option<ActivationCounts>,
+}
+/// The subjects that blocked a non-confirmed [`Outcome`] and the command that settles them.
+#[derive(Debug, Default)]
+pub struct Blockers {
+    /// What blocked the operation (see [`Operation::blocking_refs`]).
+    pub refs: Vec<EntityRef>,
+    /// The command that settles the blocker (see [`Operation::settle_command`]).
+    pub settle_command: Option<&'static str>,
 }
 impl Outcome {
     pub fn pending() -> Self {
@@ -334,8 +342,7 @@ impl Outcome {
             affected_entities: vec![],
             current_versions: BTreeMap::new(),
             reason: None,
-            blocking_refs: vec![],
-            settle_command: None,
+            blockers: None,
             activation: None,
         }
     }
@@ -345,17 +352,23 @@ impl Outcome {
         refs: Vec<EntityRef>,
         settle_command: Option<&'static str>,
     ) -> Self {
-        self.blocking_refs = refs;
-        self.settle_command = settle_command;
+        self.blockers = (!refs.is_empty() || settle_command.is_some()).then(|| {
+            Box::new(Blockers {
+                refs,
+                settle_command,
+            })
+        });
         self
     }
     /// Blockers are bounded, well formed and only explain a non-confirmed outcome.
     pub fn valid_blockers(&self) -> bool {
-        let named = !self.blocking_refs.is_empty() || self.settle_command.is_some();
-        (!named || self.disposition != Disposition::Confirmed)
-            && self.blocking_refs.len() <= 8
-            && self.blocking_refs.iter().all(EntityRef::valid)
-            && self.settle_command.is_none_or(valid_kind)
+        self.blockers.as_deref().is_none_or(|b| {
+            let named = !b.refs.is_empty() || b.settle_command.is_some();
+            (!named || self.disposition != Disposition::Confirmed)
+                && b.refs.len() <= 8
+                && b.refs.iter().all(EntityRef::valid)
+                && b.settle_command.is_none_or(valid_kind)
+        })
     }
     pub fn conflict(current_versions: BTreeMap<String, String>) -> Self {
         Self {
