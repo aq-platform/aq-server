@@ -88,11 +88,24 @@ async fn abandon(c: &Case, attempt: Uuid) -> (axum::http::StatusCode, String) {
 
 /// `worker.slot.release` through the owner route and the newer boot's
 /// diagnostic receiver, as the global supervisor's command runs it. The route
-/// binds the order to the hold in a fresh report on the wall clock.
-async fn operator_release(c: &Case, boot: Uuid, slot: u32) -> Uuid {
+/// binds the order to the hold in a report that is fresh on the wall clock,
+/// while proofs read the case clock, which may run behind or ahead of it. The
+/// hold report is received on the wall clock but observed after every earlier
+/// report, so it replaces them. The case clock (fixed by `prepare_request`) is
+/// then fixed just after it, so the caller's next report replaces it and is
+/// fresh for the proof.
+async fn operator_release(c: &mut Case, boot: Uuid, slot: u32) -> Uuid {
     let node = c.env.env.node;
     let wall = chrono::Utc::now().timestamp_millis() as u64;
-    report(c, boot, wall, [slot]).await;
+    let observed = wall.max(now(c)) + 1;
+    aq_swarm::machine::record(
+        &c.env.env.pool,
+        node,
+        &machine_report(node, boot, observed, [slot]),
+        wall,
+    )
+    .await
+    .unwrap();
     let admin = aq_server::build_admin_router(c.env.env.state.clone());
     let id = Uuid::new_v4();
     let order = json!({"operation_id": id, "kind": "slot_release_v1", "slot": slot});
@@ -105,13 +118,14 @@ async fn operator_release(c: &Case, boot: Uuid, slot: u32) -> Uuid {
     .await;
     assert_eq!(status, axum::http::StatusCode::OK, "{body}");
     let worker = aq_server::build_worker_router(c.env.env.state.clone());
+    let credential = c.env.env.credential.clone();
     let poll = |body: Value| {
-        let worker = worker.clone();
+        let (worker, credential) = (worker.clone(), credential.clone());
         async move {
             let response = worker
                 .oneshot(
                     axum::http::Request::post("/v1/worker/diagnostics")
-                        .header("authorization", format!("Bearer {}", c.env.env.credential))
+                        .header("authorization", format!("Bearer {credential}"))
                         .header("content-type", "application/json")
                         .header("x-aq-receiver-id", "local_diagnosis")
                         .header("x-aq-receiver-version", "2")
@@ -143,6 +157,9 @@ async fn operator_release(c: &Case, boot: Uuid, slot: u32) -> Uuid {
             .await
             .unwrap();
     assert_eq!(done.0, "completed");
+    let at = now(c).max(observed + 1) as i64;
+    c.env.env.state.clock =
+        std::sync::Arc::new(move || chrono::DateTime::from_timestamp_millis(at).unwrap());
     id
 }
 
@@ -191,12 +208,11 @@ async fn a_reboot_and_an_operator_slot_release_prove_the_stop_and_the_task_is_re
     assert!(refusal.contains("worker.slot.release"), "{refusal}");
 
     // The global supervisor releases the slot; the newer boot reports it free.
-    let release = operator_release(&c, new_boot, 1).await;
+    let release = operator_release(&mut c, new_boot, 1).await;
     report(&c, new_boot, now(&c), []).await;
-    let Outcome::Recorded { receipt_digest } =
-        reboot_stop::prove(&c.env.env.state, attempt).await.unwrap()
-    else {
-        panic!("the reboot stop was not recorded");
+    let proven = reboot_stop::prove(&c.env.env.state, attempt).await.unwrap();
+    let Outcome::Recorded { receipt_digest } = proven else {
+        panic!("the reboot stop was not recorded: {proven:?}");
     };
     // A replay records nothing more.
     assert_eq!(

@@ -242,6 +242,11 @@ sweep runs this proof first, then settles effects and source from what AQ holds
 (trigger `slot_freed`, `worker_boot_changed`). After that, B4 replaces the
 attempt from its retained source, or `attempt.abandon` is accepted.
 `attempt.abandon` also tries the proof itself before it checks for a stop.
+Migration 0356 also extends the abandonment guard trigger
+(`profiled_stopped_disposition_guard`, 0133) so that it accepts a hot stop
+citing a lost-attempt release with the same receipt digest. Without that
+change the guard refused the insert and abandonment failed with a storage
+conflict.
 
 When the proof is incomplete,
 `aq_machine_control::lost::reboot::evidence` names the missing evidence, who
