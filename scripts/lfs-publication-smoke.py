@@ -89,10 +89,15 @@ def openssl(*args):
     subprocess.run(["openssl", *map(str, args)], check=True, capture_output=True)
 
 
+# The admission decision of a task that has used its launches without one grant.
+GAVE_UP = "never_granted_retry_bound_exhausted"
+
+
 class ImageBackend(custody.ImageBackend):
     slots = 2
     profiled_code = FOLLOW_MAIN
     available = False
+    conflict = None  # what the conflicting return's case continues from
 
     def identities(self):
         return {**super().identities(), "scenario": "lfs-publication/v1",
@@ -269,8 +274,11 @@ class ImageBackend(custody.ImageBackend):
             rows = [row for row in rows if row["attempt_id"] not in after and row["node"] in worker["node_ids"]]
             if rows:
                 return rows[-1]
-            raise hs.ScenarioError(f"refusals: {json.dumps(self.refusals(task))}; "
-                                   f"admission: {json.dumps(self.admission(task))[:1500]}")
+            admission = json.dumps(self.admission(task))[:1500]
+            if GAVE_UP in admission:
+                # Not a ScenarioError, which `wait` retries: AQ makes no further attempt.
+                raise AssertionError(f"AQ stopped launching task {task}: {admission}")
+            raise hs.ScenarioError(f"refusals: {json.dumps(self.refusals(task))}; admission: {admission}")
         return self.wait(f"task {task} on {worker['name']}", found, stack.RUNNING_S)
 
     def refusals(self, task):
@@ -422,7 +430,7 @@ def publication(ctx):
     before = transfers()
     warm = [b.task(None, title=title) for title in ("Change code only", "Change the asset")]
     for task in warm:
-        ctx.defer("retire " + task, lambda task=task: b.retire_task(task))
+        ctx.defer("retire " + task, lambda task=task: (b.conflict or {}).get("task") == task or b.retire_task(task))
     for fault, event in (("upload-denied", "lfs_upload_denied"), ("upload-interrupt", "lfs_upload_interrupted")):
         b.forge("/mode", mode=fault)
         seen = len(b.events(event))
@@ -453,14 +461,17 @@ def publication(ctx):
     ctx.check({"docs/guide.md", "src/consumer.txt"} <= set(after["files"]), "both changes are on main")
     ctx.event("protected_publication", merge=merge["merge"])
 
-    concurrent_and_returned(ctx, first, warm, lambda: ctx.equal(transfers(), before, "warm attempts transfer nothing from the server or upstream"))
-    ctx.measure("peak_worker_memory_bytes", b.peak_memory(first))
-    ctx.measure("worker_store_bytes", b.store_bytes(first) + hs.directory_bytes(first["repositories"]))
+    second = concurrent_and_returned(ctx, first, warm, lambda: ctx.equal(transfers(), before, "warm attempts transfer nothing from the server or upstream"))
+    for name, worker in (("worker-one", first), ("worker-two", second)):
+        used = {"peak_memory_bytes": b.peak_memory(worker),
+                "store_bytes": b.store_bytes(worker) + hs.directory_bytes(worker["repositories"])}
+        ctx.check(all(used.values()), f"{name}: peak memory and storage were measured")
+        ctx.measure(name, used)
     ctx.measure("upstream_objects", b.forge()["assets"])
 
 
 def concurrent_and_returned(ctx, first, tasks, no_transfer):
-    """Two warm attempts at once; then one returned without and one with an asset conflict."""
+    """Two warm attempts at once; then both return, one of them with an asset conflict."""
     b = ctx.backend
     code, edit = tasks
     coder, editor = b.running(code, first), b.running(edit, first)
@@ -483,7 +494,7 @@ def concurrent_and_returned(ctx, first, tasks, no_transfer):
     b.quiesce(first)
     main = b.advance({asset.PATH: asset.revision(4)}, "Brand asset revision 4")
     second = b.worker("worker-two")
-    ctx.defer("stop worker-two", lambda: b.quiesce(second))
+    ctx.defer("stop worker-two", lambda: b.conflict or b.quiesce(second))
     ctx.equal(hs.directory_bytes(second["repositories"]), 0, "the second worker starts cold")
     b.forge("/check", sha=coded["head"]["sha"], conclusion="failure")
     b.forge("/check", sha=edited["head"]["sha"], conclusion="success")
@@ -506,14 +517,32 @@ def concurrent_and_returned(ctx, first, tasks, no_transfer):
               "main holds the new asset and the build made from it")
     ctx.event("nonconflicting_return_merged", head=rebuilt["head"]["sha"])
 
-    # Both sides changed the asset: both stay retrievable and nothing merges.
-    conflicted = b.running(edit, second, after=[editor["attempt_id"]])
+    # The next case takes the other return, its task and this worker over.
+    b.conflict = {"task": edit, "worker": second, "attempt": editor["attempt_id"], "head": edited["head"]["sha"],
+                  "main": main}
+    return second
+
+
+def conflicting_return(ctx):
+    """Both sides changed the asset: both stay retrievable, and nothing merges before a resolution."""
+    b = ctx.backend
+    ctx.check(b.conflict, "the publication case reached its conflicting return")
+    edit, second, main, returned = (b.conflict[key] for key in ("task", "worker", "main", "head"))
+    ctx.defer("retire " + edit, lambda: b.retire_task(edit))
+    ctx.defer("stop worker-two", lambda: b.quiesce(second))
+
+    def unpublished():
+        current = b.pull(edit)
+        ctx.equal((current["state"], current["merged"], current["mergeable_state"]), ("open", False, "dirty"),
+                  "the conflicting asset is not published")
+        ctx.equal(b.fresh(f"aq/{edit}")["revisions"]["HEAD"], expected(3), "the task's asset is retained")
+        ctx.equal(b.fresh("main")["revisions"]["HEAD"], expected(4), "main's asset is retained")
+
+    unpublished()
+    ctx.event("conflict_kept_both_assets", head=returned, main=main)
+    conflicted = b.running(edit, second, after=[b.conflict["attempt"]])
     ctx.event("conflicting_return_resumed", agent=b.observed(conflicted, 0))
-    current = b.pull(edit)
-    ctx.equal((current["state"], current["merged"], current["mergeable_state"]), ("open", False, "dirty"),
-              "the conflicting asset is not published")
-    ctx.equal(b.fresh(f"aq/{edit}")["revisions"]["HEAD"], expected(3), "the task's asset is retained")
-    ctx.equal(b.fresh("main")["revisions"]["HEAD"], expected(4), "main's asset is retained")
+    unpublished()
 
     # A clean resolution publishes with the normal checks, and history keeps both versions.
     b.step(conflicted, revision=5, message="Resolve the asset conflict")
@@ -521,14 +550,16 @@ def concurrent_and_returned(ctx, first, tasks, no_transfer):
     resolved = b.until("the resolved head on the same pull request",
                        lambda: b.pushed(conflicted) and b.pull(edit)["head"]["sha"] == b.pushed(conflicted) and b.pull(edit))
     b.merged(ctx, edit, resolved["head"]["sha"], "the resolved task to merge")
-    history = b.fresh("main", [edited["head"]["sha"], main])["revisions"]
-    ctx.equal([history[name] for name in ("HEAD", edited["head"]["sha"], main)], [expected(5), expected(3), expected(4)],
+    history = b.fresh("main", [returned, main])["revisions"]
+    ctx.equal([history[name] for name in ("HEAD", returned, main)], [expected(5), expected(3), expected(4)],
               "main has the resolution, and both conflicting versions stay downloadable")
     ctx.event("conflicting_return_resolved", head=resolved["head"]["sha"])
-    ctx.measure("peak_cold_worker_memory_bytes", b.peak_memory(second))
 
 
-CASES = [hs.Case("protected-lfs-publication", publication, fixtures=(*custody.smoke.IMAGE_FIXTURE_NAMES, "git"))]
+FIXTURES = (*custody.smoke.IMAGE_FIXTURE_NAMES, "git")
+# In this order: the second case continues from the first.
+CASES = [hs.Case("protected-lfs-publication", publication, fixtures=FIXTURES),
+         hs.Case("conflicting-lfs-return", conflicting_return, fixtures=FIXTURES)]
 
 
 def main(argv=None):

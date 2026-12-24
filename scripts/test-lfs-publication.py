@@ -22,6 +22,7 @@ import lfs_custody_fixture as asset
 import lfs_forge
 
 custody = stack.load("test_lfs_custody", "test-lfs-custody.py")
+driver = stack.load("lfs_publication_smoke", "lfs-publication-smoke.py")
 TOKEN = "synthetic-forge-token"
 FIRST, SECOND = asset.versions()
 
@@ -61,6 +62,23 @@ class StepTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "pointer"):
                 self.run_steps(work, [{"build": True, "message": "code"}])
             self.assertFalse((work / asset.BUILD).exists())
+
+
+class ConflictingReturnTests(unittest.TestCase):
+    """What the driver does while the server cannot launch a conflicting return."""
+
+    def test_a_task_the_server_gave_up_on_fails_at_once(self):
+        backend = driver.ImageBackend()
+        backend.rows = lambda *_, **__: []
+        backend.admission = lambda _: [200, {"data": {"admission": {"reason": {"decision": driver.GAVE_UP}}}}]
+        with self.assertRaisesRegex(AssertionError, driver.GAVE_UP):
+            backend.running("task", {"name": "worker-two", "node_ids": []})
+
+    def test_a_conflict_the_first_case_never_reached_is_a_failure(self):
+        context = driver.hs.Context(driver.CASES[1], driver.ImageBackend())
+        with self.assertRaisesRegex(AssertionError, "reached its conflicting return"):
+            driver.conflicting_return(context)
+        self.assertTrue(all(case.required for case in driver.CASES))
 
 
 class ForgeTests(unittest.TestCase):

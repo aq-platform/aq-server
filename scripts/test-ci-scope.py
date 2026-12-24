@@ -175,7 +175,7 @@ class Selection(unittest.TestCase):
                                   env={**os.environ, "EVENT": event, "JOBS": json.dumps(states)})
 
         self.assertEqual(check(jobs).returncode, 0)
-        for job in ("lfs-custody", "checkpoint-handoff", "git-qualification", "git-rollout"):
+        for job in ("lfs-custody", "lfs-publication", "lint-features", "checkpoint-handoff", "git-qualification", "git-rollout"):
             for state in ("failure", "skipped", "cancelled", None):
                 with self.subTest(job=job, state=state):
                     changed = {name: dict(value) for name, value in jobs.items()}
@@ -195,7 +195,7 @@ class Selection(unittest.TestCase):
                 if scope in {"full", "rust"}:
                     selected.add("musl")
                 if scope != "docs":
-                    selected.update({"git-qualification", "git-rollout", "worker-image"})
+                    selected.update({"lint-features", "git-qualification", "git-rollout", "worker-image"})
                 if scope == "full" or images == "true":
                     selected.update({"lfs-custody", "lfs-publication"})
                 states = {name: {"result": "success" if name in selected else "skipped", "outputs": {}}
@@ -222,7 +222,7 @@ class Selection(unittest.TestCase):
         code = textwrap.dedent(re.search(r"python3 - <<'PYTHON'\n(.*?)^          PYTHON$",
                                         aggregate, re.M | re.S)[1])
         for event in ("pull_request", "merge_group"):
-            expected = {"postgres-only", "tests-release-features", "git-qualification", "git-rollout", "worker-image"}
+            expected = {"postgres-only", "lint-features", "tests-release-features", "git-qualification", "git-rollout", "worker-image"}
             if event == "merge_group":
                 expected.update({"tests-build", "tests-extra", "tests-scoped-playbooks"})
                 expected.update(f"tests-shard-{i}" for i in range(1, 7))

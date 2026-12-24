@@ -29,7 +29,7 @@ jobs:
     if: needs.postgres-only.outputs.scope != 'docs'
     name: fmt and clippy
     runs-on: ubuntu-latest
-    # Allow cold runners to finish all four clippy feature configurations.
+    # Allow cold runners to finish the clippy feature configurations.
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -127,12 +127,30 @@ jobs:
       - name: cargo clippy (default features)
         if: needs.postgres-only.outputs.scope != 'domains'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: cargo clippy (all features, including long-running supervisors)
-        if: needs.postgres-only.outputs.scope != 'domains'
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: cargo clippy (aq-updater with test-verifier)
         if: needs.postgres-only.outputs.scope != 'domains'
         run: cargo clippy -p aq-updater --all-targets --locked --features test-verifier -- -D warnings
+
+  # The other half of the lint, beside `lint` so that both stay inside the
+  # 10-minute budget; the required `tests` check needs its success.
+  lint-features:
+    needs: postgres-only
+    if: needs.postgres-only.outputs.scope != 'docs'
+    name: clippy (all features)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: |
+          toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$toolchain" --profile minimal --component clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: cargo clippy (all features, including long-running supervisors)
+        if: needs.postgres-only.outputs.scope != 'domains'
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       # The feature only changes src/execution.rs, src/execution/api.rs,
       # src/store.rs and tests/it_server/execution.rs; lint the lib and the
       # it_server test binary (execution and readiness, which the test job runs
@@ -608,7 +626,7 @@ jobs:
   # run (and fail) when a shard fails or is skipped, instead of being skipped.
   tests:
     name: tests
-    needs: [postgres-only, tests-build, tests-shard-1, tests-shard-2, tests-shard-3, tests-shard-4, tests-shard-5, tests-shard-6, tests-extra, tests-release-features, tests-scoped-playbooks, tests-doc, smoke, execution-smoke, recovery-smoke, update-lifecycle, checkpoint-runtime, checkpoint-handoff, lfs-custody, lfs-publication, musl, git-qualification, git-rollout, worker-image]
+    needs: [postgres-only, lint-features, tests-build, tests-shard-1, tests-shard-2, tests-shard-3, tests-shard-4, tests-shard-5, tests-shard-6, tests-extra, tests-release-features, tests-scoped-playbooks, tests-doc, smoke, execution-smoke, recovery-smoke, update-lifecycle, checkpoint-runtime, checkpoint-handoff, lfs-custody, lfs-publication, musl, git-qualification, git-rollout, worker-image]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -631,7 +649,7 @@ jobs:
           if os.environ["EVENT"] in {"pull_request", "merge_group"} or scope != "docs":
               expected.add("tests-release-features")
           if scope != "docs":
-              expected.update(["git-qualification", "git-rollout", "worker-image"])
+              expected.update(["lint-features", "git-qualification", "git-rollout", "worker-image"])
           if scope == "full" or jobs["postgres-only"]["outputs"].get("images") == "true":
               expected.update(["lfs-custody", "lfs-publication"])
           if os.environ["EVENT"] != "pull_request":
