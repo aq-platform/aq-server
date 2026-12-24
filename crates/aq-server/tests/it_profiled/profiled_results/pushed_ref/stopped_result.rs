@@ -9,11 +9,18 @@ use std::sync::atomic::Ordering;
 /// A stopped, Git-granted attempt that reported a result claiming changes and
 /// naming no pending effect, and whose task branch was granted at `lease`.
 async fn reported(lease: Option<&str>) -> (Fixture, TaskRef, ResultReport) {
-    let (mut f, _, mut report) = prepare(true, true).await;
-    report.conclusion = aq_admission::Label::new(
+    reported_as(
+        lease,
         "Outcome: done; Changes: src/lib.rs; Copied: none; Codex exit 0; Result: completed checks",
     )
-    .unwrap();
+    .await
+}
+
+/// As [`reported`], with the result's own conclusion (which says whether it
+/// changed anything).
+async fn reported_as(lease: Option<&str>, conclusion: &str) -> (Fixture, TaskRef, ResultReport) {
+    let (mut f, _, mut report) = prepare(true, true).await;
+    report.conclusion = aq_admission::Label::new(conclusion).unwrap();
     assert!(report.pending_effect_ids.is_empty());
     let served = task_ref(&mut f, &mut report).await;
     let pool = f.db.pool().await;
@@ -240,6 +247,173 @@ async fn an_open_pull_request_at_the_task_branch_head_is_custody() {
     assert_eq!(
         settled["evidence"]["source"]["published"]["pull_request"],
         994
+    );
+}
+
+const UNCHANGED: &str =
+    "Outcome: done; Changes: none; Copied: none; Codex exit 0; Result: nothing to change";
+
+/// The task's `source_push_owed` hold, as the result's recording leaves it
+/// when the pushed head is not (yet) in aq-git.
+async fn hold_push_owed(f: &Fixture, attempt: Uuid) {
+    let pool = f.db.pool().await;
+    let mut tx = pool.begin().await.unwrap();
+    let now = chrono::DateTime::from_timestamp_millis(f.time.load(Ordering::SeqCst)).unwrap();
+    let lineage = &f.selection.lineage;
+    assert!(
+        aq_machine_control::holds::push_owed(
+            &mut tx,
+            (lineage.project_id, lineage.task_id, attempt),
+            now
+        )
+        .await
+        .unwrap()
+    );
+    tx.commit().await.unwrap();
+}
+
+/// `(cleared_by)` of each `source_push_owed` hold of the task, oldest first.
+async fn push_owed_holds(f: &Fixture) -> Vec<Option<String>> {
+    sqlx::query_scalar(
+        "SELECT cleared_by FROM task_holds WHERE task_id=$1 AND reason='source_push_owed'
+         ORDER BY held_at",
+    )
+    .bind(f.selection.lineage.task_id)
+    .fetch_all(&f.db.pool().await)
+    .await
+    .unwrap()
+}
+
+/// The settlement row as `worker.hold_diagnosis` reads it for a freed slot
+/// (`aq_manual_sessions::diagnostics::held_slot::freed`).
+async fn diagnosed(f: &Fixture, attempt: Uuid) -> Value {
+    sqlx::query_scalar(
+        "SELECT jsonb_build_object('trigger',trigger,'effects_disposition',effects_disposition,
+            'source_disposition',source_disposition,'evidence',evidence,
+            'recorded_at_ms',recorded_at_ms,'updated_at_ms',updated_at_ms)
+         FROM stopped_attempt_settlements WHERE attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_one(&f.db.pool().await)
+    .await
+    .unwrap()
+}
+
+/// Settlement itself neither releases the attempt's claim on the task nor
+/// abandons the attempt: `task.retry` replaces it (B4).
+async fn claim_untouched(f: &Fixture, attempt: Uuid) {
+    let pool = f.db.pool().await;
+    let holds_task: bool =
+        sqlx::query_scalar("SELECT holds_task FROM execution_attempts WHERE attempt_id=$1")
+            .bind(attempt)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(holds_task, "settlement released the claim");
+    let (releases, abandoned): (i64, bool) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM profiled_replacement_releases WHERE attempt_id=$1),
+                EXISTS(SELECT 1 FROM profiled_stopped_dispositions WHERE attempt_id=$1)",
+    )
+    .bind(attempt)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((releases, abandoned), (0, false));
+}
+
+/// The branch head equals the lease and no merge or pull request holds it.
+/// A result that changed nothing leaves nothing to push: the branch is kept at
+/// the lease (`result_unchanged`); it never owed a push.
+#[tokio::test]
+async fn an_unmoved_task_branch_of_an_unchanged_result_is_retained_as_result_unchanged() {
+    let lease = "6".repeat(40);
+    let (f, served, report) = reported_as(Some(&lease), UNCHANGED).await;
+    let attempt = report.binding.attempt_id;
+    *served.at.lock().unwrap() = Some(lease.clone());
+    // An unchanged result owes no push, so the task has no `source_push_owed` hold.
+    assert!(push_owed_holds(&f).await.is_empty());
+    overdue(&f);
+    assert_eq!(
+        stopped_settlement::settle(&f.state, attempt).await.unwrap(),
+        Settlement::Settled
+    );
+    let view = show(&f, attempt).await;
+    assert_eq!(view["effects"]["kind"], "quiescent", "{view}");
+    assert_eq!(view["retention"]["kind"], "retained", "{view}");
+    assert_eq!(
+        view["retention"]["receipt"]["id"],
+        format!("aq.git-task-ref/{attempt}"),
+        "{view}"
+    );
+    assert_eq!(blockers(&view), Vec::<String>::new(), "{view}");
+    let settled = &view["stopped_settlement"];
+    assert_eq!(settled["source_disposition"], "result_unchanged", "{view}");
+    assert_eq!(settled["evidence"]["source"]["head"], lease, "{view}");
+    assert_eq!(settled["evidence"]["source"]["changed"], false, "{view}");
+    assert!(
+        settled["evidence"]["source"]["owed_push_given_up"].is_null(),
+        "{view}"
+    );
+    assert!(push_owed_holds(&f).await.is_empty());
+    let diagnosis = diagnosed(&f, attempt).await;
+    assert_eq!(diagnosis["source_disposition"], "result_unchanged");
+    assert_eq!(diagnosis["evidence"], settled["evidence"]);
+    claim_untouched(&f, attempt).await;
+    assert_eq!(
+        stopped_settlement::settle(&f.state, attempt).await.unwrap(),
+        Settlement::Unchanged
+    );
+}
+
+/// The same unmoved branch, but the result reports changes: nothing reached
+/// the branch before the slot was freed, so the unpushed work is given up, the
+/// branch is retained where the lease left it and the owed push ends.
+#[tokio::test]
+async fn an_unmoved_task_branch_of_a_changed_result_gives_up_the_unpushed_work() {
+    let lease = "6".repeat(40);
+    let (f, served, report) = reported(Some(&lease)).await;
+    let attempt = report.binding.attempt_id;
+    *served.at.lock().unwrap() = Some(lease.clone());
+    hold_push_owed(&f, attempt).await;
+    assert_eq!(push_owed_holds(&f).await, vec![None]);
+    overdue(&f);
+    assert_eq!(
+        stopped_settlement::settle(&f.state, attempt).await.unwrap(),
+        Settlement::Settled
+    );
+    let view = show(&f, attempt).await;
+    assert_eq!(view["effects"]["kind"], "quiescent", "{view}");
+    assert_eq!(view["retention"]["kind"], "retained", "{view}");
+    assert_eq!(
+        view["retention"]["receipt"]["id"],
+        format!("aq.git-task-ref/{attempt}"),
+        "{view}"
+    );
+    assert_eq!(blockers(&view), Vec::<String>::new(), "{view}");
+    let settled = &view["stopped_settlement"];
+    assert_eq!(
+        settled["source_disposition"], "unpushed_work_not_retained",
+        "{view}"
+    );
+    let source = &settled["evidence"]["source"];
+    assert_eq!(source["head"], lease, "{view}");
+    assert_eq!(source["owed_push_given_up"], true, "{view}");
+    assert_eq!(source["reason"], "no_checkpoint_before_slot_free", "{view}");
+    assert_eq!(
+        push_owed_holds(&f).await,
+        vec![Some("ended".to_owned())],
+        "settlement ends the owed push"
+    );
+    let diagnosis = diagnosed(&f, attempt).await;
+    assert_eq!(
+        diagnosis["source_disposition"],
+        "unpushed_work_not_retained"
+    );
+    assert_eq!(diagnosis["evidence"], settled["evidence"]);
+    claim_untouched(&f, attempt).await;
+    assert_eq!(
+        stopped_settlement::settle(&f.state, attempt).await.unwrap(),
+        Settlement::Unchanged
     );
 }
 

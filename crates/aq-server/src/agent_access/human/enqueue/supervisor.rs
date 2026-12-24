@@ -251,7 +251,6 @@ async fn lookup(
         .for_user(&state, &user)
         .lookup_scoped(id)
         .await;
-    #[cfg(feature = "supervisor_full_access")]
     let op = match (
         op,
         aq_supervisor_control::owner::approving_owner(&mut tx, &p).await,

@@ -1,10 +1,9 @@
-//! Trusted in-process bridge to existing owner read projections. The extension
-//! cannot be supplied over HTTP, and the central fence is held through the read.
+//! Supervisor authentication and delegation shared by the owner bridge: the
+//! bearer, the approving owner, and the project scope of evidence reads. The
+//! extensions cannot be supplied over HTTP.
 use aq_manual_sessions::Error;
 use axum::{
-    extract::{Request, State},
     http::{HeaderMap, Method, StatusCode},
-    middleware::Next,
     response::{IntoResponse, Response},
 };
 use sqlx::{Postgres, Row, Transaction};
@@ -27,7 +26,6 @@ pub struct Permit {
     /// The authenticated supervisor acting as `owner`.
     pub supervisor: DelegatedSupervisor,
     pub guard: Transaction<'static, Postgres>,
-    #[cfg(feature = "supervisor_full_access")]
     pub(crate) credential_digest: String,
 }
 /// The supervisor behind a delegated request: its actor, and its project when
@@ -65,15 +63,10 @@ pub type Auth = Arc<
 /// The owner a trusted in-process caller vouches for: the request extension,
 /// or a bridged request's [`crate::owner::DELEGATED_OWNER`].
 pub fn delegated(extensions: &axum::http::Extensions) -> Option<ReadOwner> {
-    let owner = extensions.get::<ReadOwner>().cloned();
-    #[cfg(feature = "supervisor_full_access")]
-    {
-        owner.or_else(|| crate::owner::DELEGATED_OWNER.try_with(Clone::clone).ok())
-    }
-    #[cfg(not(feature = "supervisor_full_access"))]
-    {
-        owner
-    }
+    extensions
+        .get::<ReadOwner>()
+        .cloned()
+        .or_else(|| crate::owner::DELEGATED_OWNER.try_with(Clone::clone).ok())
 }
 pub async fn owner(tx: &mut Transaction<'_, Postgres>, actor: Uuid) -> Result<ReadOwner, Error> {
     let row = sqlx::query("SELECT u.id,u.email,u.issuer,u.subject FROM supervisor_controls c JOIN users u ON u.id=c.approved_by WHERE c.actor_id=$1 AND c.enabled AND u.role='owner' FOR SHARE OF c,u")
@@ -85,7 +78,7 @@ pub async fn owner(tx: &mut Transaction<'_, Postgres>, actor: Uuid) -> Result<Re
         subject: row.get("subject"),
     })
 }
-/// A refusal of the supervisor read API. Its own error code, so a supervisor
+/// A refusal of the supervisor API. Its own error code, so a supervisor
 /// can tell it from a manual-session refusal.
 pub struct Refused(pub StatusCode, pub &'static str);
 impl IntoResponse for Refused {
@@ -108,32 +101,27 @@ const OTHER_PROJECT: Refused = Refused(
 );
 /// Whether project `$1` has a non-nil Graph workspace no other project shares.
 pub(crate) const OWN_WORKSPACE: &str = "SELECT EXISTS(SELECT 1 FROM project_execution_bindings b WHERE b.project_id=$1 AND b.binding->>'graph_workspace_id'<>'00000000-0000-0000-0000-000000000000' AND NOT EXISTS(SELECT 1 FROM project_execution_bindings o WHERE o.project_id<>b.project_id AND o.binding->>'graph_workspace_id'=b.binding->>'graph_workspace_id'))";
-/// What a read path names, which decides how a project supervisor is scoped.
+/// An evidence read through the owner bridge. These paths name no project:
+/// the project a supervisor may read is the one recorded in storage.
 #[derive(Debug, PartialEq)]
-enum Reads {
-    /// `.../projects/{id}/...`; `None` when the id is not a UUID.
-    Project(Option<Uuid>),
-    /// Admission evidence is keyed by Graph task and requires an exclusive
-    /// workspace for a project-scoped supervisor.
-    TaskAdmission(Option<Uuid>),
-    /// A metadata list or Dashboard feed the gate narrows to the project.
+pub(crate) enum Evidence {
+    /// A metadata list or Dashboard feed narrowed to the project.
     Results { metadata: bool },
     /// One result revision, by the result's or report's ID.
     Result { id: Uuid, metadata: bool },
     /// One profiled attempt, by its immutable launch's ID.
     Attempt(Uuid),
-    /// Nothing a project supervisor can read.
-    Unserved,
 }
-fn reads(path: &str) -> Reads {
-    let path = path.strip_prefix("/v1/supervisor/read").unwrap_or(path);
+/// The evidence a `GET` or `HEAD` of owner `path` reads, if any.
+pub(crate) fn evidence(method: &Method, path: &str) -> Option<Evidence> {
+    if method != Method::GET && method != Method::HEAD {
+        return None;
+    }
     let parts = path.trim_start_matches('/').split('/').collect::<Vec<_>>();
     match parts.as_slice() {
-        ["api", family @ ("human" | "v1"), "results"] => {
-            return Reads::Results {
-                metadata: *family == "human",
-            };
-        }
+        ["api", family @ ("human" | "v1"), "results"] => Some(Evidence::Results {
+            metadata: *family == "human",
+        }),
         [
             "api",
             family @ ("human" | "v1"),
@@ -141,23 +129,12 @@ fn reads(path: &str) -> Reads {
             id,
             "revisions",
             _,
-        ] => {
-            return id.parse().map_or(Reads::Unserved, |id| Reads::Result {
-                id,
-                metadata: *family == "human",
-            });
-        }
-        ["api", "execution", "attempts", id] => {
-            return id.parse().map_or(Reads::Unserved, Reads::Attempt);
-        }
-        ["api", "human", "projects", project, "tasks", _, "admission"] => {
-            return Reads::TaskAdmission(project.parse().ok());
-        }
-        _ => {}
-    }
-    match parts.iter().position(|p| *p == "projects") {
-        Some(at) => Reads::Project(parts.get(at + 1).and_then(|s| s.parse().ok())),
-        None => Reads::Unserved,
+        ] => id.parse().ok().map(|id| Evidence::Result {
+            id,
+            metadata: *family == "human",
+        }),
+        ["api", "execution", "attempts", id] => id.parse().ok().map(Evidence::Attempt),
+        _ => None,
     }
 }
 /// Apply the project scope and the metadata profile default. Refuse escaped
@@ -231,18 +208,18 @@ async fn native_report(tx: &mut Transaction<'static, Postgres>, id: Uuid) -> sql
 /// report's revision, reads the native v2 profile unless one is named, as a
 /// project supervisor's does; the paging forms are normalized ([`paged`]).
 async fn global_metadata(
-    target: &Reads,
-    request: &mut Request,
+    target: &Evidence,
+    uri: &mut axum::http::Uri,
     tx: &mut Transaction<'static, Postgres>,
 ) -> Result<(), Refused> {
     let native = match target {
-        Reads::Results { metadata: true } => true,
-        Reads::Result { id, metadata: true } => {
+        Evidence::Results { metadata: true } => true,
+        Evidence::Result { id, metadata: true } => {
             native_report(tx, *id).await.map_err(Error::from)?
         }
         _ => return Ok(()),
     };
-    *request.uri_mut() = paged_uri(request.uri(), native).ok_or(unreadable())?;
+    *uri = paged_uri(uri, native).ok_or(unreadable())?;
     Ok(())
 }
 fn unreadable() -> Refused {
@@ -260,10 +237,6 @@ async fn result_scope(
     sqlx::query_as("SELECT EXISTS(SELECT 1 FROM profiled_result_reports r JOIN profiled_launches l USING(attempt_id) WHERE r.report_id=$1 AND (l.execution_spec#>>'{lifecycle,project_id}')=$2::text) OR EXISTS(SELECT 1 FROM result_revision_pins WHERE (report_id=$1 OR result_id=$1) AND project_id=$2), EXISTS(SELECT 1 FROM profiled_result_reports WHERE report_id=$1 AND result_origin_kind<>'legacy_prepare_v1')")
         .bind(id).bind(project).fetch_one(&mut **tx).await
 }
-/// What no supervisor read route serves.
-pub async fn unserved() -> Refused {
-    Refused(StatusCode::NOT_FOUND, "No such supervisor route")
-}
 pub(crate) fn narrow_uri(
     uri: &axum::http::Uri,
     project: Uuid,
@@ -276,36 +249,24 @@ pub(crate) fn narrow_uri(
 }
 
 async fn scoped_read(
-    target: Reads,
-    request: &mut Request,
+    target: Evidence,
+    uri: &mut axum::http::Uri,
     tx: &mut Transaction<'static, Postgres>,
     project: Uuid,
 ) -> Result<(), Refused> {
     match target {
-        Reads::Project(Some(id)) if id == project => Ok(()),
-        Reads::Project(_) => Err(OTHER_PROJECT),
-        Reads::TaskAdmission(Some(id)) if id == project => {
-            let owned: bool = sqlx::query_scalar(OWN_WORKSPACE)
-                .bind(id)
-                .fetch_one(&mut **tx)
-                .await
-                .map_err(Error::from)?;
-            owned.then_some(()).ok_or(OTHER_PROJECT)
-        }
-        Reads::TaskAdmission(_) => Err(OTHER_PROJECT),
-        Reads::Unserved => Err(unserved().await),
-        Reads::Result { id, metadata } => {
+        Evidence::Result { id, metadata } => {
             let (owned, native) = result_scope(tx, id, project).await.map_err(Error::from)?;
             if !owned {
                 return Err(OTHER_PROJECT);
             }
             if metadata {
-                let narrowed = narrow_uri(request.uri(), project, native).ok_or(OTHER_PROJECT)?;
-                *request.uri_mut() = paged_uri(&narrowed, false).ok_or(unreadable())?;
+                let narrowed = narrow_uri(uri, project, native).ok_or(OTHER_PROJECT)?;
+                *uri = paged_uri(&narrowed, false).ok_or(unreadable())?;
             }
             Ok(())
         }
-        Reads::Attempt(id) => {
+        Evidence::Attempt(id) => {
             // The execution spec is immutable after the server seals the launch.
             let own: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM profiled_launches WHERE attempt_id=$1 AND execution_spec#>>'{lifecycle,project_id}'=$2::text)",
@@ -317,9 +278,9 @@ async fn scoped_read(
             .map_err(|err| Refused::from(Error::from(err)))?;
             own.then_some(()).ok_or(OTHER_PROJECT)
         }
-        Reads::Results { metadata } => {
-            let narrowed = narrow_uri(request.uri(), project, metadata).ok_or(OTHER_PROJECT)?;
-            *request.uri_mut() = if metadata {
+        Evidence::Results { metadata } => {
+            let narrowed = narrow_uri(uri, project, metadata).ok_or(OTHER_PROJECT)?;
+            *uri = if metadata {
                 paged_uri(&narrowed, false).ok_or(unreadable())?
             } else {
                 narrowed
@@ -329,41 +290,23 @@ async fn scoped_read(
     }
 }
 
-pub async fn gate(State(auth): State<Auth>, mut request: Request, next: Next) -> Response {
-    if request.method() != Method::GET && request.method() != Method::HEAD {
-        return Refused(
-            StatusCode::FORBIDDEN,
-            "Supervisor read endpoint accepts reads only",
-        )
-        .into_response();
+/// Scope an evidence read for the supervisor behind the owner bridge: a
+/// project supervisor reads only evidence its project recorded, narrowed to
+/// that project; a global supervisor's metadata reads take the supervisor
+/// paging forms and the native v2 profile default ([`paged`]).
+pub(crate) async fn scope_evidence(
+    pool: &sqlx::PgPool,
+    target: Evidence,
+    uri: &mut axum::http::Uri,
+    project: Option<Uuid>,
+) -> Result<(), Refused> {
+    let mut tx = pool.begin().await.map_err(Error::from)?;
+    match project {
+        Some(project) => scoped_read(target, uri, &mut tx, project).await?,
+        None => global_metadata(&target, uri, &mut tx).await?,
     }
-    let mut permit = match auth(request.headers().clone()).await {
-        Ok(p) => p,
-        Err(e) => return Refused::from(e).into_response(),
-    };
-    let target = reads(request.uri().path());
-    if cfg!(feature = "supervisor_full_access")
-        && !matches!(
-            target,
-            Reads::Results { .. } | Reads::Result { .. } | Reads::Attempt(_)
-        )
-    {
-        return unserved().await.into_response();
-    }
-    if let Some(project) = permit.project {
-        if let Err(refusal) = scoped_read(target, &mut request, &mut permit.guard, project).await {
-            return refusal.into_response();
-        }
-        request.extensions_mut().insert(ProjectScope);
-    } else if let Err(refusal) = global_metadata(&target, &mut request, &mut permit.guard).await {
-        return refusal.into_response();
-    }
-    request.extensions_mut().insert(permit.owner);
-    request.extensions_mut().insert(permit.supervisor);
-    let response = next.run(request).await;
-    // Dropping releases the same actor/credential fence held by authentication.
-    drop(permit.guard);
-    response
+    tx.commit().await.map_err(Error::from)?;
+    Ok(())
 }
 
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -400,7 +343,6 @@ pub(crate) fn bearer(pool: sqlx::PgPool, clock: Clock, scope: &'static str) -> A
                     project_id: principal.project_id,
                 },
                 guard: tx,
-                #[cfg(feature = "supervisor_full_access")]
                 credential_digest: crate::session::digest(token),
             })
         })
@@ -424,28 +366,6 @@ pub fn projects<S: Clone + Send + Sync + 'static>(
         }
     });
     axum::Router::new().route("/v1/supervisor/projects", projects)
-}
-
-/// Mounts `routes` at `/v1/supervisor/read` behind [`gate`].
-pub fn routes<S: Clone + Send + Sync + 'static>(
-    routes: axum::Router<S>,
-    pool: sqlx::PgPool,
-    clock: Clock,
-) -> axum::Router<S> {
-    nest(routes, bearer(pool, clock, "graph.read"))
-}
-
-/// [`routes`] behind a given `auth`. The gate also covers the fallback: a
-/// bearer that passes it and asks for a path no route serves is refused as a
-/// supervisor request ([`unserved`]).
-pub fn nest<S: Clone + Send + Sync + 'static>(
-    routes: axum::Router<S>,
-    auth: Auth,
-) -> axum::Router<S> {
-    let routes = routes
-        .fallback(unserved)
-        .layer(axum::middleware::from_fn_with_state(auth, gate));
-    axum::Router::new().nest("/v1/supervisor/read", routes)
 }
 
 /// Mail metadata for the live controller. Bodies stay in the authenticated
@@ -489,34 +409,40 @@ mod tests {
     }
 
     #[test]
-    fn paths_say_what_a_project_supervisor_reads() {
+    fn paths_say_which_evidence_a_supervisor_reads() {
         let (a, rev) = (id(1), "0".repeat(64));
-        let project = format!("/api/human/projects/{a}/tasks/{}/work", id(2));
-        assert_eq!(reads(&project), Reads::Project(Some(a)));
-        assert_eq!(
-            reads(&format!("/v1/supervisor/read{project}")),
-            Reads::Project(Some(a))
-        );
-        assert_eq!(reads("/api/human/projects/x/tasks"), Reads::Project(None));
+        let get = |path: &str| evidence(&Method::GET, path);
         for (family, metadata) in [("human", true), ("v1", false)] {
             assert_eq!(
-                reads(&format!("/api/{family}/results")),
-                Reads::Results { metadata }
+                get(&format!("/api/{family}/results")),
+                Some(Evidence::Results { metadata })
             );
             let path = format!("/api/{family}/results/{a}/revisions/{rev}");
-            assert_eq!(reads(&path), Reads::Result { id: a, metadata }, "{path}");
+            assert_eq!(
+                get(&path),
+                Some(Evidence::Result { id: a, metadata }),
+                "{path}"
+            );
         }
-        // Anything else is not a supervisor route, however it is spelled.
+        let attempt = format!("/api/execution/attempts/{a}");
+        assert_eq!(get(&attempt), Some(Evidence::Attempt(a)));
+        assert_eq!(
+            evidence(&Method::HEAD, &attempt),
+            Some(Evidence::Attempt(a))
+        );
+        assert_eq!(evidence(&Method::POST, &attempt), None);
+        // Anything else is left to the owner bridge's other gates.
         for path in [
-            "/api/human/conversations/global",
-            "/api/human/results/not-a-uuid/revisions/r",
-            "/nope",
-            "/",
+            format!("/api/human/projects/{a}/tasks/{}/work", id(2)),
+            "/api/human/conversations/global".into(),
+            "/api/human/results/not-a-uuid/revisions/r".into(),
+            "/api/execution/attempts/id/cancel".into(),
+            format!("/api/v1/results/{a}/revisions/{rev}/comments"),
+            "/nope".into(),
+            "/".into(),
         ] {
-            assert_eq!(reads(path), Reads::Unserved, "{path}");
+            assert_eq!(get(&path), None, "{path}");
         }
-        let path = format!("/api/v1/results/{a}/revisions/{rev}/comments");
-        assert_eq!(reads(&path), Reads::Unserved, "{path}");
     }
 
     #[test]

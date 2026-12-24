@@ -887,7 +887,6 @@ async fn retry_on_a_quarantined_task_requires_a_reason_and_releases_once() {
     );
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn global_supervisor_can_retry_quarantine_with_a_reason() {
     let (mut c, predecessor) = budget_held("lineage_retry_budget_exhausted").await;
@@ -1669,9 +1668,6 @@ pub(super) async fn supervisor_command(
     request: &Value,
 ) -> Value {
     let state = c.env.env.state.clone();
-    #[cfg(not(feature = "supervisor_full_access"))]
-    let machine = aq_server::build_worker_router(state);
-    #[cfg(feature = "supervisor_full_access")]
     let machine = aq_server::build_worker_router_with_owner_app(
         state.clone(),
         aq_server::build_admin_router(state),

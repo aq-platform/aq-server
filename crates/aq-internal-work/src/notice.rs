@@ -8,9 +8,6 @@ const MAX_NOTICE_BYTES: usize = 16 * 1024;
 /// Longest attempt detail repeated in a notice.
 const MAX_DETAIL_BYTES: usize = 500;
 /// Where a supervisor reaches the runs routes.
-#[cfg(not(feature = "supervisor_full_access"))]
-const RUNS: &str = "/v1/supervisor/admin/api/internal-work/runs";
-#[cfg(feature = "supervisor_full_access")]
 const RUNS: &str = "/v1/supervisor/owner/api/internal-work/runs";
 
 /// The purpose, the affected item, the reason, what the supervisor may do,
@@ -112,7 +109,7 @@ fn clip(text: &str) -> &str {
     &text[..end]
 }
 
-#[cfg(all(test, feature = "supervisor_full_access"))]
+#[cfg(test)]
 #[test]
 fn notice_runs_path_uses_the_owner_mount() {
     assert!(RUNS.starts_with("/v1/supervisor/owner/"));

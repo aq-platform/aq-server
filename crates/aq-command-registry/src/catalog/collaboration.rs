@@ -120,7 +120,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "/api/owner-escalations/{decision_id}/revisions/{revision}",
         &[],
     ))),
-    // A supervisor asks through the owner bridge (`supervisor_full_access`):
+    // A supervisor asks through the owner bridge:
     // the path names the project, so a project supervisor reaches only its
     // own. The owner's answer reaches the asking supervisor's inbox.
     agent(

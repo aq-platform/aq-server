@@ -6,5 +6,4 @@ pub mod contract;
 pub mod feed_settings;
 pub mod highlights;
 mod store;
-pub(crate) use api::with_feed;
 pub use api::{detail, routes};

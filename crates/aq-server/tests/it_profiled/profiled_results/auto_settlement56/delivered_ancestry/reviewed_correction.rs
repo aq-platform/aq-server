@@ -829,7 +829,6 @@ async fn reviewed_overlap_keeps_pending_workspace_checkpoint_and_publication() {
         .await;
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn reviewed_overlap_requires_supervisor_project_scope() {
     use crate::common::supervisor::{supervised, supervisor_token};
@@ -901,7 +900,6 @@ async fn reviewed_overlap_requires_supervisor_project_scope() {
     assert_eq!(answer["settlement"]["disposition"], "confirmed");
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn scoped_supervisor_review_defers_to_concurrent_publication() {
     use crate::common::supervisor::{supervised, supervisor_token};
