@@ -179,6 +179,16 @@ fn expected_catalog(supported: u32) -> Result<serde_json::Value> {
             }}),
         ]);
     }
+    const MANAGED_CHECKPOINT_FORMAT: u32 = 351;
+    if supported >= MANAGED_CHECKPOINT_FORMAT {
+        let checkpoint: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("settlement39_managed_checkpoint_catalog.json"))
+                .map_err(|_| corrupt())?;
+        expected
+            .as_array_mut()
+            .ok_or_else(corrupt)?
+            .extend(checkpoint);
+    }
     Ok(expected)
 }
 

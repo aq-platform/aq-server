@@ -778,6 +778,7 @@ async fn a_pre_dispatch_intent_and_an_absent_journal_are_inspected_as_such_witho
     let intent = Uuid::from_u128(9);
     let absent = Uuid::from_u128(10);
     let unreachable = Uuid::from_u128(11);
+    let uploading = Uuid::from_u128(12);
     let git = FakeGit::start(move |r| {
         if r["operation"] == "capabilities" {
             return json!({});
@@ -790,7 +791,11 @@ async fn a_pre_dispatch_intent_and_an_absent_journal_are_inspected_as_such_witho
             return json!({"error":{"code":"remote_unreachable","message":"private text"}});
         }
         let mut reply = journal_reply(id, "pending", Value::Null);
-        reply["phase"] = json!("intent");
+        reply["phase"] = json!(if id == uploading {
+            "lfs_range_validated"
+        } else {
+            "intent"
+        });
         reply
     });
     let (delivery, mock) = delivery(&git).await;
@@ -804,6 +809,13 @@ async fn a_pre_dispatch_intent_and_an_absent_journal_are_inspected_as_such_witho
     assert!(journal["expected_old"].is_null());
     assert!(crate::retained_publication::resume::pre_dispatch_intent(
         &journal
+    ));
+    let upload = delivery
+        .inspect_publication(&target(), uploading, TASK, None, &sha('a'))
+        .await;
+    assert_eq!(upload["phase"], "lfs_range_validated");
+    assert!(crate::retained_publication::resume::pre_dispatch_intent(
+        &upload
     ));
     // Observation alone never resolves an intent: it was never dispatched.
     assert_eq!(
@@ -828,4 +840,60 @@ async fn a_pre_dispatch_intent_and_an_absent_journal_are_inspected_as_such_witho
             .all(|op| matches!(op.as_str(), "operation.show" | "capabilities"))
     );
     assert!(mock.seen().is_empty());
+}
+
+/// Task 384d1ac2: `result.publication.re_lease` reads strict ancestry in
+/// central aq-git, and publishes under the forge head as a fast-forward only:
+/// the request carries no `update: replace`, so aq-git cannot force it.
+#[tokio::test]
+async fn a_re_lease_reads_central_ancestry_and_publishes_only_as_a_fast_forward() {
+    use crate::commands::RefPublication;
+
+    let id = identity();
+    let lease = sha('b');
+    let operation = Uuid::new_v4();
+    let git = FakeGit::start(move |r| match r["operation"].as_str().unwrap() {
+        "contains" if r["params"]["ancestor"]["hex"] == sha('d') => {
+            json!({"error":{"code":"object_unavailable","message":"no such commit"}})
+        }
+        "contains" => json!({"contains": r["params"]["ancestor"]["hex"] == sha('b'),
+            "semantics":"strict_commit_ancestry_v1"}),
+        "publish" => json!({"outcome":"applied","target":task_branch(TASK),
+            "old":r["params"]["expected_old"],"new":r["params"]["expected_source"],
+            "acknowledged_at":"2026-12-23T00:00:00Z"}),
+        other => panic!("unexpected operation {other}"),
+    });
+    let (delivery, mock) = delivery(&git).await;
+    let port = delivery.git_port();
+    let repo = target().git;
+    assert!(port.contains(&repo, &lease, &id.head).await.unwrap());
+    assert!(!port.contains(&repo, &sha('c'), &id.head).await.unwrap());
+    let missing = port.contains(&repo, &sha('d'), &id.head).await.unwrap_err();
+    assert_eq!(missing.code, "object_unavailable");
+    assert_eq!(
+        git.request(0)["params"],
+        json!({"ancestor":{"algorithm":"sha1","hex":lease},
+            "descendant":{"algorithm":"sha1","hex":id.head}})
+    );
+    let published = port
+        .publish_fast_forward(operation, &repo, &task_branch(TASK), &lease, &id.head, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        published,
+        RefPublication::Published {
+            head: id.head.clone()
+        }
+    );
+    let push = git.request(3);
+    assert_eq!(push["operation"], "publish");
+    assert_eq!(push["operation_id"], json!(operation));
+    assert_eq!(
+        push["params"],
+        json!({"source_ref":task_branch(TASK),"target":task_branch(TASK),
+            "expected_old":{"algorithm":"sha1","hex":lease},
+            "expected_source":{"algorithm":"sha1","hex":id.head}})
+    );
+    assert!(push["params"].get("update").is_none(), "never a replace");
+    assert!(mock.seen().is_empty(), "no forge call");
 }

@@ -272,7 +272,7 @@ pub fn delivery_hold(hold: &Hold, result: Uuid, reason: &str, evidence: Option<&
         shown["blocker_owner"] = json!("repository_maintainer");
         shown["wake_condition"] = json!("forge_branch_matches_result_or_publish_lease");
         shown["message"] = json!(format!(
-            "Delivery is holding result {result} after a branch publication conflict. AQ rechecks the forge branch on its delivery interval and resumes when the result is present or the lease is usable."
+            "Delivery is holding result {result} after a branch publication conflict. AQ rechecks the forge branch on its delivery interval and resumes when the result is present or the lease is usable. When the forge branch moved to a head the retained result descends from, the owner, global supervisor or project supervisor can run result.publication.re_lease for this result to lease on that head and publish the result as a fast-forward; it refuses, naming both commits, when the result does not descend from it."
         ));
     }
     if let Some(evidence) = evidence {

@@ -220,8 +220,11 @@ impl<G: Gh> Forge<G> {
     }
 
     pub async fn reachable(&self, candidate: &str, head: &str) -> Result<bool> {
+        // GitHub includes file patches only on the first comparison page,
+        // regardless of per_page. Page two retains the status and merge base
+        // even when there are no more commits; ancestry needs no file list.
         let comparison: Comparison = self
-            .get(&format!("compare/{candidate}...{head}?per_page=1"))
+            .get(&format!("compare/{candidate}...{head}?per_page=1&page=2"))
             .await?
             .decode(&format!("comparison {candidate}...{head}"))?;
         ensure!(

@@ -213,15 +213,31 @@ pub(crate) async fn active(db: &mut PgConnection, task: Uuid) -> Result<Option<P
     }
     Ok(Some(plan))
 }
+const OWNER_RETRIES_FORMAT: i32 = 349;
 pub(crate) const ATTEMPT_CONFLICT: &str = "retained_integration_attempt_exhausted";
 
 pub(crate) async fn bind(
     tx: &mut Transaction<'_, Postgres>,
     task: Uuid,
     attempt: Uuid,
+    predecessor: Option<Uuid>,
 ) -> Result<(), AppError> {
     if let Some(plan) = active(tx, task).await? {
-        bind_attempt(tx, plan.operation, attempt).await?;
+        if !has_binding(tx, plan.operation).await? {
+            bind_attempt(tx, plan.operation, attempt).await?;
+        } else if let Some((operation, predecessor)) = retry_slot(tx, &plan, predecessor).await? {
+            sqlx::query("INSERT INTO retained_local_integration_retry_attempts(operation_id,integration_operation,predecessor,attempt_id) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING")
+                .bind(operation).bind(plan.operation).bind(predecessor).bind(attempt)
+                .execute(&mut **tx).await.map_err(db)?;
+            let saved: Option<Uuid> = sqlx::query_scalar("SELECT attempt_id FROM retained_local_integration_retry_attempts WHERE operation_id=$1")
+                .bind(operation).fetch_optional(&mut **tx).await.map_err(db)?;
+            if saved != Some(attempt) {
+                return Err(AppError::Conflict(ATTEMPT_CONFLICT.into()));
+            }
+        } else {
+            // Preserve the original binding's idempotent replay.
+            bind_attempt(tx, plan.operation, attempt).await?;
+        }
     }
     Ok(())
 }
@@ -247,17 +263,63 @@ async fn bind_attempt(
     Ok(())
 }
 
-pub(super) async fn exhausted(db: &mut PgConnection, task: Uuid) -> Result<bool, AppError> {
-    let Some(plan) = active(db, task).await? else {
-        return Ok(false);
-    };
+async fn has_binding(db: &mut PgConnection, operation: Uuid) -> Result<bool, AppError> {
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM retained_local_integration_attempts WHERE operation_id=$1)",
     )
-    .bind(plan.operation)
+    .bind(operation)
     .fetch_one(db)
     .await
     .map_err(crate::error::db)
+}
+
+// An override belongs to the exact latest predecessor in this integration.
+// The immutable consumption row permits one successor, including concurrent polls.
+async fn retry_slot(
+    db: &mut PgConnection,
+    plan: &Plan,
+    predecessor: Option<Uuid>,
+) -> Result<Option<(Uuid, Uuid)>, AppError> {
+    if !retries_available(db).await? {
+        return Ok(None);
+    }
+    let predecessor = match predecessor {
+        Some(attempt) => Some(attempt),
+        None => aq_machine_control::owner_retry::predecessor(db, plan.task.task_id)
+            .await
+            .map_err(|_| AppError::Internal)?,
+    };
+    sqlx::query_as("SELECT o.operation_id,o.attempt_id FROM task_limit_overrides o
+        WHERE o.task_id=$1 AND o.attempt_id=$2 AND o.hold_code='retained_integration_attempt_exhausted'
+        AND (EXISTS(SELECT 1 FROM retained_local_integration_attempts a WHERE a.operation_id=$3 AND a.attempt_id=o.attempt_id)
+          OR EXISTS(SELECT 1 FROM retained_local_integration_retry_attempts a WHERE a.integration_operation=$3 AND a.attempt_id=o.attempt_id)
+          OR o.attempt_id=$4 OR profiled_never_granted_valid(o.attempt_id))
+        AND NOT EXISTS(SELECT 1 FROM retained_local_integration_retry_attempts a WHERE a.operation_id=o.operation_id)
+        ORDER BY o.recorded_at_ms,o.operation_id LIMIT 1")
+        .bind(plan.task.task_id).bind(predecessor).bind(plan.operation).bind(plan.predecessor)
+        .fetch_optional(db).await.map_err(crate::error::db)
+}
+
+pub(crate) async fn retries_available(db: &mut PgConnection) -> Result<bool, AppError> {
+    sqlx::query_scalar("SELECT value::int >= $1 FROM meta WHERE key='state_format_version'")
+        .bind(OWNER_RETRIES_FORMAT)
+        .fetch_one(db)
+        .await
+        .map_err(crate::error::db)
+}
+
+pub(super) async fn owner_retry_ready(db: &mut PgConnection, task: Uuid) -> Result<bool, AppError> {
+    let Some(plan) = active(db, task).await? else {
+        return Ok(false);
+    };
+    Ok(retry_slot(db, &plan, None).await?.is_some())
+}
+
+pub(crate) async fn exhausted(db: &mut PgConnection, task: Uuid) -> Result<bool, AppError> {
+    let Some(plan) = active(db, task).await? else {
+        return Ok(false);
+    };
+    Ok(has_binding(db, plan.operation).await? && retry_slot(db, &plan, None).await?.is_none())
 }
 
 #[cfg(test)]
