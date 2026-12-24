@@ -24,7 +24,9 @@ IMAGES = {"server": "ghcr.io/aq-platform/aq-server", "supervisor": "ghcr.io/aq-p
 # repository) pins the same string, so a change here must be paired with the
 # owner's adapter update (docs/operations/host-control.md, "Production feature
 # string"). `check-workflow` fails CI when the workflow and this constant differ.
-PRODUCTION_FEATURES = "project_environments,provider_records,scoped_playbooks"
+# supervisor_full_access gates no code; it stays only because the installed
+# adapter expects it (docs/operations/automated-deploy.md#compatibility-feature-label).
+PRODUCTION_FEATURES = "project_environments,supervisor_full_access,provider_records,scoped_playbooks"
 WORKFLOW_FEATURES = re.compile(r"^\s*CARGO_FEATURES:\s*(?P<value>\S+)\s*(?:#.*)?$")
 REVISION_LABEL = "org.opencontainers.image.revision"
 FEATURES_LABEL = "io.agent-q.supervisor-features"

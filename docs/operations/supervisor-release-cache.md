@@ -88,7 +88,7 @@ In `release.py`, replace the three lines quoted at the top with the following
 plan = json.loads(sp.run(
     ['python3', '-I', str(Path(__file__).with_name('supervisor-release-cache.py')),
      '--tree', str(tree), '--tree-id', tree_id,
-     '--features', 'project_environments,provider_records,scoped_playbooks',
+     '--features', 'project_environments,supervisor_full_access,provider_records,scoped_playbooks',
      '--out', str(STAGE / 'Dockerfile.supervisor-host')],
     check=True, capture_output=True, text=True).stdout)
 print('supervisor target cache:', plan['mode'], plan['cache_id'], plan.get('reason', ''), flush=True)

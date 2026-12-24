@@ -44,6 +44,8 @@ test-support = []
 project_environments = ["aq-server/project_environments"]
 provider_records = ["aq-server/provider_records"]
 scoped_playbooks = ["aq-server/scoped_playbooks"]
+# Host-adapter compatibility flag only, forwarded to aq-server's inert feature.
+supervisor_full_access = ["aq-server/supervisor_full_access"]
 
 [dev-dependencies]
 aq-profiles = { path = "../aq-profiles" }

@@ -125,6 +125,10 @@ A failed or unmerged PR stays in the normal delivery repair flow. Record its mer
 
 The JSON output for a mutation is the applied Graph changeset receipt, including `change_set_id`. Registration returns both the registration and setup receipts. Repeating an applied operation recovers its original receipt from Graph history. Each new attempt freezes expected versions and checks the author before applying. After a transport timeout, repeat the same command and manifest. On a concurrent edit, reread with `status` and reconcile the current facts.
 
+## Compatibility-only feature names
+
+Removing a retired flag from `server-image.yml`'s `CARGO_FEATURES` also changes both images' `io.agent-q.supervisor-features` label, which the host-owned release adapter compares with a fixed string. Coordinate that change with the host adapter. `supervisor_full_access` (epic `24541482`, retired by PR #1018) remains in `CARGO_FEATURES`, as `[]` in aq-server and as a forward in aq-supervisor-host, only so the label keeps the string the installed adapter expects. No code is gated on it. `scripts/check-compat-features.py` keeps it that way. Its retirement receipts, which verified the flag-free build and behaviour, still stand, and an `ordinary` receipt for such a flag means that no source refers to it, though the manifests and workflows still name it for the label. [Compatibility feature label](automated-deploy.md#compatibility-feature-label) gives the reason and the host adapter edit that lets the name be dropped.
+
 ## Qualification boundary and follow-up
 
 - This handoff uses an owner-operated Graph API workflow. Graph administrators retain their ordinary ability to edit protected state outside the workflow. A dedicated AQ decision grant, dashboard decision inbox and automated playbook admission for an epic-level approval would need separate authority and presentation work.

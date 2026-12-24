@@ -2,6 +2,9 @@
 use super::{Result, StoreError};
 use sqlx::{Postgres, Transaction};
 const EXTERNAL: &str = include_str!("../../migrations/0251_profiled_external_settlements.sql");
+/// Format 357 lets a delivery hold release reclaim a released claim (Task aaa2b304).
+const RECLAIM: &str = include_str!("../../migrations/0357_delivery_hold_settlements.sql");
+const RECLAIM_FORMAT: u32 = 357;
 
 fn corrupt() -> StoreError {
     StoreError::Corrupt("stopped disposition66 storage drift".into())
@@ -20,7 +23,9 @@ pub(super) fn guard_overrides(supported: u32) -> Result<Vec<(&'static str, &'sta
         "settlement_claim_guard",
     ] {
         guards.retain(|(existing, _)| *existing != name);
-        let body = if supported >= 251 {
+        let body = if supported >= RECLAIM_FORMAT && name == "profiled_historical_snapshot_guard" {
+            aq_profiled_state::sql_function_body(RECLAIM, name).ok_or_else(corrupt)?
+        } else if supported >= 251 {
             aq_profiled_state::sql_function_body(EXTERNAL, name).ok_or_else(corrupt)?
         } else {
             function_body(name)?
