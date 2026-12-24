@@ -383,7 +383,7 @@ class RealClientTests(unittest.TestCase):
             directory = self.evidence_dir or scratch
             backend = scenario.ClientBackend(lfs=self.git_lfs)
             status = scenario.main(["lfs-delivery-scenario.py", "--require-all", "--git-lfs", str(self.git_lfs),
-                                    "--evidence-dir", directory], backend=backend)
+                                    "--evidence-dir", str(directory)], backend=backend)
             text = (Path(directory) / "evidence.json").read_text()
             record = json.loads(text)
         self.assertEqual(status, 0, record.get("error") or [c.get("error") for c in record["cases"]])
