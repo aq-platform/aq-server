@@ -89,6 +89,7 @@ impl Operation {
             current_versions: Default::default(),
             reason: None,
             activation: None,
+            delivery: None,
         }
     }
     /// Keep the original evidence and timestamp when a changed response exceeds its storage bound.
