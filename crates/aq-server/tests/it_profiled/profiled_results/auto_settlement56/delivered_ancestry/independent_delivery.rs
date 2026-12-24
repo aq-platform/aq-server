@@ -1235,15 +1235,15 @@ async fn no_change_home_only_refusals_name_missing_report_and_workspace_evidence
         .await;
 }
 
-/// Workers write `Changes: none` as one field of an inline conclusion, in
-/// any position and separated by `;` or line breaks (task 363a2982). A
+/// Workers write `Changes: none` as one `;`-separated field of an inline
+/// conclusion, in any position (task 363a2982). A stored conclusion has no
+/// line breaks; the parser's unit test covers the line-separated form. A
 /// conclusion that reports a change, or has no Changes field, is refused with
 /// the expected field form.
 #[tokio::test]
 async fn no_change_accept_reads_an_inline_changes_none_field() {
     for conclusion in [
         "Outcome: done; Changes: none; Final tree matches attempt base",
-        "Outcome: done\nChanges: none; Checks: verification passed; Limits: none",
         "Outcome: done; Checks: verification passed; Changes: none",
     ] {
         let c = Box::pin(Case::concluding(
