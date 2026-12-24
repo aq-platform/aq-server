@@ -269,3 +269,12 @@ checks have finished, and no build or test is left running. The final main
 fetch still returned `c3bf8b40`, whose ancestry was also verified against
 AQ-retained evidence commit `d98e5f9c`. The complete diff passed
 `git -c safe.directory=/aq/git-source --git-dir=/aq/git-source diff --check main d98e5f9c939e875c97aa863e9b92f9c3c4cd76fa`.
+
+Native parking has not been confirmed: repeated
+`aq-worker harness-checkpoint --wait-id ba746f2a-72af-4a4c-9b1a-652964a15ff4`
+submissions returned “No checkpoint requested for this wait.” Generic wait
+registration does not issue the explicit Owner-only suspension request
+(`POST /api/waits/{wait_id}/suspend`). Supervisor message
+`aa2041ac-a914-4c64-833d-efc62396baab` requests that operational action or
+continuation instructions. The wait remains pending; AQ must account for it
+at handoff. No diagnostic reply or suspension instruction has arrived.
