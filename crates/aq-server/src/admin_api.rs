@@ -222,6 +222,11 @@ async fn revoke_worker(
     _owner: RequireOwner,
     Path(id): Path<String>,
 ) -> Result<StatusCode, AppError> {
+    if aq_supervisor_control::read::acting_supervisor().is_some() {
+        return Err(AppError::Forbidden(
+            "Use worker.revoke for supervised dead-node recovery".into(),
+        ));
+    }
     let id: Uuid = id
         .parse()
         .map_err(|_| AppError::BadRequest("worker id must be a UUID".to_string()))?;

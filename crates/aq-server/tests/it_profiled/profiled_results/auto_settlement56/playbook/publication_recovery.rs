@@ -27,11 +27,14 @@ struct Journal {
     push_allowed: AtomicBool,
     /// Every push: its operation, lease and exact source commit.
     pushes: Mutex<Vec<Push>>,
-    /// aq-git's own journal of one operation: `intent` (pending, never
-    /// dispatched), `dispatched`, `applied` or `absent` (no journal).
+    /// aq-git's own journal of one operation: `intent` or
+    /// `lfs_range_validated` (pending, never dispatched), `dispatched`, `applied` or `absent` (no journal).
     journals: Mutex<HashMap<Uuid, &'static str>>,
     /// An operation without an entry in `journals` has no aq-git journal.
     absent_by_default: AtomicBool,
+    /// Codes of the next Git LFS uploads that fail before the push. The
+    /// operation stays at `lfs_range_validated`, and its journal does not name the code.
+    upload_failures: Mutex<Vec<&'static str>>,
     /// One field of an `intent` journal that names something else.
     forged: Mutex<Option<(&'static str, Value)>>,
     checkpoint: Mutex<Option<(Uuid, Uuid)>>,
@@ -68,6 +71,9 @@ impl Journal {
             }
             "intent" => {
                 json!({"generation":1,"status":"pending","phase":"intent","published":false})
+            }
+            "lfs_range_validated" => {
+                json!({"generation":2,"status":"pending","phase":"lfs_range_validated","published":false})
             }
             "dispatched" => {
                 json!({"generation":7,"status":"pending","phase":"dispatched","published":false})
@@ -183,7 +189,16 @@ impl GitPort for Journal {
             Some("dispatched"),
             "a dispatched operation is never sent again"
         );
-        if journal == Some("intent") {
+        if let Some(code) = self.upload_failures.lock().unwrap().pop() {
+            self.set(operation, "lfs_range_validated");
+            return Err(GitFailure {
+                code: code.into(),
+                message: "private upstream response".into(),
+                transient: true,
+                details: Value::Null,
+            });
+        }
+        if matches!(journal, Some("intent" | "lfs_range_validated")) {
             // aq-git goes on with the original request it journaled: the same
             // operation UUID, source and lease, never forced.
             self.set(operation, "applied");
@@ -512,6 +527,7 @@ impl Case {
             pushes: Mutex::new(vec![]),
             journals: Mutex::new(HashMap::new()),
             absent_by_default: AtomicBool::new(false),
+            upload_failures: Mutex::default(),
             forged: Mutex::new(None),
             checkpoint: Mutex::new(None),
             publish_barriers: Mutex::default(),

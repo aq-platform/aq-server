@@ -572,6 +572,7 @@ impl Service {
                 &runtime.config.git_socket,
                 &target,
                 delivery::FrozenCommand::new(operation, &op.command, &op.request),
+                completion.lfs_failure,
                 self.now()?,
                 limits.github_poll_interval_ms,
             )

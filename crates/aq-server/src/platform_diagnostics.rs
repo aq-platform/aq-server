@@ -208,6 +208,11 @@ pub fn init_tracing() {
         )
         .with(ring_layer())
         .init();
+    // sqlx asks `log::log_enabled!(Debug)` after every statement. Through the
+    // `log` bridge a refused question leaves its refusal in tracing-subscriber's
+    // per-layer filter state, and the next event on the thread is dropped from
+    // stderr and the ring. This answers it before the bridge.
+    log::set_max_level(log::LevelFilter::Info);
 }
 
 pub use aq_notification_service::scrub;
@@ -373,4 +378,20 @@ async fn read(
     diagnostics["aq_git_bundles"] =
         crate::profiled_execution::source_exports::deletions::diagnostics(&state).await?;
     Ok(Json(diagnostics))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// sqlx asks both facades whether statements are logged, after each one.
+    #[test]
+    fn the_event_after_a_statement_is_not_dropped() {
+        init_tracing();
+        let _ = log::log_enabled!(target: "sqlx::query", log::Level::Debug)
+            || tracing::enabled!(target: "sqlx::query", Level::DEBUG);
+        tracing::warn!(target: "aq_refusal", "first event after a statement");
+        let (lines, ..) = LogRing::global().recent(8);
+        assert!(lines.iter().any(|line| line.text.contains("first event")));
+    }
 }
