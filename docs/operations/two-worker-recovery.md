@@ -130,7 +130,12 @@ path the run prints. `evidence.json` holds:
 - each case's outcome and assertion count, with a sanitized event timeline;
 - transfer and receipt counts, measured store bytes, the node's peak RSS and
   timing;
-- image and stack command records, and the command that reproduces the run.
+- image and stack command records, and the command that reproduces the run;
+- `backend_identities.timings`: durations in milliseconds for image preparation,
+  runtime extraction, stack startup, seeding, execution configuration, each
+  condition wait and each worker service stop. Failed phases retain their
+  timing too. Case `duration_ms` includes that case's teardown, so a slow
+  revoked-node shutdown is counted even after its grant assertions pass.
 
 `logs/` keeps the build, stack, node and SQL output. Credential-shaped values
 are redacted.
@@ -152,9 +157,42 @@ that enrollment wrote to its `service.toml` (120 s by default), plus the
 service's 30 s stop margin and 30 s of slack. Only then does it kill the node.
 
 CI runs `scripts/handoff-smoke --require-all` in the `two-worker recovery`
-job (`checkpoint-handoff` in `.github/workflows/ci.yml`). That job is part of
-the `tests` aggregate and `FULL_ONLY` in `scripts/ci-scope.py`, and uploads the
-`two-worker-recovery` artifact.
+job (`checkpoint-handoff` in `.github/workflows/ci.yml`). It downloads the
+`lfs-custody-images-*` artifacts built in parallel by the worker, server and
+Graph entries of `lfs-custody-images`. Both recovery suites use those same
+images from the same workflow revision. `AQ_HANDOFF_IMAGES_DIR` enables the
+existing loader, which checks the source revision, Cargo profile and loaded
+image ID before using each image. Local runs still build their own images
+unless that variable is set.
+
+Every required case still runs on one shared disposable stack with
+`--require-all`. The job remains part of the `tests` aggregate and `FULL_ONLY`
+in `scripts/ci-scope.py`, and uploads the `two-worker-recovery` artifact.
+Each image artifact also retains `logs/<group>/commands.json`, whose build
+and save command timestamps measure image preparation separately from the
+recovery job's image loading, stack startup and case durations.
+
+### Wall-time investigation
+
+Hosted run [50977904126](https://github.com/aq-platform/aq-server/actions/runs/50977904126),
+job [157378891951](https://github.com/aq-platform/aq-server/actions/runs/50977904126/job/157378891951),
+ran from 05:06:59 to 05:28:34 UTC on 2026-12-22: **21m35s**. The GitHub
+jobs API reports 9s starting the sandbox daemon and **21m17s** in
+`handoff-smoke --require-all` (05:07:14–05:28:31). The task's retained
+measurements identify about 312s in `revoked-grant` and about 50s from owner
+stop to successor pickup. Detailed historical job logs require repository
+admin access (the logs API returned HTTP 403), so the historical split between
+image builds and stack startup has not been independently measured here.
+
+The workflow previously built the worker runtime/template, server and Graph
+inside this job, sequentially, despite also building the same images for LFS
+custody. Sharing the existing parallel image jobs removes those builds from
+the recovery runner and avoids duplicate compilation. It adds no new image
+jobs and changes neither the 15-minute budget nor case assertions or service
+shutdown grace. The phase timings above expose the remaining waits rather
+than inferring them from total job duration. A hosted run on main must still
+confirm the recovery job is below 15 minutes; measure the image jobs and the
+workflow critical path as well, since image preparation is now a dependency.
 
 ## Status
 
