@@ -106,7 +106,7 @@ setting. Keep all prior retained definitions and observations.
 ### Previous recipe exports
 
 The image and bundle Definition exports in `protocol/harness-catalog-rollout/v2/`
-are the `aq-worker ms1-definitions` output (default and `provider_records`
+are the aq-worker Definitions export output (default and `provider_records`
 builds) for catalog 0.1.5. They carry the Codex 0.180.0 and Claude Code 2.1.357
 recipe bodies, and the bundle export includes the Antigravity version 3 native
 recipe. Every recipe body hashes to its catalog 0.1.5 digest.
