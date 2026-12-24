@@ -1,5 +1,5 @@
 # Vendored from aq-worker crates/aq-agent-result-local at
-# 56bf1fba78730f2ab8131a911f253daf2fb55826 (source.json). Only this manifest
+# a14e90613a43fd0da76ed7a18aea721ff64c935c (source.json). Only this manifest
 # differs from upstream (Cargo.toml.upstream): workspace inheritance is
 # replaced with the same versions, and aq-session-protocol points at the
 # vendored copy, so the contract types and digests are byte-identical.

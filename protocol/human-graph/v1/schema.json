@@ -4652,6 +4652,45 @@
               "recorded_at_ms"
             ],
             "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "description": "The task is bound to pull request `pull_request` (`git-pr:<number>` label) and AQ cannot pin that pull request's head from central aq-git for the attempt's Git history, so no attempt starts without it. `reason` is the server reason code and `action` the next action. `recorded_at_ms` is the last change.",
+            "properties": {
+              "code": {
+                "const": "pull_request_head_unavailable"
+              },
+              "pull_request": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 96
+              },
+              "action": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "message": {
+                "type": "string",
+                "maxLength": 1024
+              },
+              "recorded_at_ms": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "code",
+              "pull_request",
+              "reason",
+              "action",
+              "message",
+              "recorded_at_ms"
+            ],
+            "additionalProperties": false
           }
         ]
       },
