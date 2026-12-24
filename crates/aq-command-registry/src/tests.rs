@@ -1685,10 +1685,7 @@ fn worker_capability_refresh_reaches_the_owner_and_the_global_supervisor_only() 
         assert_eq!(command.grant, Some("worker.control"));
         assert!(command.owner_only() && command.agent.is_none());
         assert!(available(command, Some(Principal::Owner), None).is_ok());
-        assert_eq!(
-            available(command, Some(Principal::Supervisor), None).is_ok(),
-            cfg!(feature = "supervisor_full_access")
-        );
+        assert!(available(command, Some(Principal::Supervisor), None).is_ok());
         assert!(available(command, Some(Principal::Agent), None).is_err());
     }
     assert_eq!(refresh.cli(), ["worker", "capabilities", "refresh"]);
