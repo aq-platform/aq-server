@@ -2740,7 +2740,6 @@ fn published_delivery_withdrawal_matches_registry() {
     assert_eq!(actual, expected);
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[test]
 fn workspace_approval_choice_is_published_on_supervisor_questions() {
     let registry = Registry::new(&actions()).unwrap();

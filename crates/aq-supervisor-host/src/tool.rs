@@ -890,8 +890,6 @@ mod tests {
         );
     }
 
-<<<<<<< HEAD
-=======
     /// Discovery may list only commands this host can describe: every
     /// command a supervisor is offered has an installed schema and a request
     /// schema naming its params (task dde1c08d, `result.pull_request.open`).
@@ -997,8 +995,6 @@ mod tests {
         assert_eq!(all.url().query(), None);
     }
 
-    #[cfg(feature = "supervisor_full_access")]
->>>>>>> refs/remotes/central/main
     #[test]
     fn removed_settings_name_has_no_description() {
         assert!(describe(&serde_json::json!({"name":"settings.node_limits.show"})).is_err());

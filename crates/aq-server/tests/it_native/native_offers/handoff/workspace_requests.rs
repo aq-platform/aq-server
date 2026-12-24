@@ -699,7 +699,6 @@ async fn binding_reapproval_refuses_replacement_repository_and_project_superviso
     f.unchanged().await;
 }
 
-#[cfg(feature = "supervisor_full_access")]
 impl ReapprovalFixture {
     fn question(&self) -> Value {
         let mut scope = self.approval.clone();
@@ -754,7 +753,6 @@ impl ReapprovalFixture {
     }
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn binding_reapproval_normal_owner_choice_is_scoped_revision_bound_and_idempotent() {
     let mut f = ReapprovalFixture::new().await;
@@ -865,7 +863,6 @@ async fn binding_reapproval_normal_owner_choice_is_scoped_revision_bound_and_ide
     assert_eq!(f.apply(f.params.clone()).await.0, 403);
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn binding_reapproval_normal_owner_path_refuses_deny_and_prose() {
     let mut f = ReapprovalFixture::new().await;
@@ -898,7 +895,6 @@ async fn binding_reapproval_normal_owner_path_refuses_deny_and_prose() {
     f.unchanged().await;
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn binding_reapproval_question_refuses_mismatched_and_stale_scope() {
     let f = ReapprovalFixture::new().await;
@@ -930,7 +926,6 @@ async fn binding_reapproval_question_refuses_mismatched_and_stale_scope() {
     f.unchanged().await;
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn binding_reapproval_escalation_shows_stored_scope_even_with_other_display_text() {
     let f = ReapprovalFixture::new().await;
