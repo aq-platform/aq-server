@@ -119,11 +119,21 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "task.delivery.release",
         "project.admin",
-        "Attest that a delivery hold's named condition was met for the exact current result and published pull request head. Give evidence and retry with the same operation ID.",
+        "Attest that a delivery hold's named condition was met for the exact current result and published pull request head. Give evidence and retry with the same operation ID. A hold's retained result, whose attempt task.retry released (task.delivery.show retained_result), is approved by giving the task claim back to that attempt first (custody_reclaimed). Refused with delivery_result_superseded once a newer attempt started, delivery_result_successor_offered while another attempt holds the task, delivery_result_not_held when the hold does not name it or was withdrawn, and delivery_result_already_settled after task.delivery.settle.",
         post_route(
             "/api/projects/{project_id}/tasks/{task_id}/delivery-holds/release",
             &[],
             r#"{"type":"object","additionalProperties":false,"required":["project_id","task_id","operation_id","hold_id","result_id","evidence"],"properties":{"project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"hold_id":{"type":"string","format":"uuid"},"result_id":{"type":"string","format":"uuid"},"pull_request":{"type":"integer","minimum":1,"maximum":1000000000},"published_head":{"type":"string","pattern":"^[0-9a-f]{40}([0-9a-f]{24})?$"},"evidence":{"type":"string","minLength":1,"maxLength":2048}}}"#,
+        ),
+    ),
+    owner_write(
+        "task.delivery.settle",
+        "project.admin",
+        "Settle a delivery hold's retained result as not deliverable: the result whose attempt no longer holds the task (task.delivery.show retained_result, for example after task.retry). Keeps its branch, pull request and retained source. Give evidence and retry with the same operation ID. Before a newer attempt starts, task.delivery.release can deliver it instead. Refuses the current result (delivery_result_current), any other result (delivery_result_not_retained), a merged one (delivery_result_delivered) and a second settlement (delivery_result_already_settled).",
+        post_route(
+            "/api/projects/{project_id}/tasks/{task_id}/delivery-holds/settle",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","task_id","operation_id","hold_id","result_id","evidence"],"properties":{"project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"hold_id":{"type":"string","format":"uuid"},"result_id":{"type":"string","format":"uuid"},"evidence":{"type":"string","minLength":1,"maxLength":2048}}}"#,
         ),
     ),
     owner_write(
@@ -136,7 +146,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             r#"{"type":"object","additionalProperties":false,"required":["project_id","task_id","operation_id","hold_id","reason"],"properties":{"project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"hold_id":{"type":"string","format":"uuid"},"reason":{"type":"string","minLength":1,"maxLength":2048}}}"#,
         ),
     ),
-    read("task.delivery.show", "project.admin", T, "Inspect a task's delivery holds and exact current approval")
+    read("task.delivery.show", "project.admin", T, "Inspect a task's delivery holds and exact current approval. retained_result names a result the holds may name whose attempt no longer holds the task, and its settlement")
         .with_owner(Some(Route::get(
             "/api/projects/{project_id}/tasks/{task_id}/delivery-holds",
             &[("project_id", "project_id"), ("task_id", "task_id")],
