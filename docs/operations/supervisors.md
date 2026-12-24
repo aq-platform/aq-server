@@ -293,7 +293,7 @@ throughout recovery.
 
 ### Claude repository access
 
-With both `supervisor_full_access` and `delivery_playbook` enabled, Claude can
+With `delivery_playbook` enabled, Claude can
 use `repo_sync` to fetch the latest trees of `main` and AQ task branches for an
 authorized project. Run it again to refresh the trees. In the same turn,
 `repo_read` lists a directory or reads one tracked UTF-8 file. Use an empty path

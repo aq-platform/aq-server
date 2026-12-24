@@ -350,7 +350,6 @@ async fn a_project_default_holds_without_same_boot_postgres_capacity() {
 }
 
 #[tokio::test]
-#[cfg(feature = "supervisor_full_access")]
 async fn ineligible_hosted_polls_preserve_missing_capability_until_review() {
     use super::needs;
     use aq_role_settings::refusals;

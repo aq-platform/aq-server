@@ -651,7 +651,7 @@
           },
           "route": {
             "method": "GET",
-            "path": "/v1/supervisor/read/api/execution/attempts/{id}"
+            "path": "/v1/supervisor/owner/api/execution/attempts/{id}"
           }
         }
       },
@@ -10733,7 +10733,7 @@
           },
           "route": {
             "method": "GET",
-            "path": "/v1/supervisor/read/api/v1/results/{id}/revisions/{revision}"
+            "path": "/v1/supervisor/owner/api/v1/results/{id}/revisions/{revision}"
           }
         }
       },
@@ -10945,7 +10945,7 @@
           },
           "route": {
             "method": "GET",
-            "path": "/v1/supervisor/read/api/v1/results"
+            "path": "/v1/supervisor/owner/api/v1/results"
           }
         }
       },
@@ -11254,7 +11254,7 @@
           },
           "route": {
             "method": "GET",
-            "path": "/v1/supervisor/read/api/human/results"
+            "path": "/v1/supervisor/owner/api/human/results"
           }
         }
       },
@@ -12168,7 +12168,7 @@
           },
           "route": {
             "method": "GET",
-            "path": "/v1/supervisor/read/api/human/results/{id}/revisions/{revision}"
+            "path": "/v1/supervisor/owner/api/human/results/{id}/revisions/{revision}"
           }
         }
       },

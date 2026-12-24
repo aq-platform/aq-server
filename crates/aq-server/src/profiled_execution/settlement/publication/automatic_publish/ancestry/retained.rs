@@ -455,7 +455,6 @@ async fn record(
     }
 }
 
-#[cfg(feature = "supervisor_full_access")]
 pub(crate) async fn recovery_candidate(
     state: &AppState,
     s: &Subject<'_>,

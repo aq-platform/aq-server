@@ -123,19 +123,14 @@ fn assert_notice(told_mail: &[(Value, String, bool)], project: Uuid, failed: Uui
         &json!({"kind": "system", "component": "internal_work"})
     );
     assert!(deliverable, "a supervisor turn may take the message");
-    let mount = if cfg!(feature = "supervisor_full_access") {
-        "owner"
-    } else {
-        "admin"
-    };
     for part in [
         &failed.to_string(),
         "Purpose: routing_classification",
         &format!("Affected item: task T-1 in project {project}"),
         "Reason: no_candidate: no candidate is configured for this purpose",
-        &format!("/v1/supervisor/{mount}/api/internal-work/runs/{failed}/retry"),
+        &format!("/v1/supervisor/owner/api/internal-work/runs/{failed}/retry"),
         "Settings",
-        &format!("/v1/supervisor/{mount}/api/internal-work/runs/{failed}/escalate"),
+        &format!("/v1/supervisor/owner/api/internal-work/runs/{failed}/escalate"),
     ] {
         assert!(body.contains(part), "{part:?} in {body}");
     }
@@ -184,25 +179,23 @@ async fn failed_run_with_escalate_messages_a_supervisor_once() {
     let unscoped = store::submit(&pool, &loud(), &[], now).await.unwrap();
     let (stop, rx) = tokio::sync::watch::channel(false);
     tokio::spawn(work.clone().serve(rx));
-    // Under full access the runs routes name no project, so the global
-    // supervisor is told about both runs.
-    let full = cfg!(feature = "supervisor_full_access");
-    let (told, others) = if full { (global, 2) } else { (scoped, 1) };
+    // The runs routes name no project, so the global supervisor is told
+    // about both runs.
     tokio::time::timeout(Duration::from_secs(10), async {
-        while mail(&pool, told).await.is_empty() || mail(&pool, global).await.len() < others {
+        while mail(&pool, global).await.len() < 2 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("both supervisors are told");
+    .expect("the global supervisor is told");
     // Further passes of the loop tell nobody again.
     for _ in 0..10 {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     drop(stop);
-    assert_eq!(mail(&pool, scoped).await.len(), usize::from(!full));
-    assert_eq!(mail(&pool, global).await.len(), others);
-    assert_notice(&mail(&pool, told).await, project, failed);
+    assert!(mail(&pool, scoped).await.is_empty());
+    assert_eq!(mail(&pool, global).await.len(), 2);
+    assert_notice(&mail(&pool, global).await, project, failed);
     for id in [failed, unscoped] {
         let row = store::get(&pool, id).await.unwrap().unwrap();
         assert_eq!(row.escalation, "supervisor");
