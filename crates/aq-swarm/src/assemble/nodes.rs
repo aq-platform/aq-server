@@ -37,6 +37,9 @@ impl SwarmInput {
             sandbox_templates: extra
                 .map(|e| e.sandbox_templates.clone())
                 .unwrap_or_default(),
+            sandbox_template_inventory: extra
+                .map(|e| e.sandbox_template_inventory.clone())
+                .unwrap_or_default(),
             agent_channel: ReportedState::Unreported,
             last_seen_at: n.last_seen_at.clone(),
             allocation: None,

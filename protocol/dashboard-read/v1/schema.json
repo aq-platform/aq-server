@@ -4146,6 +4146,90 @@
       ],
       "type": "object"
     },
+    "SandboxTemplateEntry": {
+      "additionalProperties": false,
+      "description": "One template/harness pair; a template with no reported harness still has a row.",
+      "properties": {
+        "adapter_digest": {
+          "type": "string"
+        },
+        "adapter_id": {
+          "type": "string"
+        },
+        "boot_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "cli_version": {
+          "type": "string"
+        },
+        "harness": {
+          "type": "string"
+        },
+        "reported_at_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "template_digest": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "boot_id",
+        "template_digest",
+        "harness",
+        "cli_version",
+        "adapter_id",
+        "adapter_digest"
+      ],
+      "type": "object"
+    },
+    "SandboxTemplateInventory": {
+      "additionalProperties": false,
+      "description": "Advertised sandbox templates and matching capability metadata for one boot.\nNull boot/time/revision means unreported; unavailable string fields use\nthe literal `unreported`. An empty reported template list means none.",
+      "properties": {
+        "boot_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "inventory_revision": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "reported_at_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "templates": {
+          "items": {
+            "$ref": "#/$defs/SandboxTemplateEntry"
+          },
+          "type": "array"
+        },
+        "templates_reported": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "templates_reported",
+        "templates"
+      ],
+      "type": "object"
+    },
     "Scope": {
       "oneOf": [
         {
@@ -5905,6 +5989,16 @@
         "node": {
           "$ref": "#/$defs/EntityRef",
           "description": "Entity type `worker`."
+        },
+        "sandbox_template_inventory": {
+          "$ref": "#/$defs/SandboxTemplateInventory",
+          "default": {
+            "boot_id": null,
+            "inventory_revision": null,
+            "reported_at_ms": null,
+            "templates": [],
+            "templates_reported": false
+          }
         },
         "sandbox_templates": {
           "description": "`sha256:<64 hex>` digests.",
