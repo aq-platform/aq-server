@@ -3519,6 +3519,9 @@ mod delivery {
             merge_sha: Mutex<String>,
             branch_head: Mutex<String>,
             refresh_refused: Mutex<bool>,
+            /// The head GitHub's branch update makes (`None`: it leaves the
+            /// head as it is). The updated head is clean with pending checks.
+            refresh_to: Mutex<Option<String>>,
             pr_head: Mutex<String>,
             pr_base: Mutex<String>,
             parents: Mutex<Vec<String>>,
@@ -3890,12 +3893,17 @@ mod delivery {
                     .lock()
                     .unwrap()
                     .push(format!("update-branch {pr} {head}"));
-                match *self.refresh_refused.lock().unwrap() {
-                    true => Err(aq_delivery::github::GitHubApiError::Invalid {
+                if *self.refresh_refused.lock().unwrap() {
+                    return Err(aq_delivery::github::GitHubApiError::Invalid {
                         message: "merge conflict between base and head".into(),
-                    }),
-                    false => Ok(()),
+                    });
                 }
+                if let Some(updated) = self.refresh_to.lock().unwrap().clone() {
+                    *self.pr_head.lock().unwrap() = updated;
+                    *self.mergeability.lock().unwrap() = Mergeability::Clean;
+                    *self.checks.lock().unwrap() = (ChecksState::Pending, vec![]);
+                }
+                Ok(())
             }
             async fn refresh_queue_branch(
                 &self,
@@ -4004,6 +4012,7 @@ mod delivery {
                 merge_sha: Mutex::new(oid('d')),
                 branch_head: Mutex::new(oid('b')),
                 refresh_refused: Mutex::new(false),
+                refresh_to: Mutex::default(),
                 pr_head: Mutex::new(oid('a')),
                 pr_base: Mutex::new(oid('b')),
                 // Every head is the merge of result head a and main b.
