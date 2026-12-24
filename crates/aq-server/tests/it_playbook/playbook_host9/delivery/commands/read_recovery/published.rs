@@ -1098,3 +1098,115 @@ async fn a_result_after_its_agents_check_run_merges_its_pull_request() {
     );
     r.driver.stop().await.unwrap();
 }
+
+/// The repository refresh slot of the test target, held by another session,
+/// as by a delivery step of another driver whose transaction still runs.
+async fn hold_refresh_slot(pool: &sqlx::PgPool) -> sqlx::pool::PoolConnection<sqlx::Postgres> {
+    let mut holder = pool.acquire().await.unwrap();
+    let key = format!("aq.delivery.refresh/{}", Uuid::from_u128(1));
+    sqlx::query("SELECT pg_advisory_lock(hashtextextended($1,0))")
+        .bind(&key)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    holder
+}
+
+/// Task 22a14ccd: production, 2026-12-24 (#1098, #1099, #1100): a published,
+/// open, non-draft pull request with every required check green stayed out
+/// of the merge queue with its check wait running (`publication_in_flight`)
+/// and no delivery decision. A wait that found the repository's refresh slot
+/// taken returned before it looked at the pull request, so a contended slot
+/// kept a green wait running. It must still pass and go on to the merge.
+#[tokio::test]
+async fn green_checks_pass_while_another_step_holds_the_refresh_slot() {
+    let r = opening().await;
+    let poll = aq_role_settings::delivery::DeliveryLimits::default().github_poll_interval_ms;
+    for _ in 0..80 {
+        r.driver.quantum().await.unwrap();
+        if r.checking().await.is_some() {
+            break;
+        }
+    }
+    let waits = r.operations("pull_request.await_checks").await;
+    assert_eq!(waits.len(), 1, "{waits:?}");
+    assert_eq!(waits[0].1, "running");
+
+    *r.fake.checks.lock().unwrap() = (aq_delivery::ChecksState::Passed, vec![]);
+    let pool = r.h.pool().await;
+    let holder = hold_refresh_slot(&pool).await;
+    for _ in 0..5 {
+        r.h.later(poll as i64);
+        for _ in 0..4 {
+            r.driver.quantum().await.unwrap();
+        }
+        if r.operations("pull_request.await_checks").await[0].1 != "running" {
+            break;
+        }
+    }
+    let waits = r.operations("pull_request.await_checks").await;
+    assert_eq!(waits[0].1, "passed", "{waits:?}");
+    let log = r.fake.log.lock().unwrap().clone();
+    assert!(
+        !log.iter().any(|l| l.starts_with("update-branch ")),
+        "{log:?}"
+    );
+    drop(holder);
+
+    let mut merged = false;
+    for _ in 0..20 {
+        for _ in 0..10 {
+            r.driver.quantum().await.unwrap();
+        }
+        merged = (r.fake.log.lock().unwrap().iter()).any(|l| l.starts_with("merge "));
+        if merged {
+            break;
+        }
+        r.h.later(poll as i64);
+    }
+    let in_flight = aq_delivery::retained_publication::in_flight_operation(
+        &mut pool.acquire().await.unwrap(),
+        r.original.result_id,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        merged,
+        "no merge: runs {:?}; operations {:?} {:?}; in flight {in_flight:?}",
+        r.runs().await,
+        r.operations("pull_request.await_checks").await,
+        r.operations("pull_request.merge").await,
+    );
+    assert_eq!(in_flight, None);
+    r.driver.stop().await.unwrap();
+}
+
+/// Task 22a14ccd: a wait whose checks never settle reaches its own deadline
+/// while another step holds the repository's refresh slot. It answers
+/// `timeout` instead of running on for as long as the slot is contended.
+#[tokio::test]
+async fn a_wait_past_its_deadline_times_out_while_the_refresh_slot_is_held() {
+    let r = opening().await;
+    let poll = aq_role_settings::delivery::DeliveryLimits::default().github_poll_interval_ms;
+    for _ in 0..80 {
+        r.driver.quantum().await.unwrap();
+        if r.checking().await.is_some() {
+            break;
+        }
+    }
+    assert_eq!(r.operations("pull_request.await_checks").await[0].1, "running");
+    let pool = r.h.pool().await;
+    let holder = hold_refresh_slot(&pool).await;
+    r.h.later(1_800_000 + poll as i64);
+    for _ in 0..20 {
+        r.driver.quantum().await.unwrap();
+        if r.operations("pull_request.await_checks").await[0].1 != "running" {
+            break;
+        }
+    }
+    let waits = r.operations("pull_request.await_checks").await;
+    assert_eq!(waits[0].1, "timeout", "{waits:?}");
+    drop(holder);
+    r.driver.stop().await.unwrap();
+}
