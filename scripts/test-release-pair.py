@@ -217,6 +217,7 @@ class ReleaseTests(unittest.TestCase):
     def test_production_label_matches_the_installed_host_adapter(self):
         workflow = (Path(__file__).resolve().parents[1] / release.WORKFLOW).read_text()
         self.assertEqual(re.findall(r"^  CARGO_FEATURES: (.*)$", workflow, re.MULTILINE), [HOST_ADAPTER_FEATURES])
+        self.assertEqual(release.PRODUCTION_FEATURES, HOST_ADAPTER_FEATURES)
         for label, accepted in ((HOST_ADAPTER_FEATURES, True), (RETIRED_FLAG_FEATURES, False)):
             world = World()
             for image in (SERVER_ID, BASE_ID):

@@ -11,7 +11,8 @@ This check fails when:
 - any Rust source mentions a compatibility feature (no `cfg(feature = ...)`,
   `cfg!` or `cfg_attr` may be gated on it);
 - a manifest's compatibility feature does more than forward the same feature;
-- server-image.yml's CARGO_FEATURES differs from the label the adapter expects;
+- server-image.yml's CARGO_FEATURES or release-pair.py's PRODUCTION_FEATURES
+  differs from the label the adapter expects;
 - a Dockerfile no longer labels its image from CARGO_FEATURES;
 - a crate the Dockerfiles build does not define every CARGO_FEATURES entry.
 """
@@ -26,6 +27,7 @@ COMPAT_FEATURES = ("supervisor_full_access",)
 # requires. Change it only together with that host-owned adapter.
 EXPECTED_LABEL = "project_environments,supervisor_full_access,provider_records,scoped_playbooks"
 WORKFLOW = ".github/workflows/server-image.yml"
+RELEASE_PAIR = "scripts/release-pair.py"
 DOCKERFILES = ("Dockerfile", "Dockerfile.supervisor-host")
 LABEL_LINE = 'io.agent-q.supervisor-features="${CARGO_FEATURES}"'
 # Crates the Dockerfiles build with `--features $CARGO_FEATURES`.
@@ -63,6 +65,10 @@ def problems(root=ROOT):
     values = re.findall(r"^  CARGO_FEATURES: (.*)$", workflow, re.MULTILINE)
     if values != [EXPECTED_LABEL]:
         found.append(f"{WORKFLOW}: CARGO_FEATURES must be exactly {EXPECTED_LABEL!r}, got {values!r}")
+
+    pin = re.findall(r'^PRODUCTION_FEATURES = "(.*)"$', (root / RELEASE_PAIR).read_text(), re.MULTILINE)
+    if pin != [EXPECTED_LABEL]:
+        found.append(f"{RELEASE_PAIR}: PRODUCTION_FEATURES must be exactly {EXPECTED_LABEL!r}, got {pin!r}")
 
     for name in DOCKERFILES:
         if LABEL_LINE not in (root / name).read_text():

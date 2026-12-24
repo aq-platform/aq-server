@@ -739,8 +739,8 @@ check-image` and `release-images.py publish` compare the same value. No
 supervisor full-access behaviour is restored: no code is gated on the feature.
 `python3 scripts/check-compat-features.py` runs in the `deploy tests` job and
 fails if any Rust source mentions the feature, if a manifest makes it do
-anything but forward itself, or if the workflow string or a Dockerfile label
-changes.
+anything but forward itself, or if the workflow string, `PRODUCTION_FEATURES`
+in `scripts/release-pair.py` or a Dockerfile label changes.
 
 Dropping the flag needs one host adapter edit. Change the expected feature
 string that `prepare_fleet` compares (line 122) to the label the images
@@ -752,10 +752,14 @@ features = "project_environments,provider_records,scoped_playbooks"
 
 Apply the edit and the repository change together. Pause the server deploy
 timer, merge a PR that removes `supervisor_full_access` from `CARGO_FEATURES`,
-from both crate manifests and from `ci.yml`, and changes `EXPECTED_LABEL` in
-`scripts/check-compat-features.py` and `HOST_ADAPTER_FEATURES` in
-`scripts/test-release-pair.py`. Edit the adapter once that build's images are
-published, then resume the timer. If only one side changes, every deploy fails
+from both crate manifests and from `ci.yml`, and changes `PRODUCTION_FEATURES`
+in `scripts/release-pair.py`, `EXPECTED_LABEL` in
+`scripts/check-compat-features.py`, `HOST_ADAPTER_FEATURES` in
+`scripts/test-release-pair.py` and the operations documents that quote the
+string. Edit the adapter once that build's images are published, then resume
+the timer. If the adapter also passes the string to `release-pair.py pull` or
+`supervisor-release-cache.py --features`, change those occurrences to the same
+value ([Owner steps when `CARGO_FEATURES` changes](host-control.md#owner-steps-when-cargo_features-changes)). If only one side changes, every deploy fails
 the same comparison. The installed adapter's source and the exact form of its
 `features` value have not been read from this repository; check them on the
 host before editing.

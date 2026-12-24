@@ -16,7 +16,7 @@ class CompatFeatureTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.root)
-        for name in (check.WORKFLOW, *check.DOCKERFILES, *(c + "/Cargo.toml" for c in check.BUILT_CRATES)):
+        for name in (check.WORKFLOW, check.RELEASE_PAIR, *check.DOCKERFILES, *(c + "/Cargo.toml" for c in check.BUILT_CRATES)):
             (self.root / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(check.ROOT / name, self.root / name)
         (self.root / "crates/aq-server/src").mkdir()
@@ -51,6 +51,12 @@ class CompatFeatureTests(unittest.TestCase):
                   "project_environments,provider_records")
         [problem] = check.problems(self.root)
         self.assertIn("CARGO_FEATURES must be exactly", problem)
+
+    def test_release_pair_pin_must_stay_exact(self):
+        self.edit(check.RELEASE_PAIR, 'PRODUCTION_FEATURES = "project_environments,supervisor_full_access,',
+                  'PRODUCTION_FEATURES = "project_environments,')
+        [problem] = check.problems(self.root)
+        self.assertIn("PRODUCTION_FEATURES must be exactly", problem)
 
     def test_dockerfile_label_and_feature_definitions_are_required(self):
         self.edit("Dockerfile.supervisor-host", check.LABEL_LINE, 'io.agent-q.supervisor-features=""')

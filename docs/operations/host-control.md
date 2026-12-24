@@ -500,8 +500,12 @@ Production builds use one compile-time feature string, the `CARGO_FEATURES`
 env entry in `.github/workflows/server-image.yml`. It is currently:
 
 ```
-project_environments,provider_records,scoped_playbooks
+project_environments,supervisor_full_access,provider_records,scoped_playbooks
 ```
+
+`supervisor_full_access` in it gates no code. It stays only because the
+installed adapter still expects it; see
+[Compatibility feature label](automated-deploy.md#compatibility-feature-label).
 
 The release receipt and both image labels (`io.agent-q.supervisor-features`)
 carry it, and `release-pair.py pull` refuses a receipt with another string.
