@@ -544,7 +544,7 @@ commit that contains it. `$REV` is that qualified main commit.
    `supervisor-release-cache.py`:
 
    ```sh
-   HC=~/.local/share/aq/deploy/host-control   # the installation's own path, e.g. ~/.local/share/aq-ms1/...
+   HC=~/.local/share/aq/deploy/host-control   # use the installation's own host-control path
    cp -p "$HC/release.py" "$HC/release.py.bak-$(date -u +%Y%m%dT%H%M%SZ)"
    grep -n "$OLD" "$HC/release.py"            # OLD: the deployed string, production_features.deployed_features
    ```
