@@ -395,6 +395,8 @@ pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
         .unwrap_or(path);
     Some(match path {
         "/api/projects/{project_id}/tasks/{task_id}/delivery-holds" => NONE,
+        // capability_refresh.rs::show
+        "/api/worker-nodes/capabilities/refreshes/{operation_id}" => NONE,
         "/api/v1/settings/list" | "/v1/supervisor/settings/list" => SETTINGS_LIST,
         "/api/v1/settings/value" | "/v1/supervisor/settings/value" => SETTINGS_GET,
         // agent_access/human.rs::tasks
