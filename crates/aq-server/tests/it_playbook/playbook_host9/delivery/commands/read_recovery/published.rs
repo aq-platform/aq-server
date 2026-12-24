@@ -1085,6 +1085,7 @@ async fn a_result_after_its_agents_check_run_merges_its_pull_request() {
         }
         r.h.later(poll as i64);
     }
+    let log = r.fake.log.lock().unwrap().clone();
     assert!(
         merged,
         "no merge: runs {:?}; operations {:?} {:?} {:?} {:?}; log {:?}; wait {}",
@@ -1093,7 +1094,7 @@ async fn a_result_after_its_agents_check_run_merges_its_pull_request() {
         r.operations("pull_request.open").await,
         r.operations("pull_request.await_checks").await,
         r.operations("pull_request.merge").await,
-        r.fake.log.lock().unwrap(),
+        log,
         r.task_read().await,
     );
     r.driver.stop().await.unwrap();
