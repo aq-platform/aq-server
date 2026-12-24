@@ -33,6 +33,7 @@ pub mod observations;
 mod owner_gates;
 pub mod panic_guard;
 
+mod capability_refresh;
 mod credential_reload;
 mod delivery_holds;
 pub mod platform_diagnostics;
@@ -354,6 +355,7 @@ pub fn build_admin_router_with_optional_owners(
         .merge(provider_accounts::routes())
         .merge(machine_cli::routes())
         .merge(credential_reload::routes())
+        .merge(capability_refresh::routes())
         .merge(provider_record_routes())
         .merge(pull_request_interventions::routes())
         .merge(delivery_holds::routes())
