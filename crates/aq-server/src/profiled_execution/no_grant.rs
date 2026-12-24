@@ -148,6 +148,77 @@ fn legacy_admission_race(stage: &str, error: &str) -> bool {
         })
 }
 
+/// The worker's text for a 409 answer of a native endpoint. The control
+/// failure on the wire is redacted to `conflict`, so the worker cannot name
+/// the server's reason itself.
+const NATIVE_CONFLICT: &str = "native endpoint returned 409 Conflict";
+
+/// A preparation decline whose error chain holds the server's own 409.
+fn server_refused_preparation(stage: &str, error: &str) -> bool {
+    stage == "preparation" && error.split(": ").any(|part| part.trim() == NATIVE_CONFLICT)
+}
+
+/// The 409 a node got while preparing `attempt` came from the server's admission
+/// fence when that fence still refuses the attempt: its frozen selection expired
+/// or its inputs changed. The proposal (`/v1/worker/profiled-v2/proposal`), the
+/// acceptance and the grant all run this fence first, and nothing was launched.
+/// Such a refusal is an admission race, not a launch failure of the node and
+/// harness. Read only: the transaction is rolled back. A fence that admits the
+/// attempt, or an error other than a conflict, keeps the decline counted.
+async fn admission_refuses(state: &AppState, node: Uuid, attempt: Uuid) -> bool {
+    match fence_preparation(state, node, attempt).await {
+        Ok(()) => false,
+        Err(AppError::Conflict(reason)) => {
+            tracing::info!(%attempt, node_id = %node, %reason,
+                "declined preparation was refused by admission; not a launch failure");
+            true
+        }
+        Err(error) => {
+            tracing::warn!(%attempt, node_id = %node, ?error,
+                "admission of a declined preparation not checked; counted as a launch failure");
+            false
+        }
+    }
+}
+
+async fn fence_preparation(state: &AppState, node: Uuid, attempt: Uuid) -> Result<(), AppError> {
+    let db = crate::error::db;
+    let mut tx = state.store.pool.begin().await.map_err(db)?;
+    for sql in [
+        "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+        "SET LOCAL lock_timeout='2s'",
+        "SET LOCAL statement_timeout='3s'",
+    ] {
+        sqlx::query(sql).execute(&mut *tx).await.map_err(db)?;
+    }
+    let row: Option<(Uuid, serde_json::Value, serde_json::Value)> = sqlx::query_as(
+        "SELECT a.node_id,l.launch_binding,d.decision FROM execution_attempts a
+           JOIN profiled_launches l USING(attempt_id)
+           JOIN intelligence_decisions d ON d.decision_id=l.decision_id
+          WHERE a.attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db)?;
+    let Some((holder, binding, decision)) = row else {
+        return Err(AppError::NotFound("attempt not found".into()));
+    };
+    if holder != node {
+        return Err(AppError::Forbidden(
+            "attempt is held by another node".into(),
+        ));
+    }
+    let binding: LaunchBinding = serde_json::from_value(binding).map_err(|_| AppError::Internal)?;
+    let decision: crate::intelligence::resolver::Decision =
+        serde_json::from_value(decision).map_err(|_| AppError::Internal)?;
+    let fenced =
+        crate::intelligence::resolver::fence_for_preparation(state, &mut tx, &decision, &binding)
+            .await;
+    tx.rollback().await.map_err(db)?;
+    fenced
+}
+
 /// Closes a declined attempt at once through [`close_locked`], with
 /// `"<stage>: <error>"` as the closure's detail, prefixed by the optional
 /// typed reason. Only the holding node may
@@ -172,10 +243,19 @@ pub async fn decline(
                 .into(),
         ));
     }
+    // Checked before the closure below: the closed attempt is no longer admissible.
     let admission_race = request.reason.as_deref() == Some(ADMISSION_RACE_REASON)
-        || legacy_admission_race(stage, error);
+        || legacy_admission_race(stage, error)
+        || (request.reason.is_none()
+            && server_refused_preparation(stage, error)
+            && admission_refuses(state, node.id(), request.attempt_id).await);
+    // Every decline classified as an admission race carries the typed prefix, also a
+    // legacy or fence-checked untyped one: the never-granted retry bound
+    // (`aq_machine_control::attempts::counts`) reads it from the closure's detail, so
+    // a race does not exhaust the task's bound while a real launch failure still does.
     let mut detail = match &request.reason {
         Some(reason) => format!("{reason}: {stage}: {error}"),
+        None if admission_race => format!("{ADMISSION_RACE_REASON}: {stage}: {error}"),
         None => format!("{stage}: {error}"),
     };
     // The optional reason must still fit the existing closure-detail byte bound.
@@ -436,4 +516,38 @@ pub async fn next_generation(pool: &sqlx::PgPool, task: Uuid) -> Result<u64, App
         .checked_add(1)
         .and_then(|value| u64::try_from(value).ok())
         .ok_or_else(|| AppError::Conflict("assignment generation exhausted".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_race_prefix_is_the_one_the_never_granted_bound_reads() {
+        assert_eq!(
+            format!("{ADMISSION_RACE_REASON}: "),
+            aq_machine_control::attempts::ADMISSION_RACE_DETAIL
+        );
+    }
+
+    #[test]
+    fn only_a_preparation_decline_carrying_the_servers_409_is_checked_against_admission() {
+        for error in [
+            "native endpoint returned 409 Conflict",
+            "reserve_with_workspaces: native endpoint returned 409 Conflict",
+        ] {
+            assert!(server_refused_preparation("preparation", error), "{error}");
+            assert!(
+                !server_refused_preparation("harness_bundle", error),
+                "{error}"
+            );
+        }
+        for error in [
+            "docker image pull failed",
+            "native endpoint returned 409 Conflict while pulling",
+            "native endpoint returned 500 Internal Server Error",
+        ] {
+            assert!(!server_refused_preparation("preparation", error), "{error}");
+        }
+    }
 }

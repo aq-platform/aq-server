@@ -6638,6 +6638,267 @@
     {
       "cli": [
         "project",
+        "binding",
+        "refs",
+        "add"
+      ],
+      "grant": "project.admin",
+      "kind": "mutation",
+      "name": "project.binding.refs.add",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:400942595109587b5eeecc7a297b3e1a09a65f6bef190884b89da9611808c32d",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "branch": {
+                "description": "The branch name, such as main or release/v1.4.0, without refs/heads/",
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              "expected_revision": {
+                "description": "The project's current revision (project.show)",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "operation_id": {
+                "description": "Your ID for this change; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "operation_id",
+              "expected_revision",
+              "branch"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/projects/{id}/binding/refs/add"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:400942595109587b5eeecc7a297b3e1a09a65f6bef190884b89da9611808c32d",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "branch": {
+                "description": "The branch name, such as main or release/v1.4.0, without refs/heads/",
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              "expected_revision": {
+                "description": "The project's current revision (project.show)",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "operation_id": {
+                "description": "Your ID for this change; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "operation_id",
+              "expected_revision",
+              "branch"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/projects/{id}/binding/refs/add"
+          }
+        }
+      },
+      "summary": "Add an exact Home source branch approval (owner or global supervisor). Preserves allowed_targets. Retry with the same operation_id; expected_revision is from project.show",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "project",
+        "binding",
+        "refs",
+        "remove"
+      ],
+      "grant": "project.admin",
+      "kind": "mutation",
+      "name": "project.binding.refs.remove",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:400942595109587b5eeecc7a297b3e1a09a65f6bef190884b89da9611808c32d",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "branch": {
+                "description": "The branch name, such as main or release/v1.4.0, without refs/heads/",
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              "expected_revision": {
+                "description": "The project's current revision (project.show)",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "operation_id": {
+                "description": "Your ID for this change; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "operation_id",
+              "expected_revision",
+              "branch"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/projects/{id}/binding/refs/remove"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:400942595109587b5eeecc7a297b3e1a09a65f6bef190884b89da9611808c32d",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "branch": {
+                "description": "The branch name, such as main or release/v1.4.0, without refs/heads/",
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              "expected_revision": {
+                "description": "The project's current revision (project.show)",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "operation_id": {
+                "description": "Your ID for this change; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "operation_id",
+              "expected_revision",
+              "branch"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/projects/{id}/binding/refs/remove"
+          }
+        }
+      },
+      "summary": "Remove an exact Home source branch approval (owner or global supervisor). Preserves allowed_targets. Retry with the same operation_id; expected_revision is from project.show",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "project",
+        "binding",
+        "refs",
+        "show"
+      ],
+      "grant": "project.admin",
+      "kind": "read",
+      "name": "project.binding.refs.show",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:892f5f15d5b42a267eba3c7de07cb434e17eaf96e40028afc81b57d095fa7a70",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "project_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/projects/{id}/binding/refs"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:892f5f15d5b42a267eba3c7de07cb434e17eaf96e40028afc81b57d095fa7a70",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "project_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/projects/{id}/binding/refs"
+          }
+        }
+      },
+      "summary": "Read the authoritative Home aq-git allowed_refs and allowed_targets",
+      "target": {
+        "param": "project_id",
+        "rule": "project"
+      }
+    },
+    {
+      "cli": [
+        "project",
         "branch",
         "change"
       ],
@@ -16545,7 +16806,118 @@
           }
         }
       },
-      "summary": "Attest that a delivery hold's named condition was met for the exact current result and published pull request head. Give evidence and retry with the same operation ID.",
+      "summary": "Attest that a delivery hold's named condition was met for the exact current result and published pull request head. Give evidence and retry with the same operation ID. A hold's retained result, whose attempt task.retry released (task.delivery.show retained_result), is approved by giving the task claim back to that attempt first (custody_reclaimed). Refused with delivery_result_superseded once a newer attempt started, delivery_result_successor_offered while another attempt holds the task, delivery_result_not_held when the hold does not name it or was withdrawn, and delivery_result_already_settled after task.delivery.settle.",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "task",
+        "delivery",
+        "settle"
+      ],
+      "grant": "project.admin",
+      "kind": "mutation",
+      "name": "task.delivery.settle",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:b2ec0b57cd7040ff6d3d7dc47d52bd9db6adfc51008bf844e0aa73c52dd47700",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "evidence": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "hold_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "result_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "task_id",
+              "operation_id",
+              "hold_id",
+              "result_id",
+              "evidence"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/projects/{project_id}/tasks/{task_id}/delivery-holds/settle"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:b2ec0b57cd7040ff6d3d7dc47d52bd9db6adfc51008bf844e0aa73c52dd47700",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "evidence": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "hold_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "result_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "task_id",
+              "operation_id",
+              "hold_id",
+              "result_id",
+              "evidence"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/projects/{project_id}/tasks/{task_id}/delivery-holds/settle"
+          }
+        }
+      },
+      "summary": "Settle a delivery hold's retained result as not deliverable: the result whose attempt no longer holds the task (task.delivery.show retained_result, for example after task.retry). Keeps its branch, pull request and retained source. Give evidence and retry with the same operation ID. Before a newer attempt starts, task.delivery.release can deliver it instead. Refuses the current result (delivery_result_current), any other result (delivery_result_not_retained), a merged one (delivery_result_delivered) and a second settlement (delivery_result_already_settled).",
       "target": {
         "rule": "own"
       }
@@ -16620,7 +16992,7 @@
           }
         }
       },
-      "summary": "Inspect a task's delivery holds and exact current approval",
+      "summary": "Inspect a task's delivery holds and exact current approval. retained_result names a result the holds may name whose attempt no longer holds the task, and its settlement",
       "target": {
         "param": "task_id",
         "rule": "task"
@@ -16802,7 +17174,7 @@
           }
         }
       },
-      "summary": "Make one task block another; with resume_held, a task held at a limit waits on it instead",
+      "summary": "Same-project dependency. Add a blocker while a stopped or finished attempt holds the task (including result_ready and replacement_facts_ready); the next admission waits. Use resume_held only to override an eligible limit hold. Non-confirmed reasons: task_held_by_attempt (running cross-project subject; blocking_refs names the attempt, settle_command attempt.cancel), version_mismatch, blocker_not_visible, project_disabled, busy, graph_rejected, dependency_conflict, invalid_dependency, operation_pending, effect_unknown, or the specific limit/safety hold code.",
       "target": {
         "rule": "subject"
       }
@@ -16862,7 +17234,7 @@
           }
         }
       },
-      "summary": "Make a task wait for a blocker in another project, optionally resuming a held subject",
+      "summary": "Cross-project dependency. Add a blocker while a stopped or finished attempt holds the task (including result_ready and replacement_facts_ready); the next admission waits. Use resume_held only to override an eligible limit hold. Non-confirmed reasons: task_held_by_attempt (running cross-project subject; blocking_refs names the attempt, settle_command attempt.cancel), version_mismatch, blocker_not_visible, project_disabled, busy, graph_rejected, dependency_conflict, invalid_dependency, operation_pending, effect_unknown, or the specific limit/safety hold code.",
       "target": {
         "rule": "subject"
       }
@@ -18180,7 +18552,7 @@
       "principals": {
         "owner": {
           "body": "action_request",
-          "params_digest": "sha256:b4d4a97d20f0290012cbb5a55461a254521281d55b1b4e06f87623f8f0977116",
+          "params_digest": "sha256:f300881febc891580a16d7069bf902b31e8fe7f31b4f3e13143d65e9af15cad2",
           "params_schema": {
             "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.retry"
           },
@@ -18201,7 +18573,7 @@
         },
         "supervisor": {
           "body": "action_request",
-          "params_digest": "sha256:b4d4a97d20f0290012cbb5a55461a254521281d55b1b4e06f87623f8f0977116",
+          "params_digest": "sha256:f300881febc891580a16d7069bf902b31e8fe7f31b4f3e13143d65e9af15cad2",
           "params_schema": {
             "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.retry"
           },
@@ -18221,7 +18593,7 @@
           }
         }
       },
-      "summary": "Release a settled attempt for replacement from the retained task branch head to integrate current main for a verified source conflict or an owner retry with reason overriding an exhausted lineage retry budget; rerunnable delivery holds return delivery_rerun and start no agent; with enqueue=true, explicitly allow delivery after a supervisor dequeue; with fresh, use current source after a changed binding or unpublished delivery. Local fast-forward recovery supplies the retained patch and original criteria to one integration attempt; result.integration.check records its separate CI receipt",
+      "summary": "Release a settled attempt for replacement from the retained task branch head to integrate current main for a verified source conflict or an owner retry with reason overriding an exhausted lineage retry budget; a held result whose retained head has a recorded pull request conflict, or a migration number the latest synced main already took (checked with an owner reason or source_conflict=true), gets one integration replacement whatever delivery held it for, keeping its pull request, queue holds and return count, with source_conflict receipts; source_conflict=true refuses with source_conflict_unverifiable or source_conflict_not_found when the conflict cannot be shown; rerunnable delivery holds return delivery_rerun and start no agent; with enqueue=true, explicitly allow delivery after a supervisor dequeue; with fresh, use current source after a changed binding or unpublished delivery. Local fast-forward recovery supplies the retained patch and original criteria to one integration attempt; result.integration.check records its separate CI receipt",
       "target": {
         "rule": "subject"
       }
@@ -20773,7 +21145,7 @@
           }
         }
       },
-      "summary": "Reapprove a stale retained binding using an answered owner decision; use an owner-selected question.ask workspace_approval choice at its answered revision, or answer JSON naming action workspace.binding.reapprove and the exact home_project_id, task_id, workspace_id, target_project_id and access",
+      "summary": "Reapprove a stale retained binding, or approve the exact pending source request it names, using an answered owner decision; use an owner-selected question.ask workspace_approval choice at its answered revision, or answer JSON naming action workspace.binding.reapprove and the exact home_project_id, task_id, workspace_id, target_project_id and access",
       "target": {
         "rule": "own"
       }

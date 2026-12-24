@@ -127,8 +127,14 @@ async fn inspect_no_change_evidence(
     ) {
         return Ok(Err("report.outcome must be success"));
     }
-    if !aq_delivery::git_grant::reports_no_changes(&result.report) {
-        return Ok(Err("report.conclusion must report Changes: none"));
+    // Workers write the field inline, for example
+    // "Outcome: done; Changes: none; Checks: ...", or on its own line.
+    if !aq_delivery::git_grant::concludes_changes_none(result.report.conclusion.as_str()) {
+        return Ok(Err(
+            "report.conclusion must report Changes: none: include the field \"Changes: none\" \
+             as a `;`- or line-separated field (for example \"Outcome: done; Changes: none; \
+             Checks: ...\"), and no other Changes: value",
+        ));
     }
     if !result.report.source_receipt_ids.is_empty()
         && !matches!(

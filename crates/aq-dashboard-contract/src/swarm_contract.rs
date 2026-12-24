@@ -181,6 +181,30 @@ pub struct SwarmAllocation {
     pub manual_sessions: u64,
     pub observed_at: Timestamp,
 }
+/// Advertised sandbox templates and matching capability metadata for one boot.
+/// Null boot/time/revision means unreported; unavailable string fields use
+/// the literal `unreported`. An empty reported template list means none.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxTemplateInventory {
+    pub boot_id: Option<Uuid>,
+    pub reported_at_ms: Option<u64>,
+    pub inventory_revision: Option<i64>,
+    pub templates_reported: bool,
+    pub templates: Vec<SandboxTemplateEntry>,
+}
+/// One template/harness pair; a template with no reported harness still has a row.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxTemplateEntry {
+    pub boot_id: Uuid,
+    pub reported_at_ms: Option<u64>,
+    pub template_digest: String,
+    pub harness: String,
+    pub cli_version: String,
+    pub adapter_id: String,
+    pub adapter_digest: String,
+}
 /// One worker node of a machine.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -199,6 +223,8 @@ pub struct SwarmNode {
     pub worker_version: String,
     /// `sha256:<64 hex>` digests.
     pub sandbox_templates: Vec<String>,
+    #[serde(default)]
+    pub sandbox_template_inventory: SandboxTemplateInventory,
     /// Always `unreported`: no node reports it yet.
     pub agent_channel: ReportedState,
     pub last_seen_at: Option<Timestamp>,

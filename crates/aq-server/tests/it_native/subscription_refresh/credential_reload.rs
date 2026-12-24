@@ -380,8 +380,10 @@ async fn a_provider_refusal_is_a_typed_needs_reload_state_until_reloaded() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let (_, before) = accounts(&c).await;
     assert!(before["accounts"][0].get("login_state").is_none());
-    assert_eq!(before["contract"], "human-provider-accounts-2");
+    assert_eq!(before["contract"], "human-provider-accounts-3");
     let profile = &before["accounts"][0]["profiles"][0];
+    assert_eq!(profile["sign_in"]["state"], "unknown");
+    assert_eq!(profile["sign_in"]["reason"], "not_validated");
     assert_eq!(profile["credential"], identity(&c));
     assert_eq!(profile["revision"], c.f.selection.credential_revision);
     assert_eq!(profile["needs_reload"], false);
@@ -400,6 +402,9 @@ async fn a_provider_refusal_is_a_typed_needs_reload_state_until_reloaded() {
     assert_eq!(profile["provisionable"], false);
     assert_eq!(profile["rejection"]["reason"], "refresh_token_reused");
     assert!(profile["rejection"]["since_ms"].as_u64().unwrap() > 0);
+    assert_eq!(profile["sign_in"]["state"], "needs_reload");
+    assert_eq!(profile["sign_in"]["reason"], "refresh_token_reused");
+    assert_eq!(account["sign_in"], profile["sign_in"]);
     let refused = lease(&c, id).await;
     assert_eq!(refused.0, StatusCode::CONFLICT);
     assert!(String::from_utf8_lossy(&refused.2).contains("needs_reload"));
@@ -435,6 +440,11 @@ async fn a_provider_refusal_is_a_typed_needs_reload_state_until_reloaded() {
     let profile = &cleared["accounts"][0]["profiles"][0];
     assert_eq!(profile["needs_reload"], false);
     assert!(profile.get("rejection").is_none());
+    // The reload's live probe is current sign-in evidence.
+    assert_eq!(profile["sign_in"]["state"], "verified");
+    let at = profile["sign_in"]["evidence_at_ms"].as_i64().unwrap();
+    assert_eq!(profile["sign_in"]["fresh_until_ms"], at + 1_800_000);
+    assert_eq!(cleared["sign_in_fresh_for_ms"], 1_800_000);
     assert!(masked(&c, None, NOW as i64).await[0].provisionable);
     assert_eq!(lease(&c, id).await.0, StatusCode::OK);
     // A refusal reported about a version that is already superseded changes nothing.

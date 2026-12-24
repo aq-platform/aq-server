@@ -337,8 +337,10 @@ fn inventory_reason(
 }
 
 /// Graph's aggregate gates every offer, including replacements. Even a complete
-/// local Context can omit cross-project prerequisites. A failed aggregate read
-/// withholds the offer; a truncated Context also records its existing refusal.
+/// local Context can omit cross-project prerequisites, and so can the aggregate
+/// itself, so Graph's cross-project dependency list gates the offer too. A
+/// failed read withholds the offer; a truncated Context also records its
+/// existing refusal.
 async fn readiness_withheld(
     state: &AppState,
     graph: &crate::agent_access::Runtime,
@@ -347,7 +349,7 @@ async fn readiness_withheld(
     task: &aq_admission::TaskRevision,
     context: &aq_profiled_state::native_offer::TaskContext,
 ) -> bool {
-    match on_heap(|| graph.scheduling_readiness_current(task, state.clock.as_ref())).await {
+    match on_heap(|| graph.scheduling_readiness_gated(task, project, state.clock.as_ref())).await {
         Ok(summary) if summary.ready => false,
         Ok(_) => {
             diagnostics.record(Some(task.task_id), "blocked");
@@ -2670,12 +2672,14 @@ mod tests {
                 started: 1,
                 history: 1,
                 never_granted: 0,
+                admission_races: 0,
                 max_never_granted: 8,
             },
             AttemptCounts {
                 started: 0,
                 history: 8,
                 never_granted: 8,
+                admission_races: 0,
                 max_never_granted: 8,
             },
             // An owner-verified never-granted closure may retry below the cap.
@@ -2683,6 +2687,7 @@ mod tests {
                 started: 0,
                 history: 1,
                 never_granted: 1,
+                admission_races: 0,
                 max_never_granted: 8,
             },
         ];
@@ -2941,6 +2946,7 @@ mod tests {
             started: 1,
             history: 1,
             never_granted: 0,
+            admission_races: 0,
             max_never_granted: 8,
         };
         assert!(replacement::precheck(&held).is_none());
