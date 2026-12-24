@@ -19,10 +19,21 @@ SERVER_IMAGE = "io.agent-q.server-image"
 OCI_INDEX = "application/vnd.oci.image.index.v1+json"
 OCI_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 DIGEST = r"sha256:[0-9a-f]{64}"
+# A registry can briefly answer "not found" for a tag it has just accepted.
+PROPAGATION_TRIES = 6
+PROPAGATION_DELAYS = (2, 4, 8, 15, 15)
+NOT_FOUND = re.compile(r"not found|manifest unknown", re.IGNORECASE)
 
 
 def run(*args, input=None):
-    return subprocess.run(args, input=input, stdout=subprocess.PIPE, check=True).stdout
+    # stderr is captured so callers can classify failures, then passed through to ours.
+    result = subprocess.run(args, input=input, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if result.stderr:
+        sys.stderr.write(result.stderr.decode(errors="replace"))
+        sys.stderr.flush()
+    if result.returncode:
+        raise subprocess.CalledProcessError(result.returncode, args, result.stdout, result.stderr)
+    return result.stdout
 
 
 def pinned(repo, digest):
@@ -45,17 +56,29 @@ def verify_image(image, commit, features, state_format=None):
             raise ValueError(f"{image}: expected {key}={value!r}, got {labels.get(key)!r}")
 
 
-def manifest(ref):
-    return run("docker", "buildx", "imagetools", "inspect", "--raw", ref)
+def manifest(ref, propagation=False):
+    """Read a manifest; with propagation, retry only not-found failures of a just-pushed tag."""
+    for attempt in range(PROPAGATION_TRIES if propagation else 1):
+        try:
+            return run("docker", "buildx", "imagetools", "inspect", "--raw", ref)
+        except subprocess.CalledProcessError as error:
+            stderr = error.stderr or b""
+            if isinstance(stderr, bytes):
+                stderr = stderr.decode(errors="replace")
+            if not propagation or not NOT_FOUND.search(stderr):
+                raise
+            if attempt == PROPAGATION_TRIES - 1:
+                raise ValueError(f"{ref}: still not found after {PROPAGATION_TRIES} tries ({stderr.strip()})") from error
+            time.sleep(PROPAGATION_DELAYS[attempt])
 
 
 def sha256(data):
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
-def read_receipt(commit, server):
+def read_receipt(commit, server, propagation=False):
     tag = f"{SUPERVISOR_REPO}:sha-{commit}"
-    raw = manifest(tag)
+    raw = manifest(tag, propagation)
     try:
         receipt = json.loads(raw)
         child, = receipt["manifests"]
@@ -117,12 +140,12 @@ def publish(commit, features, server_digest, supervisor_digest, state_format):
 
     server_tag = f"{SERVER_REPO}:sha-{commit}"
     run("docker", "buildx", "imagetools", "create", "--prefer-index=false", "-t", server_tag, server)
-    if sha256(manifest(server_tag)) != server_digest:
+    if sha256(manifest(server_tag, propagation=True)) != server_digest:
         raise ValueError(f"{server_tag}: tag does not resolve to the verified server digest")
     # The index annotates the matching server digest and has the base as its only child.
     run("docker", "buildx", "imagetools", "create", "--annotation", f"index:{SERVER_IMAGE}={server}",
         "-t", f"{SUPERVISOR_REPO}:sha-{commit}", supervisor)
-    published_supervisor, receipt = read_receipt(commit, server)
+    published_supervisor, receipt = read_receipt(commit, server, propagation=True)
     if published_supervisor != supervisor:
         raise ValueError(f"{receipt}: receipt does not name the verified supervisor digest")
     run("cosign", "sign", "--yes", receipt)
