@@ -124,6 +124,8 @@ fn take_fault(counter: &AtomicU8) -> bool {
 
 /// Graph reports a complete context and an empty, ready blocker aggregate.
 pub const READY_WITHOUT_BLOCKERS: u8 = 20;
+/// `(edge_id, blocker_id, blocker_state)` rows of Graph's cross-project dependency list.
+pub type CrossEdges = Arc<std::sync::Mutex<Vec<(Uuid, Uuid, &'static str)>>>;
 pub struct Case {
     pub env: SelectionFixture,
     pub request: Poll,
@@ -159,7 +161,7 @@ pub struct Case {
     /// aggregate nor the ready list counts them, as a Graph that leaves remote
     /// edges out of readiness does. Each committed cross-project add is
     /// listed here with an active blocker.
-    pub cross_edges: Arc<std::sync::Mutex<Vec<(Uuid, Uuid, &'static str)>>>,
+    pub cross_edges: CrossEdges,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -726,9 +728,7 @@ async fn setup_with(
         }
     }));
     let cross_edges = edges.clone();
-    let cross_listed = Arc::new(std::sync::Mutex::new(
-        Vec::<(Uuid, Uuid, &'static str)>::new(),
-    ));
+    let cross_listed: CrossEdges = Arc::default();
     let (cross_added, cross_read) = (cross_listed.clone(), cross_listed.clone());
     let cross = axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
         let edge = json!({"id":body["operation_id"],"source":body["change"]["blocker_id"],
@@ -746,7 +746,13 @@ async fn setup_with(
         ))
     })
     .get(move |uri: axum::http::Uri| {
-        let for_task = uri.query().is_some_and(|q| q.contains(&format!("task_id={task}")));
+        // Echo the queried task, as Graph does; only the root task has edges here.
+        let queried = uri.query().and_then(|q| {
+            q.split('&')
+                .find_map(|kv| kv.strip_prefix("task_id="))
+                .and_then(|id| id.parse::<Uuid>().ok())
+        });
+        let for_task = queried == Some(task);
         let remote_project = Uuid::new_v5(&task, b"aq.test.remote-project");
         let items: Vec<Value> = cross_read
             .lock()
@@ -761,7 +767,7 @@ async fn setup_with(
             .collect();
         std::future::ready((
             [("X-AQ-Graph-API-Version", "1")],
-            axum::Json(json!({"task_id":task,"version":"1","can_add":true,"items":items,"next_cursor":null})),
+            axum::Json(json!({"task_id":queried,"version":"1","can_add":true,"items":items,"next_cursor":null})),
         ))
     });
     let app = app
