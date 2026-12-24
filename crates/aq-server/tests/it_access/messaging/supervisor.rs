@@ -91,3 +91,77 @@ pub(super) async fn verify_mailbox_access(e: &Env, current: Uuid) {
         StatusCode::NOT_FOUND
     );
 }
+
+/// Supervisor mail to `task` from the global supervisor, from the project
+/// supervisor of the task's project and from a sender stored before
+/// `conversation_id` was recorded, as a worker node polls it: every sender is
+/// stored with the session lease's generation 0 and the batch still matches
+/// the published aq-agent-api `MessageNodeBatch` schema.
+pub(super) async fn node_batch_matches_the_agent_api(e: &Env, task: &Value) {
+    let project: Uuid = e.binding["project_id"].as_str().unwrap().parse().unwrap();
+    sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation) VALUES($1,1,$2,1,'{}') ON CONFLICT DO NOTHING")
+        .bind(project).bind(json!({"name":"Mail"})).execute(&e.pool).await.unwrap();
+    let mut sent = Vec::new();
+    for scope in [None, Some(project), None] {
+        let token = crate::common::supervisor::supervisor_token(&e.state, &e.pool, scope).await;
+        let request = message(task.clone());
+        let (status, receipt) = send(
+            &e.app,
+            "/v1/supervisor/messages/send",
+            Some(&token),
+            Some(request.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        let conversation: Uuid = sqlx::query_scalar(
+            "SELECT conversation_id FROM supervisor_conversation_ids WHERE project_id IS NOT DISTINCT FROM $1",
+        )
+        .bind(scope)
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+        sent.push((request["message_id"].clone(), conversation));
+    }
+    // A sender stored before supervisor mail recorded its conversation.
+    sqlx::query("UPDATE mailbox_messages SET sender=sender-'conversation_id' WHERE message_id=$1")
+        .bind(sent[2].0.as_str().unwrap().parse::<Uuid>().unwrap())
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let stored: Vec<Value> = sqlx::query_scalar(
+        "SELECT sender FROM mailbox_messages WHERE sender->>'kind'='central_supervisor' ORDER BY cursor",
+    )
+    .fetch_all(&e.pool)
+    .await
+    .unwrap();
+    assert_eq!(stored.len(), 3);
+    assert!(stored.iter().all(|s| s["generation"] == 0), "{stored:?}");
+
+    let mut poll = node_request(e);
+    poll["limit"] = json!(16);
+    let (status, batch) = send(
+        &e.app,
+        "/v2/worker/messages/poll",
+        Some(&e.node_token),
+        Some(poll),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{batch}");
+    let deliveries = batch["deliveries"].as_array().unwrap();
+    assert_eq!(deliveries.len(), 3, "{batch}");
+    for (message_id, conversation) in &sent {
+        let delivery = deliveries
+            .iter()
+            .find(|d| &d["message_id"] == message_id)
+            .unwrap();
+        let sender = &delivery["sender"];
+        assert_eq!(sender["kind"], "central_supervisor", "{sender}");
+        assert_eq!(sender["generation"], 1, "{sender}");
+        assert_eq!(sender["conversation_id"], json!(conversation), "{sender}");
+        assert!(
+            aq_agent_api::valid("MessageNodeDelivery", delivery),
+            "{delivery}"
+        );
+    }
+    assert!(aq_agent_api::valid("MessageNodeBatch", &batch), "{batch}");
+}

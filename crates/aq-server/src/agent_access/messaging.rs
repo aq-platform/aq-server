@@ -472,6 +472,37 @@ async fn injectable(
         .fetch_all(&mut **tx)
         .await?)
 }
+/// The sender of a node mail delivery in the published `MessageNodeDelivery`
+/// shape. A supervisor session lease has no central generation: its principal
+/// carries the sentinel generation 0 (which `manual_agents` fences on) and the
+/// stored sender keeps it, because the stored sender is part of the message's
+/// payload digest and the sender's operation-replay key. aq-agent-api requires
+/// `generation >= 1` and a `conversation_id` for a supervisor sender, so a
+/// stored generation below 1 is emitted as 1 and a sender stored before
+/// `conversation_id` was recorded is given its actor's conversation.
+async fn node_sender(tx: &mut Transaction<'_, Postgres>, mut sender: Value) -> Result<Value> {
+    if sender["kind"] != "central_supervisor" {
+        return Ok(sender);
+    }
+    if sender["generation"].as_u64().is_none_or(|g| g < 1) {
+        sender["generation"] = json!(1);
+    }
+    if sender.get("conversation_id").is_none()
+        && let Some(actor) = sender["actor_id"]
+            .as_str()
+            .and_then(|s| s.parse::<Uuid>().ok())
+    {
+        let conversation: Option<Uuid> =
+            sqlx::query_scalar("SELECT conversation_id FROM supervisor_controls WHERE actor_id=$1")
+                .bind(actor)
+                .fetch_optional(&mut **tx)
+                .await?;
+        if let Some(conversation) = conversation {
+            sender["conversation_id"] = json!(conversation);
+        }
+    }
+    Ok(sender)
+}
 /// Message IDs `node_poll` would hand this attempt's harness now.
 pub(crate) async fn injectable_ids(
     tx: &mut Transaction<'_, Postgres>,
@@ -782,7 +813,7 @@ async fn node_poll(
             .get::<Option<Uuid>, _>("delivery_id")
             .unwrap_or_else(Uuid::new_v4);
         sqlx::query("INSERT INTO mailbox_deliveries(delivery_id,message_id,attempt_id,disposition,updated_at_ms) VALUES($1,$2,$3,'pending',$4) ON CONFLICT(message_id,attempt_id) DO NOTHING").bind(delivery).bind(message).bind(r.attempt.attempt_id).bind(now(&state) as i64).execute(&mut *tx).await?;
-        deliveries.push(json!({"delivery_id":delivery,"message_id":message,"recipient":row.get::<Value,_>("recipient"),"thread_id":row.get::<Uuid,_>("thread_id"),"cursor":row.get::<i64,_>("cursor").to_string(),"body":row.get::<String,_>("body"),"payload_digest":row.get::<String,_>("payload_digest"),"sender":row.get::<Value,_>("sender"),"disposition":row.get::<Option<String>,_>("disposition").unwrap_or_else(||"pending".into())}));
+        deliveries.push(json!({"delivery_id":delivery,"message_id":message,"recipient":row.get::<Value,_>("recipient"),"thread_id":row.get::<Uuid,_>("thread_id"),"cursor":row.get::<i64,_>("cursor").to_string(),"body":row.get::<String,_>("body"),"payload_digest":row.get::<String,_>("payload_digest"),"sender":node_sender(&mut tx,row.get("sender")).await?,"disposition":row.get::<Option<String>,_>("disposition").unwrap_or_else(||"pending".into())}));
     }
     node_authority(&state, &auth, &mut tx, &r.identity, &r.attempt).await?;
     tx.commit().await?;

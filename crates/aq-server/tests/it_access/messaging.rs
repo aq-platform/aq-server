@@ -418,3 +418,9 @@ async fn session_sends_to_current_supervisor_conversation_and_store_reopens() {
     // Startup storage validation accepts the retained agent mail proof.
     drop(e.db.store().await);
 }
+#[tokio::test]
+async fn supervisor_mail_in_a_node_batch_matches_the_agent_api_schema() {
+    let e = setup().await;
+    let task = mailbox(&e, false);
+    supervisor::node_batch_matches_the_agent_api(&e, &task).await;
+}
