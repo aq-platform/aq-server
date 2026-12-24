@@ -444,8 +444,19 @@ impl TaskWork<'_> {
                     "wake_condition": hold["release_condition"],
                 })
             });
+        // Task daa6cfd5: a merge-gate withdrawal from the merge queue that
+        // AQ made, which GitHub reports as manual like a supervisor dequeue.
+        let withdrawals = if open {
+            let mut conn = pool.acquire().await.map_err(crate::error::db)?;
+            aq_delivery::queue_withdrawals::open(&mut conn, id)
+                .await
+                .map_err(crate::error::db)?
+        } else {
+            Vec::new()
+        };
         let held = held
             .into_iter()
+            .chain(withdrawals)
             .chain(admission)
             .chain(owner_question)
             .chain(workspace_wait)

@@ -2404,6 +2404,9 @@
                       "$ref": "#/components/schemas/HumanDeliveryHoldReason"
                     },
                     {
+                      "$ref": "#/components/schemas/HumanMergeGateWithdrawalReason"
+                    },
+                    {
                       "$ref": "#/components/schemas/HumanOwnerRetryWait"
                     },
                     {
@@ -3792,6 +3795,31 @@
           "wake_condition": { "type": "string", "minLength": 1, "maxLength": 512 }
         },
         "required": ["code", "hold_id", "mode", "result_id", "message", "blocker_owner", "wake_condition"],
+        "additionalProperties": false
+      },
+      "HumanMergeGateWithdrawalReason": {
+        "type": "object",
+        "description": "AQ's merge gate withdrew this task's pull request from the merge queue (GitHub reports a manual removal); not an owner or supervisor dequeue.",
+        "properties": {
+          "code": { "const": "aq_merge_gate_withdrawal" },
+          "blocker_owner": { "const": "aq_delivery" },
+          "hold_code": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "hold_reason": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "transient": { "type": "boolean" },
+          "task_id": { "type": "string", "format": "uuid" },
+          "result_id": { "type": "string", "format": "uuid" },
+          "result_revision": { "type": ["string", "null"], "maxLength": 128 },
+          "task_version": { "type": "integer", "minimum": 0 },
+          "attempt_id": { "type": "string", "format": "uuid" },
+          "operation_id": { "type": "string", "format": "uuid" },
+          "pull_request": { "type": "integer", "minimum": 1 },
+          "head": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "withdrawn_at_ms": { "type": "integer" },
+          "wake_condition": { "enum": ["merge_gate_hold_clears", "owner_action"] },
+          "required_action": { "type": "string", "minLength": 1, "maxLength": 1024 },
+          "message": { "type": "string", "minLength": 1, "maxLength": 1024 }
+        },
+        "required": ["code", "blocker_owner", "hold_code", "transient", "task_id", "result_id", "operation_id", "pull_request", "head", "withdrawn_at_ms", "wake_condition", "required_action", "message"],
         "additionalProperties": false
       },
       "HumanResultHoldReason": {
