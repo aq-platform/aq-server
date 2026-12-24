@@ -115,6 +115,12 @@ async fn finished_holders_accept_dependencies_and_next_admission_waits() {
             assert_eq!(attempts(&c).await, 1);
             assert!(holds_claim(&c, predecessor).await);
             blockers.lock().unwrap()[0].1 = "completed";
+            // Graph's cross-project dependency list reports the same remote task.
+            for edge in c.cross_edges.lock().unwrap().iter_mut() {
+                if edge.1 == c.second_task {
+                    edge.2 = "completed";
+                }
+            }
             let successor = super::super::node_slots::offered(&c, 2).await;
             assert_eq!(successor.offered.offer.manifest.bindings.task_id, task);
             assert!(!holds_claim(&c, predecessor).await);

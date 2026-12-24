@@ -117,6 +117,15 @@ pub fn phrase(code: &str) -> String {
         "replacement_predecessor_not_failed" => "its last attempt has not failed",
         "task_already_settled_accepted" => "its result is already accepted",
         "stall_quarantined" => "the stall ladder quarantined it",
+        SOURCE_CONFLICT_INTEGRATION => {
+            "its held result's retained head has a verified source conflict with current main, which one integration attempt from the retained task head repairs (its delivery return count is kept)"
+        }
+        "source_conflict_unverifiable" => {
+            "the asserted source conflict of its held result could not be verified against the latest synced main (no held published result, no synced main, or central Git could not compare them)"
+        }
+        "source_conflict_not_found" => {
+            "the latest synced main shows no source conflict with its held result's retained head (no pull request conflict and no migration number taken twice)"
+        }
         SOURCE_PUSH_OWED => {
             "its last attempt reported changes that are not on its task branch in aq-git yet"
         }
@@ -181,6 +190,16 @@ pub fn retry_refusal(code: &str) -> String {
 pub fn is_budget_hold(code: &str) -> bool {
     budget_code(code).is_some()
 }
+/// The override an owner's `task.retry` records for a delivery-held result whose retained
+/// head has a verified source conflict with current main (a pull request conflict delivery
+/// recorded, or a migration number main already took): it releases one integration
+/// replacement from the retained task branch head. Unlike a budget override it keeps the
+/// task's delivery return count, so the return limit still bounds delivery after it.
+pub const SOURCE_CONFLICT_INTEGRATION: &str = "source_conflict_integration";
+/// Whether `code` is one an owner override records ([`record_override`]).
+pub fn overridable(code: &str) -> bool {
+    is_budget_hold(code) || code == "stall_quarantined" || code == SOURCE_CONFLICT_INTEGRATION
+}
 /// `code` as the fixed code of a limit hold, if it is one.
 pub fn budget_code(code: &str) -> Option<&'static str> {
     const CODES: [&str; 10] = [
@@ -230,16 +249,14 @@ pub fn override_comment(code: &str, actor: &str, reason: &str) -> String {
 /// Records the override once per `operation_id` (a replay records nothing) and clears the
 /// task's current hold, including a quarantine explicitly acknowledged by the owner.
 /// Attempts offered up to `now_ms` are no longer charged, and the delivery
-/// return count starts again.
+/// return count starts again, except after a [`SOURCE_CONFLICT_INTEGRATION`].
 pub async fn record_override(
     conn: &mut PgConnection,
     task: Uuid,
     o: &Override,
     now: DateTime<Utc>,
 ) -> Result<(), Error> {
-    if !(is_budget_hold(&o.hold_code) || o.hold_code == "stall_quarantined")
-        || !valid_owner_reason(&o.reason)
-    {
+    if !overridable(&o.hold_code) || !valid_owner_reason(&o.reason) {
         return Err(Error::Invalid("limit override"));
     }
     release(conn, task, o, "owner_override", now)
@@ -304,8 +321,10 @@ async fn release(
     .bind(cleared_by)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE delivery_tasks SET returns=0 WHERE task_id=$1")
+    // A source-conflict integration keeps the delivery return count (task 50bf8165).
+    sqlx::query("UPDATE delivery_tasks SET returns=0 WHERE task_id=$1 AND NOT $2")
         .bind(task)
+        .bind(o.hold_code == SOURCE_CONFLICT_INTEGRATION)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;

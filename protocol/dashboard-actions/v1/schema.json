@@ -3209,7 +3209,7 @@
               "$id": "urn:aq:dashboard-actions:1:task.retry:payload",
               "$schema": "https://json-schema.org/draft/2020-12/schema",
               "additionalProperties": false,
-              "description": "`task.retry`: rerunnable delivery holds return a delivery_rerun receipt. Verified\nsource conflicts, or an owner reason overriding an exhausted lineage retry budget,\nrelease a replacement from the retained task branch head to integrate current main.\nThe owner releases a settled attempt for a replacement attempt. With `fresh`\nthe task instead starts from the project's current pinned source under the current binding,\na first attempt rather than a replacement; only for a task held by\n`replacement_project_revision_changed`. `enqueue` explicitly authorizes delivery\nafter a supervisor dequeue, once this retry is confirmed.",
+              "description": "`task.retry`: rerunnable delivery holds return a delivery_rerun receipt. Verified\nsource conflicts, or an owner reason overriding an exhausted lineage retry budget,\nrelease a replacement from the retained task branch head to integrate current main.\nA source conflict is verified when delivery recorded a pull request conflict for the\nheld result, or when a retry with an owner reason or `source_conflict` finds that the\nheld result's retained head uses a migration number the latest synced main already\ntook. Such a retry releases one integration replacement whatever delivery held the\nresult for (returns_exhausted, publish_conflict, a policy hold), keeps the result, its\npull request and supervisor queue holds, keeps the delivery return count, and names the\nconflict in its receipts (`source_conflict`, `source_conflict_main`).\nThe owner releases a settled attempt for a replacement attempt. With `fresh`\nthe task instead starts from the project's current pinned source under the current binding,\na first attempt rather than a replacement; only for a task held by\n`replacement_project_revision_changed`. `enqueue` explicitly authorizes delivery\nafter a supervisor dequeue, once this retry is confirmed.",
               "properties": {
                 "enqueue": {
                   "description": "Explicitly allow delivery to enqueue after a recorded supervisor dequeue.",
@@ -3229,6 +3229,10 @@
                 "project_id": {
                   "format": "uuid",
                   "type": "string"
+                },
+                "source_conflict": {
+                  "description": "Assert that the held result's retained head conflicts with current main. The retry\nverifies it against the latest synced main and refuses with\n`source_conflict_unverifiable` or `source_conflict_not_found` instead of rerunning\ndelivery when it cannot.",
+                  "type": "boolean"
                 }
               },
               "required": [

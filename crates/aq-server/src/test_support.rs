@@ -620,6 +620,15 @@ impl ClaimPause {
     }
 }
 
+/// Server start's roles-and-profiles step (`role_settings::install`), which
+/// also records the boot config's `[environment_base]` (spec 0017 §6.4).
+#[cfg(feature = "test-support")]
+pub async fn start_role_settings(state: &crate::AppState) {
+    crate::role_settings::install(state)
+        .await
+        .expect("server start: roles, profiles and the AQ base template");
+}
+
 /// Capture poll decisions synchronously in a fixture, without a timed SQL flush.
 pub fn scheduling_reasons(state: &mut crate::AppState) -> impl FnMut() -> Vec<String> + use<> {
     use crate::scheduling_diagnostics::{Capture, Observation};
