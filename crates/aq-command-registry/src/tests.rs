@@ -1097,6 +1097,7 @@ fn publication_recovery_exposes_only_scoped_owner_routes_and_keeps_the_original_
         "result.publication.show",
         "result.publication.reconcile",
         "result.publication.redispatch",
+        "result.publication.re_lease",
         "result.pull_request.open",
         "result.integration.check",
         "result.delivery.ancestry",
@@ -1195,6 +1196,7 @@ fn published_delivery_recovery_commands_match_the_scoped_registry() {
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let regenerate = std::env::var_os("AQ_REGENERATE_COMMANDS").is_some();
     for name in [
+        "result.publication.re_lease",
         "result.pull_request.open",
         "result.delivery.merged",
         "result.delivery.overlap.show",
@@ -1697,6 +1699,57 @@ fn credential_reload_command_reaches_owner_and_global_supervisor_with_its_operat
         };
         assert_eq!(reload(&generated), reload(&published));
     }
+}
+
+#[test]
+fn worker_capability_refresh_reaches_the_owner_and_the_global_supervisor_only() {
+    let registry = Registry::new(&actions()).unwrap();
+    let refresh = registry.get("worker.capabilities.refresh").unwrap();
+    let show = registry.get("worker.capabilities.refresh.show").unwrap();
+    assert_eq!((refresh.kind, show.kind), (Kind::Mutation, Kind::Read));
+    for command in [refresh, show] {
+        assert_eq!(command.grant, Some("worker.control"));
+        assert!(command.owner_only() && command.agent.is_none());
+        assert!(available(command, Some(Principal::Owner), None).is_ok());
+        assert_eq!(
+            available(command, Some(Principal::Supervisor), None).is_ok(),
+            cfg!(feature = "supervisor_full_access")
+        );
+        assert!(available(command, Some(Principal::Agent), None).is_err());
+    }
+    assert_eq!(refresh.cli(), ["worker", "capabilities", "refresh"]);
+    let route = refresh.owner.unwrap();
+    assert_eq!(
+        (route.method, route.path),
+        ("POST", "/api/worker-nodes/capabilities/refresh")
+    );
+    if let Some(route) = refresh.supervisor {
+        assert_eq!(
+            route.path,
+            "/v1/supervisor/owner/api/worker-nodes/capabilities/refresh"
+        );
+    }
+    let params = json!({"operation_id": Uuid::new_v4(), "node_id": Uuid::new_v4(),
+        "reason": "stale environment list"});
+    let forwarded = refresh
+        .forward(&route, &request(params.clone()), None)
+        .unwrap();
+    assert_eq!(forwarded.body, Some(params));
+    let operation = Uuid::new_v4();
+    let read = show
+        .forward(
+            show.owner.as_ref().unwrap(),
+            &request(json!({"operation_id": operation})),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        (read.method, read.uri),
+        (
+            "GET",
+            format!("/api/worker-nodes/capabilities/refreshes/{operation}")
+        )
+    );
 }
 
 #[test]
@@ -2798,4 +2851,68 @@ fn published_delivery_withdrawal_matches_registry() {
         .find(|c| c["name"] == "task.delivery.withdraw")
         .unwrap();
     assert_eq!(actual, expected);
+}
+
+#[cfg(feature = "supervisor_full_access")]
+#[test]
+fn workspace_approval_choice_is_published_on_supervisor_questions() {
+    let registry = Registry::new(&actions()).unwrap();
+    let command = registry.get("question.ask").unwrap();
+    let schema = params_schema(&command.owner.unwrap(), &BTreeMap::new(), command.name);
+    let approval = &schema["properties"]["workspace_approval"];
+    assert_eq!(
+        approval["properties"]["scope"]["properties"]["access"]["enum"],
+        json!(["read"])
+    );
+    assert_eq!(
+        approval["properties"]["scope"]["required"],
+        json!([
+            "home_project_id",
+            "task_id",
+            "workspace_id",
+            "target_project_id",
+            "target_project_revision",
+            "access"
+        ])
+    );
+    let scope = json!({"option_id":"c1","scope":{
+        "home_project_id":Uuid::from_u128(1),"task_id":Uuid::from_u128(2),
+        "workspace_id":Uuid::from_u128(3),"target_project_id":Uuid::from_u128(4),
+        "target_project_revision":2,"access":"read"}});
+    let params = json!({"project_id":Uuid::from_u128(1),"task_id":Uuid::from_u128(2),
+        "operation_id":Uuid::from_u128(5),"question":"Re-pin read access?",
+        "choices":["Approve","Deny"],"recommended_choice":"Approve",
+        "workspace_approval":scope});
+    let forwarded = command
+        .forward(&command.supervisor.unwrap(), &request(params), None)
+        .unwrap();
+    assert_eq!(forwarded.body.unwrap()["workspace_approval"], scope);
+    // Worker-created questions cannot declare this supervisor authorization.
+    let worker = params_schema(&command.agent.unwrap(), &BTreeMap::new(), command.name);
+    assert!(worker["properties"].get("workspace_approval").is_none());
+    let generated = document(&registry, &BTreeMap::new());
+    let expected = generated["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == command.name)
+        .unwrap();
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../protocol/commands/v1/commands.json"
+    );
+    let mut published: Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    if std::env::var_os("AQ_REGENERATE_COMMANDS").is_some() {
+        let entries = published["commands"].as_array_mut().unwrap();
+        entries.retain(|entry| entry["name"] != command.name);
+        entries.push(expected.clone());
+        entries.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        std::fs::write(
+            path,
+            format!("{}\n", serde_json::to_string_pretty(&published).unwrap()),
+        )
+        .unwrap();
+    }
+    assert!(published["commands"].as_array().unwrap().contains(expected));
 }

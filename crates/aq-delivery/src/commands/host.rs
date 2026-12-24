@@ -460,12 +460,13 @@ pub struct DeliveryRuntime<'a> {
     pub target: Option<&'a DeliveryTarget>,
 }
 /// The forge lease recorded by a previous successful publication of this
-/// task: the head it published, or the head a recorded refresh moved it to.
+/// task (including a fast-forward re-lease, `result.publication.re_lease`):
+/// the head it published, or the head a recorded refresh moved it to.
 pub async fn published_head<'c>(
     db: impl sqlx::PgExecutor<'c>,
     task: Uuid,
 ) -> Result<Option<String>, sqlx::Error> {
-    Ok(sqlx::query_scalar("SELECT COALESCE(r.merged_head,r.from_head,o.head) FROM (SELECT head FROM (SELECT output->>'head' AS head,to_timestamp(completed_at_ms::double precision/1000) AS recorded_at FROM playbook_host_operations WHERE command_name='branch.publish' AND status='published' AND subject_id=$1::text UNION ALL SELECT evidence#>>'{observation,head}',recorded_at FROM retained_publication_recoveries WHERE evidence#>>'{identity,task_id}'=$1::text AND evidence#>>'{observation,state}'='published') publications ORDER BY recorded_at DESC LIMIT 1) o LEFT JOIN delivery_branch_refreshes r ON r.task_id=$1 AND r.result_head=o.head")
+    Ok(sqlx::query_scalar("SELECT COALESCE(r.merged_head,r.from_head,o.head) FROM (SELECT head FROM (SELECT output->>'head' AS head,to_timestamp(completed_at_ms::double precision/1000) AS recorded_at FROM playbook_host_operations WHERE command_name='branch.publish' AND status='published' AND subject_id=$1::text UNION ALL SELECT evidence#>>'{observation,head}',recorded_at FROM retained_publication_recoveries WHERE evidence#>>'{identity,task_id}'=$1::text AND evidence#>>'{observation,state}'='published' UNION ALL SELECT head,recorded_at FROM retained_publication_lease_receipts WHERE task_id=$1) publications ORDER BY recorded_at DESC LIMIT 1) o LEFT JOIN delivery_branch_refreshes r ON r.task_id=$1 AND r.result_head=o.head")
         .bind(task)
         .fetch_optional(db)
         .await?
@@ -754,6 +755,14 @@ pub async fn run_step(
                 if crate::retained_publication::dispatched(pool, operation, identity.report_id)
                     .await?
                 {
+                    if let Some(Step::Done(completion)) =
+                        retained_publication::resume::waiting_upload(
+                            db, delivery, target, &identity, frozen,
+                        )
+                        .await?
+                    {
+                        return Ok(Some(completion));
+                    }
                     return Ok(Some(
                         crate::retained_publication::recover_step(
                             pool, db, delivery, target, frozen, now_ms,

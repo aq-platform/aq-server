@@ -255,21 +255,29 @@ pub async fn observe_retained(
         .await
 }
 
-/// A handoff successor (spec 0007) observes the predecessor's saved commit,
-/// hydrated from its candidate's central retention handle.
+/// A successor observes the predecessor's saved commit under its central
+/// checkpoint or handoff candidate handle.
 pub async fn observe_handoff(
     state: &AppState,
     project: &FrozenProjectBinding,
     policy: &ProjectPolicyRecord,
     base: &super::handoff::HandoffBase,
 ) -> Result<Observation, AppError> {
-    let handoff =
-        json!({"predecessor": base.predecessor, "candidate_operation_id": base.retention_handle});
+    let evidence = match base.checkpoint_operation {
+        Some(operation) => (
+            "managed_checkpoint",
+            json!({"predecessor": base.predecessor, "import_operation_id": operation}),
+        ),
+        None => (
+            "handoff",
+            json!({"predecessor": base.predecessor, "candidate_operation_id": base.retention_handle}),
+        ),
+    };
     let fixed = Fixed {
         selection: None,
         hex: base.oid.clone(),
         retention_handle: base.retention_handle,
-        evidence: Some(("handoff", handoff)),
+        evidence: Some(evidence),
     };
     Observer::new(state, project, policy)
         .observe(Some(fixed), false, None)

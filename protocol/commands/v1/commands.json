@@ -8701,7 +8701,7 @@
         },
         "owner": {
           "body": "params",
-          "params_digest": "sha256:e382283fe62fd5e14a3093ec41d55eaec883e35b90fa26d4fc825925fd78027f",
+          "params_digest": "sha256:fe7befc9760a0cea45aef0f03121c465a3ec7936ba79ead597f353d82b10c696",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -8755,6 +8755,60 @@
                 "maxLength": 120,
                 "minLength": 1,
                 "type": "string"
+              },
+              "workspace_approval": {
+                "additionalProperties": false,
+                "description": "Bind one owner choice (c1..c10 in display order) to exact read-only workspace.binding.reapprove scope before presentation. Requires task_id; use question.answer option_id, then reapprove with the answered decision revision.",
+                "properties": {
+                  "option_id": {
+                    "pattern": "^c([1-9]|10)$",
+                    "type": "string"
+                  },
+                  "scope": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "access": {
+                        "enum": [
+                          "read"
+                        ]
+                      },
+                      "home_project_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "target_project_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "target_project_revision": {
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "task_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "workspace_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "home_project_id",
+                      "task_id",
+                      "workspace_id",
+                      "target_project_id",
+                      "target_project_revision",
+                      "access"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "option_id",
+                  "scope"
+                ],
+                "type": "object"
               }
             },
             "required": [
@@ -8773,7 +8827,7 @@
         },
         "supervisor": {
           "body": "params",
-          "params_digest": "sha256:e382283fe62fd5e14a3093ec41d55eaec883e35b90fa26d4fc825925fd78027f",
+          "params_digest": "sha256:fe7befc9760a0cea45aef0f03121c465a3ec7936ba79ead597f353d82b10c696",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -8827,6 +8881,60 @@
                 "maxLength": 120,
                 "minLength": 1,
                 "type": "string"
+              },
+              "workspace_approval": {
+                "additionalProperties": false,
+                "description": "Bind one owner choice (c1..c10 in display order) to exact read-only workspace.binding.reapprove scope before presentation. Requires task_id; use question.answer option_id, then reapprove with the answered decision revision.",
+                "properties": {
+                  "option_id": {
+                    "pattern": "^c([1-9]|10)$",
+                    "type": "string"
+                  },
+                  "scope": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "access": {
+                        "enum": [
+                          "read"
+                        ]
+                      },
+                      "home_project_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "target_project_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "target_project_revision": {
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "task_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "workspace_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "home_project_id",
+                      "task_id",
+                      "workspace_id",
+                      "target_project_id",
+                      "target_project_revision",
+                      "access"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "option_id",
+                  "scope"
+                ],
+                "type": "object"
               }
             },
             "required": [
@@ -11301,6 +11409,105 @@
       "summary": "Hand in an executive headline, summary, HTTPS demo URL and requirement-labelled PNG/MP4 files for this attempt",
       "target": {
         "rule": "attempt_task"
+      }
+    },
+    {
+      "cli": [
+        "result",
+        "publication",
+        "re-lease"
+      ],
+      "grant": "result.publication.re_lease",
+      "kind": "mutation",
+      "name": "result.publication.re_lease",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:131af1d887d3776faa0779a40a233b6451c2fc0dbde676b5d459ed1dcda7f996",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "report_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "repository_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "revision": {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "report_id",
+              "revision",
+              "repository_id",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication/re-lease"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:131af1d887d3776faa0779a40a233b6451c2fc0dbde676b5d459ed1dcda7f996",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "report_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "repository_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "revision": {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "report_id",
+              "revision",
+              "repository_id",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication/re-lease"
+          }
+        }
+      },
+      "summary": "Owner, global supervisor or project supervisor: for an exact retained result held on publish_conflict, read the forge task branch head, verify in central aq-git that the retained head descends from it, record that head as the new lease and publish the exact commit as a fast-forward of it; refuses with a typed reason naming both commits otherwise; never forces",
+      "target": {
+        "rule": "own"
       }
     },
     {
@@ -19791,6 +19998,179 @@
     {
       "cli": [
         "worker",
+        "capabilities",
+        "refresh"
+      ],
+      "grant": "worker.control",
+      "kind": "mutation",
+      "name": "worker.capabilities.refresh",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:9933c6e33c04cf73c8e33dc6184c7b0f3ec9464cc99b095757604f06bd878f99",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "boot_id": {
+                "description": "The boot you expect the node to be on; omit for its current boot",
+                "format": "uuid",
+                "type": "string"
+              },
+              "node_id": {
+                "description": "The worker node (worker.list)",
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "description": "Your ID for this refresh; repeat it to retry safely and read the original receipt",
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "description": "Why; recorded in the audit receipt",
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "wait_ms": {
+                "description": "How long to wait for the node's next inventory commit (default 35000)",
+                "maximum": 35000,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "operation_id",
+              "node_id",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/worker-nodes/capabilities/refresh"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:9933c6e33c04cf73c8e33dc6184c7b0f3ec9464cc99b095757604f06bd878f99",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "boot_id": {
+                "description": "The boot you expect the node to be on; omit for its current boot",
+                "format": "uuid",
+                "type": "string"
+              },
+              "node_id": {
+                "description": "The worker node (worker.list)",
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "description": "Your ID for this refresh; repeat it to retry safely and read the original receipt",
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "description": "Why; recorded in the audit receipt",
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "wait_ms": {
+                "description": "How long to wait for the node's next inventory commit (default 35000)",
+                "maximum": 35000,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "operation_id",
+              "node_id",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/worker-nodes/capabilities/refresh"
+          }
+        }
+      },
+      "summary": "Get a fresh capability inventory from one online worker node on its current boot, without stopping, draining or handing off its running attempts. Refuses with node_offline, boot_mismatch (boot_id names another boot), observation_quota_full or node_not_registered, then waits up to wait_ms for the node's next inventory commit and answers the newer inventory_revision, or no_new_inventory. Give a reason for the audit receipt (worker.capabilities.refresh.show). Retry with the same operation_id (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "worker",
+        "capabilities",
+        "refresh",
+        "show"
+      ],
+      "grant": "worker.control",
+      "kind": "read",
+      "name": "worker.capabilities.refresh.show",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:c81df1ad002a361f6875dd1242c165266f0094ef4786713e6f5eca6739fd5624",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "operation_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/worker-nodes/capabilities/refreshes/{operation_id}"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:c81df1ad002a361f6875dd1242c165266f0094ef4786713e6f5eca6739fd5624",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "operation_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/worker-nodes/capabilities/refreshes/{operation_id}"
+          }
+        }
+      },
+      "summary": "The audit receipt of one worker.capabilities.refresh by its operation_id: who asked, the node and boot, the reason, the outcome and the inventory revisions (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "worker",
         "drain"
       ],
       "grant": "worker.control",
@@ -20393,7 +20773,7 @@
           }
         }
       },
-      "summary": "Reapprove a stale retained binding using an answered owner decision; answer JSON must name action workspace.binding.reapprove and the exact home_project_id, task_id, workspace_id, target_project_id and access",
+      "summary": "Reapprove a stale retained binding using an answered owner decision; use an owner-selected question.ask workspace_approval choice at its answered revision, or answer JSON naming action workspace.binding.reapprove and the exact home_project_id, task_id, workspace_id, target_project_id and access",
       "target": {
         "rule": "own"
       }

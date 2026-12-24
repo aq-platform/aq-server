@@ -514,8 +514,41 @@ pub async fn show_task_wait(
         return Ok(());
     }
     let mut conn = pool.acquire().await?;
-    if !available(&mut conn).await? {
-        return Ok(());
+    if let Some(wait) = task_wait(&mut conn, task, now_ms).await?
+        && wait
+            .parked
+            .as_ref()
+            .is_none_or(|harnesses| same_harness_requirement(harnesses, required))
+    {
+        readiness["state"] = Value::from("waiting");
+        readiness["reasons"] = serde_json::json!([wait.view()]);
+    }
+    Ok(())
+}
+
+/// The admission wait the scheduler last recorded for `task` while no attempt holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskWait {
+    pub reason: String,
+    pub provider: String,
+    pub intelligence_class: String,
+    pub parked: Option<Vec<String>>,
+}
+impl TaskWait {
+    /// The typed readiness reason ([`wait_reason_view`]).
+    pub fn view(&self) -> Value {
+        wait_reason_view(&self.reason, &self.provider, &self.intelligence_class)
+    }
+}
+/// The unexpired admission wait of `task` that no attempt holds: what keeps the scheduler
+/// from offering its next attempt (for example [`CEILING`]). `None` before swarm controls.
+pub async fn task_wait(
+    conn: &mut PgConnection,
+    task: Uuid,
+    now_ms: i64,
+) -> Result<Option<TaskWait>, sqlx::Error> {
+    if !available(conn).await? {
+        return Ok(None);
     }
     let wait: Option<(String, String, String, Option<Vec<String>>)> = sqlx::query_as(
         "SELECT reason,provider,intelligence_class,parked_harnesses FROM swarm_waiting w
@@ -524,15 +557,16 @@ pub async fn show_task_wait(
     )
     .bind(task)
     .bind(now_ms)
-    .fetch_optional(&mut *conn)
+    .fetch_optional(conn)
     .await?;
-    if let Some((code, provider, class, parked)) = wait
-        && parked.is_none_or(|harnesses| same_harness_requirement(&harnesses, required))
-    {
-        readiness["state"] = Value::from("waiting");
-        readiness["reasons"] = serde_json::json!([wait_reason_view(&code, &provider, &class)]);
-    }
-    Ok(())
+    Ok(
+        wait.map(|(reason, provider, intelligence_class, parked)| TaskWait {
+            reason,
+            provider,
+            intelligence_class,
+            parked,
+        }),
+    )
 }
 /// The readiness reason for a stored wait row.
 pub fn wait_reason_view(code: &str, provider: &str, class: &str) -> Value {

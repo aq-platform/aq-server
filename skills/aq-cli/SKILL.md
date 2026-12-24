@@ -5,7 +5,7 @@ description: Check AQ Platform v2 health, discover commands, and use its CLI for
 
 # AQ Platform v2 CLI
 
-Use `aq` for AQ v2. Inside an AQ v2 sandbox with `AQ_CHANNEL` set, use `/opt/aq/bin/aq` without host connection flags. Use `aq1` for the legacy Python CLI on a host with both versions. Check v2 health with `/healthz`. The `aq1 status` command checks the v1 daemon.
+Use `aq` for AQ v2. Inside an AQ v2 sandbox with `AQ_CHANNEL` set, use `aq` without host connection flags where the sandbox ships it. Without the CLI, call the same route over the channel socket: `curl -sS --unix-socket "${AQ_CHANNEL#unix:}" -H 'Content-Type: application/json' -d '{"params":{...}}' http://aq/api/v1/commands/<name>` (`GET http://aq/api/v1/commands` lists them). Use `aq1` for the legacy Python CLI on a host with both versions. Check v2 health with `/healthz`. The `aq1 status` command checks the v1 daemon.
 
 ## Local host
 
