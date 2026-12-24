@@ -175,10 +175,8 @@ def supervisor_behavior(image, features):
     require([reply.get("id") for reply in mcp] == [1, 2] and
             mcp[0]["result"]["serverInfo"]["name"] == "aq", "supervisor MCP initialize failed")
     tools = {tool["name"] for tool in mcp[1]["result"]["tools"]}
-    expected_repo_tools = {"repo_sync", "repo_read"} if "supervisor_full_access" in features.split(",") else set()
-    require({"aq_discover", "aq_describe", "aq_command", "aq_attachment"} <= tools and
-            tools & {"repo_sync", "repo_read"} == expected_repo_tools,
-            "supervisor MCP tools differ from the enabled features")
+    require({"aq_discover", "aq_describe", "aq_command", "aq_attachment", "repo_sync", "repo_read"} <= tools,
+            "supervisor MCP tools are missing")
     help_text = run_image(image, PLAYBOOKS, "--help")
     require(b"Usage: aq-playbooks" in help_text, "playbooks CLI help failed")
     return mcp, help_text

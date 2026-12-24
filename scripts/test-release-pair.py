@@ -18,7 +18,7 @@ release = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(release)
 
 COMMIT = "1" * 40
-PRE_CUTOVER_FEATURES = "project_environments,supervisor_full_access"
+PRE_CUTOVER_FEATURES = "project_environments,scoped_playbooks"
 FEATURES = PRE_CUTOVER_FEATURES + ",provider_records"
 SERVER = "sha256:" + "2" * 64
 BASE = "sha256:" + "3" * 64
@@ -177,7 +177,7 @@ class ReleaseTests(unittest.TestCase):
         for case, have_artifact, receipt_fields, error in (
             ("missing", False, {}, "missing or ambiguous release receipt"),
             ("wrong SHA", True, {"commit": "7" * 40}, "receipt identity or feature set"),
-            ("wrong features", True, {"features": "supervisor_full_access"}, "receipt feature set mismatch"),
+            ("wrong features", True, {"features": "scoped_playbooks"}, "receipt feature set mismatch"),
         ):
             with self.subTest(case=case):
                 world = World()

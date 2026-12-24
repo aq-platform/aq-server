@@ -13,7 +13,7 @@ use aq_worker_protocol::{
 use common::supervisor::{supervised, supervisor_token};
 
 /// A granted, Started and then Stopped attempt on slot 1 that reported no result.
-async fn stopped(c: &mut Case) -> aq_admission::started::Request {
+pub(super) async fn stopped(c: &mut Case) -> aq_admission::started::Request {
     super::super::holds::owner_actions(c).await;
     set_max_agents(c, 2).await;
     register(c, 2, None).await;

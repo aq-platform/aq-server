@@ -293,7 +293,7 @@ throughout recovery.
 
 ### Claude repository access
 
-With both `supervisor_full_access` and `delivery_playbook` enabled, Claude can
+With `delivery_playbook` enabled, Claude can
 use `repo_sync` to fetch the latest trees of `main` and AQ task branches for an
 authorized project. Run it again to refresh the trees. In the same turn,
 `repo_read` lists a directory or reads one tracked UTF-8 file. Use an empty path
@@ -875,6 +875,10 @@ server-recorded worker starts.
 ```sh
 cargo test -p aq-server --locked --test it_profiled stalled_repair_survives_restart_and_closes_after_three_worker_starts
 ```
+
+To get a finding, a recovery receipt and a downstream Started receipt from a
+deployed server without touching real work, run the
+[stall-and-recovery drill](stall-recovery-drill.md) on a disposable project.
 
 ## Answer implementation questions
 

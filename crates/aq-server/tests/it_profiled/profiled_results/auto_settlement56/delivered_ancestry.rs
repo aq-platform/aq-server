@@ -5,7 +5,6 @@
 //! peer here, serving real `git diff` output), records delivery once and lets
 //! the policy decide.
 use super::*;
-#[cfg(feature = "supervisor_full_access")]
 #[path = "delivered_ancestry/followthrough.rs"]
 mod followthrough;
 use aq_delivery::main_sync::{self, MainSync};
@@ -24,7 +23,6 @@ mod reviewed_correction;
 
 #[path = "delivered_ancestry/alternate_integration.rs"]
 mod alternate_integration;
-#[cfg(feature = "supervisor_full_access")]
 #[path = "delivered_ancestry/independent_delivery.rs"]
 mod independent_delivery;
 

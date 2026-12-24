@@ -145,7 +145,6 @@ impl<'a> NewEntry<'a> {
                 self.at,
             )
             .await?;
-            #[cfg(feature = "supervisor_full_access")]
             if let Ok(expected) = crate::stall::followthrough::RECOVERY
                 .try_with(|recovery| (recovery.operation, recovery.attempt))
                 && expected.0 == self.operation.operation_id

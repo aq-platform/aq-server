@@ -311,7 +311,6 @@ async fn validate_storage(tx: &mut Transaction<'_, Postgres>, supported: u32) ->
 pub struct Store {
     pub(crate) scheduling_diagnostics: Option<crate::scheduling_diagnostics::Capture>,
     pub(crate) inventory_diagnostics: aq_swarm::inventory_diagnostics::Diagnostics,
-    #[cfg(feature = "supervisor_full_access")]
     pub(crate) admission_wake_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub(crate) manual_runtime: aq_manual_sessions::Runtime,
     // Explicit constructor provenance, never inferred from missing SQL objects.
@@ -642,7 +641,6 @@ impl Store {
         Ok(Store {
             scheduling_diagnostics: None,
             inventory_diagnostics: Default::default(),
-            #[cfg(feature = "supervisor_full_access")]
             admission_wake_ms: Default::default(),
             manual_runtime: Default::default(),
             #[cfg(feature = "test-support")]

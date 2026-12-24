@@ -449,7 +449,6 @@ async fn a_provider_refusal_is_a_typed_needs_reload_state_until_reloaded() {
     );
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn global_supervisor_can_reload_through_the_command_surface() {
     assert!(!aq_supervisor_control::owner::names_only(

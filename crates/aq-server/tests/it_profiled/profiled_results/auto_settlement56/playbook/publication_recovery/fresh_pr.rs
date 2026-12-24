@@ -166,7 +166,6 @@ async fn interrupted_create_recovers_the_pr_and_rejects_changed_operation_identi
 /// `result.pull_request.open` as a supervisor sends it: the machine command
 /// surface, the owner bridge's project scope, the mounted handler, and the
 /// server's own GitHub client against a fake forge (task dde1c08d).
-#[cfg(feature = "supervisor_full_access")]
 mod supervisor_command {
     use super::*;
     use crate::common::supervisor::{supervised, supervisor_token};

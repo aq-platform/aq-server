@@ -501,22 +501,22 @@ fn supervisor_reads_declare_the_owner_query() {
 }
 
 #[test]
-fn a_supervisor_reads_hold_evidence_through_the_read_nest() {
+fn a_supervisor_reads_evidence_through_the_owner_bridge() {
     let r = Registry::new(&actions()).unwrap();
     for (name, path) in [
-        ("result.list", "/v1/supervisor/read/api/human/results"),
-        ("result.feed", "/v1/supervisor/read/api/v1/results"),
+        ("result.list", "/v1/supervisor/owner/api/human/results"),
+        ("result.feed", "/v1/supervisor/owner/api/v1/results"),
         (
             "result.show",
-            "/v1/supervisor/read/api/human/results/{id}/revisions/{revision}",
+            "/v1/supervisor/owner/api/human/results/{id}/revisions/{revision}",
         ),
         (
             "result.detail",
-            "/v1/supervisor/read/api/v1/results/{id}/revisions/{revision}",
+            "/v1/supervisor/owner/api/v1/results/{id}/revisions/{revision}",
         ),
         (
             "attempt.show",
-            "/v1/supervisor/read/api/execution/attempts/{id}",
+            "/v1/supervisor/owner/api/execution/attempts/{id}",
         ),
     ] {
         let c = r.get(name).unwrap();
@@ -584,8 +584,6 @@ fn label_progress_is_an_owner_only_read_of_the_owner_route() {
     assert_eq!(c.kind, Kind::Read);
     // Like other owner reads: no agent route; supervisors only through the owner bridge.
     assert!(c.agent.is_none());
-    #[cfg(not(feature = "supervisor_full_access"))]
-    assert!(c.supervisor.is_none());
     assert_eq!(c.cli(), ["task", "label-progress"]);
     let route = c.owner.as_ref().unwrap();
     let req = |params: Value| CommandRequest {
@@ -622,8 +620,6 @@ fn label_durations_is_an_owner_only_read_of_one_project_and_label() {
     assert!(c.owner_only());
     assert_eq!(c.kind, Kind::Read);
     assert!(c.agent.is_none());
-    #[cfg(not(feature = "supervisor_full_access"))]
-    assert!(c.supervisor.is_none());
     assert_eq!(c.cli(), ["task", "label-durations"]);
     let route = c.owner.as_ref().unwrap();
     let project = "00000000-0000-0000-0000-000000000001";
@@ -657,10 +653,7 @@ fn project_durations_is_published_as_a_project_scoped_read() {
     assert_eq!(command.target, TargetRule::Project("project_id"));
     assert_eq!(command.kind, Kind::Read);
     assert!(command.agent.is_none());
-    assert_eq!(
-        command.supervisor.is_some(),
-        cfg!(feature = "supervisor_full_access")
-    );
+    assert!(command.supervisor.is_some());
     assert_eq!(command.cli(), ["task", "project-durations"]);
     let route = command.owner.as_ref().unwrap();
     let project_id = Uuid::from_u128(1);
@@ -938,7 +931,6 @@ fn owner_mutation_schemas_require_their_path_parameters() {
     }
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[test]
 fn owner_commands_follow_the_supervisor_route_policy() {
     let unbridged = [
@@ -963,11 +955,6 @@ fn owner_commands_follow_the_supervisor_route_policy() {
         "task.dependency.remove",
         "task.parent.set",
         "project.list",
-        "result.list",
-        "result.feed",
-        "result.show",
-        "result.detail",
-        "attempt.show",
         "session.supervisor.telemetry",
         "message.send",
         "message.inbox",
@@ -1070,7 +1057,6 @@ fn publication_inspection_forwards_repository_and_optional_filters_for_owner_and
             assert!(command.forward(&route, &q, None).is_err());
         }
     }
-    #[cfg(feature = "supervisor_full_access")]
     assert!(
         command.supervisor.is_some(),
         "preserve the scoped owner bridge"
@@ -1183,7 +1169,6 @@ fn published_result_list_takes_a_task_filter() {
     }
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[test]
 fn published_delivery_recovery_commands_match_the_scoped_registry() {
     let registry = Registry::new(&actions()).unwrap();
@@ -1576,7 +1561,6 @@ fn supervisor_activity_is_a_conversation_read() {
         format!("/api/supervisors/{conversation}/activity")
     );
     assert!(forwarded.body.is_none());
-    #[cfg(feature = "supervisor_full_access")]
     assert_eq!(
         command.supervisor.unwrap().path,
         format!("{OWNER_PREFIX}{}", owner.path)
@@ -1588,10 +1572,7 @@ fn orphan_source_exports_command_reaches_owner_and_global_supervisor_only() {
     let registry = Registry::new(&actions()).unwrap();
     let command = registry.get("source.exports.orphans").unwrap();
     assert!(available(command, Some(Principal::Owner), None).is_ok());
-    assert_eq!(
-        available(command, Some(Principal::Supervisor), None).is_ok(),
-        cfg!(feature = "supervisor_full_access")
-    );
+    assert!(available(command, Some(Principal::Supervisor), None).is_ok());
     assert!(available(command, Some(Principal::Agent), None).is_err());
     assert_eq!(command.owner.unwrap().path, "/api/source-exports/orphans");
     if let Some(route) = command.supervisor {
@@ -1661,10 +1642,7 @@ fn credential_reload_command_reaches_owner_and_global_supervisor_with_its_operat
     let command = registry.get("provider.credential.reload").unwrap();
     assert_eq!(command.kind, Kind::Mutation);
     assert!(available(command, Some(Principal::Owner), None).is_ok());
-    assert_eq!(
-        available(command, Some(Principal::Supervisor), None).is_ok(),
-        cfg!(feature = "supervisor_full_access")
-    );
+    assert!(available(command, Some(Principal::Supervisor), None).is_ok());
     assert!(available(command, Some(Principal::Agent), None).is_err());
     let route = command.owner.unwrap();
     assert_eq!(
@@ -1682,23 +1660,19 @@ fn credential_reload_command_reaches_owner_and_global_supervisor_with_its_operat
         .forward(&route, &request(params.clone()), None)
         .unwrap();
     assert_eq!(forwarded.body, Some(params));
-    #[cfg(feature = "supervisor_full_access")]
-    {
-        let generated = document(&registry, &BTreeMap::new());
-        let published: Value =
-            serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json"))
-                .unwrap();
-        let reload = |document: &Value| {
-            document["commands"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|command| command["name"] == "provider.credential.reload")
-                .unwrap()
-                .clone()
-        };
-        assert_eq!(reload(&generated), reload(&published));
-    }
+    let generated = document(&registry, &BTreeMap::new());
+    let published: Value =
+        serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json")).unwrap();
+    let reload = |document: &Value| {
+        document["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|command| command["name"] == "provider.credential.reload")
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(reload(&generated), reload(&published));
 }
 
 #[test]
@@ -1711,10 +1685,7 @@ fn worker_capability_refresh_reaches_the_owner_and_the_global_supervisor_only() 
         assert_eq!(command.grant, Some("worker.control"));
         assert!(command.owner_only() && command.agent.is_none());
         assert!(available(command, Some(Principal::Owner), None).is_ok());
-        assert_eq!(
-            available(command, Some(Principal::Supervisor), None).is_ok(),
-            cfg!(feature = "supervisor_full_access")
-        );
+        assert!(available(command, Some(Principal::Supervisor), None).is_ok());
         assert!(available(command, Some(Principal::Agent), None).is_err());
     }
     assert_eq!(refresh.cli(), ["worker", "capabilities", "refresh"]);
@@ -1760,10 +1731,7 @@ fn project_delete_reaches_the_owner_and_the_global_supervisor_bridge_only() {
     assert_eq!(command.grant, Some("project.admin"));
     assert!(command.owner_only());
     assert!(available(command, Some(Principal::Owner), None).is_ok());
-    assert_eq!(
-        available(command, Some(Principal::Supervisor), None).is_ok(),
-        cfg!(feature = "supervisor_full_access")
-    );
+    assert!(available(command, Some(Principal::Supervisor), None).is_ok());
     // An agent is refused; a project supervisor reaches the owner bridge,
     // which refuses the path (aq-supervisor-control `names_only`).
     assert!(available(command, Some(Principal::Agent), None).is_err());
@@ -1777,8 +1745,7 @@ fn project_delete_reaches_the_owner_and_the_global_supervisor_bridge_only() {
                 .unwrap()
                 .iter()
                 .any(|entry| entry["name"] == "project.delete"),
-            principal == Principal::Owner
-                || (principal == Principal::Supervisor && cfg!(feature = "supervisor_full_access")),
+            principal == Principal::Owner || principal == Principal::Supervisor,
             "{principal:?}"
         );
     }
@@ -1807,23 +1774,19 @@ fn project_delete_reaches_the_owner_and_the_global_supervisor_bridge_only() {
     let mut body = params;
     body.as_object_mut().unwrap().remove("project_id");
     assert_eq!(forwarded.body, Some(body));
-    #[cfg(feature = "supervisor_full_access")]
-    {
-        let generated = document(&registry, &BTreeMap::new());
-        let published: Value =
-            serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json"))
-                .unwrap();
-        let delete = |document: &Value| {
-            document["commands"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|command| command["name"] == "project.delete")
-                .unwrap()
-                .clone()
-        };
-        assert_eq!(delete(&generated), delete(&published));
-    }
+    let generated = document(&registry, &BTreeMap::new());
+    let published: Value =
+        serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json")).unwrap();
+    let delete = |document: &Value| {
+        document["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|command| command["name"] == "project.delete")
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(delete(&generated), delete(&published));
 }
 
 #[test]
@@ -1892,10 +1855,7 @@ fn pull_request_interventions_reach_owner_and_global_supervisor_with_a_reason() 
         assert!(command.owner_only(), "{name} is never granted to an agent");
         assert!(available(command, Some(Principal::Owner), None).is_ok());
         assert!(available(command, Some(Principal::Agent), None).is_err());
-        assert_eq!(
-            available(command, Some(Principal::Supervisor), None).is_ok(),
-            cfg!(feature = "supervisor_full_access")
-        );
+        assert!(available(command, Some(Principal::Supervisor), None).is_ok());
         let route = command.owner.unwrap();
         assert_eq!((route.method, route.path), ("POST", path));
         // The path names no project: the owner bridge refuses every project
@@ -1986,7 +1946,6 @@ fn settings_commands_use_native_routes_and_publish_their_request_schemas() {
 }
 
 #[test]
-#[cfg(feature = "supervisor_full_access")]
 fn published_settings_commands_match_the_registry() {
     let registry = Registry::new(&actions()).unwrap();
     let generated = document(&registry, &BTreeMap::new());
@@ -2005,7 +1964,6 @@ fn published_settings_commands_match_the_registry() {
 }
 
 #[test]
-#[cfg(feature = "supervisor_full_access")]
 fn published_project_admission_capacity_matches_the_registry() {
     let registry = Registry::new(&actions()).unwrap();
     let generated = document(&registry, &BTreeMap::new());
@@ -2033,29 +1991,20 @@ fn task_admission_inspection_is_a_read_for_owners_and_supervisors() {
     let owner = command.owner.unwrap();
     let supervisor = command.supervisor.unwrap();
     assert_eq!((owner.method, supervisor.method), ("GET", "GET"));
-    let prefix = if cfg!(feature = "supervisor_full_access") {
-        OWNER_PREFIX
-    } else {
-        "/v1/supervisor/read"
+    assert_eq!(supervisor.path, format!("{OWNER_PREFIX}{}", owner.path));
+    let generated = document(&registry, &BTreeMap::new());
+    let published: Value =
+        serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json")).unwrap();
+    let entry = |doc: &Value| {
+        doc["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["name"] == name)
+            .unwrap()
+            .clone()
     };
-    assert_eq!(supervisor.path, format!("{prefix}{}", owner.path));
-    #[cfg(feature = "supervisor_full_access")]
-    {
-        let generated = document(&registry, &BTreeMap::new());
-        let published: Value =
-            serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json"))
-                .unwrap();
-        let entry = |doc: &Value| {
-            doc["commands"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|item| item["name"] == name)
-                .unwrap()
-                .clone()
-        };
-        assert_eq!(entry(&generated), entry(&published));
-    }
+    assert_eq!(entry(&generated), entry(&published));
 }
 
 #[test]
@@ -2159,7 +2108,6 @@ fn research_loop_start_is_an_owner_write_on_the_project_route() {
         (owner.method, owner.path),
         ("POST", "/api/projects/{project}/research/loops")
     );
-    #[cfg(feature = "supervisor_full_access")]
     assert_eq!(
         spec.supervisor.unwrap().path,
         format!("{OWNER_PREFIX}{}", owner.path)
@@ -2341,27 +2289,23 @@ fn workspace_withdraw_routes_identify_one_request_and_preserve_task_scope() {
         assert_eq!(forwarded.uri, path);
         assert_eq!(forwarded.body, Some(json!({"service":"postgres"})));
     }
-    #[cfg(feature = "supervisor_full_access")]
-    {
-        let route = command.supervisor.unwrap();
-        let forwarded = command
-            .forward(
-                &route,
-                &request(
-                    json!({"home_project_id":"home","task_id":"task","target_project_id":"source"}),
-                ),
-                None,
-            )
-            .unwrap();
-        assert_eq!(
-            forwarded.uri,
-            format!("{OWNER_PREFIX}/api/projects/home/tasks/task/workspace/withdraw")
-        );
-        assert_eq!(forwarded.body, Some(json!({"target_project_id":"source"})));
-    }
+    let route = command.supervisor.unwrap();
+    let forwarded = command
+        .forward(
+            &route,
+            &request(
+                json!({"home_project_id":"home","task_id":"task","target_project_id":"source"}),
+            ),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        forwarded.uri,
+        format!("{OWNER_PREFIX}/api/projects/home/tasks/task/workspace/withdraw")
+    );
+    assert_eq!(forwarded.body, Some(json!({"target_project_id":"source"})));
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[test]
 fn published_workspace_request_and_withdraw_match_registry() {
     let registry = Registry::new(&actions()).unwrap();
@@ -2605,10 +2549,7 @@ fn library_commands_require_the_scoped_feature() {
         assert!(legacy.owner.is_some());
         assert_eq!(
             legacy.supervisor.is_some(),
-            cfg!(all(
-                feature = "supervisor_full_access",
-                not(feature = "scoped_playbooks")
-            )),
+            !cfg!(feature = "scoped_playbooks"),
             "{}",
             legacy.name
         );
@@ -2619,11 +2560,7 @@ fn library_commands_require_the_scoped_feature() {
 #[test]
 fn scoped_library_forwards_the_same_typed_requests_through_both_bridges() {
     let registry = Registry::new(&actions()).unwrap();
-    let bridge = if cfg!(feature = "supervisor_full_access") {
-        OWNER_PREFIX
-    } else {
-        "/v1/supervisor/admin"
-    };
+    let bridge = OWNER_PREFIX;
     let prefix = "/api/playbooks/library";
     let project = "00000000-0000-4000-8000-000000000010";
     let create =
@@ -2775,7 +2712,6 @@ fn workspace_request_operation_ids_are_command_metadata() {
     );
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[test]
 fn binding_reapproval_publishes_owner_and_supervisor_routes_only() {
     let registry = Registry::new(&actions()).unwrap();
@@ -2816,7 +2752,6 @@ fn binding_reapproval_publishes_owner_and_supervisor_routes_only() {
     assert!(published["commands"].as_array().unwrap().contains(expected));
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[test]
 fn published_delivery_withdrawal_matches_registry() {
     let registry = Registry::new(&actions()).unwrap();
@@ -2853,7 +2788,6 @@ fn published_delivery_withdrawal_matches_registry() {
     assert_eq!(actual, expected);
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[test]
 fn workspace_approval_choice_is_published_on_supervisor_questions() {
     let registry = Registry::new(&actions()).unwrap();
