@@ -95,10 +95,30 @@ supervisor comments or answered questions change, or when an owner question
 is asked or answered. `task.retry` on a held result runs delivery again
 without starting an agent.
 
-For longer repairs, link a real prerequisite with `task.dependency.add`. Use
-`resume_held` only for an eligible override you can authorize. For a held
-result, verify the dependency: delivery decides again when it clears. Verify
-pickup after the prerequisite clears.
+For longer repairs, link a real prerequisite with `task.dependency.add` in the
+same project or `task.dependency.cross_project.add` for another project. Both
+accept a task held by a stopped or finished attempt, including `result_ready`
+and `replacement_facts_ready`. Leave `resume_held` false: the edge preserves
+the existing attempt claim and delivery state, and the next admission waits
+until the blocker is satisfied. Use `resume_held` only for an eligible limit
+override you can authorize; it can reject a finished-result hold as
+`task_not_held`. Delivery decides again when a held result's dependency clears.
+Verify pickup after the prerequisite clears.
+
+Every non-confirmed disposition from these two commands includes `reason`:
+
+- `version_mismatch`: refresh the task version and review before submitting again.
+- `task_held_by_attempt`: a running attempt prevents a cross-project edit.
+- `blocker_not_visible`: the blocker project binding is unavailable. A local
+  blocker outside the project is refused before admission as `blocker_not_in_project`.
+- `graph_rejected`: Graph refused the edge (for example, a cycle or inaccessible blocker).
+- `dependency_conflict`: local contention or project state prevents the edit.
+- `invalid_dependency`: the dependency is invalid.
+- `operation_pending` or `effect_unknown`: look up the original operation ID;
+  do not submit a second operation to resolve an uncertain effect.
+
+An ineligible `resume_held` request carries its specific limit or safety hold
+code, such as `task_not_held` or `stall_quarantined`.
 
 ## Asking the owner
 
@@ -293,7 +313,7 @@ throughout recovery.
 
 ### Claude repository access
 
-With both `supervisor_full_access` and `delivery_playbook` enabled, Claude can
+With `delivery_playbook` enabled, Claude can
 use `repo_sync` to fetch the latest trees of `main` and AQ task branches for an
 authorized project. Run it again to refresh the trees. In the same turn,
 `repo_read` lists a directory or reads one tracked UTF-8 file. Use an empty path
@@ -875,6 +895,10 @@ server-recorded worker starts.
 ```sh
 cargo test -p aq-server --locked --test it_profiled stalled_repair_survives_restart_and_closes_after_three_worker_starts
 ```
+
+To get a finding, a recovery receipt and a downstream Started receipt from a
+deployed server without touching real work, run the
+[stall-and-recovery drill](stall-recovery-drill.md) on a disposable project.
 
 ## Answer implementation questions
 

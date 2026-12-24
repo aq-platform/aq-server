@@ -82,13 +82,10 @@ async fn phase_prepare_reports_source_failure_and_recovers_the_exact_operation()
     let args = json!({"attempt_id":attempt});
     let pool = &f.c.env.env.pool;
     let supervisor = crate::common::supervisor::supervisor_token(state, pool, Some(project)).await;
-    #[cfg(feature = "supervisor_full_access")]
     let machine = aq_server::build_worker_router_with_owner_app(
         state.clone(),
         aq_server::build_admin_router(state.clone()),
     );
-    #[cfg(not(feature = "supervisor_full_access"))]
-    let machine = app.clone();
 
     f.c.mode.store(17, Ordering::SeqCst);
     for _ in 0..2 {

@@ -651,7 +651,7 @@
           },
           "route": {
             "method": "GET",
-            "path": "/v1/supervisor/read/api/execution/attempts/{id}"
+            "path": "/v1/supervisor/owner/api/execution/attempts/{id}"
           }
         }
       },
@@ -10733,7 +10733,7 @@
           },
           "route": {
             "method": "GET",
-            "path": "/v1/supervisor/read/api/v1/results/{id}/revisions/{revision}"
+            "path": "/v1/supervisor/owner/api/v1/results/{id}/revisions/{revision}"
           }
         }
       },
@@ -10945,7 +10945,7 @@
           },
           "route": {
             "method": "GET",
-            "path": "/v1/supervisor/read/api/v1/results"
+            "path": "/v1/supervisor/owner/api/v1/results"
           }
         }
       },
@@ -11254,7 +11254,7 @@
           },
           "route": {
             "method": "GET",
-            "path": "/v1/supervisor/read/api/human/results"
+            "path": "/v1/supervisor/owner/api/human/results"
           }
         }
       },
@@ -12168,7 +12168,7 @@
           },
           "route": {
             "method": "GET",
-            "path": "/v1/supervisor/read/api/human/results/{id}/revisions/{revision}"
+            "path": "/v1/supervisor/owner/api/human/results/{id}/revisions/{revision}"
           }
         }
       },
@@ -16913,7 +16913,7 @@
           }
         }
       },
-      "summary": "Make one task block another; with resume_held, a task held at a limit waits on it instead",
+      "summary": "Same-project dependency. Add a blocker while a stopped or finished attempt holds the task (including result_ready and replacement_facts_ready); the next admission waits. Use resume_held only to override an eligible limit hold. Non-confirmed reasons: task_held_by_attempt (running cross-project subject), version_mismatch, blocker_not_visible, graph_rejected, dependency_conflict, invalid_dependency, operation_pending, effect_unknown, or the specific limit/safety hold code.",
       "target": {
         "rule": "subject"
       }
@@ -16973,7 +16973,7 @@
           }
         }
       },
-      "summary": "Make a task wait for a blocker in another project, optionally resuming a held subject",
+      "summary": "Cross-project dependency. Add a blocker while a stopped or finished attempt holds the task (including result_ready and replacement_facts_ready); the next admission waits. Use resume_held only to override an eligible limit hold. Non-confirmed reasons: task_held_by_attempt (running cross-project subject), version_mismatch, blocker_not_visible, graph_rejected, dependency_conflict, invalid_dependency, operation_pending, effect_unknown, or the specific limit/safety hold code.",
       "target": {
         "rule": "subject"
       }
@@ -18291,7 +18291,7 @@
       "principals": {
         "owner": {
           "body": "action_request",
-          "params_digest": "sha256:b4d4a97d20f0290012cbb5a55461a254521281d55b1b4e06f87623f8f0977116",
+          "params_digest": "sha256:f300881febc891580a16d7069bf902b31e8fe7f31b4f3e13143d65e9af15cad2",
           "params_schema": {
             "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.retry"
           },
@@ -18312,7 +18312,7 @@
         },
         "supervisor": {
           "body": "action_request",
-          "params_digest": "sha256:b4d4a97d20f0290012cbb5a55461a254521281d55b1b4e06f87623f8f0977116",
+          "params_digest": "sha256:f300881febc891580a16d7069bf902b31e8fe7f31b4f3e13143d65e9af15cad2",
           "params_schema": {
             "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.retry"
           },
@@ -18332,7 +18332,7 @@
           }
         }
       },
-      "summary": "Release a settled attempt for replacement from the retained task branch head to integrate current main for a verified source conflict or an owner retry with reason overriding an exhausted lineage retry budget; rerunnable delivery holds return delivery_rerun and start no agent; with enqueue=true, explicitly allow delivery after a supervisor dequeue; with fresh, use current source after a changed binding or unpublished delivery. Local fast-forward recovery supplies the retained patch and original criteria to one integration attempt; result.integration.check records its separate CI receipt",
+      "summary": "Release a settled attempt for replacement from the retained task branch head to integrate current main for a verified source conflict or an owner retry with reason overriding an exhausted lineage retry budget; a held result whose retained head has a recorded pull request conflict, or a migration number the latest synced main already took (checked with an owner reason or source_conflict=true), gets one integration replacement whatever delivery held it for, keeping its pull request, queue holds and return count, with source_conflict receipts; source_conflict=true refuses with source_conflict_unverifiable or source_conflict_not_found when the conflict cannot be shown; rerunnable delivery holds return delivery_rerun and start no agent; with enqueue=true, explicitly allow delivery after a supervisor dequeue; with fresh, use current source after a changed binding or unpublished delivery. Local fast-forward recovery supplies the retained patch and original criteria to one integration attempt; result.integration.check records its separate CI receipt",
       "target": {
         "rule": "subject"
       }
