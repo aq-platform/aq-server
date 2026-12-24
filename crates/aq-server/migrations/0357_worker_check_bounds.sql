@@ -42,4 +42,4 @@ BEGIN
 END $$;
 CREATE TRIGGER worker_check_closure_immutable BEFORE UPDATE OR DELETE ON worker_check_closures
  FOR EACH ROW EXECUTE FUNCTION worker_check_closure_immutable();
-UPDATE meta SET value='356' WHERE key='state_format_version';
+UPDATE meta SET value='357' WHERE key='state_format_version';
