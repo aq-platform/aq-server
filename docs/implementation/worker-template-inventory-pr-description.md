@@ -5,6 +5,8 @@ that evidence in a successful `worker.capabilities.refresh` receipt. Both add
 `sandbox_template_inventory`; existing fields, including the digest-only
 `sandbox_templates` array, remain unchanged. Refresh replay and
 `worker.capabilities.refresh.show` return the saved body even after later reports.
+Receipts recorded before this change retain their original JSON; collect new
+evidence with a new refresh operation ID rather than replaying an old receipt.
 
 New inventory fields are `boot_id`, `reported_at_ms`, `inventory_revision`,
 `templates_reported`, and `templates`. Each template/harness entry includes

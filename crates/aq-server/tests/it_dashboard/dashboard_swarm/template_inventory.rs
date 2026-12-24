@@ -84,7 +84,7 @@ async fn swarm_projects_templates_empty_and_unreported_inventories_and_fences_bo
     f.time
         .store((common::profiled::NOW + 60_000) as i64, Ordering::SeqCst);
     let inventories =
-        aq_swarm::template_inventory::load(&mut *pool.acquire().await.unwrap(), &[node])
+        aq_swarm::template_inventory::load(&mut pool.acquire().await.unwrap(), &[node])
             .await
             .unwrap();
     assert_eq!(
@@ -118,7 +118,7 @@ async fn swarm_projects_templates_empty_and_unreported_inventories_and_fences_bo
         .await
         .unwrap();
     let inventories =
-        aq_swarm::template_inventory::load(&mut *pool.acquire().await.unwrap(), &[node])
+        aq_swarm::template_inventory::load(&mut pool.acquire().await.unwrap(), &[node])
             .await
             .unwrap();
     assert!(!inventories[&node].templates_reported);
@@ -129,7 +129,7 @@ async fn swarm_projects_templates_empty_and_unreported_inventories_and_fences_bo
         .bind(node).bind(next_boot).bind(json!({"identity":{"boot_id":next_boot}}))
         .execute(&pool).await.unwrap();
     let inventories =
-        aq_swarm::template_inventory::load(&mut *pool.acquire().await.unwrap(), &[node])
+        aq_swarm::template_inventory::load(&mut pool.acquire().await.unwrap(), &[node])
             .await
             .unwrap();
     assert_eq!(inventories[&node].boot_id, Some(next_boot));
