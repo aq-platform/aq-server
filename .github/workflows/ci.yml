@@ -882,10 +882,10 @@ jobs:
 
   # CI-only two-worker recovery test (Git workspaces X7): a disposable
   # PostgreSQL, Graph, central aq-git and server stack with two run-native
-  # service nodes built from the X7a runtime. Qualify the graceful handoff
-  # before enabling the fault matrix (docs/operations/two-worker-recovery.md).
+  # service nodes built from the X7a runtime. Share the images built in parallel
+  # for LFS custody; keep every X7 case required on one disposable stack.
   checkpoint-handoff:
-    needs: postgres-only
+    needs: [postgres-only, lfs-custody-images]
     name: two-worker recovery
     if: github.event_name != 'pull_request' && (needs.postgres-only.outputs.scope == 'full' || needs.postgres-only.outputs.images == 'true')
     runs-on: ubuntu-latest
@@ -896,8 +896,14 @@ jobs:
           persist-credentials: false
       - name: Start the dedicated rootless sandbox daemon
         run: scripts/ci-sandbox-socket
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: lfs-custody-images-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/images
       - name: scripts/handoff-smoke --require-all
         env:
+          AQ_HANDOFF_IMAGES_DIR: ${{ runner.temp }}/images
           AQ_HANDOFF_EVIDENCE_DIR: ${{ runner.temp }}/two-worker-recovery
         run: scripts/handoff-smoke --require-all
       - name: Retain two-worker recovery evidence
