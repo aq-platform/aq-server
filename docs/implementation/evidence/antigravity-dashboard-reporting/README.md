@@ -309,3 +309,46 @@ The supervisor's operational suspension/continuation instruction requested
 in `aa2041ac-a914-4c64-833d-efc62396baab` is still missing, as are the selected
 operator's diagnostics. The original owner question remains answered. No
 live reporting repair or successful native parking is claimed.
+
+### PostgreSQL successor (2026-12-24)
+
+Attempt `14e59865-ada3-5616-a7c1-fc0076dcb127` started from retained
+`e423fdac3a8f3e16d417b1c0ce5ec2b92afd9784`. Read repository instructions
+and checkout notes before inspecting frozen history. Both `dbe051d9` and
+`main` are ancestors of `head` (`git merge-base --is-ancestor` returned 0).
+The authorized workspace fetch still returned
+`1424e7608fd9b169452e217d18eedaee5e06af00`; no new merge was necessary.
+Reviewed the full retained test diff and evidence; `git diff --check main head`
+passed and the three changed paths contain no conflict markers.
+
+Task mailbox read through cursor 3 contains only the historical null-window
+report, operational status and answered operator-route decision. The current
+session mailbox is empty. Supervisor request
+`3ddef6dd-cf54-465a-8f9e-a551ab76f4b4` was accepted as queued and requests
+the selected operator's collector, account, snapshot/mount and supported CLI
+diagnostics, normal refresh and API/UI readback, plus reconciliation of the
+unknown hosted-check admission before any retry. No diagnostic evidence or
+functional repair is claimed. No credentials, rollout settings, Dashboard
+release pin or admission policy were changed.
+
+Checks rerun here use `/tmp/aq-target` and `/tmp/aq-cargo`, with Python
+bytecode disabled. PostgreSQL reports 17.12. Collector tests passed (16),
+provider-quota tests passed (15; zero doctests), `cargo fmt --all --check`
+passed, test-target discovery passed, bundled Dashboard integrity passed
+(91 files), and migration catalog validation passed (352).
+
+`cargo test -p aq-server --locked --test it_dashboard -- dashboard_aggregation::quota::`
+passed all 3 tests after a 17m36s cold build (tests: 9.28s).
+`cargo test -p aq-selection --locked --test selection -- antigravity::`
+passed all 8 tests. Migration ordering also passed with
+`GIT_DIR=/aq/git-source GIT_WORK_TREE=/aq/work GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=/aq/git-source python3 scripts/renumber-migrations.py --base main --check`
+(no new migrations; newest main migration 0352).
+
+`cargo clippy -p aq-server --test it_dashboard --all-features --locked -- -D warnings`
+passed. No build or test remains running. Evidence-note whitespace validation
+(`git diff --no-index --check /tmp/aq-evidence-base.md docs/implementation/evidence/antigravity-dashboard-reporting/README.md`)
+passed. Supervisor request `3c0fcaab-847d-40fc-9fcd-54f9ad4fdd4b` asks for an
+explicit continuation/suspension directive if the selected operator cannot
+supply diagnostics here. It was accepted as queued; no reply has arrived.
+The original owner question remains answered. No new hosted check was started
+because the earlier admission's outcome remains unknown.
