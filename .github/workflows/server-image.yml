@@ -5,6 +5,8 @@ name: server-image
 # the supervisor's SHA-specific pairing receipt. The server's `:main` moves only
 # while the verified pair's commit is still main's head.
 # Tagged, signed releases for the updater stay in release.yml.
+# The AQ base template (spec 0017 section 6.4) is built beside them and its
+# `[environment_base]` block is uploaded for the host's config.
 
 on:
   workflow_dispatch:
@@ -24,6 +26,11 @@ concurrency:
 
 env:
   SERVER_REPO: ghcr.io/aq-platform/aq-server
+  # The AQ base template and the two images it is composed of. The parts keep
+  # the names a template builder's os_image and runtime_image must have.
+  BASE_REPO: ghcr.io/aq-platform/aq-base
+  SANDBOX_OS_REPO: ghcr.io/aq-platform/aq-base/aq-sandbox-os
+  SANDBOX_RUNTIME_REPO: ghcr.io/aq-platform/aq-base/aq-sandbox-runtime
   SUPERVISOR_REPO: ghcr.io/aq-platform/aq-supervisor-host
   # The compile-time epic flags aq runs with. Drop one here when its epic
   # is confirmed and the flag is removed (docs/operations/epic-feature-retirement.md).
@@ -54,6 +61,7 @@ jobs:
           python3 scripts/check-deployment-names.py
           python3 scripts/test-release-pair.py
           python3 scripts/test-release-images.py
+          python3 scripts/test-environment-base.py
           python3 -m pip install --disable-pip-version-check --target "$RUNNER_TEMP/pytest" pytest
           PYTHONPATH="$RUNNER_TEMP/pytest" python3 -m pytest -q scripts/test-deploy.py scripts/test-deployment-names.py
 
@@ -267,3 +275,122 @@ jobs:
           else
             echo "main is at $head, not $GITHUB_SHA: :main is left alone"
           fi
+
+  environment-base:
+    name: build AQ base template
+    # The vendored aq-worker revision's sandbox OS with its /opt/aq runtime
+    # bundle (docs/operations/environment-base.md). It does not gate the
+    # server pair: the host adopts a new base only by its config.
+    if: github.repository == 'aq-platform/aq-server' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && github.ref_protected
+    needs: deploy-script
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      # Full history: the worker pins `aq` (aqv2) to an aq-server commit that
+      # its build-aqv2.sh exports and builds.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch the pinned public inputs and render the sandbox contexts
+        run: |
+          python3 -I scripts/environment-base.py prepare --work "$RUNNER_TEMP/base" \
+            --server-checkout "$GITHUB_WORKSPACE" | tee "$RUNNER_TEMP/base-source.json"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build the sandbox OS and push by digest
+        id: os
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ runner.temp }}/base/contexts/os
+          platforms: linux/amd64
+          outputs: type=image,name=${{ env.SANDBOX_OS_REPO }},push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=aq-base-os
+          cache-to: type=gha,scope=aq-base-os,mode=max
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+
+      - name: Build the sandbox runtime bundle and push by digest
+        id: runtime
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ runner.temp }}/base/contexts/runtime
+          platforms: linux/amd64
+          outputs: type=image,name=${{ env.SANDBOX_RUNTIME_REPO }},push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=aq-base-runtime
+          cache-to: type=gha,scope=aq-base-runtime,mode=max
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+
+      - name: Compose the base from both digests
+        env:
+          OS_DIGEST: ${{ steps.os.outputs.digest }}
+          RUNTIME_DIGEST: ${{ steps.runtime.outputs.digest }}
+        run: |
+          python3 -I scripts/environment-base.py compose --os "$SANDBOX_OS_REPO@$OS_DIGEST" \
+            --runtime "$SANDBOX_RUNTIME_REPO@$RUNTIME_DIGEST" --output "$RUNNER_TEMP/base/contexts/base"
+
+      - name: Build the AQ base template and push by digest
+        id: base
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ runner.temp }}/base/contexts/base
+          platforms: linux/amd64
+          outputs: type=image,name=${{ env.BASE_REPO }},push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true
+          provenance: false
+          sbom: false
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Check the pushed base and render its [environment_base] block
+        shell: bash
+        env:
+          OS_DIGEST: ${{ steps.os.outputs.digest }}
+          RUNTIME_DIGEST: ${{ steps.runtime.outputs.digest }}
+          BASE_DIGEST: ${{ steps.base.outputs.digest }}
+        run: |
+          base="$BASE_REPO@$BASE_DIGEST"
+          out="$RUNNER_TEMP/environment-base"
+          mkdir "$out"
+          docker pull --quiet "$base"
+          docker run --rm --network none --entrypoint /bin/sh "$base" -ec \
+            '. /etc/os-release; test "$ID:$VERSION_CODENAME" = debian:bookworm; test "$(id -u agent)" = 10002; git --version; tmux -V; bwrap --version; /opt/aq/bin/aq-worker --version'
+          docker run --rm --network none --entrypoint /bin/cat "$base" /opt/aq/manifest.json > "$out/bundle-manifest.json"
+          python3 -I scripts/environment-base.py block --image "$base" --manifest "$out/bundle-manifest.json" \
+            --os "$SANDBOX_OS_REPO@$OS_DIGEST" --runtime "$SANDBOX_RUNTIME_REPO@$RUNTIME_DIGEST" \
+            --commit "$GITHUB_SHA" --json "$out/environment-base.json" > "$out/environment-base.toml"
+          cp "$RUNNER_TEMP/base-source.json" "$out/source.json"
+          harnesses=$(python3 -c 'import json,sys; print(", ".join(h["harness"] + " " + h["version"] for h in json.load(open(sys.argv[1]))["harnesses"]))' "$out/environment-base.json")
+          echo "AQ base template: $base"
+          echo "Harnesses: $harnesses"
+          printf '::notice title=AQ base template::%s (%s)\n' "$base" "$harnesses"
+          {
+            echo '### AQ base template'
+            echo
+            echo "Add this to the server's vault config.toml and restart (docs/operations/environment-base.md):"
+            echo
+            echo '```toml'
+            cat "$out/environment-base.toml"
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: environment-base-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/environment-base
+          if-no-files-found: error

@@ -50,6 +50,7 @@ async fn seed_operations(f: &common::profiled::Fixture) -> Vec<String> {
             current_versions: Default::default(),
             reason: None,
             activation: None,
+            delivery: None,
         };
         let source = Journal::for_sample(n);
         if matches!(source, Journal::Dashboard | Journal::Both) {

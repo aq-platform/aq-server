@@ -16802,7 +16802,7 @@
           }
         }
       },
-      "summary": "Make one task block another; with resume_held, a task held at a limit waits on it instead",
+      "summary": "Same-project dependency. Add a blocker while a stopped or finished attempt holds the task (including result_ready and replacement_facts_ready); the next admission waits. Use resume_held only to override an eligible limit hold. Non-confirmed reasons: task_held_by_attempt (running cross-project subject), version_mismatch, blocker_not_visible, graph_rejected, dependency_conflict, invalid_dependency, operation_pending, effect_unknown, or the specific limit/safety hold code.",
       "target": {
         "rule": "subject"
       }
@@ -16862,7 +16862,7 @@
           }
         }
       },
-      "summary": "Make a task wait for a blocker in another project, optionally resuming a held subject",
+      "summary": "Cross-project dependency. Add a blocker while a stopped or finished attempt holds the task (including result_ready and replacement_facts_ready); the next admission waits. Use resume_held only to override an eligible limit hold. Non-confirmed reasons: task_held_by_attempt (running cross-project subject), version_mismatch, blocker_not_visible, graph_rejected, dependency_conflict, invalid_dependency, operation_pending, effect_unknown, or the specific limit/safety hold code.",
       "target": {
         "rule": "subject"
       }

@@ -73,6 +73,15 @@ async fn refresh_reports_a_newer_inventory_on_the_current_boot_and_leaves_attemp
     let before = attempts_and_controls(&c).await;
     assert_eq!(before["attempts"].as_array().unwrap().len(), 1, "{before}");
     let first = revision(&c).await;
+    let digest = "b".repeat(64);
+    let harness = &c.c.env.input.node.harnesses[0];
+    let registration = json!({"backend":{"templates":[{"digest":digest,"harnesses":[
+        {"harness":harness.harness,"version":harness.cli_version},
+        {"harness":"not-installed","version":"1"}
+    ]}]}});
+    sqlx::query("INSERT INTO delegated_node_boots(node_id,boot_id,registration) VALUES($1,$2,$3) ON CONFLICT(node_id) DO UPDATE SET boot_id=excluded.boot_id,registration=excluded.registration")
+        .bind(node(&c)).bind(c.request.identity.boot_id).bind(registration)
+        .execute(&c.c.env.env.pool).await.unwrap();
     let operation = Uuid::new_v4();
     let params = json!({"operation_id": operation, "node_id": node(&c),
         "boot_id": c.request.identity.boot_id, "reason": "environment list is stale"});
@@ -100,6 +109,29 @@ async fn refresh_reports_a_newer_inventory_on_the_current_boot_and_leaves_attemp
     assert!(previous >= first && newer > previous, "{body}");
     assert!(revision(&c).await >= newer);
     assert_eq!(body["caller_kind"], "owner");
+    let inventory = &body["sandbox_template_inventory"];
+    assert_eq!(inventory["boot_id"], body["boot_id"]);
+    assert_eq!(inventory["inventory_revision"], newer);
+    assert!(inventory["reported_at_ms"].as_u64().is_some());
+    let templates = inventory["templates"].as_array().unwrap();
+    assert_eq!(templates.len(), 2);
+    assert_eq!(templates[0]["template_digest"], digest);
+    assert_eq!(templates[0]["harness"], harness.harness);
+    assert_eq!(templates[0]["cli_version"], harness.cli_version);
+    assert_eq!(templates[0]["adapter_id"], harness.adapter.id.as_str());
+    assert_eq!(
+        templates[0]["adapter_digest"],
+        harness.adapter.digest.as_str()
+    );
+    assert_eq!(templates[1]["adapter_id"], "unreported");
+    for template in templates {
+        assert_eq!(template["boot_id"], body["boot_id"]);
+        assert_eq!(template["reported_at_ms"], inventory["reported_at_ms"]);
+    }
+    // Later reports do not mutate the body retained by replay/show.
+    sqlx::query("UPDATE intelligence_node_snapshots SET snapshot=jsonb_set(snapshot,'{observed_at_ms}','0') WHERE node_id=$1")
+        .bind(node(&c)).execute(&c.c.env.env.pool).await.unwrap();
+
     // No attempt was stopped, drained or handed off, and the node is unchanged.
     assert_eq!(attempts_and_controls(&c).await, before);
     // The same operation replays the receipt; other content is a conflict.
@@ -255,4 +287,44 @@ async fn global_supervisor_may_refresh_and_a_project_supervisor_may_not() {
             "global_supervisor".into()
         )
     );
+}
+
+#[tokio::test]
+async fn refresh_with_no_templates_still_saves_a_boot_bound_inventory_body() {
+    let c = setup().await;
+    record(&c, &c.request).await;
+    heartbeat(&c).await;
+    sqlx::query("INSERT INTO delegated_node_boots(node_id,boot_id,registration) VALUES($1,$2,$3) ON CONFLICT(node_id) DO UPDATE SET boot_id=excluded.boot_id,registration=excluded.registration")
+        .bind(node(&c)).bind(c.request.identity.boot_id)
+        .bind(json!({"backend":{"templates":[]}}))
+        .execute(&c.c.env.env.pool).await.unwrap();
+    let operation = Uuid::new_v4();
+    let refresh = owner(
+        &c,
+        REFRESH,
+        json!({
+            "operation_id": operation, "node_id": node(&c), "reason": "check empty inventory"
+        }),
+    );
+    let worker = async {
+        let mut next = c.request.clone();
+        loop {
+            next = next_inventory(&next);
+            record(&c, &next).await;
+            tokio::task::yield_now().await;
+        }
+    };
+    let (status, body) = tokio::select! {
+        r = refresh => r,
+        () = worker => unreachable!(),
+    };
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let inventory = &body["sandbox_template_inventory"];
+    assert_eq!(inventory["boot_id"], c.request.identity.boot_id.to_string());
+    assert_eq!(inventory["inventory_revision"], body["inventory_revision"]);
+    assert!(inventory["reported_at_ms"].as_u64().is_some());
+    assert_eq!(inventory["templates_reported"], true);
+    assert_eq!(inventory["templates"], json!([]));
+    let (status, shown) = owner(&c, SHOW, json!({"operation_id":operation})).await;
+    assert_eq!((status, shown), (StatusCode::OK, body));
 }

@@ -229,6 +229,10 @@ mod commands {
     }
     /// A Host12 namespace for project `acme` (bound, with the AQ base `1`).
     async fn harness(installation_routing: bool) -> H {
+        harness_with(installation_routing, true).await
+    }
+    /// [`harness`], with the AQ base `1` recorded only when `with_base`.
+    async fn harness_with(installation_routing: bool, with_base: bool) -> H {
         let f = common::profiled::fixture().await;
         let pool = f.db.pool().await;
         let directory = tempfile::tempdir().unwrap();
@@ -299,7 +303,9 @@ mod commands {
             .await
             .unwrap();
         let runtime = service.adopt_runtime(Uuid::new_v4(), 0).await.unwrap();
-        assert!(environments::record_base(&pool, &base('1')).await.unwrap());
+        if with_base {
+            assert!(environments::record_base(&pool, &base('1')).await.unwrap());
+        }
         H {
             f,
             service,
@@ -599,6 +605,48 @@ mod commands {
         // The builds wait for their admit, whatever happens to the job's row.
         assert_eq!(h.builds_kept().await, 2);
         assert_eq!(h.pass().await, 0, "a completed operation is not run again");
+    }
+
+    /// Spec 0017 §6.4: a server started without `[environment_base]` has no
+    /// base, so a build fails at its `base` step without a job; started with
+    /// the deploy example block, the build queues on that base.
+    #[tokio::test]
+    async fn build_builds_on_the_base_the_boot_config_names() {
+        let mut h = harness_with(false, false).await;
+        assert!(
+            common::start_with_environment_base(&mut h.f.state, None)
+                .await
+                .is_none()
+        );
+        let task = h.task('c');
+        h.tree(&oid('c'), &[("web", 'e')]);
+        let handle = h
+            .accepted("environment.build", json!({"subject": H::subject(task)}))
+            .await;
+        assert_eq!(h.pass().await, 1);
+        assert_eq!(
+            h.completion(&handle).await.unwrap(),
+            json!({"outcome": "failed", "output": {"recipe": "web", "step": "base",
+                "log": "no AQ base template is admitted"}})
+        );
+        assert!(h.jobs().await.is_empty(), "no builder job without a base");
+
+        let example = Some(common::ENVIRONMENT_BASE_EXAMPLE);
+        let base = common::start_with_environment_base(&mut h.f.state, example)
+            .await
+            .expect("the example block loads as [environment_base]");
+        let again = h.task('d');
+        h.tree(&oid('d'), &[("web", 'e')]);
+        h.accepted("environment.build", json!({"subject": H::subject(again)}))
+            .await;
+        let jobs = h.jobs().await;
+        assert_eq!(jobs.len(), 1);
+        let (_, recipes, commit, base_template, state) = &jobs[0];
+        assert_eq!(recipes, &json!(["web"]));
+        assert_eq!(
+            (commit.as_str(), base_template, state.as_str()),
+            (oid('d').as_str(), &base.image, "queued")
+        );
     }
 
     #[tokio::test]
