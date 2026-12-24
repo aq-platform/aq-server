@@ -12,7 +12,12 @@ use crate::rollout::{self, RolloutFailure};
 use crate::spool::Spool;
 use async_trait::async_trait;
 use serde::Deserialize;
-use std::{path::PathBuf, process::ExitStatus, sync::Mutex, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    process::ExitStatus,
+    sync::Mutex,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::Command,
@@ -43,6 +48,12 @@ fn ended(status: ExitStatus) -> String {
         return format!("stopped by signal {signal}");
     }
     status.to_string()
+}
+
+/// A log path from the host file, `{operation_id}` replaced by the request's UUID.
+fn operation_path(path: &Path, request: &Request) -> PathBuf {
+    let id = request.operation_id.to_string();
+    PathBuf::from(path.to_string_lossy().replace("{operation_id}", &id))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -76,11 +87,18 @@ pub struct HostConfig {
     /// such as the roll-supervisors log. When a step fails and this file was
     /// written while it ran, the receipt keeps its failing `prove_delivery`
     /// probe and its redacted last lines (see [`crate::rollout`]).
+    /// `{operation_id}` is replaced as in `build_log`.
     pub supervisor_rollout_log: Option<PathBuf>,
     /// Prints, for the receipt, what the host knows about the failed
     /// `AQ_HOST_STEP` (a probe result, the tail of a log the step keeps, the
     /// server's log after a failed health check). Optional.
     pub logs: Option<Vec<String>>,
+    /// The release copies of the host's scripts and of this program, with the
+    /// `current` link the commands above go through (see [`crate::scripts`]).
+    pub scripts_dir: Option<PathBuf>,
+    /// After a healthy deploy, puts the live release's copy at
+    /// `scripts_dir/<AQ_HOST_COMMIT>`. It changes no link.
+    pub refresh: Option<Vec<String>>,
     /// Opt in to creating private repositories through the host GitHub CLI,
     /// exclusively under this organization. Separate from the host shell.
     pub private_repository_owner: Option<String>,
@@ -104,6 +122,7 @@ impl HostConfig {
             ("restart", &config.restart),
             ("rollback", &config.rollback),
             ("logs", &config.logs),
+            ("refresh", &config.refresh),
         ] {
             if command
                 .as_ref()
@@ -117,6 +136,16 @@ impl HostConfig {
         }
         if config.build_log.as_ref().is_some_and(|p| !p.is_absolute()) {
             return Err("build_log must be an absolute path".into());
+        }
+        if config.scripts_dir.is_some() != config.refresh.is_some() {
+            return Err("scripts_dir and refresh need each other".into());
+        }
+        if config
+            .scripts_dir
+            .as_ref()
+            .is_some_and(|p| !p.is_absolute())
+        {
+            return Err("scripts_dir must be an absolute path".into());
         }
         Ok(config)
     }
@@ -232,13 +261,7 @@ impl CommandHost {
         let build_log = (name == "build")
             .then_some(self.config.build_log.as_ref())
             .flatten()
-            .and_then(|path| {
-                let path = PathBuf::from(
-                    path.to_string_lossy()
-                        .replace("{operation_id}", &request.operation_id.to_string()),
-                );
-                rollout::read_fresh_log(&path, started)
-            })
+            .and_then(|path| rollout::read_fresh_log(&operation_path(path, request), started))
             .map(|text| output::diagnostic_tail(&text, &self.secrets));
         let mut logs = self.logs(request, name).await;
         if let Some(tail) = build_log.filter(|text| !text.is_empty()) {
@@ -250,7 +273,7 @@ impl CommandHost {
             .config
             .supervisor_rollout_log
             .as_deref()
-            .and_then(|path| rollout::read_fresh_log(path, started));
+            .and_then(|path| rollout::read_fresh_log(&operation_path(path, request), started));
         let failure =
             rollout::from_failure(log.as_deref(), &err.text(), &out.text(), &self.secrets);
         if let Some(failure) = failure {
@@ -263,6 +286,16 @@ impl CommandHost {
         }
         tracing::warn!(operation = %request.operation_id, step = name, %detail, "host command failed");
         Err(detail)
+    }
+
+    /// Runs `refresh` for the commit that just went live.
+    pub(crate) async fn refresh(&self, request: &Request) -> Result<(), String> {
+        if self.config.refresh.is_none() {
+            return Ok(());
+        }
+        let commit = request.commit.as_deref();
+        self.run("refresh", &self.config.refresh, request, commit)
+            .await
     }
 
     /// One readiness probe: `database` is `ok`, and the build is `expect` when
@@ -384,10 +417,9 @@ impl Steps for CommandHost {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::protocol::{Kind, REQUEST_SCHEMA};
-    use std::path::Path;
     use uuid::Uuid;
 
     fn request() -> Request {
@@ -416,7 +448,10 @@ mod tests {
     }
 
     /// A local readiness endpoint whose response follows the simulated switch.
-    async fn ready_host(dir: &Path, extra: &str) -> (CommandHost, tokio::task::JoinHandle<()>) {
+    pub(crate) async fn ready_host(
+        dir: &Path,
+        extra: &str,
+    ) -> (CommandHost, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -523,6 +558,31 @@ mod tests {
         assert!(receipt.well_formed());
         server.abort();
         rollout_server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_failed_rollout_keeps_the_tail_of_its_own_operations_log() {
+        use crate::executor::execute;
+        use crate::settle::from_receipt;
+        let dir = tempfile::tempdir().unwrap();
+        let req = request();
+        let operations = dir.path().join("operations");
+        std::fs::create_dir_all(operations.join(req.operation_id.to_string())).unwrap();
+        let h = host_at(
+            dir.path(),
+            &format!(
+                "build=['true']\nactivate=['sh','-c','echo upgrade: not running before its upgrade > {}/$AQ_HOST_OPERATION_ID/activation.log; exit 1']\nrollback=['true']\nsupervisor_rollout_log={:?}",
+                operations.display(),
+                operations.join("{operation_id}/activation.log"),
+            ),
+        );
+        let mut req = req;
+        req.health_timeout_secs = 0;
+        let receipt = execute(&h, &req, &|| 0).await;
+        assert!(receipt.well_formed());
+        let settled = from_receipt(req.kind, req.commit.as_deref(), &receipt);
+        let rollout = settled.rollout.expect("server_operations.rollout");
+        assert_eq!(rollout.log_tail, "upgrade: not running before its upgrade");
     }
 
     #[test]

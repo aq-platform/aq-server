@@ -97,18 +97,13 @@ Use an HTTPS Graph origin or a loopback HTTP listener. The owner is the actor pr
 
 When the retired flag is in AQ Server's production feature string
 (`CARGO_FEATURES` in `.github/workflows/server-image.yml`), the cleanup changes
-how production is built, and the host release adapter pins that string.
+how production is built. The host reads the string from the image label.
 
 1. In the cleanup PR, remove the flag from `CARGO_FEATURES` and from
    `PRODUCTION_FEATURES` in `scripts/release-pair.py`. The CI lint check
    (`python3 -I scripts/release-pair.py check-workflow`) fails if only one of
    them changes.
-2. After it merges, **before the first deploy of the retiring commit**,
-   the owner updates the host adapter's feature string. Follow
-   [Owner steps when `CARGO_FEATURES` changes](host-control.md#owner-steps-when-cargo_features-changes).
-   `server.release_checks` for that commit shows `production_features_changed`
-   until then. A deploy without the update fails `build_failed` in `prepare`.
-3. Update operations documents that quote the old string in the same PR
+2. Update operations documents that quote the old string in the same PR
    (`docs/operations/host-control.md`, `docs/operations/supervisor-release-cache.md`).
 
 ## Record evidence and close
@@ -127,7 +122,7 @@ The JSON output for a mutation is the applied Graph changeset receipt, including
 
 ## Compatibility-only feature names
 
-Removing a retired flag from `server-image.yml`'s `CARGO_FEATURES` also changes both images' `io.agent-q.supervisor-features` label, which the host-owned release adapter compares with a fixed string. Coordinate that change with the host adapter. `supervisor_full_access` (epic `24541482`, retired by PR #1018) remains in `CARGO_FEATURES`, as `[]` in aq-server and as a forward in aq-supervisor-host, only so the label keeps the string the installed adapter expects. No code is gated on it. `scripts/check-compat-features.py` keeps it that way. Its retirement receipts, which verified the flag-free build and behaviour, still stand, and an `ordinary` receipt for such a flag means that no source refers to it, though the manifests and workflows still name it for the label. [Compatibility feature label](automated-deploy.md#compatibility-feature-label) gives the reason and the host adapter edit that lets the name be dropped.
+Removing a retired flag from `server-image.yml`'s `CARGO_FEATURES` also changes both images' `io.agent-q.supervisor-features` label, which a host that still runs its own release adapter compares with a fixed string. The [release scripts](host-control.md#release-scripts) read it from the image instead. `supervisor_full_access` (epic `24541482`, retired by PR #1018) remains in `CARGO_FEATURES`, as `[]` in aq-server and as a forward in aq-supervisor-host, only so the label keeps the string the installed adapter expects. No code is gated on it. `scripts/check-compat-features.py` keeps it that way. Its retirement receipts, which verified the flag-free build and behaviour, still stand, and an `ordinary` receipt for such a flag means that no source refers to it, though the manifests and workflows still name it for the label. [Compatibility feature label](automated-deploy.md#compatibility-feature-label) gives the reason and what lets the name be dropped.
 
 ## Qualification boundary and follow-up
 
