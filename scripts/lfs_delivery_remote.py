@@ -46,6 +46,7 @@ class Remote:
         self.faults = {"missing": set(), "corrupt": set(), "interrupt_uploads": 0, "lose_push_replies": 0}
         self.counts = Counter()
         self.events = []
+        self.transitions = []
         self.server = None
         self.thread = None
         self.port = 0
@@ -63,6 +64,19 @@ class Remote:
         result = subprocess.run([self.git, "--git-dir", str(self.root / f"{name}.git"), "rev-parse", "--verify",
                                  "--quiet", ref + "^{commit}"], capture_output=True, text=True, env=clean_env())
         return result.stdout.strip() or None
+
+    def refs(self, name):
+        """Every ref of one repository, read directly from the bare store."""
+        result = subprocess.run([self.git, "--git-dir", str(self.root / f"{name}.git"), "for-each-ref",
+                                 "--format=%(refname) %(objectname)"], capture_output=True, text=True,
+                                env=clean_env(), check=True)
+        return dict(line.split(" ", 1) for line in result.stdout.splitlines() if line)
+
+    def ref_transitions(self, name, ref=None):
+        """Accepted ref updates, observed around each receive-pack (not reported by the client)."""
+        with self.lock:
+            return [dict(item) for item in self.transitions
+                    if item["repository"] == name and (ref is None or item["ref"] == ref)]
 
     def grant(self, name, *, read=(), write=()):
         """A generated credential for `name`, valid for the listed repositories only."""
@@ -102,11 +116,17 @@ class Remote:
     def snapshot(self):
         with self.lock:
             return {"counts": {"/".join(key): value for key, value in sorted(self.counts.items())},
-                    "events": list(self.events)}
+                    "events": list(self.events), "ref_transitions": [dict(item) for item in self.transitions]}
 
-    def transfers(self, kind, oid):
+    def transfers(self, kind, repository, oid):
+        """Completed `downloads` and `uploads` (or `interrupted_uploads`) of one object in one repository."""
         with self.lock:
-            return self.counts[(kind, oid)]
+            return self.counts[(kind, f"{repository}:{oid}")]
+
+    def requests(self, kind, repository):
+        """Batch authorization requests (`batch_download`, `batch_upload`) answered for one repository."""
+        with self.lock:
+            return self.counts[(kind, repository)]
 
     # Lifecycle ----------------------------------------------------------
 
@@ -274,7 +294,7 @@ class Handler(BaseHTTPRequestHandler):
         name = self.require(repo, operation == "upload")
         if name is None:
             return
-        self.count("batch", operation, repository=repo, grant=name, operation=operation,
+        self.count("batch_" + operation, repo, repository=repo, grant=name, operation=operation,
                    objects=len(request.get("objects", [])))
         href = f"http://127.0.0.1:{self.remote.port}/{repo}.git/info/lfs/objects/"
         objects = []
@@ -307,7 +327,7 @@ class Handler(BaseHTTPRequestHandler):
             data = path.read_bytes()
             if oid in self.remote.faults["corrupt"]:
                 data = bytes([data[0] ^ 0xFF]) + data[1:]
-            self.count("downloads", oid, repository=repo, grant=name, oid=oid, size=len(data))
+            self.count("downloads", f"{repo}:{oid}", repository=repo, grant=name, oid=oid, size=len(data))
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Length", str(len(data)))
@@ -321,7 +341,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.remote.faults["interrupt_uploads"] -= 1
         if interrupt:
             self.rfile.read(size // 2)
-            self.count("interrupted_uploads", oid, repository=repo, grant=name, oid=oid)
+            self.count("interrupted_uploads", f"{repo}:{oid}", repository=repo, grant=name, oid=oid)
             return self.abort()
         data = self.rfile.read(size)
         if hashlib.sha256(data).hexdigest() != oid or len(data) != size:
@@ -330,7 +350,7 @@ class Handler(BaseHTTPRequestHandler):
         partial = path.with_name(path.name + f".{threading.get_ident()}.partial")
         partial.write_bytes(data)
         partial.replace(path)
-        self.count("uploads", oid, repository=repo, grant=name, oid=oid, size=size)
+        self.count("uploads", f"{repo}:{oid}", repository=repo, grant=name, oid=oid, size=size)
         self.send_response(200)
         self.send_header("Content-Length", "0")
         self.end_headers()
@@ -347,6 +367,7 @@ class Handler(BaseHTTPRequestHandler):
         if name is None:
             return
         data = self.body() if method == "POST" else b""
+        before = self.remote.refs(repo) if write and method == "POST" else None
         env = clean_env({
             "GIT_PROJECT_ROOT": str(self.remote.root), "GIT_HTTP_EXPORT_ALL": "1", "REMOTE_USER": name,
             "REMOTE_ADDR": "127.0.0.1", "REQUEST_METHOD": method, "PATH_INFO": f"/{repo}.git{rest}",
@@ -356,18 +377,21 @@ class Handler(BaseHTTPRequestHandler):
         backend = Path(subprocess.check_output([self.remote.git, "--exec-path"], text=True).strip()) / "git-http-backend"
         result = subprocess.run([str(backend)], input=data, capture_output=True, env=env, timeout=120)
         if method == "POST":
-            before = self.remote.head(repo, "refs/heads/main")
-            self.count("upload_packs" if not write else "receive_packs", repo, repository=repo, grant=name,
-                       service=service) if write else self.count("upload_packs", repo)
-            if write:
-                with self.remote.lock:
-                    lose = self.remote.faults["lose_push_replies"] > 0
-                    if lose:
-                        self.remote.faults["lose_push_replies"] -= 1
-                        self.remote.events.append({"event": "push_reply_lost", "repository": repo, "grant": name,
-                                                   "main_before": before})
+            self.count("receive_packs" if write else "upload_packs", repo)
+        if before is not None:
+            after = self.remote.refs(repo)
+            changed = {ref: [before.get(ref), after.get(ref)] for ref in sorted(set(before) | set(after))
+                       if before.get(ref) != after.get(ref)}
+            with self.remote.lock:
+                for ref, (old, new) in changed.items():
+                    self.remote.transitions.append({"repository": repo, "ref": ref, "old": old, "new": new})
+                lose = bool(changed) and self.remote.faults["lose_push_replies"] > 0
                 if lose:
-                    return self.abort()
+                    self.remote.faults["lose_push_replies"] -= 1
+                    self.remote.events.append({"event": "push_reply_lost", "repository": repo, "grant": name,
+                                               "refs": sorted(changed)})
+            if lose:
+                return self.abort()
         header, _, payload = result.stdout.partition(b"\r\n\r\n")
         if not _:
             return self.reply(500, {"message": "git http-backend failed"})
