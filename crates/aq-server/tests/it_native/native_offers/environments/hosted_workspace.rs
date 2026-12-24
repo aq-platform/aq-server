@@ -1715,6 +1715,12 @@ async fn a_pull_request_head_aq_cannot_pin_is_a_typed_hold_not_a_silent_start() 
         let held = held.expect("pull_request_head_unavailable hold");
         assert_eq!(held["pull_request"], 588, "{held}");
         assert_eq!(held["reason"], reason, "{held}");
+        if reason == "pull_request_not_recorded" {
+            assert!(
+                held.to_string().contains("project.binding.refs.add"),
+                "{held}"
+            );
+        }
         let shape = &schema["components"]["schemas"]["HumanWork"]["properties"]["readiness"]["properties"]
             ["reasons"]["items"];
         assert!(aq_agent_api::check(&schema, shape, &held), "{held}");
@@ -1731,3 +1737,6 @@ async fn a_pull_request_head_aq_cannot_pin_is_a_typed_hold_not_a_silent_start() 
         );
     }
 }
+
+#[path = "hosted_workspace/refs_approval.rs"]
+mod refs_approval;

@@ -299,6 +299,23 @@ pub fn names_only(project: uuid::Uuid, method: &Method, path: &str, body: Option
     if method == Method::POST && matches!(segments[..], ["", "api", "projects", _, "delete"]) {
         return false;
     }
+    // Home source approvals are reserved to the owner and global supervisor.
+    if method == Method::POST
+        && matches!(
+            segments[..],
+            [
+                "",
+                "api",
+                "projects",
+                _,
+                "binding",
+                "refs",
+                "add" | "remove"
+            ]
+        )
+    {
+        return false;
+    }
     // An unparsable id still counts as named, so it can only refuse.
     let mut named: Vec<Option<uuid::Uuid>> = segments
         .windows(2)
@@ -687,6 +704,16 @@ mod tests {
             &format!("/api/projects/{P}/disable"),
             None
         ));
+    }
+
+    #[test]
+    fn project_supervisors_cannot_change_home_ref_approvals() {
+        for target in [P, Q] {
+            for action in ["add", "remove"] {
+                let path = format!("/api/projects/{target}/binding/refs/{action}");
+                assert!(!names_only(P, &Method::POST, &path, None), "{path}");
+            }
+        }
     }
 
     /// `server.restart` and `server.deploy` name no project: only the owner and
