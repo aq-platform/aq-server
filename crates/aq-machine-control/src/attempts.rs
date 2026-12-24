@@ -9,26 +9,41 @@ pub struct AttemptCounts {
     pub started: u32,
     pub history: u32,
     /// Offers that expired without ever being granted, since the owner's latest override.
+    /// Admission races ([`ADMISSION_RACE_DETAIL`]) are not among them.
     pub never_granted: u32,
+    /// Offers a worker declined because the server's admission fence refused them (an
+    /// admission race, not a failure of the node or task), counted from the same instant.
+    pub admission_races: u32,
     /// Settings › Selection defaults `max_never_granted_offers`.
     pub max_never_granted: u32,
 }
+/// The prefix of a `worker_declined` closure's detail that marks an admission race
+/// (aq-server `no_grant::decline`).
+pub const ADMISSION_RACE_DETAIL: &str = "admission_race: ";
+/// Admission races only end a task's offers at this multiple of `max_never_granted_offers`:
+/// a backstop against a task whose admission can never succeed, well above what a loaded
+/// runner's expired selections produce.
+pub const ADMISSION_RACE_FACTOR: u32 = 8;
 impl AttemptCounts {
     pub fn never_granted_bound_exhausted(&self) -> bool {
         self.never_granted >= self.max_never_granted
+            || self.admission_races >= self.max_never_granted.saturating_mul(ADMISSION_RACE_FACTOR)
     }
     pub fn budget_revision(self) -> u64 {
         u64::from(self.history) + 1
     }
 }
 /// `$since` is the instant never-granted offers count from; `$fresh` further narrows the
-/// started attempts.
+/// started attempts; `$race` is true for a closure that was an admission race.
 macro_rules! counts {
     ($since:literal) => {
         counts!($since, "")
     };
     ($since:literal, $fresh:expr) => {
-        concat!("SELECT count(*)::BIGINT AS history,count(*) FILTER(WHERE NOT (NOT a.holds_task AND profiled_never_granted_valid(a.attempt_id))", $fresh, ")::BIGINT AS started,count(c.attempt_id) FILTER(WHERE c.closed_at_ms>", $since, ")::BIGINT AS never_granted FROM execution_attempts a LEFT JOIN profiled_never_granted_closures c ON c.attempt_id=a.attempt_id WHERE a.task_id=$1")
+        counts!($since, $fresh, "FALSE")
+    };
+    ($since:literal, $fresh:expr, $race:expr) => {
+        concat!("SELECT count(*)::BIGINT AS history,count(*) FILTER(WHERE NOT (NOT a.holds_task AND profiled_never_granted_valid(a.attempt_id))", $fresh, ")::BIGINT AS started,count(c.attempt_id) FILTER(WHERE c.closed_at_ms>", $since, " AND NOT ", $race, ")::BIGINT AS never_granted,count(c.attempt_id) FILTER(WHERE c.closed_at_ms>", $since, " AND ", $race, ")::BIGINT AS admission_races FROM execution_attempts a LEFT JOIN profiled_never_granted_closures c ON c.attempt_id=a.attempt_id WHERE a.task_id=$1")
     };
 }
 const COUNTS: &str = counts!("0");
@@ -43,16 +58,34 @@ const COUNTS_157: &str = counts!(
     "GREATEST(COALESCE((SELECT max(o.recorded_at_ms) FROM task_limit_overrides o WHERE o.task_id=$1),0),COALESCE((SELECT max(f.recorded_at_ms) FROM task_fresh_starts f WHERE f.task_id=$1),0))",
     crate::current_lineage_sql!()
 );
+/// From migration 322: a worker's decline keeps its detail, and one the server classified
+/// as an admission race (detail prefix [`ADMISSION_RACE_DETAIL`]) does not count toward
+/// `max_never_granted_offers` (two-worker recovery flake, task cf4810ab).
+const COUNTS_322: &str = counts!(
+    "GREATEST(COALESCE((SELECT max(o.recorded_at_ms) FROM task_limit_overrides o WHERE o.task_id=$1),0),COALESCE((SELECT max(f.recorded_at_ms) FROM task_fresh_starts f WHERE f.task_id=$1),0))",
+    crate::current_lineage_sql!(),
+    "COALESCE(c.reason='worker_declined' AND starts_with(c.detail,'admission_race: '),FALSE)"
+);
+/// The first state format whose never-granted closures carry a decline detail.
+pub const DECLINE_DETAIL_FORMAT: u32 = 322;
 /// The counts of `task`, with the bound from Settings `max_never_granted_offers`.
 pub async fn counts(
     conn: &mut PgConnection,
     task: Uuid,
     max_never_granted: u32,
 ) -> Result<AttemptCounts, Error> {
-    let sql = match crate::holds::has_overrides(conn).await? {
-        true if crate::fresh::has_fresh_starts(conn).await? => COUNTS_157,
-        true => COUNTS_151,
-        false => COUNTS,
+    let format: String =
+        sqlx::query_scalar("SELECT value FROM meta WHERE key='state_format_version'")
+            .fetch_one(&mut *conn)
+            .await?;
+    let format = format
+        .parse::<u32>()
+        .map_err(|_| Error::Invalid("format"))?;
+    let sql = match format {
+        f if f >= DECLINE_DETAIL_FORMAT => COUNTS_322,
+        f if f >= crate::fresh::FORMAT => COUNTS_157,
+        f if f >= crate::holds::OVERRIDES_FORMAT => COUNTS_151,
+        _ => COUNTS,
     };
     let row = sqlx::query(sql).bind(task).fetch_one(conn).await?;
     let value = |name: &str| {
@@ -62,6 +95,7 @@ pub async fn counts(
         started: value("started")?,
         history: value("history")?,
         never_granted: value("never_granted")?,
+        admission_races: value("admission_races")?,
         max_never_granted,
     })
 }
@@ -91,4 +125,35 @@ pub async fn ungranted_candidates(
     .await?;
     tx.commit().await?;
     Ok(candidates)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn counts(never_granted: u32, admission_races: u32) -> AttemptCounts {
+        AttemptCounts {
+            started: 0,
+            history: never_granted + admission_races,
+            never_granted,
+            admission_races,
+            max_never_granted: 8,
+        }
+    }
+
+    #[test]
+    fn admission_races_do_not_exhaust_the_never_granted_bound_below_the_backstop() {
+        assert!(!counts(0, 8).never_granted_bound_exhausted());
+        assert!(!counts(7, 63).never_granted_bound_exhausted());
+        assert!(counts(8, 0).never_granted_bound_exhausted());
+        assert!(counts(0, 64).never_granted_bound_exhausted());
+    }
+
+    #[test]
+    fn only_the_detail_format_query_classifies_races() {
+        assert!(COUNTS_322.contains(&format!("'{ADMISSION_RACE_DETAIL}'")));
+        for sql in [COUNTS, COUNTS_151, COUNTS_157] {
+            assert!(!sql.contains("c.detail"), "{sql}");
+        }
+    }
 }

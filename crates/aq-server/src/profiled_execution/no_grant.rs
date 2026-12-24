@@ -249,8 +249,13 @@ pub async fn decline(
         || (request.reason.is_none()
             && server_refused_preparation(stage, error)
             && admission_refuses(state, node.id(), request.attempt_id).await);
+    // Every decline classified as an admission race carries the typed prefix, also a
+    // legacy or fence-checked untyped one: the never-granted retry bound
+    // (`aq_machine_control::attempts::counts`) reads it from the closure's detail, so
+    // a race does not exhaust the task's bound while a real launch failure still does.
     let mut detail = match &request.reason {
         Some(reason) => format!("{reason}: {stage}: {error}"),
+        None if admission_race => format!("{ADMISSION_RACE_REASON}: {stage}: {error}"),
         None => format!("{stage}: {error}"),
     };
     // The optional reason must still fit the existing closure-detail byte bound.
@@ -516,6 +521,14 @@ pub async fn next_generation(pool: &sqlx::PgPool, task: Uuid) -> Result<u64, App
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_race_prefix_is_the_one_the_never_granted_bound_reads() {
+        assert_eq!(
+            format!("{ADMISSION_RACE_REASON}: "),
+            aq_machine_control::attempts::ADMISSION_RACE_DETAIL
+        );
+    }
 
     #[test]
     fn only_a_preparation_decline_carrying_the_servers_409_is_checked_against_admission() {
