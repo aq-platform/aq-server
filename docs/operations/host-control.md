@@ -437,6 +437,13 @@ The answer has:
 | `ignored_runs[]` | runs on the commit that do not count, with a `reason`: `not_a_push` (pull request, merge queue, dispatch), `other_branch`, `other_commit`, `other_repository`, `not_required` |
 | `rollout` | `deployed_commit`, `deploy_enabled`, `open_operation` and `last_operation`, as `server.status` shows them |
 | `ready_to_deploy`, `not_ready[]` | `true` only when `state` is `qualified` and nothing blocks. Otherwise `not_ready` names the blockers: `checks_<state>`, `operation_in_progress`, `already_deployed`, `last_deploy_of_commit_failed`, `deploy_disabled` |
+| `production_features` | `workflow` (`.github/workflows/server-image.yml`), `commit` and `features`: the candidate's `CARGO_FEATURES`; `deployed_commit` and `deployed_features`: the same for `rollout.deployed_commit`; `changed`: `true` or `false`, or `null` when either string could not be read (then `error` may hold the typed GitHub error). Read with `GET /contents` at each commit |
+| `warnings[]` | advisory, never part of `ready_to_deploy`: `production_features_changed` (the candidate's feature string differs from the deployed one, so the host adapter must be updated first, see [Production feature string](#production-feature-string)), `production_features_unknown` (the comparison could not be made; check by hand) |
+
+When `warnings` has `production_features_changed`, the global supervisor tells
+the owner before requesting `server.deploy`: without the adapter update the
+deploy fails `build_failed` in `prepare` and production stays on the previous
+release.
 
 Refusals: `invalid_commit` (400), `not_configured` (503, no
 `[host_control.release_checks]` or no `[delivery.github]`),
@@ -487,6 +494,73 @@ host that runs them apart). Migrations are additive, so the previous build
 still reads a database a newer build migrated; if a particular deploy cannot
 promise that, take a backup in `build` and restore it in `rollback`.
 
+## Production feature string
+
+Production builds use one compile-time feature string, the `CARGO_FEATURES`
+env entry in `.github/workflows/server-image.yml`. It is currently:
+
+```
+project_environments,provider_records,scoped_playbooks
+```
+
+The release receipt and both image labels (`io.agent-q.supervisor-features`)
+carry it, and `release-pair.py pull` refuses a receipt with another string.
+The host `release.py` adapter is not in this repository. It **pins** the
+string it expects and passes it to `release-pair.py pull` and to
+`supervisor-release-cache.py --features`. In `prepare_fleet` it also refuses a
+supervisor image whose feature label differs ("Unexpected supervisor feature
+set"). So a commit that changes `CARGO_FEATURES` cannot deploy until the
+owner updates the adapter. This happened with main `c7dd3944` (operation
+`c79cf38b`, `build_failed`). That commit retired `supervisor_full_access`,
+and production stayed on `a09fb704`.
+
+The repository keeps the same string as `PRODUCTION_FEATURES` in
+`scripts/release-pair.py`. The CI lint job runs
+`python3 -I scripts/release-pair.py check-workflow`, which fails while the
+workflow and the constant differ. A pull request that changes the production
+feature string therefore changes both, and the change is visible in review.
+`server.release_checks` reports `production_features_changed` for such a
+candidate (see above).
+
+### Owner steps when `CARGO_FEATURES` changes
+
+Do this after the change merges and before the first `server.deploy` of a
+commit that contains it. `$REV` is that qualified main commit.
+
+1. Read the new string from the commit itself:
+
+   ```sh
+   git -C "$AQ_SERVER" fetch origin
+   git -C "$AQ_SERVER" show "$REV:scripts/release-pair.py" > /tmp/release-pair.py
+   NEW=$(python3 -I /tmp/release-pair.py features)
+   echo "$NEW"
+   ```
+
+   It must equal `production_features.features` from
+   `server.release_checks` for `$REV`.
+2. Back up the adapter, then find every place it pins the old string. That
+   includes the expected feature set in `prepare_fleet`, the `features`
+   passed to `release-pair.py pull` and the `--features` passed to
+   `supervisor-release-cache.py`:
+
+   ```sh
+   HC=~/.local/share/aq/deploy/host-control   # use the installation's own host-control path
+   cp -p "$HC/release.py" "$HC/release.py.bak-$(date -u +%Y%m%dT%H%M%SZ)"
+   grep -n "$OLD" "$HC/release.py"            # OLD: the deployed string, production_features.deployed_features
+   ```
+
+3. Replace each occurrence with `$NEW` (keep the order of the flags exactly
+   as in the workflow). Then
+   `python3 -m py_compile "$HC/release.py"`.
+4. Leave the host service running. The adapter is read again for each
+   operation. Request `server.deploy` for `$REV`. A rollback to a release
+   built with the old string uses that release's prepared pair, so it does
+   not depend on the pin.
+
+Rollback of the adapter edit: copy the `release.py.bak-*` back. Until a
+release with the new string is deployed, the old pin stays correct for
+redeploying the previous release.
+
 ## AQ immutable image preparation
 
 The protected `server-image.yml` push run builds the server image and the
@@ -513,7 +587,8 @@ install -m 0644 scripts/release-pair.py "$HC/release-pair.py"
 In the adapter's `prepare` step, retain the main-ancestry check, release
 lock and state-format checks. Replace server tag resolution and the
 `Dockerfile.supervisor-host` build with this call, using the requested full
-`AQ_HOST_COMMIT` and the adapter's expected production feature string.
+`AQ_HOST_COMMIT` and the adapter's expected production feature string
+([Production feature string](#production-feature-string)).
 
 ```python
 helper = Path(__file__).with_name('release-pair.py')

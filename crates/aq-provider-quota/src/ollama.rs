@@ -46,6 +46,7 @@ mod tests {
             credential_profiles: 1,
             login_state: None,
             profiles: Vec::new(),
+            sign_in: None,
         }
     }
 
