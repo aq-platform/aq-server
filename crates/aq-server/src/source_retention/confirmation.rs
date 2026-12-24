@@ -72,8 +72,72 @@ pub(crate) async fn latest_for_attempt_locked(
     Ok(None)
 }
 
+/// Only a fully acknowledged live checkpoint can supersede the launch export
+/// on loss. Finalization and loss take the same attempt lock, so the accepted
+/// set is stable once the lost release exists.
+pub(crate) async fn lost_checkpoint(
+    conn: &mut sqlx::PgConnection,
+    predecessor: Uuid,
+) -> Result<Option<LostCheckpoint>> {
+    let row = sqlx::query(
+        "SELECT a.task_id,t.import_operation_id,t.node_id,l.launch_binding,l.execution_spec->'source' AS source,
+                EXISTS(SELECT FROM source_retention_releases r WHERE r.transfer_id=t.transfer_id) AS releasing
+         FROM lost_attempt_releases lost
+         JOIN execution_attempts a USING(attempt_id)
+         JOIN profiled_launches l USING(attempt_id)
+         JOIN source_transfers t USING(attempt_id)
+         WHERE a.attempt_id=$1 AND NOT a.holds_task
+           AND t.node_id=a.node_id AND t.checkpoint_sequence IS NOT NULL AND t.state='retained'
+         ORDER BY t.checkpoint_sequence DESC LIMIT 1",
+    )
+    .bind(predecessor)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(internal)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    if row.get::<bool, _>("releasing") {
+        return Err(conflict("the latest managed checkpoint is being released"));
+    }
+    let launch = serde_json::from_value(row.get("launch_binding")).map_err(internal)?;
+    let source = serde_json::from_value(row.get("source")).map_err(internal)?;
+    let confirmed = load_for_binding_locked(
+        conn,
+        row.get("import_operation_id"),
+        &launch,
+        row.get("node_id"),
+        &source,
+    )
+    .await?;
+    Ok(Some(LostCheckpoint {
+        task_id: row.get("task_id"),
+        project_id: source.project_id,
+        receipt: confirmed.receipt,
+    }))
+}
+
+pub(crate) struct LostCheckpoint {
+    pub(crate) task_id: Uuid,
+    project_id: Uuid,
+    pub(crate) receipt: CentralRetentionReceipt,
+}
+
+impl LostCheckpoint {
+    pub(crate) fn matches_export(
+        &self,
+        request: &aq_profiled_state::source_export::Request,
+    ) -> bool {
+        request.project_id == self.project_id
+            && request.base == self.receipt.source
+            && request.source_retention_handle == self.receipt.retention_handle
+            && request.repository_id == self.receipt.repository_id
+            && request.binding_generation == self.receipt.binding_generation
+    }
+}
+
 async fn load_for_binding_locked(
-    tx: &mut Transaction<'_, Postgres>,
+    conn: &mut sqlx::PgConnection,
     operation: Uuid,
     binding: &aq_admission::LaunchBinding,
     node: Uuid,
@@ -82,7 +146,7 @@ async fn load_for_binding_locked(
     let row = sqlx::query("SELECT transfer_id,node_id,attempt_id,repository_id,artifact_id,manifest,state,receipt,central_receipt
          FROM source_transfers WHERE import_operation_id=$1 AND attempt_id=$2 AND node_id=$3 FOR SHARE")
         .bind(operation).bind(binding.attempt_id).bind(node)
-        .fetch_optional(&mut **tx).await.map_err(internal)?
+        .fetch_optional(conn).await.map_err(internal)?
         .ok_or_else(|| conflict("source owner acknowledgement is unavailable"))?;
     if row.get::<String, _>("state") != "retained" {
         return Err(conflict("source owner acknowledgement is not retained"));

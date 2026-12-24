@@ -301,6 +301,7 @@ async fn ask_escalated_question(env: &ReviewEnv) -> Uuid {
         option_id: id.into(),
         label: label.into(),
         checkpoint_action: None,
+        workspace_approval: None,
     };
     let shape = questions::QuestionShape {
         options: Some(vec![

@@ -243,6 +243,7 @@ async fn handoff_observation_is_the_saved_commit() {
         oid: "e".repeat(40),
         retention_handle: Uuid::new_v4(),
         predecessor: Uuid::new_v4(),
+        checkpoint_operation: None,
     };
     let socket = &f.state.source_retention.as_ref().unwrap().config.git_socket;
     assert!(socket.starts_with(dir.path()));
