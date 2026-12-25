@@ -244,7 +244,13 @@ pub fn delivery_hold(hold: &Hold, result: Uuid, reason: &str, evidence: Option<&
         &format!("{why} for result {result}"),
     );
     shown["result_id"] = json!(result);
-    if matches!(reason, OWNER_DRAFT | ACTORLESS_LINEAGE) {
+    if reason == OWNER_DRAFT {
+        shown["blocker_owner"] = json!("project_owner");
+        shown["wake_condition"] = json!("pull_request_ready_for_review");
+        shown["message"] = json!(format!(
+            "Delivery is holding result {result} because {why}. AQ asks GitHub again on its delivery interval and goes on by itself when the pull request is marked ready for review or closed. The project owner or a supervisor can also request publication of this result."
+        ));
+    } else if reason == ACTORLESS_LINEAGE {
         shown["blocker_owner"] = json!("project_owner");
         shown["wake_condition"] = json!("owner_retry_authorized");
         shown["message"] = json!(format!(

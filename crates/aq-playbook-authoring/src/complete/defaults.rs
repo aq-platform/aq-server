@@ -164,7 +164,6 @@ pub async fn install(pool: &PgPool) -> Result<bool> {
     let (_gate, mut tx) = calls::lock(pool).await?;
     let untouched: bool = sqlx::query_scalar(
         "SELECT revision=0 AND active_digest IS NULL
-            AND routing_markdown IS NULL AND delivery_markdown IS NULL
             AND NOT EXISTS (SELECT FROM role_default_installs)
             AND NOT EXISTS (SELECT FROM playbook_sources)
          FROM role_settings WHERE singleton FOR UPDATE",

@@ -57,17 +57,19 @@ pub async fn re_lease(
             "re-lease needs its own operation ID",
         ));
     }
+    let mut db = pool.acquire().await?;
     let recorded = super::identity(
-        &mut *pool.acquire().await?,
+        &mut db,
         identity.project_id,
         identity.report_id,
         &identity.revision,
         identity.repository_id,
     )
     .await?;
-    if recorded != *identity || !target_matches(identity, target) {
+    if recorded != *identity || !identity.accepts(&mut db, target).await? {
         return Err(DeliveryError::InvalidInput("retained identity differs"));
     }
+    drop(db);
     if let Some(stored) = stored(pool, operation).await? {
         if stored["identity"] != json!(identity) || stored["actor_id"] != json!(actor) {
             return Err(DeliveryError::IdempotencyConflict);
@@ -131,11 +133,6 @@ pub async fn re_lease(
         &lease,
     )
     .await
-}
-
-fn target_matches(identity: &Identity, target: &DeliveryTarget) -> bool {
-    target.git.repository_id == identity.repository_id
-        && target.git.binding_generation == identity.binding_generation
 }
 
 async fn stored(pool: &PgPool, operation: Uuid) -> Result<Option<Value>> {

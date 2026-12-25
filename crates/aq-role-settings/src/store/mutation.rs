@@ -20,35 +20,11 @@ pub async fn apply_referenced(
 ) -> Result<Receipt> {
     let operation = Operation::new(writer, mutation, None)?;
     let mut tx = writer.pool.begin().await?;
-    let receipt = apply_in(&mut tx, &operation, references).await?;
-    tx.commit().await?;
-    Ok(receipt)
-}
-
-/// Save the document and its pre-checked delivery family in one transaction.
-pub async fn save_delivery_document_in(
-    conn: &mut PgConnection,
-    edit: Edit<'_>,
-    markdown: &str,
-) -> Result<Receipt> {
-    let mutation = Mutation {
-        change: Change::DeliveryDocument(markdown.into()),
-        expected_revision: edit.expected_revision,
-        operation_id: edit.operation_id,
-    };
-    let operation = Operation::new(edit.writer, &mutation, None)?;
-    apply_in(conn, &operation, None).await
-}
-
-async fn apply_in(
-    conn: &mut PgConnection,
-    operation: &Operation<'_>,
-    references: Option<References>,
-) -> Result<Receipt> {
-    let state = read_settings(conn, Lock::Update).await?;
-    let applied = apply_locked(conn, state, operation, references)
+    let state = read_settings(&mut tx, Lock::Update).await?;
+    let applied = apply_locked(&mut tx, state, &operation, references)
         .await
-        .map_err(|error| error.legacy(operation.mutation.expected_revision))?;
+        .map_err(|error| error.legacy(mutation.expected_revision))?;
+    tx.commit().await?;
     Ok(applied.receipt)
 }
 
@@ -258,13 +234,11 @@ impl Candidate {
                 self.state.limits = *limits;
                 self.state.limits_revision
             }
-            Change::RoutingDocument(_) => self.state.routing_revision,
             Change::ObservationLimits(_) => observation_limits(conn).await?.1,
             Change::NodeLimits(_) => node_limits(conn).await?.1,
             Change::AuthoringLimits(_) => authoring_limits(conn).await?.1,
             Change::SourceRetentionLimits(_) => source_retention_limits(conn).await?.1,
             Change::SupervisorDocument(_) => supervisor_document(conn).await?.1,
-            Change::DeliveryDocument(_) => self.state.delivery_revision,
             Change::DeliveryLimits(limits) => {
                 self.state.delivery_limits = limits.resolve(self.state.delivery_limits);
                 self.state.delivery_limits_revision
@@ -359,7 +333,6 @@ impl Candidate {
                 .map_err(|message| invalid(&message))?;
         }
         match change {
-            Change::RoutingDocument(markdown) => self.validate_markdown("routing", markdown)?,
             Change::ObservationLimits(limits) => {
                 limits.validate().map_err(|message| invalid(&message))?
             }
@@ -377,7 +350,6 @@ impl Candidate {
                     .validate_document(markdown)
                     .map_err(|message| invalid(&message))?;
             }
-            Change::DeliveryDocument(markdown) => self.validate_markdown("delivery", markdown)?,
             Change::DeliveryLimits(_) => self
                 .state
                 .delivery_limits
@@ -439,13 +411,11 @@ impl Candidate {
             Change::Save { .. } | Change::Delete { .. } => Ok(None),
             Change::SelectionDefaults(value) => tagged("selection_defaults", value),
             Change::Limits(value) => tagged("limits", value),
-            Change::RoutingDocument(value) => tagged("routing_document", value),
             Change::ObservationLimits(value) => tagged("observation_limits", value),
             Change::NodeLimits(value) => tagged("node_limits", value),
             Change::AuthoringLimits(value) => tagged("authoring_limits", value),
             Change::SourceRetentionLimits(value) => tagged("source_retention_limits", value),
             Change::SupervisorDocument(value) => tagged("supervisor_document", value),
-            Change::DeliveryDocument(value) => tagged("delivery_document", value),
             Change::DeliveryLimits(_) => tagged("delivery_limits", &self.state.delivery_limits),
             Change::SupervisorLimits(_) => {
                 tagged("supervisor_limits", &self.state.supervisor_limits)
@@ -505,13 +475,11 @@ async fn persist(conn: &mut PgConnection, change: &Change, candidate: &Candidate
         }
         Change::SelectionDefaults(defaults) => update_json(conn, "UPDATE role_settings SET selection_defaults=$2,selection_defaults_revision=$1 WHERE singleton",revision,defaults).await?,
         Change::Limits(limits) => update_json(conn, "UPDATE role_settings SET limits=$2,limits_revision=$1 WHERE singleton",revision,limits).await?,
-        Change::RoutingDocument(markdown) => update_markdown(conn, "UPDATE role_settings SET revision=$1,routing_markdown=$2,routing_revision=$1 WHERE singleton", revision,markdown).await?,
         Change::ObservationLimits(limits) => update_json(conn, "UPDATE role_settings SET revision=$1,observation_limits=$2,observation_limits_revision=$1 WHERE singleton",revision,limits).await?,
         Change::NodeLimits(limits) => update_json(conn, "UPDATE role_settings SET revision=$1,node_limits=$2,node_limits_revision=$1 WHERE singleton",revision,limits).await?,
         Change::AuthoringLimits(limits) => update_json(conn, "UPDATE role_settings SET revision=$1,authoring_limits=$2,authoring_limits_revision=$1 WHERE singleton",revision,limits).await?,
         Change::SourceRetentionLimits(limits) => update_json(conn, "UPDATE role_settings SET revision=$1,source_retention_limits=$2,source_retention_limits_revision=$1 WHERE singleton",revision,limits).await?,
         Change::SupervisorDocument(markdown) => update_markdown(conn, "UPDATE role_settings SET revision=$1,supervisor_markdown=$2,supervisor_revision=$1 WHERE singleton", revision,markdown).await?,
-        Change::DeliveryDocument(markdown) => update_markdown(conn, "UPDATE role_settings SET revision=$1,delivery_markdown=$2,delivery_revision=$1 WHERE singleton", revision,markdown).await?,
         Change::DeliveryLimits(_) => update_json(conn, "UPDATE role_settings SET revision=$1,delivery_limits=$2,delivery_limits_revision=$1 WHERE singleton",revision,&candidate.state.delivery_limits).await?,
 
         Change::SupervisorLimits(_) => update_json(conn, "UPDATE role_settings SET revision=$1,supervisor=$2,supervisor_limits_revision=$1 WHERE singleton",revision,&candidate.state.supervisor_limits).await?,
