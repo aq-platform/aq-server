@@ -134,6 +134,15 @@ pub fn phrase(code: &str) -> String {
         }
         "paused" => "it is paused",
         "lost_attempt_release_not_admitted" => "the retry of its lost attempt was not admitted",
+        crate::fresh::RETAINED_SOURCE_UNRECOVERABLE => {
+            "its retained integration's task ref is gone from central Git and no retained checkpoint can recreate it (retry with fresh=true to start from the project's current source)"
+        }
+        "retained_integration_task_ref_unavailable" => {
+            "its retained integration's task ref is missing from central Git and could not be recreated from its retained checkpoint now (retry again to recreate it)"
+        }
+        "retained_integration_task_ref_unrecoverable" => {
+            "its retained integration's task ref is missing from central Git and its retained checkpoint is gone (retry with fresh=true to start from the project's current source)"
+        }
         crate::fresh::HANDOFF_HOLD => {
             "its handed-off attempt's saved work can never become the successor's base (retry with fresh=true to start from the project's current source)"
         }

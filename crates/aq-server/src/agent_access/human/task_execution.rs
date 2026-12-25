@@ -107,6 +107,18 @@ async fn authorize(
             )
             .with_message(&holds::retry_refusal(held.unwrap())));
         }
+        // Neither the task ref nor its retained checkpoint can resume an exhausted retained
+        // integration: a fresh retry is then accepted as an unrecoverable handoff.
+        let held = match held {
+            Some(code @ "retained_integration_attempt_exhausted") if p.fresh => {
+                if retained_revision::unrecoverable(state, p.project_id, task).await? {
+                    Some(aq_machine_control::fresh::RETAINED_SOURCE_UNRECOVERABLE)
+                } else {
+                    Some(code)
+                }
+            }
+            held => held,
+        };
         let abandoned = if p.fresh && matches!(assessment, replacement::Assessment::Fresh) {
             let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
             let latest = holds::latest_attempt(&mut conn, task)
@@ -447,6 +459,116 @@ async fn fresh_start(
     )
     .await;
     Ok(released(r.predecessor, created))
+}
+
+/// The receipt of a fresh retry accepted as an unrecoverable handoff: the exhausted retained
+/// integration's task ref and retained checkpoint were both gone. Its id is the attempt whose
+/// work could not be resumed.
+const UNRECOVERABLE_HANDOFF: &str = "unrecoverable_handoff";
+
+/// A fresh retry of a task held as `retained_integration_attempt_exhausted` whose task ref is
+/// absent from central aq-git and whose retained checkpoint cannot recreate it. It is recorded
+/// as a fresh start ([`aq_machine_control::fresh::RETAINED_SOURCE_UNRECOVERABLE`]): the
+/// task's next attempt is a first attempt from the project's current source, with the same
+/// stop, retention and effect checks as any fresh start. A predecessor that still holds the
+/// task is released as for a replacement; one already released (or a lineage an abandonment
+/// ended) is only recorded. Its results stay retained.
+async fn unrecoverable_start(
+    state: &AppState,
+    user: &User,
+    request: &ActionRequest,
+    p: &Retry,
+    (task, revision): (Uuid, u64),
+    anchor: Option<&owner_retry::Anchor>,
+) -> Result<Outcome> {
+    use aq_machine_control::fresh;
+    let now = now(state)?;
+    let reason = request.reason.as_deref().map(str::trim);
+    let f = fresh::FreshStart {
+        operation_id: p.operation_id,
+        hold_code: fresh::RETAINED_SOURCE_UNRECOVERABLE.into(),
+        reason: reason.filter(|r| !r.is_empty()).unwrap_or(NO_REASON).into(),
+        actor: user.email.clone(),
+        recorded_at_ms: i64::try_from(now).map_err(|_| AppError::Internal)?,
+        project_revision: revision,
+    };
+    let (predecessor, mut outcome) = match replacement::fresh_predecessor(state, task, now).await? {
+        replacement::Assessment::Replace(r) => {
+            if anchor.is_some_and(|a| a.predecessor != Some(r.predecessor)) {
+                return Ok(Outcome::conflict(Default::default()));
+            }
+            // The intent marks a release this retry makes; a predecessor that already
+            // released its claim leaves only the fresh start, whose receipt this returns.
+            let owner_operation = anchor.filter(|_| r.needs_release).map(|_| p.operation_id);
+            let created =
+                replacement::release_counted(state, task, &r, Some(&f), owner_operation).await?;
+            (r.predecessor, released(r.predecessor, created))
+        }
+        replacement::Assessment::Fresh => {
+            let Some(predecessor) = record_unrecoverable(state, task, &f, now, anchor).await?
+            else {
+                return Ok(Outcome::conflict(Default::default()));
+            };
+            (predecessor, Outcome::confirmed(vec![], vec![]))
+        }
+        replacement::Assessment::Blocked(code) => return Ok(Outcome::refused(code)),
+    };
+    let receipt = existing::entity(UNRECOVERABLE_HANDOFF, predecessor, None);
+    outcome.receipt_refs.push(receipt);
+    fresh::post(
+        &state.store.pool,
+        aq_task_comments::Thread {
+            project_id: p.project_id,
+            task_id: task,
+        },
+        &f,
+        (state.clock)(),
+    )
+    .await;
+    tracing::info!(%task, %predecessor, operation = %p.operation_id,
+        "owner fresh retry accepted as an unrecoverable handoff of a retained integration");
+    Ok(outcome)
+}
+
+/// Records `f` over the task's attempts when no current lineage remains to release (its
+/// predecessor already released its claim or an abandonment ended it), under the release
+/// lock of the latest attempt. `None` when the task moved since the retry assessed it.
+async fn record_unrecoverable(
+    state: &AppState,
+    task: Uuid,
+    f: &aq_machine_control::fresh::FreshStart,
+    now: u64,
+    anchor: Option<&owner_retry::Anchor>,
+) -> Result<Option<Uuid>> {
+    let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
+    let latest = owner_retry::predecessor(&mut tx, task)
+        .await
+        .map_err(|_| AppError::Internal)?;
+    let Some(latest) = latest else {
+        return Ok(None);
+    };
+    if anchor.is_some_and(|a| a.predecessor.is_some_and(|p| p != latest)) {
+        return Ok(None);
+    }
+    sql::lock_release(&mut tx, task, latest)
+        .await
+        .map_err(crate::error::db)?;
+    let still = matches!(
+        replacement::assess_task_in(&mut tx, task, now).await?,
+        replacement::Assessment::Fresh
+    ) && crate::profiled_execution::local_integration::exhausted(&mut tx, task).await?;
+    if !still {
+        return Ok(None);
+    }
+    let released = aq_machine_control::fresh::ReleasedAttempt {
+        task,
+        released: latest,
+    };
+    aq_machine_control::fresh::record(&mut tx, released, f, (state.clock)())
+        .await
+        .map_err(|_| AppError::Internal)?;
+    tx.commit().await.map_err(crate::error::db)?;
+    Ok(Some(latest))
 }
 
 /// A retry authorizes release, not creation of an execution attempt. A second
@@ -929,6 +1051,20 @@ async fn execute(
         if retained && !explicit_reason(request) {
             return Ok(Outcome::refused("retained_integration_attempt_exhausted"));
         }
+        if p.fresh
+            && retained
+            && retained_revision::unrecoverable(state, p.project_id, task).await?
+        {
+            return unrecoverable_start(
+                state,
+                user,
+                request,
+                &p,
+                (task, revision),
+                anchor.as_ref(),
+            )
+            .await;
+        }
         let recorded_conflict = held_conflict_needs_worker(state, task).await?;
         let conflict = if p.fresh || recorded_conflict {
             None
@@ -1041,10 +1177,10 @@ async fn execute(
                 if !explicit_reason(request) {
                     return Ok(Outcome::refused(code));
                 }
-                if let Some(code) =
+                if let Some(refused) =
                     retained_revision::refusal(state, p.project_id, task, &raw).await?
                 {
-                    return Ok(Outcome::refused(code));
+                    return Ok(refused);
                 }
             }
             let reason = request.reason.as_deref().map(str::trim);

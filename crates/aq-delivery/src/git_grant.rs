@@ -1224,6 +1224,54 @@ pub(crate) async fn push_accepted(
         .header("aq-binding-generation", repo.binding_generation.to_string())
         .body(http_body_util::Full::new(Bytes::from(body)))
         .map_err(|_| Refusal::BadRequest("invalid git request"))?;
+    send_push(socket, request, deadline).await
+}
+
+/// The trusted central re-creation of an absent task ref at `head`, a commit
+/// central aq-git still retains (a checkpoint's retained source transfer): a
+/// receive-pack of an empty pack from the zero id, under a plain grant of
+/// `(base, task_ref)` as a worker's own push has. Git's old-value check
+/// refuses it once the ref exists, so it never moves a ref that is there.
+/// aq-git's hook still checks the pins and refuses an LFS tree. Returns the
+/// report-status text; the caller checks the ref itself.
+pub async fn restore_task_ref(
+    socket: &Path,
+    repo: &GitTarget,
+    (task_ref, base, head): (&str, &str, &str),
+    operation: Uuid,
+    max_push_bytes: u64,
+) -> Result<String, Refusal> {
+    if !task_ref.starts_with(TASK_BRANCH_PREFIX)
+        || !object_id(base)
+        || !object_id(head)
+        || head == ZERO_OID
+    {
+        return Err(Refusal::BadRequest("invalid task ref restore"));
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let body = crate::commands::empty_push(task_ref, ZERO_OID, head);
+    let request = Request::post(format!("/{}/git-receive-pack", repo.repository_id))
+        .header(header::HOST, "aq-git")
+        .header(
+            header::CONTENT_TYPE,
+            "application/x-git-receive-pack-request",
+        )
+        .header("aq-repository", repo.repository_id.to_string())
+        .header("aq-base", base)
+        .header("aq-task-ref", task_ref)
+        .header("aq-max-push-bytes", max_push_bytes.to_string())
+        .header("aq-operation", operation.to_string())
+        .body(http_body_util::Full::new(Bytes::from(body)))
+        .map_err(|_| Refusal::BadRequest("invalid git request"))?;
+    send_push(socket, request, deadline).await
+}
+
+/// Send one receive-pack and read its bounded report-status text.
+async fn send_push(
+    socket: &Path,
+    request: Request<http_body_util::Full<Bytes>>,
+    deadline: Instant,
+) -> Result<String, Refusal> {
     let response = exchange(socket, request, deadline).await?;
     let ok = response.status().is_success();
     let bytes = tokio::time::timeout_at(deadline, response.into_body().collect())
