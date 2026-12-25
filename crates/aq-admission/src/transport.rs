@@ -537,27 +537,10 @@ pub struct ResultReport {
     #[schemars(skip)]
     pub provider_limit: Option<ProviderLimit>,
     /// The commit the agent started from, when the worker's own start-up merge
-    /// of main moved it past the leased head. Outside the schema. Checked here:
-    /// `result_record.rs`, which validates the rest, is a pinned source.
-    #[serde(
-        default,
-        deserialize_with = "commit_id",
-        skip_serializing_if = "Option::is_none"
-    )]
+    /// of main moved it past the leased head. Outside the schema.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
     pub started_head: Option<String>,
-}
-fn commit_id<'de, D: serde::Deserializer<'de>>(
-    from: D,
-) -> std::result::Result<Option<String>, D::Error> {
-    let head = Option::<String>::deserialize(from)?;
-    let valid = head.as_deref().is_none_or(|head| {
-        matches!(head.len(), 40 | 64)
-            && head.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    });
-    valid
-        .then_some(head)
-        .ok_or_else(|| serde::de::Error::custom("started head is a commit id"))
 }
 /// A provider limit that ended an attempt. `reset_at_ms` is when the provider
 /// said the limit ends (milliseconds since the Unix epoch), when it said so.

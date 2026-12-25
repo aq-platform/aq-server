@@ -215,6 +215,20 @@ async fn final_without_source(
         }
     }
 }
+/// The report's own checks. `started_head` is checked here because
+/// `aq_admission::result_record` is a pinned compatibility source.
+fn validate(report: &ResultReport) -> Result<(), AppError> {
+    let commit_id = |head: &str| {
+        matches!(head.len(), 40 | 64)
+            && head.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    if result_record::validate_report(report).is_err()
+        || !report.started_head.as_deref().is_none_or(commit_id)
+    {
+        return Err(AppError::BadRequest("invalid result report".into()));
+    }
+    Ok(())
+}
 /// The answer to a new report of an attempt that no longer holds its task
 /// (completed, abandoned or retried through another attempt): it can change
 /// nothing, so it is acknowledged without being recorded and the worker
@@ -236,8 +250,7 @@ async fn superseded(
     {
         return Ok(None);
     }
-    result_record::validate_report(report)
-        .map_err(|_| AppError::BadRequest("invalid result report".into()))?;
+    validate(report)?;
     let mut tx = pool.begin().await.map_err(db)?;
     crate::worker_api::lock_current_node(&mut tx, node).await?;
     let view =
@@ -334,8 +347,7 @@ async fn record_only(
     node: &AuthenticatedNode,
     report: &ResultReport,
 ) -> Result<(Receipt, bool), AppError> {
-    result_record::validate_report(report)
-        .map_err(|_| AppError::BadRequest("invalid result report".into()))?;
+    validate(report)?;
     let binding = &report.binding;
     let SessionIdentity::Remote { node_id, .. } = binding.session else {
         return Err(conflict());
