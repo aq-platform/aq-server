@@ -163,9 +163,12 @@ class BuildTests(Host):
         labels = {"com.docker.compose.service": "aq-git", "com.docker.compose.project": "p",
                   "com.docker.compose.project.working_dir": "/w", "com.docker.compose.project.config_files": "/w/c.yaml"}
         running = {"Id": "git-1", "Image": "sha256:old", "Config": {"Image": "git:old", "Labels": labels}}
+        labels_now = iter([["app"], ["app"], ["app"], ["app"], []])  # before and after each refresh that gets that far
         mounted = []  # a host mount over the binary: the container runs another aq-git than its image carries
 
         def out(*args, data=None):
+            if args[-1] == "capabilities":
+                return json.dumps({"result": {"git": {"credential_profile_labels": next(labels_now)}}})
             return {"cat": '{"binary_sha256": "built", "source_revision": "b"}',
                     "sha256sum": ("other" if mounted else "built") + "  /usr/local/bin/aq-git"}[args[3]]
         pins = {"sha256:old": {"source_revision": "a"}, "server:same": {"source_revision": "a"},
@@ -189,6 +192,24 @@ class BuildTests(Host):
             mounted.append(True)
             with self.assertRaisesRegex(RuntimeError, "does not run the build its image carries"):
                 step.refresh_git("server:new")
+            mounted.clear()
+            with self.assertRaisesRegex(RuntimeError, "lost its credential profiles app"):
+                step.refresh_git("server:new")
+
+    def test_an_aq_git_that_cannot_be_put_back_keeps_neither_server_nor_fleet_from_the_rollback(self):
+        step, done = release.Release(self.cfg, self.config, self.operation), []
+        write = lambda name, value: (step.stage / name).write_text(value)  # noqa: E731
+        write("plan.json", json.dumps({"previous": OLD, "old_image": SERVER, "new_image": NEW_SERVER, "old_format": 7,
+                                       "previous_ref": "server:old", "fleet_id": NEW_FLEET}))
+        write("activation-started", "1")
+        with patch.dict(os.environ, {"AQ_HOST_COMMIT": OLD}), patch.object(step, "server", return_value={"Image": NEW_SERVER}), \
+                patch.object(release, "image", return_value={"Id": SERVER}), \
+                patch.object(step.db, "database_format", return_value=7), \
+                patch.object(step, "switch_server", lambda *a: done.append(a)), \
+                patch.object(step, "restore_git", side_effect=RuntimeError("aq-git stays down")), \
+                patch.object(step, "roll_fleet", done.append), self.assertRaisesRegex(RuntimeError, "stays down"):
+            step.rollback()
+        self.assertEqual(done, [("server:old", OLD), "restore"])
 
     def test_an_image_without_a_pinned_aq_git_build_names_none(self):
         step = release.Release(self.cfg, self.config, self.operation)

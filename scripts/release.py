@@ -48,6 +48,7 @@ IMAGE_SCRIPTS = "/usr/share/agent-q/host-control"
 GIT_SERVICE = "aq-git"
 GIT_PIN = "/usr/share/agent-q/git-candidate.json"
 GIT_BUILD = "/usr/share/agent-q/aq-git-build.json"
+GIT_SOCKET = "/run/aq-git/central.sock"
 NATIVE_CLOSURE = ("/opt/claude/claude", "/opt/aq/bin/codex", "/opt/aq/bin/codex-code-mode-host",
                   "/opt/aq/bin/codex-path/rg", "/opt/aq/bin/codex-resources/bwrap")
 
@@ -286,6 +287,11 @@ class Release:
             return json.loads(out("docker", "run", "--rm", "--network=none", "--read-only", "--pull=never",
                                   "--entrypoint", "cat", ref, GIT_PIN))
 
+    def git_credentials(self, container):
+        """The labels of the credential profiles that the running aq-git can push and fetch with."""
+        reply = json.loads(out("docker", "exec", container["Id"], "aq-git", "--socket", GIT_SOCKET, "--json", "capabilities"))
+        return set(reply["result"]["git"].get("credential_profile_labels", []))
+
     def refresh_git(self, ref):
         """Recreate the central aq-git on `ref` when that image pins another aq-git build than the one running.
 
@@ -297,15 +303,21 @@ class Release:
         if self.git_pin(running["Image"]) == wanted:
             return
         stage("refresh the central aq-git")
+        labels = set()
+        with contextlib.suppress(subprocess.CalledProcessError, ValueError):  # a broken aq-git may be replaced
+            labels = self.git_credentials(running)
         write(self.stage / "git-before", running["Config"]["Image"])
         self.point_compose_at(ref, running)
         self.compose_up(running)
         # "Recreated" is not "running": a host mount over the binary would keep the old aq-git serving.
-        name = self.git()["Id"]
-        build = json.loads(out("docker", "exec", name, "cat", GIT_BUILD))
-        binary = out("docker", "exec", name, "sha256sum", "/usr/local/bin/aq-git").split()[0]
+        container = self.git()
+        build = json.loads(out("docker", "exec", container["Id"], "cat", GIT_BUILD))
+        binary = out("docker", "exec", container["Id"], "sha256sum", "/usr/local/bin/aq-git").split()[0]
         require(binary == build["binary_sha256"],
                 "aq-git does not run the build its image carries: remove the host mount that replaces /usr/local/bin/aq-git")
+        # Without its credential profiles aq-git is healthy and cannot reach a remote: no result is delivered.
+        lost = labels - self.git_credentials(container)
+        require(not lost, f"aq-git lost its credential profiles {', '.join(sorted(lost))}: set AQ_GIT_CREDENTIAL_PROFILES")
         print("aq-git up at", build["source_revision"], flush=True)
 
     def restore_git(self):
@@ -481,10 +493,14 @@ class Release:
                     except WorkRecorded:
                         out("docker", "start", container)
                         raise
-                self.restore_git()
+                # The server first: it may be stopped. An aq-git that cannot be put back fails the
+                # rollback, but must keep neither the server nor the fleet from it.
                 self.switch_server(plan["previous_ref"], plan["previous"])
-                if plan["fleet_id"]:
-                    self.roll_fleet("restore")
+                try:
+                    self.restore_git()
+                finally:
+                    if plan["fleet_id"]:
+                        self.roll_fleet("restore")
 
     # ------------------------------------------------------------- scripts
 

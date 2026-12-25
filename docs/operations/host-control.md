@@ -273,7 +273,7 @@ and `aq-host-control` in `/usr/share/agent-q/host-control`.
 | --- | --- |
 | `build` | Checks that the commit is on main with successful `ci` and `server-image` push runs. Pulls the server image, verifies the published pair, composes the fleet image from the published base and the installed fleet's native tools, and writes the fleet manager's next configuration. The live release is untouched |
 | `activate` | Dumps the database, recreates the central aq-git when the release pins another build of it (below), recreates the server, then upgrades the supervisors one at a time behind a canary. The fleet manager's configuration, its recorded server image included, is replaced after the canary passes |
-| `rollback` | Restores the previous aq-git image if `activate` replaced it, the previous server and the fleet. If a migration ran, it also restores the dump, unless attempts were recorded since |
+| `rollback` | Restores the previous server, the previous aq-git image if `activate` replaced it, and the fleet. If a migration ran, it also restores the dump, unless attempts were recorded since |
 | `restart` | Recreates the server on the image it runs |
 | `refresh` | Copies the live release's scripts and daemon to `scripts_dir/<commit>` and runs that copy's `check` |
 
@@ -320,8 +320,12 @@ differ, or the running image has none, it writes the release's image into the
 and recreates only that service, before the server. It then requires that the
 container's `/usr/local/bin/aq-git` is the build the image attests
 (`aq-git-build.json`): a host mount that replaces the binary fails the deploy
-instead of passing as refreshed. `rollback` puts the line and the container
-back. While aq-git restarts, an agent's fetch or push is
+instead of passing as refreshed. The refreshed aq-git must also still list the
+credential profiles that the old one listed, or it could not reach a remote. An
+installation that keeps them in a mounted file names it in
+`AQ_GIT_CREDENTIAL_PROFILES` (`scripts/dev-git-supervisor.sh`), not in a wrapper
+mounted over the binary. `rollback` puts the line and the container
+back, after the server. While aq-git restarts, an agent's fetch or push is
 refused with 503. The same clone and grant work again once it serves
 (`native_offers::git_grant::a_node_fetches_and_pushes_again_after_aq_git_restarts`).
 A restarted aq-git is on its default admission limits until the server hands
