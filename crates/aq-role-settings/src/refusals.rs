@@ -1185,7 +1185,10 @@ mod tests {
         }
         assert!(mismatch.contains("Not a lost base"), "{mismatch}");
         let gone = refusal(SourceFailure::RetainedSourceUnrecoverable).message();
-        assert!(gone.contains(commit) && gone.contains("Push it to"), "{gone}");
+        assert!(
+            gone.contains(commit) && gone.contains("Push it to"),
+            "{gone}"
+        );
         assert!(gone.contains("task.retry with fresh=true"), "{gone}");
         // The work view bounds a reason's message to 512 characters, with the longest names.
         let mut longest = retained.clone();
