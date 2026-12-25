@@ -80,19 +80,6 @@ async fn approvals_are_authoritative_audited_revisioned_and_replayable() {
         onboarding["binding_generation"],
         binding["binding_generation"]
     );
-    // Approvals and removals both bring generation 1 to the current one, for a
-    // stored delivery target as well.
-    let (current, target): (i64, Value) = sqlx::query_as(
-        "SELECT current_binding_generation($1,1),current_binding_json(jsonb_build_object(
-             'publication_target',jsonb_build_object('git',jsonb_build_object(
-                 'repository_id',$1::uuid,'binding_generation',1))))",
-    )
-    .bind(serde_json::from_value::<Uuid>(binding["repository_id"].clone()).unwrap())
-    .fetch_one(&p.o.env.pool)
-    .await
-    .unwrap();
-    assert_eq!((current, &binding["binding_generation"]), (3, &json!(3)));
-    assert_eq!(target["publication_target"]["git"]["binding_generation"], 3);
     let audited: i64 = sqlx::query_scalar("SELECT count(*) FROM command_audit WHERE command LIKE 'project.binding.refs.%' AND project_id=$1")
         .bind(p.id).fetch_one(&p.o.env.pool).await.unwrap();
     assert_eq!(audited, 3);

@@ -39,8 +39,9 @@ async fn facts_restarts(pool: &PgPool, source: &str) -> Result<usize> {
     Ok(refusals.iter().take_while(changed).count())
 }
 
-/// Automatic authoring can still use the original Host10 catalog. Never let
-/// that remove the qualified route contract from an active built-in router.
+/// While the engine is closed, the build's catalog stands in for the
+/// namespace's. Never let that remove the qualified route contract from an
+/// active built-in router.
 /// Explicit owner restore and rollback select retained artifacts separately.
 fn preserve_route_contract(
     record: &crate::SourceRecord,

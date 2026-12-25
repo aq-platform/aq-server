@@ -86,7 +86,7 @@ pub async fn try_head(
 
 async fn recorded(pool: &PgPool, attempt: Uuid) -> sqlx::Result<Option<GitTarget>> {
     let row: Option<(Uuid, i64)> = sqlx::query_as(
-        "SELECT repository_id,current_binding_generation(repository_id,binding_generation) FROM environment_try_refs WHERE attempt_id=$1",
+        "SELECT repository_id,binding_generation FROM environment_try_refs WHERE attempt_id=$1",
     )
     .bind(attempt)
     .fetch_optional(pool)
@@ -126,7 +126,7 @@ pub async fn beside<T>(
 async fn swept(pool: &PgPool, socket: &Path) -> Result<(), String> {
     let (limits, _) = (aq_role_settings::delivery_limits(pool).await).map_err(|e| e.to_string())?;
     let ended: Vec<(Uuid, Uuid, i64, bool)> = sqlx::query_as(
-        "SELECT t.attempt_id,t.repository_id,current_binding_generation(t.repository_id,t.binding_generation),\
+        "SELECT t.attempt_id,t.repository_id,t.binding_generation,\
          t.pushed_at<now()-make_interval(secs=>$1::double precision/1000) \
          FROM environment_try_refs t LEFT JOIN execution_attempts a USING(attempt_id) \
          WHERE a.attempt_id IS NULL OR NOT a.holds_task",

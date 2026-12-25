@@ -365,7 +365,7 @@ impl Accepting<'_> {
             let head: Option<Option<String>> = sqlx::query_scalar(
                 "SELECT request#>>'{head_evidence,head}' FROM playbook_host_operations
                  WHERE subject_id=$1 AND command_name='pull_request.await_checks' AND status='passed'
-                 AND request->>'result_head'=$2 AND current_binding_json(request->'check_target')=$3
+                 AND request->>'result_head'=$2 AND request->'check_target'=$3
                  AND request->>'pull_request'=$4 AND request#>>'{result_ready,attempt_id}'=$5
                  AND request#>>'{result_ready,result_id}'=$6
                  ORDER BY completed_at_ms DESC,operation_id DESC LIMIT 1",
@@ -505,7 +505,7 @@ async fn eligible_merge_head<'c>(
          ), checked AS (
             SELECT request->'head_evidence' AS evidence FROM playbook_host_operations
             WHERE subject_id=$2::uuid::text AND command_name='pull_request.await_checks'
-              AND status='passed' AND request->>'result_head'=$4 AND current_binding_json(request->'check_target')=$5
+              AND status='passed' AND request->>'result_head'=$4 AND request->'check_target'=$5
               AND request->>'pull_request'=$6 AND request#>>'{result_ready,attempt_id}'=$7
               AND request#>>'{result_ready,result_id}'=$8
               AND request#>>'{result_ready,project_id}'=$1::uuid::text
@@ -1066,7 +1066,7 @@ impl MergeStep<'_> {
             return Ok(None);
         }
         let retained: Option<(Value, String)> = sqlx::query_as(
-            "SELECT current_binding_json(target),merge_sha FROM delivery_merge_evidence WHERE operation_id=$1",
+            "SELECT target,merge_sha FROM delivery_merge_evidence WHERE operation_id=$1",
         )
         .bind(operation)
         .fetch_optional(&mut *db)

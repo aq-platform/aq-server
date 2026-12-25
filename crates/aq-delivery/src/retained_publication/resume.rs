@@ -101,7 +101,7 @@ pub(super) async fn bound_dispatch(
         return Ok(None);
     }
     let Some(row) = sqlx::query(
-        "SELECT current_binding_json(request) AS request,subject_id FROM playbook_host_operations
+        "SELECT request,subject_id FROM playbook_host_operations
          WHERE operation_id=$1 AND command_name='branch.publish'",
     )
     .bind(dispatch)

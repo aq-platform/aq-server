@@ -380,8 +380,8 @@ async fn central_locked(
     // Read the refs and those intents under the same fence.
     let grant = sqlx::query(
         "SELECT g.repository_id,g.task_ref,cardinality(g.pushed_heads)>0 AS pushed,
-                current_binding_generation(g.repository_id,(l.execution_spec#>>'{source,repository_binding_generation}')::bigint) AS generation,
-                t.repository_id AS try_repository,current_binding_generation(t.repository_id,t.binding_generation) AS try_generation
+                (l.execution_spec#>>'{source,repository_binding_generation}')::bigint AS generation,
+                t.repository_id AS try_repository,t.binding_generation AS try_generation
          FROM delivery_git_grants g JOIN profiled_launches l USING(attempt_id)
          LEFT JOIN environment_try_refs t USING(attempt_id) WHERE g.attempt_id=$1",
     )

@@ -36,16 +36,9 @@ pub(super) async fn check_basis(
     let project = r.spec.lifecycle.project_id;
     let current = crate::project_bindings::current_locked(tx, project).await?;
     let binding = &current.binding;
-    let generation = aq_delivery::git_grant::current_binding_generation(
-        &mut **tx,
-        r.spec.source.repository_id,
-        r.spec.source.repository_binding_generation,
-    )
-    .await
-    .map_err(db)?;
     if !binding.enabled
         || binding.repository_id != r.spec.source.repository_id
-        || binding.repository_binding_generation != generation
+        || binding.repository_binding_generation != r.spec.source.repository_binding_generation
         || binding.graph_workspace_id != r.spec.task.workspace_id
     {
         return Err(AppError::Conflict(
@@ -76,7 +69,7 @@ pub(super) async fn check_basis(
     let scope = Scope::new(
         project,
         r.spec.source.repository_id,
-        generation,
+        r.spec.source.repository_binding_generation,
         &format!("refs/heads/{branch}"),
     );
     if overlap {

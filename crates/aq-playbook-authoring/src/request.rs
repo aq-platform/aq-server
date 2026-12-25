@@ -118,6 +118,17 @@ pub fn catalog_2_3() -> Result<Registry> {
         .map_err(|_| Error::Invalid("catalog 2.3.0 does not parse".into()))
 }
 
+/// What a Host10 namespace's routing source is authored on: 2.3.0 with the
+/// `work.route` its host runs ([`aq_playbook_host::qualified_route`]).
+pub fn host10_routing_catalog() -> Result<Registry> {
+    let mut registry = catalog_2_3()?;
+    let route = aq_playbook_host::qualified_route::contract();
+    (registry.commands).insert(route.name.clone(), route.clone());
+    #[cfg(feature = "scoped_playbooks")]
+    let registry = aq_playbook_host::project_facts::extend(registry);
+    Ok(registry)
+}
+
 /// Catalog 2.9.0: 2.3.0 with the `work.read` whose facts add the task's
 /// acceptance criteria and its latest result's conclusion (2.6.0), the
 /// conclusion up to the result report's 4096 bytes (2.7.0), the head the
@@ -263,7 +274,7 @@ fn catalog_notes(record: &SourceRecord, _catalog: &Registry) -> Result<String> {
         text.push_str(include_str!("delivery_review_contract.md"));
         return Ok(text);
     }
-    // A Host10 routing namespace authors on catalog 2.3.0 (below), whose
+    // A Host10 routing namespace has its own catalog (below), whose
     // work.route has no environment for 2.5.0's notes to describe.
     #[cfg(feature = "project_environments")]
     if record.id == crate::builtin::ROUTING
@@ -282,16 +293,18 @@ fn catalog_notes(record: &SourceRecord, _catalog: &Registry) -> Result<String> {
     if record.id == crate::builtin::CHECKS {
         return render_notes(record, _catalog, CATALOG_2_14_NOTES);
     }
-    // Routing on a Host10 server: catalog 2.3.0.
+    // Routing on a Host10 server: `host10_routing_catalog`.
     if _catalog
         .commands
         .get("work.read")
         .is_some_and(|c| c.version == "2.3.0")
     {
-        #[cfg(feature = "scoped_playbooks")]
-        return render_notes(record, _catalog, docs::CATALOG_2_3_NOTES);
-        #[cfg(not(feature = "scoped_playbooks"))]
-        return docs::catalog_2_3(&record.commands, &record.events).map_err(Error::Invalid);
+        let mut notes: Value =
+            serde_json::from_str(docs::CATALOG_2_3_NOTES).map_err(|_| Error::Corrupt)?;
+        notes["commands"]["work.route"]["input"]["balancing"] = json!(
+            "What an agent must have to take the task, and how those that may are scored; leave out any field the document does not decide, and the installation's Settings apply. `qualification` is `{risk, locality, capabilities}`, all three together: the assessed `risk`; `locality`, `prefer_local` or `local_only` for local inference, else `balanced`; and `capabilities`, the tools the task requires, at most 12 distinct names of lowercase letters, digits and `_` starting with a letter. Only a model approved for that risk and every capability may take the task. `required_harnesses` and `required_providers` are strict limits, unlike `harnesses`, `providers` and `prefer`. `availability_weight`, `usage_weight`, `hard_ceiling_percent` and `stale_after_ms` replace the scoring Settings."
+        );
+        return render_notes(record, _catalog, &notes.to_string());
     }
     #[cfg(feature = "scoped_playbooks")]
     {

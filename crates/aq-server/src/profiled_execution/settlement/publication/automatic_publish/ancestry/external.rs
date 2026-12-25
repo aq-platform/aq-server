@@ -259,13 +259,7 @@ async fn admit(
     let admitted = &r.spec.source;
     let git = GitTarget {
         repository_id: admitted.repository_id,
-        binding_generation: aq_delivery::git_grant::current_binding_generation(
-            &mut **tx,
-            admitted.repository_id,
-            admitted.repository_binding_generation,
-        )
-        .await
-        .map_err(db)?,
+        binding_generation: admitted.repository_binding_generation,
     };
     let (original_head, publication) =
         if crate::profiled_execution::has_delivery_grant(&mut **tx, attempt).await? {
@@ -481,7 +475,7 @@ async fn settle_verified_merge(
             "SELECT COALESCE($2=(SELECT s.head FROM profiled_main_syncs s
              JOIN delivery_merge_evidence m ON m.project_id=s.project_id AND m.target_ref=s.reference
                AND m.target#>>'{git,repository_id}'=s.repository_id::text
-               AND current_binding_json(m.target)#>>'{git,binding_generation}'=current_binding_generation(s.repository_id,s.binding_generation)::text
+               AND m.target#>>'{git,binding_generation}'=s.binding_generation::text
              WHERE m.result_id=$1 ORDER BY s.synced_at_ms DESC,s.recorded_at_ms DESC LIMIT 1),false)",
         ).bind(report).bind(&q.published_head).fetch_one(&mut *tx).await.map_err(db)?;
         if !current_main {

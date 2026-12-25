@@ -1,7 +1,7 @@
 SELECT to_jsonb(candidate) FROM (
 SELECT a.task_id AS original_task, d.result_id AS original_result, a.attempt_id,
        b.project_id, (b.binding->>'graph_workspace_id')::uuid AS workspace_id,
-       g.repository_id, current_binding_generation(g.repository_id,(l.execution_spec#>>'{source,repository_binding_generation}')::bigint) AS repository_generation,
+       g.repository_id, (l.execution_spec#>>'{source,repository_binding_generation}')::bigint AS repository_generation,
        pr.number AS pull_request, pr.checks_head AS failing_head,
        jsonb_build_object(
          'source', CASE WHEN failed.command_name='pull_request.merge'
@@ -56,7 +56,7 @@ WHERE d.decision='held' AND d.reason IN ('checks_failed','returns_exhausted','me
   AND NOT EXISTS (SELECT 1 FROM profiled_stopped_dispositions s WHERE s.attempt_id=a.attempt_id)
   AND b.deleted IS NULL AND b.paused IS NULL AND b.binding->'enabled'='true'::jsonb
   AND b.binding->>'repository_id'=g.repository_id::text
-  AND (b.binding->>'repository_binding_generation')::bigint=current_binding_generation(g.repository_id,(l.execution_spec#>>'{source,repository_binding_generation}')::bigint)
+  AND b.binding->>'repository_binding_generation'=l.execution_spec#>>'{source,repository_binding_generation}'
   AND ($1::uuid IS NULL OR b.project_id=$1)
   AND NOT EXISTS (SELECT 1 FROM task_holds_current t WHERE t.task_id=a.task_id
                   AND t.reason NOT IN ('returns_exhausted','delivery_policy_held','delivery_result_held'))
