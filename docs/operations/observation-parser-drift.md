@@ -452,7 +452,7 @@ attempt's report is never accepted.
 
 When the ceiling is already spent, the stop request, a `harness_silence`
 quarantine and the task hold `stall_quarantined` commit together. The hold
-ends when the task gets new input, such as a supervisor's comment, or on an
+ends when the task gets new input, such as a comment marked as input, or on an
 owner retry with a reason. Either gives the lineage its stall replacements
 again. For such a hold, inspect `task.work` at `execution.stall` for the
 observation source, last output and event timestamps, workspace identity,

@@ -317,7 +317,7 @@ async fn harness_silence_at_the_replacement_ceiling_holds_the_task_without_relea
         (hold.attempt_id, hold.reason.as_str()),
         (Some(c.attempt), "stall_quarantined")
     );
-    // The hold names what ends it: new input, such as a supervisor's comment.
+    // The hold names what ends it: new input, such as a comment marked as input.
     let ends_on = &hold.ends_on;
     let comment: String =
         sqlx::query_scalar("SELECT comment_body FROM task_holds_current WHERE task_id=$1")
@@ -328,8 +328,7 @@ async fn harness_silence_at_the_replacement_ceiling_holds_the_task_without_relea
     assert_eq!(ends_on["on"], "input", "{ends_on}");
     assert!(ends_on["input"].is_string(), "{ends_on}");
     assert!(
-        aq_machine_control::holds::ends_on_words(ends_on)
-            .contains("a comment by a person or supervisor"),
+        aq_machine_control::holds::ends_on_words(ends_on).contains("a comment marked as input"),
         "{ends_on}"
     );
     assert!(
