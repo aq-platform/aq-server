@@ -19,13 +19,11 @@ REF = "refs/heads/main"
 RECEIPT_FILE = os.environ.get("AQ_RELEASE_RECEIPT_FILE", "release.json")
 ARTIFACT_PREFIX = os.environ.get("AQ_RELEASE_ARTIFACT_PREFIX", "release")
 IMAGES = {"server": "ghcr.io/aq-platform/aq-server", "supervisor": "ghcr.io/aq-platform/aq-supervisor-host"}
-# The production feature string: CARGO_FEATURES in server-image.yml. The
-# host release adapter (deploy/host-control/release.py, outside this
-# repository) pins the same string, so a change here must be paired with the
-# owner's adapter update (docs/operations/host-control.md, "Production feature
-# string"). `check-workflow` fails CI when the workflow and this constant differ.
-# supervisor_full_access gates no code; it stays only because the installed
-# adapter expects it (docs/operations/automated-deploy.md#compatibility-feature-label).
+# The production feature string: CARGO_FEATURES in server-image.yml. The host
+# reads it from the image label. `check-workflow` fails CI when the workflow and
+# this constant differ. supervisor_full_access gates no code; it stays only for a
+# host that still runs its own adapter
+# (docs/operations/automated-deploy.md#compatibility-feature-label).
 PRODUCTION_FEATURES = "project_environments,supervisor_full_access,provider_records,scoped_playbooks"
 WORKFLOW_FEATURES = re.compile(r"^\s*CARGO_FEATURES:\s*(?P<value>\S+)\s*(?:#.*)?$")
 REVISION_LABEL = "org.opencontainers.image.revision"
@@ -146,9 +144,8 @@ def check_workflow(text):
     features = workflow_features(text)
     require(features == PRODUCTION_FEATURES,
             f"{WORKFLOW} CARGO_FEATURES is {features!r} but scripts/release-pair.py PRODUCTION_FEATURES is "
-            f"{PRODUCTION_FEATURES!r}. Update PRODUCTION_FEATURES in the same change and follow "
-            "docs/operations/host-control.md (Production feature string): the host release adapter "
-            "pins this string and refuses a release built with another one.")
+            f"{PRODUCTION_FEATURES!r}. Update PRODUCTION_FEATURES in the same change "
+            "(docs/operations/host-control.md, Production feature string).")
     return features
 
 

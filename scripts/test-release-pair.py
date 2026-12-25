@@ -306,7 +306,7 @@ class ProductionFeatureTests(unittest.TestCase):
     def test_a_changed_workflow_feature_string_fails_until_the_constant_follows(self):
         for features in ("project_environments,scoped_playbooks",
                          release.PRODUCTION_FEATURES + ",supervisor_full_access"):
-            with self.subTest(features=features), self.assertRaisesRegex(ValueError, "host release adapter"):
+            with self.subTest(features=features), self.assertRaisesRegex(ValueError, "Update PRODUCTION_FEATURES"):
                 release.check_workflow(self.text(features))
         self.assertEqual(release.check_workflow(self.text(f'"{release.PRODUCTION_FEATURES}"')),
                          release.PRODUCTION_FEATURES)

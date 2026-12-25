@@ -26,14 +26,24 @@ rollback = ["/usr/local/bin/aq-host-rollback"]   # same, with $AQ_HOST_PREVIOUS_
 # also supplies the locked restart path for this installation.
 # image_deploy = ["/usr/bin/python3", "-I", "/srv/aq/deploy.py"]
 # Runs only the one worker receiver/machine in the requested rollout step.
-# worker_update = ["/usr/bin/python3", "-I", "/srv/aq/worker-rollout.py", "--deployer", "/srv/aq/ms1-worker-deploy.py"]
+# worker-rollout.py ships with each release (scripts_dir below); the worker
+# deployer it drives is installed from the worker's own repository.
+# worker_update = ["/usr/bin/python3", "-I", "/var/lib/aq/host-control/scripts/current/worker-rollout.py", "--deployer", "/srv/aq/ms1-worker-deploy.py"]
 # Optional: after a failed step ($AQ_HOST_STEP) or health check (health), print
 # the probe result and log tail for the receipt.
 # logs   = ["journalctl", "--user", "-u", "aq-server", "-n", "40", "--no-pager"]
 # Optional: the log the supervisor rollout in `activate` writes. When a step
 # fails and this file was written while it ran, the receipt keeps the failing
 # prove_delivery probe and the log's last lines, redacted.
-# supervisor_rollout_log = "/var/log/aq/roll-supervisors.log"
+# {operation_id} expands as in build_log.
+# supervisor_rollout_log = "/var/lib/aq/host-control/operations/{operation_id}/activation.log"
+
+# A Compose server with a supervisor fleet uses the repository's own scripts
+# (scripts/release.py) instead of the commands above, through scripts_dir's
+# `current` link, and each release installs its copy: see
+# docs/operations/host-control.md, "Release scripts".
+# scripts_dir = "/var/lib/aq/host-control/scripts"
+# refresh = ["/usr/bin/python3", "/var/lib/aq/host-control/scripts/current/release.py", "--config", "/etc/aq/release.toml", "refresh"]
 
 # Optional for the separate aq-host-exec.service. Keep the deploy configuration
 # under its existing service account. See docs/operations/host-exec.md.

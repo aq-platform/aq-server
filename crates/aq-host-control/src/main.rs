@@ -7,10 +7,14 @@ use aq_host_control::{
     executor::execute,
     host::{CommandHost, HostConfig},
     protocol::{RECEIPT_SCHEMA, bounded},
+    scripts::Scripts,
     spool::Spool,
 };
 use clap::Parser;
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 #[derive(Parser)]
 #[command(about = "Carries out the AQ server's restart and deploy requests on this host")]
@@ -21,6 +25,9 @@ struct Args {
     /// Handle the requests now waiting, then exit.
     #[arg(long)]
     once: bool,
+    /// Read the host file and exit: 0 when this build can serve it.
+    #[arg(long, conflicts_with_all = ["once", "exec_only"])]
+    check: bool,
     /// Serve only the private host.exec socket (Linux system service).
     #[arg(long, conflicts_with = "once")]
     exec_only: bool,
@@ -54,7 +61,29 @@ fn settle_abandoned(spool: &Spool) {
     }
 }
 
-async fn handle_waiting(spool: &Spool, host: &CommandHost) {
+/// Replaces this process with the current copy's daemon when that is another
+/// one. The process ID stays, so the service manager sees no restart.
+fn hand_over(scripts: &Scripts) {
+    use std::os::unix::process::CommandExt;
+    let Some(daemon) = std::env::current_exe()
+        .ok()
+        .and_then(|running| scripts.other_daemon(&running))
+    else {
+        return;
+    };
+    tracing::info!(daemon = %daemon.display(), "handing over to the current release's daemon");
+    let error = std::process::Command::new(&daemon)
+        .args(std::env::args_os().skip(1))
+        .exec();
+    tracing::error!(%error, "cannot start it; this one stays");
+}
+
+async fn handle_waiting(
+    spool: &Spool,
+    host: &CommandHost,
+    scripts: Option<&Scripts>,
+    config: &Path,
+) {
     let waiting = match spool.pending() {
         Ok(waiting) => waiting,
         Err(error) => return tracing::error!(%error, "cannot read the spool"),
@@ -73,10 +102,18 @@ async fn handle_waiting(spool: &Spool, host: &CommandHost) {
             }
         }
         tracing::info!(operation = %request.operation_id, kind = request.kind.as_str(), reason = %request.reason, "carrying out");
-        let receipt = execute(host, &request, &now_ms).await;
+        let mut receipt = execute(host, &request, &now_ms).await;
+        host.refresh_scripts(&request, &mut receipt).await;
         tracing::info!(operation = %request.operation_id, outcome = receipt.outcome.as_str(), error = ?receipt.error, detail = %receipt.detail, "finished");
         if let Err(error) = spool.write_receipt(&receipt) {
             tracing::error!(%error, "cannot write the receipt");
+            continue;
+        }
+        // Only now: until its receipt is on disk the operation is open.
+        if let Some(scripts) = scripts
+            && let Err(error) = scripts.settle(&request, &receipt, config)
+        {
+            tracing::error!(%error, "cannot choose the scripts for the next operation");
         }
     }
 }
@@ -97,10 +134,14 @@ async fn main() -> std::process::ExitCode {
             return std::process::ExitCode::from(2);
         }
     };
+    if args.check {
+        return std::process::ExitCode::SUCCESS;
+    }
     if args.exec_only {
         return serve_exec(config.exec).await;
     }
     let (spool, poll) = (Spool::new(&config.spool_dir), config.poll_secs);
+    let scripts = config.scripts_dir.as_ref().map(Scripts::new);
     let owner = config.private_repository_owner.clone();
     let host = match CommandHost::new(config) {
         Ok(host) => host,
@@ -111,7 +152,7 @@ async fn main() -> std::process::ExitCode {
     };
     settle_abandoned(&spool);
     loop {
-        handle_waiting(&spool, &host).await;
+        handle_waiting(&spool, &host, scripts.as_ref(), &args.config).await;
         if let Some(owner) = &owner
             && let Err(error) = aq_host_control::repositories::create_waiting(&spool, owner).await
         {
@@ -119,6 +160,9 @@ async fn main() -> std::process::ExitCode {
         }
         if args.once {
             return std::process::ExitCode::SUCCESS;
+        }
+        if let Some(scripts) = &scripts {
+            hand_over(scripts);
         }
         tokio::time::sleep(Duration::from_secs(poll)).await;
     }

@@ -18,6 +18,7 @@
 //! - [`host`]: the executor's steps as configured commands and an HTTP health check.
 //! - [`output`]: a failed command's receipt detail: command, exit, redacted output tail.
 //! - [`rollout`]: a failed supervisor rollout's probe and redacted log tail.
+//! - [`scripts`]: which release's host scripts and daemon the next operation uses.
 pub mod ancestry;
 pub mod config;
 pub mod exec;
@@ -28,6 +29,7 @@ pub mod output;
 pub mod protocol;
 pub mod repositories;
 pub mod rollout;
+pub mod scripts;
 pub mod settle;
 pub mod spool;
 
