@@ -11,6 +11,11 @@ use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
 /// Without an attestation only a closure that proves nonstart settles.
+/// How `task.work` and launch health name a granted launch the worker closed before
+/// its agent started.
+pub const CLOSED: &str = "launch_closed";
+/// Its error when the worker reported none (`profiled_launch_errors`).
+pub const NO_ERROR: &str = "the worker closed the launch before the agent started";
 pub const NOT_PROVEN: &str = "closure_does_not_prove_nonstart";
 /// Condition 1: the launch closure is a host stopped proof whose kernel wait saw no children.
 pub const NOT_HOST_STOPPED: &str = "closure_not_host_stopped";

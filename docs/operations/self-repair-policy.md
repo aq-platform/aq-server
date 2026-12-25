@@ -21,17 +21,40 @@ platform pays: the task's budget is never charged.
   and keeps the error, and the task is free in the same step. A result with
   `agent_turns == 0` settles as `launch_failed`: not charged to
   `max_attempts`, not sent to delivery, no return counted, offered again.
+  "Changed nothing" compares the pushed head with the report's `started_head`
+  (the head after the worker's own merge of main), else the lease.
   `task.work` shows `last_closure`. (main)
+- A provider limit makes the provider account unavailable, not the task
+  retried. A result report with `provider_limit` (optionally `reset_at_ms`)
+  settles as `provider_limited`, with or without turns: not charged, not sent
+  to delivery, nothing added to the streak, and what it pushed stays on the
+  task branch. Table `provider_account_limits` keeps the account's
+  `unavailable_until_ms`: the provider's reset, else now plus
+  `global.selection_defaults.provider_limit_recheck_ms` (default 15 minutes,
+  0 is off). Selection sees the account's credentials as switched off until
+  then, so work goes to another account or waits, and the account is offered
+  again by itself. Running attempts on the account are not touched. The
+  project supervisor is told once per limit.
+- A granted launch the worker closes before the agent starts reports its own
+  error on the same `POST /v2/worker/launch-failure`; the server keeps it
+  (`profiled_launch_errors`) for the closure's settlement and for
+  `last_closure` (`launch_closed`). An offer or preparation window that runs
+  out keeps how far the worker had come as its closure's detail.
 - Launch health belongs to the node and harness, not the task. Table
   `node_harness_launch_health` counts launch failures in a row per node and
   harness. At `global.selection_defaults.launch_failure_streak_limit`
   (default 3, 0 is off) the pair gets one offer at a time, spaced by
   `launch_retry_backoff`, and selection records `node_harness_launch_failing`.
-  The task is never held. A success, a new boot or a new worker build resets
-  the count. The project supervisor is told once per streak, with the last
-  error. (merging, S5)
+  The task is never held. The first agent turn the server observes on the
+  pair, a new boot or a new worker build resets the count. An admission race
+  (stage `admission_race` or `admission_race_exhausted`), a transport error,
+  low sandbox disk and a provider limit add nothing to it. The project
+  supervisor is told once per streak, with the last error. (merging, S5)
 - The never-granted hold ends by itself on a node boot, a worker build change
-  or a task change. (main)
+  or a task change. Launches that failed after their grant count toward the
+  same bound (`max_never_granted_offers`) once their task claim is released
+  (so the failed launch always frees its node), and the hold's comment lists
+  the distinct errors. (main)
 - Running agents survive a worker service restart. The worker re-adopts them
   through `/v2/worker/readopt` and keeps renewing their permits; accepted
   offers and results are resent through a server outage. The execution

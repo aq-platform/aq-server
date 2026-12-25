@@ -2484,13 +2484,13 @@
             "items": { "$ref": "#/components/schemas/HumanDeliveryHold" }
           },
           "last_closure": {
-            "description": "The latest of the task's attempts that ended before its agent's first turn, and how: a no-grant closure (offer_expired, preparation_expired, cancelled, or worker_declined with the worker's stage and error as detail) or launch_failed (it stopped with no agent turn and no change; the worker's stop text is the detail). Neither is charged to the retry budget.",
+            "description": "The latest of the task's attempts that ended before its agent's first turn, and how: a no-grant closure (offer_expired, preparation_expired, cancelled, or worker_declined with the worker's stage and error as detail) launch_failed (it stopped with no agent turn and no change; the worker's stop text is the detail), provider_limited (a provider rate or quota limit ended it; its account is not offered until the reset) or launch_closed (the worker closed the granted launch before the agent started; its error is the detail). An expired window's detail is what the worker last reported. None is charged to the retry budget.",
             "type": "object",
             "additionalProperties": false,
             "required": ["attempt_id", "reason", "detail", "at_ms"],
             "properties": {
               "attempt_id": { "type": "string", "format": "uuid" },
-              "reason": { "enum": ["offer_expired", "preparation_expired", "cancelled", "worker_declined", "launch_failed"] },
+              "reason": { "enum": ["offer_expired", "preparation_expired", "cancelled", "worker_declined", "launch_failed", "provider_limited", "launch_closed"] },
               "detail": { "type": ["string", "null"] },
               "at_ms": { "type": "integer" }
             }

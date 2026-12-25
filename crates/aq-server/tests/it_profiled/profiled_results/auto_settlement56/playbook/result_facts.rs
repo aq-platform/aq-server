@@ -603,6 +603,15 @@ async fn source_deadline_never_claims_unobserved_effects_are_quiescent() {
 
 /// A worker-reported stop with `agent_turns: Some(0)` and the given change.
 async fn zero_turn_stop(conclusion: &str, changed: bool) -> AutoEnv {
+    stopped_with(conclusion, changed, |_, _| {}).await
+}
+
+/// The same stop after `edit` changed the worker's stopped request and result report.
+async fn stopped_with(
+    conclusion: &str,
+    changed: bool,
+    edit: impl FnOnce(&mut aq_admission::stopped::Request, &mut ResultReport),
+) -> AutoEnv {
     use aq_admission::transport::{ProcessOutcome, StopReason};
     let fixture: Value = serde_json::from_str(include_str!(
         "../../../../../../../protocol/agent-access/v1/fixtures/mutation-delivery.json"
@@ -621,12 +630,13 @@ async fn zero_turn_stop(conclusion: &str, changed: bool) -> AutoEnv {
     let mut stopped = super::super::super::native_started::stop_request(&start);
     stopped.evidence.reason = StopReason::Failed;
     stopped.agent_turns = Some(0);
+    report.agent_turns = Some(0);
+    edit(&mut stopped, &mut report);
     aq_server::profiled_execution::stopped::record(&f.state, &context(&f).await, &stopped)
         .await
         .unwrap();
     report.stop = stopped.evidence;
     report.outcome = ProcessOutcome::Failed;
-    report.agent_turns = Some(0);
     report.conclusion = Label::new(conclusion).unwrap();
     let e = Box::pin(finish_auto_env(
         f,
@@ -735,5 +745,168 @@ async fn zero_turn_stop_with_a_change_is_an_ordinary_failed_result() {
         .await
         .unwrap()
         .is_none()
+    );
+}
+
+/// Self-repair R12: the zero-turn test compares the pushed head with the head the agent
+/// started from, after the worker's own merge of main. The push of that merge alone is no
+/// change by the agent, so the stop is still a launch failure.
+#[tokio::test]
+async fn a_zero_turn_stop_that_pushed_only_the_workers_own_merge_is_a_launch_failure() {
+    use aq_playbook_domain::delivery_store::{DeliveryPort, PgDelivery};
+    // The fixture's changed push is at 4444…; the worker says the agent started there.
+    let e = stopped_with(
+        "Runner failed: claude exited with status 1",
+        true,
+        |_, r| {
+            r.started_head = Some("4".repeat(40));
+        },
+    )
+    .await;
+    let pool = e.f.db.pool().await;
+    let mut db = pool.acquire().await.unwrap();
+    assert!(
+        aq_machine_control::launch_failure::report_failed(&mut db, e.report.report_id)
+            .await
+            .unwrap()
+    );
+    let pending = PgDelivery(pool.clone()).pending(None, 10).await.unwrap();
+    assert!(pending.is_empty(), "never announced to delivery");
+}
+
+/// What a provider-limited result leaves: no charge, no delivery, no streak, and its
+/// provider account unavailable until `until` (`reset_reported`: the provider named it).
+async fn assert_provider_limited(e: &AutoEnv, until: Option<i64>, reset_reported: bool) {
+    use aq_machine_control::launch_failure::PROVIDER_LIMITED;
+    use aq_playbook_domain::delivery_store::{DeliveryPort, PgDelivery};
+    let pool = e.f.db.pool().await;
+    let (task, result) = (e.f.selection.lineage.task_id, e.report.report_id);
+    let attempt = e.report.binding.attempt_id;
+    // The fixture seeds the agent binding after the report; replay the facts.
+    aq_server::profiled_execution::settlement::record_replacement_facts(&e.f.state, result)
+        .await
+        .unwrap();
+    assert!(
+        PgDelivery(pool.clone())
+            .pending(None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let (disposition, reason): (String, String) = sqlx::query_as(
+        "SELECT disposition,reason FROM profiled_auto_settlements WHERE report_id=$1",
+    )
+    .bind(result)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (disposition.as_str(), reason.as_str()),
+        ("rework_required", PROVIDER_LIMITED)
+    );
+    // The attempt is uncharged and its task is ready for another one.
+    let mut db = pool.acquire().await.unwrap();
+    let priors = aq_profiled_state::replacement_sql::load(&mut db, task)
+        .await
+        .unwrap();
+    let limits = aq_profiled_state::replacement::Limits {
+        max_attempts: 1,
+        max_uncharged_continuations: 0,
+    };
+    assert_eq!(
+        aq_profiled_state::replacement::charged(&priors, &limits).0,
+        0
+    );
+    assert!(
+        aq_profiled_state::replacement::assess(&priors, &limits, NOW + 1)
+            .replacement()
+            .is_some()
+    );
+    let shown = aq_profiled_state::replacement_sql::early_closure(&mut db, (Some(attempt), None))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(shown["reason"], PROVIDER_LIMITED);
+    // Nothing is added to the node and harness streak, and the task does not count it
+    // toward its launch failure bound.
+    let streaks: i64 = sqlx::query_scalar("SELECT count(*) FROM node_harness_launch_health")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(streaks, 0);
+    let counts = aq_machine_control::attempts::counts(&mut db, task, 8)
+        .await
+        .unwrap();
+    assert_eq!(counts.launch_failures, 0);
+    // The limit is on the provider account the attempt ran on.
+    let account: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT selection#>>'{choice,provider}',selection#>>'{choice,account_reference}'
+           FROM intelligence_attempt_selections WHERE attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let limit: Option<(String, String, i64, i64, bool)> = sqlx::query_as(
+        "SELECT provider,account_reference,unavailable_until_ms,reported_at_ms,reset_reported
+           FROM provider_account_limits WHERE attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    let (provider, reference, until_ms, reported_at_ms, named) =
+        limit.expect("the account limit is recorded");
+    assert_eq!(account, (Some(provider), Some(reference)));
+    assert_eq!(named, reset_reported);
+    // Without a reset the Setting `provider_limit_recheck_ms` (15 minutes) decides.
+    assert_eq!(until_ms, until.unwrap_or(reported_at_ms + 900_000));
+}
+
+fn provider_limit(
+    turns: u32,
+    reset_at_ms: Option<u64>,
+) -> impl FnOnce(&mut aq_admission::stopped::Request, &mut ResultReport) {
+    move |stopped, report| {
+        (stopped.agent_turns, report.agent_turns) = (Some(turns), Some(turns));
+        report.provider_limit = Some(aq_admission::transport::ProviderLimit { reset_at_ms });
+    }
+}
+
+/// Self-repair R11: a provider limit before the agent's first turn makes the provider
+/// account unavailable until the reset the provider named; the task is not retried on a
+/// charge and the node's launch health is untouched.
+#[tokio::test]
+async fn a_provider_limit_without_a_turn_is_recorded_on_its_account_until_the_reset() {
+    let reset = NOW + 3_600_000;
+    let e = stopped_with("Result: rate_limit", false, provider_limit(0, Some(reset))).await;
+    assert_provider_limited(&e, Some(reset as i64), true).await;
+}
+
+/// Self-repair R11: the same after the agent took turns and pushed work. The attempt is
+/// still uncharged and never announced to delivery; its pushed head stays the source the
+/// next attempt continues from. The provider named no reset, so the Setting decides.
+#[tokio::test]
+async fn a_provider_limit_after_turns_is_uncharged_and_keeps_the_pushed_work() {
+    let e = stopped_with("Result: rate_limit", true, provider_limit(3, None)).await;
+    assert_provider_limited(&e, None, false).await;
+    let pool = e.f.db.pool().await;
+    let mut db = pool.acquire().await.unwrap();
+    let priors = aq_profiled_state::replacement_sql::load(&mut db, e.f.selection.lineage.task_id)
+        .await
+        .unwrap();
+    let limits = aq_profiled_state::replacement::Limits {
+        max_attempts: 1,
+        max_uncharged_continuations: 0,
+    };
+    let assessment = aq_profiled_state::replacement::assess(&priors, &limits, NOW + 1);
+    assert_eq!(
+        assessment
+            .replacement()
+            .expect("verified continuation")
+            .retained_source_receipt
+            .id
+            .as_str(),
+        format!("aq.git-task-ref/{}", e.report.report_id)
     );
 }

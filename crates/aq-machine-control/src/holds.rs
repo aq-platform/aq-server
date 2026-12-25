@@ -98,7 +98,9 @@ pub fn phrase(code: &str) -> String {
         "replacement_policy_time_budget_exhausted" => {
             "the catalog retry policy's lineage time limit is reached"
         }
-        "never_granted_retry_bound_exhausted" => "too many of its offers were never granted",
+        "never_granted_retry_bound_exhausted" => {
+            "too many of its offers were never granted or failed to launch"
+        }
         "independent_delivery_pending" => {
             "an independent delivery decision is completing it through its stopped attempt's claim"
         }
@@ -1112,10 +1114,22 @@ async fn default_comment(
         .fetch_one(&mut *conn)
         .await?;
     let name = format!("aq.task-hold/{}/{earlier}", d.seen);
-    Ok((
-        Uuid::new_v5(&d.task, name.as_bytes()),
-        comment_body(d.reason),
-    ))
+    let mut body = comment_body(d.reason);
+    if d.reason == NEVER_GRANTED {
+        // What failed, so the reader need not open each attempt.
+        let errors = crate::attempts::launch_errors(conn, d.task, 5).await?;
+        if !errors.is_empty() {
+            body.push_str(" Distinct launch errors, newest first: ");
+            body.push_str(&numbered(&errors));
+        }
+    }
+    Ok((Uuid::new_v5(&d.task, name.as_bytes()), body))
+}
+
+fn numbered(errors: &[String]) -> String {
+    let listed = errors.iter().enumerate();
+    let listed: Vec<String> = listed.map(|(i, e)| format!("({}) {e}", i + 1)).collect();
+    listed.join("; ")
 }
 
 /// Posts a hold's stored comment (idempotent by its id) and marks it on record. A comment

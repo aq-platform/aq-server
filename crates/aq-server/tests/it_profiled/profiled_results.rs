@@ -398,6 +398,8 @@ async fn prepare_before_start(
     let stop = native_started::stop_request(&start);
     let report = ResultReport {
         agent_turns: None,
+        provider_limit: None,
+        started_head: None,
         schema_version: 1,
         operation_id: Uuid::new_v4(),
         identity: transport::WorkerIdentity {
