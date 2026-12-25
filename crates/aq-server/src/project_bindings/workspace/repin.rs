@@ -17,6 +17,15 @@
 use super::*;
 
 pub(crate) async fn repin(tx: &mut sqlx::PgConnection, target: &ProjectRecord) -> Result<()> {
+    // Absent on a schema older than workspace sources: no share to keep.
+    let present: bool =
+        sqlx::query_scalar("SELECT to_regclass('task_workspace_sources') IS NOT NULL")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db)?;
+    if !present {
+        return Ok(());
+    }
     let binding = &target.binding;
     let rows = sqlx::query(
         "SELECT s.home_project_id,s.task_id,s.state,s.approved_by,h.revision,h.binding,h.validated_at_ms,h.binding_observation

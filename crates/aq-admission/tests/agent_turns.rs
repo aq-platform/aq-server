@@ -46,10 +46,11 @@ fn provider_limit_and_started_head_are_optional_and_stay_out_of_the_schema() {
     );
     assert_eq!(serde_json::to_value(&read).unwrap(), sent);
     sent["provider_limit"] = json!({"retry": true});
-    assert!(serde_json::from_value::<ResultReport>(sent).is_err());
+    assert!(serde_json::from_value::<ResultReport>(sent.clone()).is_err());
+    sent["provider_limit"] = json!({});
     for bad in ["main", "A".repeat(40).as_str(), "a".repeat(41).as_str()] {
-        report.started_head = Some(bad.into());
-        assert!(aq_admission::result_record::validate_report(&report).is_err());
+        sent["started_head"] = json!(bad);
+        assert!(serde_json::from_value::<ResultReport>(sent.clone()).is_err());
     }
     let schema = transport_schema().to_string();
     assert!(!schema.contains("provider_limit") && !schema.contains("started_head"));
