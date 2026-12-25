@@ -37,8 +37,19 @@ project and `access: "read"`. AQ verifies the stored selected scope and current
 target revision. The returned approval and command audit identify the actual
 decision, revision, owner and scope. An identical retry returns the same source
 view and approval without another reapproval audit. A later target revision
-requires a fresh question. Repository or binding-generation changes remain
-refused; reapproval changes only the retained project revision.
+requires a fresh question. Repository, binding-generation and access changes
+remain refused.
+
+Reapproving an approved read share refreshes it: AQ re-resolves the target's
+current configured head (the main sync head with its retention, through the
+same path a new `task.workspace.request` uses), records it in
+`task_workspace_retained_bases`, and moves the share's `project_revision` and
+`commit_oid` together. This also applies when the share already sits at the
+current target revision but its commit is older than the head. The audit
+records `previous_commit_oid` and `commit_oid`. The task's next offer and
+launch mount the new commit at `/aq/projects/<target project id>`. A
+reapproval audited before commit refresh existed did not move the commit, so
+the same answered decision can refresh that share once more.
 
 The same answered choice also approves a pending expansion request. When the
 task is held on `workspace_expansion_approval_pending` and its source request
