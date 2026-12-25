@@ -27,6 +27,8 @@ mod handoff;
 mod hibernation;
 #[path = "native_offers/history_caps.rs"]
 mod history_caps;
+#[path = "native_offers/hold_ends.rs"]
+mod hold_ends;
 #[path = "native_offers/holds.rs"]
 mod holds;
 // Self-repair WS3: holds that end by themselves, and task.pause.
@@ -38,6 +40,9 @@ mod launches;
 mod lost;
 #[path = "native_offers/migration_conflict_retry.rs"]
 mod migration_conflict_retry;
+#[cfg(feature = "project_environments")]
+#[path = "native_offers/node_check.rs"]
+mod node_check;
 #[path = "native_offers/placement.rs"]
 mod placement;
 #[cfg(feature = "research_loops")]

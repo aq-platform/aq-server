@@ -2484,13 +2484,13 @@
             "items": { "$ref": "#/components/schemas/HumanDeliveryHold" }
           },
           "last_closure": {
-            "description": "The latest of the task's attempts that ended before its agent's first turn, and how: a no-grant closure (offer_expired, preparation_expired, cancelled, or worker_declined with the worker's stage and error as detail) or launch_failed (it stopped with no agent turn and no change; the worker's stop text is the detail). Neither is charged to the retry budget.",
+            "description": "The latest of the task's attempts that ended before its agent's first turn, and how: a no-grant closure (offer_expired, preparation_expired, cancelled, or worker_declined with the worker's stage and error as detail) launch_failed (it stopped with no agent turn and no change; the worker's stop text is the detail), provider_limited (a provider rate or quota limit ended it; its account is not offered until the reset) or launch_closed (the worker closed the granted launch before the agent started; its error is the detail). An expired window's detail is what the worker last reported. None is charged to the retry budget.",
             "type": "object",
             "additionalProperties": false,
             "required": ["attempt_id", "reason", "detail", "at_ms"],
             "properties": {
               "attempt_id": { "type": "string", "format": "uuid" },
-              "reason": { "enum": ["offer_expired", "preparation_expired", "cancelled", "worker_declined", "launch_failed"] },
+              "reason": { "enum": ["offer_expired", "preparation_expired", "cancelled", "worker_declined", "launch_failed", "provider_limited", "launch_closed"] },
               "detail": { "type": ["string", "null"] },
               "at_ms": { "type": "integer" }
             }
@@ -3734,7 +3734,18 @@
           "operation_id": { "type": "string", "format": "uuid" },
           "hold_id": { "type": "string", "format": "uuid" },
           "reason": { "type": "string", "minLength": 1, "maxLength": 2048 },
-          "actor": { "$ref": "#/components/schemas/HumanDeliveryHoldActor" },
+          "actor": {
+            "description": "Who withdrew the hold. AQ itself (kind aq) when the merge, deploy or task the hold's ends_on names has happened.",
+            "anyOf": [
+              { "$ref": "#/components/schemas/HumanDeliveryHoldActor" },
+              {
+                "type": "object",
+                "properties": { "kind": { "const": "aq" } },
+                "required": ["kind"],
+                "additionalProperties": false
+              }
+            ]
+          },
           "recorded_at_ms": { "type": "integer", "minimum": 1 }
         },
         "required": ["operation_id", "hold_id", "reason", "actor", "recorded_at_ms"],
@@ -3753,6 +3764,10 @@
           "owner": { "$ref": "#/components/schemas/HumanDeliveryHoldActor" },
           "activation": { "$ref": "#/components/schemas/HumanDeliveryHoldRevision" },
           "recorded_at_ms": { "type": "integer", "minimum": 1 },
+          "ends_on": {
+            "type": ["object", "null"],
+            "description": "The merge, deploy or task the hold waits for (task.delivery.hold until). AQ withdraws the hold when it has happened. Null when the hold ends only on a command."
+          },
           "active": { "type": "boolean" },
           "current_revision": { "$ref": "#/components/schemas/HumanDeliveryHoldRevision" },
           "withdrawal": {
@@ -4615,7 +4630,7 @@
           },
           {
             "type": "object",
-            "description": "Node `node_id` has not passed the project's `sandbox_check` Setting for `harness` at its current boot and worker build. Without `output_tail` its qualification job is queued or running; with it the commands failed there and `output_tail` is the last 4 KiB of their output. Kept until an offer of the task is published.",
+            "description": "Node `node_id` has not passed the project's `node_check` Setting for `harness` in the attempt's sandbox setup. Without `output_tail` its first qualification job is queued or running; with it the commands failed there, or could not run, and `output_tail` is the last 4 KiB of their output. Kept until an offer of the task is published.",
             "properties": {
               "code": {
                 "const": "node_not_qualified"

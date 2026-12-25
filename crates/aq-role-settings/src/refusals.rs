@@ -138,10 +138,10 @@ pub enum OfferRefusal {
         reason: String,
         action: String,
     },
-    /// Node `node_id` has not passed the project's `sandbox_check` for
-    /// `harness` at its current boot and worker build: its qualification job
-    /// is queued or running (`output_tail` absent), or the commands failed
-    /// there with this output.
+    /// Node `node_id` has not passed the project's `node_check` for `harness`
+    /// in this attempt's sandbox setup: its first qualification job is queued
+    /// or running (`output_tail` absent), or the commands failed there, or
+    /// could not run, with this output.
     NodeNotQualified {
         node_id: Uuid,
         harness: String,
@@ -638,12 +638,12 @@ impl OfferRefusal {
                 harness,
                 output_tail: None,
             } => format!(
-                "AQ does not offer this task on node {node_id} yet: the node is running the project's sandbox_check for {harness} first. It is offered there once the check passes."
+                "AQ does not offer this task on node {node_id} yet: the node is running the project's node_check for {harness} first. It is offered there once the check passes."
             ),
             Self::NodeNotQualified {
                 node_id, harness, ..
             } => format!(
-                "AQ does not offer this task on node {node_id}: the project's sandbox_check failed there for {harness} (output_tail). It runs again when main moves, the node reboots or updates, or the Setting changes; an empty sandbox_check qualifies every node."
+                "AQ does not offer this task on node {node_id}: the project's node_check failed there for {harness} (output_tail). It runs again when main moves, the node reboots or updates, or node_check or node_check_limit_secs changes; an empty node_check qualifies every node."
             ),
             Self::NodeLacksCapability { node_id, capability } => format!(
                 "AQ does not offer this task on node {node_id}: its worker does not register {capability}, which this task's start needs. Another node whose worker registers it gets the task; AQ rechecks when the worker registers again."

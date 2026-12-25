@@ -8,7 +8,7 @@ use sqlx::{Acquire, PgPool, Postgres, Row, Transaction, postgres::PgRow};
 use std::fmt::Debug;
 
 /// Rows read per source, oldest or largest first.
-const ROWS: i64 = 256;
+pub(super) const ROWS: i64 = 256;
 /// A playbook operation status that is a failure of its step.
 const FAILED: [&str; 6] = [
     "failed",
@@ -519,8 +519,12 @@ pub async fn gather(
             }
         }
     }
+    let running_since_ms =
+        now.saturating_sub(bound(worker_scope.offline_after_secs.saturating_mul(1000)));
+    let health = health::gather(db, now, limits, running_since_ms).await?;
     tx.commit().await?;
     Ok(Sources {
+        health,
         escalated,
         worker_slots,
         default_branch_checks,

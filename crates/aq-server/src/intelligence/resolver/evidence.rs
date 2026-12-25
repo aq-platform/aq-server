@@ -110,6 +110,9 @@ async fn eligible_credentials(
     #[cfg(feature = "provider_records")]
     crate::provider_records::mask(&mut membership, &mut credentials, false).await?;
     let time = now(state)?;
+    // An account a worker reported as limited is out of the pool until its reset.
+    crate::profiled_execution::provider_limit::mask(state, &mut membership, &mut credentials, time)
+        .await?;
     // A stored Codex login past the owner's age limit is a missing credential here.
     aq_login_store::mask_stale(
         &mut membership,

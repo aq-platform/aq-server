@@ -5,17 +5,18 @@ The base is the vendored aq-worker revision's sandbox OS (Debian Bookworm,
 Git, the patched tmux, bubblewrap, the `runner` 10001 and `agent` 10002 users)
 with that revision's `/opt/aq` runtime bundle (aq-worker, aq-session-host,
 aq-git, the `aq` CLI, Node and the pinned harnesses) copied in. Project
-environments are built on it, so the server needs its digest in
-`[environment_base]` before `environment try` and `environment.build` work.
+environments are built on it, so the server needs its digest in the Setting
+`global.environments.base` before `environment try` and `environment.build`
+work.
 
 Nothing here is new packaging: the worker's own `scripts/package-sandbox.py`
 renders the OS and runtime contexts from its committed `pins.json` and
 harness catalog. This script only supplies the public inputs it reads, writes
-the composing Dockerfile and renders the server's `[environment_base]` block.
+the composing Dockerfile and renders the value of the Setting.
 
   prepare --work DIR --server-checkout PATH   unpack the worker, fetch inputs, render contexts
   compose --os REF --runtime REF --output DIR   write the base's Dockerfile
-  block --image REF --manifest PATH [...]       print the `[environment_base]` TOML block
+  block --image REF --manifest PATH [--id ID]   print the Setting value `global.environments.base` as JSON
 """
 import argparse
 import hashlib
@@ -47,7 +48,6 @@ COMMIT_ENV = {
     "GIT_COMMITTER_NAME": "aq", "GIT_COMMITTER_EMAIL": "aq@localhost", "GIT_COMMITTER_DATE": "2000-01-01T00:00:00Z",
 }
 PINNED = re.compile(r"[a-z0-9][a-z0-9./:_-]*@sha256:[0-9a-f]{64}")
-SHA = re.compile(r"[0-9a-f]{40}")
 TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}")
 # What a base must hold (spec 0017 section 6.4); the worker's template
 # finalize check plus the OS, the users' ids and a runnable bundle.
@@ -208,28 +208,9 @@ def harnesses(manifest):
 
 
 def base(image, manifest, base_id=BASE_ID):
-    """The server's `[environment_base]` (aq_environments::commands::Base)."""
+    """The Setting value `global.environments.base` (aq_environments::commands::Base)."""
     require(TOKEN.fullmatch(base_id) is not None, "invalid base id")
     return {"id": base_id, "image": pinned(image, "the base image"), "harnesses": harnesses(manifest)}
-
-
-def toml_block(value, *, commit=None, os_image=None, runtime_image=None):
-    lines = ["# AQ base template (spec 0017 section 6.4)"
-             + (f", built by server-image.yml at {commit}" if commit else "") + ".",
-             "# Add this table to the server's vault config.toml and restart the server",
-             "# (docs/operations/environment-base.md)."]
-    if os_image and runtime_image:
-        lines += ["# Its parts, for a template builder's os_image and runtime_image:",
-                  f"#   os_image      = {json.dumps(pinned(os_image, 'the sandbox OS image'))}",
-                  f"#   runtime_image = {json.dumps(pinned(runtime_image, 'the sandbox runtime image'))}"]
-    lines += ["[environment_base]",
-              f"id = {json.dumps(value['id'])}",
-              f"image = {json.dumps(value['image'])}",
-              "harnesses = ["]
-    lines += [f"  {{ harness = {json.dumps(h['harness'])}, version = {json.dumps(h['version'])} }},"
-              for h in value["harnesses"]]
-    lines += ["]", ""]
-    return "\n".join(lines)
 
 
 def main(argv=None):
@@ -246,21 +227,14 @@ def main(argv=None):
     b.add_argument("--image", required=True)
     b.add_argument("--manifest", required=True, type=Path)
     b.add_argument("--id", default=BASE_ID)
-    b.add_argument("--os", dest="os_image")
-    b.add_argument("--runtime", dest="runtime_image")
-    b.add_argument("--commit")
-    b.add_argument("--json", type=Path, help="also write the block as JSON here")
     args = parser.parse_args(argv)
     if args.command == "prepare":
         print(json.dumps(prepare(args.work.resolve(), args.server_checkout.resolve()), sort_keys=True))
     elif args.command == "compose":
         compose(args.os_image, args.runtime_image, args.output)
     else:
-        require(args.commit is None or SHA.fullmatch(args.commit), "invalid commit")
         value = base(args.image, json.loads(args.manifest.read_text()), args.id)
-        if args.json:
-            args.json.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
-        print(toml_block(value, commit=args.commit, os_image=args.os_image, runtime_image=args.runtime_image), end="")
+        print(json.dumps(value, indent=2, sort_keys=True))
 
 
 if __name__ == "__main__":
