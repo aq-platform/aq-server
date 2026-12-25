@@ -1031,6 +1031,11 @@ protects `main` and the project's target (`protected_branch`); stale revisions
 return `revision_conflict`. A binding change advances its generation and the
 project revision, records an audit receipt, and lets held `git-branch` tasks
 re-evaluate on their next scheduling pass without editing their labels.
+Each generation such an approval commits is recorded as changing only
+`allowed_refs`. A result admitted under an older generation therefore still
+publishes, and `result.publication.reconcile` and `result.publication.redispatch`
+still recover it. A branch change or any other binding change records no such
+generation, and results pinned before it are still refused.
 For owner-authored PRs held as `pull_request_not_recorded`, approve the Home
 branch with `project.binding.refs.add`, then replace `git-pr:<number>` with
 `git-branch:<branch>`. See [task workspaces](task-workspaces.md) for commands.

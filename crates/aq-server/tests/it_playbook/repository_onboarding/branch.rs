@@ -194,6 +194,16 @@ async fn owner_moves_a_quiet_project_to_another_branch_and_retries_safely() {
     .await
     .unwrap();
     assert_eq!(audited, 1);
+    // A branch change is not a source approval: work pinned to the old
+    // generation stays fenced (task d4894acd).
+    let refs_only: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM repository_binding_ref_changes WHERE project_id=$1",
+    )
+    .bind(p.id)
+    .fetch_one(&p.o.env.pool)
+    .await
+    .unwrap();
+    assert_eq!(refs_only, 0);
     // Changing to the current branch is a no-op receipt.
     let (status, same) = p.change(&body(2, RELEASE)).await;
     assert_eq!(status, StatusCode::OK, "{same}");

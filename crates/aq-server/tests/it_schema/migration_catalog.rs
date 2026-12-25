@@ -346,3 +346,66 @@ async fn results_feed_upgrade_starts_empty_and_reopens() {
         .unwrap();
     assert!(migrate_profile(&pool, HIGHLIGHTS_FORMAT).await.is_err());
 }
+
+/// Task d4894acd: source approvals committed before the refs-only record keep
+/// results admitted before them publishable once the migration has run. A
+/// branch change in between is not backfilled and still fences them.
+#[tokio::test]
+async fn source_approvals_before_the_upgrade_are_recorded_as_refs_only() {
+    use aq_server::test_support::{TestDb, migrate_profile, migration};
+    use serde_json::json;
+    use uuid::Uuid;
+    let before = migration("repository_binding_ref_changes") - 1;
+    let db = TestDb::create().await;
+    let pool = db.pool().await;
+    migrate_profile(&pool, before).await.unwrap();
+    let (actor, project, repository) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO users(id,email,role,created_at) VALUES($1,'refs@localhost','owner',now())",
+    )
+    .bind(actor)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let binding = |generation: i64, target: &str| {
+        json!({"name":"refs","repository_id":repository,"repository_binding_generation":generation,
+            "publication":{"target":target}})
+    };
+    sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation) VALUES($1,4,$2,1,'{}')")
+        .bind(project).bind(binding(5, "refs/heads/release")).execute(&pool).await.unwrap();
+    // Revision 2: an approval; 3: a branch change; 4: a missing branch whose
+    // approval was restored (two generations).
+    for (revision, generation, target) in [
+        (1, 1, "refs/heads/main"),
+        (2, 2, "refs/heads/main"),
+        (3, 3, "refs/heads/release"),
+        (4, 5, "refs/heads/release"),
+    ] {
+        sqlx::query("INSERT INTO project_execution_binding_history(project_id,revision,record,actor_id,created_at_ms) VALUES($1,$2,$3,$4,$5)")
+            .bind(project).bind(revision as i64)
+            .bind(json!({"revision":revision,"binding":binding(generation, target)}))
+            .bind(actor).bind(1000 + revision as i64).execute(&pool).await.unwrap();
+    }
+    let refs = |revision: i64, generation: i64, disposition: &str| {
+        json!({"operation_id":Uuid::new_v4(),"project_id":project,"revision":revision,
+            "repository_binding_generation":generation,"allowed_refs":["refs/heads/main"],
+            "allowed_targets":["refs/heads/main"],"disposition":disposition,"refusal":null})
+    };
+    let branch = json!({"operation_id":Uuid::new_v4(),"project_id":project,"revision":3,
+        "branch":"release","target":"refs/heads/release","previous_target":"refs/heads/main",
+        "repository_binding_generation":3,"previous_generation":2,"disposition":"changed",
+        "allowed_refs":[],"allowed_targets":[]});
+    for response in [refs(2, 2, "changed"), branch, refs(4, 5, "refused")] {
+        sqlx::query("INSERT INTO project_execution_operations(actor_id,operation_id,payload_digest,response) VALUES($1,$2,repeat('a',64),$3)")
+            .bind(actor).bind(Uuid::new_v4()).bind(response).execute(&pool).await.unwrap();
+    }
+    migrate_profile(&pool, STATE_FORMAT_VERSION).await.unwrap();
+    let recorded: Vec<(i64, Uuid)> = sqlx::query_as(
+        "SELECT generation,project_id FROM repository_binding_ref_changes WHERE repository_id=$1 ORDER BY generation",
+    )
+    .bind(repository)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(recorded, [(2, project), (4, project), (5, project)]);
+}

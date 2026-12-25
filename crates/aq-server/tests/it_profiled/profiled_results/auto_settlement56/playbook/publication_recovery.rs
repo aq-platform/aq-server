@@ -2078,3 +2078,6 @@ mod admission_holds;
 
 #[path = "publication_recovery/fresh_pr.rs"]
 mod fresh_pr;
+
+#[path = "publication_recovery/binding_refs.rs"]
+mod binding_refs;
