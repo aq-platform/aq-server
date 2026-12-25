@@ -156,6 +156,47 @@ class BuildTests(Host):
             step.point_compose_at("server:new")
         self.assertEqual(self.cfg.compose_override.read_text(), text.replace("server:old", "server:new"))
 
+    def test_aq_git_is_recreated_only_when_the_release_pins_another_build(self):
+        text = "services:\n  server:\n    image: server:old\n  aq-git:\n    user: x\n    image: git:old\n"
+        self.cfg.compose_override.write_text(text)
+        self.cfg.compose_environment.write_text("{}")
+        labels = {"com.docker.compose.service": "aq-git", "com.docker.compose.project": "p",
+                  "com.docker.compose.project.working_dir": "/w", "com.docker.compose.project.config_files": "/w/c.yaml"}
+        running = {"Id": "git-1", "Image": "sha256:old", "Config": {"Image": "git:old", "Labels": labels}}
+        mounted = []  # a host mount over the binary: the container runs another aq-git than its image carries
+
+        def out(*args, data=None):
+            return {"cat": '{"binary_sha256": "built", "source_revision": "b"}',
+                    "sha256sum": ("other" if mounted else "built") + "  /usr/local/bin/aq-git"}[args[3]]
+        pins = {"sha256:old": {"source_revision": "a"}, "server:same": {"source_revision": "a"},
+                "server:new": {"source_revision": "b"}, "server:none": None}
+        step = release.Release(self.cfg, self.config, self.operation)
+        recreated = lambda: [c[-1] for c in self.commands if "--force-recreate" in c]  # noqa: E731
+        with patch.object(step, "git", return_value=running), patch.object(step, "git_pin", pins.get), \
+                patch.object(release, "out", out), contextlib.redirect_stdout(io.StringIO()):
+            step.refresh_git("server:same")
+            step.restore_git()
+            self.assertEqual((self.cfg.compose_override.read_text(), recreated()), (text, []))
+            with self.assertRaisesRegex(RuntimeError, "names no aq-git build"):
+                step.refresh_git("server:none")
+            step.refresh_git("server:new")
+            self.assertEqual(self.cfg.compose_override.read_text(), text.replace("git:old", "server:new"))
+            self.assertEqual(recreated(), ["aq-git"])
+            # A rollback puts the image line back, and the container too once it was recreated.
+            running["Config"]["Image"] = "server:new"
+            step.restore_git()
+            self.assertEqual((self.cfg.compose_override.read_text(), recreated()), (text, ["aq-git", "aq-git"]))
+            mounted.append(True)
+            with self.assertRaisesRegex(RuntimeError, "does not run the build its image carries"):
+                step.refresh_git("server:new")
+
+    def test_an_image_without_a_pinned_aq_git_build_names_none(self):
+        step = release.Release(self.cfg, self.config, self.operation)
+        with patch.object(release, "out", side_effect=subprocess.CalledProcessError(1, "docker")):
+            self.assertIsNone(step.git_pin("an image from before the pin file"))
+        with patch.object(release, "out", return_value='{"source_revision": "a"}'):
+            self.assertEqual(step.git_pin("server:new"), {"source_revision": "a"})
+
     def test_a_failed_step_leaves_its_reason_in_the_activation_log(self):
         step = release.Release(self.cfg, self.config, self.operation)
         with self.assertRaises(RuntimeError), step.logged():

@@ -8,8 +8,9 @@ aq-host-control runs the first five with the AQ_HOST_* variables
 comes from FILE (deploy/release.example.toml).
 
 build     qualify the commit and prepare its server and fleet images; nothing live changes
-activate  back up the database, switch the server, then roll the fleet
-rollback  put back the server, the fleet and, when a migration ran, the database
+activate  back up the database, recreate the central aq-git if the release pins another
+          build of it, switch the server, then roll the fleet
+rollback  put back the server, aq-git, the fleet and, when a migration ran, the database
 restart   recreate the server on the image it runs
 refresh   copy the live release's scripts and aq-host-control into scripts_dir/<commit>
 check     load the configuration and every sibling script (read-only)
@@ -43,6 +44,10 @@ FEATURES = "io.agent-q.supervisor-features"
 STATE_FORMAT = "io.agent-q.state-format"
 # The release's copy of these scripts in the server image (Dockerfile).
 IMAGE_SCRIPTS = "/usr/share/agent-q/host-control"
+# compose.yaml's central aq-git service runs the server image, which carries the aq-git build it pins.
+GIT_SERVICE = "aq-git"
+GIT_PIN = "/usr/share/agent-q/git-candidate.json"
+GIT_BUILD = "/usr/share/agent-q/aq-git-build.json"
 NATIVE_CLOSURE = ("/opt/claude/claude", "/opt/aq/bin/codex", "/opt/aq/bin/codex-code-mode-host",
                   "/opt/aq/bin/codex-path/rg", "/opt/aq/bin/codex-resources/bwrap")
 
@@ -256,15 +261,62 @@ class Release:
                         "--wait-timeout", "600", labels["com.docker.compose.service"]],
                        check=True, env={**os.environ, **doc(self.cfg.compose_environment)}, timeout=900)
 
-    def point_compose_at(self, ref):
+    def point_compose_at(self, ref, container=None):
+        """Name `ref` as the image of the service of `container` (the server's when not given)."""
         override = self.cfg.compose_override
         require(not override.is_symlink(), "The Compose override is a symlink")
         text = override.read_text()
-        service = re.escape(label(self.server(), "com.docker.compose.service"))
-        # The server service's own image line: the first one before the next service.
-        found = re.search(rf"(?m)^  {service}:\n(?:(?!^  \S).*\n)*?    image: (\S+)\n", text)
-        require(found, f"No server image line in {override}")
+        service = label(container or self.server(), "com.docker.compose.service")
+        # The service's own image line: the first one before the next service.
+        found = re.search(rf"(?m)^  {re.escape(service)}:\n(?:(?!^  \S).*\n)*?    image: (\S+)\n", text)
+        require(found, f"No image line of the service {service} in {override}")
         write(override, text[:found.start(1)] + ref + text[found.end(1):], override.stat().st_mode & 0o777)
+
+    def git(self):
+        """The central aq-git container of the server's Compose project."""
+        project = label(self.server(), "com.docker.compose.project")
+        found = out("docker", "ps", "-aq", "--filter", f"label=com.docker.compose.project={project}",
+                    "--filter", f"label=com.docker.compose.service={GIT_SERVICE}").split()
+        require(len(found) == 1, f"The Compose project {project} has {len(found)} {GIT_SERVICE} containers, not one")
+        return inspect(found[0])
+
+    def git_pin(self, ref):
+        """The aq-git build the image `ref` pins; None for an image that names none."""
+        with contextlib.suppress(subprocess.CalledProcessError, ValueError):
+            return json.loads(out("docker", "run", "--rm", "--network=none", "--read-only", "--pull=never",
+                                  "--entrypoint", "cat", ref, GIT_PIN))
+
+    def refresh_git(self, ref):
+        """Recreate the central aq-git on `ref` when that image pins another aq-git build than the one running.
+
+        While it restarts an agent's fetch or push is refused as unavailable; the same clone and grant work
+        again afterwards (aq-server test `a_node_fetches_and_pushes_again_after_aq_git_restarts`). aq-git
+        forgets its admission limits; the server hands them over again within a minute."""
+        running, wanted = self.git(), self.git_pin(ref)
+        require(wanted, f"The release image names no aq-git build ({GIT_PIN})")
+        if self.git_pin(running["Image"]) == wanted:
+            return
+        stage("refresh the central aq-git")
+        write(self.stage / "git-before", running["Config"]["Image"])
+        self.point_compose_at(ref, running)
+        self.compose_up(running)
+        # "Recreated" is not "running": a host mount over the binary would keep the old aq-git serving.
+        name = self.git()["Id"]
+        build = json.loads(out("docker", "exec", name, "cat", GIT_BUILD))
+        binary = out("docker", "exec", name, "sha256sum", "/usr/local/bin/aq-git").split()[0]
+        require(binary == build["binary_sha256"],
+                "aq-git does not run the build its image carries: remove the host mount that replaces /usr/local/bin/aq-git")
+        print("aq-git up at", build["source_revision"], flush=True)
+
+    def restore_git(self):
+        """Put back the aq-git image a refresh of this operation replaced."""
+        before = self.stage / "git-before"
+        if not before.exists():
+            return
+        running = self.git()
+        self.point_compose_at(before.read_text(), running)
+        if running["Config"]["Image"] != before.read_text():
+            self.compose_up(running)
 
     def switch_server(self, ref, sha):
         """Recreate only the server on `ref` and see it and its worker port up."""
@@ -338,6 +390,7 @@ class Release:
                 self.db.backup(dump)
                 write(self.stage / "backup", str(dump))
                 write(self.stage / "activation-started", "1")
+                self.refresh_git(ref)
                 stage("switch the server")
                 self.switch_server_and_workers(ref, plan["target"])
                 if plan["fleet_id"]:
@@ -428,6 +481,7 @@ class Release:
                     except WorkRecorded:
                         out("docker", "start", container)
                         raise
+                self.restore_git()
                 self.switch_server(plan["previous_ref"], plan["previous"])
                 if plan["fleet_id"]:
                     self.roll_fleet("restore")
