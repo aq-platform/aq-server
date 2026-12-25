@@ -986,6 +986,17 @@ async fn exercise_host9_decision_routes() {
     assert_eq!(status, StatusCode::OK, "{list}");
     let rows = list["decisions"].as_array().unwrap();
     assert_eq!(rows.len(), 3, "{list}");
+    // A paused project keeps its open questions readable.
+    let pause = |enabled: bool| {
+        sqlx::query("UPDATE project_execution_bindings SET binding=jsonb_set(binding,'{enabled}',$2) WHERE project_id=$1")
+            .bind(p.service.namespace.project_id)
+            .bind(json!(enabled))
+    };
+    let pool = p.f.db.pool().await;
+    pause(false).execute(&pool).await.unwrap();
+    let (status, paused) = call("GET", PATH, None, OWNER, false).await;
+    pause(true).execute(&pool).await.unwrap();
+    assert_eq!((status, &paused), (StatusCode::OK, &list));
     let by_question = |q: &str| rows.iter().find(|row| row["question"] == q).unwrap();
     let open = by_question("Is the spec ready?");
     assert_eq!(

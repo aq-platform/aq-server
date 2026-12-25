@@ -14,7 +14,12 @@ pub async fn read(
     let predecessor = predecessor?;
     let generation = i64::try_from(generation).ok()?;
     let mut tx = crate::bridge_tx(pool).await.ok()?;
-    let (report, published_head) = sqlx::query_as::<_, (Uuid, String)>(
+    let same_binding = aq_delivery::binding_refs::refs_only_sql(
+        "$5::uuid",
+        "(l.execution_spec#>>'{source,repository_binding_generation}')::bigint",
+        "$6::bigint",
+    );
+    let (report, published_head) = sqlx::query_as::<_, (Uuid, String)>(&format!(
         "SELECT h.report_id,p.head FROM execution_attempts a
          JOIN profiled_replacement_releases r USING(attempt_id,task_id)
          JOIN profiled_launches l USING(attempt_id)
@@ -24,11 +29,11 @@ pub async fn read(
          JOIN delivery_decisions d ON d.result_id=h.report_id AND d.task_id=a.task_id
          WHERE a.task_id=$3 AND a.attempt_id=$4 AND NOT a.holds_task
            AND d.decision IN ('held','returned') AND p.task_ref=g.task_ref AND p.head IS NOT NULL
-           AND l.execution_spec#>>'{lifecycle,project_id}'=$1::uuid::text
-           AND l.execution_spec#>>'{task,workspace_id}'=$2::uuid::text
-           AND g.repository_id=$5 AND l.execution_spec#>>'{source,repository_id}'=$5::uuid::text
-           AND l.execution_spec#>>'{source,repository_binding_generation}'=$6::bigint::text",
-    )
+           AND l.execution_spec#>>'{{lifecycle,project_id}}'=$1::uuid::text
+           AND l.execution_spec#>>'{{task,workspace_id}}'=$2::uuid::text
+           AND g.repository_id=$5 AND l.execution_spec#>>'{{source,repository_id}}'=$5::uuid::text
+           AND {same_binding}",
+    ))
     .bind(project)
     .bind(workspace)
     .bind(task)

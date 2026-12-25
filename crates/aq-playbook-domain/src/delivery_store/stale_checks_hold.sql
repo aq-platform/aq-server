@@ -7,7 +7,21 @@
  AND (
      SELECT o.status='conflict'
        AND o.request->>'pull_request'=m.pull_request::text
-       AND COALESCE(o.request->'check_target',m.target)=m.target
+       AND CASE
+         WHEN COALESCE(o.request->'check_target',m.target)=m.target THEN true
+         -- As aq_delivery::binding_refs::same_target_sql: only refs changed since.
+         WHEN jsonb_typeof(o.request#>'{check_target,git,binding_generation}')='number'
+         THEN (o.request->'check_target')-'git'=m.target-'git'
+          AND (o.request#>'{check_target,git}')-'binding_generation'=(m.target->'git')-'binding_generation'
+          AND (o.request#>>'{check_target,git,binding_generation}')::bigint
+              <(m.target#>>'{git,binding_generation}')::bigint
+          AND (SELECT count(*) FROM repository_binding_ref_changes c
+               WHERE c.repository_id=(m.target#>>'{git,repository_id}')::uuid
+                 AND c.generation>(o.request#>>'{check_target,git,binding_generation}')::bigint
+                 AND c.generation<=(m.target#>>'{git,binding_generation}')::bigint)
+              =(m.target#>>'{git,binding_generation}')::bigint
+               -(o.request#>>'{check_target,git,binding_generation}')::bigint
+         ELSE false END
        AND COALESCE(o.request->>'pull_request_head',o.request->>'result_head')
            <> x.receipt#>>'{merged,pull_request_head}'
      FROM playbook_host_operations o

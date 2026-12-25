@@ -419,6 +419,15 @@ Follow the [handoff procedure](../AGENTS.md#adding-a-migration) for the exact
 commands and managed checkout instructions. Never renumber or edit a migration
 already applied to a database. Add a new migration instead.
 
+A migration has no final number until it lands. Delivery numbers a branch's
+migrations after main's newest when it lands the result
+(`branch.renumber_migrations`), and the merge queue and main check that tree
+with the strict catalog rules above. A pull request is checked as it would
+land: each of its CI jobs that reads the migrations first runs
+`python3 scripts/renumber-migrations.py --base 'HEAD^1'` on its own checkout
+(the `land-migrations` step in `ci.yml`), so main taking the branch's number in
+the meantime fails no check and needs no push.
+
 For downstream projects, see [Version preparation during delivery](operations/version-preparation.md)
 for project settings, independent sequences, linked values and CI checks.
 

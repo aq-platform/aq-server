@@ -222,7 +222,12 @@ impl Task {
         };
         let git = GitTarget {
             repository_id,
-            binding_generation: identity.binding_generation,
+            binding_generation: crate::binding_refs::current(
+                &mut *db,
+                repository_id,
+                identity.binding_generation,
+            )
+            .await?,
         };
         let Some(target) = onboarded_target(&mut *db, self.project, git).await? else {
             return Ok(None);

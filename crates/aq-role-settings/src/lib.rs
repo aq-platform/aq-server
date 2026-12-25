@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 pub mod attempts;
 pub mod authoring;
+pub mod dashboard;
 pub mod delivery;
 pub mod driver;
 #[cfg(feature = "project_environments")]
@@ -33,10 +34,10 @@ pub mod tasks;
 pub use store::profiled_project_limit;
 pub use store::{
     activate_stored, active_snapshot, apply, apply_referenced, authoring_limits, check_binding,
-    delete, driver_limits, get, graph_limits, install_defaults, list, node_limits,
-    observation_limits, pin, release_finished_pins, save, save_limits, save_selection_defaults,
-    save_supervisor_document, selection_defaults, settings, snapshot, source_retention_limits,
-    startup, supervisor_document, unpin,
+    dashboard_limits, delete, driver_limits, get, graph_limits, install_defaults, list,
+    node_limits, observation_limits, pin, release_finished_pins, save, save_limits,
+    save_selection_defaults, save_supervisor_document, selection_defaults, settings, snapshot,
+    source_retention_limits, startup, supervisor_document, unpin,
 };
 pub use store::{delivery_limits, save_delivery_limits};
 #[cfg(feature = "project_environments")]
@@ -116,6 +117,9 @@ pub struct StoreLimits {
     /// Graph Context relationship bounds, read at each request.
     #[serde(default)]
     pub graph: graph::GraphLimits,
+    /// How long the dashboard's reads wait ([`dashboard`]).
+    #[serde(default)]
+    pub dashboard: dashboard::DashboardLimits,
     /// Maximum number of vault and stored profiled execution entries, counting
     /// an override and its vault entry once.
     #[serde(default = "default_profiled_projects")]
@@ -147,6 +151,7 @@ impl Default for StoreLimits {
             driver: driver::DriverLimits::default(),
             startup: startup::StartupLimits::default(),
             graph: graph::GraphLimits::default(),
+            dashboard: dashboard::DashboardLimits::default(),
             profiled_projects: default_profiled_projects(),
         }
     }

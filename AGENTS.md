@@ -81,6 +81,11 @@ again. Follow them in interactive sessions and in AQ task sessions.
   migrations are also serialized across processes by an advisory lock
   (`test_support::migration_slot`), because concurrent fresh migrations
   overflow PostgreSQL's shared lock table (error 53200).
+- **No test asserts how long something took.** `assert!(started.elapsed() <
+  limit)` fails on a busy machine, not on wrong code. Wait on a condition, or
+  pause the clock (`#[tokio::test(start_paused = true)]`) and `assert_eq!` the
+  exact time. `python3 scripts/check-timing-assertions.py` refuses such an
+  assert in CI; a wait loop (`if started.elapsed() < RUN_TIMEOUT`) passes.
 - **Doctests** are not run by nextest. CI runs `cargo test --workspace --doc`.
 - **Process-wide state is shared by a whole group under `cargo test`.** The
   modules of one binary run as threads of one process, so a `static`, an
@@ -116,6 +121,9 @@ matters.
 Numbers in `crates/aq-server/migrations/` must be unique and gap-free. Use
 a provisional number while developing. Follow the
 [database migration conventions](docs/development.md#database-migrations).
+A pull request's CI jobs number the branch's migrations after the
+base's newest in their own checkout, so main taking your number fails no check;
+delivery assigns the final number when the result lands.
 Tests name a migration by its description, never its number:
 `aq_server::test_support::migration("stall_settings")` returns the number, so
 a renumbered migration needs no test edit.

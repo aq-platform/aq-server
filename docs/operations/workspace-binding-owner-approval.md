@@ -1,5 +1,14 @@
 # Task-scoped workspace binding reapproval
 
+Most binding edits need none of this. When a target binding changes and its
+repository and binding generation do not, AQ pins the approved read sources
+again by itself and decides pending requests again
+([Target project policy](task-workspaces.md#target-project-policy)). An owner
+reapproval is for what that leaves held on `workspace_expansion_binding_stale`
+(a read share the target withdrew or turned into a request), for a request
+that still needs its owner, and for moving an approved share to the target's
+current head.
+
 A supervisor uses `question.ask` with its usual `project_id`, `task_id`,
 `operation_id`, `question`, `choices` and `recommended_choice`. Add
 `workspace_approval` to bind one choice before AQ presents it:
@@ -65,6 +74,19 @@ Choosing a denial option, free-text assent, an unanswered decision, a stale
 revision or another task's decision cannot authorize this operation. Explicit
 exact approval JSON remains supported for existing callers; a selected
 choice's display label is never parsed as authorization JSON.
+
+## Read access granted by a supervisor
+
+Setting `global.supervisor_limits.read_grants_enabled` (0 or 1, default 0,
+written by the owner) lets read-only access between projects be answered
+without an owner question. With it set to 1, a global supervisor or the owner
+calls `workspace.binding.reapprove` with the same home project, task,
+workspace, target project and `access: "read"`, and no `decision_id` or
+`decision_revision`. AQ approves the pending request, or refreshes the
+approved share, at the target's current revision; the target's sharing policy
+still decides whether the home project may request it. The audit row records
+the caller and a null decision. Write access always needs the answered owner
+decision.
 
 ## Historical Provider records decision
 

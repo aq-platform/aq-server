@@ -440,6 +440,7 @@ pub async fn in_flight(
 /// Filter before checking merge evidence. Otherwise PostgreSQL estimates
 /// the cost of that check across the entire history and can trigger JIT
 /// compilation while holding the attempt lock, even with no running rows.
+/// [`active_markers`] is this query with its `{same_target}` predicate.
 const ACTIVE_MARKERS: &str = "WITH running AS MATERIALIZED (
            SELECT o.operation_id,o.command_name,o.subject_id,o.request FROM playbook_host_operations o
            WHERE o.request#>>'{result_ready,result_id}'=$1::text AND o.status='running'
@@ -457,7 +458,7 @@ const ACTIVE_MARKERS: &str = "WITH running AS MATERIALIZED (
                      x.report_id=m.result_id AND m.task_id=x.task_id
                      AND m.project_id::text=o.request#>>'{result_ready,project_id}'
                      AND m.attempt_id=x.attempt_id AND m.attempt_id::text=o.request#>>'{result_ready,attempt_id}'
-                     AND m.target=o.request->'merge_target'
+                     AND {same_target}
                      AND m.pull_request::text=o.request->>'pull_request'
                      AND m.expected_head_sha=o.request->>'expected_head_sha'
                      AND x.receipt#>>'{merged,pull_request_head}'=
@@ -483,6 +484,11 @@ const ACTIVE_MARKERS: &str = "WITH running AS MATERIALIZED (
            WHERE p.report_id=$1 AND q.publication_operation_id IS NULL
              AND q.request->'identity'=x.receipt->'identity'";
 
+fn active_markers() -> String {
+    let same = crate::binding_refs::same_target_sql("o.request->'merge_target'", "m.target");
+    ACTIVE_MARKERS.replace("{same_target}", &same)
+}
+
 /// The operation holding publication authority, used to identify the recovery blocker.
 /// A dispatch can consume the queued first request before its Git answer is known.
 /// Keep that dispatch visible when evaluating retirement against an external merge.
@@ -497,10 +503,11 @@ pub async fn in_flight_operation(
 ) -> sqlx::Result<Option<Uuid>> {
     stale::resolve(&mut *db, report).await?;
     sqlx::query_scalar(&format!(
-        "SELECT operation_id FROM ({ACTIVE_MARKERS}) active
+        "SELECT operation_id FROM ({}) active
          WHERE NOT EXISTS(SELECT 1 FROM retained_publication_stale_markers s
                           WHERE s.marker_id=active.operation_id AND s.report_id=$1)
-         ORDER BY operation_id LIMIT 1"
+         ORDER BY operation_id LIMIT 1",
+        active_markers()
     ))
     .bind(report)
     .bind(superseded)
@@ -1190,14 +1197,15 @@ async fn host_published(db: &mut PgConnection, request: &Value) -> Result<Option
     ) else {
         return Ok(None);
     };
+    let same = crate::binding_refs::same_target_sql("request->'publication_target'", "$6::jsonb");
     Ok(sqlx::query_scalar(
-        "SELECT operation_id FROM playbook_host_operations
+        &format!("SELECT operation_id FROM playbook_host_operations
          WHERE command_name='branch.publish' AND status='published' AND subject_id=$1
-           AND request#>>'{result_ready,task_id}'=$1 AND request#>>'{result_ready,project_id}'=$2
-           AND request#>>'{result_ready,attempt_id}'=$3 AND request#>>'{result_ready,result_id}'=$4
+           AND request#>>'{{result_ready,task_id}}'=$1 AND request#>>'{{result_ready,project_id}}'=$2
+           AND request#>>'{{result_ready,attempt_id}}'=$3 AND request#>>'{{result_ready,result_id}}'=$4
            AND request->>'result_head'=$5 AND output->>'head'=$5
-           AND request->'publication_target' IS NOT DISTINCT FROM $6::jsonb
-         ORDER BY completed_at_ms,operation_id LIMIT 1",
+           AND (request->'publication_target' IS NOT DISTINCT FROM $6::jsonb OR {same})
+         ORDER BY completed_at_ms,operation_id LIMIT 1"),
     )
     .bind(task)
     .bind(project)

@@ -61,7 +61,7 @@ pub(crate) const GROUPS: &[Spec] = &[
     spec(
         Group::StoreLimits,
         "global.store_limits",
-        "Role store limits: documents, snapshots, receipts, journal, playbook driver, startup text, graph",
+        "Role store limits: documents, snapshots, receipts, journal, playbook driver, startup text, graph, dashboard (overview_source_budget_ms: how long the Overview waits for one source, 0 for no limit)",
         Some("settings.profiles.limits.show"),
         Some("/api/settings/profiles/limits"),
     ),
@@ -96,7 +96,7 @@ pub(crate) const GROUPS: &[Spec] = &[
     spec(
         Group::Node,
         "global.node_limits",
-        "Node limits: sandbox headroom, build-cache keys, deferral attention",
+        "Node limits: sandbox headroom, build-cache keys, deferral attention, harness bundles, recovery passes (recovery_pass_limit: 0 never holds for the count; set it only after every node runs a worker that knows it)",
         Some("settings.node_limits.show"),
         Some("/api/settings/node-limits"),
     ),
@@ -173,6 +173,7 @@ fn selection_value(defaults: &SelectionDefaults) -> Result<Value> {
     value["launch_failure_streak_limit"] = json!(defaults.launch_failure_streak_limit);
     value["offer_window_ms"] = json!(defaults.offer_window_ms);
     value["preparation_window_ms"] = json!(defaults.preparation_window_ms);
+    value["provider_limit_recheck_ms"] = json!(defaults.provider_limit_recheck_ms);
     Ok(value)
 }
 

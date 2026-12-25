@@ -29,12 +29,27 @@ pub use store::Row;
 pub const MAX_INSTRUCTIONS_BYTES: usize = 256 * 1024;
 /// Largest `Request::input`, in bytes.
 pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
-/// Allowed `Request::deadline_ms`, counted from submission.
+/// Allowed `Request::deadline_ms`, counted from submission. Agent work
+/// ([`Request::agent`]) has the same least deadline and none largest but
+/// [`NO_DEADLINE_MS`]: its caller's Setting decides.
 pub const DEADLINE_MS: std::ops::RangeInclusive<u64> = 1_000..=900_000;
-/// Allowed `Request::deadline_ms` of agent work ([`Request::agent`]).
-pub const AGENT_DEADLINE_MS: std::ops::RangeInclusive<u64> = 1_000..=1_800_000;
-/// Allowed [`AgentWork::max_turns`].
-pub const AGENT_MAX_TURNS: std::ops::RangeInclusive<u32> = 1..=400;
+/// The `Request::deadline_ms` of agent work that stands for no deadline: a
+/// hundred years. A caller whose own limit is switched off submits it
+/// ([`limit_or`]), so budgets, the sweep and the runner's timer stay plain
+/// arithmetic. Such a run ends only when its agent does: the sweep, which
+/// notices a dead runner by the budget, does not reach it.
+pub const NO_DEADLINE_MS: u64 = 100 * 365 * 86_400_000;
+/// The `Request::max_output_bytes` of agent work that stands for no limit.
+pub const NO_OUTPUT_LIMIT: u64 = i64::MAX as u64;
+
+/// A caller's `limit` as a request carries it: `none` when it is 0 (no
+/// limit) or larger than `none`.
+pub fn limit_or(limit: u64, none: u64) -> u64 {
+    match limit {
+        0 => none,
+        limit => limit.min(none),
+    }
+}
 /// The file in the workspace an agent's answer is read from; it is the raw
 /// answer `validate::answer` checks, at most `Request::max_output_bytes`.
 pub const AGENT_OUTCOME: &str = "out/outcome.json";
@@ -48,10 +63,9 @@ pub const AGENT_FALLBACK_RESERVE_MS: i64 = 300_000;
 pub const TRANSCRIPT_BYTES: usize = 262_144;
 /// Most bytes of one transcript item (its JSON object).
 pub const TRANSCRIPT_ITEM_BYTES: usize = 2048;
-/// Allowed `Request::max_output_bytes`.
+/// Allowed `Request::max_output_bytes`. The outcome file of agent work has
+/// none largest but [`NO_OUTPUT_LIMIT`].
 pub const MAX_OUTPUT_BYTES: std::ops::RangeInclusive<u64> = 1..=1_048_576;
-/// Largest outcome file agent work may leave (the engine's outcome bound).
-pub const AGENT_MAX_OUTPUT_BYTES: std::ops::RangeInclusive<u64> = 1..=4_194_304;
 /// The smallest candidate budget, unless less time is left to the deadline.
 pub const MIN_CANDIDATE_BUDGET_MS: i64 = 30_000;
 /// The shortest deadline a retry of a failed run gets, and the deadline of
@@ -240,15 +254,12 @@ pub struct AgentWork {
     /// Workspace files by relative path (`/`-separated, no `.` or `..`
     /// segment), within [`AgentWork::check_size`] when submitted.
     pub files: BTreeMap<String, String>,
-    /// Within [`AGENT_MAX_TURNS`].
+    /// Turns the harness may take; 0 is no limit.
     pub max_turns: u32,
 }
 
 impl AgentWork {
     fn validate(&self) -> Result<()> {
-        if !AGENT_MAX_TURNS.contains(&self.max_turns) {
-            return Err(invalid("agent max_turns must be between 1 and 400"));
-        }
         self.files
             .keys()
             .try_for_each(|path| self.validate_path(path))
@@ -311,24 +322,22 @@ impl Request {
         if self.input.len() > MAX_INPUT_BYTES {
             return Err(invalid("input exceeds 1 MiB"));
         }
-        let deadlines = match &self.agent {
-            Some(_) => AGENT_DEADLINE_MS,
-            None => DEADLINE_MS,
+        let (low, high, outputs) = match &self.agent {
+            Some(_) => (*DEADLINE_MS.start(), NO_DEADLINE_MS, NO_OUTPUT_LIMIT),
+            None => (
+                *DEADLINE_MS.start(),
+                *DEADLINE_MS.end(),
+                *MAX_OUTPUT_BYTES.end(),
+            ),
         };
-        if !deadlines.contains(&self.deadline_ms) {
-            let (low, high) = deadlines.into_inner();
+        if !(low..=high).contains(&self.deadline_ms) {
             return Err(Error::Invalid(format!(
                 "deadline_ms must be between {low} and {high}"
             )));
         }
-        let outputs = match &self.agent {
-            Some(_) => AGENT_MAX_OUTPUT_BYTES,
-            None => MAX_OUTPUT_BYTES,
-        };
-        if !outputs.contains(&self.max_output_bytes) {
+        if !(1..=outputs).contains(&self.max_output_bytes) {
             return Err(Error::Invalid(format!(
-                "max_output_bytes must be between 1 and {}",
-                outputs.end()
+                "max_output_bytes must be between 1 and {outputs}"
             )));
         }
         match &self.agent {
@@ -647,7 +656,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_work_allows_thirty_minutes_and_bounds_its_paths() {
+    fn agent_work_has_no_largest_deadline_turns_or_outcome_and_bounds_its_paths() {
         let ok = agent_request(
             &[("doc.md", "# Doc"), ("guide/language.md", "x")],
             200,
@@ -659,10 +668,19 @@ mod tests {
             ..ok.clone()
         };
         assert!(answer_only.validate().is_err(), "900 s is the answer limit");
+        // What a caller's Settings allow, and its limits switched off.
+        let mut unlimited = agent_request(&[], 0, limit_or(0, NO_DEADLINE_MS));
+        unlimited.max_output_bytes = limit_or(0, NO_OUTPUT_LIMIT);
+        for good in [agent_request(&[], 4_000, 7_200_000), unlimited] {
+            assert!(good.validate().is_ok(), "{}", good.deadline_ms);
+            // The deadline is a time a database row and a timer can hold.
+            assert!(i64::try_from(good.deadline_ms).is_ok_and(|ms| ms < i64::MAX / 1_000_000));
+        }
+        assert_eq!(limit_or(u64::MAX, NO_DEADLINE_MS), NO_DEADLINE_MS);
+        assert_eq!(limit_or(1_800_000, NO_DEADLINE_MS), 1_800_000);
         for (bad, why) in [
-            (agent_request(&[], 200, 1_800_001), "deadline"),
-            (agent_request(&[], 0, 60_000), "no turns"),
-            (agent_request(&[], 401, 60_000), "too many turns"),
+            (agent_request(&[], 200, 999), "deadline under a second"),
+            (agent_request(&[], 200, NO_DEADLINE_MS + 1), "deadline"),
             (agent_request(&[("/etc/passwd", "")], 1, 60_000), "absolute"),
             (agent_request(&[("a/../../b", "")], 1, 60_000), "dot dot"),
             (agent_request(&[("./a", "")], 1, 60_000), "dot"),

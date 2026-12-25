@@ -12,7 +12,7 @@
     {
       "path": "artifacts/control.compatibility-sha256.json",
       "bytes": 6252,
-      "sha256": "d68f3978aa6ae111440f730930070896fdf546912a0db02a8f4ee01afa716c06",
+      "sha256": "15ac547b99a6eaaa990950d0f0cbe8b471be64d7d2ee53e52cb87542117fa8af",
       "prefix": false
     },
     {
@@ -54,7 +54,7 @@
     {
       "path": "artifacts/granted-closure.compatibility-sha256.json",
       "bytes": 12171,
-      "sha256": "b5017534a085e8d66b91f98fdb123f6d01327e228df52a0cc15350720d8dd64c",
+      "sha256": "02d3b338d7824d1dfebaaf8da44b5fd13d40a9c5801bd744e70f01570cc923a4",
       "prefix": false
     },
     {
@@ -311,8 +311,8 @@
     },
     {
       "path": "src/transport.rs",
-      "bytes": 35590,
-      "sha256": "f75d5efedd44067ce7e6240f9ad21e9eafd595d46e536efe07a82d197c4259c9",
+      "bytes": 36551,
+      "sha256": "677241a92df5427ff1a83f09de97a6b0af0472f09c205e8b4fed100053700fd1",
       "prefix": false
     },
     {

@@ -91,13 +91,33 @@ pub const PATTERNS: &[Pattern] = &[
         "project.<id>.sandbox_check",
         Class::Delegable,
         "command_list",
-        "Default []: every node qualifies. Up to 32 shell commands of at most 4096 bytes each. A node takes the project's work only after they pass in its sandbox; agents run them before handing back.",
+        "Default []. A list of shell commands, held to global.playbooks.sandbox_check_max_commands and sandbox_check_max_command_bytes. Agents are told to run them before handing back. No node is gated on them: that is node_check.",
+    ),
+    pattern(
+        "project.<id>.node_check",
+        Class::Delegable,
+        "command_list",
+        "Default []: every node qualifies. A list of shell commands, held to the same two limits as sandbox_check. A node takes the project's work only after they pass in its sandbox. Test the node only (toolchain, PostgreSQL, browser); do not build or test the project's main.",
+    ),
+    pattern(
+        "project.<id>.node_check_limit_secs",
+        Class::Delegable,
+        "integer",
+        "Nonnegative whole number of seconds; default 600; 0 is no limit. A node stops the project's node_check after this long and reports a failure.",
+    ),
+    pattern(
+        "global.playbooks.sandbox_check_max_commands",
+        Class::Global,
+        "integer",
+        "Nonnegative whole number; default 32; 0 is no limit. Commands one project's sandbox_check or node_check may list.",
+    ),
+    pattern(
+        "global.playbooks.sandbox_check_max_command_bytes",
+        Class::Global,
+        "integer",
+        "Nonnegative whole number; default 4096; 0 is no limit. Bytes of one sandbox_check or node_check command.",
     ),
 ];
-
-/// The most commands, and bytes per command, of `project.<id>.sandbox_check`.
-const MAX_SANDBOX_COMMANDS: usize = 32;
-const MAX_SANDBOX_COMMAND_BYTES: usize = 4096;
 
 fn default_value(pattern: &Pattern) -> Value {
     match pattern.key {
@@ -107,7 +127,10 @@ fn default_value(pattern: &Pattern) -> Value {
         "project.<id>.delivery.required_checks" => Value::Null,
         "project.<id>.delivery.renumber_migrations" => json!(false),
         "project.<id>.delivery.max_check_runs" => json!(5),
-        "project.<id>.sandbox_check" => json!([]),
+        "project.<id>.sandbox_check" | "project.<id>.node_check" => json!([]),
+        "project.<id>.node_check_limit_secs" => json!(600),
+        "global.playbooks.sandbox_check_max_commands" => json!(32),
+        "global.playbooks.sandbox_check_max_command_bytes" => json!(4096),
         _ => json!(3),
     }
 }
@@ -126,7 +149,28 @@ async fn stored(
     )
 }
 
-fn validate_value(pattern: &Pattern, value: &Value) -> bool {
+/// `(most commands, most bytes of one)` a `sandbox_check` or `node_check` may
+/// hold, from the two `sandbox_check_max_*` Settings; 0 is no limit.
+async fn sandbox_check_limits(conn: &mut PgConnection) -> Result<(u64, u64), Error> {
+    let mut limits = [0; 2];
+    let settings = PATTERNS
+        .iter()
+        .filter(|p| p.key.starts_with("global.playbooks.sandbox_check_max_"));
+    for (limit, pattern) in limits.iter_mut().zip(settings) {
+        *limit = stored(conn, pattern.key, pattern)
+            .await?
+            .0
+            .as_u64()
+            .unwrap_or(0);
+    }
+    Ok((limits[0], limits[1]))
+}
+
+fn within(limit: u64, value: usize) -> bool {
+    limit == 0 || value as u64 <= limit
+}
+
+fn validate_value(pattern: &Pattern, value: &Value, sandbox_check: (u64, u64)) -> bool {
     match pattern.value_type {
         "string" => value
             .as_str()
@@ -134,11 +178,11 @@ fn validate_value(pattern: &Pattern, value: &Value) -> bool {
         "boolean" => value.is_boolean(),
         "integer" => value.as_i64().is_some_and(|n| n >= 0),
         "command_list" => value.as_array().is_some_and(|commands| {
-            commands.len() <= MAX_SANDBOX_COMMANDS
+            within(sandbox_check.0, commands.len())
                 && commands.iter().all(|c| {
                     c.as_str().is_some_and(|c| {
                         !c.trim().is_empty()
-                            && c.len() <= MAX_SANDBOX_COMMAND_BYTES
+                            && within(sandbox_check.1, c.len())
                             && !c.contains('\0')
                     })
                 })
@@ -278,7 +322,11 @@ impl Backend for Settings<'_> {
             });
         }
         let value = &request.set.value;
-        if !validate_value(pattern, value) {
+        let sandbox_check = match pattern.value_type {
+            "command_list" => sandbox_check_limits(&mut tx).await?,
+            _ => (0, 0),
+        };
+        if !validate_value(pattern, value, sandbox_check) {
             return Err(Error::invalid(key, pattern.grammar));
         }
         validate_assignment(&mut tx, request.member, value).await?;
@@ -334,6 +382,18 @@ pub async fn project_facts(conn: &mut PgConnection, project: Uuid) -> Result<Val
         let key = pattern.base(Some(project));
         facts.insert(fact.into(), stored(conn, &key, pattern).await?.0);
     }
+    // Global, and the bound the host puts on every check wait.
+    let wait: Option<i64> = sqlx::query_scalar(
+        "SELECT (delivery_limits->>'longest_check_wait_ms')::bigint FROM role_settings WHERE singleton",
+    )
+    .fetch_optional(&mut *conn)
+    .await?
+    .flatten();
+    let default = aq_role_settings::delivery::DeliveryLimits::default().longest_check_wait_ms;
+    facts.insert(
+        "longest_check_wait_ms".into(),
+        json!(wait.map_or(default, |ms| ms as u64)),
+    );
     let binding: Option<(Uuid,i64)> = sqlx::query_as(
         "SELECT (binding->>'repository_id')::uuid,(binding->>'repository_binding_generation')::bigint FROM project_execution_bindings WHERE project_id=$1",
     ).bind(project).fetch_optional(&mut *conn).await?;
