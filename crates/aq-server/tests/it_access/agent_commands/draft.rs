@@ -4,6 +4,7 @@ use aq_agent_grants::resolve::ProjectGrants;
 mod nodes;
 use nodes::Nodes;
 mod creation;
+mod dependency_findings;
 mod reservation;
 mod review;
 pub(super) struct Case {

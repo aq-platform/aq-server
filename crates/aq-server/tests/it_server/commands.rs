@@ -149,6 +149,10 @@ fn route_constants() -> BTreeMap<(&'static str, &'static str), String> {
             "/v1/worker/profiled/material/refresh".to_string(),
         ),
         (
+            ("dependency_findings.rs", "PATH"),
+            registry_agent_path("task.dependency.report"),
+        ),
+        (
             ("terminal_retention.rs", "contract::ROUTE"),
             aq_profiled_state::terminal_retention::ROUTE.to_string(),
         ),

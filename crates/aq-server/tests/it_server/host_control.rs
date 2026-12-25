@@ -107,6 +107,7 @@ enabled=true
 spool_dir={:?}
 repository={:?}
 fetch=false
+worker_rollout_enabled=true
 "#,
         spool.path().display().to_string(),
         checkout.path().display().to_string()
@@ -147,6 +148,70 @@ fetch=false
         main,
         side,
     }
+}
+
+#[tokio::test]
+async fn worker_rollout_requires_a_receiver_for_every_machine_that_needs_the_revision() {
+    let f = started().await;
+    f.settings(true, true, 0).await;
+    let old = "a".repeat(40);
+    let new = "b".repeat(40);
+    let canary = Uuid::new_v4();
+    let fleet = Uuid::new_v4();
+    for (id, machine, revision) in [
+        (canary, "canary", &old),
+        (fleet, "fleet", &old),
+        (Uuid::new_v4(), "already-current", &new),
+    ] {
+        sqlx::query(
+            "INSERT INTO nodes(id,name,credential_hash,worker_version,protocol_version,enrolled_at,machine_key,slot)
+             VALUES ($1,$2,$3,$4,1,now(),$2,1)",
+        )
+        .bind(id)
+        .bind(machine)
+        .bind(id.to_string())
+        .bind(format!("0.1.0+{revision}"))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    }
+    let register_receiver = |node| {
+        sqlx::query(
+            "INSERT INTO worker_diagnostic_receivers(node_id,seen_at_ms,version,features)
+             VALUES ($1,$2,1,'[\"receiver_update_v1\"]')",
+        )
+        .bind(node)
+        .bind(T0)
+        .execute(&f.pool)
+    };
+    register_receiver(canary).await.unwrap();
+    let operation = Uuid::new_v4();
+    let request = json!({"operation_id":operation,"canary_node_id":canary,"revision":new,"reason":"verified release"});
+    let (status, body) = f
+        .call("POST", "/api/worker-rollouts", Some(request.clone()))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body.to_string()
+            .contains("fleet needs a hosted update receiver")
+    );
+    assert!(f.spool().pending().unwrap().is_empty());
+
+    register_receiver(fleet).await.unwrap();
+    let (status, body) = f.call("POST", "/api/worker-rollouts", Some(request)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let machines: Vec<_> = body["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|target| target["worker"]["machine"].as_str().unwrap())
+        .collect();
+    assert_eq!(machines, ["canary", "fleet"]);
+    assert_eq!(body["state"], "canary");
+    assert_eq!(
+        f.restart(Uuid::new_v4(), "open rollout").await.0,
+        StatusCode::CONFLICT
+    );
 }
 
 impl Fixture {
@@ -987,6 +1052,35 @@ async fn an_operation_the_host_never_answers_times_out_and_is_withdrawn() {
     // The next request is no longer blocked by it.
     assert_eq!(
         f.restart(Uuid::new_v4(), "again").await.0,
+        StatusCode::ACCEPTED
+    );
+}
+
+#[tokio::test]
+async fn a_claimed_deploy_keeps_its_restart_guard_after_the_request_deadline() {
+    let f = started().await;
+    f.settings(true, true, 0).await;
+    let operation = Uuid::new_v4();
+    assert_eq!(f.deploy(operation, &f.main).await.0, StatusCode::ACCEPTED);
+    let request = f.request_of(operation);
+    assert!(f.spool().claim(operation).unwrap());
+    f.now.store(T0 + 1_800_001, Ordering::SeqCst);
+    let boot = restarted();
+    assert_eq!(
+        server_control::settle_open(&f.state, &boot).await.unwrap(),
+        None
+    );
+    let (status, refusal) = f.restart(Uuid::new_v4(), "independent restart").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
+    assert_eq!(refusal["error"], "in_progress");
+    let receipt = Receipt::new(&request, Outcome::Failed, Some(ErrorCode::BuildFailed));
+    f.spool().write_receipt(&receipt).unwrap();
+    assert_eq!(
+        server_control::settle_open(&f.state, &boot).await.unwrap(),
+        Some(operation)
+    );
+    assert_eq!(
+        f.restart(Uuid::new_v4(), "deploy settled").await.0,
         StatusCode::ACCEPTED
     );
 }

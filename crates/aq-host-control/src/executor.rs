@@ -23,6 +23,14 @@ use std::time::Duration;
 /// What the host can do. Each step's error is the text it leaves in the receipt.
 #[async_trait]
 pub trait Steps: Send + Sync {
+    /// Runs the published server image installer, including its own database rollback.
+    async fn deploy_image(&self, _request: &Request) -> Option<Result<(), String>> {
+        None
+    }
+    /// Installs the published worker revision using the receiver for one machine.
+    async fn update_worker(&self, _request: &Request, _commit: &str) -> Result<(), String> {
+        Err("worker updates are not configured on the host".into())
+    }
     /// Builds or fetches `commit`; the running build is untouched.
     async fn build(&self, request: &Request, commit: &str) -> Result<(), String>;
     /// Runs the schema migrations `commit` needs, if the host does so apart from boot.
@@ -140,6 +148,19 @@ async fn run(steps: &dyn Steps, request: &Request, now_ms: &(dyn Fn() -> i64 + S
                     "the request names no valid commit",
                 );
             };
+            if let Some(result) = steps.deploy_image(request).await {
+                return match result {
+                    Ok(()) => finish(
+                        request,
+                        Outcome::Succeeded,
+                        None,
+                        "published image deployed",
+                        Some(commit.into()),
+                        now_ms(),
+                    ),
+                    Err(detail) => fail(ErrorCode::ActivationFailed, &detail),
+                };
+            }
             start(Phase::Build);
             if let Err(e) = steps.build(request, commit).await {
                 return fail(ErrorCode::BuildFailed, &e);
@@ -202,6 +223,31 @@ async fn run(steps: &dyn Steps, request: &Request, now_ms: &(dyn Fn() -> i64 + S
                 // Said first: the cause's detail may already fill the bound.
                 let detail = format!("the rollback did not restore a healthy server; {detail}");
                 fail(ErrorCode::RollbackFailed, &detail)
+            }
+        }
+        Kind::WorkerUpdate => {
+            let Some(commit) = request.commit.as_deref().filter(|c| valid_commit(c)) else {
+                return fail(
+                    ErrorCode::InvalidCommit,
+                    "the request names no valid worker commit",
+                );
+            };
+            if !request.worker.as_ref().is_some_and(|worker| worker.valid())
+                || !request.previous_commit.as_deref().is_some_and(valid_commit)
+            {
+                return fail(ErrorCode::ActivationFailed, "invalid worker update target");
+            }
+            start(Phase::Activate);
+            match steps.update_worker(request, commit).await {
+                Ok(()) => finish(
+                    request,
+                    Outcome::Succeeded,
+                    None,
+                    "worker revision confirmed by the receiver",
+                    Some(commit.into()),
+                    now_ms(),
+                ),
+                Err(detail) => fail(ErrorCode::ActivationFailed, &detail),
             }
         }
     }
@@ -287,6 +333,7 @@ mod tests {
             requested_at_ms: 1_000,
             expires_at_ms: 10_000,
             reason: "merged fixes".into(),
+            worker: None,
         }
     }
     async fn run(fake: &Fake, kind: Kind) -> Receipt {
