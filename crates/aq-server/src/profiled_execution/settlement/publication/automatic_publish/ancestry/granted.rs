@@ -359,16 +359,29 @@ async fn scope_for(
     binding: crate::project_bindings::domain::ProjectBinding,
 ) -> Result<Scope> {
     let admitted = &r.spec.source;
-    let identity = (
-        admitted.repository_id,
-        admitted.repository_binding_generation,
-    );
     if !binding.enabled
-        || (binding.repository_id, binding.repository_binding_generation) != identity
+        || binding.repository_id != admitted.repository_id
         || binding.graph_workspace_id != r.spec.task.workspace_id
     {
         return Err(refused("repository binding changed"));
     }
+    // A later generation that only changed Home source approvals keeps the
+    // result's target; Git reads then use the current generation (task d4894acd).
+    if !aq_delivery::binding_refs::refs_only(
+        &mut *state.store.pool.acquire().await.map_err(db)?,
+        admitted.repository_id,
+        admitted.repository_binding_generation,
+        binding.repository_binding_generation,
+    )
+    .await
+    .map_err(db)?
+    {
+        return Err(refused("repository binding changed"));
+    }
+    let identity = (
+        admitted.repository_id,
+        binding.repository_binding_generation,
+    );
     let git = GitTarget {
         repository_id: identity.0,
         binding_generation: identity.1,
