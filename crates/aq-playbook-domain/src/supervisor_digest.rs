@@ -215,6 +215,16 @@ pub struct CredentialNeedsReload {
     pub since_ms: i64,
 }
 
+/// A playbook source whose saved text is not the one its active run was
+/// compiled from: the edit is not in force.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleSource {
+    pub id: String,
+    /// `None` for a server playbook.
+    pub project: Option<Uuid>,
+    pub edited_at_ms: i64,
+}
+
 /// The source rows of one moment, for every project.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Sources {
@@ -245,6 +255,7 @@ pub struct Sources {
     pub supervisors: Vec<SupervisorState>,
     pub retries: Vec<SupervisorRetries>,
     pub credentials: Vec<CredentialNeedsReload>,
+    pub stale_sources: Vec<StaleSource>,
 }
 
 /// The signals of design §7.2, in the order a digest lists them.
@@ -266,6 +277,7 @@ pub enum Signal {
     IdleSlots,
     ThroughputDrop,
     RepeatedOverride,
+    StalePlaybook,
     Project,
 }
 
@@ -287,6 +299,7 @@ impl Signal {
             Self::IdleSlots => "Idle fleet slots and Graph-ready candidates",
             Self::ThroughputDrop => "Throughput dropping",
             Self::RepeatedOverride => "Repeated supervisor overrides",
+            Self::StalePlaybook => "Playbook edits not in force",
             Self::Project => "Project digests",
         }
     }
@@ -320,6 +333,8 @@ impl Signal {
             Self::ThroughputDrop => "throughput drop",
             Self::RepeatedOverride if one => "repeated override",
             Self::RepeatedOverride => "repeated overrides",
+            Self::StalePlaybook if one => "playbook edit not in force",
+            Self::StalePlaybook => "playbook edits not in force",
             Self::Project => "project digest",
         }
     }
@@ -653,6 +668,28 @@ fn project_findings(
     for c in sources.completions.iter().filter(|c| mine(c.project)) {
         throughput(out, Some(c.project), (c.recent, c.baseline), limits);
     }
+    let stale = sources.stale_sources.iter();
+    out.extend(
+        stale
+            .filter(|s| s.project.is_some_and(mine))
+            .map(|s| stale_source(s, now)),
+    );
+}
+
+fn stale_source(s: &StaleSource, now: i64) -> Finding {
+    let id = clean(&s.id);
+    let detail = format!(
+        "playbook {id}: its text was saved {} ago and is newer than its active run, so the active run still decides. Compile it with playbook.library.compile",
+        age(now - s.edited_at_ms)
+    );
+    finding(
+        Signal::StalePlaybook,
+        "saved text not compiled",
+        s.project,
+        id,
+        (1, s.edited_at_ms),
+        detail,
+    )
 }
 
 fn observation_quota_finding(out: &mut Vec<Finding>, a: &ActiveAttempt, sources: &Sources) -> bool {
@@ -805,6 +842,12 @@ fn fleet_findings(out: &mut Vec<Finding>, now: i64, settings: &Settings, sources
             format!("node {node}: {detail}"),
         ));
     }
+    let stale = sources.stale_sources.iter();
+    out.extend(
+        stale
+            .filter(|s| s.project.is_none())
+            .map(|s| stale_source(s, now)),
+    );
     for c in &sources.credentials {
         let (provider, account) = (clean(&c.provider), clean(&c.account_reference));
         out.push(finding(

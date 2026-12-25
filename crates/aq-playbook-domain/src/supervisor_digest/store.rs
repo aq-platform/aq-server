@@ -104,6 +104,15 @@ LEFT JOIN result_revision_pins p ON w.reason='policy' AND p.report_id=r.report_i
 WHERE w.project_id IS NOT NULL
 ORDER BY since_ms,task_id LIMIT $1";
 
+/// Playbooks whose saved text is not the text of their active run (`edited`
+/// in the playbook library). A child has no text of its own.
+const STALE_SOURCES: &str = "
+SELECT s.id,s.project_id,s.updated_at_ms
+FROM playbook_sources s JOIN playbook_authoring_runs r ON r.source_id=s.id AND r.active
+WHERE s.deleted_at_ms IS NULL AND s.parent_source_id IS NULL AND r.source_digest<>
+ 'sha256:'||encode(sha256(convert_to(COALESCE(s.description_markdown,s.markdown),'UTF8')),'hex')
+ORDER BY s.updated_at_ms,s.id LIMIT $1";
+
 /// Attempts whose offer expired by `$1` without a start or a launch closure.
 const UNSTARTED: &str = "
 SELECT (l.execution_spec#>>'{lifecycle,project_id}')::uuid AS project_id,a.task_id,a.attempt_id,l.offer_expires_at_ms
@@ -458,6 +467,17 @@ pub async fn gather(
         })
         .fetch_all(&mut *db)
         .await?;
+    let stale_sources = sqlx::query(STALE_SOURCES)
+        .bind(ROWS)
+        .try_map(|row: PgRow| {
+            Ok(StaleSource {
+                id: row.try_get("id")?,
+                project: row.try_get("project_id")?,
+                edited_at_ms: row.try_get("updated_at_ms")?,
+            })
+        })
+        .fetch_all(&mut *db)
+        .await?;
     let nodes: Vec<Uuid> =
         sqlx::query_scalar("SELECT id FROM nodes WHERE revoked_at IS NULL ORDER BY id LIMIT $1")
             .bind(ROWS)
@@ -521,6 +541,7 @@ pub async fn gather(
         supervisors,
         retries,
         credentials,
+        stale_sources,
     })
 }
 
