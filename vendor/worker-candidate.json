@@ -1,11 +1,11 @@
 {
   "candidate_format": 1,
   "source_repository": "aq-worker",
-  "source_revision": "c6dc09e0d0296757ec06e6434a408e6044aeec07",
+  "source_revision": "8c8d8876123eee252d4c71de5cf4a73a7f2f8b7a",
   "version": "0.5.1",
   "archive": "aq-worker-source.tar.gz",
-  "archive_sha256": "1cf7f7821e29c776cac3547a04aad75a1f4ccf80c2af3429aacd99fb903a2ca8",
-  "lockfile_sha256": "35226d489ce643db0e69c33492f69c78db6528952f0cdf34aaad70b37d4f3a8d",
+  "archive_sha256": "bbad7f2e7151cd1d0de6d7ac257c9193564728c9c62d544c3dd3ad2c46560b08",
+  "lockfile_sha256": "caa59ff3c3238ccbe3bcf711c4b5bb7bafdfe711aa734b35749da8e933affeb3",
   "foundation_protocol": 1,
   "execution_protocol": 2,
   "worker_journal_format": 4,
@@ -13,7 +13,9 @@
   "distribution": "Source archive from the merged aq-worker revision. Builds use the vendored archive and public contracts.",
   "repository": "https://github.com/aq-platform/aq-worker.git",
   "protected_ref": "main",
-  "archiver": "none (rebuilt without Git; see archive_command)",
-  "archive_command": "Rebuilt without Git from the AQ read-only aq-worker checkout of <source_revision> in git archive --format=tar.gz layout (git 2.56 tar headers, pax comment <source_revision>, zlib level 6); entry mtime 1798153381 is the checkout time, not the commit time, so this is not a byte-exact git archive (owner decision a5689a54). The same builder reproduced the previous a14e9061 archive byte-for-byte.",
-  "protected_checks": []
+  "archiver": "git version 2.56.0",
+  "archive_command": "git archive --format=tar.gz <source_revision>",
+  "protected_checks": [
+    "https://github.com/aq-platform/aq-worker/actions/runs/51771023380"
+  ]
 }

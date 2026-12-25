@@ -1,7 +1,7 @@
 # BEGIN PINNED AQ-GIT BUILD STAGES
 # Generated from vendor/git-candidate.json by scripts/refresh-runtime-inputs.py; do not edit.
 # Git 2.56.0 and official Git LFS 3.8.1, then aq-git 0.2.0 built from the
-# verified protected source 71a9f7bd3edf with the pinned Bookworm builder.
+# verified protected source 1b13a48ca418 with the pinned Bookworm builder.
 FROM rust:1.96.1-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663 AS git-build
 RUN apt-get update && apt-get install -y --no-install-recommends libssl-dev libcurl4-openssl-dev libexpat1-dev gettext zlib1g-dev && rm -rf /var/lib/apt/lists/*
 COPY vendor/aq-git-0.2.0/git-2.56.0.tar.xz /tmp/git.tar.xz
@@ -17,10 +17,10 @@ RUN curl -fsSL --proto '=https' --tlsv1.2 -o /tmp/git-lfs.tar.gz 'https://github
 FROM git-build AS aq-git-build
 WORKDIR /src
 RUN git=/opt/aq-git-runtime/bin/git && $git init --quiet --bare /tmp/aq-git.git \
-    && $git -C /tmp/aq-git.git -c protocol.allow=never -c protocol.https.allow=always -c credential.helper= fetch --quiet --depth=1 --no-tags 'https://github.com/aq-platform/aq-git.git' 71a9f7bd3edf807403d548492361b75c4c70a89e \
-    && $git -C /tmp/aq-git.git archive --format=tar.gz 71a9f7bd3edf807403d548492361b75c4c70a89e > /tmp/source.tar.gz \
-    && echo '711d850f9fd1b60f2f65351f369ca15dfeac2b8a27af5e245e28813bfc979225  /tmp/source.tar.gz' | sha256sum -c - \
-    && test "$(gzip -dc /tmp/source.tar.gz | $git get-tar-commit-id)" = '71a9f7bd3edf807403d548492361b75c4c70a89e' \
+    && $git -C /tmp/aq-git.git -c protocol.allow=never -c protocol.https.allow=always -c credential.helper= fetch --quiet --depth=1 --no-tags 'https://github.com/aq-platform/aq-git.git' 1b13a48ca41847a02314bad6d500d61cda753e0d \
+    && $git -C /tmp/aq-git.git archive --format=tar.gz 1b13a48ca41847a02314bad6d500d61cda753e0d > /tmp/source.tar.gz \
+    && echo '13ea6cd9707e80462bf831211da9fb2eb3ec4de94ed263905996fe70c5122857  /tmp/source.tar.gz' | sha256sum -c - \
+    && test "$(gzip -dc /tmp/source.tar.gz | $git get-tar-commit-id)" = '1b13a48ca41847a02314bad6d500d61cda753e0d' \
     && tar -xzf /tmp/source.tar.gz -C /src && rm -rf /tmp/aq-git.git /tmp/source.tar.gz \
     && echo 'bd0ba0ebf8936ee235093176cbe8447a19ed53e528aafabf262e620d5e8c48db  Cargo.lock' | sha256sum -c -
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
@@ -29,7 +29,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && host=$(rustc -vV | sed -n 's/^host: //p') && test "$host" = 'x86_64-unknown-linux-gnu' \
     && glibc=$(objdump -T /out/aq-git | grep -o 'GLIBC_[0-9.]*' | sed 's/^GLIBC_//' | sort -uV | tail -n 1) \
     && test "$(printf '%s\n' "$glibc" '2.36' | sort -V | tail -n 1)" = '2.36' \
-    && printf '{"schema_version":1,"component":"aq-git","version":"%s","source_revision":"%s","archive_sha256":"%s","builder":"%s","build_command":"%s","rustc":"%s","target_triple":"%s","binary_sha256":"%s","binary_bytes":%s,"glibc_max_required":"%s"}\n' '0.2.0' '71a9f7bd3edf807403d548492361b75c4c70a89e' '711d850f9fd1b60f2f65351f369ca15dfeac2b8a27af5e245e28813bfc979225' 'rust:1.96.1-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663' 'cargo build --locked --release -p aq-git-cli' "$(rustc --version)" "$host" "$(sha256sum /out/aq-git | cut -d ' ' -f 1)" "$(stat -c %s /out/aq-git)" "$glibc" > /out/aq-git-build.json
+    && printf '{"schema_version":1,"component":"aq-git","version":"%s","source_revision":"%s","archive_sha256":"%s","builder":"%s","build_command":"%s","rustc":"%s","target_triple":"%s","binary_sha256":"%s","binary_bytes":%s,"glibc_max_required":"%s"}\n' '0.2.0' '1b13a48ca41847a02314bad6d500d61cda753e0d' '13ea6cd9707e80462bf831211da9fb2eb3ec4de94ed263905996fe70c5122857' 'rust:1.96.1-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663' 'cargo build --locked --release -p aq-git-cli' "$(rustc --version)" "$host" "$(sha256sum /out/aq-git | cut -d ' ' -f 1)" "$(stat -c %s /out/aq-git)" "$glibc" > /out/aq-git-build.json
 # END PINNED AQ-GIT BUILD STAGES
 
 FROM rust:1.96.1-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663 AS build

@@ -106,8 +106,8 @@ class CandidateTests(FixtureRoot):
     def test_committed_candidate_is_accepted(self):
         with patch.dict(os.environ, {'AQ_GIT_BIN': '', 'AQ_GIT_SOURCE_DIR': ''}):
             manifest = CHECKER.candidate(official=True)
-        self.assertEqual(manifest['source_revision'], '71a9f7bd3edf807403d548492361b75c4c70a89e')
-        self.assertEqual(manifest['archive_sha256'], '711d850f9fd1b60f2f65351f369ca15dfeac2b8a27af5e245e28813bfc979225')
+        self.assertEqual(manifest['source_revision'], '1b13a48ca41847a02314bad6d500d61cda753e0d')
+        self.assertEqual(manifest['archive_sha256'], '13ea6cd9707e80462bf831211da9fb2eb3ec4de94ed263905996fe70c5122857')
         self.assertIn('lfs_v1', manifest['contract']['git']['feature_profiles'])
 
     def test_fixture_candidate_is_accepted(self):

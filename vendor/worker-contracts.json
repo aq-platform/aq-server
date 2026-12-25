@@ -1,6 +1,6 @@
 {
   "source_repository": "aq-worker",
-  "source_revision": "c6dc09e0d0296757ec06e6434a408e6044aeec07",
+  "source_revision": "8c8d8876123eee252d4c71de5cf4a73a7f2f8b7a",
   "method": "Public package sources and inventories verified against the pinned merged worker source archive; Cargo manifests retain server dependency pins.",
   "packages": [
     {
@@ -71,15 +71,15 @@
     },
     {
       "name": "aq-protocol",
-      "version": "0.1.7",
+      "version": "0.1.8",
       "files": [
         {
           "path": "Cargo.toml",
-          "sha256": "f2312357511a993cc9e0e7d4b0d6e6b849cbba34e47b9bab829776e8b632cb22"
+          "sha256": "c2afb4021bba8c985af9ae404029217f827ab926d05111ac3299c7b87bf80ba3"
         },
         {
           "path": "Cargo.toml.orig",
-          "sha256": "b345695f1764fcc72b4a752702e32ee68db86436a0808db9e7675df8452a0610"
+          "sha256": "70f5ef15602296a41d505bab8a016f931a0a1f181eb82ed2c8a4986271085ab8"
         },
         {
           "path": "fixtures/machine-v1.json",
@@ -87,7 +87,7 @@
         },
         {
           "path": "src/lib.rs",
-          "sha256": "75403643c634327422e73cd3743a441579bd92a1b501508d0ee240125497cf29"
+          "sha256": "0a6c33749a8157b6fc348650e97a606890880c05fea3fa5602fea8edc930c6f1"
         }
       ]
     }
