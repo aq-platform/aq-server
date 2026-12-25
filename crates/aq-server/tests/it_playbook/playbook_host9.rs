@@ -3508,6 +3508,8 @@ mod delivery {
         /// Both the central git and the forge, scripted.
         struct Fake {
             disabled: Mutex<bool>,
+            /// The task input the server reads; unreadable by default.
+            input: Mutex<Option<String>>,
             log: Mutex<Vec<String>>,
             checks: Mutex<(ChecksState, Vec<String>)>,
             pr_state: Mutex<PullRequestState>,
@@ -3954,6 +3956,14 @@ mod delivery {
             async fn pull_request_text(&self, _: Uuid, _: Uuid) -> Result<(String, String)> {
                 Ok(("Task title".into(), "The report".into()))
             }
+            async fn task_input(
+                &self,
+                _: &mut sqlx::PgConnection,
+                _: Uuid,
+                _: Uuid,
+            ) -> Result<Option<String>> {
+                Ok(self.0.input.lock().unwrap().clone())
+            }
             async fn merge_readiness(
                 &self,
                 _: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -4001,6 +4011,7 @@ mod delivery {
             let mut h = delivery(false).await;
             let fake = Arc::new(Fake {
                 disabled: Mutex::default(),
+                input: Mutex::new(None),
                 log: Mutex::default(),
                 checks: Mutex::new((ChecksState::Pending, vec![])),
                 pr_state: Mutex::new(PullRequestState::Open),

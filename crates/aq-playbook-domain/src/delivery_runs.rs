@@ -17,7 +17,7 @@ use uuid::Uuid;
 mod held_merge;
 use held_merge::HeldMerge;
 
-const RESULT_READY: &str = "aq.work.result_ready";
+pub const RESULT_READY: &str = "aq.work.result_ready";
 const BRIDGE: &str = "aq.host.bridge@1";
 
 /// Bind the engine's actual fan-out run IDs to the original sealed result event.
