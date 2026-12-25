@@ -3147,6 +3147,10 @@ mod delivery {
             );
             assert_eq!(result.output["project_facts"]["max_returns"], json!(3));
             assert_eq!(result.output["project_facts"]["max_check_runs"], json!(5));
+            assert_eq!(
+                result.output["project_facts"]["longest_check_wait_ms"],
+                json!(3_600_000)
+            );
             // The same namespace/grant serves both projects; a historical
             // read still returns exactly its original output shape.
             assert!(h.read(task).await.output.get("project_facts").is_none());

@@ -104,6 +104,20 @@ pub struct SelectionDefaults {
         skip_serializing_if = "is_initial_source_export_orphan_age"
     )]
     pub source_export_orphan_age_ms: u64,
+    /// How long a provider account is not offered after a worker's typed
+    /// provider-limit stop that names no reset time. A stop that names one waits
+    /// for it instead. 0 is off: only a named reset makes an account unavailable.
+    #[serde(
+        default = "initial_provider_limit_recheck_ms",
+        skip_serializing_if = "is_initial_provider_limit_recheck"
+    )]
+    pub provider_limit_recheck_ms: u64,
+}
+fn initial_provider_limit_recheck_ms() -> u64 {
+    900_000
+}
+fn is_initial_provider_limit_recheck(value: &u64) -> bool {
+    *value == initial_provider_limit_recheck_ms()
 }
 /// The offer window's ceiling: the selection, budget and Graph reads an offer
 /// rests on are fresh for 30 s (`aq_selection::OFFER_SELECTION_TTL_MS`).
@@ -185,6 +199,7 @@ impl Default for SelectionDefaults {
             preparation_window_ms: MAX_PREPARATION_WINDOW_MS,
             launch_deadline_ms: LAUNCH_DEADLINE_MS,
             source_export_orphan_age_ms: initial_source_export_orphan_age_ms(),
+            provider_limit_recheck_ms: initial_provider_limit_recheck_ms(),
         }
     }
 }
@@ -320,6 +335,7 @@ impl SelectionDefaults {
             preparation_window_ms: d.preparation_window_ms,
             launch_deadline_ms: d.launch_deadline_ms,
             source_export_orphan_age_ms: d.source_export_orphan_age_ms,
+            provider_limit_recheck_ms: d.provider_limit_recheck_ms,
         }
     }
     /// The full policy: these values, and from the execution profile the

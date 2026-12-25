@@ -8,7 +8,9 @@ with no_checks when the list is empty.
 
 Publish the task branch's current head. When that head's checks already
 failed, rerun its failed jobs once; both answers go on. Make sure a draft
-pull request exists, then wait thirty minutes for the required checks.
+pull request exists, then wait longest_check_wait_ms (the project's facts)
+for the required checks. The host ends that wait itself: allow six hours for
+its answer.
 
 Answer passed; checks_failed with the failed check names and the log excerpt
 read from the task's facts after the wait; conflict when the branch does not

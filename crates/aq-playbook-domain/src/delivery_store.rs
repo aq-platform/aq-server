@@ -973,9 +973,20 @@ async fn recover_held_delivery(
         if old.as_deref() != Some(accepted) {
             return Ok(false);
         }
+        let check_request = match check_request {
+            Some(mut request) => {
+                if !aq_delivery::binding_refs::same_target(&mut *db, &request["check_target"], &target)
+                    .await?
+                {
+                    return Ok(false);
+                }
+                request["check_target"] = serde_json::json!(target);
+                Some(request)
+            }
+            None => None,
+        };
         let mut request = match check_request {
-            Some(request) if serde_json::to_value(&target)
-                .is_ok_and(|target| request["check_target"] == target) => request,
+            Some(request) => request,
             // A project can skip the PR wait and still have required checks
             // in the merge queue. After a repair, read the forge rules.
             None if has_repair => serde_json::json!({

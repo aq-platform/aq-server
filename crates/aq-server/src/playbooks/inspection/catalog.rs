@@ -13,8 +13,7 @@ pub use super::super::domain::catalog_view::*;
 fn owner_error(error: CatalogCallError) -> Error {
     match error {
         CatalogCallError::Catalog(runner::CatalogError::Conflict) => Error::Conflict,
-        CatalogCallError::Host(aq_playbook_host::Error::Overloaded) => Error::Overloaded,
-        CatalogCallError::Host(aq_playbook_host::Error::Invalid) => Error::Invalid,
+        CatalogCallError::Host(error) => aq_playbook_domain::inspection::owner_read_error(error),
         _ => Error::Unknown,
     }
 }

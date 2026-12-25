@@ -151,7 +151,8 @@ pub async fn abandon(
 
 pub mod source_loss;
 pub(crate) mod source_unavailable;
-pub use source_unavailable::{SOURCE_RECONCILE_MS, expire_unavailable};
+pub use source_unavailable::expire_unavailable;
+pub(crate) use source_unavailable::reconcile_window_ms;
 
 // Facts only: the portable playbook condition owns the ordinary expiry policy.
 pub(crate) const EXPIRY_FACTS: &str = include_str!("disposition_expiry_facts.sql");
@@ -161,7 +162,8 @@ async fn abandon_inner(
     actor: &User,
     attempt: Uuid,
     request: &Request,
-    source_cutoff: Option<i64>,
+    // The cutoff and the Setting's window it was taken from.
+    source_cutoff: Option<(i64, i64)>,
     custody: Option<Uuid>,
 ) -> Result<Receipt, AppError> {
     if attempt.is_nil()

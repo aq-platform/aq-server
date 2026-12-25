@@ -33,17 +33,18 @@ pub async fn exact(
     target: &DeliveryTarget,
 ) -> Result<Option<Exact>> {
     let reference = format!("refs/heads/{}", target.default_branch);
+    let same = crate::binding_refs::same_target_sql("m.target", "$5");
     let row = sqlx::query_as(
-        "SELECT x.operation_id,m.pull_request,m.merge_sha
+        &format!("SELECT x.operation_id,m.pull_request,m.merge_sha
          FROM delivery_external_merges x JOIN delivery_merge_evidence m USING(operation_id)
          WHERE x.report_id=$1 AND x.task_id=$2 AND x.attempt_id=$3 AND m.result_id=$1
-           AND m.task_id=$2 AND m.attempt_id=$3 AND m.project_id=$4 AND m.target=$5
+           AND m.task_id=$2 AND m.attempt_id=$3 AND m.project_id=$4 AND {same}
            AND m.target_ref=$6 AND m.expected_head_sha=$7
            AND x.receipt->'identity'=$8 AND x.receipt @> $9
            AND x.receipt->'operation_id'=to_jsonb(x.operation_id)
            AND x.receipt->'actor_id'=to_jsonb(x.actor_id)
-           AND x.receipt#>'{merged,pull_request}'=to_jsonb(m.pull_request)
-           AND x.receipt#>'{merged,merge_sha}'=to_jsonb(m.merge_sha)",
+           AND x.receipt#>'{{merged,pull_request}}'=to_jsonb(m.pull_request)
+           AND x.receipt#>'{{merged,merge_sha}}'=to_jsonb(m.merge_sha)"),
     )
     .bind(identity.report_id)
     .bind(identity.task_id)
@@ -208,14 +209,15 @@ pub async fn replay(
     (project, task, attempt, result): (Uuid, Uuid, Uuid, Uuid),
     target: &DeliveryTarget,
 ) -> Result<Option<Recorded>> {
-    let row = sqlx::query(
-        "SELECT x.operation_id,m.pull_request,x.receipt#>>'{merged,url}' AS url,
+    let same = crate::binding_refs::same_target_sql("m.target", "$5");
+    let row = sqlx::query(&format!(
+        "SELECT x.operation_id,m.pull_request,x.receipt#>>'{{merged,url}}' AS url,
            m.expected_head_sha,m.merge_sha
          FROM delivery_external_merges x JOIN delivery_merge_evidence m USING(operation_id)
          WHERE x.report_id=$1 AND x.task_id=$2 AND x.attempt_id=$3 AND m.result_id=$1
-           AND m.task_id=$2 AND m.attempt_id=$3 AND m.project_id=$4 AND m.target=$5
-           AND m.target_ref=$6",
-    )
+           AND m.task_id=$2 AND m.attempt_id=$3 AND m.project_id=$4 AND {same}
+           AND m.target_ref=$6"
+    ))
     .bind(result)
     .bind(task)
     .bind(attempt)

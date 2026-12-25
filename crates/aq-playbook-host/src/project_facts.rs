@@ -19,7 +19,7 @@ fn checks(max_items: usize, max_length: usize) -> Schema {
 }
 
 pub fn schema() -> Schema {
-    with_limits(project(required_checks_schema()))
+    with_check_wait(with_limits(project(required_checks_schema())))
 }
 
 fn project(checks: Schema) -> Schema {
@@ -56,10 +56,35 @@ fn with_limits(mut shape: Schema) -> Schema {
     shape
 }
 
+/// `longest_check_wait_ms` (Settings `delivery-limits`) added to `shape`, in
+/// the bounds of `pull_request.await_checks`'s `deadline_ms`, so a playbook
+/// passes it on unchanged.
+fn with_check_wait(mut shape: Schema) -> Schema {
+    if let Schema::Object {
+        properties,
+        required,
+    } = &mut shape
+    {
+        let wait = Schema::Integer {
+            minimum: 1000,
+            maximum: 604_800_000,
+        };
+        properties.insert("longest_check_wait_ms".into(), wait);
+        required.insert("longest_check_wait_ms".into());
+    }
+    shape
+}
+
 // A nullable expression cannot be passed to a command requiring an array,
 // even behind a decision. Omit an unset list so the playbook can test
 // existence and pass the exact typed list (including []) to await_checks.
 fn read_schema() -> Schema {
+    with_check_wait(read_schema_without_check_wait())
+}
+
+/// The read sealed before `longest_check_wait_ms`, which an installed
+/// playbook keeps until it is compiled again.
+fn read_schema_without_check_wait() -> Schema {
     with_limits(read_schema_without_limits())
 }
 
@@ -146,6 +171,7 @@ pub fn requested(contract: &CommandContract) -> bool {
     };
     // Retain the first scoped read contract for already sealed artifacts.
     facts == &read_schema()
+        || facts == &read_schema_without_check_wait()
         || facts == &read_schema_without_limits()
         || facts == &project(checks(100_000, 1_048_576))
 }
@@ -199,6 +225,7 @@ mod tests {
             let mut facts = unlimited.clone();
             facts["max_returns"] = serde_json::json!(3);
             facts["max_check_runs"] = serde_json::json!(0);
+            facts["longest_check_wait_ms"] = serde_json::json!(3_600_000);
             assert_eq!(for_read(&historical, facts.clone()), unlimited);
             let current = for_read(new, facts);
             assert_eq!(current.get("required_checks").is_some(), !checks.is_null());
@@ -207,17 +234,27 @@ mod tests {
                 (&current["max_returns"], &current["max_check_runs"]),
                 (&serde_json::json!(3), &serde_json::json!(0))
             );
+            assert_eq!(current["longest_check_wait_ms"], 3_600_000);
             read_schema().validate(&current).unwrap();
-            // A read sealed before the limits gets its own shape.
-            let mut sealed = new.clone();
-            if let Some(Schema::Object { properties, .. }) = sealed.outcomes.get_mut("observed") {
-                properties.insert("project_facts".into(), read_schema_without_limits());
+            // A read sealed before the check wait, or before the limits, gets
+            // its own shape.
+            for (shape, limits) in [
+                (read_schema_without_check_wait(), true),
+                (read_schema_without_limits(), false),
+            ] {
+                let mut sealed = new.clone();
+                if let Some(Schema::Object { properties, .. }) = sealed.outcomes.get_mut("observed")
+                {
+                    properties.insert("project_facts".into(), shape.clone());
+                }
+                assert!(requested(&sealed));
+                assert!(crate::accepts_command(&extended, &sealed));
+                let read = for_read(&sealed, current.clone());
+                assert!(read.get("longest_check_wait_ms").is_none());
+                assert_eq!(read.get("max_returns").is_some(), limits);
+                assert_eq!(read.get("max_check_runs").is_some(), limits);
+                shape.validate(&read).unwrap();
             }
-            assert!(requested(&sealed));
-            assert!(crate::accepts_command(&extended, &sealed));
-            let read = for_read(&sealed, current);
-            assert!(read.get("max_returns").is_none() && read.get("max_check_runs").is_none());
-            read_schema_without_limits().validate(&read).unwrap();
         }
         assert!(
             required_checks_schema()
@@ -252,7 +289,7 @@ mod tests {
             serde_json::json!([]),
             serde_json::json!(["correctness"]),
         ] {
-            schema().validate(&serde_json::json!({"project_id":"project", "repository":null,"required_checks":checks,"renumber_migrations":false,"max_returns":3,"max_check_runs":5})).unwrap();
+            schema().validate(&serde_json::json!({"project_id":"project", "repository":null,"required_checks":checks,"renumber_migrations":false,"max_returns":3,"max_check_runs":5,"longest_check_wait_ms":3_600_000})).unwrap();
         }
     }
 }

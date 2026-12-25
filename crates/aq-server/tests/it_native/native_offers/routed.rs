@@ -921,6 +921,51 @@ async fn provider_capacity_wait_ignores_an_excluded_opencode_refusal() {
     assert!(refusals::shown(&c.env.env.pool, task).await.is_none());
 }
 
+/// Self-repair R11: a provider limit takes its account out of selection until the reset.
+/// The next offer goes to the other account; past the reset the account is offered again
+/// by itself.
+#[tokio::test]
+async fn a_provider_limit_sends_the_next_offer_to_another_account_until_its_reset() {
+    use crate::common::native_offer::post;
+    let c = two_provider_capacity_case().await;
+    limits(&c, 2, 2).await;
+    let pool = &c.env.env.pool;
+    let free = |attempt: Uuid| {
+        let c = &c;
+        async move {
+            // The node gives the offer back, so the task is ready for the next poll.
+            let body =
+                json!({"attempt_id": attempt, "stage": "preparation", "error": "gave it back"});
+            let (state, credential) = (&c.env.env.state, &c.env.env.credential);
+            let body = serde_json::to_vec(&body).unwrap();
+            let r = post(state, credential, "/v2/worker/launch-failure", body).await;
+            assert_eq!(r.status(), 200);
+        }
+    };
+    let first = provider_offer(&c, "fixture-a", "model-a").await;
+    let first = first.offered.offer.binding.attempt_id;
+    let now = (c.env.env.state.clock)().timestamp_millis();
+    let mut conn = pool.acquire().await.unwrap();
+    let limited =
+        aq_machine_control::provider_limit::record(&mut conn, first, (now + 60_000, true), now)
+            .await
+            .unwrap()
+            .expect("the attempt has a sealed selection");
+    drop(conn);
+    assert_eq!(limited.provider, "fixture-a");
+    assert!(limited.newly && limited.text(first).contains(&limited.account));
+    free(first).await;
+    let second = provider_offer(&c, "anthropic", "model-b").await;
+    // The reset passes: nothing else has to happen for the account to be offered again.
+    sqlx::query("UPDATE provider_account_limits SET unavailable_until_ms=$1")
+        .bind(now)
+        .execute(pool)
+        .await
+        .unwrap();
+    free(second.offered.offer.binding.attempt_id).await;
+    provider_offer(&c, "fixture-a", "model-a").await;
+}
+
 #[tokio::test]
 async fn provider_capacity_waits_for_the_secondary_without_consuming_attempts() {
     use crate::common::native_offer::prepare_request;

@@ -6,6 +6,8 @@
 
 > **Build health.** Follow [Build health](../AGENTS.md#build-health). Use this worktree's own target directory with incremental builds. The owner removed source line and test count limits on 2026-12-16. Use `python3 scripts/check-test-targets.py` for test discovery.
 
+> **One cargo job in a task sandbox.** A task sandbox has a memory limit (6 GiB in the sandbox execution profile, less where the project binding caps it), and several rustc processes building aq-server at once exceed it: the kernel then kills the build, and a suite is left unverified. Before any cargo command in a sandbox, `export CARGO_BUILD_JOBS=1`, and run tests one binary at a time. Do not raise the job count to save time.
+
 > **Focused checks.** Check formatting with `cargo fmt --all --check`. Run Clippy and tests for affected targets, including applicable feature configurations from `.github/workflows/ci.yml`. Run required CI checks where available and record the exact commands and results.
 
 > **Sandbox checks:** Run the checks the sandbox supports. Report unavailable tools, database services or Git history and the checks still needed. Protected CI runs the database tests. If a retry supplies a failed check log, verify the failure against current main before changing the implementation.

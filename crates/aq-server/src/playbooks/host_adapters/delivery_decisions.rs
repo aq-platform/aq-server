@@ -255,6 +255,31 @@ impl Service {
         Ok(())
     }
 
+    /// The answer to a lost `work.complete` or `work.return` that needs no
+    /// settlement: its result is decided already (a recorded merge can
+    /// complete the task first), or is not the task's latest. It changes
+    /// nothing, so recovery gives it whatever the command's deadline.
+    pub(super) async fn decided(
+        &self,
+        db: &mut PgConnection,
+        intent: &Intent,
+    ) -> Result<Option<HostResult>> {
+        let name = intent.command.name.as_str();
+        if !matches!(name, "work.complete" | "work.return") {
+            return Ok(None);
+        }
+        match self.named(intent).await {
+            Ok(Ok((_, latest))) => {
+                let decided = decisions::decision(db, latest.result_id).await?;
+                Ok(decisions::already(name, decided.as_deref()))
+            }
+            Ok(Err(reason)) => Ok(Some(decisions::refused(reason))),
+            // Not this grant's target: the command is closed at its deadline.
+            Err(Error::Forbidden) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn pending_decision(
         &self,
         tx: &mut Transaction<'_, Postgres>,

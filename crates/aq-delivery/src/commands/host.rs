@@ -362,13 +362,14 @@ impl Accepting<'_> {
         request: &Value,
     ) -> Result<Option<String>, DeliveryError> {
         if let (Some((attempt, result)), Some(target)) = (self.result_ids, &self.target) {
+            let checked = crate::binding_refs::same_target_sql("request->'check_target'", "$3");
             let head: Option<Option<String>> = sqlx::query_scalar(
-                "SELECT request#>>'{head_evidence,head}' FROM playbook_host_operations
+                &format!("SELECT request#>>'{{head_evidence,head}}' FROM playbook_host_operations
                  WHERE subject_id=$1 AND command_name='pull_request.await_checks' AND status='passed'
-                 AND request->>'result_head'=$2 AND request->'check_target'=$3
-                 AND request->>'pull_request'=$4 AND request#>>'{result_ready,attempt_id}'=$5
-                 AND request#>>'{result_ready,result_id}'=$6
-                 ORDER BY completed_at_ms DESC,operation_id DESC LIMIT 1",
+                 AND request->>'result_head'=$2 AND {checked}
+                 AND request->>'pull_request'=$4 AND request#>>'{{result_ready,attempt_id}}'=$5
+                 AND request#>>'{{result_ready,result_id}}'=$6
+                 ORDER BY completed_at_ms DESC,operation_id DESC LIMIT 1")
             )
             .bind(self.task.map(|task| task.to_string()))
             .bind(self.head)
@@ -497,7 +498,8 @@ async fn eligible_merge_head<'c>(
     result: &str,
     request: &Value,
 ) -> Result<Option<String>, DeliveryError> {
-    sqlx::query_scalar(
+    let checked = crate::binding_refs::same_target_sql("request->'check_target'", "$5");
+    sqlx::query_scalar(&format!(
         "WITH publication AS (
             SELECT (SELECT merged_head FROM delivery_branch_refreshes
                     WHERE project_id=$1 AND task_id=$2 AND repository_id=$3 AND result_head=$4)
@@ -505,10 +507,10 @@ async fn eligible_merge_head<'c>(
          ), checked AS (
             SELECT request->'head_evidence' AS evidence FROM playbook_host_operations
             WHERE subject_id=$2::uuid::text AND command_name='pull_request.await_checks'
-              AND status='passed' AND request->>'result_head'=$4 AND request->'check_target'=$5
-              AND request->>'pull_request'=$6 AND request#>>'{result_ready,attempt_id}'=$7
-              AND request#>>'{result_ready,result_id}'=$8
-              AND request#>>'{result_ready,project_id}'=$1::uuid::text
+              AND status='passed' AND request->>'result_head'=$4 AND {checked}
+              AND request->>'pull_request'=$6 AND request#>>'{{result_ready,attempt_id}}'=$7
+              AND request#>>'{{result_ready,result_id}}'=$8
+              AND request#>>'{{result_ready,project_id}}'=$1::uuid::text
             ORDER BY completed_at_ms DESC,operation_id DESC LIMIT 1
          )
          SELECT COALESCE(
@@ -516,8 +518,8 @@ async fn eligible_merge_head<'c>(
               AND evidence->>'verified_from'=COALESCE(publication.refreshed,$4)
               AND evidence->'base_merges'>'0'::jsonb AND evidence->'owner_commits'='0'::jsonb),
              publication.refreshed)
-         FROM publication",
-    )
+         FROM publication"
+    ))
     .bind(project)
     .bind(task)
     .bind(target.git.repository_id)
@@ -670,6 +672,8 @@ pub async fn run_step(
         service: delivery,
         target,
     } = runtime;
+    let request = &crate::binding_refs::rebased(&mut *db, request, target).await?;
+    let frozen = FrozenCommand { request, ..frozen };
     let project = request_uuid(request, "project").ok_or(DeliveryError::InvalidInput("project"))?;
     let task = request_uuid(request, "task");
     let step = match (command, target, delivery) {
@@ -1096,12 +1100,17 @@ impl MergeStep<'_> {
         {
             return Ok(None);
         }
-        let retained: Option<(Value, String)> = sqlx::query_as(
+        let mut retained: Option<(Value, String)> = sqlx::query_as(
             "SELECT target,merge_sha FROM delivery_merge_evidence WHERE operation_id=$1",
         )
         .bind(operation)
         .fetch_optional(&mut *db)
         .await?;
+        if let (Some((merged, _)), Some(target)) = (&mut retained, runtime.target)
+            && crate::binding_refs::same_target(&mut *db, merged, target).await?
+        {
+            *merged = current.clone();
+        }
         let (delivery, target) = match self.runtime(runtime, retained.as_ref(), &current) {
             std::ops::ControlFlow::Continue(pair) => pair,
             std::ops::ControlFlow::Break(step) => return Ok(step),

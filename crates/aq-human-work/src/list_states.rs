@@ -37,11 +37,16 @@ pub fn is_readiness_filter(filter: &str) -> bool {
 /// `waiting` names the unsatisfied prerequisites first
 /// (`blockers_unsatisfied`), then the hierarchy code, then the first
 /// readiness reason (such as a swarm or harness wait). `held` and `running` name the first readiness reason; a `task_held` hold also carries
-/// its `hold_reason`. Fresh queue/checks observations take precedence on held rows,
+/// its `hold_reason`. `attempt_stopped_not_released` only says that a stopped attempt
+/// still holds the task, so any other reason is named before it. Fresh queue/checks observations take precedence on held rows,
 /// with queue membership ahead of awaiting checks.
 pub fn reason(readiness: &Value) -> Option<Value> {
     let first_reason = || {
-        let r = readiness["reasons"].as_array()?.first()?;
+        let reasons = readiness["reasons"].as_array()?;
+        let r = reasons
+            .iter()
+            .find(|r| r["code"] != "attempt_stopped_not_released")
+            .or(reasons.first())?;
         let mut out = json!({"code": r["code"].as_str()?});
         if let Some(hold) = r["hold_reason"].as_str() {
             out["hold_reason"] = json!(hold);
@@ -223,6 +228,18 @@ mod tests {
         assert_eq!(
             reason(&held),
             Some(json!({"code":"task_held","hold_reason":"harness_silence"}))
+        );
+        // The generic stop reason gives way to a specific one, whatever the order.
+        let mut stopped = json!({"state":"held","reasons":[
+            {"code":"attempt_stopped_not_released"},{"code":"stopped_source_not_found"}]});
+        assert_eq!(
+            reason(&stopped),
+            Some(json!({"code":"stopped_source_not_found"}))
+        );
+        stopped["reasons"].as_array_mut().unwrap().pop();
+        assert_eq!(
+            reason(&stopped),
+            Some(json!({"code":"attempt_stopped_not_released"}))
         );
         for quiet in ["ready", "draft", "completed"] {
             assert_eq!(reason(&json!({"state":quiet,"reasons":[]})), None);

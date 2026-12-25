@@ -293,12 +293,16 @@ async fn delivery_driver(h: &D, command: &str) -> aq_server::playbooks::driver::
     step["op"]["input"]["fields"] = json!({
         "task":{"op":"ref","root":"input","path":["task"]}
     });
+    if command == "work.complete" {
+        step["op"]["input"]["fields"]["result_id"] =
+            json!({"op":"ref","root":"input","path":["result"]});
+    }
     step["edges"] = catalog.commands[command]
         .outcomes
         .keys()
         .map(|outcome| {
             let to = match outcome.as_str() {
-                "accepted" | "published" | "passed" => "delivered",
+                "accepted" | "published" | "passed" | "completed" => "delivered",
                 _ => "failed",
             };
             (outcome.clone(), json!(to))
@@ -457,6 +461,73 @@ async fn an_expired_unadmitted_publication_releases_its_result_for_a_fresh_run()
 #[tokio::test]
 async fn an_expired_unadmitted_read_releases_its_result_for_a_fresh_run() {
     expired_unadmitted_delivery("work.read", "playbook_effects").await;
+}
+
+/// The 2026-12-25 run of pull request 1137: the recorded merge completed the
+/// task, then the run's own `work.complete` met a busy database. The run was
+/// recorded as failed although its result was delivered.
+#[tokio::test]
+async fn a_completion_the_database_refused_ends_delivered_once_the_result_is_completed() {
+    let h = delivery(false).await;
+    let driver = delivery_driver(&h, "work.complete").await;
+    let pool = h.pool().await;
+    let (task, result) = {
+        let pending = h.port.pending.lock().unwrap();
+        (pending[0].task_id, pending[0].result_id)
+    };
+    sqlx::raw_sql(
+        "CREATE FUNCTION busy_completion() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN IF NEW.command_name='work.complete' THEN
+           RAISE EXCEPTION 'lock timeout' USING ERRCODE='55P03'; END IF;
+         RETURN NEW; END $$;
+         CREATE TRIGGER busy_completion BEFORE INSERT ON playbook_effects
+         FOR EACH ROW EXECUTE FUNCTION busy_completion();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut lost = None;
+    for _ in 0..20 {
+        driver.quantum().await.unwrap();
+        let runs = driver.inspect_runs(h.f.actor, Default::default());
+        let Some(run) = runs.await.unwrap().items.pop() else {
+            continue;
+        };
+        let detail = driver.inspect_run_timeline(h.f.actor, run.id, Default::default());
+        let mut effects = detail.await.unwrap().effects.items.into_iter();
+        lost = effects.find(|e| {
+            e.command == "work.complete" && matches!(e.status.as_str(), "unknown" | "rejected")
+        });
+        if lost.is_some() {
+            break;
+        }
+    }
+    let lost = lost.expect("the engine recorded the refused completion");
+    assert_eq!(lost.status, "unknown");
+    // The reconciliation of recorded merges completes the task by itself.
+    sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,decided_at_ms) VALUES($1,$2,'completed',$3)")
+        .bind(result)
+        .bind(task)
+        .bind(h.clock())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DROP TRIGGER busy_completion ON playbook_effects")
+        .execute(&pool)
+        .await
+        .unwrap();
+    h.later((lost.deadline_at_ms.unwrap() - h.clock()).max(0) + 1);
+    for _ in 0..8 {
+        driver.quantum().await.unwrap();
+    }
+    let runs = driver
+        .inspect_runs(h.f.actor, Default::default())
+        .await
+        .unwrap();
+    assert_eq!(runs.items.len(), 1);
+    assert_eq!(runs.items[0].outcome.as_deref(), Some("delivered"));
+    assert!(h.settled().is_empty(), "nothing is settled again");
+    driver.stop().await.unwrap();
 }
 
 async fn expired_unadmitted_delivery(command: &str, table: &str) {
@@ -843,6 +914,71 @@ async fn work_return_sends_the_task_back_and_counts_each_result_once() {
         h.refused_return_receipt("return-5").await,
         json!({"reason":"stale_result"})
     );
+}
+
+#[tokio::test]
+async fn a_paused_tasks_return_is_refused_and_asked_again_on_resume() {
+    use aq_machine_control::holds;
+    let h = delivery(false).await;
+    let (task, p) = h.stopped(h.scope.project_id, "success");
+    let (mut db, now) = (h.pool().await.acquire().await.unwrap(), (h.f.state.clock)());
+    let paused = holds::pause(
+        &mut db,
+        (h.scope.project_id, task),
+        Uuid::new_v4(),
+        ("owner", "rework the plan"),
+        None,
+        now,
+    );
+    assert!(paused.await.unwrap().is_some());
+    let input = back(task, p.result_id, "policy");
+    let answer = h.run("paused", "work.return", input.clone()).await;
+    assert_eq!(answer, refused("stale_result"));
+    assert!(
+        h.settled().is_empty(),
+        "nothing is sent back during a pause"
+    );
+    assert_eq!(h.decision(p.result_id).await, Some(held_for("policy")));
+    // A digest of the facts: held until they move, or until the pause ends.
+    let hold = "UPDATE delivery_decisions SET facts_digest='held-under' WHERE result_id=$1";
+    let marked = "SELECT facts_digest='' FROM delivery_decisions WHERE result_id=$1";
+    let until = serde_json::json!({"on":"merge","pull_request":7});
+    for by_itself in [false, true] {
+        sqlx::query(hold)
+            .bind(p.result_id)
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        let ended = if by_itself {
+            let project = h.scope.project_id;
+            let why = ("owner", "wait for #7");
+            holds::pause(
+                &mut db,
+                (project, task),
+                Uuid::new_v4(),
+                why,
+                Some(&until),
+                now,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let pool = h.pool().await;
+            holds::pause_ended(&pool, (project, task), &until, "#7 merged", now).await
+        } else {
+            holds::resume(&mut db, task, now).await
+        };
+        assert!(ended.unwrap());
+        let marked: bool = sqlx::query_scalar(marked)
+            .bind(p.result_id)
+            .fetch_one(&mut *db)
+            .await
+            .unwrap();
+        assert!(marked, "the held result is announced again");
+    }
+    h.answers(Settled::Returned);
+    let sent = h.run("resumed", "work.return", input).await;
+    assert_eq!(sent, empty("returned"));
 }
 
 #[tokio::test]
