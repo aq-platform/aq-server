@@ -2,8 +2,8 @@
 //! failure on the pair (a worker's launch-failure report, a stop before the
 //! agent's first turn, a verified nonstart) adds one to its streak. An admission
 //! race, a transport error, low sandbox disk and a provider limit are not launch
-//! failures of the pair and add nothing. The first agent turn the server observes
-//! on the pair after its latest failure ends the streak ([`TURN_OBSERVED`]), and so
+//! failures of the pair and add nothing. An attempt's first agent turn, observed on
+//! the pair after its latest failure, ends the streak ([`TURN_OBSERVED`]), and so
 //! does a result with an agent turn or a new worker boot or build. At the streak
 //! limit Setting the pair gets one offer at a time, spaced by the launch retry
 //! backoff Setting from its latest failure. A task is never held for this: the
@@ -13,10 +13,38 @@ use uuid::Uuid;
 
 /// The scheduling decision of a task skipped on a pair that is backing off.
 pub const FAILING: &str = "node_harness_launch_failing";
-/// The pair `h` has a running attempt whose agent the server saw take a turn after
-/// the pair's latest failure: the progress events of the stall ladder
-/// (`aq_stall_ladder::evidence::PROGRESS_SQL`) in the observation ledger.
-const TURN_OBSERVED: &str = "EXISTS(SELECT 1 FROM execution_attempts ta  JOIN profiled_launches tl ON tl.attempt_id=ta.attempt_id  JOIN observation_events e ON e.attempt_id=ta.attempt_id  WHERE ta.node_id=h.node_id AND ta.holds_task AND tl.launch_manifest#>>'{harness,harness}'=h.harness  AND e.recorded_at_ms>h.last_failed_at_ms  AND (e.record->'body'->'kind'->>'kind' IN ('turn_boundary','tool_started','tool_result','question')   OR (e.record->'body'->'kind'->>'kind'='text_reference' AND e.record->'body'->'kind'->>'role'='assistant')))";
+/// A progress event of the stall ladder (`aq_stall_ladder::evidence::PROGRESS_SQL`) in
+/// the observation ledger row aliased `$e`: an agent's turn.
+macro_rules! turn {
+    ($e:literal) => {
+        concat!(
+            "(",
+            $e,
+            ".record->'body'->'kind'->>'kind' IN ('turn_boundary','tool_started','tool_result','question') OR (",
+            $e,
+            ".record->'body'->'kind'->>'kind'='text_reference' AND ",
+            $e,
+            ".record->'body'->'kind'->>'role'='assistant'))"
+        )
+    };
+}
+/// The pair `h` has a running attempt whose agent the server saw take its first turn
+/// after the pair's latest failure. An attempt that was already taking turns before that
+/// failure says nothing about whether the pair can launch now, so its later turns do not
+/// count: on a node with several slots one healthy older attempt would otherwise end
+/// every streak before it reached the limit.
+const TURN_OBSERVED: &str = concat!(
+    "EXISTS(SELECT 1 FROM execution_attempts ta",
+    " JOIN profiled_launches tl ON tl.attempt_id=ta.attempt_id",
+    " JOIN observation_events e ON e.attempt_id=ta.attempt_id",
+    " WHERE ta.node_id=h.node_id AND ta.holds_task AND tl.launch_manifest#>>'{harness,harness}'=h.harness",
+    " AND e.recorded_at_ms>h.last_failed_at_ms AND ",
+    turn!("e"),
+    " AND NOT EXISTS(SELECT 1 FROM observation_events p WHERE p.attempt_id=ta.attempt_id",
+    " AND p.recorded_at_ms<=h.last_failed_at_ms AND ",
+    turn!("p"),
+    "))"
+);
 /// Bytes of the last error kept (the column allows a little more).
 const MAX_ERROR_BYTES: usize = 1024;
 

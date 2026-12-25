@@ -544,11 +544,17 @@ async fn the_streak_clears_at_the_first_observed_agent_turn() {
         let (pool, node, lineage) = (pool.clone(), c.env.env.node, c.env.lineage.task_id);
         async move {
             sqlx::query("INSERT INTO observation_events(event_id,node_id,sequence,lineage_id,attempt_id,recorded_at_ms,record,decision) VALUES($1,$2,$3,$4,$5,$6,$7,'{}')")
-                .bind(Uuid::new_v4()).bind(node).bind(sequence).bind(lineage).bind(attempt).bind(now + 1)
+                .bind(Uuid::new_v4()).bind(node).bind(sequence).bind(lineage).bind(attempt).bind(now + sequence)
                 .bind(serde_json::json!({"body":{"kind":{"kind":kind}}}))
                 .execute(&pool).await.unwrap();
         }
     };
+    let streak: (Uuid, String, Uuid, String, Uuid) = sqlx::query_as(
+        "SELECT node_id,harness,boot_id,worker_build,last_attempt_id FROM node_harness_launch_health",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     // Token usage is not a turn.
     event(1, "usage").await;
     assert!(other_task().await.is_some());
@@ -556,6 +562,14 @@ async fn the_streak_clears_at_the_first_observed_agent_turn() {
     event(2, "turn_boundary").await;
     assert_eq!(other_task().await, None, "the pair is healthy again");
     assert_eq!(streaks(&c).await, 0);
+    // A later streak on the pair is not ended by the further turns of that attempt: it
+    // was already taking turns before the failure, so they say nothing about a launch now.
+    sqlx::query("INSERT INTO node_harness_launch_health(node_id,harness,boot_id,worker_build,streak,last_attempt_id,last_error,last_failed_at_ms) VALUES($1,$2,$3,$4,3,$5,'docker image pull failed',$6)")
+        .bind(streak.0).bind(&streak.1).bind(streak.2).bind(&streak.3).bind(streak.4).bind(now + 3)
+        .execute(&pool).await.unwrap();
+    event(4, "tool_started").await;
+    assert!(other_task().await.is_some(), "an older attempt's turn");
+    assert_eq!(health(&c).await.0, 3);
 }
 
 async fn repair(c: &Case) {
