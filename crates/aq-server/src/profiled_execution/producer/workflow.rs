@@ -1053,6 +1053,14 @@ async fn offers(
         diagnostics.record(None, "slot_occupied");
         return Ok(page);
     }
+    // R33: during a worker rollout one node still on the previous build keeps
+    // its last idle slots for repair tasks. The reserve ends with the rollout.
+    let repair_reserve = crate::recovery_repairs::supported(state)
+        && crate::server_control::repair_reserve(state, auth.id()).await?;
+    if repair_reserve && !crate::recovery_repairs::open_repair(&state.store.pool, None).await? {
+        diagnostics.record(None, "worker_rollout_repair_reserve");
+        return Ok(page);
+    }
     // Node/server holds end the poll; a project hold skips that project.
     let mut conn = state
         .store
@@ -1465,6 +1473,13 @@ async fn offers(
                 skipped.insert(task.task_id);
                 continue;
             }
+        }
+        if repair_reserve
+            && !crate::recovery_repairs::open_repair(&state.store.pool, Some(task.task_id)).await?
+        {
+            diagnostics.record(Some(task.task_id), "worker_rollout_repair_reserve");
+            skipped.insert(task.task_id);
+            continue;
         }
         // A sibling slot is assembling this task: this slot takes the next one.
         let refused_task = RefusedTask {

@@ -8,4 +8,4 @@ CREATE TABLE environment_settings (
     revision bigint NOT NULL DEFAULT 0
 );
 INSERT INTO environment_settings DEFAULT VALUES;
-UPDATE meta SET value='369' WHERE key='state_format_version';
+UPDATE meta SET value='371' WHERE key='state_format_version';

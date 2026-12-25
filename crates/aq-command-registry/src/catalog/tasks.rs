@@ -57,6 +57,14 @@ const fn graph_create() -> CommandSpec {
 }
 
 const HOME_TASK: &[(&str, &str)] = &[("home", "home_project_id"), ("task", "task_id")];
+const WORKSPACE_DELIVERY_PATH: &str =
+    "/api/projects/{project}/tasks/{task}/results/{report}/workspace-delivery";
+const WORKSPACE_DELIVERY: &[(&str, &str)] = &[
+    ("project", "home_project_id"),
+    ("task", "task_id"),
+    ("report", "result_id"),
+];
+const WORKSPACE_DELIVERY_ATTEST: &str = r#"{"type":"object","additionalProperties":false,"required":["home_project_id","task_id","result_id","operation_id","action"],"properties":{"home_project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid"},"result_id":{"type":"string","format":"uuid","description":"The task's current retained result"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this record; repeat it to retry safely"},"action":{"oneOf":[{"type":"object","additionalProperties":false,"required":["kind","heads","verdict","evidence"],"properties":{"kind":{"const":"integrated_checks"},"heads":{"type":"object","description":"Every project of the plan mapped to its exact head, as task.workspace.delivery.show lists them","additionalProperties":{"type":"string","pattern":"^[0-9a-f]{40}([0-9a-f]{24})?$"}},"verdict":{"enum":["passed","failed"]},"evidence":{"type":"string","minLength":1,"maxLength":2048,"description":"Where the run of each head can be read, for example the check run URLs"}}},{"type":"object","additionalProperties":false,"required":["kind","target_project_id","head","evidence"],"properties":{"kind":{"const":"external_delivery"},"target_project_id":{"type":"string","format":"uuid"},"head":{"type":"string","pattern":"^[0-9a-f]{40}([0-9a-f]{24})?$"},"evidence":{"type":"string","minLength":1,"maxLength":2048,"description":"The merged pull request that delivered this head"}}},{"type":"object","additionalProperties":false,"required":["kind","target_project_id","head","pull_request"],"properties":{"kind":{"const":"verify_merge"},"target_project_id":{"type":"string","format":"uuid"},"head":{"type":"string","pattern":"^[0-9a-f]{40}([0-9a-f]{24})?$"},"pull_request":{"type":"integer","minimum":1,"maximum":1000000000}}}]}}}"#;
 const TARGET_REQUEST: &[(&str, &str)] = &[
     ("target", "target_project_id"),
     ("home", "home_project_id"),
@@ -110,6 +118,19 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     ),
     read("task.workspace.show", "project.admin", T, "Show a task's requested sources and services")
         .with_owner(Some(Route::get(OWNER_WORKSPACE_PATH, HOME_TASK))),
+    read(
+        "task.workspace.delivery.show",
+        "project.admin",
+        TargetRule::Own,
+        "Read the delivery evidence of a result whose task used sibling workspaces: each checkout's exact head, missing inputs, target acceptance and whether integrated checks are satisfied (global supervisor and owner)",
+    )
+    .with_owner(Some(Route::get(WORKSPACE_DELIVERY_PATH, WORKSPACE_DELIVERY))),
+    owner_write(
+        "task.workspace.delivery.attest",
+        "project.admin",
+        "Record delivery evidence for a result whose task changed a sibling workspace (global supervisor and owner). integrated_checks: you ran, or read, the required checks of every repository at exactly the heads you name; name every head of the plan, and the record is void once any head changes. external_delivery: a sibling's change was merged outside AQ; give the merged pull request. verify_merge: AQ reads the forge and records the merged pull request at the exact head",
+        post_route(WORKSPACE_DELIVERY_PATH, WORKSPACE_DELIVERY, WORKSPACE_DELIVERY_ATTEST),
+    ),
     read(
         "project.workspace.requests",
         "project.admin",

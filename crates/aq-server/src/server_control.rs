@@ -35,6 +35,7 @@ use uuid::Uuid;
 mod logs;
 mod release_checks;
 mod worker_rollout;
+pub(crate) use worker_rollout::repair_reserve;
 
 /// Serializes the guard check and the insert of a request.
 const LOCK: i64 = 215_001;
@@ -355,6 +356,17 @@ async fn submit(state: &AppState, call: Call) -> Result<(StatusCode, Json<Value>
     let admit = |facts: Facts| guard::admit(call.kind, limits, facts, now_ms);
     if let Err(r) = admit(facts(pool).await.map_err(db)?) {
         return Err(refuse(pool, &call, now_ms, r.code, r.message, r.retry_after_ms).await);
+    }
+    // R5: an operation that keeps failing the same way is not repeated until
+    // its fix task lands.
+    if crate::recovery_repairs::supported(state)
+        && let Some(stop) = crate::recovery_repairs::stop(pool, call.kind.as_str(), now_ms)
+            .await
+            .map_err(Failure::App)?
+    {
+        let message = stop.message(call.kind.as_str());
+        let code = ErrorCode::RepeatedFailure;
+        return Err(refuse(pool, &call, now_ms, code, message, None).await);
     }
     if let (Kind::Deploy, Some(commit)) = (call.kind, call.commit.as_deref()) {
         let Some(repository) = host.repository.as_deref() else {

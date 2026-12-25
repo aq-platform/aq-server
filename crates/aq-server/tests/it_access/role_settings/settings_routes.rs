@@ -258,6 +258,9 @@ async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
     for (name, default) in health.as_object().unwrap() {
         defaults[name] = default.clone();
     }
+    // Added outside the literal: it is at `json!`'s recursion limit.
+    defaults["worker_rollout_held_slots"] = json!(1);
+    defaults["worker_rollout_repair_slots"] = json!(1);
     let (status, body) = f.owner().get(PATH).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body, json!({"limits": defaults, "revision": "0"}));

@@ -82,8 +82,9 @@ limits! {
     digest_dependency_wait_ms: 1_800_000, SECOND_MS, WEEK_MS;
     /// How many repeated failures of one kind the digest reports.
     digest_repeat_failures: 5, 1, 1000;
-    /// Distinct recovery episodes with one signature before AQ files a repair.
-    repair_failure_count: 2, 1, 1000;
+    /// Distinct failures with one signature before AQ files one repair and
+    /// stops repeating the operation; 0 is off.
+    repair_failure_count: 2, 0, 1000;
     /// The lookback for grouping recovery failures.
     repair_failure_window_ms: 1_800_000, SECOND_MS, WEEK_MS;
     /// A continuous recovery hold or task hold escalates after this long.
@@ -173,6 +174,12 @@ limits! {
     /// How long a build folder must be idle, and how old an image must be,
     /// before a reclaim deletes it; 0 deletes neither.
     reclaim_old_ms: DAY_MS, 0, 4 * WEEK_MS;
+    /// A worker rollout rolls its build back when an updated node reports
+    /// more held slots than this, and more than before its update; 0 is off.
+    worker_rollout_held_slots: 1, 0, 1024;
+    /// Idle slots that one node still on the previous build keeps for repair
+    /// tasks while a worker rollout is open; 0 keeps none.
+    worker_rollout_repair_slots: 1, 0, 1024;
 }
 
 impl SupervisorLimits {
@@ -369,6 +376,9 @@ mod tests {
             "reclaim_interval_ms",
             "reclaim_dumps_kept",
             "reclaim_old_ms",
+            "repair_failure_count",
+            "worker_rollout_held_slots",
+            "worker_rollout_repair_slots",
         ];
         let whole = serde_json::to_value(SupervisorLimits::default()).unwrap();
         for field in whole
