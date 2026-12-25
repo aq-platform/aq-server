@@ -6,6 +6,10 @@ use aq_host_control::{Outcome, protocol::WorkerTarget};
 use axum::extract::Path;
 use serde::Serialize;
 use sqlx::{Postgres, Transaction, types::Json as DbJson};
+use std::collections::BTreeMap;
+
+/// Held slots as each node of a machine last reported them, from its running boot.
+type Held = BTreeMap<String, BTreeMap<Uuid, u32>>;
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
@@ -26,6 +30,9 @@ struct Start {
 struct Target {
     worker: WorkerTarget,
     previous_revision: String,
+    /// Held slots of each node of the machine as last reported before its update.
+    #[serde(default)]
+    held_before: BTreeMap<Uuid, u32>,
     update: Option<Step>,
     rollback: Option<Step>,
 }
@@ -202,6 +209,7 @@ async fn start(
                     receiver_node_id,
                 },
                 previous_revision,
+                held_before: BTreeMap::new(),
                 update: None,
                 rollback: None,
             });
@@ -251,7 +259,19 @@ pub(super) async fn tick(state: &AppState) -> Result<(), sqlx::Error> {
     } else {
         None
     };
-    rollout.advance(&spool, now, proof)?;
+    // The Setting is read every tick, so the owner or a supervisor can raise
+    // or switch off the limit during a rollout.
+    let limit = match aq_role_settings::supervisor_limits(&state.store.pool).await {
+        Ok((limits, _)) => limits.worker_rollout_held_slots,
+        Err(error) => {
+            tracing::warn!(%error, "worker rollout could not read its held-slot limit");
+            return Ok(());
+        }
+    };
+    let reported = held_slots(&mut tx, &rollout, now).await?;
+    if !rollout.roll_back_held(&reported, limit) {
+        rollout.advance(&spool, now, proof)?;
+    }
     sqlx::query("UPDATE worker_rollouts SET state=$2, targets=$3, proof=$4, error=$5, finished_at_ms=$6, verify_by_ms=$7 WHERE operation_id=$1")
         .bind(rollout.operation_id).bind(&rollout.state).bind(rollout.targets).bind(rollout.proof)
         .bind(rollout.error).bind(rollout.finished_at_ms).bind(rollout.verify_by_ms)
@@ -336,6 +356,43 @@ impl Rollout {
         Ok(())
     }
 
+    /// R33: a new build that holds slots is rolled back before it reaches the
+    /// next machine. A node's count is taken before its machine's update and
+    /// compared after it: the new build must raise it, and above `limit`
+    /// (0 is off). A node that reported nothing before counts from zero. The
+    /// rollback is a host request to the machine's update receiver, so it
+    /// needs no free slot. True when this tick began the rollback.
+    // shortcut: the last machine is judged only until its update is
+    // confirmed; holds that appear later need a standing check (plan R25).
+    fn roll_back_held(&mut self, reported: &Held, limit: u64) -> bool {
+        let mut raised = false;
+        let mut in_flight = false;
+        for target in self.targets.iter_mut() {
+            let now = reported.get(&target.worker.machine);
+            match target.update.as_ref().map(|step| step.outcome) {
+                None => target
+                    .held_before
+                    .extend(now.into_iter().flatten().map(|(n, h)| (*n, *h))),
+                Some(None) => in_flight = true,
+                Some(Some(Outcome::Succeeded)) => {
+                    raised |= now.into_iter().flatten().any(|(node, &held)| {
+                        u64::from(held) > limit
+                            && held > target.held_before.get(node).copied().unwrap_or(0)
+                    });
+                }
+                Some(Some(_)) => {}
+            }
+        }
+        // A machine the host is updating is rolled back with the others once
+        // its receipt says what was installed.
+        let open = matches!(self.state.as_str(), "verifying" | "fleet");
+        let roll_back = limit > 0 && raised && open && !in_flight;
+        if roll_back {
+            self.begin_rollback("new_build_held_slots");
+        }
+        roll_back
+    }
+
     fn begin_rollback(&mut self, error: &str) {
         self.state = "rolling_back".into();
         self.error = Some(error.into());
@@ -418,6 +475,72 @@ impl Rollout {
     }
 }
 
+async fn held_slots(
+    tx: &mut Transaction<'_, Postgres>,
+    rollout: &Rollout,
+    now: i64,
+) -> Result<Held, sqlx::Error> {
+    use aq_dashboard_contract::SlotAvailabilityState::Fresh;
+    let machines: Vec<&str> = rollout
+        .targets
+        .iter()
+        .map(|target| target.worker.machine.as_str())
+        .collect();
+    let nodes: Vec<(String, Uuid)> = sqlx::query_as(
+        "SELECT machine_key,id FROM nodes WHERE revoked_at IS NULL AND machine_key = ANY($1)",
+    )
+    .bind(machines)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut held = Held::new();
+    for (machine, node) in nodes {
+        let seen = aq_machine_control::slot_availability::latest(tx, node, now.max(0) as u64)
+            .await
+            .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+        // A stale report, or one from the boot before the update, says nothing
+        // about the build that runs now.
+        if let (Fresh, Some(report)) = (seen.state, seen.report) {
+            let count = report.unavailable.len() as u32;
+            held.entry(machine).or_default().insert(node, count);
+        }
+    }
+    Ok(held)
+}
+
+/// R33: while a rollout is open, one node of the last machine still to be
+/// updated keeps idle slots for repair tasks, so the fix for a bad build has
+/// a slot on the previous build. There is none once every machine's update
+/// has begun.
+const RESERVE: &str = "
+SELECT n.id FROM worker_rollouts w
+CROSS JOIN LATERAL jsonb_array_elements(w.targets) WITH ORDINALITY AS t(target, position)
+JOIN nodes n ON n.machine_key = t.target#>>'{worker,machine}' AND n.revoked_at IS NULL
+LEFT JOIN machine_controls c USING (machine_key)
+WHERE w.finished_at_ms IS NULL AND COALESCE(c.desired,'running')='running'
+  AND jsonb_typeof(t.target->'update') IS DISTINCT FROM 'object'
+ORDER BY t.position DESC, n.id LIMIT 1";
+
+/// True when `node` now offers its idle slots to repair tasks only.
+pub(crate) async fn repair_reserve(state: &AppState, node: Uuid) -> Result<bool, AppError> {
+    let pool = &state.store.pool;
+    let reserved: Option<Uuid> = sqlx::query_scalar(RESERVE)
+        .fetch_optional(pool)
+        .await
+        .map_err(internal)?;
+    if reserved != Some(node) {
+        return Ok(false);
+    }
+    let (limits, _) = aq_role_settings::supervisor_limits(pool)
+        .await
+        .map_err(|_| AppError::Internal)?;
+    let mut conn = pool.acquire().await.map_err(internal)?;
+    let now = (state.clock)().timestamp_millis().max(0) as u64;
+    let view = aq_machine_control::slots::view_at(&mut conn, node, now)
+        .await
+        .map_err(crate::machine_api::mapped)?;
+    Ok(view.idle <= limits.worker_rollout_repair_slots as u32)
+}
+
 async fn canary_proof(
     tx: &mut Transaction<'_, Postgres>,
     node: Uuid,
@@ -463,6 +586,7 @@ mod tests {
                     receiver_node_id: Uuid::new_v4(),
                 },
                 previous_revision: BEFORE.into(),
+                held_before: BTreeMap::new(),
                 update: None,
                 rollback: None,
             })
@@ -568,5 +692,96 @@ mod tests {
         assert_eq!(rollout.state, "rolled_back");
         assert!(rollout.proof.is_none());
         assert!(rollout.targets[1].update.is_none());
+    }
+
+    fn held(rollout: &Rollout, machine: usize, slots: u32) -> Held {
+        let target = &rollout.targets[machine].worker;
+        let node = BTreeMap::from([(target.receiver_node_id, slots)]);
+        Held::from([(target.machine.clone(), node)])
+    }
+
+    /// R33: the canary held two slots before its update. The new build raises
+    /// that, and above the limit, so the rollout rolls the canary back without
+    /// waiting for the proof deadline and never installs the fleet.
+    #[test]
+    fn a_new_build_that_holds_slots_is_rolled_back_before_the_fleet() {
+        let temp = tempfile::tempdir().unwrap();
+        let spool = Spool::new(temp.path());
+        let mut rollout = rollout();
+        assert!(!rollout.roll_back_held(&held(&rollout, 0, 2), 1));
+        rollout.advance(&spool, 10, None).unwrap();
+        rollout.advance(&spool, 11, None).unwrap();
+        let canary = next(&spool, "canary", AFTER);
+        // The update is in flight: nothing is judged until the host answers.
+        assert!(!rollout.roll_back_held(&held(&rollout, 0, 3), 1));
+        answer(&spool, &canary, Outcome::Succeeded);
+        rollout.advance(&spool, 12, None).unwrap();
+        assert_eq!(rollout.state, "verifying");
+
+        // The holds it had before, a count at the limit, and the limit
+        // switched off are no reason to roll back.
+        assert!(!rollout.roll_back_held(&held(&rollout, 0, 2), 1));
+        assert!(!rollout.roll_back_held(&held(&rollout, 0, 3), 3));
+        assert!(!rollout.roll_back_held(&held(&rollout, 0, 3), 0));
+        assert!(!rollout.roll_back_held(&Held::new(), 1));
+        assert_eq!(rollout.state, "verifying");
+
+        assert!(rollout.roll_back_held(&held(&rollout, 0, 3), 1));
+        assert_eq!(rollout.state, "rolling_back");
+        assert_eq!(rollout.error.as_deref(), Some("new_build_held_slots"));
+        rollout.advance(&spool, 13, None).unwrap();
+        rollout.advance(&spool, 14, None).unwrap();
+        let rollback = next(&spool, "canary", BEFORE);
+        answer(&spool, &rollback, Outcome::Succeeded);
+        rollout.advance(&spool, 15, None).unwrap();
+        rollout.advance(&spool, 16, None).unwrap();
+        assert_eq!(rollout.state, "rolled_back");
+        assert!(rollout.targets[1].update.is_none());
+        assert!(spool.pending().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_last_machine_still_to_be_updated_keeps_the_repair_reserve() {
+        let database = crate::test_support::TestDb::create().await;
+        let store = database.store().await;
+        let pool = &store.pool;
+        let mut rollout = rollout();
+        for target in rollout.targets.iter() {
+            sqlx::query(
+                "INSERT INTO nodes(id,name,credential_hash,worker_version,protocol_version,enrolled_at,machine_key,slot)
+                 VALUES ($1,$2,$1::text,'0.1.0',1,now(),$2,1)",
+            )
+            .bind(target.worker.receiver_node_id)
+            .bind(&target.worker.machine)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        let reserve = || sqlx::query_scalar::<_, Uuid>(RESERVE).fetch_optional(pool);
+        assert_eq!(reserve().await.unwrap(), None, "no rollout is open");
+        sqlx::query(
+            "INSERT INTO worker_rollouts (operation_id,revision,canary_node_id,reason,requested_by,requested_via,requested_at_ms,step_timeout_ms,state,targets)
+             VALUES ($1,$2,$3,'release',$1,'supervisor',10,100,'canary',$4)",
+        )
+        .bind(rollout.operation_id)
+        .bind(AFTER)
+        .bind(rollout.canary_node_id)
+        .bind(&rollout.targets)
+        .execute(pool)
+        .await
+        .unwrap();
+        let other = rollout.targets[1].worker.receiver_node_id;
+        assert_eq!(reserve().await.unwrap(), Some(other));
+
+        // Every machine's update has begun: no node is left on the previous build.
+        let spool = Spool::new(tempfile::tempdir().unwrap().path());
+        rollout.drive(0, false, &spool, 10).unwrap();
+        rollout.drive(1, false, &spool, 10).unwrap();
+        sqlx::query("UPDATE worker_rollouts SET targets=$1")
+            .bind(rollout.targets)
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_eq!(reserve().await.unwrap(), None);
     }
 }

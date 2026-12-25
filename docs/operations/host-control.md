@@ -703,6 +703,25 @@ compensating receiver update to each affected machine's own prior revision.
 An idle canary with no new result before the deadline also rolls back.
 Inspect `worker.rollout.show` for the outcome of every update and rollback.
 
+A new build that holds slots is rolled back before it reaches the next
+machine. AQ records each node's count of held slots (the worker's slot
+availability report) before its machine is updated. After the update, a node
+that reports more held slots than the supervisor Setting
+`worker_rollout_held_slots` (default 1), and more than it had before, ends the
+rollout with `error` `new_build_held_slots` and the compensating updates. The
+rollback is a host request to the update receiver, so it needs no free slot.
+Set the Setting to 0 to switch the check off; it is read on every tick, so a
+change applies to an open rollout. The last machine is judged only until its
+update is confirmed.
+
+While a rollout is open, one node of the last machine still to be updated
+keeps `worker_rollout_repair_slots` idle slots (default 1) for recovery repair
+tasks, so the fix for a bad build has a slot on the previous build. Other
+tasks are not offered those slots, and the poll records
+`worker_rollout_repair_reserve`. The reserve ends when the last machine's
+update begins or the rollout finishes. A fleet of one machine has no node on
+the previous build and no reserve. 0 keeps no slot.
+
 ### Recovery repair tasks
 
 Set `supervisor.repair_project` to the AQ project that should own recovery

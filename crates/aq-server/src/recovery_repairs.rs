@@ -507,6 +507,19 @@ async fn prepare(
     dispatch(pool, graph, project, workspace, task_id, body).await
 }
 
+/// R33: what the repair reserve of a worker rollout is kept for. `task` None
+/// asks whether any repair is open.
+pub(crate) async fn open_repair(pool: &PgPool, task: Option<Uuid>) -> Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM recovery_repairs
+                       WHERE landed_at_ms IS NULL AND ($1::uuid IS NULL OR task_id=$1))",
+    )
+    .bind(task)
+    .fetch_one(pool)
+    .await
+    .map_err(db)
+}
+
 /// Reserves the one open repair of `signature` and attaches the evidence that
 /// led to it. False when another repair of the signature is already open.
 async fn reserve(

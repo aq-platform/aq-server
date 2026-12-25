@@ -148,6 +148,12 @@ limits! {
     /// How long the host has for a whole operation (a deploy builds first)
     /// before the operation ends as `host_timeout`.
     server_control_timeout_ms: 1_800_000, 60 * SECOND_MS, DAY_MS;
+    /// A worker rollout rolls its build back when an updated node reports
+    /// more held slots than this, and more than before its update; 0 is off.
+    worker_rollout_held_slots: 1, 0, 1024;
+    /// Idle slots that one node still on the previous build keeps for repair
+    /// tasks while a worker rollout is open; 0 keeps none.
+    worker_rollout_repair_slots: 1, 0, 1024;
 }
 
 impl SupervisorLimits {
@@ -329,6 +335,8 @@ mod tests {
             "host_exec_enabled",
             "server_control_cooldown_ms",
             "repair_failure_count",
+            "worker_rollout_held_slots",
+            "worker_rollout_repair_slots",
         ];
         let whole = serde_json::to_value(SupervisorLimits::default()).unwrap();
         for field in whole

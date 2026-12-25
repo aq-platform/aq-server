@@ -354,7 +354,7 @@ fn invalid_delivery_limits(defaults: &Value) -> Vec<Value> {
 async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
     const PATH: &str = "/api/settings/supervisor-limits";
     let f = started().await;
-    let defaults = json!({
+    let mut defaults = json!({
         "digest_interval_ms": 600000, "event_wake_interval_ms": 600000,
         "digest_no_progress_ms": 1800000,
         "digest_repeat_failures": 5, "digest_operation_running_ms": 900000,
@@ -374,6 +374,9 @@ async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
         "repair_failure_window_ms": 1800000, "repair_no_progress_ms": 1800000,
         "repair_tasks_per_tick": 8, "repair_evidence_rows": 12,
         "github_profile": null, "github_projects_enabled": false});
+    // Added outside the literal: it is at `json!`'s recursion limit.
+    defaults["worker_rollout_held_slots"] = json!(1);
+    defaults["worker_rollout_repair_slots"] = json!(1);
     let (status, body) = f.owner().get(PATH).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body, json!({"limits": defaults, "revision": "0"}));

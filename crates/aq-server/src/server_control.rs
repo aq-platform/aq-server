@@ -34,6 +34,7 @@ use uuid::Uuid;
 
 mod release_checks;
 mod worker_rollout;
+pub(crate) use worker_rollout::repair_reserve;
 
 /// Serializes the guard check and the insert of a request.
 const LOCK: i64 = 215_001;
