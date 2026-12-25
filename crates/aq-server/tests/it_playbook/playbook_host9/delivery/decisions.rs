@@ -293,12 +293,16 @@ async fn delivery_driver(h: &D, command: &str) -> aq_server::playbooks::driver::
     step["op"]["input"]["fields"] = json!({
         "task":{"op":"ref","root":"input","path":["task"]}
     });
+    if command == "work.complete" {
+        step["op"]["input"]["fields"]["result_id"] =
+            json!({"op":"ref","root":"input","path":["result"]});
+    }
     step["edges"] = catalog.commands[command]
         .outcomes
         .keys()
         .map(|outcome| {
             let to = match outcome.as_str() {
-                "accepted" | "published" | "passed" => "delivered",
+                "accepted" | "published" | "passed" | "completed" => "delivered",
                 _ => "failed",
             };
             (outcome.clone(), json!(to))
@@ -457,6 +461,73 @@ async fn an_expired_unadmitted_publication_releases_its_result_for_a_fresh_run()
 #[tokio::test]
 async fn an_expired_unadmitted_read_releases_its_result_for_a_fresh_run() {
     expired_unadmitted_delivery("work.read", "playbook_effects").await;
+}
+
+/// The 2026-12-25 run of pull request 1137: the recorded merge completed the
+/// task, then the run's own `work.complete` met a busy database. The run was
+/// recorded as failed although its result was delivered.
+#[tokio::test]
+async fn a_completion_the_database_refused_ends_delivered_once_the_result_is_completed() {
+    let h = delivery(false).await;
+    let driver = delivery_driver(&h, "work.complete").await;
+    let pool = h.pool().await;
+    let (task, result) = {
+        let pending = h.port.pending.lock().unwrap();
+        (pending[0].task_id, pending[0].result_id)
+    };
+    sqlx::raw_sql(
+        "CREATE FUNCTION busy_completion() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN IF NEW.command_name='work.complete' THEN
+           RAISE EXCEPTION 'lock timeout' USING ERRCODE='55P03'; END IF;
+         RETURN NEW; END $$;
+         CREATE TRIGGER busy_completion BEFORE INSERT ON playbook_effects
+         FOR EACH ROW EXECUTE FUNCTION busy_completion();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut lost = None;
+    for _ in 0..20 {
+        driver.quantum().await.unwrap();
+        let runs = driver.inspect_runs(h.f.actor, Default::default());
+        let Some(run) = runs.await.unwrap().items.pop() else {
+            continue;
+        };
+        let detail = driver.inspect_run_timeline(h.f.actor, run.id, Default::default());
+        let mut effects = detail.await.unwrap().effects.items.into_iter();
+        lost = effects.find(|e| {
+            e.command == "work.complete" && matches!(e.status.as_str(), "unknown" | "rejected")
+        });
+        if lost.is_some() {
+            break;
+        }
+    }
+    let lost = lost.expect("the engine recorded the refused completion");
+    assert_eq!(lost.status, "unknown");
+    // The reconciliation of recorded merges completes the task by itself.
+    sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,decided_at_ms) VALUES($1,$2,'completed',$3)")
+        .bind(result)
+        .bind(task)
+        .bind(h.clock())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DROP TRIGGER busy_completion ON playbook_effects")
+        .execute(&pool)
+        .await
+        .unwrap();
+    h.later((lost.deadline_at_ms.unwrap() - h.clock()).max(0) + 1);
+    for _ in 0..8 {
+        driver.quantum().await.unwrap();
+    }
+    let runs = driver
+        .inspect_runs(h.f.actor, Default::default())
+        .await
+        .unwrap();
+    assert_eq!(runs.items.len(), 1);
+    assert_eq!(runs.items[0].outcome.as_deref(), Some("delivered"));
+    assert!(h.settled().is_empty(), "nothing is settled again");
+    driver.stop().await.unwrap();
 }
 
 async fn expired_unadmitted_delivery(command: &str, table: &str) {
