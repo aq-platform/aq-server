@@ -24,6 +24,8 @@ use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 pub(crate) mod creation;
 mod reapprove;
+mod repin;
+pub(crate) use repin::repin;
 mod request_body;
 mod source;
 mod store;
@@ -180,7 +182,6 @@ pub(crate) async fn withdraw_request(
     let project = home.binding.project_id;
     let mut tx = s.store.pool.begin().await.map_err(db)?;
     caller.fence(s, &mut tx).await?;
-    #[cfg(feature = "supervisor_full_access")]
     if let Caller::Owner(actor) = &caller
         && aq_supervisor_control::owner::fence(
             &mut tx,

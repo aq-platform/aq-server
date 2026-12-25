@@ -4,6 +4,7 @@ mod branch;
 #[cfg(feature = "project_environments")]
 mod desktop_pg;
 mod external;
+mod refs;
 pub(crate) mod settings;
 
 pub(crate) mod delete;
@@ -58,7 +59,8 @@ pub fn admin_routes() -> Router<AppState> {
     let routes = routes
         .merge(pause::routes())
         .merge(delete::routes())
-        .merge(branch::routes());
+        .merge(branch::routes())
+        .merge(refs::routes());
     #[cfg(feature = "research_loops")]
     let routes = routes
         .merge(crate::profiled_execution::project_execution::admin_routes())
@@ -483,6 +485,9 @@ async fn mutate_locked(
     let value = serde_json::to_value(&record).map_err(|_| AppError::Internal)?;
     sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation) VALUES($1,$2,$3,$4,$5) ON CONFLICT(project_id) DO UPDATE SET revision=excluded.revision,binding=excluded.binding,validated_at_ms=excluded.validated_at_ms,binding_observation=excluded.binding_observation").bind(id).bind(record.revision as i64).bind(serde_json::to_value(&record.binding).unwrap()).bind(validated).bind(serde_json::to_value(&observation).unwrap()).execute(&mut *tx).await.map_err(db)?;
     sqlx::query("INSERT INTO project_execution_binding_history(project_id,revision,record,actor_id,created_at_ms) VALUES($1,$2,$3,$4,$5)").bind(id).bind(record.revision as i64).bind(&value).bind(actor).bind(now).execute(&mut *tx).await.map_err(db)?;
+    if !disable {
+        workspace::repin(tx, &record).await?;
+    }
     let response = json!({"operation_id":op,"record":record,"disposition":if disable{"disabled"}else{"bound"}});
     sqlx::query("INSERT INTO project_execution_operations(actor_id,operation_id,payload_digest,response) VALUES($1,$2,$3,$4)").bind(actor).bind(op).bind(digest).bind(&response).execute(&mut *tx).await.map_err(db)?;
     let commit_now = (state.clock)().timestamp_millis().max(1) as u64;

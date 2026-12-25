@@ -76,6 +76,7 @@ fn maintenance_marker_toggles() {
 
 #[test]
 fn ensure_dirs_sets_modes() {
+    skip_without_spool_group!();
     let t = tempfile::tempdir().unwrap();
     let state = t.path().join("state");
     aq_updater::spool::ensure_dirs(&state).unwrap();

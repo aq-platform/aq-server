@@ -1,6 +1,6 @@
 mod logins;
 mod session_login;
-use crate::{AppState, authz::RequireOwner, internal_work, worker_api::authenticate_context};
+use crate::{AppState, authz::RequireOwner, worker_api::authenticate_context};
 use aq_manual_sessions::{Auth, Authentication, Error, Service};
 use axum::{
     Router,
@@ -49,7 +49,10 @@ pub(super) fn service(state: &AppState) -> Service {
     .browser_origin(
         config.server.public_origin.clone(),
         matches!(config.auth, crate::config::AuthConfig::Dev { .. }),
-    );
+    )
+    .acting_supervisor(Arc::new(|| {
+        aq_supervisor_control::read::acting_supervisor().map(|s| (s.actor_id, s.project_id))
+    }));
     let state = state.clone();
     service.load_project_sources(Arc::new(move || {
         let state = state.clone();
@@ -132,15 +135,6 @@ pub(super) fn supervisor_terminals(state: &AppState) -> (Router<AppState>, Route
 }
 
 pub(super) fn supervisor_nests(state: &AppState, owner: Option<Router>) -> Router<AppState> {
-    let settings = (!cfg!(feature = "supervisor_full_access")).then(|| {
-        crate::routing::settings_routes()
-            .merge(crate::role_settings::admin_routes())
-            .merge(internal_work::admin_routes())
-            .merge(crate::playbook_authoring::admin_routes())
-    });
-    let human = crate::results_feedback::with_feed(Router::new())
-        .merge(crate::agent_access::human::routes(state))
-        .merge(crate::execution::api::inspection());
     let (clock, pool) = (state.clock.clone(), state.store.pool.clone());
-    aq_supervisor_control::machine_routes(human, settings, owner, pool, clock)
+    aq_supervisor_control::machine_routes(owner, pool, clock)
 }

@@ -337,8 +337,10 @@ fn inventory_reason(
 }
 
 /// Graph's aggregate gates every offer, including replacements. Even a complete
-/// local Context can omit cross-project prerequisites. A failed aggregate read
-/// withholds the offer; a truncated Context also records its existing refusal.
+/// local Context can omit cross-project prerequisites, and so can the aggregate
+/// itself, so Graph's cross-project dependency list gates the offer too. A
+/// failed read withholds the offer; a truncated Context also records its
+/// existing refusal.
 async fn readiness_withheld(
     state: &AppState,
     graph: &crate::agent_access::Runtime,
@@ -347,7 +349,7 @@ async fn readiness_withheld(
     task: &aq_admission::TaskRevision,
     context: &aq_profiled_state::native_offer::TaskContext,
 ) -> bool {
-    match on_heap(|| graph.scheduling_readiness_current(task, state.clock.as_ref())).await {
+    match on_heap(|| graph.scheduling_readiness_gated(task, project, state.clock.as_ref())).await {
         Ok(summary) if summary.ready => false,
         Ok(_) => {
             diagnostics.record(Some(task.task_id), "blocked");
@@ -522,6 +524,18 @@ async fn record_source_failure(
     claim: &aq_machine_control::offer_assembly::TaskClaim,
     reason: SourceFailure,
 ) {
+    record_source_failure_naming(state, diagnostics, refused, claim, reason, None).await;
+}
+/// [`record_source_failure`] of a retained or handoff source, naming the exact object it
+/// selected ([`aq_role_settings::refusals::RetainedSource`], task b56041f3).
+async fn record_source_failure_naming(
+    state: &AppState,
+    diagnostics: &PollDiagnostics<'_>,
+    refused: RefusedTask,
+    claim: &aq_machine_control::offer_assembly::TaskClaim,
+    reason: SourceFailure,
+    retained_source: Option<aq_role_settings::refusals::RetainedSource>,
+) {
     let assembly = claim.observation();
     let refusal = assembly.git_refusal.as_ref();
     tracing::warn!(
@@ -533,6 +547,8 @@ async fn record_source_failure(
         git_operation_state = refusal.and_then(|r| r.operation_state),
         git_retry_after_ms = refusal.and_then(|r| r.retry_after_ms),
         wait_ms = assembly.wait_ms,
+        retained_commit = retained_source.as_ref().map(|r| r.commit.as_str()),
+        retained_handle = ?retained_source.as_ref().map(|r| r.retention_handle),
         reason = reason.code(), "offer source observation refused"
     );
     if crate::role_settings::tables(state) {
@@ -549,6 +565,7 @@ async fn record_source_failure(
                     operation_state: r.operation_state.map(str::to_owned),
                     retry_after_ms: r.retry_after_ms,
                 }),
+                retained_source,
             },
             (state.clock)().timestamp_millis(),
         )
@@ -1051,6 +1068,14 @@ async fn offers(
         diagnostics.record(None, "slot_occupied");
         return Ok(page);
     }
+    // R33: during a worker rollout one node still on the previous build keeps
+    // its last idle slots for repair tasks. The reserve ends with the rollout.
+    let repair_reserve = crate::recovery_repairs::supported(state)
+        && crate::server_control::repair_reserve(state, auth.id()).await?;
+    if repair_reserve && !crate::recovery_repairs::open_repair(&state.store.pool, None).await? {
+        diagnostics.record(None, "worker_rollout_repair_reserve");
+        return Ok(page);
+    }
     // Node/server holds end the poll; a project hold skips that project.
     let mut conn = state
         .store
@@ -1081,7 +1106,6 @@ async fn offers(
     )
     .await
     .map_err(|_| refused("history admission gate"))?;
-    #[cfg(feature = "supervisor_full_access")]
     if gate.admission_held {
         crate::stall::followthrough::wake_for_admission(state, &mut conn, observed_at).await;
     }
@@ -1347,7 +1371,8 @@ async fn offers(
                         // Every hold names what ends it: end one whose event has happened.
                         let version = versions.get(&task).copied();
                         if let Some(version) = version {
-                            holds::recheck(pool, task, version, at).await;
+                            let under = replacement::under_retry_limit(pool, task).await?;
+                            holds::recheck(pool, task, version, under, at).await;
                         }
                         if holds::paused(pool, task).await {
                             return Ok(Assessment::Blocked(holds::PAUSED));
@@ -1447,6 +1472,30 @@ async fn offers(
             diagnostics.empty();
             return Ok(page);
         };
+        // An unavailable retention read must recover on the exact handle before
+        // assembly may reserve another export. Readiness housekeeping probes it
+        // without charging quota, including after the orphan reaper runs.
+        if crate::role_settings::tables(state) {
+            let held: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM task_offer_refusals WHERE task_id=$1 AND project_id=$2 AND refusal->>'code'='source_observation' AND refusal->>'reason'='retention_inspection_unavailable')",
+            ).bind(task.task_id).bind(policy.project_id)
+                .fetch_one(&state.store.pool).await.map_err(db)?;
+            if held {
+                diagnostics.record(
+                    Some(task.task_id),
+                    SourceFailure::RetentionInspectionUnavailable.code(),
+                );
+                skipped.insert(task.task_id);
+                continue;
+            }
+        }
+        if repair_reserve
+            && !crate::recovery_repairs::open_repair(&state.store.pool, Some(task.task_id)).await?
+        {
+            diagnostics.record(Some(task.task_id), "worker_rollout_repair_reserve");
+            skipped.insert(task.task_id);
+            continue;
+        }
         // A sibling slot is assembling this task: this slot takes the next one.
         let refused_task = RefusedTask {
             task: task.task_id,
@@ -1773,6 +1822,26 @@ async fn offers(
             .iter()
             .find(|p| p.launch.digest == selected.choice.launch_digest)
             .ok_or_else(|| refused("selected launch missing"))?;
+        // Self-repair P46, R16: the node must have passed the project's node_check
+        // for the selected harness, in a sandbox set up as this attempt's. Asked
+        // before launch health, so a failing pair still gets its check: a pass
+        // ends its streak.
+        #[cfg(feature = "project_environments")]
+        if let Some(refusal) = super::qualification::refusal(
+            state,
+            (auth.id(), request.identity.boot_id),
+            policy.project_id,
+            &selected.choice,
+            workspace.hosted_postgres,
+        )
+        .await?
+        {
+            crate::role_settings::offer_refused(state, task.task_id, policy.project_id, &refusal)
+                .await;
+            diagnostics.record(Some(task.task_id), refusal.code());
+            skipped.insert(task.task_id);
+            continue;
+        }
         // P5: a node and harness past its launch failure streak gets one offer at a time,
         // spaced by the backoff; the task stays free for every other pair.
         let pair = (
@@ -1789,24 +1858,6 @@ async fn offers(
                 Some(task.task_id),
                 aq_machine_control::launch_health::FAILING,
             );
-            skipped.insert(task.task_id);
-            continue;
-        }
-        // Self-repair P46: the node must have passed the project's sandbox_check
-        // for the selected harness, in a sandbox set up as this attempt's.
-        #[cfg(feature = "project_environments")]
-        if let Some(refusal) = super::qualification::refusal(
-            state,
-            (auth.id(), request.identity.boot_id),
-            policy.project_id,
-            &selected.choice,
-            workspace.hosted_postgres,
-        )
-        .await?
-        {
-            crate::role_settings::offer_refused(state, task.task_id, policy.project_id, &refusal)
-                .await;
-            diagnostics.record(Some(task.task_id), refusal.code());
             skipped.insert(task.task_id);
             continue;
         }
@@ -1837,7 +1888,7 @@ async fn offers(
             }
             // This poll or another may have released the predecessor since placement.
             // Let routing refresh the task before publishing an offer pinned to its revision.
-            if route.is_some_and(|r| r.can_refresh()) {
+            if route.is_some_and(|r| r.s == aq_routing::Source::Router) {
                 let placement = on_heap(|| {
                     crate::routing::placements(state, &record, std::slice::from_ref(item))
                 })
@@ -1910,9 +1961,13 @@ async fn offers(
             _ => false,
         };
         let retained = retained.filter(|_| !fresh_base);
-        // Export retained source again under the current settings.
-        let repin = (retained.as_ref().map(|r| r.token().request().clone()))
-            .filter(|r| r.project_revision != compiled.frozen.project.revision);
+        // Export retained source again under the current settings, or when central aq-git
+        // lost the predecessor's export (its base is then retained again by commit id).
+        let repin = match retained.as_ref().map(|r| r.token().request().clone()) {
+            Some(r) if r.project_revision != compiled.frozen.project.revision => Some(r),
+            Some(r) if on_heap(|| source::retained_export_lost(state, &r)).await => Some(r),
+            _ => None,
+        };
         let mut export_owner = None;
         let mut invalid_export = false;
         let stop_poll: Result<bool, AppError> = async {
@@ -2083,8 +2138,47 @@ async fn offers(
                         return Ok(false);
                     }
                     Err(AppError::SourceObservation(reason)) => {
-                        record_source_failure(state, &diagnostics, refused_task, &claim, reason)
-                            .await;
+                        // Task b56041f3: a refused retained or handoff source names the exact
+                        // commit and handle it selected, and the recovery AQ supports.
+                        let retained_refusal = reason.about_retained_source();
+                        let selected = match (&handoff, &repin, &replacement) {
+                            _ if !retained_refusal => None,
+                            (Some(b), _, _) => {
+                                Some((b.predecessor, &b.oid, b.retention_handle, None))
+                            }
+                            (None, Some(e), Some(r)) => Some((
+                                r.predecessor,
+                                &e.base.hex,
+                                e.operation_id,
+                                Some(e.recovered_base_handle()),
+                            )),
+                            _ => None,
+                        };
+                        let named = match selected {
+                            Some((predecessor, commit, handle, again)) => Some(
+                                on_heap(|| {
+                                    source::named_retained(
+                                        state,
+                                        predecessor,
+                                        commit,
+                                        handle,
+                                        again,
+                                    )
+                                })
+                                .await,
+                            ),
+                            None => None,
+                        };
+                        let detail = named.as_ref().and_then(|n| n.explain(reason));
+                        record_source_failure_naming(
+                            state,
+                            &diagnostics,
+                            refused_task,
+                            &claim,
+                            reason,
+                            named,
+                        )
+                        .await;
                         if reason.node_wide() {
                             return Ok(true);
                         }
@@ -2097,7 +2191,8 @@ async fn offers(
                             )
                             && let Some(s) = successor
                         {
-                            holds::skipped(&state.store.pool, s, reason.code(), (state.clock)())
+                            let (pool, now) = (&state.store.pool, (state.clock)());
+                            holds::skipped_naming(pool, s, reason.code(), detail.as_deref(), now)
                                 .await;
                             diagnostics.forget_skip_reason(s.task);
                         }
@@ -2246,7 +2341,31 @@ async fn offers(
             .await;
             let (source, renewed) = match observed {
                 Err(AppError::SourceObservation(reason)) => {
-                    record_source_failure(state, &diagnostics, refused_task, &claim, reason).await;
+                    // Task b56041f3: a replacement's retained export names its exact commit.
+                    let retained_refusal = !fresh_base && reason.about_retained_source();
+                    let named = match replacement.as_ref().filter(|_| retained_refusal) {
+                        Some(r) => {
+                            let export = token.request();
+                            let (commit, handle) = (&export.base.hex, export.operation_id);
+                            // Only the predecessor's own export is retained again by AQ.
+                            let again = repin.is_none().then(|| export.recovered_base_handle());
+                            let predecessor = r.predecessor;
+                            let named = || {
+                                source::named_retained(state, predecessor, commit, handle, again)
+                            };
+                            Some(on_heap(named).await)
+                        }
+                        None => None,
+                    };
+                    record_source_failure_naming(
+                        state,
+                        &diagnostics,
+                        refused_task,
+                        &claim,
+                        reason,
+                        named,
+                    )
+                    .await;
                     if reason.node_wide() {
                         return Ok(true);
                     }
@@ -2399,12 +2518,13 @@ async fn offers(
                 }
                 claim.stage("retained source inspection");
                 claim.waiting_for_git("retention.inspect", source_operation);
-                let inspection = on_heap(|| profiled_base::inspect_retained(state, &token, &fact))
-                    .await
-                    .map_err(|error| {
-                        invalid_export = matches!(error, AppError::Conflict(_));
-                        export_error(error)
-                    })?;
+                let inspection =
+                    on_heap(|| profiled_base::inspect_retained_for_offer(state, &token, &fact))
+                        .await
+                        .map_err(|error| {
+                            invalid_export = matches!(error, AppError::Conflict(_));
+                            export_error(error)
+                        })?;
                 // Publish only while the owner lock still fences orphan cleanup:
                 // PostgreSQL ends an owner idle past `OWNER_IDLE`.
                 if let Some((owner, ..)) = export_owner.as_mut() {
@@ -2671,12 +2791,16 @@ mod tests {
                 started: 1,
                 history: 1,
                 never_granted: 0,
+                admission_races: 0,
+                launch_failures: 0,
                 max_never_granted: 8,
             },
             AttemptCounts {
                 started: 0,
                 history: 8,
                 never_granted: 8,
+                admission_races: 0,
+                launch_failures: 0,
                 max_never_granted: 8,
             },
             // An owner-verified never-granted closure may retry below the cap.
@@ -2684,6 +2808,8 @@ mod tests {
                 started: 0,
                 history: 1,
                 never_granted: 1,
+                admission_races: 0,
+                launch_failures: 0,
                 max_never_granted: 8,
             },
         ];
@@ -2942,6 +3068,8 @@ mod tests {
             started: 1,
             history: 1,
             never_granted: 0,
+            admission_races: 0,
+            launch_failures: 0,
             max_never_granted: 8,
         };
         assert!(replacement::precheck(&held).is_none());

@@ -57,7 +57,8 @@ pub fn gate_code(code: &str) -> Option<&'static str> {
 }
 const STALL: &str = "stall_quarantined";
 const NEVER_GRANTED: &str = "never_granted_retry_bound_exhausted";
-/// The hold `task.pause` records; only `task.resume` ends it.
+/// The hold `task.pause` records. `task.resume` ends it, and so does the event its `until`
+/// names ([`pause_ended`]).
 pub const PAUSED: &str = "paused";
 /// A stopped attempt reported changes, but its task branch in aq-git is still at the grant's
 /// lease. It ends when the branch moves ([`push_arrived`]).
@@ -98,7 +99,9 @@ pub fn phrase(code: &str) -> String {
         "replacement_policy_time_budget_exhausted" => {
             "the catalog retry policy's lineage time limit is reached"
         }
-        "never_granted_retry_bound_exhausted" => "too many of its offers were never granted",
+        "never_granted_retry_bound_exhausted" => {
+            "too many of its offers were never granted or failed to launch"
+        }
         "independent_delivery_pending" => {
             "an independent delivery decision is completing it through its stopped attempt's claim"
         }
@@ -117,11 +120,29 @@ pub fn phrase(code: &str) -> String {
         "replacement_predecessor_not_failed" => "its last attempt has not failed",
         "task_already_settled_accepted" => "its result is already accepted",
         "stall_quarantined" => "the stall ladder quarantined it",
+        SOURCE_CONFLICT_INTEGRATION => {
+            "its held result's retained head has a verified source conflict with current main, which one integration attempt from the retained task head repairs (its delivery return count is kept)"
+        }
+        "source_conflict_unverifiable" => {
+            "the asserted source conflict of its held result could not be verified: delivery recorded no pull request conflict on its retained head and it could not be compared with the latest synced main (the refusal's blocking references name the missing evidence, for example no_recorded_conflict, main_not_synced or migration_catalog_unreadable)"
+        }
+        "source_conflict_not_found" => {
+            "the latest synced main shows no source conflict with its held result's retained head (no pull request conflict and no migration number taken twice)"
+        }
         SOURCE_PUSH_OWED => {
             "its last attempt reported changes that are not on its task branch in aq-git yet"
         }
         "paused" => "it is paused",
         "lost_attempt_release_not_admitted" => "the retry of its lost attempt was not admitted",
+        crate::fresh::RETAINED_SOURCE_UNRECOVERABLE => {
+            "its retained integration's task ref is gone from central Git and no retained checkpoint can recreate it (retry with fresh=true to start from the project's current source)"
+        }
+        "retained_integration_task_ref_unavailable" => {
+            "its retained integration's task ref is missing from central Git and could not be recreated from its retained checkpoint now (retry again to recreate it)"
+        }
+        "retained_integration_task_ref_unrecoverable" => {
+            "its retained integration's task ref is missing from central Git and its retained checkpoint is gone (retry with fresh=true to start from the project's current source)"
+        }
         crate::fresh::HANDOFF_HOLD => {
             "its handed-off attempt's saved work can never become the successor's base (retry with fresh=true to start from the project's current source)"
         }
@@ -129,7 +150,10 @@ pub fn phrase(code: &str) -> String {
             "its handoff successor was refused on every poll for 10 minutes (AQ keeps trying it)"
         }
         "replacement_successor_stuck" => {
-            "its replacement was refused on every poll for 10 minutes (AQ keeps trying it)"
+            "its replacement was refused on every poll for 10 minutes (AQ keeps trying it; its source refusal names the missing commit)"
+        }
+        crate::fresh::SOURCE_HOLD => {
+            "its replacement's retained base commit is gone from central aq-git and the remote (retry with fresh=true to start from the project's current source)"
         }
         "route_class_unassigned" => {
             "its route names a class with no assigned profile, so it is routed again"
@@ -181,6 +205,16 @@ pub fn retry_refusal(code: &str) -> String {
 pub fn is_budget_hold(code: &str) -> bool {
     budget_code(code).is_some()
 }
+/// The override an owner's `task.retry` records for a delivery-held result whose retained
+/// head has a verified source conflict with current main (a pull request conflict delivery
+/// recorded, or a migration number main already took): it releases one integration
+/// replacement from the retained task branch head. Unlike a budget override it keeps the
+/// task's delivery return count, so the return limit still bounds delivery after it.
+pub const SOURCE_CONFLICT_INTEGRATION: &str = "source_conflict_integration";
+/// Whether `code` is one an owner override records ([`record_override`]).
+pub fn overridable(code: &str) -> bool {
+    is_budget_hold(code) || code == "stall_quarantined" || code == SOURCE_CONFLICT_INTEGRATION
+}
 /// `code` as the fixed code of a limit hold, if it is one.
 pub fn budget_code(code: &str) -> Option<&'static str> {
     const CODES: [&str; 10] = [
@@ -230,16 +264,14 @@ pub fn override_comment(code: &str, actor: &str, reason: &str) -> String {
 /// Records the override once per `operation_id` (a replay records nothing) and clears the
 /// task's current hold, including a quarantine explicitly acknowledged by the owner.
 /// Attempts offered up to `now_ms` are no longer charged, and the delivery
-/// return count starts again.
+/// return count starts again, except after a [`SOURCE_CONFLICT_INTEGRATION`].
 pub async fn record_override(
     conn: &mut PgConnection,
     task: Uuid,
     o: &Override,
     now: DateTime<Utc>,
 ) -> Result<(), Error> {
-    if !(is_budget_hold(&o.hold_code) || o.hold_code == "stall_quarantined")
-        || !valid_owner_reason(&o.reason)
-    {
+    if !overridable(&o.hold_code) || !valid_owner_reason(&o.reason) {
         return Err(Error::Invalid("limit override"));
     }
     release(conn, task, o, "owner_override", now)
@@ -304,8 +336,17 @@ async fn release(
     .bind(cleared_by)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE delivery_tasks SET returns=0 WHERE task_id=$1")
+    // A released quarantine gives the lineage its stall replacements again.
+    if o.hold_code == STALL {
+        sqlx::query("DELETE FROM stall_lineage_budgets WHERE lineage_id=$1")
+            .bind(task)
+            .execute(&mut *tx)
+            .await?;
+    }
+    // A source-conflict integration keeps the delivery return count (task 50bf8165).
+    sqlx::query("UPDATE delivery_tasks SET returns=0 WHERE task_id=$1 AND NOT $2")
         .bind(task)
+        .bind(o.hold_code == SOURCE_CONFLICT_INTEGRATION)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
@@ -394,6 +435,7 @@ pub fn is_hold(code: &str) -> bool {
                 | "replacement_project_revision_changed"
                 | "replacement_after_unpublished_delivery_needs_new_source"
                 | crate::fresh::HANDOFF_HOLD
+                | crate::fresh::SOURCE_HOLD
                 | "stall_quarantined"
                 | "handoff_successor_stuck"
                 | "replacement_successor_stuck"
@@ -410,6 +452,7 @@ pub fn comment_body(code: &str) -> String {
         _ if code == SOURCE_PUSH_OWED => "It is offered again when its task branch moves (the owed push arrives). A supervisor's remedy: retry the task to re-run it from its last pushed head.".into(),
         _ if code == NEVER_GRANTED => format!("It is offered again when a node's boot or worker build changes, or when {}. An owner retry also releases it.", INPUT_WORDS),
         (true, _) => "AQ keeps offering it; an owner can retire the task.".into(),
+        (_, Some(RETRY_SETTING)) => format!("It is offered again when its count is under Setting {RETRY_SETTING}, or when {}. An owner retry also starts its budget again.", INPUT_WORDS),
         (_, Some(setting)) => format!("It is offered again when Setting {setting} changes, or after an owner retry, which starts its budget again."),
         _ => "It is not offered again until it gets a new attempt or its claim is released; an owner can retire the task.".into(),
     };
@@ -431,14 +474,20 @@ const INPUT_HOLDS: [&str; 5] = [
 ];
 
 /// What changes a task's input ([`input_fingerprint`]), in words.
-const INPUT_WORDS: &str = "the task's input changes: an edit of its text, criteria or dependencies, a comment by a person or supervisor, an answered question or a workspace grant";
+const INPUT_WORDS: &str = "the task's input changes: an edit of its text, criteria or dependencies, a comment marked as input, an answered question or a workspace grant";
+
+/// The Selection Setting that bounds a task's retries. A hold under it ends on new input or
+/// once the task's count is under it, never on a change of its value alone.
+const RETRY_SETTING: &str = "max_attempts";
+/// The `ends_on` kind of a retry-budget hold.
+const LIMIT_OR_INPUT: &str = "limit_or_input";
 
 /// The Selection Setting a limit hold is under.
 fn setting_of(code: &str) -> Option<&'static str> {
     match code {
         NEVER_GRANTED => None,
         "lineage_cost_budget_exhausted" => Some("max_cost_microunits"),
-        c if c.ends_with("_budget_exhausted") => Some("max_attempts"),
+        c if c.ends_with("_budget_exhausted") => Some(RETRY_SETTING),
         _ => None,
     }
 }
@@ -464,6 +513,10 @@ async fn ends_on(conn: &mut PgConnection, task: Uuid, code: &str) -> Result<Valu
     } else if code == NEVER_GRANTED {
         json!({"on":"fleet_or_input","input":input_fingerprint(conn, task).await?,
             "fleet":fleet_fingerprint(conn).await?,"graph_version":null})
+    } else if setting_of(code) == Some(RETRY_SETTING) {
+        json!({"on":LIMIT_OR_INPUT,"setting":RETRY_SETTING,
+            "value":setting_value(conn, RETRY_SETTING).await?,
+            "input":input_fingerprint(conn, task).await?,"graph_version":null})
     } else if let Some(setting) = setting_of(code) {
         json!({"on":"setting","setting":setting,"value":setting_value(conn, setting).await?})
     } else {
@@ -478,6 +531,11 @@ pub fn ends_on_words(ends_on: &Value) -> String {
             "Setting {} changes",
             ends_on["setting"].as_str().unwrap_or("of its limit")
         ),
+        Some(LIMIT_OR_INPUT) => format!(
+            "its count is under Setting {}, or {}",
+            ends_on["setting"].as_str().unwrap_or("of its limit"),
+            INPUT_WORDS.replace("changes:", "changes (")
+        ),
         Some("input") => INPUT_WORDS.replace("changes:", "changes ("),
         Some("fleet_or_input") => format!(
             "a node's boot or worker build changes, or {}",
@@ -489,10 +547,14 @@ pub fn ends_on_words(ends_on: &Value) -> String {
             ends_on["from"].as_str().unwrap_or("absent")
         ),
         Some("command") => {
-            return format!(
-                "Ends only on {}.",
-                ends_on["command"].as_str().unwrap_or("its command")
-            );
+            let command = ends_on["command"].as_str().unwrap_or("its command");
+            return match ends_on.get("until") {
+                Some(until) => format!(
+                    "Ends by itself when {}, or on {command}.",
+                    until_words(until)
+                ),
+                None => format!("Ends only on {command}."),
+            };
         }
         _ => return "Ends when the task gets a new attempt or its claim is released.".into(),
     };
@@ -502,6 +564,28 @@ pub fn ends_on_words(ends_on: &Value) -> String {
         event
     };
     format!("Ends by itself when {event}, or on an owner retry with a reason.")
+}
+
+/// The merge, deploy or task a pause or a delivery hold waits for (`until`, self-repair R10),
+/// in words that finish "when ...".
+pub fn until_words(until: &Value) -> String {
+    let subject = match (
+        until["task_id"].as_str(),
+        until["pull_request"].as_i64(),
+        until["commit"].as_str(),
+    ) {
+        (Some(task), _, _) => format!("task {task}"),
+        (_, Some(number), _) => format!("pull request #{number}"),
+        (_, _, Some(commit)) => format!("commit {commit}"),
+        _ => "what it names".into(),
+    };
+    match (until["on"].as_str(), until["task_id"].is_string()) {
+        (Some("task"), _) => format!("{subject} is closed"),
+        (Some("merge"), true) => format!("the pull request of {subject} is merged"),
+        (Some("merge"), false) => format!("{subject} is merged"),
+        (_, true) => format!("the merge of {subject} runs in the deployed server"),
+        _ => format!("{subject} runs in the deployed server"),
+    }
 }
 
 /// The stored value of Selection Setting `key` (null when the default applies).
@@ -520,12 +604,12 @@ async fn setting_value(conn: &mut PgConnection, key: &str) -> Result<Value, Erro
     Ok(v.flatten().unwrap_or(Value::Null))
 }
 
-/// The task's input as AQ stores it: comments by a person or supervisor (with their edits),
+/// The task's input as AQ stores it: comments marked as input (with their edits),
 /// answered questions and workspace grants. Its Graph version (text, criteria, dependencies)
 /// is the other half, which the scheduler reads from Graph ([`recheck`]).
 pub async fn input_fingerprint(conn: &mut PgConnection, task: Uuid) -> Result<String, Error> {
     const SQL: &str = "SELECT md5(concat_ws('|',\
- (SELECT string_agg(comment_id::text||':'||revision,',' ORDER BY comment_id) FROM task_comments WHERE task_id=$1 AND author_kind IN ('owner','supervisor')),\
+ (SELECT string_agg(comment_id::text||':'||revision,',' ORDER BY comment_id) FROM task_comments WHERE task_id=$1 AND input),\
  (SELECT string_agg(decision_id::text,',' ORDER BY decision_id) FROM question_decisions WHERE task_id=$1 AND state<>'pending'),\
  (SELECT string_agg(xmin::text,',' ORDER BY xmin::text) FROM task_workspace_sources WHERE task_id=$1),\
  (SELECT string_agg(xmin::text,',' ORDER BY xmin::text) FROM task_workspace_services WHERE task_id=$1),\
@@ -546,8 +630,10 @@ pub async fn fleet_fingerprint(conn: &mut PgConnection) -> Result<String, Error>
 }
 
 /// Ends `task`'s current hold once the event its `ends_on` names has happened, with
-/// `graph_version` the task's version on the Graph ready read. A changed Setting clears a limit
-/// hold: the next assessment decides under the new value. A changed input or fleet releases the
+/// `graph_version` the task's version on the Graph ready read and `under_limit` whether its
+/// count is under the limit a [`LIMIT_OR_INPUT`] hold is held by. Room under that limit, or a
+/// changed cost Setting, clears the hold: the count stands and the next assessment decides
+/// under the current value. A changed input or fleet releases the
 /// hold as an override recorded by AQ with the event as its reason, which also ends what the
 /// hold stood for (a quarantine, the never-granted count). A hold whose Graph version is not
 /// yet known learns it here. Returns the reason of the hold it ended; a failure is logged.
@@ -555,6 +641,7 @@ pub async fn recheck(
     pool: &PgPool,
     task: Uuid,
     graph_version: u64,
+    under_limit: bool,
     now: DateTime<Utc>,
 ) -> Option<String> {
     let ended = async {
@@ -577,19 +664,18 @@ pub async fn recheck(
                 if setting_value(&mut conn, key).await? == ends["value"] {
                     return Ok(None);
                 }
-                let cleared = sqlx::query(
-                    "UPDATE task_holds SET cleared_at=$2,cleared_by='ended' WHERE comment_id=$1 AND cleared_at IS NULL",
-                )
-                .bind(comment)
-                .bind(now)
-                .execute(&mut *conn)
-                .await?;
-                if cleared.rows_affected() == 0 {
+                if !clear_ended(&mut conn, comment, now).await? {
                     return Ok(None);
                 }
                 format!("Setting {key} changed; AQ assesses it again under the current Settings")
             }
-            Some(on @ ("input" | "fleet_or_input")) => {
+            Some(LIMIT_OR_INPUT) if under_limit => {
+                if !clear_ended(&mut conn, comment, now).await? {
+                    return Ok(None);
+                }
+                format!("its count is under Setting {RETRY_SETTING}")
+            }
+            Some(on @ ("input" | "fleet_or_input" | LIMIT_OR_INPUT)) => {
                 let Some(attempt) = attempt else {
                     return Ok(None);
                 };
@@ -662,13 +748,54 @@ pub async fn recheck(
         .flatten()
 }
 
+/// The value of [`RETRY_SETTING`] that `task`'s current [`LIMIT_OR_INPUT`] hold was recorded at
+/// (inner None: the Setting's default). None without such a hold.
+pub async fn retry_limit_held_at(
+    conn: &mut PgConnection,
+    task: Uuid,
+) -> Result<Option<Option<i64>>, Error> {
+    if format(conn).await? < SELF_CLEARING_FORMAT {
+        return Ok(None);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT (ends_on->>'value')::bigint FROM task_holds_current WHERE task_id=$1 AND ends_on->>'on'=$2",
+    )
+    .bind(task)
+    .bind(LIMIT_OR_INPUT)
+    .fetch_optional(conn)
+    .await?)
+}
+
+async fn clear_ended(
+    conn: &mut PgConnection,
+    comment: Uuid,
+    now: DateTime<Utc>,
+) -> Result<bool, Error> {
+    let cleared = sqlx::query(
+        "UPDATE task_holds SET cleared_at=$2,cleared_by='ended' WHERE comment_id=$1 AND cleared_at IS NULL",
+    )
+    .bind(comment)
+    .bind(now)
+    .execute(conn)
+    .await?;
+    Ok(cleared.rows_affected() > 0)
+}
+
 /// Holds `task` with [`SOURCE_PUSH_OWED`] for its stopped `attempt` and names it in its system
-/// comment, in the caller's transaction. Like [`note`], nothing when a hold is already current.
+/// comment, in the caller's transaction. Like [`note`], no hold when one is already current.
+/// The owed push itself is recorded on the attempt's git grant, which accepts the push from
+/// then on whichever hold is current, until the push arrives, is given up or is settled.
 pub async fn push_owed(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     (project, task, attempt): (Uuid, Uuid, Uuid),
     now: DateTime<Utc>,
 ) -> Result<bool, Error> {
+    sqlx::query(
+        "UPDATE delivery_git_grants SET push_owed=TRUE WHERE attempt_id=$1 AND NOT push_owed",
+    )
+    .bind(attempt)
+    .execute(&mut **tx)
+    .await?;
     let seen = attempts_in(tx, task).await?;
     let d = Decision {
         project,
@@ -729,6 +856,14 @@ async fn end_push_owed(
     now: DateTime<Utc>,
     because: &str,
 ) -> Result<bool, Error> {
+    // No push is awaited any more, whether or not the hold was the current one.
+    sqlx::query(
+        "UPDATE delivery_git_grants g SET push_owed=FALSE FROM execution_attempts a \
+         WHERE a.attempt_id=g.attempt_id AND a.task_id=$1 AND g.push_owed",
+    )
+    .bind(task)
+    .execute(&mut **tx)
+    .await?;
     let ended: Option<Uuid> = sqlx::query_scalar(
         "UPDATE task_holds SET cleared_at=$3,cleared_by='ended' \
          WHERE task_id=$1 AND reason=$2 AND cleared_at IS NULL RETURNING comment_id",
@@ -771,15 +906,17 @@ async fn comment_in(
     }
 }
 
-/// Records `task.pause`: hold `paused`, which only `task.resume` ends, superseding any current
-/// hold (the next assessment after the resume records a still-valid one again). A running
-/// attempt continues; the gate keeps any new one from starting. None when the task is already
-/// paused or `operation` was recorded.
+/// Records `task.pause`: hold `paused`, which `task.resume` ends, superseding any current
+/// hold (the next assessment after the resume records a still-valid one again). With `until`
+/// (the stored form of the merge, deploy or task it waits for) it also ends by itself once that
+/// has happened ([`pause_ended`]). A running attempt continues; the gate keeps any new one from
+/// starting. None when the task is already paused or `operation` was recorded.
 pub async fn pause(
     conn: &mut PgConnection,
     (project, task): (Uuid, Uuid),
     operation: Uuid,
     (actor, reason): (&str, &str),
+    until: Option<&Value>,
     now: DateTime<Utc>,
 ) -> Result<Option<Noted>, Error> {
     if !valid_owner_reason(reason) {
@@ -802,8 +939,16 @@ pub async fn pause(
         .execute(&mut *tx)
         .await?;
     let attempt = latest_attempt(&mut tx, task).await?;
+    let mut ends = ends_on(&mut tx, task, PAUSED).await?;
+    let ended_by = match until {
+        Some(until) => {
+            ends["until"] = until.clone();
+            format!("{} or task.resume", until_words(until))
+        }
+        None => "task.resume".into(),
+    };
     let body = format!(
-        "AQ: {actor} paused this task: {reason}. It is not offered, and no result of it starts an attempt, until task.resume."
+        "AQ: {actor} paused this task: {reason}. It is not offered, and no result of it starts an attempt, until {ended_by}."
     );
     let body: String = body.chars().take(2048).collect();
     let inserted = sqlx::query(
@@ -817,7 +962,7 @@ pub async fn pause(
     .bind(attempt)
     .bind(&body)
     .bind(now)
-    .bind(ends_on(&mut tx, task, PAUSED).await?)
+    .bind(ends)
     .fetch_optional(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -843,19 +988,77 @@ pub async fn paused(pool: &PgPool, task: Uuid) -> bool {
 }
 
 /// Records `task.resume`: ends the task's pause. Whether one was current.
+/// A return refused during the pause left the result held for policy; its
+/// cleared digest makes delivery announce it again, as `task.retry` does.
 pub async fn resume(
     conn: &mut PgConnection,
     task: Uuid,
     now: DateTime<Utc>,
 ) -> Result<bool, Error> {
-    let ended = sqlx::query(
-        "UPDATE task_holds SET cleared_at=$2,cleared_by='ended' WHERE task_id=$1 AND cleared_at IS NULL AND reason='paused'",
+    Ok(sqlx::query_scalar(
+        "WITH ended AS (
+           UPDATE task_holds SET cleared_at=$2,cleared_by='ended'
+           WHERE task_id=$1 AND cleared_at IS NULL AND reason='paused' RETURNING task_id),
+         announce AS (
+           UPDATE delivery_decisions d SET facts_digest='' FROM ended
+           WHERE d.task_id=ended.task_id AND d.decision='held' AND d.reason='policy'
+           AND d.facts_digest IS NOT NULL)
+         SELECT EXISTS(SELECT 1 FROM ended)",
     )
     .bind(task)
     .bind(now)
-    .execute(conn)
+    .fetch_one(conn)
+    .await?)
+}
+
+/// Current pauses that wait for an event: `(project, task, until)`.
+pub async fn waiting_pauses(pool: &PgPool) -> Result<Vec<(Uuid, Uuid, Value)>, Error> {
+    Ok(sqlx::query_as(
+        "SELECT project_id,task_id,ends_on->'until' FROM task_holds \
+         WHERE cleared_at IS NULL AND reason='paused' AND ends_on ? 'until' ORDER BY held_at",
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Ends `task`'s pause because the event its `until` names has happened, and says so in a
+/// system comment. Whether a pause that waits for `until` was still current: a newer pause that
+/// waits for something else stays.
+pub async fn pause_ended(
+    pool: &PgPool,
+    (project, task): (Uuid, Uuid),
+    until: &Value,
+    happened: &str,
+    now: DateTime<Utc>,
+) -> Result<bool, Error> {
+    let mut tx = pool.begin().await?;
+    let ended: Option<Uuid> = sqlx::query_scalar(
+        "UPDATE task_holds SET cleared_at=$2,cleared_by='ended' \
+         WHERE task_id=$1 AND cleared_at IS NULL AND reason='paused' AND ends_on->'until'=$3 \
+         RETURNING comment_id",
+    )
+    .bind(task)
+    .bind(now)
+    .bind(until)
+    .fetch_optional(&mut *tx)
     .await?;
-    Ok(ended.rows_affected() > 0)
+    let Some(comment) = ended else {
+        return Ok(false);
+    };
+    // As `resume` does: a return refused during the pause is announced again.
+    sqlx::query(
+        "UPDATE delivery_decisions SET facts_digest='' \
+         WHERE task_id=$1 AND decision='held' AND reason='policy' AND facts_digest IS NOT NULL",
+    )
+    .bind(task)
+    .execute(&mut *tx)
+    .await?;
+    let body = format!("AQ: this task's pause ended by itself: {happened}.");
+    let id = Uuid::new_v5(&task, format!("aq.hold-ended/{comment}").as_bytes());
+    comment_in(&mut tx, (project, task), id, &body, now).await?;
+    tx.commit().await?;
+    tracing::info!(%task, happened, "task pause ended by itself");
+    Ok(true)
 }
 
 async fn has_holds(conn: &mut PgConnection) -> Result<bool, Error> {
@@ -1042,10 +1245,22 @@ async fn default_comment(
         .fetch_one(&mut *conn)
         .await?;
     let name = format!("aq.task-hold/{}/{earlier}", d.seen);
-    Ok((
-        Uuid::new_v5(&d.task, name.as_bytes()),
-        comment_body(d.reason),
-    ))
+    let mut body = comment_body(d.reason);
+    if d.reason == NEVER_GRANTED {
+        // What failed, so the reader need not open each attempt.
+        let errors = crate::attempts::launch_errors(conn, d.task, 5).await?;
+        if !errors.is_empty() {
+            body.push_str(" Distinct launch errors, newest first: ");
+            body.push_str(&numbered(&errors));
+        }
+    }
+    Ok((Uuid::new_v5(&d.task, name.as_bytes()), body))
+}
+
+fn numbered(errors: &[String]) -> String {
+    let listed = errors.iter().enumerate();
+    let listed: Vec<String> = listed.map(|(i, e)| format!("({}) {e}", i + 1)).collect();
+    listed.join("; ")
 }
 
 /// Posts a hold's stored comment (idempotent by its id) and marks it on record. A comment
@@ -1082,7 +1297,7 @@ pub async fn post(
 /// and named in one system comment. Never fails the poll; a refusal that is not a hold
 /// ([`is_hold`]), or a decision without its attempt count, records nothing.
 pub async fn hold(pool: &PgPool, d: Option<Decision<'_>>, now: DateTime<Utc>) {
-    record_hold(pool, d, None, now).await;
+    record_hold(pool, d, None, None, now).await;
 }
 
 pub struct SelectionRefusal<'a> {
@@ -1110,14 +1325,16 @@ pub async fn selection_hold(
             seen: h.attempts,
             attempt: None,
         };
-        record_hold(pool, Some(d), Some(h.overrides), now).await;
+        record_hold(pool, Some(d), Some(h.overrides), None, now).await;
     }
 }
 
+/// `detail`, when given, is appended to the hold's system comment (server text only).
 async fn record_hold(
     pool: &PgPool,
     d: Option<Decision<'_>>,
     overrides: Option<i64>,
+    detail: Option<&str>,
     now: DateTime<Utc>,
 ) {
     let Some(d) = d.filter(|d| is_hold(d.reason)) else {
@@ -1139,7 +1356,14 @@ async fn record_hold(
                 }
             }
         }
-        let noted = note(&mut tx, &d, None, now).await?;
+        let comment = match detail.filter(|detail| !detail.trim().is_empty()) {
+            Some(detail) => {
+                let (id, body) = default_comment(&mut tx, &d).await?;
+                Some((id, format!("{body} {detail}")))
+            }
+            None => None,
+        };
+        let noted = note(&mut tx, &d, comment, now).await?;
         tx.commit().await?;
         Ok(noted)
     };
@@ -1377,7 +1601,10 @@ pub async fn selection_refused(
     now: DateTime<Utc>,
 ) {
     match reasons.iter().find(|c| is_hold(c)) {
-        Some(code) => record_hold(pool, s.decision(code), s.seen.map(|h| h.overrides), now).await,
+        Some(code) => {
+            let seen = s.seen.map(|h| h.overrides);
+            record_hold(pool, s.decision(code), seen, None, now).await
+        }
         None => skipped(pool, s, &format!("selection refused: {reasons:?}"), now).await,
     }
 }
@@ -1386,6 +1613,17 @@ pub async fn selection_refused(
 /// hundredth (debug otherwise); a stuck successor ([`skip`]) holds the task. Never fails the
 /// poll.
 pub async fn skipped(pool: &PgPool, s: Successor, why: &str, now: DateTime<Utc>) {
+    skipped_naming(pool, s, why, None, now).await;
+}
+/// [`skipped`], whose stuck hold's system comment also carries `detail`: the exact retained
+/// source the successor lacks and the recovery AQ supports (task b56041f3).
+pub async fn skipped_naming(
+    pool: &PgPool,
+    s: Successor,
+    why: &str,
+    detail: Option<&str>,
+    now: DateTime<Utc>,
+) {
     let (task, predecessor) = (s.task, s.predecessor);
     let counted = async {
         let mut conn = pool.acquire().await?;
@@ -1407,7 +1645,7 @@ pub async fn skipped(pool: &PgPool, s: Successor, why: &str, now: DateTime<Utc>)
         }
     }
     if let Some(code) = stuck {
-        hold(pool, s.decision(code), now).await;
+        record_hold(pool, s.decision(code), None, detail, now).await;
     }
 }
 /// The per-poll skip line is a warn on the first skip and every hundredth, else debug.
@@ -1441,6 +1679,7 @@ mod tests {
             "route_class_unassigned",
             "replacement_publication_redispatch_pending",
             "replacement_publication_unreachable",
+            crate::fresh::SOURCE_HOLD,
         ];
         let phrases: std::collections::BTreeSet<String> = known.iter().map(|c| phrase(c)).collect();
         assert_eq!(phrases.len(), known.len(), "one distinct phrase per code");
@@ -1552,8 +1791,9 @@ mod tests {
     fn comments_use_the_phrase_and_never_free_text() {
         let body = comment_body("replacement_policy_retry_budget_exhausted");
         assert!(body.contains("the catalog retry policy's maximum attempts are used up"));
-        assert!(body.contains("offered again when Setting max_attempts changes"));
-        assert!(body.contains("owner retry, which starts its budget again"));
+        assert!(body.contains("offered again when its count is under Setting max_attempts"));
+        assert!(body.contains("a comment marked as input"));
+        assert!(body.contains("An owner retry also starts its budget again"));
         let stall = comment_body("stall_quarantined");
         assert!(stall.contains("owner retry with an explicit reason"));
         assert!(stall.contains("offered again when the task's input changes"));
@@ -1597,8 +1837,13 @@ mod tests {
         assert_eq!(setting_of("handoff_successor_stuck"), None);
         let words = |v: Value| ends_on_words(&v);
         assert_eq!(
-            words(json!({"on":"setting","setting":"max_attempts","value":3})),
-            "Ends by itself when Setting max_attempts changes, or on an owner retry with a reason."
+            words(json!({"on":"setting","setting":"max_cost_microunits","value":3})),
+            "Ends by itself when Setting max_cost_microunits changes, or on an owner retry with a reason."
+        );
+        assert!(
+            words(json!({"on":"limit_or_input","setting":"max_attempts","value":3})).starts_with(
+                "Ends by itself when its count is under Setting max_attempts, or the task's input changes ("
+            )
         );
         assert!(
             words(json!({"on":"input"}))
@@ -1610,6 +1855,19 @@ mod tests {
         assert_eq!(
             words(json!({"on":"command","command":"task.resume"})),
             "Ends only on task.resume."
+        );
+        let until = |v: Value| words(json!({"on":"command","command":"task.resume","until":v}));
+        assert_eq!(
+            until(json!({"on":"deploy","pull_request":1103})),
+            "Ends by itself when pull request #1103 runs in the deployed server, or on task.resume."
+        );
+        assert_eq!(
+            until(json!({"on":"merge","task_id":"t"})),
+            "Ends by itself when the pull request of task t is merged, or on task.resume."
+        );
+        assert_eq!(
+            until(json!({"on":"task","task_id":"t"})),
+            "Ends by itself when task t is closed, or on task.resume."
         );
         assert!(words(json!({"on":"new_attempt"})).contains("new attempt"));
         assert_eq!(

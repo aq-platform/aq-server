@@ -13,6 +13,7 @@ mod authz;
 mod cli;
 mod commands;
 mod config;
+mod disk_reclaim;
 mod enrollment;
 mod execution;
 mod health;

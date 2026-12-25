@@ -649,5 +649,6 @@ mod scoped;
 mod scoped_feedback;
 #[cfg(feature = "scoped_playbooks")]
 mod scoped_supervision;
+mod scoped_workspace_limits;
 mod settings_sources;
 mod supersession;

@@ -269,6 +269,7 @@ dependencies = [
  "aq-dashboard-contract",
  "aq-machine-control",
  "aq-role-settings",
+ "aq-task-comments",
  "aq-worker-protocol",
  "async-trait",
  "axum",
@@ -889,7 +890,7 @@ dependencies = [
 
 [[package]]
 name = "aq-protocol"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "chrono",
  "serde",
@@ -1159,6 +1160,7 @@ dependencies = [
  "http-body",
  "http-body-util",
  "jsonwebtoken",
+ "log",
  "nix",
  "png",
  "rand 0.8.8",

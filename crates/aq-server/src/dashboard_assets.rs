@@ -33,11 +33,19 @@ fn spa(path: &str) -> bool {
     match path.split('/').collect::<Vec<_>>().as_slice() {
         [""]
         | [
-            "overview" | "supervisor" | "work" | "results" | "decisions" | "agents" | "playbooks"
-            | "knowledge" | "settings",
+            "overview" | "supervisor" | "supervisors" | "performance" | "work" | "results"
+            | "decisions" | "agents" | "playbooks" | "knowledge" | "settings",
         ] => true,
         ["settings", "intelligence"] => true,
-        ["work" | "decisions" | "agents" | "knowledge", id] | ["playbooks", "runs", id] => {
+        ["work" | "decisions" | "agents" | "knowledge", id]
+        | ["performance", "tasks", id]
+        | ["agents", "worker", id] => assets::valid_segment(id, 128),
+        // A run's id is `event-sha256:<hex>`; a browser may send its colon encoded.
+        ["playbooks", "runs", id] => {
+            let id = ["event-sha256:", "event-sha256%3A", "event-sha256%3a"]
+                .iter()
+                .find_map(|prefix| id.strip_prefix(prefix))
+                .unwrap_or(id);
             assets::valid_segment(id, 128)
         }
         ["results", id, "revisions", revision] => {
@@ -124,6 +132,9 @@ pub(crate) fn routes(assets: Arc<DashboardAssets>) -> Router<AppState> {
         "/",
         "/overview",
         "/supervisor",
+        "/supervisors",
+        "/performance",
+        "/performance/tasks/{taskId}",
         "/work",
         "/work/{taskId}",
         "/results",
@@ -132,6 +143,7 @@ pub(crate) fn routes(assets: Arc<DashboardAssets>) -> Router<AppState> {
         "/decisions/{decisionId}",
         "/agents",
         "/agents/{sessionId}",
+        "/agents/worker/{nodeId}",
         "/playbooks",
         "/playbooks/runs/{runId}",
         "/knowledge",

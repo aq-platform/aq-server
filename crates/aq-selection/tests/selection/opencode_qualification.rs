@@ -94,6 +94,7 @@ fn approved_local_preference_is_bounded_by_policy_and_existing_owner_choices() {
             credit_preference_ends_at_ms: Some(input.now_ms + 1000),
             ..Default::default()
         }],
+        ..Default::default()
     });
     assert_eq!(chosen(&fx, &input), "model-a");
     input.route = None;
@@ -123,6 +124,7 @@ fn soft_preference_falls_back_but_local_only_waits_and_rechecks_the_exact_worker
                         provider_running: 1,
                         ..Default::default()
                     }],
+                    ..Default::default()
                 })
             }
             "model" => changed.node.harnesses[0].ollama_models.clear(),

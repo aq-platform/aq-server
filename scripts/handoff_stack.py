@@ -19,6 +19,7 @@ service, and read-only SQL for evidence. Nothing here adds or uses a server
 fault hook, and no credential leaves the disposable stack: the Claude-shaped
 fixture ignores the disposable login material the server leases.
 """
+from contextlib import contextmanager
 import hashlib
 import importlib.util
 import json
@@ -351,6 +352,18 @@ class ImageBackend:
         self.compose_overrides = []
         self.ports = {"AQ_DEV_ADMIN_PORT": "0", "AQ_DEV_WORKER_PORT": "0", "AQ_DEV_GRAPH_PORT": "0"}
 
+    @contextmanager
+    def timed(self, phase):
+        """Keep phase and wait durations, including failures, in the retained evidence."""
+        entry = {"phase": phase, "started_at": hs.utc(), "outcome": "failed"}
+        started = time.monotonic()
+        self.ids.setdefault("timings", []).append(entry)
+        try:
+            yield
+            entry["outcome"] = "passed"
+        finally:
+            entry.update(duration_ms=int((time.monotonic() - started) * 1000), finished_at=hs.utc())
+
     # Commands ---------------------------------------------------------
 
     def run(self, argv, *, label, input=None, check=True, timeout=600, env=None, secret=False, quiet=False):
@@ -419,21 +432,22 @@ class ImageBackend:
         return status, value
 
     def wait(self, description, check, seconds):
-        deadline = time.monotonic() + seconds
-        last = None
-        while time.monotonic() < deadline:
-            for node in self.nodes.values():
-                node.sample()
-            self.refresh_sources()
-            try:
-                value = check()
-                if value:
-                    return value
-            except hs.ScenarioError as error:
-                last = error
-            time.sleep(POLL_S)
-        raise hs.ScenarioError(f"timed out after {seconds}s waiting for {description}"
-                               + (f" (last error: {last})" if last else ""))
+        with self.timed("wait: " + description):
+            deadline = time.monotonic() + seconds
+            last = None
+            while time.monotonic() < deadline:
+                for node in self.nodes.values():
+                    node.sample()
+                self.refresh_sources()
+                try:
+                    value = check()
+                    if value:
+                        return value
+                except hs.ScenarioError as error:
+                    last = error
+                time.sleep(POLL_S)
+            raise hs.ScenarioError(f"timed out after {seconds}s waiting for {description}"
+                                   + (f" (last error: {last})" if last else ""))
 
     # Setup -------------------------------------------------------------
 
@@ -483,6 +497,7 @@ class ImageBackend:
                 (directory / f"{name}.json").write_text(json.dumps(
                     {"tag": tag, "image_id": image, "inputs": self.image_inputs()}))
         finally:
+            (self.logs / "commands.json").write_text(json.dumps(hs.sanitize(self.identities()), indent=2) + "\n")
             shutil.rmtree(self.work, ignore_errors=True)
 
     def setup(self, defer):
@@ -495,11 +510,11 @@ class ImageBackend:
         self.require_tools()
         inputs = self.runtime.verify_inputs()
         self.ids["worker_candidate"] = {key: inputs.get(key) for key in ("source_revision", "archive_sha256", "version")}
-        self.build_images(inputs)
-        self.extract_runtime()
-        self.start_stack()
-        self.seed()
-        self.configure_execution()
+        for phase, action in (("images", lambda: self.build_images(inputs)),
+                              ("extract-runtime", self.extract_runtime), ("stack-startup", self.start_stack),
+                              ("seed", self.seed), ("configure-execution", self.configure_execution)):
+            with self.timed(phase):
+                action()
         self.ids["stack"]["images"] = self.compose("images", "--format", "json", label="stack-images")
 
     def require_tools(self):
@@ -779,7 +794,8 @@ class ImageBackend:
                        "body": "Two-worker recovery fixture task: the deterministic fixture agent edits the file it "
                                "is given.", "acceptance_criteria": "The fixture agent concludes."}]
         if blocked_by:
-            operations.append({"op": "add_edge", "source": blocked_by, "target": task, "edge_type": "blocks"})
+            operations.append({"op": "add_edge", "source": blocked_by, "target": task,
+                               "edge_type": "blocks", "description": "ordering only"})
         self.mutate("task-" + task, "two-worker recovery fixture", operations)
         self.seen[task] = []
         return task
@@ -799,16 +815,17 @@ class ImageBackend:
                                         env=env, stdout=node.log, stderr=subprocess.STDOUT, start_new_session=True)
 
     def stop(self, worker):
-        node = self.nodes.get(worker["name"])
-        if node and node.process and node.process.poll() is None:
-            node.process.send_signal(signal.SIGTERM)
-            try:
-                node.process.wait(timeout=stop_wait_s(node.grace_ms))
-            except subprocess.TimeoutExpired:
-                node.process.kill()
-                node.process.wait(timeout=30)
-                raise hs.ScenarioError(f"{node.name} did not stop within its {node.grace_ms} ms grace "
-                                       f"and {STOP_MARGIN_S} s stop margin")
+        with self.timed("stop: " + worker["name"]):
+            node = self.nodes.get(worker["name"])
+            if node and node.process and node.process.poll() is None:
+                node.process.send_signal(signal.SIGTERM)
+                try:
+                    node.process.wait(timeout=stop_wait_s(node.grace_ms))
+                except subprocess.TimeoutExpired:
+                    node.process.kill()
+                    node.process.wait(timeout=30)
+                    raise hs.ScenarioError(f"{node.name} did not stop within its {node.grace_ms} ms grace "
+                                           f"and {STOP_MARGIN_S} s stop margin")
 
     def attempt_rows(self, task):
         return self.rows("SELECT json_build_object('attempt_id', a.attempt_id, 'node', a.node_id, "
@@ -1086,9 +1103,11 @@ class ImageBackend:
             log = re.sub(r"\x1b\[[0-9;]*m", "", self.compose("logs", "--no-color", "server",
                                                              label=f"server-log-{case}", check=False))
             found["server_log_tail"] = log[-6000:]
-            # Distinct refusal checks the server logged (one line each, without the timestamp).
+            # Distinct refusal checks the server logged (one line each, without the timestamp), and
+            # the reason of each native control refusal: the node only sees a redacted 409 `conflict`.
             found["server_refusals"] = sorted({line.split("Z ", 1)[-1][:400] for line in log.splitlines()
-                                               if "aq_refusal" in line})[:20]
+                                               if "aq_refusal" in line
+                                               or "native control request refused" in line})[:20]
             found["handoffs"] = self.rows("SELECT row_to_json(h) FROM attempt_handoffs h", label="all-handoffs")
             found["refusals"] = self.rows("SELECT row_to_json(r) FROM task_offer_refusals r", label="all-refusals")
             # The server's own refusal checks (target aq_refusal), from the owner's platform diagnostics ring.

@@ -295,6 +295,19 @@ impl SocketGit {
             .await
     }
 
+    /// Retain the exact commit `head` of the central pool (an empty candidate at it) under
+    /// `operation`, whose ID is the handle: a replacement's base whose original retention
+    /// handle central aq-git no longer holds. A replay answers the same candidate.
+    pub async fn retain_replacement_base(
+        &self,
+        repo: &GitTarget,
+        operation: Uuid,
+        head: &str,
+    ) -> Result<(), GitFailure> {
+        self.retain_exact(repo, operation, head, None, "Retain replacement source")
+            .await
+    }
+
     /// Git submodules M9: `candidate.create` with the one authorized pin
     /// transition. The candidate starts at the parent commit the transition
     /// names, merges the unchanged-pin `source` (none for a pin-only update)
@@ -576,11 +589,14 @@ impl SocketGit {
             _ => return Err(GitFailure::protocol()),
         };
         // Unknown historical/future phases stay unrecorded rather than exposing text.
-        // `intent` is aq-git's durable pre-dispatch phase: the push was not yet sent.
+        // `intent` and `lfs_range_validated` (its Git LFS range is checked, the
+        // upload may have failed) are aq-git's durable pre-dispatch phases: the
+        // push was not yet sent. It journals `dispatched` before any push.
         let phase = result["phase"].as_str().filter(|s| {
             matches!(
                 *s,
                 "intent"
+                    | "lfs_range_validated"
                     | "queued"
                     | "prepared"
                     | "dispatched"

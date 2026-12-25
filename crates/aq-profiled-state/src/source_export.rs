@@ -59,6 +59,14 @@ impl Request {
         .into_iter()
         .all(|text| text.as_str().len() <= 512 && text.validate().is_ok())
     }
+    /// The handle a replacement re-retains this export's exact base commit under when the
+    /// export's own retention handle no longer holds it (central aq-git lost it). Derived from
+    /// the export and its base, so the export owner can recompute it and every poll retains the
+    /// same commit under the same handle.
+    pub fn recovered_base_handle(&self) -> Uuid {
+        let name = format!("aq.replacement-source/{}", self.base.hex);
+        Uuid::new_v5(&self.operation_id, name.as_bytes())
+    }
     pub fn matches_admission_scope(&self, observation: &SourceAdmission) -> bool {
         let project = (self.project_id, self.project_revision);
         let repository = (self.repository_id, self.binding_generation);

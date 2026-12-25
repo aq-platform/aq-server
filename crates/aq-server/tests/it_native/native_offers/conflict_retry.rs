@@ -83,28 +83,28 @@ async fn set_limit(c: &Case, limit: u32) {
         .unwrap();
 }
 
-async fn attempts(c: &Case) -> i64 {
+pub(super) async fn attempts(c: &Case) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM execution_attempts WHERE task_id=$1")
         .bind(c.env.lineage.task_id)
         .fetch_one(&c.env.env.pool)
         .await
         .unwrap()
 }
-async fn releases(c: &Case) -> i64 {
+pub(super) async fn releases(c: &Case) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM profiled_replacement_releases WHERE task_id=$1")
         .bind(c.env.lineage.task_id)
         .fetch_one(&c.env.env.pool)
         .await
         .unwrap()
 }
-fn offered(body: &Value) -> usize {
+pub(super) fn offered(body: &Value) -> usize {
     let ControlReply::Poll(page) = decode_reply(&serde_json::to_vec(body).unwrap()).unwrap() else {
         panic!("{body}")
     };
     page.offers.len()
 }
 /// `task.delivery.show` (`GET /api/projects/{p}/tasks/{t}/delivery-holds`).
-async fn delivery_show(c: &Case) -> Value {
+pub(super) async fn delivery_show(c: &Case) -> Value {
     let (project, task) = (c.env.lineage.project_id, c.env.lineage.task_id);
     let res = aq_server::build_admin_router(c.env.env.state.clone())
         .oneshot(
@@ -124,7 +124,7 @@ async fn delivery_show(c: &Case) -> Value {
     body
 }
 /// The receipt reference types of a `task.retry` response.
-fn receipts(body: &Value) -> Vec<String> {
+pub(super) fn receipts(body: &Value) -> Vec<String> {
     (body["data"]["receipt_refs"]
         .as_array()
         .into_iter()

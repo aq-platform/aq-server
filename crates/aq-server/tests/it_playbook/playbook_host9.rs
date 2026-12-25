@@ -1993,6 +1993,45 @@ mod delivery {
         }
     }
 
+    /// An answer the table refuses blocks its run for good: the effect happened,
+    /// but no receipt of it can be kept (`pull_request.rerun_checks` before 0353).
+    #[tokio::test]
+    async fn every_answer_of_a_served_command_can_be_recorded() {
+        let f = common::profiled::fixture().await;
+        let mut db = f.db.pool().await.acquire().await.unwrap();
+        sqlx::query("CREATE TEMP TABLE recorded (LIKE playbook_effects INCLUDING CONSTRAINTS)")
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        let (_, mut catalog) = vendored_delivery_catalog("2.14.0");
+        // A lookup records nothing.
+        catalog.commands.remove("operation.get").unwrap();
+        for (name, contract) in &catalog.commands {
+            // An asynchronous command records its admission here and its
+            // completion in playbook_host_operations.
+            let answers = contract.outcomes.keys().filter(|answer| {
+                contract.asynchronous.is_none()
+                    || ["accepted", "refused"].contains(&answer.as_str())
+            });
+            for answer in answers {
+                let digest = "0".repeat(64);
+                sqlx::query(
+                    "INSERT INTO recorded(namespace_id,generation,intent_id,run_id,command_name,
+                     request_digest,command_fingerprint,input_digest,grant_id,grant_revision,
+                     operation_id,status,receipt,created_at_ms)
+                     VALUES($1,1,'i','r',$2,$3,$3,$3,$1,1,$1,$4,'{}',1)",
+                )
+                .bind(Uuid::new_v4())
+                .bind(name)
+                .bind(digest)
+                .bind(answer)
+                .execute(&mut *db)
+                .await
+                .unwrap_or_else(|error| panic!("{name} answered {answer}: {error}"));
+            }
+        }
+    }
+
     /// Catalogs 2.6.0 to 2.10.0, vendored and pinned byte for byte.
     fn vendored_delivery_catalog(version: &str) -> (Value, aq_playbook_host::model::Registry) {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3108,6 +3147,10 @@ mod delivery {
             );
             assert_eq!(result.output["project_facts"]["max_returns"], json!(3));
             assert_eq!(result.output["project_facts"]["max_check_runs"], json!(5));
+            assert_eq!(
+                result.output["project_facts"]["longest_check_wait_ms"],
+                json!(3_600_000)
+            );
             // The same namespace/grant serves both projects; a historical
             // read still returns exactly its original output shape.
             assert!(h.read(task).await.output.get("project_facts").is_none());
@@ -3469,6 +3512,8 @@ mod delivery {
         /// Both the central git and the forge, scripted.
         struct Fake {
             disabled: Mutex<bool>,
+            /// The task input the server reads.
+            input: Mutex<Option<String>>,
             log: Mutex<Vec<String>>,
             checks: Mutex<(ChecksState, Vec<String>)>,
             pr_state: Mutex<PullRequestState>,
@@ -3480,6 +3525,9 @@ mod delivery {
             merge_sha: Mutex<String>,
             branch_head: Mutex<String>,
             refresh_refused: Mutex<bool>,
+            /// The head GitHub's branch update makes (`None`: it leaves the
+            /// head as it is). The updated head is clean with pending checks.
+            refresh_to: Mutex<Option<String>>,
             pr_head: Mutex<String>,
             pr_base: Mutex<String>,
             parents: Mutex<Vec<String>>,
@@ -3651,6 +3699,11 @@ mod delivery {
             }
             async fn branch_has_draft(&self, _: &GitHubRepository, _: &str) -> GitHubResult<bool> {
                 Ok(*self.owner_draft.lock().unwrap())
+            }
+            async fn ready_for_review(&self, _: &GitHubRepository, pr: u64) -> GitHubResult<()> {
+                *self.owner_draft.lock().unwrap() = false;
+                self.log.lock().unwrap().push(format!("ready {pr}"));
+                Ok(())
             }
 
             async fn open_or_find(
@@ -3846,12 +3899,17 @@ mod delivery {
                     .lock()
                     .unwrap()
                     .push(format!("update-branch {pr} {head}"));
-                match *self.refresh_refused.lock().unwrap() {
-                    true => Err(aq_delivery::github::GitHubApiError::Invalid {
+                if *self.refresh_refused.lock().unwrap() {
+                    return Err(aq_delivery::github::GitHubApiError::Invalid {
                         message: "merge conflict between base and head".into(),
-                    }),
-                    false => Ok(()),
+                    });
                 }
+                if let Some(updated) = self.refresh_to.lock().unwrap().clone() {
+                    *self.pr_head.lock().unwrap() = updated;
+                    *self.mergeability.lock().unwrap() = Mergeability::Clean;
+                    *self.checks.lock().unwrap() = (ChecksState::Pending, vec![]);
+                }
+                Ok(())
             }
             async fn refresh_queue_branch(
                 &self,
@@ -3902,6 +3960,14 @@ mod delivery {
             async fn pull_request_text(&self, _: Uuid, _: Uuid) -> Result<(String, String)> {
                 Ok(("Task title".into(), "The report".into()))
             }
+            async fn task_input(
+                &self,
+                _: &mut sqlx::PgConnection,
+                _: Uuid,
+                _: Uuid,
+            ) -> Result<Option<String>> {
+                Ok(self.0.input.lock().unwrap().clone())
+            }
             async fn merge_readiness(
                 &self,
                 _: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -3949,6 +4015,7 @@ mod delivery {
             let mut h = delivery(false).await;
             let fake = Arc::new(Fake {
                 disabled: Mutex::default(),
+                input: Mutex::new(Some("input".into())),
                 log: Mutex::default(),
                 checks: Mutex::new((ChecksState::Pending, vec![])),
                 pr_state: Mutex::new(PullRequestState::Open),
@@ -3960,6 +4027,7 @@ mod delivery {
                 merge_sha: Mutex::new(oid('d')),
                 branch_head: Mutex::new(oid('b')),
                 refresh_refused: Mutex::new(false),
+                refresh_to: Mutex::default(),
                 pr_head: Mutex::new(oid('a')),
                 pr_base: Mutex::new(oid('b')),
                 // Every head is the merge of result head a and main b.

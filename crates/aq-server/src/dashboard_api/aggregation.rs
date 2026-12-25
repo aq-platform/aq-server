@@ -21,7 +21,9 @@ use std::{collections::BTreeMap, future::Future};
 
 const PROJECTS: usize = 8;
 const MEMBERS: usize = 100;
-const SOURCE_BUDGET: Duration = Duration::from_millis(650);
+/// The deadline every request has. An Overview read has no shorter one of its
+/// own: each source is bounded by the Setting `overview_source_budget_ms`.
+pub(super) const READ_SECS: u64 = 15;
 
 #[derive(Clone)]
 struct Project {
@@ -74,10 +76,16 @@ fn source(
     })
 }
 async fn bounded_source(
+    budget: Option<Duration>,
     name: &str,
     future: impl Future<Output = Result<Contribution>>,
 ) -> Contribution {
-    match tokio::time::timeout(SOURCE_BUDGET, Box::pin(future)).await {
+    let future = Box::pin(future);
+    let read = match budget {
+        Some(budget) => tokio::time::timeout(budget, future).await,
+        None => Ok(future.await),
+    };
+    match read {
         Ok(Ok(c)) => c,
         _ => Contribution {
             sources: vec![unavailable(name, "owner_unavailable")],
@@ -127,10 +135,9 @@ pub(super) async fn overview(
             let at = chrono::DateTime::parse_from_rfc3339(&o.observed_at.0)
                 .map_err(|_| Error::Unavailable)?
                 .timestamp_millis();
-            let until = chrono::DateTime::parse_from_rfc3339(&o.fresh_until.0)
-                .map_err(|_| Error::Unavailable)?
-                .timestamp_millis();
-            if now < at as u64 || now >= until as u64 {
+            // One late source is shown as stale by its `fresh_until`; it does
+            // not take the whole page down.
+            if now < at as u64 {
                 return Err(Error::Unavailable);
             }
         }
@@ -157,6 +164,7 @@ struct OverviewRead<'a> {
     ids: Vec<Uuid>,
     labels: BTreeMap<Uuid, ProjectRef>,
     truncated: bool,
+    source_budget: Option<Duration>,
 }
 impl<'a> OverviewRead<'a> {
     async fn load(request: &'a DashboardRequest, scope: &'a Scope) -> Result<Self> {
@@ -184,6 +192,10 @@ impl<'a> OverviewRead<'a> {
                 }
             })
             .collect();
+        let limits = aq_role_settings::dashboard_limits(&mut *transaction).await;
+        let source_budget = limits
+            .map_err(|_| Error::Unavailable)?
+            .overview_source_budget();
         transaction.commit().await?;
         let ids: Vec<Uuid> = projects.iter().map(|p| p.label.id).collect();
         let labels: BTreeMap<Uuid, ProjectRef> = projects
@@ -197,6 +209,7 @@ impl<'a> OverviewRead<'a> {
             ids,
             labels,
             truncated,
+            source_budget,
         })
     }
     async fn fence_projects(&self) -> Result<()> {
@@ -241,32 +254,35 @@ impl<'a> OverviewRead<'a> {
     /// The overview and the uncertain operations of this principal. Those are
     /// not attention entries; the envelope names them as pending operations.
     async fn collect(&self, mounted: &MountedOwners) -> Result<(Overview, Vec<Uuid>)> {
-        // SO-01: results holds node row locks for its whole page while attempts
-        // locks each node with a 250 ms timeout. Run concurrently, attempts lost
-        // that wait on ~40% of reads, so these two sources run in turn.
-        let ((results, attempts), ready, reviews, questions, settlements, operations) = tokio::join!(
+        let budget = self.source_budget;
+        // These two take several connections of the dashboard's small pool, so
+        // they run in turn; the running counts go first.
+        let ((attempts, results), ready, reviews, questions, settlements, operations) = tokio::join!(
             Box::pin(async {
-                let results = bounded_source("results", self.results(mounted.results)).await;
-                // Another request (a sessions or terminal read) may still hold one
-                // node briefly: retry once within the same source budget.
                 let all = self.scope.project().is_none();
-                let attempts = bounded_source("attempts_and_workers", async {
+                let attempts = bounded_source(budget, "attempts_and_workers", async {
                     match self.attempts(all).await {
                         Err(_) => self.attempts(all).await,
                         done => done,
                     }
                 })
                 .await;
-                (results, attempts)
+                let results = bounded_source(budget, "results", self.results(mounted.results));
+                (attempts, results.await)
             }),
-            Box::pin(bounded_source("graph_ready", self.ready(mounted.graph))),
-            Box::pin(bounded_source("reviews", self.reviews())),
             Box::pin(bounded_source(
+                budget,
+                "graph_ready",
+                self.ready(mounted.graph)
+            )),
+            Box::pin(bounded_source(budget, "reviews", self.reviews())),
+            Box::pin(bounded_source(
+                budget,
                 "questions",
                 self.questions(mounted.questions)
             )),
-            Box::pin(bounded_source("settlement", self.settlements())),
-            Box::pin(bounded_source("operations", self.operations())),
+            Box::pin(bounded_source(budget, "settlement", self.settlements())),
+            Box::pin(bounded_source(budget, "operations", self.operations())),
         );
         let pending = operations.attention.iter().map(|a| a.subject.id).collect();
         let sources = OverviewSources {

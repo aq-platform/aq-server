@@ -311,3 +311,68 @@ async fn invalid_input_is_refused_before_any_request() {
     assert!(app.release_checks(&bad, &sha()).await.is_err());
     assert!(mock.seen().is_empty());
 }
+
+#[test]
+fn the_production_feature_string_is_the_single_cargo_features_entry() {
+    use crate::github::release_checks::workflow_features;
+    let workflow = "env:\n  SERVER_REPO: x\n  CARGO_FEATURES: a,b # flags\n  CARGO_PROFILE: ci-image\n\
+                    jobs:\n  image:\n    steps:\n      - with:\n          build-args: |\n\
+                    \x20           CARGO_FEATURES=${{ env.CARGO_FEATURES }}\n";
+    assert_eq!(workflow_features(workflow).as_deref(), Some("a,b"));
+    assert_eq!(
+        workflow_features("env:\n  CARGO_FEATURES: \"a,c\"\n").as_deref(),
+        Some("a,c")
+    );
+    assert_eq!(workflow_features("env:\n  CARGO_PROFILE: ci-image\n"), None);
+    assert_eq!(
+        workflow_features("  CARGO_FEATURES: a\n  CARGO_FEATURES: b\n"),
+        None
+    );
+    // The checked-in workflow names the string scripts/release-pair.py pins.
+    let checked_in = include_str!("../../../../../.github/workflows/server-image.yml");
+    let pinned = include_str!("../../../../../scripts/release-pair.py");
+    let features = workflow_features(checked_in).expect("server-image.yml CARGO_FEATURES");
+    assert!(pinned.contains(&format!("PRODUCTION_FEATURES = \"{features}\"")));
+}
+
+#[tokio::test]
+async fn production_features_read_the_workflow_at_each_commit_with_get_only() {
+    use base64::Engine;
+    let (app, mock) = app().await;
+    mock.token("installation-secret", Utc::now() + Span::hours(1));
+    let encoded = |text: &str| {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(text);
+        // GitHub wraps the base64 body at 60 columns.
+        let wrapped: Vec<String> = b64
+            .as_bytes()
+            .chunks(60)
+            .map(|c| String::from_utf8(c.to_vec()).unwrap())
+            .collect();
+        json!({"type": "file", "encoding": "base64", "content": wrapped.join("\n")})
+    };
+    mock.reply(200, vec![], encoded("env:\n  CARGO_FEATURES: a,b\n"));
+    mock.reply(404, vec![], json!({"message": "Not Found"}));
+    let read = app
+        .production_features(&target(), &[&sha(), &other()])
+        .await
+        .unwrap();
+    assert_eq!(read, [Some("a,b".to_owned()), None]);
+    let error = app
+        .production_features(&target(), &["main"])
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "github_invalid_input");
+    let seen = mock.seen();
+    assert_eq!(seen.len(), 3);
+    for (call, commit) in seen[1..].iter().zip([sha(), other()]) {
+        assert_eq!(call.method, "GET");
+        assert_eq!(
+            call.path,
+            "/api/v3/repos/Acme/widgets/contents/.github/workflows/server-image.yml"
+        );
+        assert_eq!(
+            call.query.as_deref(),
+            Some(format!("ref={commit}").as_str())
+        );
+    }
+}

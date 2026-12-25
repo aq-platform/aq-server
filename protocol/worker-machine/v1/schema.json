@@ -10,6 +10,17 @@
       "maximum": 10000,
       "minimum": 0
     },
+    "disk_capacity": {
+      "description": "The node's storage by category against its launch floor. Absent on older workers.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DiskCapacity"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "disk_free_bytes": {
       "type": [
         "integer",
@@ -134,6 +145,91 @@
         "since_ms"
       ]
     },
+    "DiskCapacity": {
+      "description": "The worker's `aq_machine_load::disk::DiskCapacity`. An unknown measurement is null, not zero.",
+      "type": "object",
+      "properties": {
+        "disk_below_floor": {
+          "type": "boolean"
+        },
+        "free_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "launch_floor_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "reclaim_margin_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "usage": {
+          "$ref": "#/$defs/DiskUsage"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "free_bytes",
+        "reclaim_margin_bytes",
+        "disk_below_floor",
+        "usage"
+      ]
+    },
+    "DiskUsage": {
+      "type": "object",
+      "properties": {
+        "harness_bundles": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "kept_refs_objects": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "logs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sandbox_images_caches": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "slot_archives": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "slot_workspaces": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "slot_workspaces",
+        "slot_archives",
+        "harness_bundles",
+        "logs"
+      ]
+    },
     "HeldSlotIdentity": {
       "description": "The journal assignment behind a local hold, independent of the reporting boot.",
       "oneOf": [
@@ -254,6 +350,47 @@
         "cloud"
       ]
     },
+    "RecoveryIncident": {
+      "type": "object",
+      "properties": {
+        "archive_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "attempt_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "cause": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "code": {
+          "type": "string",
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-z0-9_]+$"
+        },
+        "slot": {
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 1024,
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "slot",
+        "code",
+        "cause"
+      ]
+    },
     "SlotAvailabilityReport": {
       "type": "object",
       "properties": {
@@ -269,6 +406,13 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0
+        },
+        "recovery_incidents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RecoveryIncident"
+          },
+          "maxItems": 2048
         },
         "unavailable": {
           "type": "array",

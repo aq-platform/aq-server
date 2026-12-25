@@ -5,6 +5,7 @@
 pub mod admission_holds;
 pub mod alternate_integration;
 pub mod artifact_files;
+pub mod binding_refs;
 pub mod commands;
 pub mod delivered_ancestry;
 
@@ -32,6 +33,7 @@ pub mod project_execution;
 mod protocol;
 pub mod publication_evidence;
 pub mod pull_request_interventions;
+pub mod queue_withdrawals;
 mod reconcile;
 pub mod repository_onboarding;
 pub mod result_guard;

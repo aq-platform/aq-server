@@ -46,6 +46,11 @@ pub fn action(blocker: &str, delivery: bool) -> Option<Action> {
             "start_handoff_fresh",
             "The handed-off attempt ended without saved work that can become its successor's base, so AQ does not start the successor. Read task.work for the predecessor and the handoff reason. If the work should continue, use task.retry with fresh=true (an explicit decision): the next attempt starts from the project's current source and the lost work is not recovered. Never restart from the original base without that decision.",
         ),
+        aq_machine_control::fresh::SOURCE_HOLD => (
+            "project_supervisor",
+            "start_replacement_fresh",
+            "The replacement's retained base commit is no longer held by its retention handle, and neither central aq-git nor the predecessor's task branch on the remote has it, so AQ cannot start the replacement on it. Use task.retry with fresh=true (an explicit decision): the next attempt starts from the project's current configured source and the receipt names the unrecoverable source.",
+        ),
         "source_unavailable" => (
             "project_supervisor",
             "inspect_unavailable_source",
@@ -54,7 +59,7 @@ pub fn action(blocker: &str, delivery: bool) -> Option<Action> {
         "replacement_prior_execution_uncertain" => (
             "aq_worker",
             "verify_stop",
-            "Ask the worker to verify the original execution and recover its stop receipt.",
+            "Ask the worker to verify the original execution and recover its stop receipt. After a node reboot AQ proves the stop itself once the newer boot no longer reports the slot held and the slot was released (worker.slot.release); task.work stop_evidence and attempt.show stop_evidence name the exact missing evidence and the command that supplies it.",
         ),
         "replacement_source_retention_unknown" => (
             "aq_server",

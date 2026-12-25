@@ -141,6 +141,24 @@ impl Service {
                 .ok_or(Error::Unknown)?
                 .retained();
         }
+        if command == "judgment.assess" && result.outcome == "assessed" {
+            use crate::routing::result_reviews::{MET, NOT_MET, record};
+            let verdict = match result.output["labels"]["criteria"].as_str() {
+                Some("met") => Some(MET),
+                Some("not_met") => Some(NOT_MET),
+                _ => None,
+            };
+            if let Some(verdict) = verdict
+                && let Some(result) =
+                    self.load_operation(&mut **tx, operation)
+                        .await?
+                        .and_then(|op| {
+                            serde_json::from_value(op.request["delivery_result_id"].clone()).ok()
+                        })
+            {
+                record(tx, result, verdict, operation, self.now()?).await?;
+            }
+        }
         let event_id = stable_id(
             &format!("aq.playbook.{command}.completion"),
             self.namespace.namespace_id,

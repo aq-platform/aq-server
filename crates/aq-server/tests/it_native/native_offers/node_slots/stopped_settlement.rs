@@ -13,7 +13,7 @@ use aq_worker_protocol::{
 use common::supervisor::{supervised, supervisor_token};
 
 /// A granted, Started and then Stopped attempt on slot 1 that reported no result.
-async fn stopped(c: &mut Case) -> aq_admission::started::Request {
+pub(super) async fn stopped(c: &mut Case) -> aq_admission::started::Request {
     super::super::holds::owner_actions(c).await;
     set_max_agents(c, 2).await;
     register(c, 2, None).await;
@@ -31,6 +31,35 @@ async fn stopped(c: &mut Case) -> aq_admission::started::Request {
 
 async fn report_slots(c: &Case, at: u64, held: impl IntoIterator<Item = u32>) {
     report_slots_from(c, c.request.identity.boot_id, at, at, held).await;
+}
+
+/// Slot 1 reported held by `code` at `at`.
+async fn report_code(c: &Case, at: u64, code: &str) {
+    let mut report = machine_report(c.env.env.node, c.request.identity.boot_id, at, [1]);
+    report.slot_availability.as_mut().unwrap().unavailable[0].code = code.into();
+    aq_swarm::machine::record(&c.env.env.pool, c.env.env.node, &report, at)
+        .await
+        .unwrap();
+}
+
+/// The Setting `global.stall_limits.report_overdue_secs`.
+async fn report_overdue_secs(c: &Case, seconds: u64) {
+    sqlx::query(
+        "INSERT INTO stall_settings(singleton,value)
+         VALUES(true,jsonb_build_object('harness_silence_secs',3600,'replacement_ceiling',1,'report_overdue_secs',$1::bigint))
+         ON CONFLICT(singleton) DO UPDATE SET value=EXCLUDED.value",
+    )
+    .bind(seconds as i64)
+    .execute(&c.env.env.pool)
+    .await
+    .unwrap();
+}
+
+fn at(c: &Case, ms: u64) -> aq_server::AppState {
+    let mut state = c.env.env.state.clone();
+    state.clock =
+        std::sync::Arc::new(move || chrono::DateTime::from_timestamp_millis(ms as i64).unwrap());
+    state
 }
 
 /// A machine slot report of `boot`, observed at `at` and received at `received`.
@@ -465,7 +494,7 @@ async fn an_expired_execution_deadline_settles_a_handed_off_stopped_attempt() {
     .await
     .unwrap();
     let (deadline, stopped_at) = (deadline as u64, stopped_at as u64);
-    let overdue_at = stopped_at + stopped_settlement::REPORT_OVERDUE_MS;
+    let overdue_at = stopped_at + aq_server::stall::settings::DEFAULT_REPORT_OVERDUE_SECS * 1000;
     assert!(deadline < overdue_at, "{deadline} {overdue_at}");
     // The worker's last report still lists the slot; then it goes quiet.
     report_slots(&c, stopped_at, [1]).await;
@@ -510,6 +539,60 @@ async fn an_expired_execution_deadline_settles_a_handed_off_stopped_attempt() {
         stopped_settlement::settle(&state, attempt).await.unwrap(),
         Settlement::Unchanged
     );
+}
+
+/// A slot reported with a hold code settles its stopped attempt in that pass, without waiting
+/// for the report to be overdue. The codes of a worker still at work, and a report from before
+/// the stop, do not.
+#[tokio::test]
+async fn a_slot_hold_code_settles_the_stopped_attempt_at_once() {
+    let mut c = setup().await;
+    let start = stopped(&mut c).await;
+    let attempt = start.binding.attempt_id;
+    let now = (c.env.env.state.clock)().timestamp_millis() as u64;
+    let trigger = async || show(&c, attempt).await["stopped_settlement"]["trigger"].clone();
+    let state = at(&c, now + 10);
+    report_code(&c, now - 60_000, "result_source_retention_failed").await;
+    stopped_settlement::settle(&state, attempt).await.unwrap();
+    assert_eq!(trigger().await, "stop_recorded", "reported before the stop");
+    for (n, code) in ["finishing_attempt", "recovery_retry"].iter().enumerate() {
+        report_code(&c, now + 1 + n as u64, code).await;
+        stopped_settlement::settle(&state, attempt).await.unwrap();
+        assert_eq!(trigger().await, "stop_recorded", "{code}");
+    }
+
+    report_code(&c, now + 5, "result_source_retention_failed").await;
+    stopped_settlement::settle(&state, attempt).await.unwrap();
+    let view = show(&c, attempt).await;
+    let settled = &view["stopped_settlement"];
+    assert_eq!(settled["trigger"], "slot_held", "{view}");
+    assert_eq!(settled["evidence"]["trigger_at_ms"], now + 5, "{view}");
+    assert_eq!(
+        settled["evidence"]["slot"]["hold_code"], "result_source_retention_failed",
+        "{view}"
+    );
+    assert_eq!(view["retention"]["kind"], "retained", "{view}");
+    assert_eq!(blockers(&view), Vec::<String>::new(), "{view}");
+}
+
+/// The time a stopped attempt's worker has to report is a Setting, and 0 switches it off.
+#[tokio::test]
+async fn the_report_limit_of_a_stopped_attempt_is_a_setting_and_zero_is_never() {
+    let mut c = setup().await;
+    let start = stopped(&mut c).await;
+    let attempt = start.binding.attempt_id;
+    let now = (c.env.env.state.clock)().timestamp_millis() as u64;
+    let trigger = async || show(&c, attempt).await["stopped_settlement"]["trigger"].clone();
+    let state = at(&c, now + 6_000);
+    for (seconds, expected) in [
+        (0, "stop_recorded"),
+        (3600, "stop_recorded"),
+        (5, "report_overdue"),
+    ] {
+        report_overdue_secs(&c, seconds).await;
+        stopped_settlement::settle(&state, attempt).await.unwrap();
+        assert_eq!(trigger().await, expected, "{seconds}");
+    }
 }
 
 /// A terminal custody acknowledgement is independent of the agent channel and
@@ -705,4 +788,143 @@ async fn a_stale_slot_report_from_a_new_boot_does_not_free_the_slot() {
         show(&c, attempt).await["stopped_settlement"]["evidence"]["slot"]["reason"],
         "worker_boot_changed"
     );
+}
+
+/// `state` with its clock fixed at `ms`.
+fn at_ms(c: &Case, ms: u64) -> aq_server::AppState {
+    let mut state = c.env.env.state.clone();
+    state.clock =
+        std::sync::Arc::new(move || chrono::DateTime::from_timestamp_millis(ms as i64).unwrap());
+    state
+}
+
+/// The settlement row's own times and the server time of the evidence its
+/// trigger cites.
+fn row_times(view: &Value) -> (u64, u64, u64) {
+    let settled = &view["stopped_settlement"];
+    (
+        settled["recorded_at_ms"].as_u64().unwrap(),
+        settled["updated_at_ms"].as_u64().unwrap(),
+        settled["evidence"]["trigger_at_ms"].as_u64().unwrap(),
+    )
+}
+
+/// Task d1f7587e, first ordering: the worker reports Stopped through the
+/// route, and only after the acknowledgement does it free the slot. Effects
+/// known at the stop are recorded before the route answers, so they precede
+/// the slot release; the slot release later only adds its trigger and source.
+#[tokio::test]
+async fn effects_known_at_the_stop_are_recorded_before_the_slot_is_released() {
+    let mut c = setup().await;
+    super::super::holds::owner_actions(&mut c).await;
+    set_max_agents(&c, 2).await;
+    register(&c, 2, None).await;
+    let offer = offered(&c, 1).await;
+    let start = super::super::lost::running_started(&mut c, &offer).await;
+    let attempt = start.binding.attempt_id;
+    aq_server::profiled_execution::stopped::report_stop(
+        &c.env.env.state,
+        &auth(&c).await,
+        &common::native_started::stop_request(&start),
+    )
+    .await
+    .unwrap();
+    // Acknowledged: effects are already terminal, while the slot is still held.
+    let acked = show(&c, attempt).await;
+    assert_eq!(acked["effects"]["kind"], "quiescent", "{acked}");
+    assert_eq!(acked["retention"]["kind"], "pending", "{acked}");
+    let receipt = acked["effects"]["receipt"].clone();
+    let settled = &acked["stopped_settlement"];
+    assert_eq!(settled["trigger"], "stop_recorded", "{acked}");
+    assert_eq!(settled["effects_disposition"], "reconciled", "{acked}");
+    let (recorded, _, cited) = row_times(&acked);
+    assert_eq!(
+        json!(cited),
+        settled["evidence"]["stopped_at_ms"],
+        "{acked}"
+    );
+    assert!(recorded >= cited, "{acked}");
+
+    // The worker frees the slot after the acknowledgement; the sweep settles source.
+    let freed = recorded + 26_000;
+    report_slots(&c, freed, []).await;
+    let state = at_ms(&c, freed + 4_000);
+    let progress = stopped_settlement::Sweep::default()
+        .tick(&state)
+        .await
+        .unwrap();
+    assert_eq!(
+        (progress.inspected, progress.closed),
+        (1, 1),
+        "{progress:?}"
+    );
+    let view = show(&c, attempt).await;
+    assert_eq!(
+        view["effects"]["receipt"], receipt,
+        "effects predate the release"
+    );
+    assert_eq!(view["retention"]["kind"], "retained", "{view}");
+    assert_eq!(
+        view["stopped_settlement"]["trigger"], "slot_freed",
+        "{view}"
+    );
+    let (recorded, updated, cited) = row_times(&view);
+    assert_eq!(cited, freed, "{view}");
+    assert_eq!(
+        view["stopped_settlement"]["evidence"]["slot"]["report_received_at_ms"],
+        json!(freed)
+    );
+    assert!(recorded >= cited && updated >= recorded, "{view}");
+}
+
+/// Task d1f7587e, second ordering (attempt f3a5f4d9): a pass while the slot
+/// was still held created the row as `stop_recorded`; the slot release was
+/// received 26 s later. The `slot_freed` row must not keep the earlier record
+/// time: `recorded_at_ms` is when its current trigger was recorded, never
+/// before the slot report it cites, and a later unchanged pass keeps the
+/// cited report.
+#[tokio::test]
+async fn a_slot_freed_settlement_is_never_recorded_before_the_report_it_cites() {
+    let mut c = setup().await;
+    let start = stopped(&mut c).await;
+    let attempt = start.binding.attempt_id;
+    let t = (c.env.env.state.clock)().timestamp_millis() as u64;
+    report_slots(&c, t, [1]).await;
+    assert_eq!(
+        stopped_settlement::settle(&at_ms(&c, t + 1_000), attempt)
+            .await
+            .unwrap(),
+        Settlement::Partial
+    );
+    let early = show(&c, attempt).await;
+    assert_eq!(early["stopped_settlement"]["trigger"], "stop_recorded");
+    assert_eq!(early["effects"]["kind"], "quiescent", "{early}");
+    assert_eq!(row_times(&early).0, t + 1_000);
+
+    let freed = t + 26_000;
+    report_slots(&c, freed, []).await;
+    assert_eq!(
+        stopped_settlement::settle(&at_ms(&c, t + 30_000), attempt)
+            .await
+            .unwrap(),
+        Settlement::Settled
+    );
+    let view = show(&c, attempt).await;
+    let settled = &view["stopped_settlement"];
+    assert_eq!(settled["trigger"], "slot_freed", "{view}");
+    assert_eq!(settled["evidence"]["slot"]["reason"], "slot_reported_free");
+    let (recorded, updated, cited) = row_times(&view);
+    assert_eq!(cited, freed, "{view}");
+    assert_eq!((recorded, updated), (t + 30_000, t + 30_000), "{view}");
+
+    // A newer report changes nothing: the row keeps its trigger evidence.
+    report_slots(&c, t + 40_000, []).await;
+    assert_eq!(
+        stopped_settlement::settle(&at_ms(&c, t + 41_000), attempt)
+            .await
+            .unwrap(),
+        Settlement::Unchanged
+    );
+    let again = show(&c, attempt).await;
+    assert_eq!(row_times(&again), (recorded, updated, cited), "{again}");
 }

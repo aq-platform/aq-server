@@ -362,13 +362,14 @@ impl Accepting<'_> {
         request: &Value,
     ) -> Result<Option<String>, DeliveryError> {
         if let (Some((attempt, result)), Some(target)) = (self.result_ids, &self.target) {
+            let checked = crate::binding_refs::same_target_sql("request->'check_target'", "$3");
             let head: Option<Option<String>> = sqlx::query_scalar(
-                "SELECT request#>>'{head_evidence,head}' FROM playbook_host_operations
+                &format!("SELECT request#>>'{{head_evidence,head}}' FROM playbook_host_operations
                  WHERE subject_id=$1 AND command_name='pull_request.await_checks' AND status='passed'
-                 AND request->>'result_head'=$2 AND request->'check_target'=$3
-                 AND request->>'pull_request'=$4 AND request#>>'{result_ready,attempt_id}'=$5
-                 AND request#>>'{result_ready,result_id}'=$6
-                 ORDER BY completed_at_ms DESC,operation_id DESC LIMIT 1",
+                 AND request->>'result_head'=$2 AND {checked}
+                 AND request->>'pull_request'=$4 AND request#>>'{{result_ready,attempt_id}}'=$5
+                 AND request#>>'{{result_ready,result_id}}'=$6
+                 ORDER BY completed_at_ms DESC,operation_id DESC LIMIT 1")
             )
             .bind(self.task.map(|task| task.to_string()))
             .bind(self.head)
@@ -497,7 +498,8 @@ async fn eligible_merge_head<'c>(
     result: &str,
     request: &Value,
 ) -> Result<Option<String>, DeliveryError> {
-    sqlx::query_scalar(
+    let checked = crate::binding_refs::same_target_sql("request->'check_target'", "$5");
+    sqlx::query_scalar(&format!(
         "WITH publication AS (
             SELECT (SELECT merged_head FROM delivery_branch_refreshes
                     WHERE project_id=$1 AND task_id=$2 AND repository_id=$3 AND result_head=$4)
@@ -505,10 +507,10 @@ async fn eligible_merge_head<'c>(
          ), checked AS (
             SELECT request->'head_evidence' AS evidence FROM playbook_host_operations
             WHERE subject_id=$2::uuid::text AND command_name='pull_request.await_checks'
-              AND status='passed' AND request->>'result_head'=$4 AND request->'check_target'=$5
-              AND request->>'pull_request'=$6 AND request#>>'{result_ready,attempt_id}'=$7
-              AND request#>>'{result_ready,result_id}'=$8
-              AND request#>>'{result_ready,project_id}'=$1::uuid::text
+              AND status='passed' AND request->>'result_head'=$4 AND {checked}
+              AND request->>'pull_request'=$6 AND request#>>'{{result_ready,attempt_id}}'=$7
+              AND request#>>'{{result_ready,result_id}}'=$8
+              AND request#>>'{{result_ready,project_id}}'=$1::uuid::text
             ORDER BY completed_at_ms DESC,operation_id DESC LIMIT 1
          )
          SELECT COALESCE(
@@ -516,8 +518,8 @@ async fn eligible_merge_head<'c>(
               AND evidence->>'verified_from'=COALESCE(publication.refreshed,$4)
               AND evidence->'base_merges'>'0'::jsonb AND evidence->'owner_commits'='0'::jsonb),
              publication.refreshed)
-         FROM publication",
-    )
+         FROM publication"
+    ))
     .bind(project)
     .bind(task)
     .bind(target.git.repository_id)
@@ -670,6 +672,8 @@ pub async fn run_step(
         service: delivery,
         target,
     } = runtime;
+    let request = &crate::binding_refs::rebased(&mut *db, request, target).await?;
+    let frozen = FrozenCommand { request, ..frozen };
     let project = request_uuid(request, "project").ok_or(DeliveryError::InvalidInput("project"))?;
     let task = request_uuid(request, "task");
     let step = match (command, target, delivery) {
@@ -744,9 +748,10 @@ pub async fn run_step(
                 }
             }
             let admitted = if command == "branch.publish" && !checks_run {
-                if request
-                    .get("publication_target")
-                    .is_some_and(|p| serde_json::to_value(target).ok().as_ref() != Some(p))
+                // A target frozen before a change of Home source approvals only
+                // is still this target (task d4894acd).
+                if let Some(frozen) = request.get("publication_target")
+                    && !crate::binding_refs::same_target(&mut *db, frozen, target).await?
                 {
                     return Ok(Some(Completion::refused("no_branch")));
                 }
@@ -755,6 +760,14 @@ pub async fn run_step(
                 if crate::retained_publication::dispatched(pool, operation, identity.report_id)
                     .await?
                 {
+                    if let Some(Step::Done(completion)) =
+                        retained_publication::resume::waiting_upload(
+                            db, delivery, target, &identity, frozen,
+                        )
+                        .await?
+                    {
+                        return Ok(Some(completion));
+                    }
                     return Ok(Some(
                         crate::retained_publication::recover_step(
                             pool, db, delivery, target, frozen, now_ms,
@@ -767,13 +780,25 @@ pub async fn run_step(
                 None
             };
             let refreshing = matches!(command, "pull_request.await_checks" | "branch.publish");
+            // Whether this step may decide and record a branch refresh.
+            let mut refresh_slot = true;
             let with = match task.filter(|_| refreshing && !checks_run) {
                 Some(task) => {
                     // Waits of one repository decide and record their refreshes one at a time.
-                    if !lock_refresh(db, target).await? {
+                    refresh_slot = lock_refresh(db, target).await?;
+                    if !refresh_slot && command == "branch.publish" {
                         return Ok(None);
                     }
-                    Some(with_refresh(db, request, target, task, now_ms).await?)
+                    let mut prepared = with_refresh(db, request, target, task, now_ms).await?;
+                    if !refresh_slot && prepared["refresh"]["allow"].is_boolean() {
+                        // Task 22a14ccd: a wait that yields the refresh slot
+                        // still looks at its pull request and its deadline.
+                        // Returning before the look kept a green wait running
+                        // for as long as the slot stayed contended, and its
+                        // result was never merged. It asks for no refresh.
+                        prepared["refresh"]["allow"] = json!(false);
+                    }
+                    Some(prepared)
                 }
                 // A custom playbook can call the legacy command directly.
                 // Only enable the additional repository hook for a project
@@ -865,7 +890,12 @@ pub async fn run_step(
                 result_guard::record_hold(db, task, report, result_guard::OWNER_DRAFT, now_ms)
                     .await?;
             }
-            if let (Some(task), Some(refreshed)) = (task, &run.refreshed) {
+            if let (Some(task), Some(refreshed)) = (task, &run.refreshed)
+                // Without the slot only GitHub's verified merge of an earlier
+                // refresh is kept: the merge pins its head. A place in the
+                // queue is left to the wait that holds the slot.
+                && (refresh_slot || matches!(refreshed, Refreshed::Merged(_)))
+            {
                 let result = request["result_head"]
                     .as_str()
                     .ok_or(DeliveryError::InvalidInput("result_head"))?;
@@ -1039,12 +1069,17 @@ impl MergeStep<'_> {
         {
             return Ok(None);
         }
-        let retained: Option<(Value, String)> = sqlx::query_as(
+        let mut retained: Option<(Value, String)> = sqlx::query_as(
             "SELECT target,merge_sha FROM delivery_merge_evidence WHERE operation_id=$1",
         )
         .bind(operation)
         .fetch_optional(&mut *db)
         .await?;
+        if let (Some((merged, _)), Some(target)) = (&mut retained, runtime.target)
+            && crate::binding_refs::same_target(&mut *db, merged, target).await?
+        {
+            *merged = current.clone();
+        }
         let (delivery, target) = match self.runtime(runtime, retained.as_ref(), &current) {
             std::ops::ControlFlow::Continue(pair) => pair,
             std::ops::ControlFlow::Break(step) => return Ok(step),

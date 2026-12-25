@@ -20,6 +20,24 @@ pub fn reports_no_changes(report: &ResultReport) -> bool {
     }
 }
 
+/// A reviewer's independent no-change decision reads the conclusion as a
+/// list of fields separated by `;` or line breaks, in any position. Every
+/// `Changes:` field must say `none`, and at least one must be present. Driver
+/// copy-back evidence keeps the stricter [`reports_no_changes`] form.
+pub fn concludes_changes_none(conclusion: &str) -> bool {
+    let mut found = false;
+    for field in conclusion.split([';', '\n']).map(str::trim) {
+        let Some(value) = field.strip_prefix("Changes:") else {
+            continue;
+        };
+        match value.trim() {
+            "none" | "none (copy-back refused)" => found = true,
+            _ => return false,
+        }
+    }
+    found
+}
+
 /// The result left no source to keep: its report says nothing changed, or the
 /// agent never took a turn. Its source custody is not required (P54).
 pub fn changed_nothing(report: &ResultReport) -> bool {
@@ -114,7 +132,7 @@ pub(super) async fn confirm(
     {
         return Ok(false);
     }
-    confirm_head(&row, git, Some(&expected)).await?;
+    confirm_head(&mut *db, &row, git, Some(&expected)).await?;
     let inserted = sqlx::query(
         "INSERT INTO delivery_pushed_results(report_id,attempt_id,task_ref,head)
          VALUES($1,$2,$3,$4) ON CONFLICT(report_id) DO NOTHING",
@@ -137,7 +155,12 @@ async fn clean_history(
     attempt: Uuid,
     inherited: bool,
 ) -> sqlx::Result<bool> {
-    let priors: Vec<(Uuid, bool)> = sqlx::query_as(
+    let same_binding = crate::binding_refs::refs_only_sql(
+        "g.repository_id",
+        "(pl.execution_spec#>>'{source,repository_binding_generation}')::bigint",
+        "(l.execution_spec#>>'{source,repository_binding_generation}')::bigint",
+    );
+    let priors: Vec<(Uuid, bool)> = sqlx::query_as(&format!(
         "SELECT p.attempt_id, EXISTS (
            SELECT FROM delivery_pushed_results r
            JOIN profiled_result_heads h USING(attempt_id,report_id)
@@ -149,9 +172,8 @@ async fn clean_history(
              AND r.head=g.lease AND r.task_ref=g.task_ref AND r.source_receipt_id IS NULL
              AND pg.base=g.base AND pg.task_ref=g.task_ref AND pg.repository_id=g.repository_id
              AND NOT pg.update_from_main AND (pg.lease IS NULL OR pg.lease=pg.base)
-             AND pl.execution_spec#>>'{source,project_id}'=l.execution_spec#>>'{source,project_id}'
-             AND pl.execution_spec#>>'{source,repository_binding_generation}'=
-                 l.execution_spec#>>'{source,repository_binding_generation}'
+             AND pl.execution_spec#>>'{{source,project_id}}'=l.execution_spec#>>'{{source,project_id}}'
+             AND {same_binding}
              AND (pl.launch_binding->>'assignment_generation')::bigint
                  < (l.launch_binding->>'assignment_generation')::bigint
            FOR SHARE OF r,h,d,pg,pl)
@@ -161,7 +183,7 @@ async fn clean_history(
          JOIN execution_attempts p USING(task_id)
          WHERE a.attempt_id=$1 AND p.attempt_id<>a.attempt_id
          ORDER BY p.attempt_id FOR SHARE OF p",
-    )
+    ))
     .bind(attempt)
     .fetch_all(&mut *db)
     .await?;

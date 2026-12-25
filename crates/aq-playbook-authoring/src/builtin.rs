@@ -1029,13 +1029,20 @@ mod tests {
         assert!(!notes.contains("environment.build"));
     }
 
-    /// A Host10 routing namespace authors on catalog 2.3.0: its workspace
-    /// describes 2.3.0's work.route, without the 2.5.0 environment.
-    #[cfg(feature = "project_environments")]
+    /// A Host10 routing namespace is offered the commands its host runs, the
+    /// qualified work.route included, without the 2.5.0 environment.
     #[test]
-    fn the_routing_record_on_a_host10_namespace_gets_catalog_2_3_0_notes() {
+    fn the_routing_record_on_a_host10_namespace_is_offered_what_the_host_runs() {
         let record = routing();
-        let catalog = crate::request::catalog_2_3().unwrap();
+        let catalog = crate::request::host10_routing_catalog().unwrap();
+        let host = crate::request::catalog_2_3().unwrap();
+        for contract in catalog.commands.values() {
+            assert!(
+                aq_playbook_host::accepts_command(&host, contract),
+                "{}",
+                contract.name
+            );
+        }
         let workspace = crate::request::workspace_files(
             &record,
             crate::request::WorkspaceSource {
@@ -1047,7 +1054,14 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(workspace["CATALOG.md"].contains("work.route"));
+        let offered: aq_playbooks_model::Registry =
+            serde_json::from_str(&workspace[draft::CATALOG_FILE]).unwrap();
+        assert_eq!(
+            &offered.commands["work.route"],
+            aq_playbook_host::qualified_route::contract()
+        );
+        assert!(workspace["CATALOG.md"].contains("### `work.route` 1.2.0"));
+        assert!(workspace["CATALOG.md"].contains("| `balancing` |"));
         assert!(!workspace["CATALOG.md"].contains("default_environment"));
     }
 
@@ -1060,7 +1074,7 @@ mod tests {
         let build = request::pinned_catalog(&record).unwrap();
         apply_catalog(&mut record, &build).unwrap();
         assert!(record.commands.contains("environment.build"));
-        let host = aq_playbook_host::project_facts::extend(request::catalog_2_3().unwrap());
+        let host = request::host10_routing_catalog().unwrap();
         assert!(request::catalog_for(&record, &host).is_err());
         apply_catalog(&mut record, &host).unwrap();
         assert_eq!(record.commands, host.commands.keys().cloned().collect());

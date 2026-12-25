@@ -7,7 +7,7 @@ use aq_delivery::commands::{
 };
 use std::path::Path;
 
-const WAIT: &str = "lfs_publication_wait";
+use aq_delivery::retained_publication::{LFS_WAIT as WAIT, pre_dispatch_intent};
 
 pub(super) fn due(request: &Value, now: i64) -> bool {
     request[WAIT]["next_check_at_ms"]
@@ -50,23 +50,16 @@ pub(crate) fn diagnostic(operation: Uuid, wait: &Value) -> Option<Value> {
 }
 
 /// A failed upload is safe to revisit only before Git dispatch. The full
-/// publication identity and payload hash were checked by SocketGit; the raw
-/// journal contributes only an allowlisted code, never its message or details.
-fn failure<'a>(journal: &'a Value, bound: &Value) -> Option<(&'a str, &'static str)> {
-    if journal["version"] != 1
+/// publication identity and payload hash were checked by SocketGit. aq-git
+/// journals no error for an operation it keeps pending.
+fn undispatched(journal: &Value, bound: &Value) -> bool {
+    !(journal["version"] != 1
         || journal["id"] != bound["operation_id"]
         || !journal["result"].is_null()
         || journal["payload_hash"] != bound["payload_hash"]
         || journal["generation"] != bound["generation"]
-        || journal["status"] != "pending"
-        || journal["phase"] != "intent"
-        || bound["status"] != "pending"
-        || bound["phase"] != "intent"
-    {
-        return None;
-    }
-    let code = journal["error"]["code"].as_str()?;
-    Some((code, action(code)?))
+        || !pre_dispatch_intent(journal)
+        || !pre_dispatch_intent(bound))
 }
 
 async fn postpone(pool: &sqlx::PgPool, frozen: FrozenCommand<'_>, next: i64) -> Result<bool> {
@@ -87,9 +80,17 @@ pub(crate) async fn retain_wait(
     socket: &Path,
     target: &DeliveryTarget,
     frozen: FrozenCommand<'_>,
+    failure: Option<&str>,
     now: i64,
     poll_ms: u64,
 ) -> Result<bool> {
+    // An answer without a code (a lost reply) keeps the wait's earlier cause.
+    let Some(code) = failure.or_else(|| frozen.request[WAIT]["cause"].as_str()) else {
+        return Ok(false);
+    };
+    let Some(next_action) = action(code) else {
+        return Ok(false);
+    };
     let next = now.saturating_add(poll_ms.clamp(1000, 60_000) as i64);
     let identity = aq_delivery::retained_publication::validate_target(pool, frozen, target)
         .await
@@ -150,7 +151,8 @@ pub(crate) async fn retain_wait(
     };
     let repo = aq_delivery::source_checks::Repository {
         id: identity.repository_id,
-        generation: identity.binding_generation,
+        // `validate_target` accepted this target; aq-git refuses an older one.
+        generation: target.git.binding_generation,
     };
     let journal = aq_delivery::offer_source::read(
         socket,
@@ -162,9 +164,9 @@ pub(crate) async fn retain_wait(
     let Ok(journal) = journal else {
         return postpone(pool, frozen, next).await;
     };
-    let Some((code, next_action)) = failure(&journal, &bound) else {
+    if !undispatched(&journal, &bound) {
         return Ok(false);
-    };
+    }
     // Serialize only the diagnostic write, after all peer reads. Concurrent
     // collectors must not emit two escalations for the same unchanged cause.
     let mut tx = pool.begin().await?;
@@ -218,13 +220,12 @@ mod tests {
 
     #[test]
     fn only_bound_pre_dispatch_lfs_failures_are_recoverable() {
-        let bound = json!({"operation_id":Uuid::from_u128(1),"payload_hash":"a".repeat(64),"generation":2,"status":"pending","phase":"intent"});
+        let bound = json!({"operation_id":Uuid::from_u128(1),"payload_hash":"a".repeat(64),"generation":2,"status":"pending","phase":"lfs_range_validated"});
         let mut journal = bound.clone();
         journal["version"] = json!(1);
         journal["id"] = bound["operation_id"].clone();
-        journal["error"] =
-            json!({"code":"lfs_remote_denied","message":"private upstream response"});
-        assert_eq!(failure(&journal, &bound).unwrap().0, "lfs_remote_denied");
+        journal["error"] = Value::Null;
+        assert!(undispatched(&journal, &bound));
         for (key, value) in [
             ("id", json!(Uuid::from_u128(2))),
             ("payload_hash", json!("b".repeat(64))),
@@ -234,9 +235,7 @@ mod tests {
         ] {
             let mut other = journal.clone();
             other[key] = value;
-            assert!(failure(&other, &bound).is_none(), "{key}");
+            assert!(!undispatched(&other, &bound), "{key}");
         }
-        journal["error"]["code"] = json!("unrecognized_private_error");
-        assert!(failure(&journal, &bound).is_none());
     }
 }

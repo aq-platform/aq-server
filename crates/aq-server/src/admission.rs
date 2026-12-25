@@ -234,6 +234,7 @@ pub fn classify(path: &str) -> Class {
     if matches!(
         path,
         "/v1/worker/control"
+            | "/v1/worker/kept-pushes"
             | "/v1/worker/environments"
             | "/v1/worker/environments/ready"
             | "/v1/worker/environments/claim"
@@ -532,10 +533,7 @@ fn busy(class: Class, path: &str, message: &'static str, elapsed: Duration) -> R
 // A scoped switch can still commit after this listener stops waiting.
 // In particular, retrying a rollback can select a different predecessor.
 fn playbook_switch(path: &str) -> bool {
-    let path = path
-        .strip_prefix("/v1/supervisor/owner")
-        .or_else(|| path.strip_prefix("/v1/supervisor/admin"))
-        .unwrap_or(path);
+    let path = path.strip_prefix("/v1/supervisor/owner").unwrap_or(path);
     if let Some(name) = path.strip_prefix("/api/v1/commands/") {
         return matches!(
             name,
