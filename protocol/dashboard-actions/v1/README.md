@@ -413,8 +413,11 @@ bootstrap advertises `tasks.comments.write@1`, which also requires
 
 - `task.comment.add`: subject `{type:"task",id:<task UUID>}` with **no**
   revision and empty `expected_versions`. Payload `{operation_id, project_id,
-  body}`. The task must be a live Graph task in the project. The new comment's
-  ID equals the operation ID.
+  body, input?}`. The task must be a live Graph task in the project. The new
+  comment's ID equals the operation ID. `input` says whether the task's next
+  attempt can act on the comment: input ends the holds that wait for new input
+  and lets delivery decide again, a status note does neither. Omitted, a
+  person's comment is input and a supervisor's is not. An edit keeps the flag.
 - `task.comment.edit`: subject `{type:"task_comment",id:<comment UUID>,
   revision:R}`, `expected_versions {task_comment:R}`. Payload `{operation_id,
   project_id, expected_revision:R, body}`.

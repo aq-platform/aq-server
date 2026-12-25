@@ -16071,7 +16071,7 @@
         },
         "owner": {
           "body": "action_request",
-          "params_digest": "sha256:0a647ffcd964da79ff1588a2ec955b79a7218b57ec5e6ba18bcb224b099452e6",
+          "params_digest": "sha256:1f320a137f878d1106207389b9a2af121d030f3111308c67ec1d01c7999ffd96",
           "params_schema": {
             "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.comment.add"
           },
@@ -16090,7 +16090,7 @@
         },
         "supervisor": {
           "body": "action_request",
-          "params_digest": "sha256:0a647ffcd964da79ff1588a2ec955b79a7218b57ec5e6ba18bcb224b099452e6",
+          "params_digest": "sha256:1f320a137f878d1106207389b9a2af121d030f3111308c67ec1d01c7999ffd96",
           "params_schema": {
             "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.comment.add"
           },
@@ -16108,7 +16108,7 @@
           }
         }
       },
-      "summary": "Comment on a task (an agent comments on its own task)",
+      "summary": "Comment on a task (an agent comments on its own task); `input` marks something its next attempt can act on",
       "target": {
         "rule": "own_task"
       }

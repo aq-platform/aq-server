@@ -251,7 +251,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             "task.comment.add",
             op::COMMENT_WRITE,
             TargetRule::OwnTask,
-            "Comment on a task (an agent comments on its own task)",
+            "Comment on a task (an agent comments on its own task); `input` marks something its next attempt can act on",
         ),
         Route::post(
             "/v1/agent/comments",

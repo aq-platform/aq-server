@@ -69,8 +69,9 @@ No new input, no new attempt. The task wakes when the need is met.
 - `work.read` reports `stated_outcome` (the agent's last `Outcome:` line),
   `agent_turns`, `input_revision`, `attempt_input_revision` and
   `pending_question`. The input revision is a digest of the task text and
-  criteria, its dependencies and their states, its workspace grants, comments
-  by a person or supervisor, and answered questions. (merging, S4)
+  criteria, its dependencies and their states, its workspace grants (repositories
+  and their pinned commits, services), comments marked as input, and answered
+  questions. A status note is not input. (merging, S4)
 - The delivery document's "When the agent needs input": if the input changed
   since the attempt started, the result goes back as `new_input`; if not, it
   is held once as `needs_input` and the supervisor is told. It is never sent
@@ -90,8 +91,10 @@ decision: widening scope, crossing projects or something irreversible.
 "Retry", "CI failed", "conflict" and "no changes" are never decisions.
 
 - Every task hold records what ends it in `task_holds.ends_on`: `new_attempt`,
-  `setting` (a budget hold ends when its Setting allows the count),
-  `input` (a Graph edit, a person's or supervisor's comment, an answer),
+  `limit_or_input` (a retry-budget hold ends on new input, or once its count
+  is under Setting `max_attempts`; a change of the stored value alone ends
+  nothing), `setting` (the cost budget's Setting changed), `input` (a Graph
+  edit, a comment marked as input, an answer, a workspace grant),
   `fleet_or_input`, or `command` (`task.resume`). The scheduler re-checks each
   ready task's hold and ends it when its event has happened. `task.work` shows
   the ending in words. (main)
@@ -100,7 +103,9 @@ decision: widening scope, crossing projects or something irreversible.
 - A held delivery result has no timer. The server stores the digest of its
   facts (`delivery_decisions.facts_digest`) and announces it again when its
   pull request, checks, task input or pending question change, at most once
-  per `decision_repeat_ms`. `task.retry` on a held result re-runs delivery and
+  per `decision_repeat_ms`. A `returns_exhausted` result is also announced once
+  its count is under `max_returns`. New input since the result's attempt was
+  offered makes `work.read` report `returns` 0, once per input. `task.retry` on a held result re-runs delivery and
   starts no agent. Hold expiry, `task.hold.extend` and both owner-gated hold
   lists are deleted. (merging, S4)
 - The supervisor documents say which questions reach the owner. (Settings
