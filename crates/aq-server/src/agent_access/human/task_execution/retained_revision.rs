@@ -145,22 +145,26 @@ async fn task_ref(
     let predecessor = owner_retry::predecessor(&mut conn, task)
         .await
         .map_err(|_| AppError::Internal)?;
-    drop(conn);
     let Some(plan) = plan else {
         return Ok(None);
     };
+    let generation =
+        aq_delivery::binding_refs::current(&mut *conn, plan.repository, plan.generation)
+            .await
+            .map_err(crate::error::db)?;
+    drop(conn);
     let binding = crate::project_bindings::current(state, project)
         .await?
         .binding;
     if plan.project != project
         || plan.repository != binding.repository_id
-        || plan.generation != binding.repository_binding_generation
+        || generation != binding.repository_binding_generation
     {
         return Ok(None);
     }
     let target = aq_delivery::commands::GitTarget {
         repository_id: plan.repository,
-        binding_generation: plan.generation,
+        binding_generation: generation,
     };
     let recovery = crate::source_retention::task_ref::recover;
     Ok(Some(
@@ -191,16 +195,20 @@ pub(super) async fn refusal(
         return refused("retained_integration_retry_unavailable");
     }
     let plan = crate::profiled_execution::local_integration::active(&mut conn, task).await?;
-    drop(conn);
     let Some(plan) = plan else {
         return refused("retained_integration_input_unavailable");
     };
+    let generation =
+        aq_delivery::binding_refs::current(&mut *conn, plan.repository, plan.generation)
+            .await
+            .map_err(crate::error::db)?;
+    drop(conn);
     let binding = crate::project_bindings::current(state, project)
         .await?
         .binding;
     if plan.project != project
         || plan.repository != binding.repository_id
-        || plan.generation != binding.repository_binding_generation
+        || generation != binding.repository_binding_generation
         || plan.task.workspace_id != binding.graph_workspace_id
     {
         return refused("retained_integration_repository_changed");

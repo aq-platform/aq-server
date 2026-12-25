@@ -16,6 +16,7 @@ fn ref_show_peer(
     task_ref: String,
     head: Arc<Mutex<Option<String>>>,
     retention: Arc<Mutex<Option<Value>>>,
+    generation: Arc<Mutex<Option<u64>>>,
     error: Arc<Mutex<Option<Value>>>,
 ) -> Arc<Mutex<usize>> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -77,7 +78,13 @@ fn ref_show_peer(
                 let oid = at.map(|hex| json!({"algorithm": "sha1", "hex": hex}));
                 json!({"ref": request["params"]["ref"], "oid": oid})
             };
-            let reply = json!({"protocol_version": 1, "request_id": request["request_id"], "ok": true, "result": result});
+            let mut reply = json!({"protocol_version": 1, "request_id": request["request_id"], "ok": true, "result": result});
+            let current = *generation.lock().unwrap();
+            if current.is_some_and(|g| request["expected_binding_generation"] != g) {
+                reply = json!({"protocol_version": 1, "request_id": request["request_id"], "ok": false,
+                    "error": {"code": "binding_conflict", "message": "Expected current binding generation",
+                        "details": {"binding_generation": current}, "retry": "refresh_inputs"}});
+            }
             let mut bytes = serde_json::to_vec(&reply).unwrap();
             bytes.push(b'\n');
             reader.get_mut().write_all(&bytes).await.unwrap();
@@ -109,6 +116,8 @@ pub(crate) struct TaskRef {
     pub at: Arc<Mutex<Option<String>>>,
     pub calls: Arc<Mutex<usize>>,
     pub retention: Arc<Mutex<Option<Value>>>,
+    /// aq-git's binding generation; it refuses any other (`None`: accepts all).
+    pub generation: Arc<Mutex<Option<u64>>>,
     /// The aq-git error object `ref.show` answers with while set.
     pub error: Arc<Mutex<Option<Value>>>,
     _directory: tempfile::TempDir,
@@ -141,12 +150,14 @@ pub(crate) async fn task_ref(f: &mut Fixture, report: &mut ResultReport) -> Task
     let socket = directory.path().join("git.sock");
     let at = Arc::new(Mutex::new(None));
     let retention = Arc::new(Mutex::new(None));
+    let generation = Arc::new(Mutex::new(None));
     let error = Arc::new(Mutex::new(None));
     let calls = ref_show_peer(
         socket.clone(),
         task_ref.clone(),
         at.clone(),
         retention.clone(),
+        generation.clone(),
         error.clone(),
     );
     crate::common::set_source_limits(&f.db.pool().await, 1048576, 1048576).await;
@@ -170,6 +181,7 @@ pub(crate) async fn task_ref(f: &mut Fixture, report: &mut ResultReport) -> Task
         at,
         calls,
         retention,
+        generation,
         error,
         _directory: directory,
     }
@@ -266,6 +278,68 @@ async fn a_report_is_recorded_only_when_its_task_ref_is_at_the_reported_head() {
         .unwrap();
     assert_eq!(*calls.lock().unwrap(), 3);
     check_closed_grant(&pool, report.binding.attempt_id, auth.id()).await;
+}
+
+/// Live 2026-12-25: approving a Home source branch raised the binding
+/// generation while attempts ran, and every retry of their reports was
+/// answered 503. Only an unbroken chain of refs-only changes is accepted.
+#[tokio::test]
+async fn a_report_survives_a_source_approval_but_no_other_binding_change() {
+    let (mut f, _, mut report) = prepare(true, true).await;
+    let auth = context(&f).await;
+    let pool = f.db.pool().await;
+    let served = task_ref(&mut f, &mut report).await;
+    let launch = async || -> (Uuid, Uuid, i64) {
+        sqlx::query_as(
+            "SELECT (execution_spec#>>'{source,project_id}')::uuid,
+                    (execution_spec#>>'{source,repository_id}')::uuid,
+                    (execution_spec#>>'{source,repository_binding_generation}')::bigint
+             FROM profiled_launches WHERE attempt_id=$1",
+        )
+        .bind(report.binding.attempt_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let (project, repository, launched) = launch().await;
+    let head = "4".repeat(40);
+    *served.at.lock().unwrap() = Some(head.clone());
+    let named = Pushed::At(PushedRef {
+        reference: served.task_ref.clone(),
+        head,
+    });
+    let approve = async |generation: i64| {
+        sqlx::query(
+            "INSERT INTO repository_binding_ref_changes
+             (repository_id,generation,project_id,operation_id,recorded_at_ms) VALUES($1,$2,$3,$4,1)",
+        )
+        .bind(repository)
+        .bind(generation)
+        .bind(project)
+        .bind(Uuid::new_v4())
+        .execute(&pool)
+        .await
+        .unwrap();
+    };
+
+    // Another change, then a source approval: the approval does not hide it.
+    approve(launched + 2).await;
+    *served.generation.lock().unwrap() = Some(launched as u64 + 2);
+    let refused = results::record_pushed(&f.state, &auth, &report, &headers(&named)).await;
+    assert_eq!(refused.map_err(|e| e.status().as_u16()).err(), Some(503));
+    assert_eq!(record_count(&pool, report.report_id).await, 0);
+
+    // Every change since the launch only approved sources: the retry is recorded.
+    approve(launched + 1).await;
+    results::record_pushed(&f.state, &auth, &report, &headers(&named))
+        .await
+        .unwrap();
+    assert_eq!(record_count(&pool, report.report_id).await, 1);
+    assert_eq!(
+        launch().await.2,
+        launched,
+        "the launch keeps its generation"
+    );
 }
 
 /// Live 2026-12-20: a recovered worker reported an attempt whose task had
