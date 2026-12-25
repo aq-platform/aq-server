@@ -922,8 +922,6 @@ async fn recover_held_delivery(
             match commands.pull_request_at(&target, pr, accepted).await {
                 Ok(Some(seen)) if seen.state == aq_delivery::PullRequestState::Merged => {
                     aq_delivery::commands::record_queue(db, project, pr, None, now_ms, 0).await;
-                    sqlx::query("UPDATE delivery_pull_requests SET state='merged',updated_at_ms=$3 WHERE task_id=$1 AND number=$2")
-                        .bind(task).bind(pr as i64).bind(now_ms).execute(&mut *db).await?;
                     return Ok(true);
                 }
                 // Seen open and unmerged since the hold: an owner retry may replace it

@@ -224,15 +224,6 @@ async fn an_owner_draft_hold_ends_when_the_pull_request_is_ready() {
     r.assert_protected_hold(aq_delivery::result_guard::OWNER_DRAFT)
         .await;
     let pool = r.h.pool().await;
-    let mut tx = pool.begin().await.unwrap();
-    sqlx::query("SET LOCAL session_replication_role=replica")
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE profiled_launches SET execution_spec=jsonb_set(execution_spec,'{task}',jsonb_build_object('workspace_id',$2::uuid)) WHERE attempt_id=$1")
-        .bind(r.original.attempt_id).bind(r.original.workspace_id)
-        .execute(&mut *tx).await.unwrap();
-    tx.commit().await.unwrap();
     let digest = || async {
         sqlx::query_scalar::<_, Option<String>>(
             "SELECT facts_digest FROM delivery_decisions WHERE result_id=$1 AND decision='held'",
