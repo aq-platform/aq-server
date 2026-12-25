@@ -44,4 +44,4 @@ WHERE o.response ?& ARRAY['operation_id','project_id','revision','repository_bin
       - (before.record#>>'{binding,repository_binding_generation}')::bigint BETWEEN 1 AND 2
 ORDER BY after.record#>>'{binding,repository_id}', g, after.revision
 ON CONFLICT DO NOTHING;
-UPDATE meta SET value='364' WHERE key='state_format_version';
+UPDATE meta SET value='366' WHERE key='state_format_version';
