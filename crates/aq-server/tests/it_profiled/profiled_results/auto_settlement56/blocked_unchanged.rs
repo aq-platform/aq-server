@@ -301,7 +301,7 @@ async fn an_owed_push_opens_the_grant_while_another_hold_is_current() {
     let at = (f.selection.lineage.project_id, f.selection.lineage.task_id);
     let mut conn = f.db.pool().await.acquire().await.unwrap();
     let by = ("the owner", "waiting for a deploy");
-    aq_machine_control::holds::pause(&mut conn, at, Uuid::new_v4(), by, chrono::Utc::now())
+    aq_machine_control::holds::pause(&mut conn, at, Uuid::new_v4(), by, None, chrono::Utc::now())
         .await
         .unwrap()
         .unwrap();
