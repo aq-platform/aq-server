@@ -21,7 +21,7 @@ fn long() -> PhasePolicy {
 fn claude(capabilities: &[&str]) -> LaunchManifest {
     let mut m = manifest();
     m.harness.harness = Text::new("claude").unwrap();
-    m.harness.cli_version = Text::new("2.1.318").unwrap();
+    m.harness.cli_version = Text::new(aq_harness_catalog::CLAUDE_CLI_VERSION).unwrap();
     m.harness.adapter.id = Text::new("aq.claude-result-local-adapter").unwrap();
     m.terminal.input_enabled = false;
     m.harness.required_capabilities = capabilities
@@ -62,7 +62,7 @@ fn long_phase_claude_manifest_requires_container_confinement() {
         "terminal input"
     );
     let mut other = with(&[container]);
-    other.harness.cli_version = Text::new("2.1.319").unwrap();
+    other.harness.cli_version = Text::new("2.1.318").unwrap();
     assert!(long().validate_for_manifest(&other).is_err(), "other CLI");
 }
 
@@ -179,7 +179,7 @@ fn published_rollout_policy_uses_the_pinned_catalog_version() {
     let mut m = codex_sandbox(&[]);
     m.terminal.input_enabled = true;
     m.harness.adapter.id = Text::new("aq.codex-result-local-adapter").unwrap();
-    m.harness.cli_version = Text::new("0.177.3").unwrap();
+    m.harness.cli_version = Text::new(aq_harness_catalog::CODEX_CLI_VERSION).unwrap();
     let policy = aq_admission_rollout::preparation_v2::PhasePolicy {
         schema_version: 3,
         maximum_preparation_ms: 30000,
@@ -187,7 +187,7 @@ fn published_rollout_policy_uses_the_pinned_catalog_version() {
         maximum_observation_ms: 2000,
     };
     policy.validate_for_manifest(&m).unwrap();
-    m.harness.cli_version = Text::new("0.177.4").unwrap();
+    m.harness.cli_version = Text::new("0.177.3").unwrap();
     assert_eq!(
         policy.validate_for_manifest(&m).unwrap_err().0,
         "long execution requires explicit interactive Codex manifest"

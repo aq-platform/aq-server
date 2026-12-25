@@ -79,16 +79,16 @@ mod tests {
     fn vendored_catalog_matches_its_source_pin() {
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendor/");
         let pin: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(format!("{root}aq-harness-catalog-0.1.3-source.json")).unwrap(),
+            &std::fs::read(format!("{root}aq-harness-catalog-0.1.5-source.json")).unwrap(),
         )
         .unwrap();
         let vendored = pin["vendor_root"].as_str().unwrap();
-        assert_eq!(vendored, "vendor/aq-harness-catalog-0.1.3");
+        assert_eq!(vendored, "vendor/aq-harness-catalog-0.1.5");
         let files = pin["files"].as_array().unwrap();
         assert!(files.iter().any(|f| f["path"] == "harness-catalog.json"));
         for file in files {
             let path = file["path"].as_str().unwrap();
-            let bytes = std::fs::read(format!("{root}aq-harness-catalog-0.1.3/{path}")).unwrap();
+            let bytes = std::fs::read(format!("{root}aq-harness-catalog-0.1.5/{path}")).unwrap();
             assert_eq!(
                 bytes.len() as u64,
                 file["bytes"].as_u64().unwrap(),
@@ -98,7 +98,7 @@ mod tests {
             assert_eq!(digest.as_str(), file["sha256"].as_str().unwrap(), "{path}");
         }
         let catalog_json = std::fs::read_to_string(format!(
-            "{root}aq-harness-catalog-0.1.3/harness-catalog.json"
+            "{root}aq-harness-catalog-0.1.5/harness-catalog.json"
         ))
         .unwrap();
         assert_eq!(catalog_json, aq_harness_catalog::CATALOG_JSON);
@@ -111,9 +111,11 @@ mod tests {
             ("aq-admission-0.3.6", false),
             ("aq-admission-0.3.7", false),
             ("aq-admission-0.3.8", false),
+            ("aq-admission-0.3.10", false),
             ("aq-harness-catalog-0.1.0", false),
             ("aq-harness-catalog-0.1.2", true),
             ("aq-harness-catalog-0.1.3", true),
+            ("aq-harness-catalog-0.1.5", true),
         ] {
             let manifest: serde_json::Value = serde_json::from_slice(
                 &std::fs::read(root.join(format!("{package}.json"))).unwrap(),

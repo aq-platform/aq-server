@@ -57,7 +57,7 @@ ENDPOINT = "claude-code"
 # `fixture` (aq-worker FIXTURE_HARNESS) runs Claude's docker-local recipe with the
 # template image's own CLI and needs no bundle; the two-worker recovery test uses it.
 HARNESS = os.environ.get("AQ_STACK_HARNESS", "claude")
-CLI_VERSION = "2.1.318"
+CLI_VERSION = "2.1.357"  # catalog 0.1.5: the pinned worker's Claude recipe refuses any other, fixture too
 PROVIDER = "anthropic"
 MODEL = "claude-sonnet-5-5"
 PROFILE = "claude-docker-local-result-local-v1"
