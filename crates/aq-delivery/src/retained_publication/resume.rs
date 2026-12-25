@@ -37,7 +37,9 @@ pub fn pre_dispatch_intent(journal: &Value) -> bool {
 }
 
 /// The journal names exactly this operation, repository generation, branch,
-/// source commit and lease.
+/// source commit and lease. The caller has proven that `identity` publishes to
+/// `target` ([`Identity::accepts`]), possibly at a later generation that only
+/// changed Home source approvals.
 fn bound(
     journal: &Value,
     operation: Uuid,
@@ -54,7 +56,6 @@ fn bound(
         && journal["repository_id"] == json!(target.git.repository_id)
         && journal["binding_generation"] == json!(target.git.binding_generation)
         && target.git.repository_id == identity.repository_id
-        && target.git.binding_generation == identity.binding_generation
         && source_bound
         && journal["target"] == json!(branch)
         && journal["expected_source"] == json!(identity.head)
@@ -111,7 +112,7 @@ pub(super) async fn bound_dispatch(
     };
     let request: Value = row.get("request");
     if !identity.matches(&request, row.get("subject_id"))
-        || !identity.matches_target(&request, target)
+        || !identity.matches_target(&mut *db, &request, target).await?
     {
         return Ok(None);
     }

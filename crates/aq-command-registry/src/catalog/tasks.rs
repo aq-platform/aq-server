@@ -133,7 +133,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "workspace.binding.reapprove",
         "project.admin",
-        "Reapprove a stale retained binding, or approve the exact pending source request it names, using an answered owner decision; use an owner-selected question.ask workspace_approval choice at its answered revision, or answer JSON naming action workspace.binding.reapprove and the exact home_project_id, task_id, workspace_id, target_project_id and access",
+        "Refresh an approved read share to the target's current revision and configured head (re-pins and retains the new commit; repository, generation and access never change), or approve the exact pending source request it names, using an answered owner decision; use an owner-selected question.ask workspace_approval choice at its answered revision, or answer JSON naming action workspace.binding.reapprove and the exact home_project_id, task_id, workspace_id, target_project_id and access",
         post_route(
             "/api/workspace-bindings/reapprove",
             &[],
@@ -251,7 +251,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             "task.comment.add",
             op::COMMENT_WRITE,
             TargetRule::OwnTask,
-            "Comment on a task (an agent comments on its own task)",
+            "Comment on a task (an agent comments on its own task); `input` marks something its next attempt can act on",
         ),
         Route::post(
             "/v1/agent/comments",

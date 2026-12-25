@@ -1720,17 +1720,6 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
         .as_ref()
         .is_none_or(|s| s.disposition == AutoDisposition::Held);
     let reworked = existing.is_some_and(|s| s.disposition == AutoDisposition::ReworkRequired);
-    if !reworked
-        && aq_machine_control::owner_retry::single_start_lineage(
-            &mut tx,
-            r.spec.task.task_id,
-            r.report.binding.attempt_id,
-        )
-        .await
-        .map_err(db)?
-    {
-        return Ok(Settled::Stale);
-    }
     if !reworked && (!held || !fenced) {
         tx.commit().await.map_err(db)?;
         return Ok(Settled::Stale);

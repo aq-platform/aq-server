@@ -55,6 +55,8 @@ pub const OWNER_WRITE_KEYS: &[&str] = &[
     "global.supervisor_limits.github_profile",
     "global.supervisor_limits.github_projects_enabled",
     "global.supervisor_limits.credential_ttl_ms",
+    "global.supervisor_limits.repair_project",
+    "global.supervisor_limits.repair_workspace_projects",
     "global.documents.global_supervisor",
     "global.availability",
 ];

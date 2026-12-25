@@ -316,6 +316,7 @@ pub enum SourceFailure {
     ObservationExpired,
     InvalidObservation,
     ExportUnavailable,
+    RetentionInspectionUnavailable,
     ExportCapacityBusy,
     ExportMismatch,
 }
@@ -339,6 +340,7 @@ impl SourceFailure {
             Self::ObservationExpired => "source_observation_expired",
             Self::InvalidObservation => "source_observation_invalid",
             Self::ExportUnavailable => "source_export_unavailable",
+            Self::RetentionInspectionUnavailable => "source_retention_inspection_unavailable",
             Self::ExportCapacityBusy => "source_export_capacity_busy",
             Self::ExportMismatch => "source_export_mismatch",
         }
@@ -369,6 +371,9 @@ impl SourceFailure {
             Self::InvalidObservation => "The source observation is inconsistent.",
             Self::ExportUnavailable => {
                 "The source export could not be verified. Check source.exports.show and reconcile any pending operation; AQ rechecks this task automatically."
+            }
+            Self::RetentionInspectionUnavailable => {
+                "Git retention.inspect could not verify the recorded git_operation_id (retention handle). AQ probes that exact handle before retrying assembly; inspect Git load and source.exports.show. After repair, task.retry requests one full recheck. Retained source is unchanged."
             }
             Self::ExportCapacityBusy => {
                 "All source export slots are busy. No new reservation was made; AQ rechecks this task automatically."

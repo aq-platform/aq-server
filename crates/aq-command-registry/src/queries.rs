@@ -448,6 +448,8 @@ pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
         "/v1/agent/environments/try/{job_id}" => NONE,
         // aq-supervisor-control diagnostics.rs::show (operation ID in the path)
         "/v1/supervisor/held-slot-diagnostics/{operation_id}" => NONE,
+        // aq-manual-sessions diagnostics/checks.rs::list (headers only)
+        "/api/worker-checks" => NONE,
         // aq-supervisor-control read.rs (headers only)
         "/v1/supervisor/projects" => NONE,
         // results_feedback/api.rs::draft_status, ::detail
@@ -562,7 +564,7 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         // admin_api.rs::workers, ::status; execution/api.rs::inspect
         "/api/workers" | "/api/status" | "/api/execution/attempts/{id}" => NONE,
         // server_control/release_checks.rs::read
-        "/api/server/release-checks/{commit}" => NONE,
+        "/api/server/release-checks/{commit}" | "/api/worker-rollouts/{operation}" => NONE,
         // aq-server agent_access.rs::server_deployment
         "/v1/agent/server/deployment" => NONE,
         // aq-supervisor-control api.rs::list
@@ -581,13 +583,11 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         "/api/settings/intelligence-profiles"
         | "/api/settings/selection-defaults"
         | "/api/settings/profiles/limits"
-        | "/api/settings/routing-document"
         | "/api/settings/observation-limits"
         | "/api/settings/node-limits"
         | "/api/settings/authoring-limits"
         | "/api/settings/source-retention-limits"
         | "/api/settings/supervisor-document"
-        | "/api/settings/delivery-document"
         | "/api/settings/delivery-limits"
         | "/api/settings/supervisor-limits"
         | "/api/settings/global-supervisor-document"

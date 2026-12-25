@@ -48,6 +48,7 @@ mod pull_request_interventions;
 pub use aq_human_http::read_gate;
 pub mod milestones;
 pub mod readiness;
+mod recovery_repairs;
 pub mod repository_onboarding;
 #[cfg(feature = "research_loops")]
 pub mod research;

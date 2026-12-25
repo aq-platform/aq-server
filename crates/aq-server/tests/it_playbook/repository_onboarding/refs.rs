@@ -1,6 +1,17 @@
 //! Exact source approvals preserve publication policy and are replayable.
 use super::{branch::Project, projects::OWNER, *};
 
+/// The generations of the project's repository binding recorded as changing
+/// only allowed_refs (task d4894acd).
+async fn refs_only_generations(p: &Project) -> Vec<i64> {
+    let repository: Uuid = p.record().await["binding"]["repository_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    sqlx::query_scalar("SELECT generation FROM repository_binding_ref_changes WHERE repository_id=$1 AND project_id=$2 ORDER BY generation")
+        .bind(repository).bind(p.id).fetch_all(&p.o.env.pool).await.unwrap()
+}
 fn body(revision: u64, branch: &str) -> Value {
     json!({"operation_id":Uuid::new_v4(),"expected_revision":revision,"branch":branch})
 }
@@ -72,6 +83,10 @@ async fn approvals_are_authoritative_audited_revisioned_and_replayable() {
     let audited: i64 = sqlx::query_scalar("SELECT count(*) FROM command_audit WHERE command LIKE 'project.binding.refs.%' AND project_id=$1")
         .bind(p.id).fetch_one(&p.o.env.pool).await.unwrap();
     assert_eq!(audited, 3);
+    // The approval and the removal each committed one refs-only generation;
+    // the unchanged replay committed none.
+    assert_eq!(binding["binding_generation"], 3);
+    assert_eq!(refs_only_generations(&p).await, [2, 3]);
 }
 #[tokio::test]
 async fn missing_invalid_protected_and_project_supervisor_requests_are_typed_refusals() {
@@ -117,6 +132,8 @@ async fn missing_invalid_protected_and_project_supervisor_requests_are_typed_ref
     assert_eq!(refused.0, StatusCode::CONFLICT, "{}", refused.1);
     assert_eq!(refused.1["refusal"]["code"], "branch_not_found");
     assert_eq!(approve(&p, &missing).await, refused);
+    // The approval and its restoration both changed only allowed_refs.
+    assert_eq!(refs_only_generations(&p).await, [2, 3]);
     let binding = shown(&p).await;
     assert_eq!(binding["allowed_refs"], original["allowed_refs"]);
     assert_eq!(binding["allowed_targets"], original["allowed_targets"]);

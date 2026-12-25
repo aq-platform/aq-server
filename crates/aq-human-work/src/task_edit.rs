@@ -142,6 +142,10 @@ pub struct DependencyAdd {
     pub expected_version: String,
     /// The task that must finish first: `blocker blocks subject`.
     pub blocker_id: Uuid,
+    /// What the task consumes from the blocker. Omitted means ordering only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 4096))]
+    pub why: Option<String>,
     /// Make the subject, held at a limit an owner retry overrides, wait for the blocker instead:
     /// after the edge is added, the hold's override is recorded, and the task is replaced once
     /// the blocker completes. A task without such a hold is refused and no edge is added.
@@ -200,6 +204,13 @@ pub struct DependencyRemove {
     pub edge_id: Uuid,
     #[schemars(regex(pattern = "^[1-9][0-9]{0,18}$"))]
     pub edge_version: String,
+    /// An agent finding to record in the Graph history as the reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finding_id: Option<Uuid>,
+    /// Replace the edge atomically with a new why, keeping both endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 4096))]
+    pub replacement_why: Option<String>,
 }
 
 /// `task.parent.set`: set, replace or clear the parent of an existing task.
