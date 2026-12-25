@@ -2997,14 +2997,22 @@
             "maxLength": 96
           },
           "blocker_owner": {
-            "const": "project_owner"
+            "enum": [
+              "project_owner",
+              "repository_maintainer"
+            ]
           },
           "result_id": {
             "type": "string",
             "format": "uuid"
           },
           "wake_condition": {
-            "const": "owner_retry_authorized"
+            "enum": [
+              "owner_retry_authorized",
+              "owner_publication_redispatch",
+              "pull_request_ready_for_review",
+              "forge_branch_matches_result_or_publish_lease"
+            ]
           },
           "attempt_id": {
             "type": [

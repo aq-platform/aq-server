@@ -3954,6 +3954,14 @@ mod delivery {
             async fn pull_request_text(&self, _: Uuid, _: Uuid) -> Result<(String, String)> {
                 Ok(("Task title".into(), "The report".into()))
             }
+            async fn task_input(
+                &self,
+                _: &mut sqlx::PgConnection,
+                _: Uuid,
+                _: Uuid,
+            ) -> Result<Option<String>> {
+                Ok(Some("input".into()))
+            }
             async fn merge_readiness(
                 &self,
                 _: &mut sqlx::Transaction<'_, sqlx::Postgres>,
