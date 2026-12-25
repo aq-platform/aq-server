@@ -527,11 +527,8 @@ fn build_worker_router_inner(
         .merge(profiled_execution::artifact_api::routes(state.clone()))
         .merge(profiled_execution::source_api::routes(state.clone()))
         .merge(node_storage::routes(state.clone()))
-<<<<<<< HEAD
         .merge(repository_seeds::routes(state.clone()))
-=======
         .merge(disk_reclaim::routes(state.clone()))
->>>>>>> refs/remotes/central/main
         .merge(observations::api::routes(state.clone()))
         .merge(observations::api::transport_routes(state.clone()))
         .merge(intelligence::worker_routes())

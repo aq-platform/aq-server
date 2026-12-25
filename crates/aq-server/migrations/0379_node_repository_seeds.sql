@@ -12,4 +12,4 @@ CREATE TABLE node_repository_seeds (
  PRIMARY KEY (node_id, repository_id)
 );
 CREATE INDEX node_repository_seeds_repository ON node_repository_seeds(repository_id);
-UPDATE meta SET value='360' WHERE key='state_format_version';
+UPDATE meta SET value='379' WHERE key='state_format_version';
