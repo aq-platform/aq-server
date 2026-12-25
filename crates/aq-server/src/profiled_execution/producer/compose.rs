@@ -445,7 +445,7 @@ pub async fn compile(
     // An admitted version's own platform text wins over the shipped one.
     #[cfg(feature = "project_environments")]
     let platform = catalog.platform_text(&environment).unwrap_or(platform);
-    // Node qualification (and so its check list) exists only with project environments.
+    // Read only with project environments, as when it was also the node check.
     #[cfg(feature = "project_environments")]
     let sandbox_check = super::qualification::sandbox_check(&state.store.pool, project).await?;
     #[cfg(not(feature = "project_environments"))]
@@ -575,7 +575,7 @@ fn advise_handoff(
             " Mounted history is a frozen snapshot. Inspect AQ's checkout notes before using it.",
         );
     }
-    // The project's `sandbox_check`, the commands every node qualified with.
+    // The project's `sandbox_check`: its own checks, which no node is gated on.
     if !sandbox_check.is_empty() {
         let commands: Vec<String> = sandbox_check.iter().map(|c| format!("`{c}`")).collect();
         note.push_str(&format!(

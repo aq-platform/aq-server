@@ -116,14 +116,20 @@ wait. Requests for data go to the supervisor chain, not the owner.
   session with `aq question wait`, and send data requests to its supervisor
   with `aq message send --to supervisor`. (Settings text below)
 - `project.<id>.sandbox_check` lists the project's own check commands. The
-  startup text says "Before handing back, run: …". A node gets the project's
-  tasks only after it passes those commands in a sandbox: a row in
-  `node_project_qualifications` for the node, project and harness on its
-  current boot and worker build. Until then the task records
-  `node_not_qualified` with the output. A failure runs again when main or the
-  sandbox setup changes. This replaces the hand-edited
-  `[projects.hosted_git_postgres_nodes]` map. (worker side main,
-  aq-worker#334; server side merging, S9)
+  startup text says "Before handing back, run: …". No node is gated on it.
+- `project.<id>.node_check` lists commands that test the node only
+  (toolchain, PostgreSQL, browser); it must not build or test main. A node
+  gets the project's tasks only after it passes them in a sandbox: a row in
+  `node_project_qualifications` for the node, project, harness and sandbox
+  setup. A new boot, worker build or command list runs the check again, and
+  the earlier pass stays valid until the node answers. A node with no pass
+  records `node_not_qualified`, with the output once the check failed. A job
+  the node cannot run, or one still running after
+  `project.<id>.node_check_limit_secs` (default 600, 0 is no limit), is a
+  failure with its reason. A failure runs again when main moves, the node
+  reboots or updates, or either Setting changes. A pass ends the launch
+  failure streak of the node and harness. This replaces the hand-edited
+  `[projects.hosted_git_postgres_nodes]` map. (R16)
 - Processes under the harness have OOM score 1000, so a heavy build is killed
   and the agent reads the failure. (main, aq-worker#332)
 - Failed-check excerpts reach the agent (rule 2). (main)

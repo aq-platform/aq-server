@@ -76,9 +76,23 @@ fn required_checks_states_and_validation() {
 }
 
 #[test]
-fn sandbox_check_is_a_bounded_command_list() {
-    let pattern = &PATTERNS[10];
-    assert_eq!(pattern.key, "project.<id>.sandbox_check");
+fn sandbox_check_and_node_check_are_bounded_command_lists() {
+    // Two Settings: what agents run before handing back, and what gates a node.
+    assert_eq!(PATTERNS[10].key, "project.<id>.sandbox_check");
+    assert_eq!(PATTERNS[11].key, "project.<id>.node_check");
+    for pattern in &PATTERNS[10..12] {
+        assert_eq!(default_value(pattern), json!([]));
+        bounded_command_list(pattern);
+    }
+    // The time a node gives the node check is a Setting; 0 switches it off.
+    let limit = &PATTERNS[12];
+    assert_eq!(limit.key, "project.<id>.node_check_limit_secs");
+    assert_eq!(default_value(limit), json!(600));
+    assert!(validate_value(limit, &json!(0)) && validate_value(limit, &json!(30)));
+    assert!(!validate_value(limit, &json!(-1)) && !validate_value(limit, &json!("30")));
+}
+
+fn bounded_command_list(pattern: &Pattern) {
     let long = "x".repeat(MAX_SANDBOX_COMMAND_BYTES);
     for good in [
         json!([]),

@@ -91,11 +91,23 @@ pub const PATTERNS: &[Pattern] = &[
         "project.<id>.sandbox_check",
         Class::Delegable,
         "command_list",
-        "Default []: every node qualifies. Up to 32 shell commands of at most 4096 bytes each. A node takes the project's work only after they pass in its sandbox; agents run them before handing back.",
+        "Default []. Up to 32 shell commands of at most 4096 bytes each. Agents are told to run them before handing back. No node is gated on them: that is node_check.",
+    ),
+    pattern(
+        "project.<id>.node_check",
+        Class::Delegable,
+        "command_list",
+        "Default []: every node qualifies. Up to 32 shell commands of at most 4096 bytes each. A node takes the project's work only after they pass in its sandbox. Test the node only (toolchain, PostgreSQL, browser); do not build or test the project's main.",
+    ),
+    pattern(
+        "project.<id>.node_check_limit_secs",
+        Class::Delegable,
+        "integer",
+        "Nonnegative whole number of seconds; default 600; 0 is no limit. A node stops the project's node_check after this long and reports a failure.",
     ),
 ];
 
-/// The most commands, and bytes per command, of `project.<id>.sandbox_check`.
+/// The most commands, and bytes per command, of a `command_list` Setting.
 const MAX_SANDBOX_COMMANDS: usize = 32;
 const MAX_SANDBOX_COMMAND_BYTES: usize = 4096;
 
@@ -107,7 +119,8 @@ fn default_value(pattern: &Pattern) -> Value {
         "project.<id>.delivery.required_checks" => Value::Null,
         "project.<id>.delivery.renumber_migrations" => json!(false),
         "project.<id>.delivery.max_check_runs" => json!(5),
-        "project.<id>.sandbox_check" => json!([]),
+        "project.<id>.sandbox_check" | "project.<id>.node_check" => json!([]),
+        "project.<id>.node_check_limit_secs" => json!(600),
         _ => json!(3),
     }
 }

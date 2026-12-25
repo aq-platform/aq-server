@@ -1,7 +1,8 @@
 //! Launch health of a node and harness (`node_harness_launch_health`). A launch
 //! failure on the pair (a worker's launch-failure report, a stop before the
 //! agent's first turn, a verified nonstart) adds one to its streak; a result with
-//! an agent turn ends it, and so does a new worker boot or build. At the streak
+//! an agent turn ends it, and so does a new worker boot or build, or a pass of a
+//! project's node check there (`aq_environments::qualify`). At the streak
 //! limit Setting the pair gets one offer at a time, spaced by the launch retry
 //! backoff Setting from its latest failure. A task is never held for this: the
 //! scheduler skips it on that pair only, and other pairs keep getting it.
