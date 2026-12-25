@@ -3123,6 +3123,7 @@ async fn source_hold_recheck_names_a_bad_commit_then_recovers_the_followed_ref()
             stage: None,
             git_operation_id: None,
             git_refusal: None,
+            retained_source: None,
         },
         now - 30_000,
     )

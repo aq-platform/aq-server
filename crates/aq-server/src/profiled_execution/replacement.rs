@@ -610,7 +610,8 @@ async fn release_in(
 
 /// Whether a replacement of `predecessor` observes the project's moving ref, as a new offer
 /// does, instead of the predecessor's retained base: the predecessor was returned to update from
-/// main or produced no changes, or its base lacks the recorded merge of a satisfied
+/// main or produced no changes, its retained export is of an earlier repository binding
+/// generation ([`retained_binding_moved`]), or its base lacks the recorded merge of a satisfied
 /// same-repository blocker of `context` (the task's Graph context). Otherwise the retained base,
 /// and the work on it, is kept. An ancestry that cannot be read keeps it too, and so does a
 /// project whose configured source is a fixed commit (no moving ref).
@@ -656,6 +657,9 @@ pub async fn fresh_base(
     if !moving || returned_or_unchanged {
         return Ok(moving);
     }
+    if retained_binding_moved(state, &request).await? {
+        return Ok(true);
+    }
     let repository = aq_delivery::commands::GitTarget {
         repository_id: request.repository_id,
         binding_generation: request.binding_generation,
@@ -671,6 +675,29 @@ pub async fn fresh_base(
         Err(DeliveryAncestryWait::MergeMissingFromBase { .. }
             | DeliveryAncestryWait::PrerequisiteNotDelivered { .. })
     ))
+}
+
+/// Task b56041f3 (27ccd63b, PR #784): whether the predecessor's retained export was taken under
+/// another repository or binding generation than the project's current binding. Its retention
+/// handle belongs to that generation, so the retained base cannot be re-pinned under the current
+/// one. An enrolled replacement then observes the moving ref exactly as a first offer does (the
+/// followed ref's retained main sync and its handle), and its Git grant leases the task branch,
+/// so it still resumes from the retained task branch head. Before this, the offer path fell back
+/// to an unenrolled observation of the configured ref (`source::observe_retained`): the remote's
+/// current head checked against the project policy's static retention handle, which holds
+/// neither, refused as `source_retained_object_mismatch` on every poll. A `refs.add` approval
+/// raises the generation without changing anything else, so this is common.
+async fn retained_binding_moved(
+    state: &AppState,
+    request: &aq_profiled_state::source_export::Request,
+) -> Result<bool, AppError> {
+    let binding = crate::project_bindings::current(state, request.project_id)
+        .await?
+        .binding;
+    Ok(
+        (binding.repository_id, binding.repository_binding_generation)
+            != (request.repository_id, request.binding_generation),
+    )
 }
 
 /// Read the immutable release receipt before selecting the predecessor's owned

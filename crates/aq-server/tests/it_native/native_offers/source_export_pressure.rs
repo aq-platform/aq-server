@@ -810,6 +810,7 @@ async fn stale_source_holds_a206_and_6bb00370_are_reobserved_without_workers() {
                 stage: None,
                 git_operation_id: None,
                 git_refusal: None,
+                retained_source: None,
             },
             recorded,
         )
@@ -889,6 +890,7 @@ async fn source_capacity_at_creation_records_no_reservation_and_retry_is_idempot
             stage: None,
             git_operation_id: None,
             git_refusal: None,
+            retained_source: None,
         },
         (state.clock)().timestamp_millis(),
     )

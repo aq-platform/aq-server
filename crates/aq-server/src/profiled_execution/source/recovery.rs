@@ -133,7 +133,10 @@ async fn commit(reader: Observer<'_>, hex: &str) -> Result<Option<Value>, AppErr
 }
 
 /// The task branch the predecessor pushed its work to: its git grant's, else its task's.
-async fn task_ref(state: &AppState, predecessor: Uuid) -> Result<Option<String>, AppError> {
+pub(super) async fn task_ref(
+    state: &AppState,
+    predecessor: Uuid,
+) -> Result<Option<String>, AppError> {
     let row: Option<(Uuid, Option<String>)> = sqlx::query_as(
         "SELECT a.task_id,g.task_ref FROM execution_attempts a
          LEFT JOIN delivery_git_grants g USING(attempt_id) WHERE a.attempt_id=$1",

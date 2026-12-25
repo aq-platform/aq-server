@@ -752,6 +752,27 @@ fn resolve_ref(
 }
 mod recovery;
 pub(crate) use recovery::export_lost as retained_export_lost;
+
+/// Task b56041f3: the retained source a refused replacement (or handoff successor) read
+/// selected, by its exact ids: the predecessor, the commit, the handle that should hold it, the
+/// handle AQ retains it again under and the predecessor's task branch. A branch that cannot be
+/// read is left out; the refusal still names the rest.
+pub(crate) async fn named_retained(
+    state: &AppState,
+    predecessor: Uuid,
+    commit: &str,
+    retention_handle: Uuid,
+    recovery_handle: Option<Uuid>,
+) -> aq_role_settings::refusals::RetainedSource {
+    let task_ref = recovery::task_ref(state, predecessor).await.ok().flatten();
+    aq_role_settings::refusals::RetainedSource {
+        predecessor,
+        commit: commit.to_owned(),
+        retention_handle,
+        recovery_handle,
+        task_ref,
+    }
+}
 mod selection;
 use selection::Selected;
 mod ownership;

@@ -711,3 +711,192 @@ async fn assert_refused(h: &Held, body: &Value, code: &str) {
     assert!(holds_claim(&h.c, h.predecessor).await);
     assert_eq!(releases(&h.c).await, 0);
 }
+
+/// The retained head task.retry compares (`18f8fa48` on the aq-git task branch in 27ccd63b).
+const RETAINED_HEAD: &str = "18f8fa484f6d4a9509648918f8c05c064b883a9f";
+/// The pull request head the forge shows (`727a9dc7`), another commit than the retained head.
+const FORGE_HEAD: &str = "727a9dc7727a9dc7727a9dc7727a9dc7727a9dc7";
+/// The head the remote's main moved to, which the project policy's own handle never held.
+const REMOTE_MAIN: &str = "d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0";
+
+/// The held result of 27ccd63b as production recorded it: the retained head on the aq-git task
+/// branch is not the base its attempt started from, the forge pull request is at a third
+/// commit, and the attempt's source custody is that task branch (an `aq.git-task-ref` receipt).
+async fn retained_on_the_task_branch(h: &Held) {
+    let pool = &h.c.env.env.pool;
+    sqlx::query("UPDATE delivery_pushed_results SET head=$2 WHERE report_id=$1")
+        .bind(h.result)
+        .bind(RETAINED_HEAD)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE delivery_pull_requests SET checks_head=$2 WHERE task_id=$1")
+        .bind(h.c.env.lineage.task_id)
+        .bind(FORGE_HEAD)
+        .execute(pool)
+        .await
+        .unwrap();
+    let id = format!("aq.git-task-ref/{}", h.result);
+    let fact = json!({"ref": aq_delivery::commands::task_branch(h.c.env.lineage.task_id),
+        "head": RETAINED_HEAD});
+    let receipt = crate::common::profiled::artifact(&id, &serde_json::to_vec(&fact).unwrap());
+    // As `native_offer::fail` sets the synthetic stop and retention of the stopped attempt.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE profiled_authority_hot SET state=jsonb_set(state,'{retention,receipt}',$2)
+         WHERE attempt_id=$1",
+    )
+    .bind(h.predecessor)
+    .bind(json!(receipt))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// A `project.binding.refs.add` after the predecessor started: the project binding and central
+/// aq-git move to repository binding generation 2, a generation that only changed allowed refs,
+/// and the latest synced main is recorded under it. The remote's main has moved past what the
+/// project policy's static retention handle holds.
+async fn approve_a_source_ref(h: &mut Held) {
+    // The project follows its main branch, as 27ccd63b's does.
+    let state = &mut h.c.env.env.state;
+    let mut config = (*state.config).clone();
+    let profiled = Arc::make_mut(config.profiled_execution.as_mut().unwrap());
+    profiled.revision += 1;
+    profiled.projects[0].source = aq_admission::SourceSelection::NamedRef {
+        reference: aq_admission::Label::new("refs/heads/main").unwrap(),
+    };
+    state.config = Arc::new(config);
+    aq_server::profiled_execution::policies::install(state)
+        .await
+        .unwrap();
+    let (pool, c) = (&h.c.env.env.pool, &h.c);
+    let (project, repository) = (
+        c.env.lineage.project_id,
+        c.env.frozen.project.binding.repository_id,
+    );
+    sqlx::query(
+        "UPDATE project_execution_bindings SET revision=revision+1,
+           binding=jsonb_set(binding,'{repository_binding_generation}','2') WHERE project_id=$1",
+    )
+    .bind(project)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO repository_binding_ref_changes(repository_id,generation,project_id,operation_id,recorded_at_ms) VALUES($1,2,$2,$3,1)")
+        .bind(repository).bind(project).bind(Uuid::new_v4()).execute(pool).await.unwrap();
+    let loss = &c.source_loss;
+    loss.binding_generation
+        .store(2, std::sync::atomic::Ordering::SeqCst);
+    *loss.remote_main.lock().unwrap() = Some(REMOTE_MAIN.into());
+    let now = (c.env.env.state.clock)().timestamp_millis() as u64;
+    main_sync::record(
+        pool,
+        &MainSync {
+            schema_version: 1,
+            project_id: project,
+            repository_id: repository,
+            binding_generation: 2,
+            reference: "refs/heads/main".into(),
+            head: "a".repeat(40),
+            retention_handle: Uuid::new_v4(),
+            synced_at_ms: now - 1,
+        },
+        now - 1,
+    )
+    .await
+    .unwrap();
+}
+
+/// Task b56041f3 (27ccd63b, PR #784): `task.retry source_conflict=true` released one
+/// integration replacement of a held, published result whose custody is its aq-git task branch
+/// and whose forge pull request head differs from the retained head. The predecessor's retained
+/// export was taken under repository binding generation 1; the project is now at 2. The
+/// replacement used to observe the configured ref unenrolled: the remote's current main against
+/// the project policy's static retention handle, refused as `source_retained_object_mismatch`
+/// at "initial source read" on every poll. It now observes the followed ref's retained main
+/// sync, as a first offer does, passes the initial source read and starts, and its grant leases
+/// the task branch it resumes from.
+#[tokio::test]
+async fn an_integration_replacement_across_a_binding_generation_passes_the_initial_source_read() {
+    let mut h = Box::pin(held("publish_conflict", true)).await;
+    retained_on_the_task_branch(&h).await;
+    approve_a_source_ref(&mut h).await;
+    let body = retry(&h.c, None, true).await;
+    assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
+    assert!(
+        receipts(&body).contains(&"replacement_release".into()),
+        "{body}"
+    );
+    assert_eq!(
+        receipt(&body, "retained_head"),
+        [RETAINED_HEAD.to_owned()],
+        "{body}"
+    );
+    assert_eq!(releases(&h.c).await, 1);
+
+    let before = attempts(&h.c).await;
+    // Bounded: before the fix every poll was refused, so an unbounded wait never ends.
+    let mut polled = Value::Null;
+    for _ in 0..20 {
+        h.c.request.operation_id = Uuid::new_v4();
+        let (status, body) = native_offer::poll(&h.c).await;
+        assert!(status == 200 || status == 503, "{body}");
+        let refusal: Option<Value> =
+            sqlx::query_scalar("SELECT refusal FROM task_offer_refusals WHERE task_id=$1")
+                .bind(h.c.env.lineage.task_id)
+                .fetch_optional(&h.c.env.env.pool)
+                .await
+                .unwrap();
+        assert_eq!(refusal, None, "no source observation refusal: {body}");
+        if body["body"]["offers"]
+            .as_array()
+            .is_some_and(|o| !o.is_empty())
+        {
+            polled = body;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(offered(&polled), 1, "{polled}");
+    assert_eq!(
+        attempts(&h.c).await,
+        before + 1,
+        "exactly one integration attempt"
+    );
+
+    // The attempt's source is the followed ref's retained main under generation 2, never the
+    // remote head the policy's handle does not hold.
+    let next: (Uuid, Vec<u8>) = sqlx::query_as(
+        "SELECT a.attempt_id,e.request_bytes FROM execution_attempts a
+         JOIN profiled_launch_source_exports x USING(attempt_id)
+         JOIN profiled_source_exports e USING(operation_id)
+         WHERE a.task_id=$1 AND a.attempt_id<>$2",
+    )
+    .bind(h.c.env.lineage.task_id)
+    .bind(h.predecessor)
+    .fetch_one(&h.c.env.env.pool)
+    .await
+    .unwrap();
+    let export: aq_profiled_state::source_export::Request =
+        serde_json::from_slice(&next.1).unwrap();
+    assert_eq!(export.binding_generation, 2);
+    assert_eq!(export.base.hex, "a".repeat(40));
+    assert_ne!(export.base.hex, REMOTE_MAIN);
+    let task_ref: String =
+        sqlx::query_scalar("SELECT task_ref FROM delivery_git_grants WHERE attempt_id=$1")
+            .bind(next.0)
+            .fetch_one(&h.c.env.env.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        task_ref,
+        aq_delivery::commands::task_branch(h.c.env.lineage.task_id),
+        "it resumes from the retained task branch"
+    );
+}

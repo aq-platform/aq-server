@@ -239,6 +239,17 @@ pub struct SourceLoss {
     pub task_ref_fetches: Mutex<Vec<Value>>,
     /// Every `candidate.create` that retained a replacement base again.
     pub retained_again: Mutex<Vec<Value>>,
+    /// The repository binding generation central aq-git answers with (0: the fixture's 1),
+    /// raised as a `project.binding.refs.add` raises it (task b56041f3).
+    pub binding_generation: std::sync::atomic::AtomicU64,
+    /// The head `repo.observation` reads on the remote's main when it moved past the commit
+    /// the project policy's own retention handle holds (`a…` otherwise).
+    pub remote_main: Mutex<Option<String>>,
+}
+impl SourceLoss {
+    pub fn generation(&self) -> u64 {
+        self.binding_generation.load(Ordering::SeqCst).max(1)
+    }
 }
 
 #[derive(Default)]
@@ -1134,6 +1145,7 @@ async fn setup_with(
             return;
         }
         let r: Value = serde_json::from_slice(&line).unwrap();
+        let generation = loss.generation();
         let refused_handle = r["operation"] == "retention.inspect"
             && refused_by_peer.lock().unwrap().as_mut().is_some_and(|(id, count)| {
                 let matches = r["params"]["handle_id"] == json!(id);
@@ -1181,7 +1193,7 @@ async fn setup_with(
             "capabilities" if lfs.source_exchange.load(Ordering::SeqCst) =>
                 json!({"git":{"lfs":{"source_exchange":"verified_range_v1"}}}),
             "capabilities" => json!({}),
-            "repo.show"=>json!({"repository_id":child_repo.unwrap_or(repository),"binding_generation":1,"identity":"synthetic-native-repository","mode":"central","object_format":"sha1","feature_profile":"no_attributes_v1"}),
+            "repo.show"=>json!({"repository_id":child_repo.unwrap_or(repository),"binding_generation":generation,"identity":"synthetic-native-repository","mode":"central","object_format":"sha1","feature_profile":"no_attributes_v1"}),
             "repo.retain_ref" if r["params"]["ref"].as_str().is_some_and(|name| name.starts_with("refs/heads/aq/"))
                 && !loss.missing_commits.lock().unwrap().is_empty() => {
                 loss.task_ref_fetches.lock().unwrap().push(r.clone());
@@ -1196,10 +1208,10 @@ async fn setup_with(
                 json!({"refused":{"code":"not_found","message":"object not found","details":{},"retry":"never"}}),
             "retention.inspect" if r["params"]["handle_id"].as_str().and_then(|id| id.parse::<Uuid>().ok())
                 .is_some_and(|id| loss.lost_handles.lock().unwrap().contains(&id)) =>
-                json!({"version":1,"id":r["params"]["handle_id"],"repository_id":child_repo.unwrap_or(repository),"binding_generation":1,"generation":1,"state":"released","refs":[],"release_operation":null,"release_reason":"lost"}),
+                json!({"version":1,"id":r["params"]["handle_id"],"repository_id":child_repo.unwrap_or(repository),"binding_generation":generation,"generation":1,"state":"released","refs":[],"release_operation":null,"release_reason":"lost"}),
             "retention.inspect" if r["params"]["handle_id"].as_str().and_then(|id| id.parse::<Uuid>().ok())
                 .is_some_and(|id| loss.changed_handles.lock().unwrap().contains(&id)) =>
-                json!({"version":1,"id":r["params"]["handle_id"],"repository_id":child_repo.unwrap_or(repository),"binding_generation":1,"generation":1,"resource":"transfer","state":"active","refs":[{"name":format!("refs/aq-git/transfers/{}",r["params"]["handle_id"].as_str().unwrap()),"oid":"b".repeat(40)}],"dependencies":[],"release_operation":null,"release_reason":null}),
+                json!({"version":1,"id":r["params"]["handle_id"],"repository_id":child_repo.unwrap_or(repository),"binding_generation":generation,"generation":1,"resource":"transfer","state":"active","refs":[{"name":format!("refs/aq-git/transfers/{}",r["params"]["handle_id"].as_str().unwrap()),"oid":"b".repeat(40)}],"dependencies":[],"release_operation":null,"release_reason":null}),
             "candidate.create" if r["params"]["commit"]["message"] == "Retain replacement source" => {
                 loss.retained_again.lock().unwrap().push(r.clone());
                 assert_eq!(r["params"]["sources"], json!([]));
@@ -1211,7 +1223,7 @@ async fn setup_with(
                     "conflict_path_count":0,"conflict_paths_truncated":false})
             }
             "repo.retain_ref"=>json!({"ref":r["params"]["ref"],"head":{"algorithm":"sha1","hex":"a".repeat(40)},"retention_handle":handle,"synced_at_ms":export_clock.load(Ordering::SeqCst)}),
-            "repo.observation"=>{let at=export_clock.load(Ordering::SeqCst);json!({"observation_id":Uuid::new_v4(),"started_at_ms":at-1,"completed_at_ms":at,"binding_generation":1,"covered_refs":["refs/heads/main"],"last_refresh_error":null,"refs":{"refs/heads/main":"a".repeat(40)}})},
+            "repo.observation"=>{let at=export_clock.load(Ordering::SeqCst);json!({"observation_id":Uuid::new_v4(),"started_at_ms":at-1,"completed_at_ms":at,"binding_generation":generation,"covered_refs":["refs/heads/main"],"last_refresh_error":null,"refs":{"refs/heads/main":loss.remote_main.lock().unwrap().clone().unwrap_or_else(||"a".repeat(40))}})},
             "inspect" if export_mode.load(Ordering::SeqCst) == GIT_BUSY_AFTER_EXPORT
                 && !retained.lock().unwrap().is_empty() =>
                 json!({"refused":{"code":"overloaded","message":"Git reads busy","details":{},"retry":"safe_same_operation"}}),
@@ -1242,7 +1254,8 @@ async fn setup_with(
                         .args(["cat-file", "-e", &format!("{oid}^{{commit}}")])
                         .status()
                         .is_ok_and(|s| s.success());
-                let hex = if oid == HANDOFF_CANDIDATE || pushed || pins.lock().unwrap().values().any(|pin| pin == oid) {
+                let remote = loss.remote_main.lock().unwrap().as_deref() == Some(oid);
+                let hex = if oid == HANDOFF_CANDIDATE || pushed || remote || pins.lock().unwrap().values().any(|pin| pin == oid) {
                     oid.to_owned()
                 } else {
                     "a".repeat(40)
@@ -1267,7 +1280,7 @@ async fn setup_with(
             "retention.inspect" if fail_inspection => json!({"refused":{"code":"overloaded",
                 "message":"private peer reply detail","details":{},"retry":"safe_same_operation"}}),
             "retention.inspect" if refused_handle => json!({"refused":{"code":"unavailable","message":"private peer reply detail","retry":"same_operation"}}),
-            "retention.inspect"=>{let id=r["params"]["handle_id"].as_str().unwrap();if let Some(oid)=id.parse::<Uuid>().ok().and_then(|id| pins.lock().unwrap().get(&id).cloned()){json!({"version":1,"id":id,"repository_id":child_repo.unwrap_or(repository),"binding_generation":1,"generation":1,"state":"active","refs":[{"name":"refs/aq-git/checkpoints/synthetic","oid":oid}],"release_operation":null,"release_reason":null})}else if let Some((true,oid))=retained.lock().unwrap().get(id).cloned(){json!({"version":1,"id":id,"repository_id":child_repo.unwrap_or(repository),"binding_generation":1,"generation":1,"state":"active","refs":[{"name":format!("refs/aq-git/candidates/{id}/prefix/0"),"oid":oid}],"release_operation":null,"release_reason":null})}else{let oid=retained.lock().unwrap().get(id).map_or_else(||"a".repeat(40),|(_,oid)|oid.clone());json!({"version":1,"id":id,"repository_id":child_repo.unwrap_or(repository),"binding_generation":1,"generation":1,"resource":"transfer","refs":[{"name":format!("refs/aq-git/transfers/{id}"),"oid":oid}],"state":"active","dependencies":[],"release_operation":null,"release_reason":null})}},
+            "retention.inspect"=>{let id=r["params"]["handle_id"].as_str().unwrap();if let Some(oid)=id.parse::<Uuid>().ok().and_then(|id| pins.lock().unwrap().get(&id).cloned()){json!({"version":1,"id":id,"repository_id":child_repo.unwrap_or(repository),"binding_generation":generation,"generation":1,"state":"active","refs":[{"name":"refs/aq-git/checkpoints/synthetic","oid":oid}],"release_operation":null,"release_reason":null})}else if let Some((true,oid))=retained.lock().unwrap().get(id).cloned(){json!({"version":1,"id":id,"repository_id":child_repo.unwrap_or(repository),"binding_generation":generation,"generation":1,"state":"active","refs":[{"name":format!("refs/aq-git/candidates/{id}/prefix/0"),"oid":oid}],"release_operation":null,"release_reason":null})}else{let oid=retained.lock().unwrap().get(id).map_or_else(||"a".repeat(40),|(_,oid)|oid.clone());json!({"version":1,"id":id,"repository_id":child_repo.unwrap_or(repository),"binding_generation":generation,"generation":1,"resource":"transfer","refs":[{"name":format!("refs/aq-git/transfers/{id}"),"oid":oid}],"state":"active","dependencies":[],"release_operation":null,"release_reason":null})}},
             "artifact.export" => {
                 let id = serde_json::from_value(r["operation_id"].clone()).unwrap();
                 if let Some(replay) = journal.begin(id, &r) {
@@ -1445,7 +1458,7 @@ async fn setup_with(
                 json!({"released":objects})
             }
             // Spec 0017 §6.2: the local-only deletion of an attempt's try ref.
-            "ref.delete" if r["expected_binding_generation"]!=1=>json!({"refused":{"code":"binding_generation_mismatch","message":"the binding changed","retry":"never"}}),
+            "ref.delete" if r["expected_binding_generation"]!=generation=>json!({"refused":{"code":"binding_generation_mismatch","message":"the binding changed","retry":"never"}}),
             "ref.delete"=>{assert_eq!(r["params"]["remote"],false,"{r}");let bare=root.join("git-http-repositories").join(repository.to_string());let name=r["params"]["ref"].as_str().unwrap();let had=std::process::Command::new("git").arg("-C").arg(&bare).args(["rev-parse","--verify","-q",name]).output().unwrap().status.success();if had{assert!(std::process::Command::new("git").arg("-C").arg(&bare).args(["update-ref","-d",name]).status().unwrap().success());}let outcome=if had{"deleted"}else{"already_absent"};json!({"outcome":outcome,"ref":name,"old":null,"remote":{"requested":false,"outcome":"not_requested"},"local":{"outcome":outcome},"acknowledged_at":"2026-01-01T00:00:00Z"})},
             other=>panic!("unexpected private Git operation {other}"),
         };
