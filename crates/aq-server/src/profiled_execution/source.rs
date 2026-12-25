@@ -214,11 +214,16 @@ struct Fixed {
     hex: String,
     retention_handle: Uuid,
     evidence: Option<(&'static str, Value)>,
+    /// A replacement's base, retained again when its handle lost it ([`recovery`]).
+    recovery: Option<recovery::Recovery>,
 }
 
 /// A replacement observes the predecessor's exact retained commit and handle.
-/// It does not resolve the configured moving ref again. With `repin` (the predecessor),
-/// for an export under a newer placement-only revision, which export admission checks.
+/// Within the same repository generation it keeps that commit. A changed
+/// repository uses the current configured source. `repin` identifies the predecessor
+/// when exporting its retained source under current settings, or again after central
+/// aq-git lost the predecessor's export: a base its handle no longer holds is then
+/// retained again by commit id ([`recovery`]).
 pub async fn observe_retained(
     state: &AppState,
     project: &FrozenProjectBinding,
@@ -230,12 +235,17 @@ pub async fn observe_retained(
         .validate()
         .map_err(|_| Failure(SourceFailure::RetainedObjectMismatch))?;
     let binding = &project.project.binding;
-    let revision = repin.map_or(project.project.revision, |_| retained.project_revision);
-    let project_scope = (binding.project_id, revision);
-    let repository = (binding.repository_id, binding.repository_binding_generation);
-    let exact = project_scope == (retained.project_id, retained.project_revision)
-        && repository == (retained.repository_id, retained.binding_generation);
-    if !exact {
+    if binding.project_id != retained.project_id {
+        return Err(Failure(SourceFailure::RetainedObjectMismatch));
+    }
+    if (binding.repository_id, binding.repository_binding_generation)
+        != (retained.repository_id, retained.binding_generation)
+    {
+        // A retained handle belongs to its repository generation. Observe the
+        // current configured source when settings select a different repository.
+        return observe(state, project, policy, false).await;
+    }
+    if repin.is_none() && project.project.revision != retained.project_revision {
         return Err(Failure(SourceFailure::RetainedObjectMismatch));
     }
     let fixed = Fixed {
@@ -243,27 +253,37 @@ pub async fn observe_retained(
         hex: retained.base.hex.clone(),
         retention_handle: retained.operation_id,
         evidence: repin.map(|p| ("retained", json!({ "predecessor": p }))),
+        recovery: repin.map(|p| recovery::Recovery::of(p, retained)),
     };
     Observer::new(state, project, policy)
         .observe(Some(fixed), false, None)
         .await
 }
 
-/// A handoff successor (spec 0007) observes the predecessor's saved commit,
-/// hydrated from its candidate's central retention handle.
+/// A successor observes the predecessor's saved commit under its central
+/// checkpoint or handoff candidate handle.
 pub async fn observe_handoff(
     state: &AppState,
     project: &FrozenProjectBinding,
     policy: &ProjectPolicyRecord,
     base: &super::handoff::HandoffBase,
 ) -> Result<Observation, AppError> {
-    let handoff =
-        json!({"predecessor": base.predecessor, "candidate_operation_id": base.retention_handle});
+    let evidence = match base.checkpoint_operation {
+        Some(operation) => (
+            "managed_checkpoint",
+            json!({"predecessor": base.predecessor, "import_operation_id": operation}),
+        ),
+        None => (
+            "handoff",
+            json!({"predecessor": base.predecessor, "candidate_operation_id": base.retention_handle}),
+        ),
+    };
     let fixed = Fixed {
         selection: None,
         hex: base.oid.clone(),
         retention_handle: base.retention_handle,
-        evidence: Some(("handoff", handoff)),
+        evidence: Some(evidence),
+        recovery: None,
     };
     Observer::new(state, project, policy)
         .observe(Some(fixed), false, None)
@@ -305,6 +325,19 @@ impl<'a> Observer<'a> {
             RetainProgress::Recording => {
                 claim.waiting_for_git("recording retained main", operation)
             }
+            RetainProgress::Refused(refusal) => {
+                claim.git_refused(operation, refusal.code, refusal.operation_state, None)
+            }
+            // The scope's busy budget is spent: no Git request until the park ends.
+            RetainProgress::Parked(park) => {
+                claim.waiting_for_git("repo.retain_ref", operation);
+                claim.git_refused(
+                    operation,
+                    park.refusal.code,
+                    park.refusal.operation_state,
+                    Some(park.until_ms),
+                );
+            }
             RetainProgress::Retrying(reason) => {
                 if let Some(capture) = &state.store.scheduling_diagnostics {
                     let assembly = claim.observation();
@@ -312,6 +345,7 @@ impl<'a> Observer<'a> {
                         assembly.poll_operation_id,
                         Some(claim.task_id()),
                         reason.code(),
+                        None,
                         (state.clock)().timestamp_millis(),
                         Some(Box::new(assembly)),
                     );
@@ -674,6 +708,7 @@ fn fixed_main(synced: &MainSync) -> Result<Fixed, AppError> {
             "main_sync",
             serde_json::to_value(synced).map_err(|_| AppError::Internal)?,
         )),
+        recovery: None,
     })
 }
 
@@ -715,6 +750,8 @@ fn resolve_ref(
         hex: hex.ok_or(Failure(SourceFailure::InvalidObservation))?,
     })
 }
+mod recovery;
+pub(crate) use recovery::export_lost as retained_export_lost;
 mod selection;
 use selection::Selected;
 mod ownership;

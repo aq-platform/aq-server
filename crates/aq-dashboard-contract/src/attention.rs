@@ -17,7 +17,8 @@ pub const MAX_LIMIT: usize = 100;
 const OTHER_KIND_RANK: u8 = 7;
 /// Notification families eligible for dismissal. The server must additionally
 /// check current revisions, affected kinds, authorization and unresolved gates.
-const DISMISSIBLE_PREFIXES: [&str; 5] = [
+const DISMISSIBLE_PREFIXES: [&str; 6] = [
+    "supervisor_question:",
     "question:",
     "result:",
     "internal_work:",
@@ -38,6 +39,7 @@ pub fn dismissible(id: &str) -> bool {
 pub enum DismissalTarget {
     InternalWork,
     Question(Uuid),
+    SupervisorQuestion(Uuid),
     Result(Uuid),
     Worker,
     Operation,
@@ -52,15 +54,19 @@ pub fn dismissal_target(id: &str) -> Option<(Uuid, DismissalTarget)> {
     let subject = Uuid::parse_str(parts.next()?).ok()?;
     let target = match (kind, parts.next()) {
         ("internal_work", None) => DismissalTarget::InternalWork,
-        ("question" | "result", Some(project)) => {
+        ("question" | "supervisor_question" | "result", Some(project)) => {
             let project = Uuid::parse_str(project).ok()?;
             if project.is_nil() {
                 return None;
             }
-            if kind == "question" {
-                DismissalTarget::Question(project)
-            } else {
-                DismissalTarget::Result(project)
+            match kind {
+                "question" => DismissalTarget::Question(project),
+                "result" => DismissalTarget::Result(project),
+                // Only store the canonical key matched by the inbox.
+                _ if id == format!("supervisor_question:{subject}:{project}") => {
+                    DismissalTarget::SupervisorQuestion(project)
+                }
+                _ => return None,
             }
         }
         ("worker" | "operation", Some(project)) => {
@@ -262,7 +268,15 @@ mod tests {
             dismissal_target(&format!("question:{id}:{project}")),
             Some((id, DismissalTarget::Question(project)))
         );
+        assert_eq!(
+            dismissal_target(&format!("supervisor_question:{id}:{project}")),
+            Some((id, DismissalTarget::SupervisorQuestion(project)))
+        );
         for invalid in [
+            format!("supervisor_question:{id}"),
+            format!("supervisor_question:{}:{project}", id.simple()),
+            format!("supervisor_question:{id}:{}", Uuid::nil()),
+            format!("supervisor_question:{id}:{project}:"),
             format!("question:{id}"),
             format!("question:{id}:{}", Uuid::nil()),
             format!("question:{id}:{project}:"),

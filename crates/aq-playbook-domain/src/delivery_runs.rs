@@ -17,7 +17,7 @@ use uuid::Uuid;
 mod held_merge;
 use held_merge::HeldMerge;
 
-const RESULT_READY: &str = "aq.work.result_ready";
+pub const RESULT_READY: &str = "aq.work.result_ready";
 const BRIDGE: &str = "aq.host.bridge@1";
 
 /// Bind the engine's actual fan-out run IDs to the original sealed result event.
@@ -75,7 +75,7 @@ pub async fn origin(
     let ready: Option<Value> = sqlx::query_scalar(
         "SELECT engine_receipt->'result_ready' FROM playbook_outbox
          WHERE namespace_id=$1 AND generation=$2 AND producer='aq.host.bridge@1'
-         AND (engine_receipt->'runs') ? $3",
+         AND engine_receipt ? 'result_ready' AND (engine_receipt->'runs') ? $3",
     )
     .bind(namespace.namespace_id)
     .bind(namespace.generation)
@@ -143,8 +143,26 @@ pub trait DeliveryOps: Send + Sync {
     ) -> Result<MergeReadiness> {
         Ok(MergeReadiness::Proceed)
     }
+    async fn repair_pending(&self, _db: &mut PgConnection, _result: Uuid) -> Result<bool> {
+        Ok(false)
+    }
     /// The title and body of the task's pull request.
     async fn pull_request_text(&self, workspace: Uuid, task: Uuid) -> Result<(String, String)>;
+    /// Catalog 2.13.0 `input_revision` of `task`
+    /// ([`crate::delivery_input`]), `None` where the Graph cannot be read.
+    async fn task_input(
+        &self,
+        _db: &mut PgConnection,
+        _workspace: Uuid,
+        _task: Uuid,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+    /// The Setting `project.<id>.delivery.max_returns` (0 is no limit), `None`
+    /// where it cannot be read.
+    async fn max_returns(&self, _db: &mut PgConnection, _project: Uuid) -> Result<Option<u64>> {
+        Ok(None)
+    }
 }
 
 pub struct DeliveryRuns<'a> {
@@ -173,6 +191,11 @@ impl Prepared {
             subject_id,
             request,
         }
+    }
+
+    /// The frozen operation request.
+    pub fn request(&self) -> &Value {
+        &self.request
     }
 
     /// Freeze the caller's execution project with the operation, just as for
@@ -208,10 +231,11 @@ impl DeliveryRuns<'_> {
         &self,
         db: &mut Transaction<'_, Postgres>,
         intent: &Intent,
+        root: &str,
         cause: &crate::host_rejection::Rejection,
         now: i64,
     ) -> Result<()> {
-        let Some(event) = origin(db, self.namespace, &intent.run).await? else {
+        let Some(event) = origin(db, self.namespace, root).await? else {
             return Ok(());
         };
         if intent.input["task"] != event.task_id.to_string()
@@ -229,7 +253,7 @@ impl DeliveryRuns<'_> {
         )
         .bind(self.namespace.namespace_id)
         .bind(self.namespace.generation)
-        .bind(&intent.run)
+        .bind(root)
         .bind(cause.receipt())
         .execute(&mut **db)
         .await?;
@@ -282,18 +306,28 @@ impl DeliveryRuns<'_> {
         &self,
         db: &mut PgConnection,
         intent: &Intent,
+        root: &str,
         task_version: impl FnOnce(Uuid, Uuid) -> F,
         now: impl FnOnce() -> Result<i64>,
     ) -> Result<std::result::Result<Prepared, HostResult>> {
         let (name, input) = (intent.command.name.as_str(), &intent.input);
-        let replay = if intent.run.starts_with("event-") && name != "main.sync" {
-            external_replay_origin(db, self.namespace, &intent.run).await?
+        // The sealed result event announces the root. A waiting sub-playbook
+        // has its own run ID, absent from the outbox's list of destinations.
+        let replay = if root.starts_with("event-") && name != "main.sync" {
+            external_replay_origin(db, self.namespace, root).await?
         } else {
             None
         };
+        let started_by = started_by_task(db, self.namespace, root).await?;
+        if let Some(task) = started_by {
+            return self
+                .prepare_check_run(db, intent, task, now()?)
+                .await
+                .map(|prepared| prepared.map_err(|reason| refusal(name, reason)));
+        }
         let subject = match self.resolve(name, input).await? {
             Ok(subject) => subject,
-            Err(reason) => return Ok(Err(delivery_decisions::refused(reason))),
+            Err(reason) => return Ok(Err(refusal(name, reason))),
         };
         if intent.authority.scope != "project"
             && (subject.project != self.namespace.project_id
@@ -391,26 +425,6 @@ impl DeliveryRuns<'_> {
             }
             _ => None,
         };
-        // The owner's rule for an expired hold: the returned task's next result
-        // replaces whatever the pull request branch holds by then.
-        let overwrite = match (name, task, &target, &retired) {
-            ("branch.publish", Some(task), Some(target), None)
-                if replay.is_none() && sqlx::query_scalar::<_, bool>(
-                    "SELECT COALESCE((SELECT reason=$2 FROM delivery_decisions WHERE task_id=$1 \
-                     AND decision='returned' ORDER BY decided_at_ms DESC LIMIT 1),false)",
-                )
-                .bind(task)
-                .bind(crate::delivery_decisions::HOLD_EXPIRED)
-                .fetch_one(self.pool)
-                .await? =>
-            {
-                match self.operations.commands().await {
-                    Some(commands) => commands.observe_task_branch(target, task).await.ok(),
-                    None => None,
-                }
-            }
-            _ => None,
-        };
         let accepting = Accepting {
             command: name,
             project: subject.project,
@@ -427,14 +441,14 @@ impl DeliveryRuns<'_> {
             target,
             result_ids: current.map(|r| (r.attempt_id, r.result_id)),
             retired,
-            overwrite,
+            checks_run: false,
         };
         let mut request = match delivery::frozen_request(self.pool, accepting, input, now()?)
             .await
             .map_err(delivery_error)?
         {
             Ok(request) => request,
-            Err(reason) => return Ok(Err(delivery_decisions::refused(reason))),
+            Err(reason) => return Ok(Err(refusal(name, reason))),
         };
         if let Some(ready) = current {
             request["result_ready"] = json!(ready);
@@ -444,6 +458,89 @@ impl DeliveryRuns<'_> {
         }
         Ok(Ok(Prepared {
             subject_id: subject.id,
+            request,
+        }))
+    }
+
+    /// A delivery command of a playbook run the task's own agent started
+    /// (P34, `playbook_admissions.started_by_task`): it may name only that
+    /// task, which has no result yet. `branch.publish` publishes the task
+    /// branch's current head, `pull_request.open` opens a draft and
+    /// `pull_request.await_checks` waits for the checks of the pull request
+    /// head; an accepted wait counts one check run for the task (`work.read`
+    /// `check_runs`) unless the last counted run waited on the same published
+    /// head. Nothing else is served to such a run.
+    async fn prepare_check_run(
+        &self,
+        db: &mut PgConnection,
+        intent: &Intent,
+        task: Uuid,
+        now: i64,
+    ) -> Result<std::result::Result<Prepared, &'static str>> {
+        let name = intent.command.name.as_str();
+        if Uuid::parse_str(text(&intent.input, "task")?).ok() != Some(task)
+            || !matches!(
+                name,
+                "branch.publish" | "pull_request.open" | "pull_request.await_checks"
+            )
+        {
+            return Ok(Err("unknown_task"));
+        }
+        let (project, workspace) = (self.namespace.project_id, self.namespace.workspace_id);
+        let text = match name {
+            "pull_request.open" => Some(self.operations.pull_request_text(workspace, task).await?),
+            _ => None,
+        };
+        let limits = match name {
+            "pull_request.await_checks" => Some(
+                aq_role_settings::delivery_limits(self.pool)
+                    .await
+                    .map_err(|_| Error::Unknown)?
+                    .0,
+            ),
+            _ => None,
+        };
+        let accepting = Accepting {
+            command: name,
+            project,
+            task: Some(task),
+            head: "",
+            subject: crate::host_values::subject(task.to_string(), 0),
+            text,
+            longest_check_wait_ms: limits.as_ref().map(|l| l.longest_check_wait_ms),
+            pr_head_owner_id: limits.as_ref().and_then(|l| l.pr_head_owner_id),
+            check_log_bytes: limits.as_ref().map(|l| l.check_log_bytes),
+            longest_merge_queue_wait_ms: None,
+            target: self.operations.target(project).await?,
+            result_ids: None,
+            retired: None,
+            checks_run: true,
+        };
+        let request = match delivery::frozen_request(self.pool, accepting, &intent.input, now)
+            .await
+            .map_err(delivery_error)?
+        {
+            Ok(request) => request,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        if name == "pull_request.await_checks" {
+            // One run per head: a second wait on the head the last counted
+            // run published (a wait that timed out, say) is the same run,
+            // until its failed checks are rerun (`pull_request.rerun_checks`
+            // clears `check_runs_head`). A wait with no publication on record
+            // is counted.
+            let head = delivery::published_head(&mut *db, task).await?;
+            sqlx::query(
+                "UPDATE delivery_pull_requests SET check_runs=check_runs+1,check_runs_head=$2 \
+                 WHERE task_id=$1 AND ($2::text IS NULL OR check_runs_head IS DISTINCT FROM $2)",
+            )
+            .bind(task)
+            .bind(head)
+            .execute(&mut *db)
+            .await?;
+        }
+        Ok(Ok(Prepared {
+            subject_id: task.to_string(),
             request,
         }))
     }
@@ -569,10 +666,12 @@ impl DeliveryRuns<'_> {
         let now = now()?;
 
         let result_required = command != "main.sync"
+            && request["started_by_task"].is_null()
             && !(request["task"].is_null()
                 && matches!(command, "pull_request.await_checks" | "pull_request.close"));
         let mut guarded_merge = false;
         let mut deferred = false;
+        let mut requeue = false;
         if result_required {
             let Ok(origin) = serde_json::from_value::<ResultReady>(request["result_ready"].clone())
             else {
@@ -581,10 +680,21 @@ impl DeliveryRuns<'_> {
             // Task a013e310: a merge whose recorded merge already settled its
             // result has nothing left to do, whatever its cleanup still waits on.
             if command == "pull_request.merge"
-                && delivery_decisions::merge_settled(db, operation, origin.result_id).await?
+                && (delivery_decisions::merge_settled(db, operation, origin.result_id).await?
+                    || delivery_decisions::merged_elsewhere_settled(db, request, origin.result_id)
+                        .await?)
             {
                 return Ok(Some(Completion::new("merged", json!({}))));
             }
+            let recovered = if command == "pull_request.merge" {
+                self.waiting_child_replay(db, operation, request, target.as_ref())
+                    .await?
+            } else {
+                None
+            };
+            let replay_id = request["external_merge_replay"]
+                .as_str()
+                .or(recovered.as_deref());
             if let Some(task) = admission {
                 if (task.project, task.task) != (origin.project_id, origin.task_id) {
                     return Ok(Some(stale_completion(command)));
@@ -601,7 +711,7 @@ impl DeliveryRuns<'_> {
                     {
                         revision.pull_request = Some(number);
                         revision.published_head = Some(head);
-                    } else if let Some(replay) = request["external_merge_replay"].as_str()
+                    } else if let Some(replay) = replay_id
                         && let Some(proof) =
                             task.external_revision(db, origin.result_id, None).await?
                         && proof.receipt.merge_operation_id.to_string() == replay
@@ -658,7 +768,7 @@ impl DeliveryRuns<'_> {
                     && request["delivery_admission_waited"] == true
                     && request["delivery_admission_started"].is_null();
             }
-            if let Some(operation) = request["external_merge_replay"].as_str() {
+            if let Some(operation) = replay_id {
                 if !self.results.lock_current(db, &origin).await? {
                     return Ok(Some(stale_completion(command)));
                 }
@@ -684,6 +794,11 @@ impl DeliveryRuns<'_> {
                                 (request["expected_head_sha"] == r.result_head
                                     && request["pull_request"].as_u64() == Some(r.pull_request))
                                 .then(|| Completion::new("merged", json!({})))
+                            } else if command == aq_playbook_host::RENUMBER_MIGRATIONS {
+                                // Migration preparation is a pre-merge operation.
+                                // Never rewrite a branch for an already landed result.
+                                (request["result_head"] == r.result_head)
+                                    .then(|| Completion::new("passed", json!({})))
                             } else {
                                 aq_delivery::external_merge::replay_completion(command, &r)
                             }
@@ -707,7 +822,15 @@ impl DeliveryRuns<'_> {
                 .as_str()
                 .or_else(|| request["expected_head_sha"].as_str());
             let merge = if command == "pull_request.merge" {
-                if let Some(number) = request["pull_request"].as_u64()
+                // Task 5b1f3e0e: a result whose completion Graph refused is
+                // held for its owner. No merge lands it on the target, however
+                // the run reached this step (a re-announcement after its
+                // facts moved, a replayed or recovered run).
+                if let Some(reason) =
+                    delivery_decisions::settlement_conflict(db, origin.result_id).await?
+                {
+                    MergeReadiness::Held(reason)
+                } else if let Some(number) = request["pull_request"].as_u64()
                     && aq_delivery::pull_request_interventions::enqueue_blocked(
                         db,
                         project,
@@ -731,9 +854,74 @@ impl DeliveryRuns<'_> {
                 return Ok(Some(receipt));
             }
             match merge {
-                MergeReadiness::Proceed => {}
+                MergeReadiness::Proceed => {
+                    // Task daa6cfd5: the hold this operation withdrew its
+                    // entry for has cleared, at the head it pins.
+                    requeue = request["queue_withdrawal"].is_object();
+                }
                 MergeReadiness::PendingEvidence => return Ok(None),
                 MergeReadiness::Held(reason) => {
+                    use aq_delivery::queue_withdrawals;
+                    // Task 5b1f3e0e: a hold that appears after this operation
+                    // enqueued the pull request must take it back out, or the
+                    // forge's merge queue lands the held result anyway. Until
+                    // the forge confirms, the merge stays pending.
+                    if reason != "supervisor_dequeued"
+                        && request["queue_enqueue"].is_object()
+                        && let Some(pr) = request["pull_request"].as_u64()
+                    {
+                        let (Some(target), Some(commands)) = (&target, &commands) else {
+                            return Ok(None);
+                        };
+                        if commands.withdraw_from_queue(target, pr).await.is_err() {
+                            return Ok(None);
+                        }
+                        // Task daa6cfd5: GitHub reports the withdrawal as a
+                        // manual removal. Record it for supervisors.
+                        let enqueue = &request["queue_enqueue"];
+                        queue_withdrawals::record(
+                            db,
+                            &queue_withdrawals::Withdrawal {
+                                operation,
+                                enqueued_at_ms: enqueue["enqueued_at_ms"].as_i64().unwrap_or(0),
+                                project,
+                                task: origin.task_id,
+                                attempt: origin.attempt_id,
+                                result: origin.result_id,
+                                task_version: origin.version,
+                                pull_request: pr,
+                                head: enqueue["head"]
+                                    .as_str()
+                                    .or(enqueue_head)
+                                    .unwrap_or("unknown"),
+                                reason,
+                                now_ms: now,
+                            },
+                        )
+                        .await?;
+                        if queue_withdrawals::transient(reason) {
+                            // The operation keeps its pinned head and waits
+                            // for the hold to clear. Its withdrawn entry no
+                            // longer counts as its own enqueue.
+                            sqlx::query(
+                                "UPDATE playbook_host_operations
+                                 SET request=(request - 'queue_enqueue')
+                                     || jsonb_build_object('queue_withdrawal',request->'queue_enqueue')
+                                 WHERE operation_id=$1 AND status='running'",
+                            )
+                            .bind(operation)
+                            .execute(&mut **db)
+                            .await?;
+                            return Ok(None);
+                        }
+                    } else if request["queue_withdrawal"].is_object() {
+                        if queue_withdrawals::transient(reason) {
+                            return Ok(None);
+                        }
+                        if reason != "supervisor_dequeued" {
+                            queue_withdrawals::escalate(db, operation, reason).await?;
+                        }
+                    }
                     delivery_decisions::record(
                         db,
                         &delivery_decisions::Decision {
@@ -791,6 +979,44 @@ impl DeliveryRuns<'_> {
             timing = request.clone();
             timing["queued_since_ms"] = marker["queued_since_ms"].clone();
             timing["queue_deadline_at_ms"] = marker["queue_deadline_at_ms"].clone();
+        }
+        if requeue {
+            // Task daa6cfd5: the merge gate's transient hold cleared. Queue
+            // events count from now, after the withdrawal, so the next look
+            // enqueues the same pinned head once, with a fresh queue wait.
+            let mut marker = json!({"queued_since_ms": now});
+            if let (Some(since), Some(deadline)) = (
+                request["queued_since_ms"].as_i64(),
+                request["queue_deadline_at_ms"].as_i64(),
+            ) {
+                marker["queue_deadline_at_ms"] =
+                    json!(now.saturating_add(deadline.saturating_sub(since)));
+            }
+            let mut tx = self.pool.begin().await?;
+            let moved = sqlx::query(
+                "UPDATE playbook_host_operations SET request=(request - 'queue_withdrawal') || $2
+                 WHERE operation_id=$1 AND status='running' AND request?'queue_withdrawal'",
+            )
+            .bind(operation)
+            .bind(&marker)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if moved == 0 {
+                return Ok(None);
+            }
+            aq_delivery::queue_withdrawals::re_enqueued(&mut tx, operation, now).await?;
+            tx.commit().await?;
+            if timing.is_null() {
+                timing = request.clone();
+            }
+            if let Some(fields) = timing.as_object_mut() {
+                fields.remove("queue_withdrawal");
+                fields.remove("queue_enqueue");
+            }
+            for (key, value) in marker.as_object().into_iter().flatten() {
+                timing[key] = value.clone();
+            }
         }
         if matches!(
             command,
@@ -855,6 +1081,40 @@ impl DeliveryRuns<'_> {
     }
 }
 
+/// The task whose agent started the playbook run `root` (`None` for an event
+/// or owner run).
+pub async fn started_by_task(
+    db: &mut PgConnection,
+    namespace: &Namespace,
+    root: &str,
+) -> Result<Option<Uuid>> {
+    if root.starts_with("event-") {
+        return Ok(None);
+    }
+    Ok(sqlx::query_scalar::<_, Option<Uuid>>(
+        "SELECT started_by_task FROM playbook_admissions
+         WHERE namespace_id=$1 AND generation=$2 AND receipt->>'run_id'=$3",
+    )
+    .bind(namespace.namespace_id)
+    .bind(namespace.generation)
+    .bind(root)
+    .fetch_optional(db)
+    .await?
+    .flatten())
+}
+
+/// The answer to a command that cannot start. Waiting for checks and closing
+/// have no refusal in any catalog: there is nothing to wait for or close.
+fn refusal(command: &str, reason: &str) -> HostResult {
+    match command {
+        "pull_request.await_checks" | "pull_request.close" => HostResult {
+            outcome: "closed".into(),
+            output: json!({}),
+        },
+        _ => delivery_decisions::refused(reason),
+    }
+}
+
 fn stale_completion(command: &str) -> Completion {
     match command {
         "pull_request.await_checks" => Completion::new("timeout", json!({})),
@@ -869,5 +1129,99 @@ fn delivery_error(error: aq_delivery::DeliveryError) -> Error {
     match error {
         aq_delivery::DeliveryError::InvalidInput(_) => Error::Invalid,
         _ => Error::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aq_playbook_host::{ASYNC_DELIVERY_COMMANDS, model::Registry};
+
+    /// An answer outside its command's contract becomes an unknown outcome,
+    /// and the run waits on it. Reads the refusal reasons out of the delivery
+    /// adapters' source, so a new one is checked without being listed here.
+    #[test]
+    fn every_delivery_refusal_is_in_every_vendored_catalog() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let catalogs: Vec<Registry> = std::fs::read_dir(format!("{root}/vendor"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                let name = path.file_name().unwrap().to_string_lossy();
+                name.starts_with("aq-host-catalog-") && path.is_dir()
+            })
+            .map(|path| std::fs::read(path.join("registry.json")).unwrap())
+            .map(|bytes| serde_json::from_slice(&bytes).unwrap())
+            .collect();
+        let fits = |command: &str, outcome: &str, output: &Value| {
+            let mut contracts = (catalogs.iter())
+                .filter_map(|catalog| catalog.commands.get(command))
+                .peekable();
+            assert!(contracts.peek().is_some(), "{command} is in no catalog");
+            contracts.all(|contract| {
+                (contract.outcomes.get(outcome)).is_some_and(|o| o.validate(output).is_ok())
+            })
+        };
+
+        for command in ASYNC_DELIVERY_COMMANDS {
+            let reason = match command {
+                "main.sync" => "unknown_project",
+                _ => "unknown_task",
+            };
+            let early = refusal(command, reason);
+            assert!(fits(command, &early.outcome, &early.output), "{command}");
+            let mut answers = vec![delivery::without_target(command)];
+            answers.extend(delivery::without_delivery(command));
+            if command != "main.sync" {
+                answers.push(delivery::Step::Done(stale_completion(command)));
+            }
+            for answer in answers {
+                if let delivery::Step::Done(c) = answer {
+                    assert!(fits(command, c.outcome, &c.output), "{command}: {c:?}");
+                }
+            }
+        }
+
+        let decisions = ["work.complete", "work.return"].as_slice();
+        let forge = [&ASYNC_DELIVERY_COMMANDS[..], &["pull_request.rerun_checks"]].concat();
+        let adapters = "aq-server/src/playbooks/host_adapters";
+        for (file, commands) in [
+            ("aq-playbook-domain/src/delivery_decisions.rs", decisions),
+            (&format!("{adapters}/delivery_decisions.rs"), decisions),
+            (&format!("{adapters}/routing.rs"), &["work.read"]),
+            (&format!("{adapters}/delivery_commands.rs"), &forge),
+            (&format!("{adapters}/delivery_repairs.rs"), &forge),
+            ("aq-playbook-domain/src/delivery_runs.rs", &forge),
+            ("aq-delivery/src/commands.rs", &forge),
+            ("aq-delivery/src/commands/host.rs", &forge),
+            ("aq-delivery/src/commands/renumber.rs", &forge),
+            ("aq-delivery/src/commands/requeue.rs", &forge),
+            ("aq-delivery/src/commands/run.rs", &forge),
+            ("aq-delivery/src/pull_request_interventions.rs", &forge),
+            ("aq-delivery/src/result_guard.rs", &forge),
+            ("aq-delivery/src/retained_publication.rs", &forge),
+        ] {
+            let source = std::fs::read_to_string(format!("{root}/crates/{file}")).unwrap();
+            let reasons: Vec<&str> = ["efused(", "Err("]
+                .iter()
+                .flat_map(|call| source.split(call).skip(1))
+                .filter_map(|rest| rest.trim_start().strip_prefix('"')?.split('"').next())
+                .filter(|r| r.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+                .collect();
+            assert!(
+                !reasons.is_empty(),
+                "{file} has no refusal: update this list"
+            );
+            for reason in reasons {
+                let output = &json!({"reason": reason, "reference": "t",
+                    "subject": {"id": "t", "revision": 1}});
+                let bare = &json!({"reason": reason});
+                assert!(
+                    (commands.iter())
+                        .any(|c| fits(c, "refused", bare) || fits(c, "refused", output)),
+                    "{file}: no catalog contract of {commands:?} allows {reason:?}"
+                );
+            }
+        }
     }
 }

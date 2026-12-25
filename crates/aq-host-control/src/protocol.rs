@@ -12,18 +12,21 @@ pub const DETAIL_MAX_BYTES: usize = 2048;
 pub enum Kind {
     Restart,
     Deploy,
+    WorkerUpdate,
 }
 impl Kind {
     pub fn as_str(self) -> &'static str {
         match self {
             Kind::Restart => "restart",
             Kind::Deploy => "deploy",
+            Kind::WorkerUpdate => "worker_update",
         }
     }
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "restart" => Some(Kind::Restart),
             "deploy" => Some(Kind::Deploy),
+            "worker_update" => Some(Kind::WorkerUpdate),
             _ => None,
         }
     }
@@ -41,6 +44,8 @@ pub enum ErrorCode {
     InProgress,
     /// The last operation was too recent.
     CoolingDown,
+    /// The operation failed the same way repeatedly; its fix task has not landed.
+    RepeatedFailure,
     /// The commit is not a full 40-digit hexadecimal object name.
     InvalidCommit,
     /// The commit is not an ancestor of `origin/main` (or is not known).
@@ -69,6 +74,7 @@ impl ErrorCode {
             Self::NotConfigured => "not_configured",
             Self::InProgress => "in_progress",
             Self::CoolingDown => "cooling_down",
+            Self::RepeatedFailure => "repeated_failure",
             Self::InvalidCommit => "invalid_commit",
             Self::NotOnMain => "not_on_main",
             Self::FetchFailed => "fetch_failed",
@@ -88,6 +94,7 @@ impl ErrorCode {
             NotConfigured,
             InProgress,
             CoolingDown,
+            RepeatedFailure,
             InvalidCommit,
             NotOnMain,
             FetchFailed,
@@ -107,7 +114,7 @@ impl ErrorCode {
         match self {
             Self::InvalidCommit => 400,
             Self::Disabled | Self::NotOnMain => 403,
-            Self::InProgress | Self::CoolingDown => 409,
+            Self::InProgress | Self::CoolingDown | Self::RepeatedFailure => 409,
             _ => 503,
         }
     }
@@ -153,6 +160,28 @@ pub struct Request {
     pub expires_at_ms: i64,
     /// Why, as the caller gave it; for the host's own log.
     pub reason: String,
+    /// Identifies exactly one receiver and its registered machine for worker updates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<WorkerTarget>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerTarget {
+    pub machine: String,
+    pub receiver_node_id: Uuid,
+}
+
+impl WorkerTarget {
+    pub fn valid(&self) -> bool {
+        !self.receiver_node_id.is_nil()
+            && (1..=63).contains(&self.machine.len())
+            && self.machine.as_bytes()[0].is_ascii_alphanumeric()
+            && self
+                .machine
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    }
 }
 
 /// The host's answer: `<spool>/receipts/<operation_id>.json`.
@@ -169,6 +198,10 @@ pub struct Receipt {
     /// The commit the server runs now, when the host knows it.
     pub commit: Option<String>,
     pub finished_at_ms: i64,
+    /// A failed step's supervisor rollout: the failing `prove_delivery` probe
+    /// and the redacted, bounded tail of the rollout log. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout: Option<crate::rollout::RolloutFailure>,
 }
 impl Receipt {
     pub fn new(request: &Request, outcome: Outcome, error: Option<ErrorCode>) -> Self {
@@ -180,6 +213,7 @@ impl Receipt {
             detail: String::new(),
             commit: None,
             finished_at_ms: 0,
+            rollout: None,
         }
     }
     /// A receipt a server may trust: right schema, a typed error exactly when
@@ -189,6 +223,49 @@ impl Receipt {
             && self.detail.len() <= DETAIL_MAX_BYTES
             && (self.outcome == Outcome::Succeeded) == self.error.is_none()
             && self.commit.as_deref().is_none_or(valid_commit)
+            && self
+                .rollout
+                .as_ref()
+                .is_none_or(|r| self.outcome != Outcome::Succeeded && r.well_formed())
+    }
+}
+
+pub const PROGRESS_SCHEMA: &str = "aq-host-progress-1";
+/// The most phases a progress file lists; a deploy that rolls back has six.
+pub const PROGRESS_MAX_PHASES: usize = 16;
+
+/// A step of the host's sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    Build,
+    Migrate,
+    Activate,
+    Restart,
+    Health,
+    Rollback,
+}
+
+/// A phase and when the host started it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mark {
+    pub phase: Phase,
+    pub at_ms: i64,
+}
+
+/// The phases the host has started, oldest first:
+/// `<spool>/progress/<operation_id>.json`, rewritten as each one starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Progress {
+    pub schema: String,
+    pub operation_id: Uuid,
+    pub phases: Vec<Mark>,
+}
+impl Progress {
+    pub fn well_formed(&self) -> bool {
+        self.schema == PROGRESS_SCHEMA && self.phases.len() <= PROGRESS_MAX_PHASES
     }
 }
 
@@ -271,6 +348,7 @@ mod tests {
             requested_at_ms: 1,
             expires_at_ms: 2,
             reason: "r".into(),
+            worker: None,
         };
         let ok = Receipt::new(&request, Outcome::Succeeded, None);
         assert!(ok.well_formed());

@@ -2,7 +2,9 @@
 //! that carries it (spec 0013 §4.2). Everything here is the server's own
 //! copy; nothing is read back from the agent's directory except its outcome.
 use crate::{Config, Error, Result, SourceRecord};
-use aq_internal_work::{Affected, AgentWork, AnswerShape, Purpose, Request};
+use aq_internal_work::{
+    Affected, AgentWork, AnswerShape, NO_DEADLINE_MS, NO_OUTPUT_LIMIT, Purpose, Request, limit_or,
+};
 use aq_playbooks_compiler::{docs, draft};
 use aq_playbooks_model::{Artifact, Registry};
 use serde_json::{Value, json};
@@ -13,7 +15,7 @@ pub const INSTRUCTIONS: &str = "\
 You turn a document its owner wrote in plain language into a playbook that does what the document says.
 
 Your workspace holds everything you need:
-- source.md is the owner's document. It is the only statement of what the playbook must do.
+- source.md is the owner's document; required/ holds the owner's mandatory tests.
 - GUIDE.md says how to work, step by step. Read it first and follow it exactly.
 - LANGUAGE.md describes every part of a draft; CATALOG.md describes every command and event you may use.
 - record.json, catalog.json and facts.json are the host's; never change them.
@@ -79,11 +81,11 @@ pub(crate) fn record_for_compiler(
     }
 }
 
-/// The catalog a source is authored against, whole: catalog 2.10.0 for the
-/// built-in `delivery` source (spec 0016 §6), the pinned catalog 2.2.0 for
-/// every other. With spec 0017, 2.5.0 for the routing source and for a
-/// delivery record that asks the environment commands (keeping the 2.9.0
-/// `work.read` and 2.10.0's `branch.renumber_migrations`).
+/// The catalog a source is authored against, whole: catalog 2.14.0 for the
+/// built-in `delivery` (spec 0016 §6) and `checks` sources, the pinned
+/// catalog 2.2.0 for every other. With spec 0017, 2.5.0 for the routing source
+/// and for a delivery record that asks the environment commands (keeping
+/// 2.14.0's delivery contracts).
 /// With the feature `research_loops`, catalog 2.11.0 for a source that names
 /// any of its research commands or events ([`research_source`]).
 pub fn pinned_catalog(record: &SourceRecord) -> Result<Registry> {
@@ -106,8 +108,8 @@ fn legacy_pinned_catalog(record: &SourceRecord) -> Result<Registry> {
     if record.id == crate::builtin::ROUTING {
         return catalog_2_5();
     }
-    if record.id == crate::builtin::DELIVERY {
-        return catalog_2_10();
+    if record.id == crate::builtin::DELIVERY || record.id == crate::builtin::CHECKS {
+        return catalog_2_14();
     }
     let _ = record;
     Ok(docs::catalog_registry())
@@ -116,6 +118,17 @@ fn legacy_pinned_catalog(record: &SourceRecord) -> Result<Registry> {
 pub fn catalog_2_3() -> Result<Registry> {
     serde_json::from_str(docs::CATALOG_2_3_REGISTRY)
         .map_err(|_| Error::Invalid("catalog 2.3.0 does not parse".into()))
+}
+
+/// What a Host10 namespace's routing source is authored on: 2.3.0 with the
+/// `work.route` its host runs ([`aq_playbook_host::qualified_route`]).
+pub fn host10_routing_catalog() -> Result<Registry> {
+    let mut registry = catalog_2_3()?;
+    let route = aq_playbook_host::qualified_route::contract();
+    (registry.commands).insert(route.name.clone(), route.clone());
+    #[cfg(feature = "scoped_playbooks")]
+    let registry = aq_playbook_host::project_facts::extend(registry);
+    Ok(registry)
 }
 
 /// Catalog 2.9.0: 2.3.0 with the `work.read` whose facts add the task's
@@ -131,21 +144,19 @@ pub fn catalog_2_9() -> Result<Registry> {
         .map_err(|_| Error::Invalid("catalog 2.9.0 does not parse".into()))
 }
 
-/// Catalog 2.10.0: 2.9.0 with `branch.renumber_migrations` (task e8fd200b),
-/// which renumbers a result's migrations after main's newest on the forge
-/// instead of returning the task.
-pub const CATALOG_2_10_REGISTRY: &str =
-    include_str!("../../../vendor/aq-host-catalog-2.10.0/registry.json");
-const CATALOG_2_10_NOTES: &str = include_str!("../../../vendor/aq-host-catalog-2.10.0/notes.json");
+/// Catalog 2.14.0, the delivery and `checks` sources' (agent-run checks):
+/// 2.9.0 with `branch.renumber_migrations`, the milestone fact, the facts a
+/// delivery playbook needs to tell a blocked result with new input from one
+/// without, the return reason `new_input` and holds under any reason code
+/// (2.13.0), and `pull_request.rerun_checks` and the `work.read` whose facts add
+/// `check_runs` and `checks_log`.
+pub const CATALOG_2_14_REGISTRY: &str =
+    include_str!("../../../vendor/aq-host-catalog-2.14.0/registry.json");
+const CATALOG_2_14_NOTES: &str = include_str!("../../../vendor/aq-host-catalog-2.14.0/notes.json");
 
-pub fn catalog_2_10() -> Result<Registry> {
-    let mut value: serde_json::Value = serde_json::from_str(CATALOG_2_10_REGISTRY)
-        .map_err(|_| Error::Invalid("catalog 2.10.0 does not parse".into()))?;
-    value["commands"]["work.read"]["version"] = serde_json::json!("2.12.0");
-    value["commands"]["work.read"]["outcomes"]["observed"]["properties"]["facts"]["properties"]["milestone_handin_complete"] =
-        serde_json::json!({"type":"boolean"});
-    serde_json::from_value(value)
-        .map_err(|_| Error::Invalid("milestone delivery fact schema".into()))
+pub fn catalog_2_14() -> Result<Registry> {
+    serde_json::from_str(CATALOG_2_14_REGISTRY)
+        .map_err(|_| Error::Invalid("catalog 2.14.0 does not parse".into()))
 }
 
 /// The catalog a registration names its commands and events in, and its
@@ -221,21 +232,30 @@ fn environment_delivery(record: &SourceRecord) -> bool {
 }
 
 /// The delivery source's catalog 2.5.0: the environment commands and events
-/// added, every 2.3.0 contract it uses unchanged, the 2.9.0 `work.read`
-/// (the 2.5.0 one adds the routing facts of spec 0017 §5.4) and 2.10.0's
-/// `branch.renumber_migrations`.
+/// added, every 2.3.0 contract it uses unchanged and 2.13.0's delivery
+/// contracts (the 2.5.0 `work.read` adds the routing facts of spec 0017 §5.4).
 #[cfg(feature = "project_environments")]
 pub fn catalog_2_5_delivery() -> Result<Registry> {
     let mut catalog = catalog_2_5()?;
-    let mut v2_10 = catalog_2_10()?;
-    for name in ["work.read", "branch.renumber_migrations"] {
-        let contract = v2_10.commands.remove(name);
+    let mut v2_14 = catalog_2_14()?;
+    for name in DELIVERY_2_14 {
+        let contract = v2_14.commands.remove(name);
         catalog
             .commands
             .extend(contract.map(|c| (name.to_owned(), c)));
     }
     Ok(catalog)
 }
+
+/// The contracts catalogs 2.13.0 and 2.14.0 add to or change for delivery.
+#[cfg(feature = "project_environments")]
+const DELIVERY_2_14: [&str; 5] = [
+    "work.read",
+    "work.return",
+    "work.hold",
+    "branch.renumber_migrations",
+    "pull_request.rerun_checks",
+];
 
 /// `CATALOG.md` of the catalog the workspace actually uses.
 fn catalog_notes(record: &SourceRecord, _catalog: &Registry) -> Result<String> {
@@ -245,19 +265,18 @@ fn catalog_notes(record: &SourceRecord, _catalog: &Registry) -> Result<String> {
     }
     #[cfg(feature = "project_environments")]
     if environment_delivery(record) {
-        // 2.5.0's notes, with 2.10.0's on the 2.9.0 work.read and on
-        // branch.renumber_migrations.
+        // 2.5.0's notes, with 2.14.0's on the delivery contracts.
         let parse = |text: &str| serde_json::from_str::<Value>(text).map_err(|_| Error::Corrupt);
         let mut notes = parse(CATALOG_2_5_NOTES)?;
-        let mut v2_10 = parse(CATALOG_2_10_NOTES)?;
-        for name in ["work.read", "branch.renumber_migrations"] {
-            notes["commands"][name] = v2_10["commands"][name].take();
+        let mut v2_14 = parse(CATALOG_2_14_NOTES)?;
+        for name in DELIVERY_2_14 {
+            notes["commands"][name] = v2_14["commands"][name].take();
         }
         let mut text = render_notes(record, _catalog, &notes.to_string())?;
         text.push_str(include_str!("delivery_review_contract.md"));
         return Ok(text);
     }
-    // A Host10 routing namespace authors on catalog 2.3.0 (below), whose
+    // A Host10 routing namespace has its own catalog (below), whose
     // work.route has no environment for 2.5.0's notes to describe.
     #[cfg(feature = "project_environments")]
     if record.id == crate::builtin::ROUTING
@@ -269,20 +288,25 @@ fn catalog_notes(record: &SourceRecord, _catalog: &Registry) -> Result<String> {
         return render_notes(record, _catalog, CATALOG_2_5_NOTES);
     }
     if record.id == crate::builtin::DELIVERY {
-        let mut text = render_notes(record, _catalog, CATALOG_2_10_NOTES)?;
+        let mut text = render_notes(record, _catalog, CATALOG_2_14_NOTES)?;
         text.push_str(include_str!("delivery_review_contract.md"));
         return Ok(text);
     }
-    // Routing on a Host10 server: catalog 2.3.0.
+    if record.id == crate::builtin::CHECKS {
+        return render_notes(record, _catalog, CATALOG_2_14_NOTES);
+    }
+    // Routing on a Host10 server: `host10_routing_catalog`.
     if _catalog
         .commands
         .get("work.read")
         .is_some_and(|c| c.version == "2.3.0")
     {
-        #[cfg(feature = "scoped_playbooks")]
-        return render_notes(record, _catalog, docs::CATALOG_2_3_NOTES);
-        #[cfg(not(feature = "scoped_playbooks"))]
-        return docs::catalog_2_3(&record.commands, &record.events).map_err(Error::Invalid);
+        let mut notes: Value =
+            serde_json::from_str(docs::CATALOG_2_3_NOTES).map_err(|_| Error::Corrupt)?;
+        notes["commands"]["work.route"]["input"]["balancing"] = json!(
+            "What an agent must have to take the task, and how those that may are scored; leave out any field the document does not decide, and the installation's Settings apply. `qualification` is `{risk, locality, capabilities}`, all three together: the assessed `risk`; `locality`, `prefer_local` or `local_only` for local inference, else `balanced`; and `capabilities`, the tools the task requires, at most 12 distinct names of lowercase letters, digits and `_` starting with a letter. Only a model approved for that risk and every capability may take the task. `required_harnesses` and `required_providers` are strict limits, unlike `harnesses`, `providers` and `prefer`. `availability_weight`, `usage_weight`, `hard_ceiling_percent` and `stale_after_ms` replace the scoring Settings."
+        );
+        return render_notes(record, _catalog, &notes.to_string());
     }
     #[cfg(feature = "scoped_playbooks")]
     {
@@ -316,8 +340,22 @@ fn render_notes(record: &SourceRecord, catalog: &Registry, notes: &str) -> Resul
             let observed = &mut text["commands"]["work.read"]["outcomes"]["observed"];
             let prior = observed.as_str().ok_or(Error::Corrupt)?;
             *observed = json!(format!(
-                "{prior} `project_facts` reports the task's project ID, repository, `renumber_migrations` and `required_checks`. The check list is absent when unconfigured or outside the host limits. An empty list explicitly requires no checks. A configured list has up to 64 names of at most 256 bytes each."
+                "{prior} `project_facts` reports the task's project ID, repository, `renumber_migrations`, `required_checks`, and the limits `max_returns` (times delivery may send a result back to its task) and `max_check_runs` (check runs a task may start); a limit of 0 is no limit. `longest_check_wait_ms` is the Setting that bounds every check wait, in the range of `deadline_ms` of `pull_request.await_checks`: the host ends that wait at this limit whatever longer `deadline_ms` it is given. The check list is absent when unconfigured or outside the host limits. An empty list explicitly requires no checks. A configured list has up to 64 names of at most 256 bytes each."
             ));
+        }
+        if let Some(prepare) = text["commands"].get_mut("branch.renumber_migrations") {
+            prepare["purpose"] = json!(
+                "Prepare the task branch's versions against the latest default branch. Completion arrives on `aq.delivery.completed`."
+            );
+            prepare["notes"] = json!([
+                "Use `project_facts.renumber_migrations` to choose projects. When enabled, run before checking the PR and again on a merge conflict.",
+                "The host merges the default branch and runs its trusted `.aq/prepare-versions.py` or the migration tools `scripts/renumber-migrations.py` and `scripts/migration_catalog.py`.",
+                "After `published`, rerun required checks and merge using the original result's `head` as `expected_head_sha`. The host tracks the updated head. This uses no task returns."
+            ]);
+            prepare["outcomes"]["passed"] = json!("The versions are current. Nothing was pushed.");
+            prepare["outcomes"]["published"] = json!(
+                "Versions were updated and validated. The forge branch now points at the new `head`. Recheck before merging."
+            );
         }
         text.to_string()
     };
@@ -452,8 +490,9 @@ pub fn request(record: &SourceRecord, files: BTreeMap<String, String>, config: &
             id: record.id.clone(),
             project_id: None,
         },
-        deadline_ms: config.deadline_ms,
-        max_output_bytes: config.outcome_bytes,
+        // 0 in `global.authoring_limits` is no limit.
+        deadline_ms: limit_or(config.deadline_ms, NO_DEADLINE_MS),
+        max_output_bytes: limit_or(config.outcome_bytes, NO_OUTPUT_LIMIT),
         escalate: true,
         profile_override: None,
         agent: Some(AgentWork {
@@ -594,6 +633,20 @@ mod tests {
         assert_eq!(request.affected.id, "notify-when-ready");
         assert_eq!(request.agent.unwrap().max_turns, 200);
         assert_eq!(Config::default().validate(), Ok(()));
+        // Limits switched off in Settings are still a request internal work
+        // accepts, with no deadline, turn limit or outcome size.
+        let unlimited = Config {
+            deadline_ms: 0,
+            max_turns: 0,
+            outcome_bytes: 0,
+            ..Config::default()
+        };
+        assert_eq!(unlimited.validate(), Ok(()));
+        let request = super::request(&notify(), files(None), &unlimited);
+        request.validate().unwrap();
+        assert_eq!(request.deadline_ms, NO_DEADLINE_MS);
+        assert_eq!(request.max_output_bytes, NO_OUTPUT_LIMIT);
+        assert_eq!(request.agent.unwrap().max_turns, 0);
     }
 }
 

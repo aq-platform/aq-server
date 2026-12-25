@@ -14,6 +14,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 mod held_slot;
+mod worker_checks;
 
 #[tokio::test]
 async fn owner_can_manage_machine_and_node_names_limits_and_removal() {
@@ -751,6 +752,7 @@ async fn supervisor_profile_tracks_active_level(
         .as_str()
         .unwrap();
     assert_ne!(conversation, global);
+    crate::common::supervisor::seed_control_history(pool, f.actor).await;
     global_supervisor_accepts_supported_reasoning(admin, global).await;
     let uri = format!("/api/supervisors/{conversation}/control");
     let control = json!({"operation_id":Uuid::new_v4(),"expected_revision":0,"enabled":true,"intelligence_profile":{"profile_id":"manual-model","candidate_id":"openai:gpt-test:high"}});
@@ -1909,10 +1911,6 @@ async fn remote_worker_checks_are_scoped_idempotent_and_return_results() {
             StatusCode::NOT_FOUND
         );
         assert_eq!(hosted(kind, receipt.clone()).await, empty);
-        assert_eq!(
-            hosted("receipt_recovery_v1,receipt_recovery_cached_v1", receipt).await,
-            empty
-        );
         assert_eq!(
             hosted(kind, json!({"operation_id":id,"report":{"ok":true}}))
                 .await

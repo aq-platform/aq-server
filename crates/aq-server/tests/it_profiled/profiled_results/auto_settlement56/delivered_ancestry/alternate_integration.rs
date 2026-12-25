@@ -166,7 +166,7 @@ impl Case {
         .await
         .unwrap();
         let id = publication::identity(
-            &pool,
+            &mut pool.acquire().await.unwrap(),
             source.project_id,
             report,
             &revision,
@@ -257,7 +257,7 @@ impl Case {
         c
     }
 
-    /// Serve `retained head..MAIN` as `later`'s history.
+    /// Serve `retained head..current main` as `later`'s history.
     fn later(&self, later: Later) {
         let main = &self.mains[match later {
             Later::Intact => "intact",
@@ -267,12 +267,13 @@ impl Case {
         let bytes = self
             .repo
             .git(&["diff", "--binary", "--full-index", &self.original, main]);
-        self.held
-            .git
-            .patches
-            .lock()
-            .unwrap()
-            .insert((self.id.head.clone(), MAIN.into()), bytes);
+        self.held.git.patches.lock().unwrap().insert(
+            (
+                self.id.head.clone(),
+                self.forge.lock().unwrap().main.clone(),
+            ),
+            bytes,
+        );
     }
 
     fn path(&self) -> String {
@@ -382,13 +383,14 @@ impl Case {
     }
 }
 
-#[cfg(feature = "supervisor_full_access")]
+#[path = "alternate_integration/workspace_target.rs"]
+mod workspace_target;
+
 #[test]
 fn supervisor_reviews_the_alternate_integration_and_restores_worker_admission() {
     common::on_large_stack(supervisor_recovery);
 }
 
-#[cfg(feature = "supervisor_full_access")]
 async fn supervisor_recovery() {
     use super::followthrough::{
         fill_admission_capacity, ledger, setup_supervisor_worker, start_new_offer, sweep,

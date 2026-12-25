@@ -3,9 +3,13 @@ use super::*;
 
 pub(super) const COMMANDS: &[CommandSpec] = &[
     agent(mutation("result.present", op::TASK_READ, TargetRule::AttemptTask,
-        "Hand in an executive headline, summary, HTTPS demo URL and requirement-labelled PNG/MP4 files for this attempt"),
+        "Hand in a result presentation or structured dependency findings for this attempt"),
         Route::post("/v1/agent/results/present", Body::Versioned,
-        Params::Inline(r#"{"type":"object","additionalProperties":false,"required":["headline","summary"],"properties":{"attempt_id":{"type":"string","format":"uuid"},"headline":{"type":"string"},"summary":{"type":"string"},"demo_url":{"type":["string","null"]},"files":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["requirement_id","filename","data_base64"],"properties":{"requirement_id":{"type":"string"},"filename":{"type":"string"},"data_base64":{"type":"string"}}}}}}"#))),
+        Params::Inline(r#"{"type":"object","additionalProperties":false,"required":["headline","summary"],"properties":{"attempt_id":{"type":"string","format":"uuid"},"headline":{"type":"string"},"summary":{"type":"string"},"demo_url":{"type":["string","null"]},"files":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["requirement_id","filename","data_base64"],"properties":{"requirement_id":{"type":"string"},"filename":{"type":"string"},"data_base64":{"type":"string"}}}},"dependency_findings":{"type":"array","items":{"$ref":"protocol/agent-results/v1/dependency-finding.schema.json"}}}}"#))),
+    agent(mutation("task.dependency.report", op::TASK_READ, TargetRule::AttemptTask,
+        "Report what your task consumes from a blocker or a way to start from main"),
+        Route::post("/v1/agent/tasks/dependencies/report", Body::Versioned,
+        Params::Inline(r#"{"type":"object","additionalProperties":false,"required":["findings"],"properties":{"findings":{"type":"array","minItems":1,"items":{"$ref":"protocol/agent-results/v1/dependency-finding.schema.json"}}}}"#))),
     owner_write(
         "result.integration.check",
         "result.integration.check",
@@ -29,7 +33,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "result.delivery.merged",
         "result.delivery.merged",
-        "Record a Git-granted retained result's external merge into the protected base. AQ verifies the task branch's merge or a named pull request from another branch that carried the exact retained commit into synced main. The delivery playbook can replay the recorded merge.",
+        "Record a Git-granted retained result's external merge into the protected base. AQ verifies the task branch's merge or a named pull request from another branch that carried the exact retained commit into synced main. Replay this command to settle a policy-held workspace result through Home target acceptance after passing CI.",
         post_route(
             "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/merged",
             &[],
@@ -80,7 +84,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "result.delivery.independent.show",
         op::RESULT_READ,
         TargetRule::Own,
-        "Read what an independent delivery decision must name for a stopped attempt that still holds its task (exact attempt and generation, current task version, latest synced main, pinned criteria, whether its effects are reconciled), or the recorded decision and its native settlement",
+        "Read what an independent delivery decision must name for a stopped attempt that still holds its task (exact attempt and generation, current task version, latest synced main, pinned criteria, no_change evidence for a complete unchanged workspace, whether its effects are reconciled; when the task's content changed since the attempt was pinned, acceptance_basis re-pins it at the current task version with its current criteria), or the recorded decision and its native settlement",
     )
     .with_owner(Some(Route::get(
         "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/independent",
@@ -89,11 +93,11 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "result.delivery.independent.accept",
         "result.delivery.independent.accept",
-        "Decide that independently delivered work on the latest synced protected main fulfills the task a stopped attempt still holds, whatever that attempt's outcome: AQ checks the claim and generation, gates, ancestry and survival of the delivered change, reconciles the attempt's effects, then records the attempt's disposition with the task's guarded Graph completion; the original report and source are kept and no replacement starts",
+        "Accept a successful unchanged workspace result with no_change=true and delivered_base=delivered_head=published_head, or decide that independently delivered work on the latest synced protected main fulfills the task a stopped attempt still holds, whatever that attempt's outcome: AQ checks the claim and generation, gates, ancestry and survival of the delivered change, reconciles the attempt's effects, then records the attempt's disposition with the task's guarded Graph completion; the original report and source are kept and no replacement starts",
         post_route(
             "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/independent",
             &[],
-            r#"{"type":"object","additionalProperties":false,"required":["project_id","report_id","revision","repository_id","operation_id","attempt_id","assignment_generation","task_version","published_head","delivered_base","delivered_head","commands","acceptance","reason"],"properties":{"project_id":{"type":"string","format":"uuid"},"report_id":{"type":"string","format":"uuid"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"},"repository_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this decision; repeat the same request to replay it"},"attempt_id":{"type":"string","format":"uuid","description":"The stopped attempt that holds the task"},"assignment_generation":{"type":"integer","minimum":1,"description":"The attempt's assignment generation, as result.delivery.independent.show and attempt.show read it"},"task_version":{"type":"integer","minimum":1,"description":"The current task version the acceptance was judged at"},"published_head":{"type":"string","pattern":"^[0-9a-f]{40}$","description":"The latest synced protected main commit"},"delivered_base":{"type":"string","pattern":"^[0-9a-f]{40}$","description":"The commit the delivered change applies to, a strict ancestor of delivered_head"},"delivered_head":{"type":"string","pattern":"^[0-9a-f]{40}$","description":"The commit that carries the delivered change, in published_head's history"},"commands":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["command","exit_code"],"properties":{"command":{"type":"string","minLength":1,"maxLength":2048},"exit_code":{"type":"integer","const":0}}},"description":"CI commands run on exactly published_head"},"acceptance":{"type":"object","minProperties":1,"maxProperties":32,"additionalProperties":{"type":"string","minLength":1,"maxLength":2048},"description":"Evidence keyed by each pinned acceptance criterion ID"},"reason":{"type":"string","minLength":1,"maxLength":2048,"description":"Why the delivered work fulfills the task, recorded with your identity"}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","report_id","revision","repository_id","operation_id","attempt_id","assignment_generation","task_version","published_head","delivered_base","delivered_head","commands","acceptance","reason"],"properties":{"project_id":{"type":"string","format":"uuid"},"report_id":{"type":"string","format":"uuid"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"},"repository_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this decision; repeat the same request to replay it"},"attempt_id":{"type":"string","format":"uuid","description":"The stopped attempt that holds the task"},"assignment_generation":{"type":"integer","minimum":1,"description":"The attempt's assignment generation, as result.delivery.independent.show and attempt.show read it"},"task_version":{"type":"integer","minimum":1,"description":"The current task version the acceptance was judged at"},"published_head":{"type":"string","pattern":"^[0-9a-f]{40}$","description":"The latest synced protected main commit"},"no_change":{"type":"boolean","description":"Accept the successful no-change workspace result reported by independent.show; delivered_base and delivered_head must both equal published_head"},"delivered_base":{"type":"string","pattern":"^[0-9a-f]{40}$","description":"The change base, a strict ancestor of delivered_head, or published_head when no_change is true"},"delivered_head":{"type":"string","pattern":"^[0-9a-f]{40}$","description":"The commit that carries the delivered change, in published_head's history, or published_head when no_change is true"},"commands":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["command","exit_code"],"properties":{"command":{"type":"string","minLength":1,"maxLength":2048},"exit_code":{"type":"integer","const":0}}},"description":"CI commands run on exactly published_head"},"acceptance":{"type":"object","minProperties":1,"maxProperties":32,"additionalProperties":{"type":"string","minLength":1,"maxLength":2048},"description":"Evidence keyed by each pinned acceptance criterion ID"},"reviewed_paths":{"type":"object","maxProperties":32,"additionalProperties":{"type":"string","minLength":1,"maxLength":2048},"description":"Evidence that later text edits preserve the criteria, keyed by each exact overlapping path reported by this command"},"reason":{"type":"string","minLength":1,"maxLength":2048,"description":"Why the delivered work fulfills the task, recorded with your identity"},"repin_reason":{"type":"string","minLength":1,"maxLength":2048,"description":"Required exactly when result.delivery.independent.show reports acceptance_basis (the task's content changed since the attempt was pinned): why the delivered work fulfills the task's current criteria, recorded with the re-pin at the current task version"}}}"#,
         ),
     ),
     read(
@@ -122,6 +126,26 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "Queue first publication of an exact retained result or authorize one more push under its recorded lease and lift its publication hold; never forces",
         post_route(
             "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication/redispatch",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","report_id","revision","repository_id","operation_id"],"properties":{"project_id":{"type":"string","format":"uuid"},"report_id":{"type":"string","format":"uuid"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"},"repository_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"}}}"#,
+        ),
+    ),
+    owner_write(
+        "result.publication.re_lease",
+        "result.publication.re_lease",
+        "Owner, global supervisor or project supervisor: for an exact retained result held on publish_conflict, read the forge task branch head, verify in central aq-git that the retained head descends from it, record that head as the new lease and publish the exact commit as a fast-forward of it; refuses with a typed reason naming both commits otherwise; never forces",
+        post_route(
+            "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication/re-lease",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","report_id","revision","repository_id","operation_id"],"properties":{"project_id":{"type":"string","format":"uuid"},"report_id":{"type":"string","format":"uuid"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"},"repository_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"}}}"#,
+        ),
+    ),
+    owner_write(
+        "result.pull_request.open",
+        "result.pull_request.open",
+        "Owner, global supervisor or project supervisor: open a fresh PR for an exact published retained result whose recorded PR finished at another head; scoped to the named project, clears only pull_request_closed",
+        post_route(
+            "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication/open-pull-request",
             &[],
             r#"{"type":"object","additionalProperties":false,"required":["project_id","report_id","revision","repository_id","operation_id"],"properties":{"project_id":{"type":"string","format":"uuid"},"report_id":{"type":"string","format":"uuid"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"},"repository_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"}}}"#,
         ),

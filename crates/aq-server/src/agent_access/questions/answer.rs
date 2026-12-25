@@ -66,13 +66,26 @@ fn escalation_resolved(row: &PgRow, revision: u64) -> Option<aq_notifications::p
         .find(|option| option.option_id == recommended)?
         .label
         .clone();
+    let question: String = row.get("question");
+    // Scoped asks store the owner-facing text with the canonical scope. Recover
+    // the validated question text so a full-length ask can close its episode.
+    let scoped_question = options.iter().find_map(|option| {
+        let scope = option.workspace_approval.as_ref()?;
+        let detail = crate::owner_gates::approval_text(&option.option_id, scope).ok()?;
+        let decision = question.strip_suffix(detail.as_str())?.strip_suffix(' ')?;
+        Some((decision.to_owned(), detail))
+    });
+    let (decision, detail) = match scoped_question {
+        Some((decision, detail)) => (decision, Some(detail)),
+        None => (question, None),
+    };
     let request = OwnerEscalation {
         project_id: row.get("project_id"),
         task_id: row.get("task_id"),
         task_title: None,
         decision_id: row.get("decision_id"),
         revision,
-        decision: row.get("question"),
+        decision,
         choices: options.into_iter().map(|option| option.label).collect(),
         recommended_choice,
         rationale: row
@@ -86,7 +99,7 @@ fn escalation_resolved(row: &PgRow, revision: u64) -> Option<aq_notifications::p
         project_name: "",
         link: "",
     };
-    request.event(&context).ok()
+    request.event_with_detail(&context, detail.as_deref()).ok()
 }
 
 /// [`answer`] inside the caller's transaction, so another receipt can commit
@@ -228,6 +241,10 @@ async fn record_with_delivery(
     };
     if row.get::<String, _>("state") == "answered" {
         return answer.replay(&row).map(|receipt| (receipt, None));
+    }
+    if row.get::<String, _>("state") != "pending" {
+        // Closed with its task (hold_ends): there is nothing left to answer.
+        return Err(QuestionError("stale_revision"));
     }
     let revision = answer.current_revision(&row)?;
     require_owner(tx, owner).await?;
@@ -384,11 +401,12 @@ impl Answer<'_> {
         );
         let operation = Uuid::new_v5(&decision_id, b"aq.supervisor-question-answer");
         let scope = (asker == "project_supervisor").then_some(project);
-        let message = crate::agent_access::supervisor_conversation::system_message_with_operation(
-            tx, scope, &body, at, operation,
-        )
-        .await
-        .map_err(|_| QuestionError("internal"))?;
+        let message =
+            crate::agent_access::supervisor_conversation::supervisor_answer_with_operation(
+                tx, scope, &body, at, operation,
+            )
+            .await
+            .map_err(|_| QuestionError("internal"))?;
         Ok(json!({"kind":"supervisor_inbox","message_id":message}))
     }
     async fn write(
@@ -442,6 +460,15 @@ fn receipt(row: &sqlx::postgres::PgRow) -> Value {
     });
     if let Some(selected) = row.get::<Option<String>, _>("selected_option_id") {
         receipt["selected_option_id"] = json!(selected);
+        if asked_by(row).is_some()
+            && let Some(scope) = shape(row)
+                .options
+                .as_deref()
+                .and_then(|options| options.iter().find(|o| o.option_id == selected))
+                .and_then(|o| o.workspace_approval.as_ref())
+        {
+            receipt["workspace_approval"] = json!(scope);
+        }
     }
     receipt
 }

@@ -15,7 +15,15 @@ fn catalog_defaults_and_scope_access() {
         json!(false),
         json!(3),
         json!(3),
+        json!(3),
+        json!(5),
+        json!([]),
+        json!([]),
+        json!(600),
+        json!(32),
+        json!(4096),
     ];
+    assert_eq!(PATTERNS.len(), defaults.len());
     for (pattern, default) in PATTERNS.iter().zip(defaults) {
         assert_eq!(default_value(pattern), default);
         let key = pattern.base(pattern.project_scoped().then_some(project));
@@ -44,7 +52,7 @@ fn required_checks_states_and_validation() {
     let pattern = &PATTERNS[4];
     let states = [Value::Null, json!([]), json!(["check", "deployment"])];
     for state in &states {
-        assert!(validate_value(pattern, state));
+        assert!(validate_value(pattern, state, (0, 0)));
         assert_eq!(
             serde_json::from_str::<Value>(&state.to_string()).unwrap(),
             *state
@@ -53,13 +61,83 @@ fn required_checks_states_and_validation() {
     assert_ne!(states[0], states[1]);
     assert_ne!(states[1], states[2]);
     for bad in [json!(false), json!([1]), json!([""]), json!({})] {
-        assert!(!validate_value(pattern, &bad));
+        assert!(!validate_value(pattern, &bad, (0, 0)));
     }
     for bad in [json!(-1), json!(1.5), json!("3"), Value::Null] {
-        assert!(!validate_value(&PATTERNS[6], &bad));
+        assert!(!validate_value(&PATTERNS[6], &bad, (0, 0)));
     }
-    assert!(validate_value(&PATTERNS[6], &json!(0)));
-    assert!(!validate_value(&PATTERNS[5], &json!("false")));
+    assert!(validate_value(&PATTERNS[6], &json!(0), (0, 0)));
+    for limit in &PATTERNS[8..10] {
+        assert!(limit.key.ends_with("max_returns") || limit.key.ends_with("max_check_runs"));
+        for good in [json!(0), json!(1), json!(7)] {
+            assert!(validate_value(limit, &good, (0, 0)), "{}", limit.key);
+        }
+        for bad in [json!(-1), json!(1.5), json!("3"), Value::Null] {
+            assert!(!validate_value(limit, &bad, (0, 0)), "{}", limit.key);
+        }
+    }
+    assert!(!validate_value(&PATTERNS[5], &json!("false"), (0, 0)));
+}
+
+#[test]
+fn sandbox_check_and_node_check_are_command_lists_held_to_the_two_settings() {
+    // Two Settings: what agents run before handing back, and what gates a node.
+    assert_eq!(PATTERNS[10].key, "project.<id>.sandbox_check");
+    assert_eq!(PATTERNS[11].key, "project.<id>.node_check");
+    for pattern in &PATTERNS[10..12] {
+        assert_eq!(default_value(pattern), json!([]));
+        bounded_command_list(pattern);
+    }
+    // The time a node gives the node check is a Setting; 0 switches it off.
+    let limit = &PATTERNS[12];
+    assert_eq!(limit.key, "project.<id>.node_check_limit_secs");
+    for (value, good) in [
+        (json!(0), true),
+        (json!(30), true),
+        (json!(-1), false),
+        (json!("30"), false),
+    ] {
+        assert_eq!(validate_value(limit, &value, (0, 0)), good, "{value}");
+    }
+    // `sandbox_check_limits` reads commands first, then bytes.
+    assert!(PATTERNS[13].key.ends_with("sandbox_check_max_commands"));
+    assert!(
+        PATTERNS[14]
+            .key
+            .ends_with("sandbox_check_max_command_bytes")
+    );
+}
+
+fn bounded_command_list(pattern: &Pattern) {
+    const LIMITS: (u64, u64) = (32, 4096);
+    let long = "x".repeat(4096);
+    for good in [
+        json!([]),
+        json!(["cargo check", "pg_isready"]),
+        json!([long]),
+    ] {
+        assert!(validate_value(pattern, &good, LIMITS), "{good}");
+    }
+    let many = Value::Array(vec![json!("true"); 33]);
+    let too_long = json!(["x".repeat(4097)]);
+    for bad in [
+        Value::Null,
+        json!("cargo check"),
+        json!([""]),
+        json!(["  "]),
+        json!([1]),
+        json!(["a\0b"]),
+        too_long.clone(),
+        many.clone(),
+    ] {
+        assert!(!validate_value(pattern, &bad, LIMITS));
+    }
+    // Each limit is its own Setting, and 0 switches it off.
+    assert!(validate_value(pattern, &many, (0, 4096)));
+    assert!(!validate_value(pattern, &many, (32, 0)));
+    assert!(validate_value(pattern, &too_long, (32, 0)));
+    assert!(validate_value(pattern, &too_long, (1, 4097)));
+    assert!(!validate_value(pattern, &json!([""]), (0, 0)));
 }
 
 fn run_shared_playbook(facts: &[(Uuid, Value)]) {
@@ -119,11 +197,11 @@ fn one_playbook_reads_two_projects_check_names() {
     run_shared_playbook(&[
         (
             Uuid::from_u128(1),
-            json!({"project_id":Uuid::from_u128(1),"required_checks":["correctness"],"renumber_migrations":false,"repository":"org/repo-a"}),
+            json!({"project_id":Uuid::from_u128(1),"required_checks":["correctness"],"renumber_migrations":false,"repository":"org/repo-a","max_returns":3,"max_check_runs":5,"longest_check_wait_ms":3_600_000}),
         ),
         (
             Uuid::from_u128(2),
-            json!({"project_id":Uuid::from_u128(2),"required_checks":["check","deployment"],"renumber_migrations":true,"repository":"org/repo-b"}),
+            json!({"project_id":Uuid::from_u128(2),"required_checks":["check","deployment"],"renumber_migrations":true,"repository":"org/repo-b","max_returns":0,"max_check_runs":1,"longest_check_wait_ms":1000}),
         ),
     ]);
 }

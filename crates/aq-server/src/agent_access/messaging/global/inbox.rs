@@ -40,6 +40,23 @@ async fn caller(
     Ok((principal, conversation))
 }
 
+/// [`caller`] for a request that updates its own `supervisor_sessions` row
+/// (delivery cursors, input consumption). The row is write-locked before
+/// authentication share-locks it, so concurrent inbox reads, body reads and
+/// acknowledgements of one supervisor queue instead of deadlocking on the
+/// lock upgrade and failing after `lock_timeout`.
+async fn session_writer(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    service: &Service,
+    headers: &HeaderMap,
+) -> Result<(SupervisorPrincipal, Uuid)> {
+    aq_supervisor_control::session::lock_for_update(tx, bearer(headers)?, stamp(state)?)
+        .await
+        .map_err(db)?;
+    caller(state, tx, service, headers).await
+}
+
 /// Owner and internal mailbox keys, only when `recipient` names this supervisor.
 async fn own_keys(
     tx: &mut Transaction<'_, Postgres>,
@@ -89,7 +106,7 @@ pub(super) async fn list(
         return Err(invalid());
     }
     let mut tx = service.tx().await?;
-    let (_, conversation) = caller(&state, &mut tx, &service, &headers).await?;
+    let (_, conversation) = session_writer(&state, &mut tx, &service, &headers).await?;
     own_keys(&mut tx, conversation, &request.recipient).await?;
     let page = aq_supervisor_control::read::inbox::page(
         &mut tx,
@@ -148,7 +165,7 @@ pub(super) async fn body(
         return Err(invalid());
     }
     let mut tx = service.tx().await?;
-    let (_, conversation) = caller(&state, &mut tx, &service, &headers).await?;
+    let (_, conversation) = session_writer(&state, &mut tx, &service, &headers).await?;
     let (owner_mailbox, mailbox) = own_keys(&mut tx, conversation, &request.recipient).await?;
     let row = sqlx::query(
         "SELECT body,payload_digest,cursor FROM mailbox_messages WHERE message_id=$1 AND (mailbox_key=$2 OR (mailbox_key=$3 AND sender->>'kind'='owner'))",
@@ -215,7 +232,7 @@ pub(super) async fn ack(
     }
     let at = i64::try_from(stamp(&state)?).map_err(|_| unavailable())?;
     let mut tx = service.tx().await?;
-    let (principal, conversation) = caller(&state, &mut tx, &service, &headers).await?;
+    let (principal, conversation) = session_writer(&state, &mut tx, &service, &headers).await?;
     let (owner_mailbox, mailbox) = own_keys(&mut tx, conversation, &request.recipient).await?;
     let sender = author(&principal);
     let actor = sender_key(&sender).map_err(|_| unavailable())?;

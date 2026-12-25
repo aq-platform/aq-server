@@ -151,7 +151,7 @@ pub(super) async fn read(
         }
     }
     let now = u64::try_from((state.clock)().timestamp_millis()).unwrap_or(0);
-    let policy = ExecutionPolicy::v1();
+    let policy = crate::stall::settings::windows(&state).await;
     let recently_refused = state.store.admission.telemetry_degraded(policy.grace_ms);
     let items: Vec<Value> = rows
         .iter()
@@ -160,7 +160,10 @@ pub(super) async fn read(
             let facts = facts.get(&session).copied().unwrap_or_default();
             let attempt: Uuid = row.get("attempt_id");
             let waits = waits.remove(&attempt).unwrap_or_default();
-            item(row, (&facts, waits), (&policy, now, recently_refused))
+            let refusal = state.store.admission.attempt_refusal(attempt);
+            let mut entry = item(row, (&facts, waits), (&policy, now, recently_refused));
+            entry["activity"]["telemetry_ingress_refusal"] = json!(refusal);
+            entry
         })
         .collect();
     Ok(axum::Json(json!({

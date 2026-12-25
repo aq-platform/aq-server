@@ -132,6 +132,15 @@ struct TickBound {
 }
 /// The most commands one transition's follow-up hands to the host.
 const FOLLOW_UP_DISPATCHES: usize = 16;
+
+impl Shared {
+    /// A read-only request waits: every one is on the read queue.
+    fn inspection_waiting(&self) -> bool {
+        let queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        !queues.read.is_empty()
+    }
+}
+
 fn tick<S: Storage>(
     engine: &Engine<S>,
     host: &mut impl DomainHost,
@@ -170,7 +179,12 @@ fn tick<S: Storage>(
         let timed_out = bound
             .budget
             .is_some_and(|budget| started.elapsed() >= budget);
-        if transitions >= bound.transitions || timed_out {
+        // A driver tick can outlast an inspection's entire deadline. Yield to
+        // the existing FIFO only after one transition and its follow-up dispatches.
+        // The driver schedules another quantum as soon as it sees `more`.
+        let yield_to_reader =
+            transitions > 0 && bound.budget.is_some() && shared.inspection_waiting();
+        if transitions >= bound.transitions || timed_out || yield_to_reader {
             more = true;
             break;
         }
@@ -429,7 +443,8 @@ impl<S: Storage, H: DomainHost> Runtime<'_, S, H> {
         let event = {
             let mut event = event;
             if event.scope.starts_with("project:") {
-                let state = self.engine.snapshot().map_err(engine_error)?;
+                // A storage failure is unknown (delivered again), not a refusal (held).
+                let state = self.engine.snapshot().map_err(runner_error)?;
                 if crate::project_scopes::legacy_delivery(&state, producer, epoch, &event)
                     .map_err(engine_error)?
                 {

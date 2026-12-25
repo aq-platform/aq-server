@@ -385,6 +385,83 @@ pub struct CommentsPage {
     pub next_cursor: Option<String>,
 }
 
+/// What a highlight card celebrates: one milestone task, or every task of a
+/// spec label delivered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HighlightKind {
+    Milestone,
+    SpecCompleted,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HighlightMediaKind {
+    Image,
+    Video,
+}
+/// A retained result artifact; its bytes come from the owner media routes.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HighlightMedia {
+    pub artifact_id: Uuid,
+    #[schemars(regex(pattern = "^sha256:[0-9a-f]{64}$"))]
+    pub digest: String,
+    pub kind: HighlightMediaKind,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveredTask {
+    pub task_id: Uuid,
+    pub title: String,
+    pub completed_at_ms: i64,
+}
+/// One stored card of the Results feed, written once when its work completed.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HighlightItem {
+    pub kind: HighlightKind,
+    pub id: Uuid,
+    pub project_id: Uuid,
+    /// The milestone task; absent on a spec card.
+    pub task_id: Option<Uuid>,
+    /// The spec label; for a milestone, its first label (all are in `labels`).
+    pub label: Option<String>,
+    pub labels: Vec<String>,
+    pub headline: String,
+    pub summary: String,
+    pub media: Vec<HighlightMedia>,
+    pub demo_url: Option<String>,
+    pub pull_request_url: Option<String>,
+    pub delivered_at_ms: i64,
+    /// Titles delivered under the label; empty on a milestone card.
+    pub delivered_tasks: Vec<DeliveredTask>,
+}
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HighlightsPage {
+    pub items: Vec<HighlightItem>,
+    pub next_cursor: Option<String>,
+}
+/// Progress of one spec (project + label). Canceled tasks are left out; tasks
+/// without an estimate count in the task numbers only.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProgressEntry {
+    pub project_id: Uuid,
+    pub label: String,
+    pub tasks_completed: u64,
+    pub tasks_total: u64,
+    pub points_completed: u64,
+    pub points_total: u64,
+    /// The newest five completed tasks, newest first.
+    pub recent: Vec<DeliveredTask>,
+}
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProgressPage {
+    pub items: Vec<ProgressEntry>,
+}
+
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FeedbackTaskStatus {
@@ -415,6 +492,8 @@ pub fn schema_bytes() -> Vec<u8> {
         Results(crate::Envelope<ResultsPage>),
         Comments(crate::Envelope<CommentsPage>),
         Revision(crate::Envelope<Detail>),
+        Highlights(crate::Envelope<HighlightsPage>),
+        Progress(crate::Envelope<ProgressPage>),
     }
     let mut bytes =
         serde_json::to_vec_pretty(&schemars::schema_for!(Wire)).expect("static Results schema");

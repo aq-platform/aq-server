@@ -101,12 +101,23 @@ pub(super) async fn granted_offer(c: &mut Case, fake: &FakeGitHttp) -> (NativeOf
 
 /// `GET /v1/git/grants/<attempt>` with `credential`.
 async fn get_grant(c: &Case, credential: &str, attempt: Uuid) -> (u16, serde_json::Value) {
+    get_grant_with_history(c, credential, attempt, false).await
+}
+
+pub(super) async fn get_grant_with_history(
+    c: &Case,
+    credential: &str,
+    attempt: Uuid,
+    history: bool,
+) -> (u16, serde_json::Value) {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
-    let request = axum::http::Request::get(format!("/v1/git/grants/{attempt}"))
-        .header("authorization", format!("Bearer {credential}"))
-        .body(axum::body::Body::empty())
-        .unwrap();
+    let mut request = axum::http::Request::get(format!("/v1/git/grants/{attempt}"))
+        .header("authorization", format!("Bearer {credential}"));
+    if history {
+        request = request.header("AQ-Git-History", "1");
+    }
+    let request = request.body(axum::body::Body::empty()).unwrap();
     let router = aq_server::build_worker_router(c.env.env.state.clone());
     let response = router.oneshot(request).await.unwrap();
     let status = response.status().as_u16();
@@ -138,7 +149,6 @@ async fn check_grant(pool: &sqlx::PgPool, offer: &NativeOffer, grant: &GitGrant,
 struct PushedWork {
     directory: std::path::PathBuf,
     head: String,
-    forwarded_requests: usize,
 }
 struct NodeGit {
     origin: String,
@@ -189,10 +199,10 @@ impl NodeGit {
             git(&fake.repository, &["rev-parse", &grant.task_ref]),
             pushed
         );
+        check_forwarded(fake, grant);
         PushedWork {
             directory: work,
             head: pushed,
-            forwarded_requests: check_forwarded(fake, grant),
         }
     }
     async fn check_access(&self, c: &Case, attempt: Uuid, dir: &Path) {
@@ -223,15 +233,74 @@ impl NodeGit {
             refused(&client(dir, headers, &["ls-remote", url]).await, status);
         }
     }
-    async fn check_ref_protection(
-        &self,
-        pushed: &PushedWork,
-        grant: &GitGrant,
-        fake: &FakeGitHttp,
-    ) {
+    /// A live attempt reads its own repository's `main` and any task branch,
+    /// another task's included (the agent's mid-run fetch, aq-worker
+    /// `/v1/agent/workspace/fetch`); writes stay on its own task ref.
+    async fn check_reads_project_branches(&self, work: &Path, fake: &FakeGitHttp) {
+        let other = format!("refs/heads/aq/{}", Uuid::new_v4());
+        let sibling = git(
+            &fake.repository,
+            &[
+                "commit-tree",
+                "-m",
+                "sibling",
+                &format!("{}^{{tree}}", fake.base),
+                "-p",
+                &fake.base,
+            ],
+        );
+        git(&fake.repository, &["update-ref", &other, &sibling]);
+        for (reference, head) in [(other.as_str(), &sibling), ("refs/heads/main", &fake.base)] {
+            let spec = format!(
+                "{reference}:refs/fetched/{}",
+                reference.trim_start_matches("refs/heads/")
+            );
+            let out = client(work, &self.node, &["fetch", "-q", &self.url, &spec]).await;
+            assert!(out.status.success(), "fetch {reference}: {out:?}");
+            let fetched = format!(
+                "refs/fetched/{}",
+                reference.trim_start_matches("refs/heads/")
+            );
+            assert_eq!(&git(work, &["rev-parse", &fetched]), head);
+        }
+        refused(
+            &client(
+                work,
+                &self.node,
+                &["push", "-q", "--force", &self.url, &format!("HEAD:{other}")],
+            )
+            .await,
+            "403",
+        );
+        assert_eq!(git(&fake.repository, &["rev-parse", &other]), sibling);
+    }
+    /// The attempt's next push moves the task ref on from the head its first
+    /// push left there (the grant's lease is "absent": the ref now exists).
+    async fn push_again(&self, c: &Case, attempt: Uuid, pushed: &PushedWork, grant: &GitGrant) {
         let work = pushed.directory.as_path();
-        // A push of another ref, a deletion, or from another old head than the
-        // lease (the grant's lease is "absent": the ref now exists).
+        std::fs::write(work.join("result.txt"), "more of the attempt's work\n").unwrap();
+        git(work, &["commit", "-q", "-am", "more work"]);
+        let second = git(work, &["rev-parse", "HEAD"]);
+        let target = format!("HEAD:{}", grant.task_ref);
+        let out = client(work, &self.node, &["push", "-q", &self.url, &target]).await;
+        assert!(out.status.success(), "second push: {out:?}");
+        let recorded: Vec<String> =
+            sqlx::query_scalar("SELECT pushed_heads FROM delivery_git_grants WHERE attempt_id=$1")
+                .bind(attempt)
+                .fetch_one(&c.env.env.pool)
+                .await
+                .unwrap();
+        assert_eq!(recorded, [pushed.head.clone(), second]);
+    }
+    async fn check_ref_protection(&self, work: &Path, grant: &GitGrant, fake: &FakeGitHttp) {
+        // A push of another ref, a deletion, or from an old head that is
+        // neither the lease nor one this attempt pushed: another writer moved
+        // the task ref to the base.
+        git(
+            &fake.repository,
+            &["update-ref", &grant.task_ref, &fake.base],
+        );
+        let forwarded = fake.seen.lock().unwrap().len();
         git(work, &["commit", "-q", "--amend", "-m", "rework"]);
         let force = |target: String| {
             let (work, node, url) = (work.to_owned(), self.node.clone(), self.url.clone());
@@ -246,11 +315,11 @@ impl NodeGit {
         refused(&force(format!("HEAD:{}", grant.task_ref)).await, "409");
         assert_eq!(
             git(&fake.repository, &["rev-parse", &grant.task_ref]),
-            pushed.head
+            fake.base
         );
         assert_eq!(
             fake.seen.lock().unwrap().len(),
-            pushed.forwarded_requests + 4,
+            forwarded + 4,
             "only advertisements"
         );
     }
@@ -282,7 +351,22 @@ impl NodeGit {
         );
     }
 }
-fn check_forwarded(fake: &FakeGitHttp, grant: &GitGrant) -> usize {
+/// The owner cancels the offered attempt, which releases its task.
+async fn end(c: &Case, attempt: Uuid) {
+    let state = &c.env.env.state;
+    let cancel =
+        crate::common::native_cancellation::cancel(state, attempt, Uuid::new_v4(), "ended");
+    let (status, body) = cancel.await;
+    assert_eq!(status, 200, "{body}");
+    let held: bool =
+        sqlx::query_scalar("SELECT holds_task FROM execution_attempts WHERE attempt_id=$1")
+            .bind(attempt)
+            .fetch_one(&c.env.env.pool)
+            .await
+            .unwrap();
+    assert!(!held, "the cancelled attempt no longer holds its task");
+}
+fn check_forwarded(fake: &FakeGitHttp, grant: &GitGrant) {
     let seen = fake.seen.lock().unwrap().clone();
     assert!(
         seen.len() >= 4,
@@ -302,8 +386,6 @@ fn check_forwarded(fake: &FakeGitHttp, grant: &GitGrant) -> usize {
         assert_eq!(all("aq-operation").len(), 1);
         assert!(all("authorization").is_empty() && all("aq-attempt").is_empty());
     }
-
-    seen.len()
 }
 /// A dashboard binding stores a public policy digest rather than adding an
 /// entry to the boot catalog. Dispatch must materialize and retain those
@@ -435,9 +517,75 @@ async fn a_node_clones_and_pushes_only_its_attempts_task_ref_through_v1_git() {
     let node = NodeGit::new(&c, origin, attempt, &grant);
     let dir = tempfile::tempdir().unwrap();
     let pushed = node.clone_and_push(dir.path(), &fake, &grant).await;
+    node.check_reads_project_branches(&pushed.directory, &fake)
+        .await;
     node.check_access(&c, attempt, dir.path()).await;
-    node.check_ref_protection(&pushed, &grant, &fake).await;
+    node.push_again(&c, attempt, &pushed, &grant).await;
+    node.check_ref_protection(&pushed.directory, &grant, &fake)
+        .await;
     node.check_limit(&c, &pushed.directory, &grant).await;
+    // Once the attempt no longer holds its task, its grant serves no push.
+    end(&c, attempt).await;
+    let target = format!("HEAD:{}", grant.task_ref);
+    let late = ["push", "-q", "--force", &node.url, &target];
+    refused(&client(&pushed.directory, &node.node, &late).await, "403");
+    server.abort();
+}
+
+/// A deploy may recreate the central aq-git while agents work (plan task R2).
+/// A fetch or push that meets the outage is refused as unavailable, nothing is
+/// recorded for it, and the same clone fetches and pushes with the same grant
+/// as soon as aq-git serves its state again.
+#[tokio::test]
+async fn a_node_fetches_and_pushes_again_after_aq_git_restarts() {
+    let mut c = setup().await;
+    let repository = c.env.frozen.project.binding.repository_id;
+    let git_root = (c.env.env.state.source_retention.as_ref().unwrap().config)
+        .git_root
+        .clone();
+    let fake = FakeGitHttp::start(&git_root, repository, "refs/heads/main").await;
+    let (offer, grant) = granted_offer(&mut c, &fake).await;
+    let attempt = offer.offered.lifecycle_binding.attempt_id;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let router = aq_server::build_worker_router(c.env.env.state.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let node = NodeGit::new(&c, origin, attempt, &grant);
+    let dir = tempfile::tempdir().unwrap();
+    let pushed = node.clone_and_push(dir.path(), &fake, &grant).await;
+    let work = pushed.directory.as_path();
+
+    // aq-git stops: nothing listens on its socket until it is back.
+    let (socket, base) = (fake.socket.clone(), fake.base.clone());
+    drop(fake);
+    std::fs::remove_file(&socket).unwrap();
+    std::fs::write(work.join("result.txt"), "work done while aq-git was away\n").unwrap();
+    git(work, &["commit", "-q", "-am", "more work"]);
+    let second = git(work, &["rev-parse", "HEAD"]);
+    let target = format!("HEAD:{}", grant.task_ref);
+    let fetch = ["fetch", "-q", &node.url, "refs/heads/main"];
+    let push = ["push", "-q", &node.url, &target];
+    refused(&client(work, &node.node, &fetch).await, "503");
+    refused(&client(work, &node.node, &push).await, "503");
+
+    // The restarted aq-git serves the same state on the same socket.
+    let fake = FakeGitHttp::serve(&git_root, repository, base).await;
+    let out = client(work, &node.node, &fetch).await;
+    assert!(out.status.success(), "fetch after the restart: {out:?}");
+    assert_eq!(git(work, &["rev-parse", "FETCH_HEAD"]), fake.base);
+    let out = client(work, &node.node, &push).await;
+    assert!(out.status.success(), "push after the restart: {out:?}");
+    assert_eq!(
+        git(&fake.repository, &["rev-parse", &grant.task_ref]),
+        second
+    );
+    let recorded: Vec<String> =
+        sqlx::query_scalar("SELECT pushed_heads FROM delivery_git_grants WHERE attempt_id=$1")
+            .bind(attempt)
+            .fetch_one(&c.env.env.pool)
+            .await
+            .unwrap();
+    assert_eq!(recorded, [pushed.head.clone(), second]);
     server.abort();
 }
 
@@ -663,21 +811,6 @@ mod try_ref {
                 .count()
         }
     }
-    /// The owner cancels the offered attempt, which releases its task.
-    async fn end(c: &Case, attempt: Uuid) {
-        let state = &c.env.env.state;
-        let cancel =
-            crate::common::native_cancellation::cancel(state, attempt, Uuid::new_v4(), "ended");
-        let (status, body) = cancel.await;
-        assert_eq!(status, 200, "{body}");
-        let held: bool =
-            sqlx::query_scalar("SELECT holds_task FROM execution_attempts WHERE attempt_id=$1")
-                .bind(attempt)
-                .fetch_one(&c.env.env.pool)
-                .await
-                .unwrap();
-        assert!(!held, "the cancelled attempt no longer holds its task");
-    }
     async fn recorded(c: &Case, attempt: Uuid) -> Option<(Uuid, i64)> {
         sqlx::query_as(
             "SELECT repository_id,binding_generation FROM environment_try_refs WHERE attempt_id=$1",
@@ -730,6 +863,7 @@ mod try_ref {
         let mine = t.commit("mine");
         let out = t.push(&[&format!("HEAD:{}", t.task_ref)]).await;
         assert!(out.status.success(), "task push: {out:?}");
+        assert_eq!(t.head(&t.task_ref).as_deref(), Some(mine.as_str()));
         let before = t.pushes();
         let other = Uuid::new_v4();
         let sibling = t.commit("sibling");
@@ -747,8 +881,12 @@ mod try_ref {
             let refspecs: Vec<&str> = refspecs.iter().map(String::as_str).collect();
             refused(&t.push(&refspecs).await, "403");
         }
-        // The task ref still needs its lease: a forced sibling over the
-        // pushed head (old = that head, lease = absent) is stale.
+        // The task ref still needs its lease or a head this attempt pushed:
+        // after another writer moved it to the base, a forced sibling is stale.
+        git(
+            &t.fake.repository,
+            &["update-ref", &t.task_ref, &t.fake.base],
+        );
         refused(&t.push(&[&format!("HEAD:{}", t.task_ref)]).await, "409");
         refused(&t.push(&[&format!(":{}", t.task_ref)]).await, "403");
         // The attempt's own try ref may not be deleted by a push.
@@ -756,7 +894,7 @@ mod try_ref {
         assert!(out.status.success(), "own try ref: {out:?}");
         refused(&t.push(&[&format!(":{}", t.try_ref)]).await, "403");
         assert_eq!(t.head(&t.try_ref).as_deref(), Some(sibling.as_str()));
-        assert_eq!(t.head(&t.task_ref).as_deref(), Some(mine.as_str()));
+        assert_eq!(t.head(&t.task_ref).as_deref(), Some(t.fake.base.as_str()));
         assert_eq!(t.head(&format!("refs/heads/aq-try/{other}")), None);
         assert_eq!(
             t.pushes(),
@@ -817,3 +955,10 @@ mod try_ref {
         );
     }
 }
+
+#[path = "git_grant/source_inventories.rs"]
+mod source_inventories;
+#[path = "git_grant/submodule_mappings.rs"]
+mod submodule_mappings;
+#[path = "git_grant/submodule_pin_updates.rs"]
+mod submodule_pin_updates;

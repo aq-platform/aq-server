@@ -283,6 +283,7 @@ async fn selection(
     task: &aq_admission::TaskRevision,
     compiled: &compose::Compiled,
     replacement: Option<&replacement::Replacement>,
+    source_capabilities: &[aq_session_protocol::Capability],
 ) -> Result<resolver::Decision, AppError> {
     let lineage = TaskLineage {
         project_id: compiled.frozen.project.binding.project_id,
@@ -313,6 +314,7 @@ async fn selection(
         },
         &compiled.snapshot,
         compiled.workspace_alternative,
+        source_capabilities,
     )
     .await
 }
@@ -334,13 +336,12 @@ fn inventory_reason(
     inventory_rejection_reason(state, auth).unwrap_or(otherwise)
 }
 
-/// Whether a truncated Graph Context keeps `task` out of this offer. A bounded
-/// Context cannot show every blocker, so Graph's aggregate decides: a task
-/// whose blockers are all complete is offered (its startup context is marked
-/// partial), another is skipped as blocked. Only when the aggregate read fails
-/// does the truncation itself refuse the offer, and it is recorded for the
-/// task's work read.
-async fn context_withheld(
+/// Graph's aggregate gates every offer, including replacements. Even a complete
+/// local Context can omit cross-project prerequisites, and so can the aggregate
+/// itself, so Graph's cross-project dependency list gates the offer too. A
+/// failed read withholds the offer; a truncated Context also records its
+/// existing refusal.
+async fn readiness_withheld(
     state: &AppState,
     graph: &crate::agent_access::Runtime,
     diagnostics: &PollDiagnostics<'_>,
@@ -348,13 +349,14 @@ async fn context_withheld(
     task: &aq_admission::TaskRevision,
     context: &aq_profiled_state::native_offer::TaskContext,
 ) -> bool {
-    if !context.truncated {
-        return false;
-    }
-    match on_heap(|| graph.scheduling_readiness_current(task, state.clock.as_ref())).await {
+    match on_heap(|| graph.scheduling_readiness_gated(task, project, state.clock.as_ref())).await {
         Ok(summary) if summary.ready => false,
         Ok(_) => {
             diagnostics.record(Some(task.task_id), "blocked");
+            true
+        }
+        Err(_) if !context.truncated => {
+            diagnostics.record(Some(task.task_id), "graph_readiness_unavailable");
             true
         }
         Err(_) => {
@@ -416,6 +418,26 @@ impl<'a> PollDiagnostics<'a> {
         reason: &'static str,
         assembly: Option<Box<aq_machine_control::offer_assembly::Observation>>,
     ) {
+        self.record_full(task, reason, None, assembly);
+    }
+
+    /// `composition_refused`, with the refusal's code as its cause.
+    fn record_refused(&self, task: Uuid, refusal: &str) {
+        self.record_full(
+            Some(task),
+            "composition_refused",
+            Some(refusal_cause(refusal)),
+            None,
+        );
+    }
+
+    fn record_full(
+        &self,
+        task: Option<Uuid>,
+        reason: &'static str,
+        cause: Option<String>,
+        assembly: Option<Box<aq_machine_control::offer_assembly::Observation>>,
+    ) {
         if let (Some(task), Ok(mut reasons)) = (task, self.reasons.lock()) {
             reasons.insert(task, reason);
         }
@@ -430,6 +452,7 @@ impl<'a> PollDiagnostics<'a> {
                 self.operation,
                 task,
                 reason,
+                cause,
                 (self.clock)().timestamp_millis(),
                 assembly,
             );
@@ -502,26 +525,63 @@ async fn record_source_failure(
     reason: SourceFailure,
 ) {
     let assembly = claim.observation();
+    let refusal = assembly.git_refusal.as_ref();
     tracing::warn!(
         task_id = %refused.task, project = %refused.project, claim_id = %assembly.claim_id,
         poll_operation = %assembly.poll_operation_id, owner_node = %assembly.owner_node,
         owner_slot = assembly.owner_slot, stage = assembly.stage, stage_ms = assembly.stage_ms,
         git_operation = ?assembly.git_operation_id, waiting_for = assembly.waiting_for,
+        git_error_code = refusal.and_then(|r| r.code.as_deref()),
+        git_operation_state = refusal.and_then(|r| r.operation_state),
+        git_retry_after_ms = refusal.and_then(|r| r.retry_after_ms),
         wait_ms = assembly.wait_ms,
         reason = reason.code(), "offer source observation refused"
     );
-    diagnostics.record_with_assembly(Some(refused.task), reason.code(), Some(Box::new(assembly)));
     if crate::role_settings::tables(state) {
         aq_role_settings::refusals::record(
             &state.store.pool,
             refused,
-            &OfferRefusal::SourceObservation { reason },
+            &OfferRefusal::SourceObservation {
+                reason,
+                claim_id: Some(assembly.claim_id),
+                stage: Some(assembly.stage.into()),
+                git_operation_id: assembly.git_operation_id,
+                git_refusal: refusal.map(|r| aq_role_settings::refusals::SourceGitRefusal {
+                    code: r.code.clone(),
+                    operation_state: r.operation_state.map(str::to_owned),
+                    retry_after_ms: r.retry_after_ms,
+                }),
+            },
             (state.clock)().timestamp_millis(),
         )
         .await;
     }
+    diagnostics.record_with_assembly(Some(refused.task), reason.code(), Some(Box::new(assembly)));
 }
 
+/// Central custody of the export's tracked Git LFS objects, from local
+/// custody under the source handle or the named ref's upstream observation.
+async fn lfs_custody(
+    state: &AppState,
+    request: &source_exports::Request,
+    upstream: Option<&str>,
+) -> Result<(), AppError> {
+    use crate::profiled_execution::git_grant::workspaces::extensions::registered;
+    registered::prepare(
+        state,
+        registered::Custody {
+            repo: aq_delivery::source_checks::Repository {
+                id: request.repository_id,
+                generation: request.binding_generation,
+            },
+            head: &request.base.hex,
+            handle: request.source_retention_handle,
+            operation: request.operation_id,
+            upstream: upstream.map_or(registered::Upstream::Local, registered::Upstream::Ref),
+        },
+    )
+    .await
+}
 fn export_error(error: AppError) -> AppError {
     match error {
         AppError::UpdatesUnavailable(_) => {
@@ -537,10 +597,61 @@ fn export_error(error: AppError) -> AppError {
 fn not_offered(reason: &str) -> bool {
     aq_role_settings::refusals::is_refusal(reason) || reason.starts_with(compose::INELIGIBLE)
 }
+
+/// The code a [`not_offered`] refusal names: the offer refusal's code, or the
+/// binding's eligibility reasons. At most 96 characters, as stored.
+fn refusal_cause(reason: &str) -> String {
+    let cause = match reason.strip_prefix(compose::INELIGIBLE) {
+        Some(reasons) => reasons,
+        None => aq_role_settings::refusals::refusal_code(reason).unwrap_or(reason),
+    };
+    cause.chars().take(96).collect()
+}
 /// Review I5: a poll skips at most MAX_SKIPPED refused successors.
 fn skips_spent(skipped: &std::collections::BTreeSet<Uuid>) -> bool {
     skipped.len() >= MAX_SKIPPED
 }
+
+// A node can skip a poll because its OpenCode candidates are unavailable.
+// Only a failure within the task's route belongs in its stored refusal.
+fn node_opencode_refusal(
+    decision: &resolver::Decision,
+) -> (bool, Option<&aq_selection::CandidateTrace>) {
+    let installation = decision.inputs.balancing.as_ref().map(|s| &s.policy);
+    let policy = decision
+        .inputs
+        .route
+        .as_ref()
+        .and_then(|route| route.balancing.as_ref())
+        .or(installation);
+    let installation = installation.filter(|_| policy.is_some_and(|p| p.qualification.is_some()));
+    let mut failures = decision
+        .outcome
+        .traces
+        .iter()
+        .filter(|trace| {
+            trace.reason_codes.iter().any(|code| {
+                matches!(
+                    code.as_str(),
+                    "node_does_not_advertise_opencode_on_ollama"
+                        | "node_does_not_advertise_opencode_on_openai"
+                        | "node_does_not_advertise_ollama_model"
+                        | "node_does_not_advertise_magnitude_model"
+                )
+            })
+        })
+        .peekable();
+    let observed = failures.peek().is_some();
+    // These codes describe OpenCode even before an installed harness is resolved.
+    let relevant = failures.find(|trace| {
+        policy
+            .into_iter()
+            .chain(installation)
+            .all(|p| p.allows_composition("opencode", &trace.provider))
+    });
+    (observed, relevant)
+}
+
 /// Spec 0007 Q1 backstop: selection refused a successor. That is no offer this
 /// poll; first-attempt capacity waits also skip, while other refusals are retained.
 /// A refused replacement joins `skipped`: the poll goes on without it, its hold or skip
@@ -552,6 +663,8 @@ async fn refused_successor(
     successor: Option<holds::Successor>,
     skipped: &mut std::collections::BTreeSet<Uuid>,
 ) -> bool {
+    use aq_swarm_settings::admission;
+
     #[cfg(feature = "provider_records")]
     if decision.outcome.resolved.is_none() {
         let harnesses: Vec<_> = decision
@@ -579,35 +692,30 @@ async fn refused_successor(
             return true;
         }
     }
-    if decision.outcome.resolved.is_none()
-        && let Some(trace) = decision.outcome.traces.iter().find(|trace| {
-            trace.reason_codes.iter().any(|code| {
-                matches!(
-                    code.as_str(),
-                    "node_does_not_advertise_opencode_on_ollama"
-                        | "node_does_not_advertise_opencode_on_openai"
-                        | "node_does_not_advertise_ollama_model"
-                        | "node_does_not_advertise_magnitude_model"
-                )
-            })
-        })
+    let codes = &decision.outcome.reason_codes;
+    let waiting = admission::is_wait(codes);
+    if !waiting
+        && decision.outcome.resolved.is_none()
         && let ExecutionTarget::Worker { node_id, .. } = decision.inputs.node.target
+        && let (true, refusal) = node_opencode_refusal(decision)
     {
-        aq_role_settings::refusals::record(
-            &state.store.pool,
-            RefusedTask {
-                task: decision.inputs.project.lineage.task_id,
-                project: decision.inputs.project.lineage.project_id,
-            },
-            &OfferRefusal::NodeOpenCodeRouteUnavailable {
-                node_id,
-                provider: trace.provider.clone(),
-                model: trace.model.clone(),
-            },
-            (state.clock)().timestamp_millis(),
-        )
-        .await;
         let task = decision.inputs.project.lineage.task_id;
+        if let Some(trace) = refusal {
+            aq_role_settings::refusals::record(
+                &state.store.pool,
+                RefusedTask {
+                    task,
+                    project: decision.inputs.project.lineage.project_id,
+                },
+                &OfferRefusal::NodeOpenCodeRouteUnavailable {
+                    node_id,
+                    provider: trace.provider.clone(),
+                    model: trace.model.clone(),
+                },
+                (state.clock)().timestamp_millis(),
+            )
+            .await;
+        }
         diagnostics.record(Some(task), "node_opencode_route_unavailable");
         skipped.insert(task);
         return true;
@@ -620,12 +728,9 @@ async fn refused_successor(
     if unservable {
         tracing::warn!(task_id = %decision.inputs.project.lineage.task_id, reasons = ?decision.outcome.reason_codes, "no candidate serves this routed task on the polling node; skipped");
     }
-    use aq_swarm_settings::admission;
-    let codes = &decision.outcome.reason_codes;
     let harness_unavailable = codes
         .iter()
         .any(|code| code == admission::HARNESS_UNAVAILABLE);
-    let waiting = admission::is_wait(codes);
     if harness_unavailable || waiting || unservable {
         let task = decision.inputs.project.lineage.task_id;
         if harness_unavailable {
@@ -739,17 +844,24 @@ pub async fn poll(
     auth: &AuthenticatedNode,
     request: &Poll,
 ) -> Result<NativePollPage, AppError> {
-    poll_slot(state, auth, request, 1, false, false)
+    poll_slot(state, auth, request, 1, PollSupport::default())
         .await
         .map(PollDelivery::into_native)
 }
+
+#[derive(Default)]
+pub(super) struct PollSupport {
+    pub git_author: bool,
+    pub workspace: bool,
+    pub history: bool,
+}
+
 pub(super) async fn poll_slot(
     state: &AppState,
     auth: &AuthenticatedNode,
     request: &Poll,
     slot: u32,
-    supports_git_author: bool,
-    supports_workspace: bool,
+    support: PollSupport,
 ) -> Result<PollDelivery, AppError> {
     TransportDocument::Poll(request.clone())
         .validate()
@@ -765,8 +877,36 @@ pub(super) async fn poll_slot(
         next_after: None,
     };
     let diagnostics = PollDiagnostics::new(state, request);
+    // Hosted workspace evidence: an admitted node may have no idle slot.
+    if auth.id() == request.identity.node_id {
+        aq_machine_control::worker_runtime::polled(
+            auth.id(),
+            aq_machine_control::worker_runtime::SlotPoll {
+                boot: request.identity.boot_id,
+                slot,
+                available: request.available.slots,
+                observed_at_ms: page.server_time_ms as i64,
+            },
+        );
+    }
+    // A zero-slot or contended poll never reaches `offers`, which checks the
+    // runtime and records it in full. Renewing the boot's last full poll keeps
+    // a node whose slots are busy or held, or that is answered again after
+    // 503 `database_busy`, from being reported `poll_stale` (task 5753153e).
+    let (workspace, answered_at) = (support.workspace, page.server_time_ms as i64);
+    let renew = || {
+        if auth.id() == request.identity.node_id {
+            aq_machine_control::worker_runtime::renew(
+                auth.id(),
+                request.identity.boot_id,
+                workspace,
+                answered_at,
+            );
+        }
+    };
     // Zero-capacity polls deliver cancellation without depending on inventory.
     if request.available.slots == 0 {
+        renew();
         // A node whose inventory the server last refused advertises nothing to offer
         // against; that is the reason, not the zero it then reports.
         let reason = inventory_rejection_reason(state, auth).unwrap_or("zero_available_slots");
@@ -777,6 +917,7 @@ pub(super) async fn poll_slot(
     }
     // Retain one assembler per node/slot across polls.
     let Some(permit) = aq_machine_control::offer_assembly::enter(auth.id(), slot) else {
+        renew();
         diagnostics.record(None, "offer_assembly_contention");
         return Ok(page);
     };
@@ -787,16 +928,7 @@ pub(super) async fn poll_slot(
         let page = page.clone();
         async move {
             let _permit = permit;
-            let result = Box::pin(offers(
-                &state,
-                &auth,
-                &request,
-                page,
-                slot,
-                supports_git_author,
-                supports_workspace,
-            ))
-            .await;
+            let result = Box::pin(offers(&state, &auth, &request, page, slot, support)).await;
             if let Err(error) = &result {
                 tracing::warn!(node_id = %auth.id(), ?error, "background offer assembly refused");
             }
@@ -825,12 +957,27 @@ async fn offers(
     request: &Poll,
     mut page: PollDelivery,
     slot: u32,
-    supports_git_author: bool,
-    supports_workspace: bool,
+    support: PollSupport,
 ) -> Result<PollDelivery, AppError> {
+    let PollSupport {
+        git_author: supports_git_author,
+        workspace: supports_workspace,
+        history: supports_history,
+    } = support;
     let diagnostics = PollDiagnostics::new(state, request);
     let (runtime, mut snapshot, modes) =
         on_heap(|| runtime(state, auth, request, &diagnostics)).await?;
+    // Hosted workspace evidence for task.admission.inspect between polls.
+    aq_machine_control::worker_runtime::observe(
+        auth.id(),
+        aq_machine_control::worker_runtime::Observed {
+            boot: request.identity.boot_id,
+            docker_local: runtime.backend_kind == Some(aq_selection::BackendKind::DockerLocal),
+            container: modes.contains(&aq_selection::ConfinementMode::Container.capability()),
+            workspace_bind_paths: supports_workspace,
+            observed_at_ms: (state.clock)().timestamp_millis(),
+        },
+    );
     if request.available.slots == 0 {
         return Ok(page);
     }
@@ -854,12 +1001,30 @@ async fn offers(
             binding.task_id,
             offer.binding.attempt_id,
             supports_workspace,
+            supports_history,
         )
         .await?
         {
             diagnostics.record(Some(binding.task_id), reason);
             return Ok(page);
         }
+        let mut tx = state.store.pool.begin().await.map_err(db)?;
+        if super::super::git_grant::workspaces::extensions::fence_locked(
+            state,
+            &mut tx,
+            offer.binding.attempt_id,
+            auth.id(),
+        )
+        .await
+        .is_err()
+        {
+            diagnostics.record(
+                Some(binding.task_id),
+                "workspace_source_feature_unsupported",
+            );
+            return Ok(page);
+        }
+        tx.commit().await.map_err(db)?;
         page.server_time_ms = native.native.offered.clock.server_time_ms;
         page.offers.push(native);
         page.validate_for(request)
@@ -886,6 +1051,14 @@ async fn offers(
     occupancy.commit().await.map_err(db)?;
     if !free {
         diagnostics.record(None, "slot_occupied");
+        return Ok(page);
+    }
+    // R33: during a worker rollout one node still on the previous build keeps
+    // its last idle slots for repair tasks. The reserve ends with the rollout.
+    let repair_reserve = crate::recovery_repairs::supported(state)
+        && crate::server_control::repair_reserve(state, auth.id()).await?;
+    if repair_reserve && !crate::recovery_repairs::open_repair(&state.store.pool, None).await? {
+        diagnostics.record(None, "worker_rollout_repair_reserve");
         return Ok(page);
     }
     // Node/server holds end the poll; a project hold skips that project.
@@ -918,7 +1091,6 @@ async fn offers(
     )
     .await
     .map_err(|_| refused("history admission gate"))?;
-    #[cfg(feature = "supervisor_full_access")]
     if gate.admission_held {
         crate::stall::followthrough::wake_for_admission(state, &mut conn, observed_at).await;
     }
@@ -1136,6 +1308,12 @@ async fn offers(
                 )
                 .await?;
                 let workspace_tasks = &workspace_tasks;
+                let versions: std::collections::BTreeMap<Uuid, u64> = ready
+                    .items
+                    .iter()
+                    .map(|item| (item.revision.task_id, item.revision.version))
+                    .collect();
+                let versions = &versions;
                 let (placed, items, role_held) = (&placements, &ready.items, &role_held);
                 let (polled, node) = (&diagnostics, auth.id());
                 if let Some((task, assessment)) = on_heap(|| {
@@ -1175,6 +1353,15 @@ async fn offers(
                         {
                             return Ok(Assessment::Blocked(reason));
                         }
+                        // Every hold names what ends it: end one whose event has happened.
+                        let version = versions.get(&task).copied();
+                        if let Some(version) = version {
+                            let under = replacement::under_retry_limit(pool, task).await?;
+                            holds::recheck(pool, task, version, under, at).await;
+                        }
+                        if holds::paused(pool, task).await {
+                            return Ok(Assessment::Blocked(holds::PAUSED));
+                        }
                         // A hold whose evidence is unchanged is not assessed again (R6; the
                         // fingerprint is read on every poll, so new evidence is seen at once).
                         let print = hold_memo::fingerprint(pool, task, project).await;
@@ -1193,7 +1380,7 @@ async fn offers(
                             let mut conn = pool.acquire().await.map_err(db)?;
                             let predecessor = a.replacement().map(|r| r.predecessor);
                             if let Some(code) =
-                                replacement::result_retry_hold(&mut conn, task, predecessor).await?
+                                replacement::result_hold(&mut conn, task, predecessor).await?
                             {
                                 a = Assessment::Blocked(code);
                             }
@@ -1214,19 +1401,6 @@ async fn offers(
                             .is_some()
                             {
                                 return Ok(Assessment::Blocked("owner_retry_pending"));
-                            }
-                            if replacement.needs_release
-                                && super::super::policy_retry::report_of(
-                                    &mut connection,
-                                    task,
-                                    replacement.predecessor,
-                                )
-                                .await?
-                                .is_some()
-                            {
-                                return Ok(Assessment::Blocked(
-                                    super::super::policy_retry::NEEDS_RETRY,
-                                ));
                             }
                         }
                         if let Assessment::Blocked(reason) = a {
@@ -1283,6 +1457,30 @@ async fn offers(
             diagnostics.empty();
             return Ok(page);
         };
+        // An unavailable retention read must recover on the exact handle before
+        // assembly may reserve another export. Readiness housekeeping probes it
+        // without charging quota, including after the orphan reaper runs.
+        if crate::role_settings::tables(state) {
+            let held: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM task_offer_refusals WHERE task_id=$1 AND project_id=$2 AND refusal->>'code'='source_observation' AND refusal->>'reason'='retention_inspection_unavailable')",
+            ).bind(task.task_id).bind(policy.project_id)
+                .fetch_one(&state.store.pool).await.map_err(db)?;
+            if held {
+                diagnostics.record(
+                    Some(task.task_id),
+                    SourceFailure::RetentionInspectionUnavailable.code(),
+                );
+                skipped.insert(task.task_id);
+                continue;
+            }
+        }
+        if repair_reserve
+            && !crate::recovery_repairs::open_repair(&state.store.pool, Some(task.task_id)).await?
+        {
+            diagnostics.record(Some(task.task_id), "worker_rollout_repair_reserve");
+            skipped.insert(task.task_id);
+            continue;
+        }
         // A sibling slot is assembling this task: this slot takes the next one.
         let refused_task = RefusedTask {
             task: task.task_id,
@@ -1384,15 +1582,67 @@ async fn offers(
         let mut workspace =
             crate::task_workspace_resume::scope_at_poll(state, policy.project_id, task.task_id)
                 .await?;
-        let metadata = (ready.items.iter())
+        let item = ready
+            .items
+            .iter()
             .find(|r| r.revision == task)
-            .map(|r| r.node["metadata"].clone())
             .ok_or_else(|| refused("ready task metadata missing"))?;
-        workspace.apply_project_defaults(&state.config.projects, policy.project_id, &metadata);
+        let node = &item.node;
+        let metadata = node["metadata"].clone();
+        let requested_branches = super::super::git_grant::history::requests_branches(node);
+        // P9: a repair task starts on another task's branch; a node whose worker does not
+        // register leased_branch_v1 skips it, so another worker can pick it up.
+        let pair = (auth.id(), request.identity.boot_id);
+        use crate::playbooks::host_adapters::delivery_repairs::node_lacks_leased_branch;
+        if node_lacks_leased_branch(state, task.task_id, pair).await? {
+            let refusal = OfferRefusal::NodeLacksCapability {
+                node_id: auth.id(),
+                capability:
+                    crate::profiled_execution::git_grant::workspaces::extensions::LEASED_BRANCH
+                        .into(),
+            };
+            let at = now(state)? as i64;
+            aq_role_settings::refusals::record(&state.store.pool, refused_task, &refusal, at).await;
+            diagnostics.record(Some(task.task_id), refusal.code());
+            skipped.insert(task.task_id);
+            continue;
+        }
+        // A legacy poll is a local skip, so another worker can pick up the task.
+        if !supports_history && requested_branches {
+            diagnostics.record(Some(task.task_id), "git_history_unsupported");
+            skipped.insert(task.task_id);
+            continue;
+        }
+        let git_enabled = enrolled
+            && state.source_retention.is_some()
+            && state
+                .config
+                .delivery
+                .as_ref()
+                .is_some_and(|d| d.git_http_socket.is_some());
+        let history_available = git_enabled
+            && supports_workspace
+            && runtime.backend_kind == Some(aq_selection::BackendKind::DockerLocal)
+            && modes.contains(&aq_selection::ConfinementMode::Container.capability());
+        workspace.apply_project_defaults(
+            &state.config.projects,
+            policy.project_id,
+            &metadata,
+            history_available && supports_history,
+        );
+        let route_requires_git = route
+            .and_then(|r| r.balancing.as_ref())
+            .and_then(|p| p.qualification.as_ref())
+            .is_some_and(|q| q.capabilities.iter().any(|c| c == "git_history"));
+        workspace.history.optional_history = workspace.read_only_git
+            && !workspace.hosted_postgres
+            && !requested_branches
+            && !route_requires_git;
         #[cfg(feature = "project_environments")]
-        if workspace.read_only_git {
+        if workspace.hosted_postgres {
             let environment = crate::task_workspace_resume::hosted_environment(
                 &record.binding.allowed_environments,
+                &metadata,
             );
             if record
                 .binding
@@ -1417,29 +1667,51 @@ async fn offers(
                 continue;
             }
         }
-        if workspace.read_only_git
-            && (!cfg!(feature = "project_environments")
-                || !supports_workspace
-                || !enrolled
-                || state.source_retention.is_none()
-                || state
-                    .config
-                    .delivery
-                    .as_ref()
-                    .is_none_or(|d| d.git_http_socket.is_none())
-                || runtime.backend_kind != Some(aq_selection::BackendKind::DockerLocal)
-                || !modes.contains(&aq_selection::ConfinementMode::Container.capability())
-                || state
-                    .config
-                    .projects
-                    .hosted_git_postgres_nodes
-                    .get(&auth.id())
-                    != Some(&request.identity.boot_id))
-        {
-            let refusal = OfferRefusal::HostedWorkspaceCapacityUnavailable;
-            crate::role_settings::offer_refused(state, task.task_id, policy.project_id, &refusal)
+        let hosted_workspace_enabled = cfg!(feature = "project_environments") && git_enabled;
+        // Each cause has its own decision, in the order and with the evidence
+        // names of `task.admission.inspect`.
+        let hosted_shortfall = if !workspace.hosted_postgres {
+            None
+        } else if !hosted_workspace_enabled {
+            Some(compose::HostedShortfall::Task(
+                "hosted_workspace_git_home_unavailable",
+            ))
+        } else if runtime.backend_kind != Some(aq_selection::BackendKind::DockerLocal) {
+            Some(compose::HostedShortfall::Node(
+                "hosted_workspace_backend_not_docker_local",
+            ))
+        } else if !modes.contains(&aq_selection::ConfinementMode::Container.capability()) {
+            Some(compose::HostedShortfall::Node(
+                "hosted_workspace_container_confinement_unavailable",
+            ))
+        } else if !supports_workspace {
+            Some(compose::HostedShortfall::Node(
+                "hosted_workspace_bind_paths_unadvertised",
+            ))
+        } else {
+            None
+        };
+        if let Some(shortfall) = hosted_shortfall {
+            if !hosted_workspace_enabled {
+                crate::role_settings::offer_refused(
+                    state,
+                    task.task_id,
+                    policy.project_id,
+                    &OfferRefusal::HostedWorkspaceCapacityUnavailable,
+                )
                 .await;
-            diagnostics.record(Some(task.task_id), refusal.code());
+            } else {
+                compose::hosted_unavailable(
+                    state,
+                    &record.binding,
+                    auth.id(),
+                    task.task_id,
+                    &metadata,
+                    shortfall,
+                )
+                .await;
+            }
+            diagnostics.record(Some(task.task_id), shortfall.code());
             skipped.insert(task.task_id);
             continue;
         }
@@ -1451,7 +1723,7 @@ async fn offers(
         let context = on_heap(|| graph.scheduling_context_current(&task, 1, 1_048_576, state))
             .await
             .map_err(|_| refused("Graph task context read"))?;
-        if context_withheld(
+        if readiness_withheld(
             state,
             graph,
             &diagnostics,
@@ -1479,16 +1751,6 @@ async fn offers(
             )
         };
         let compiled = match on_heap(compile).await {
-            Err(AppError::Conflict(reason))
-                if super::super::policy_retry::refusal_code(&reason).is_some() =>
-            {
-                diagnostics.record(
-                    Some(task.task_id),
-                    super::super::policy_retry::refusal_code(&reason).expect("known retry reason"),
-                );
-                skipped.insert(task.task_id);
-                continue;
-            }
             Err(AppError::SourceObservation(reason)) => {
                 record_source_failure(state, &diagnostics, refused_task, &claim, reason).await;
                 if reason.node_wide() {
@@ -1497,12 +1759,19 @@ async fn offers(
                 skipped.insert(task.task_id);
                 continue;
             }
+            // A hosted workspace shortfall names its cause; any hold is recorded.
+            Err(AppError::Conflict(reason)) if compose::hosted_code(&reason).is_some() => {
+                let code = compose::hosted_code(&reason).unwrap_or("composition_refused");
+                diagnostics.record(Some(task.task_id), code);
+                skipped.insert(task.task_id);
+                continue;
+            }
             // Spec 0014 §6.1: a startup text over its byte limit, or an environment
             // without platform text, is refused and recorded for the task's work
             // read; the poll goes on with the next task.
             Err(AppError::Conflict(reason)) if not_offered(&reason) => {
                 tracing::warn!(task_id = %task.task_id, %reason, "task not offered");
-                diagnostics.record(Some(task.task_id), "composition_refused");
+                diagnostics.record_refused(task.task_id, &reason);
                 skipped.insert(task.task_id);
                 continue;
             }
@@ -1521,16 +1790,10 @@ async fn offers(
             now(state)?,
         )
         .map_err(|_| refused("captured read provenance"))?;
-        let original_ready_node = canonical(
-            &ready
-                .items
-                .iter()
-                .find(|r| r.revision == task)
-                .ok_or_else(|| refused("ready task missing from page"))?
-                .node,
-        )?;
+        let original_ready_node = canonical(node)?;
         claim.stage("initial selection");
-        let decision = on_heap(|| selection(state, &task, &compiled, replacement.as_ref())).await?;
+        let decision =
+            on_heap(|| selection(state, &task, &compiled, replacement.as_ref(), &[])).await?;
         if refused_successor(state, &decision, &diagnostics, successor, &mut skipped).await {
             continue;
         }
@@ -1544,6 +1807,45 @@ async fn offers(
             .iter()
             .find(|p| p.launch.digest == selected.choice.launch_digest)
             .ok_or_else(|| refused("selected launch missing"))?;
+        // Self-repair P46, R16: the node must have passed the project's node_check
+        // for the selected harness, in a sandbox set up as this attempt's. Asked
+        // before launch health, so a failing pair still gets its check: a pass
+        // ends its streak.
+        #[cfg(feature = "project_environments")]
+        if let Some(refusal) = super::qualification::refusal(
+            state,
+            (auth.id(), request.identity.boot_id),
+            policy.project_id,
+            &selected.choice,
+            workspace.hosted_postgres,
+        )
+        .await?
+        {
+            crate::role_settings::offer_refused(state, task.task_id, policy.project_id, &refusal)
+                .await;
+            diagnostics.record(Some(task.task_id), refusal.code());
+            skipped.insert(task.task_id);
+            continue;
+        }
+        // P5: a node and harness past its launch failure streak gets one offer at a time,
+        // spaced by the backoff; the task stays free for every other pair.
+        let pair = (
+            auth.id(),
+            selected.choice.harness.as_str(),
+            request.identity.boot_id,
+        );
+        let defaults = compiled.snapshot.selection_defaults();
+        let failing = super::super::launch_health::backing_off(state, pair, task.task_id, defaults);
+        if let Some(error) = failing.await? {
+            tracing::info!(task_id = %task.task_id, node_id = %auth.id(), harness = %selected.choice.harness, %error,
+                "node and harness past the launch failure streak; task left to other pairs");
+            diagnostics.record(
+                Some(task.task_id),
+                aq_machine_control::launch_health::FAILING,
+            );
+            skipped.insert(task.task_id);
+            continue;
+        }
         let policy_record = effective::record(state, &state.store.pool, policy.project_id).await?;
         if let Some(replacement) = &replacement {
             // Composition and selection must succeed before admission releases
@@ -1554,15 +1856,11 @@ async fn offers(
                     let code = match reason.as_str() {
                         replacement::OWNER_QUESTION_PENDING => replacement::OWNER_QUESTION_PENDING,
                         BLOCKED => BLOCKED,
-                        replacement::RETRY_REQUIRED => replacement::RETRY_REQUIRED,
                         aq_delivery::git_grant::PUBLICATION_REDISPATCH_PENDING => {
                             aq_delivery::git_grant::PUBLICATION_REDISPATCH_PENDING
                         }
                         "delivery_result_held" => "delivery_result_held",
-                        code => match holds::OWNER_GATED_TASK_HOLDS
-                            .into_iter()
-                            .find(|hold| *hold == code)
-                        {
+                        code => match holds::gate_code(code) {
                             Some(hold) => hold,
                             None => return Err(AppError::Conflict(reason)),
                         },
@@ -1572,6 +1870,21 @@ async fn offers(
                     continue;
                 }
                 result => result?,
+            }
+            // This poll or another may have released the predecessor since placement.
+            // Let routing refresh the task before publishing an offer pinned to its revision.
+            if route.is_some_and(|r| r.s == aq_routing::Source::Router) {
+                let placement = on_heap(|| {
+                    crate::routing::placements(state, &record, std::slice::from_ref(item))
+                })
+                .await?;
+                if matches!(
+                    placement.get(&task.task_id),
+                    Some(Placement::Wait | Placement::Reroute)
+                ) {
+                    skipped.insert(task.task_id);
+                    continue;
+                }
             }
             if replacement.needs_release {
                 tracing::info!(
@@ -1588,7 +1901,19 @@ async fn offers(
                 .await?;
         let handoff = match &replacement {
             Some(r) => {
-                on_heap(|| super::super::handoff::successor_base(state, task.task_id, r)).await?
+                match on_heap(|| super::super::handoff::successor_base(state, task.task_id, r))
+                    .await
+                {
+                    // The handoff candidate is not ready: the task is held with
+                    // its recorded reason and nothing starts from the original
+                    // base. A later poll resumes the same candidate.
+                    Err(AppError::Conflict(reason)) if not_offered(&reason) => {
+                        diagnostics.record(Some(task.task_id), "handoff_candidate_not_ready");
+                        skipped.insert(task.task_id);
+                        continue;
+                    }
+                    handoff => handoff?,
+                }
             }
             None => None,
         };
@@ -1611,18 +1936,7 @@ async fn offers(
             }
             None => None,
         };
-        // The policy retry carries its own patch and can follow the moving ref.
-        // Other replacements follow the existing stale-base checks.
         let fresh_base = match replacement.as_ref().filter(|_| retained.is_some()) {
-            Some(_)
-                if compiled.policy_retry.is_some()
-                    && matches!(
-                        policy_record.source,
-                        aq_admission::SourceSelection::NamedRef { .. }
-                    ) =>
-            {
-                true
-            }
             Some(r) if enrolled => {
                 let fresh = || {
                     replacement::fresh_base(state, task.task_id, r.predecessor, &context.context)
@@ -1632,11 +1946,15 @@ async fn offers(
             _ => false,
         };
         let retained = retained.filter(|_| !fresh_base);
-        // Past the fence, a newer revision differs only in placement: export it again.
-        let repin = (retained.as_ref().map(|r| r.token().request().clone()))
-            .filter(|r| r.project_revision != compiled.frozen.project.revision);
+        // Export retained source again under the current settings, or when central aq-git
+        // lost the predecessor's export (its base is then retained again by commit id).
+        let repin = match retained.as_ref().map(|r| r.token().request().clone()) {
+            Some(r) if r.project_revision != compiled.frozen.project.revision => Some(r),
+            Some(r) if on_heap(|| source::retained_export_lost(state, &r)).await => Some(r),
+            _ => None,
+        };
         let mut export_owner = None;
-        let mut keep_export = false;
+        let mut invalid_export = false;
         let stop_poll: Result<bool, AppError> = async {
             let mut recovered_main = None;
             let (token, fact) = if let Some(retained) = retained.filter(|_| repin.is_none()) {
@@ -1645,6 +1963,30 @@ async fn offers(
             } else {
                 // Freeze the configured source, or a fresh export of a fixed commit.
                 let fresh = async {
+                    let runtime =
+                        state
+                            .source_retention
+                            .as_ref()
+                            .ok_or(AppError::SourceObservation(
+                                SourceFailure::GitServiceUnavailable,
+                            ))?;
+                    // Queue before observing source or charging quota. Keep the same
+                    // permit through verification so another export cannot take it.
+                    claim.stage("source export reservation");
+                    let bulk = match runtime.bulk().try_acquire() {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            record_source_failure(
+                                state,
+                                &diagnostics,
+                                refused_task,
+                                &claim,
+                                SourceFailure::ExportCapacityBusy,
+                            )
+                            .await;
+                            runtime.bulk().acquire().await.map_err(|_| AppError::Busy)?
+                        }
+                    };
                     let predecessor = replacement.as_ref().map(|r| r.predecessor);
                     let frozen = &compiled.frozen;
                     claim.stage("initial source read");
@@ -1685,35 +2027,45 @@ async fn offers(
                         frozen,
                     )
                     .map_err(|_| AppError::Internal)?;
-                    // Hold actual capacity through verification. Another operation
-                    // cannot take the slot between the reservation and Git I/O.
-                    let runtime =
-                        state
-                            .source_retention
-                            .as_ref()
-                            .ok_or(AppError::SourceObservation(
-                                SourceFailure::GitServiceUnavailable,
-                            ))?;
-                    let bulk = runtime.bulk().try_acquire().map_err(|_| {
-                        AppError::SourceObservation(SourceFailure::ExportCapacityBusy)
-                    })?;
-                    // Keep this owner through the launch link or fallback release.
+                    // Keep this owner through the launch link or allow a later offer to adopt it.
                     claim.stage("source export ownership");
                     let permit = state
                         .store
                         .offer_export_owners
-                        .try_acquire()
+                        .acquire()
+                        .await
                         .map_err(|_| AppError::Busy)?;
-                    let (owner, operation) =
-                        source_exports::orphans::own_offer(state, operation).await?;
+                    let (owner, operation) = source_exports::orphans::own_scheduled_offer(
+                        state,
+                        operation,
+                        &observed.admission,
+                        task.task_id,
+                        (handoff.is_some() || repin.is_some()).then_some(observed.retention_handle),
+                    )
+                    .await?;
                     export_owner = Some((owner, operation, permit));
-                    keep_export = true;
+                    // Only a named ref's observation may supply missing Git
+                    // LFS bytes. Fixed, handoff and retained work stays local.
+                    let lfs_upstream = match &observed.admission.selection {
+                        SourceSelection::NamedRef { reference } => {
+                            Some(reference.as_str().to_owned())
+                        }
+                        SourceSelection::Immutable { .. } => None,
+                    };
                     claim.stage("source export reservation");
                     let reserved = on_heap(|| {
                         reservation(state, &compiled, operation, task.task_id, observed, &bulk)
                     });
                     Ok(match reserved.await? {
                         source_exports::Reservation::Pending(token) => {
+                            // Git LFS L9d: the export covers the revision's
+                            // tracked objects, so they must be in central
+                            // custody before the first export.
+                            claim.stage("source Git LFS custody");
+                            on_heap(|| {
+                                lfs_custody(state, token.request(), lfs_upstream.as_deref())
+                            })
+                            .await?;
                             claim.stage("source export verification");
                             claim.waiting_for_git("artifact.export verification", operation);
                             let fact = on_heap(|| {
@@ -1721,7 +2073,7 @@ async fn offers(
                             })
                             .await
                             .map_err(|error| {
-                                keep_export = !matches!(error, AppError::Conflict(_));
+                                invalid_export = matches!(error, AppError::Conflict(_));
                                 export_error(error)
                             })?;
                             // A failed commit can leave either a pending row
@@ -1729,7 +2081,6 @@ async fn offers(
                             on_heap(|| source_exports::finalize(state, &token, &fact))
                                 .await
                                 .map_err(export_error)?;
-                            keep_export = false;
                             (token, fact)
                         }
                         source_exports::Reservation::Verified {
@@ -1741,13 +2092,27 @@ async fn offers(
                                 &canonical_verified,
                             )
                             .map_err(export_error)?;
-                            keep_export = false;
                             (reservation, fact)
                         }
                     })
                 }
                 .await;
                 match fresh {
+                    // Git LFS assets the export needs are unavailable: an
+                    // exact, recorded refusal of this task only.
+                    Err(AppError::WorkspaceSource(detail)) => {
+                        let refusal = OfferRefusal::WorkspaceSourceUnavailable { detail };
+                        crate::role_settings::offer_refused(
+                            state,
+                            task.task_id,
+                            policy.project_id,
+                            &refusal,
+                        )
+                        .await;
+                        diagnostics.record(Some(task.task_id), refusal.code());
+                        skipped.insert(task.task_id);
+                        return Ok(false);
+                    }
                     // Another live owner exports exactly this source: no second
                     // reservation; the task waits for a later poll.
                     Err(AppError::Conflict(reason))
@@ -1821,10 +2186,6 @@ async fn offers(
                 };
                 if let Some(reason) = inventory_renewal::wait(&mut snapshot, read).await? {
                     diagnostics.record(Some(task.task_id), reason);
-                    // Keep the verified export for the next poll, which derives the
-                    // same operation and reuses it instead of repeating a slow export.
-                    // Unclaimed, housekeeping releases it after the orphan grace.
-                    drop(export_owner.take());
                     return Ok(true);
                 }
             }
@@ -1847,7 +2208,7 @@ async fn offers(
             let context = on_heap(|| graph.scheduling_context_current(&task, 1, 1_048_576, state))
                 .await
                 .map_err(|_| refused("Graph context recheck"))?;
-            if context_withheld(
+            if readiness_withheld(
                 state,
                 graph,
                 &diagnostics,
@@ -1875,17 +2236,6 @@ async fn offers(
                 )
             };
             let mut compiled = match on_heap(compile).await {
-                Err(AppError::Conflict(reason))
-                    if super::super::policy_retry::refusal_code(&reason).is_some() =>
-                {
-                    diagnostics.record(
-                        Some(task.task_id),
-                        super::super::policy_retry::refusal_code(&reason)
-                            .expect("known retry reason"),
-                    );
-                    skipped.insert(task.task_id);
-                    return Ok(false);
-                }
                 Err(AppError::SourceObservation(reason)) => {
                     record_source_failure(state, &diagnostics, refused_task, &claim, reason).await;
                     if reason.node_wide() {
@@ -1894,8 +2244,14 @@ async fn offers(
                     skipped.insert(task.task_id);
                     return Ok(false);
                 }
+                Err(AppError::Conflict(reason)) if compose::hosted_code(&reason).is_some() => {
+                    let code = compose::hosted_code(&reason).unwrap_or("composition_refused");
+                    diagnostics.record(Some(task.task_id), code);
+                    skipped.insert(task.task_id);
+                    return Ok(false);
+                }
                 Err(AppError::Conflict(reason)) if not_offered(&reason) => {
-                    diagnostics.record(Some(task.task_id), "composition_refused");
+                    diagnostics.record_refused(task.task_id, &reason);
                     skipped.insert(task.task_id);
                     return Ok(false);
                 }
@@ -1948,9 +2304,71 @@ async fn offers(
             if let Some(renewed) = renewed {
                 compiled.frozen = *renewed;
             }
-            claim.stage("final selection");
-            let decision =
-                on_heap(|| selection(state, &task, &compiled, replacement.as_ref())).await?;
+            claim.stage("workspace source selection");
+            let checked = on_heap(|| {
+                build::checkout(
+                    state,
+                    &compiled,
+                    &source,
+                    &task,
+                    &context.context,
+                    &workspace,
+                    generation,
+                    enrolled,
+                )
+            })
+            .await;
+            let checked = match checked {
+                // Source preparation changed the task's standing child
+                // sources: the next poll replans from the changed scope.
+                Err(AppError::Conflict(reason))
+                    if reason == crate::task_workspace_resume::CHANGED =>
+                {
+                    diagnostics.record(Some(task.task_id), crate::task_workspace_resume::CHANGED);
+                    skipped.insert(task.task_id);
+                    return Ok(false);
+                }
+                // A recorded, actionable refusal (for example a child source
+                // the parent commit cannot mount): skip only this task.
+                Err(AppError::Conflict(reason)) if not_offered(&reason) => {
+                    let code = if reason.starts_with("offer_refused submodule_source") {
+                        "submodule_source"
+                    } else {
+                        "offer_refused"
+                    };
+                    diagnostics.record(Some(task.task_id), code);
+                    skipped.insert(task.task_id);
+                    return Ok(false);
+                }
+                checked => checked,
+            };
+            let source_selection = async {
+                let (workspace, git) = checked?;
+                claim.stage("final selection");
+                let requirements = workspace.extensions.required();
+                let decision = on_heap(|| {
+                    selection(state, &task, &compiled, replacement.as_ref(), &requirements)
+                })
+                .await?;
+                Ok::<_, AppError>((workspace, git, decision))
+            }
+            .await;
+            let (workspace, git, decision) = match source_selection {
+                Err(AppError::WorkspaceSource(detail)) => {
+                    let refusal = OfferRefusal::WorkspaceSourceUnavailable { detail };
+                    crate::role_settings::offer_refused(
+                        state,
+                        task.task_id,
+                        policy.project_id,
+                        &refusal,
+                    )
+                    .await;
+                    diagnostics.record(Some(task.task_id), refusal.code());
+                    skipped.insert(task.task_id);
+                    return Ok(false);
+                }
+                result => result?,
+            };
             if refused_successor(state, &decision, &diagnostics, successor, &mut skipped).await {
                 return Ok(false);
             }
@@ -1976,10 +2394,14 @@ async fn offers(
                         generation,
                         enrolled,
                         supports_git_author,
-                        workspace: &workspace,
+                        workspace,
+                        git,
                     })
                 })
                 .await?;
+                if let Some(reason) = built.workspace.blocker(supports_workspace) {
+                    return Err(refused(reason));
+                }
                 if !built
                     .native
                     .offered
@@ -1993,7 +2415,10 @@ async fn offers(
                     return Err(refused("manifest confinement capability mismatch"));
                 }
                 let need = &built.native.offered.offer.manifest.resources;
-                let need = Slot::new(need.cpu_millis, need.memory_bytes, fact.bundle_bytes());
+                let disk = fact
+                    .bundle_bytes()
+                    .saturating_add(built.workspace.extensions.extra_disk_bytes());
+                let need = Slot::new(need.cpu_millis, need.memory_bytes, disk);
                 let have = &request.available;
                 let have = Slot::new(have.cpu_millis, have.memory_bytes, have.disk_bytes);
                 if let Some(short) = need.short_on(have, auth.id()) {
@@ -2005,16 +2430,22 @@ async fn offers(
                         &short,
                     )
                     .await;
+                    if built.workspace.extensions.source_bytes.is_some() {
+                        return Ok(publication::Outcome::TaskBlocked(
+                            "slot_resources_insufficient",
+                        ));
+                    }
                     return Err(refused("slot resources insufficient"));
                 }
                 claim.stage("retained source inspection");
                 claim.waiting_for_git("retention.inspect", source_operation);
-                let inspection = on_heap(|| profiled_base::inspect_retained(state, &token, &fact))
-                    .await
-                    .map_err(|error| {
-                        keep_export = matches!(error, AppError::UpdatesUnavailable(_));
-                        export_error(error)
-                    })?;
+                let inspection =
+                    on_heap(|| profiled_base::inspect_retained_for_offer(state, &token, &fact))
+                        .await
+                        .map_err(|error| {
+                            invalid_export = matches!(error, AppError::Conflict(_));
+                            export_error(error)
+                        })?;
                 // Publish only while the owner lock still fences orphan cleanup:
                 // PostgreSQL ends an owner idle past `OWNER_IDLE`.
                 if let Some((owner, ..)) = export_owner.as_mut() {
@@ -2032,16 +2463,6 @@ async fn offers(
                     tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
                     offer = on_heap(publish).await;
                 }
-                // The offer can expire before the inspection does, or while
-                // publication waits for locks. Keep only the immutable export.
-                // The next poll must rebuild the offer and inspect it again.
-                keep_export = matches!(
-                    offer,
-                    Ok(publication::Outcome::Expired)
-                        | Err(AppError::SourceObservation(
-                            SourceFailure::ObservationExpired
-                        ))
-                );
                 offer
             };
             let offer = Box::pin(assemble).await;
@@ -2054,14 +2475,16 @@ async fn offers(
             // The publication transaction rolled back. Keep polling other tasks and
             // reconsider this task with fresh capacity on a later poll.
             let offer = match offer {
-                Err(AppError::Conflict(reason))
-                    if super::super::policy_retry::refusal_code(&reason).is_some() =>
-                {
-                    diagnostics.record(
-                        Some(task.task_id),
-                        super::super::policy_retry::refusal_code(&reason)
-                            .expect("known retry reason"),
-                    );
+                Err(AppError::WorkspaceSource(detail)) => {
+                    let refusal = OfferRefusal::WorkspaceSourceUnavailable { detail };
+                    crate::role_settings::offer_refused(
+                        state,
+                        task.task_id,
+                        policy.project_id,
+                        &refusal,
+                    )
+                    .await;
+                    diagnostics.record(Some(task.task_id), refusal.code());
                     skipped.insert(task.task_id);
                     return Ok(false);
                 }
@@ -2074,6 +2497,13 @@ async fn offers(
                     if aq_swarm_settings::admission::is_wait_reason(&reason) =>
                 {
                     diagnostics.record(Some(task.task_id), "admission_wait");
+                    skipped.insert(task.task_id);
+                    return Ok(false);
+                }
+                // Assembly recorded a typed hold (requested Git history or a
+                // retained verification result): skip only this task.
+                Err(AppError::Conflict(reason)) if not_offered(&reason) => {
+                    diagnostics.record_refused(task.task_id, &reason);
                     skipped.insert(task.task_id);
                     return Ok(false);
                 }
@@ -2092,15 +2522,19 @@ async fn offers(
                 }
                 #[cfg(feature = "project_environments")]
                 publication::Outcome::HostedWorkspaceUnavailable => {
-                    let refusal = OfferRefusal::HostedWorkspaceCapacityUnavailable;
-                    crate::role_settings::offer_refused(
+                    let shortfall = compose::HostedShortfall::Node(
+                        "hosted_workspace_template_not_ready_on_boot",
+                    );
+                    compose::hosted_unavailable(
                         state,
+                        &record.binding,
+                        auth.id(),
                         task.task_id,
-                        policy.project_id,
-                        &refusal,
+                        &metadata,
+                        shortfall,
                     )
                     .await;
-                    diagnostics.record(Some(task.task_id), refusal.code());
+                    diagnostics.record(Some(task.task_id), shortfall.code());
                     skipped.insert(task.task_id);
                     return Ok(false);
                 }
@@ -2135,11 +2569,10 @@ async fn offers(
         }
         .await;
         if let Some((owner, operation, _permit)) = export_owner {
-            if keep_export {
-                // Keep the immutable intent charged until a later owning poll
-                // can replay it, or the existing orphan policy settles it.
-                owner.rollback().await.map_err(db)?;
-            } else {
+            // Release only an export Git refused. A valid one stays charged for
+            // the next offer on this base to adopt; orphan reconciliation settles
+            // it if no offer does.
+            if invalid_export {
                 claim.stage("source export release");
                 on_heap(|| {
                     source_exports::orphans::release_offer(
@@ -2150,6 +2583,8 @@ async fn offers(
                     )
                 })
                 .await?;
+            } else if let Err(error) = owner.rollback().await {
+                tracing::warn!(%operation, %error, "source export ownership rollback failed");
             }
         }
         if stop_poll? {
@@ -2165,6 +2600,23 @@ mod tests {
         agent_access::scheduling::{GraphReadStamp, ReadyPage, ReadyTask},
         profiled_execution::no_grant::AttemptCounts,
     };
+
+    #[test]
+    fn composition_refusals_record_their_own_cause() {
+        let offer = aq_role_settings::refusals::OfferRefusal::RouteApprovalMissing.refusal();
+        let binding = format!(
+            "{}node_not_eligible,environment_denied",
+            compose::INELIGIBLE
+        );
+        assert!(not_offered(&offer) && not_offered(&binding));
+        assert_eq!(refusal_cause(&offer), "route_approval_missing");
+        assert_eq!(
+            refusal_cause(&binding),
+            "node_not_eligible,environment_denied"
+        );
+        let long = format!("{}{}", compose::INELIGIBLE, "x".repeat(200));
+        assert_eq!(refusal_cause(&long).len(), 96);
+    }
 
     fn ready(count: usize) -> ReadyPage {
         let workspace_id = Uuid::new_v4();
@@ -2260,12 +2712,16 @@ mod tests {
                 started: 1,
                 history: 1,
                 never_granted: 0,
+                admission_races: 0,
+                launch_failures: 0,
                 max_never_granted: 8,
             },
             AttemptCounts {
                 started: 0,
                 history: 8,
                 never_granted: 8,
+                admission_races: 0,
+                launch_failures: 0,
                 max_never_granted: 8,
             },
             // An owner-verified never-granted closure may retry below the cap.
@@ -2273,6 +2729,8 @@ mod tests {
                 started: 0,
                 history: 1,
                 never_granted: 1,
+                admission_races: 0,
+                launch_failures: 0,
                 max_never_granted: 8,
             },
         ];
@@ -2531,6 +2989,8 @@ mod tests {
             started: 1,
             history: 1,
             never_granted: 0,
+            admission_races: 0,
+            launch_failures: 0,
             max_never_granted: 8,
         };
         assert!(replacement::precheck(&held).is_none());

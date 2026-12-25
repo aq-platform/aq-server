@@ -1,28 +1,37 @@
-//! Retry authority for a predecessor that produced a result. The B4 receipts
-//! establish that replacing it is safe; delivery or a retry must authorize it.
+//! Release authority for a predecessor that produced a result. The B4 receipts
+//! establish that replacing it is safe; delivery, an owner retry or a fresh
+//! start must authorize it. Until then its result waits on delivery.
 use crate::error::{AppError, db};
 use aq_delivery::result_guard::RECORDED_POLICY_RETRY_SQL;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-pub(crate) const RETRY_REQUIRED: &str = "replacement_result_retry_required";
+/// The store format that records delivery hold reclaims.
+const RECLAIM_FORMAT: i32 = 357;
 
-pub(crate) async fn result_retry_hold(
+pub(crate) async fn result_hold(
     conn: &mut PgConnection,
     task: Uuid,
     predecessor: Option<Uuid>,
 ) -> Result<Option<&'static str>, AppError> {
     // Historical stores retain their original scheduling contract. These
     // joins use the current owner-hold, retry, and checkpoint schema.
-    let current: bool =
-        sqlx::query_scalar("SELECT value::int >= $1 FROM meta WHERE key='state_format_version'")
-            .bind(aq_machine_control::holds::OWNER_HOLDS_FORMAT as i32)
+    let format: i32 =
+        sqlx::query_scalar("SELECT value::int FROM meta WHERE key='state_format_version'")
             .fetch_one(&mut *conn)
             .await
             .map_err(db)?;
-    if !current {
+    if format < aq_machine_control::holds::OWNER_HOLDS_FORMAT as i32 {
         return Ok(None);
     }
+    // A delivery hold release that reclaimed a retried attempt's claim
+    // (Task aaa2b304) withdraws that retry while the attempt holds the task
+    // again: its result waits on delivery as before the retry.
+    let reclaimed = if format >= RECLAIM_FORMAT {
+        "(p.holds_task AND EXISTS(SELECT 1 FROM delivery_admission_reclaims r WHERE r.attempt_id=p.attempt_id))"
+    } else {
+        "FALSE"
+    };
     let single_start = match predecessor {
         Some(attempt) => aq_machine_control::owner_retry::single_start_lineage(conn, task, attempt)
             .await
@@ -32,7 +41,7 @@ pub(crate) async fn result_retry_hold(
     let generation = aq_machine_control::current_lineage_sql!(generation "a");
     let block: Option<Option<String>> = sqlx::query_scalar(&format!(
         "WITH prior AS (
-           SELECT a.attempt_id,{generation} AS generation
+           SELECT a.attempt_id,a.holds_task,{generation} AS generation
            FROM execution_attempts a JOIN profiled_launches l USING(attempt_id)
            WHERE a.task_id=$1 AND ($2::uuid IS NULL OR a.attempt_id=$2)
              AND (a.holds_task OR NOT profiled_never_granted_valid(a.attempt_id))
@@ -43,8 +52,8 @@ pub(crate) async fn result_retry_hold(
            -- Never-granted offers keep the approval available to one start.
            WHEN $2::uuid IS NOT NULL AND EXISTS(SELECT 1 FROM execution_attempts a WHERE a.task_id=$1
              AND a.kind='profiled_v1' AND {generation}>p.generation
-             AND (a.holds_task OR NOT profiled_never_granted_valid(a.attempt_id))) THEN 'retry'
-           WHEN EXISTS(
+             AND (a.holds_task OR NOT profiled_never_granted_valid(a.attempt_id))) THEN 'held'
+           WHEN (NOT {reclaimed} AND (EXISTS(
              SELECT 1 FROM owner_task_retry_intents i
              WHERE i.task_id=$1 AND i.predecessor=p.attempt_id AND i.released_at IS NOT NULL
            ) OR EXISTS(
@@ -54,9 +63,10 @@ pub(crate) async fn result_retry_hold(
                AND o.recorded_at_ms>=COALESCE((extract(epoch FROM q.created_at)*1000)::bigint,0)
            ) OR EXISTS(
              SELECT 1 FROM task_fresh_starts f WHERE f.task_id=$1 AND f.attempt_id=p.attempt_id
-           ) OR x.receipt->>'reason'<>'hold_expired' THEN NULL
+           ))) OR x.attempt_id IS NOT NULL THEN NULL
+           -- Any disposition ends the lineage, an old hold expiry too: nothing
+           -- else would wake its released result.
            WHEN d.decision='held' THEN 'held'
-           WHEN x.attempt_id IS NOT NULL AND h.report_id IS NOT NULL THEN 'retry'
            -- Delivery can project an earlier return after redispatch. Only the
            -- settlement establishes when policy authorized the retry.
            WHEN q.created_at IS NOT NULL AND
@@ -73,10 +83,20 @@ pub(crate) async fn result_retry_hold(
            WHEN EXISTS(SELECT 1 FROM checkpoint_continuation_requests c
                        WHERE c.predecessor=p.attempt_id) THEN NULL
            WHEN EXISTS(SELECT 1 FROM attempt_handoffs f WHERE f.attempt_id=p.attempt_id) THEN NULL
-           WHEN $3 THEN 'retry'
+           -- A silence stop below the replacement ceiling leaves its attempt to be
+           -- replaced (R23). A cancelled attempt's report is never accepted, so no
+           -- delivery of it is awaited; at the ceiling the quarantine holds the task.
+           WHEN EXISTS(SELECT 1 FROM profiled_cancellations c
+                       WHERE c.attempt_id=p.attempt_id AND c.reason='harness_silence')
+             AND NOT EXISTS(SELECT 1 FROM stall_quarantines q WHERE q.attempt_id=p.attempt_id)
+             THEN NULL
+           -- Delivery's own return starts the next attempt after an owner retry
+           -- too: its playbook counts returns against the project's max_returns.
+           WHEN s.evidence->>'decision'='work.return' AND {RECORDED_POLICY_RETRY_SQL} THEN NULL
+           WHEN $3 THEN 'held'
            WHEN {RECORDED_POLICY_RETRY_SQL} THEN NULL
            WHEN h.report_id IS NULL THEN NULL
-           ELSE 'retry'
+           ELSE 'held'
          END
          FROM prior p LEFT JOIN profiled_result_heads h USING(attempt_id)
          LEFT JOIN delivery_decisions d ON d.result_id=h.report_id AND d.task_id=$1
@@ -91,10 +111,9 @@ pub(crate) async fn result_retry_hold(
     .fetch_optional(conn)
     .await
     .map_err(db)?;
-    Ok(match block.flatten().as_deref() {
-        Some("held") => Some("delivery_result_held"),
-        Some("redispatch") => Some(aq_delivery::git_grant::PUBLICATION_REDISPATCH_PENDING),
-        Some(_) => Some(RETRY_REQUIRED),
-        None => None,
-    })
+    // Without delivery's return or an owner's release the result waits on delivery.
+    Ok(block.flatten().map(|code| match code.as_str() {
+        "redispatch" => aq_delivery::git_grant::PUBLICATION_REDISPATCH_PENDING,
+        _ => "delivery_result_held",
+    }))
 }

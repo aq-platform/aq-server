@@ -149,6 +149,10 @@ fn route_constants() -> BTreeMap<(&'static str, &'static str), String> {
             "/v1/worker/profiled/material/refresh".to_string(),
         ),
         (
+            ("dependency_findings.rs", "PATH"),
+            registry_agent_path("task.dependency.report"),
+        ),
+        (
             ("terminal_retention.rs", "contract::ROUTE"),
             aq_profiled_state::terminal_retention::ROUTE.to_string(),
         ),
@@ -202,7 +206,8 @@ fn mounted() -> BTreeMap<String, BTreeSet<String>> {
                 continue;
             }
             if !cfg!(feature = "research_loops")
-                && path.ends_with("profiled_execution/project_execution.rs")
+                && (path.ends_with("profiled_execution/project_execution.rs")
+                    || path.ends_with("src/research.rs"))
             {
                 continue;
             }
@@ -364,7 +369,9 @@ mod tests {
 /// Node routes reviewed here rather than in the published `routes.json`,
 /// which documents the default build: spec 0017's builder and environment
 /// routes under the node credential (`worker_api::authenticate_context`;
-/// claim and complete only for the `template-build` worker group), mounted
+/// claim and complete only for the nodes the Setting
+/// `global.environments.builders` lists; qualify
+/// and its completion for the node's own node_check jobs), mounted
 /// only with `project_environments`. They join `routes.json` when the
 /// feature is removed.
 fn reviewed_node_route(path: &str) -> bool {
@@ -375,6 +382,8 @@ fn reviewed_node_route(path: &str) -> bool {
                 | "/v1/worker/environments/ready"
                 | "/v1/worker/environments/claim"
                 | "/v1/worker/environments/complete"
+                | "/v1/worker/environments/qualify"
+                | "/v1/worker/environments/qualify/complete"
         )
 }
 
@@ -536,13 +545,9 @@ fn the_project_environments_contract_adds_needs() {
     assert_eq!(c.grant, Some(aq_agent_grants::op::TASK_EDIT));
     let owner = c.owner.expect("an owner route");
     assert!(c.agent.is_none());
-    // With full access every owner command also reaches supervisors through
-    // the owner bridge.
+    // Every owner command also reaches supervisors through the owner bridge.
     let bridged = format!("{}{}", aq_command_registry::OWNER_PREFIX, owner.path);
-    assert_eq!(
-        c.supervisor.map(|r| r.path.to_owned()),
-        cfg!(feature = "supervisor_full_access").then_some(bridged)
-    );
+    assert_eq!(c.supervisor.map(|r| r.path.to_owned()), Some(bridged));
     let schema = actions();
     let kinds = schema["$defs"]["ActionRequest"]["oneOf"]
         .as_array()
@@ -573,7 +578,6 @@ fn milestone_commands_are_published_with_their_scoped_routes() {
     let registry = aq_server::commands::registry();
     let policy = registry.get("task.milestone.set").unwrap();
     assert!(policy.owner.is_some());
-    #[cfg(feature = "supervisor_full_access")]
     assert_eq!(
         policy.supervisor.unwrap().path,
         "/v1/supervisor/owner/api/v1/actions"
@@ -663,4 +667,35 @@ fn task_parent_set_is_discovered_and_described_for_the_supervisor() {
         published["commands"].as_array().unwrap().contains(&entry),
         "task.parent.set is missing from commands.json or has drifted"
     );
+}
+
+#[test]
+fn retired_settings_commands_keep_the_dashboard_routes() {
+    let mounted = mounted();
+    for path in [
+        "/api/manual-agents/workers/{node}/projects/{project}/slots",
+        "/api/settings/authoring-limits",
+        "/api/settings/delivery-limits",
+        "/api/settings/global-supervisor-document",
+        "/api/settings/intelligence-profiles",
+        "/api/settings/internal-work",
+        "/api/settings/internal-work/operations/{id}",
+        "/api/settings/node-limits",
+        "/api/settings/observation-limits",
+        "/api/settings/performance/delivery/{id}",
+        "/api/settings/profiles/limits",
+        "/api/settings/routing",
+        "/api/settings/selection-defaults",
+        "/api/settings/source-retention-limits",
+        "/api/settings/supervisor-document",
+        "/api/settings/supervisor-limits",
+        "/api/supervisors/{id}/control",
+    ] {
+        assert!(mounted.contains_key(path), "{path}");
+        assert_eq!(
+            routes::classify(aq_server::commands::registry(), path),
+            Some(Class::OwnerAdmin),
+            "{path}"
+        );
+    }
 }

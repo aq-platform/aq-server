@@ -13,7 +13,7 @@ pub async fn holding_executions(
         return Ok(Vec::new());
     }
     let rows = sqlx::query(
-        "SELECT e.task_id,e.attempt_id,e.session_id,e.node_id,COALESCE(h.state->>'status',e.state->>'status','unknown') AS status, \
+        "SELECT e.task_id,e.attempt_id,e.session_id,e.node_id,e.worker_build,COALESCE(h.state->>'status',e.state->>'status','unknown') AS status, \
          COALESCE((e.state#>>'{offer,binding,assignment_generation}')::BIGINT,(e.state#>>'{offer,attempt,generation}')::BIGINT) AS assignment_generation, \
          (SELECT max(o.recorded_at_ms) FROM observation_events o WHERE o.attempt_id=e.attempt_id) AS last_event_at_ms, \
          CASE WHEN q.reason='harness_silence' THEN q.held || jsonb_build_object( \
@@ -46,6 +46,7 @@ pub async fn holding_executions(
             let mut execution = json!({
                 "task_id": row.try_get::<Uuid, _>("task_id")?,
                 "attempt_id": attempt,
+                "worker_build": row.try_get::<Option<Value>, _>("worker_build")?,
                 "session_id": row.try_get::<Uuid, _>("session_id")?,
                 "status": row.try_get::<String, _>("status")?,
                 // Where the attempt runs and when the server last recorded any event of it (null:
@@ -170,7 +171,14 @@ pub async fn recorded_hold(
 ) -> Option<Value> {
     let h = current?;
     let phrase = aq_machine_control::holds::phrase(&h.reason);
-    let mut shown = task_hold(h.attempt_id, &h.status, &h.reason, &phrase);
+    let mut shown = task_hold(
+        h.attempt_id.unwrap_or_default(),
+        &h.status,
+        &h.reason,
+        &phrase,
+    );
+    shown["attempt_id"] = json!(h.attempt_id);
+    shown["ends_on"] = json!(aq_machine_control::holds::ends_on_words(&h.ends_on));
     if h.reason == "stall_quarantined"
         && execution["stall"]["reason"] == "harness_silence"
         && execution["stall"]["task_claim"] == json!(h.attempt_id)
@@ -181,7 +189,8 @@ pub async fn recorded_hold(
         );
     }
     if aq_machine_control::holds::is_budget_hold(&h.reason)
-        && let Some(evidence) = delivery::budget_evidence(pool, project, task, h.attempt_id).await
+        && let Some(attempt) = h.attempt_id
+        && let Some(evidence) = delivery::budget_evidence(pool, project, task, attempt).await
     {
         let mut shown = shown;
         if let Some(Value::String(message)) = shown.get_mut("message") {
@@ -203,6 +212,14 @@ pub fn task_hold(attempt_id: Uuid, status: &str, code: &str, phrase: &str) -> Va
         reason["wake_condition"] = json!("owner_retry_authorized");
         reason["message"] = json!(format!(
             "{message} The project owner can authorize a retry."
+        ));
+    } else if code == aq_machine_control::fresh::HANDOFF_HOLD
+        || code == aq_machine_control::fresh::SOURCE_HOLD
+    {
+        reason["blocker_owner"] = json!("project_owner");
+        reason["wake_condition"] = json!("owner_retry_authorized");
+        reason["message"] = json!(format!(
+            "{message} The project owner can retry it with fresh=true; its next attempt then starts from the project's current source."
         ));
     }
     reason
@@ -229,7 +246,13 @@ pub fn delivery_hold(hold: &Hold, result: Uuid, reason: &str, evidence: Option<&
         &format!("{why} for result {result}"),
     );
     shown["result_id"] = json!(result);
-    if matches!(reason, OWNER_DRAFT | ACTORLESS_LINEAGE) {
+    if reason == OWNER_DRAFT {
+        shown["blocker_owner"] = json!("project_owner");
+        shown["wake_condition"] = json!("pull_request_ready_for_review");
+        shown["message"] = json!(format!(
+            "Delivery is holding result {result} because {why}. AQ asks GitHub again on its delivery interval and goes on by itself when the pull request is marked ready for review or closed. The project owner or a supervisor can also request publication of this result."
+        ));
+    } else if reason == ACTORLESS_LINEAGE {
         shown["blocker_owner"] = json!("project_owner");
         shown["wake_condition"] = json!("owner_retry_authorized");
         shown["message"] = json!(format!(
@@ -257,7 +280,7 @@ pub fn delivery_hold(hold: &Hold, result: Uuid, reason: &str, evidence: Option<&
         shown["blocker_owner"] = json!("repository_maintainer");
         shown["wake_condition"] = json!("forge_branch_matches_result_or_publish_lease");
         shown["message"] = json!(format!(
-            "Delivery is holding result {result} after a branch publication conflict. AQ rechecks the forge branch on its delivery interval and resumes when the result is present or the lease is usable."
+            "Delivery is holding result {result} after a branch publication conflict. AQ rechecks the forge branch on its delivery interval and resumes when the result is present or the lease is usable. When the forge branch moved to a head the retained result descends from, the owner, global supervisor or project supervisor can run result.publication.re_lease for this result to lease on that head and publish the result as a fast-forward; it refuses, naming both commits, when the result does not descend from it."
         ));
     }
     if let Some(evidence) = evidence {
@@ -298,9 +321,12 @@ pub async fn attempt_recovery_wait(pool: &PgPool, h: &Hold) -> Option<Value> {
     if !h.stopped && h.status != "cancelling" {
         return None;
     }
-    let (stop, closure, has_result): (Option<String>, Option<Vec<u8>>, bool) = sqlx::query_as(
+    type Row = (Option<String>, Option<Vec<u8>>, bool, bool);
+    let (stop, closure, has_result, source_not_found): Row = sqlx::query_as(
         "SELECT a.state#>>'{stop,kind}', c.request_bytes,
-            EXISTS(SELECT 1 FROM profiled_result_reports r WHERE r.attempt_id=e.attempt_id)
+            EXISTS(SELECT 1 FROM profiled_result_reports r WHERE r.attempt_id=e.attempt_id),
+            EXISTS(SELECT 1 FROM stopped_attempt_settlements s WHERE s.attempt_id=e.attempt_id
+                     AND s.source_disposition='source_not_found')
          FROM execution_attempts e JOIN profiled_authority_hot a USING(attempt_id)
          LEFT JOIN profiled_launch_closures c USING(attempt_id)
          WHERE e.attempt_id=$1 AND e.holds_task",
@@ -309,6 +335,9 @@ pub async fn attempt_recovery_wait(pool: &PgPool, h: &Hold) -> Option<Value> {
     .fetch_optional(pool)
     .await
     .ok()??;
+    if source_not_found && !has_result && stop.as_deref() == Some("stopped") {
+        return Some(source_not_found_reason(h.attempt_id));
+    }
     let proof = closure.and_then(|bytes| {
         serde_json::from_slice::<aq_admission::granted_closure::Request>(&bytes)
             .ok()
@@ -316,6 +345,16 @@ pub async fn attempt_recovery_wait(pool: &PgPool, h: &Hold) -> Option<Value> {
             .map(|request| request.evidence.proves_never_started())
     });
     recovery_reason(h.attempt_id, stop.as_deref(), proof, has_result)
+}
+
+/// A stopped attempt without a recorded result whose task branch aq-git did not
+/// show within the server's verification bound (`source_not_found`): the
+/// server no longer waits for the slot, and the lineage is the project
+/// supervisor's decision.
+pub(crate) fn source_not_found_reason(attempt: Uuid) -> Value {
+    json!({"code": "stopped_source_not_found", "attempt_id": attempt,
+        "blocker_owner": "project_supervisor", "wake_condition": "owner_lineage_decision",
+        "message": "The attempt stopped without a recorded result and AQ did not find its task branch in aq-git within the verification bound. AQ refuses a late result whose pushed head aq-git cannot confirm, so the worker frees the slot. Read attempt.show, then restore the branch in aq-git (AQ still reads it on each pass), or use task.retry with fresh=true or attempt.abandon."})
 }
 
 pub(crate) fn recovery_reason(
@@ -337,11 +376,13 @@ pub(crate) fn recovery_reason(
             "closed_launch_settlement",
             "AQ will check the original launch closure, retained source, and effects before freeing the claim.",
         ),
+        // Task 7d3c1e52: the server settles a stopped attempt's effects and
+        // source custody (`stopped_settlement`); no worker receipt is awaited.
         (Some("stopped"), _, false) => (
             "stopped_result_recovery_pending",
-            "aq_worker",
+            "aq_scheduler",
             "stopped_result_reconciled",
-            "The attempt stopped without a recorded result. The worker needs to reconcile the retained workspace and the stopped result.",
+            "The attempt stopped without a recorded result. AQ settles its effects from the operation ledger and its source custody from aq-git once the worker frees the slot.",
         ),
         _ => return None,
     };
@@ -462,7 +503,7 @@ pub async fn owner_retry_wait(pool: &PgPool, project: Uuid, task: Uuid) -> Optio
             "AQ will recheck the approved retry once the original attempt's effects have settled.",
         ),
         (true, Some("replacement_source_retention_unknown")) => (
-            "aq_worker",
+            "aq_git",
             "original_source_retained",
             "AQ will recheck the approved retry once it can verify retention of the original attempt's source.",
         ),
@@ -537,27 +578,4 @@ pub(crate) fn launch_overdue_reason(o: &aq_machine_control::lapse::Overdue) -> V
     json!({"code":"launch_overdue","attempt_id":o.attempt_id,"node_id":o.node_id,
         "blocker_owner":"aq_scheduler","wake_condition":"launch_overdue_settlement",
         "message":message})
-}
-
-/// The derived wake for repeated worker interruptions or verified nonstarts.
-pub async fn launch_retry_wait(pool: &PgPool, task: Uuid, now_ms: i64) -> Option<Value> {
-    use aq_profiled_state::{replacement, replacement_sql};
-    let now = u64::try_from(now_ms).ok()?;
-    let mut conn = pool.acquire().await.ok()?;
-    let priors = replacement_sql::load(&mut conn, task).await.ok()?;
-    if priors.len() < 2 {
-        return None;
-    }
-    let settings = aq_role_settings::selection_defaults(&mut conn).await.ok()?;
-    let (attempt, next) = replacement::launch_retry_after(&priors, settings.launch_retry_backoff)?;
-    (now < next).then(|| {
-        json!({
-            "code": replacement::LAUNCH_BACKOFF,
-            "attempt_id": attempt,
-            "message": "Repeated verified worker failures delayed the next attempt. AQ will recheck worker placement after the backoff.",
-            "blocker_owner": "aq_scheduler",
-            "wake_condition": "launch_retry_backoff_elapsed",
-            "next_check_at_ms": next,
-        })
-    })
 }

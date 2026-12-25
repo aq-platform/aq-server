@@ -9,12 +9,15 @@ use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 /// A synthetic aq-git that answers `ref.show` with `head` for `task_ref`
-/// (and nothing for any other ref) and counts its calls.
+/// (and nothing for any other ref), or with the aq-git `error` object while
+/// one is set, and counts its calls.
 fn ref_show_peer(
     socket: std::path::PathBuf,
     task_ref: String,
     head: Arc<Mutex<Option<String>>>,
     retention: Arc<Mutex<Option<Value>>>,
+    generation: Arc<Mutex<Option<u64>>>,
+    error: Arc<Mutex<Option<Value>>>,
 ) -> Arc<Mutex<usize>> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let calls = Arc::new(Mutex::new(0));
@@ -29,6 +32,18 @@ fn ref_show_peer(
             let mut line = String::new();
             reader.read_line(&mut line).await.unwrap();
             let request: Value = serde_json::from_str(&line).unwrap();
+            let refused = (request["operation"] == "ref.show")
+                .then(|| error.lock().unwrap().clone())
+                .flatten();
+            if let Some(error) = refused {
+                *counted.lock().unwrap() += 1;
+                let reply = json!({"protocol_version": 1, "request_id": request["request_id"],
+                    "ok": false, "error": error});
+                let mut bytes = serde_json::to_vec(&reply).unwrap();
+                bytes.push(b'\n');
+                reader.get_mut().write_all(&bytes).await.unwrap();
+                continue;
+            }
             let result = if request["operation"] == "retention.inspect" {
                 let result = retention
                     .lock()
@@ -42,6 +57,16 @@ fn ref_show_peer(
                     result["binding_generation"]
                 );
                 result
+            } else if request["operation"] == "capabilities" {
+                json!({"operations":["capabilities","diff","diff.patch"], "limits":{"diff_patch_bytes":4194304}})
+            } else if request["operation"] == "diff.patch" {
+                use base64::Engine as _;
+                use sha2::Digest as _;
+                let patch = b"retained predecessor changes";
+                json!({"format":"git_diff_binary_full_index_v1",
+                    "base":request["params"]["base"],"target":request["params"]["target"],
+                    "size":patch.len(),"sha256":hex::encode(sha2::Sha256::digest(patch)),
+                    "patch":{"encoding":"base64","value":base64::engine::general_purpose::STANDARD.encode(patch)}})
             } else {
                 assert_eq!(request["operation"], "ref.show");
                 *counted.lock().unwrap() += 1;
@@ -53,7 +78,13 @@ fn ref_show_peer(
                 let oid = at.map(|hex| json!({"algorithm": "sha1", "hex": hex}));
                 json!({"ref": request["params"]["ref"], "oid": oid})
             };
-            let reply = json!({"protocol_version": 1, "request_id": request["request_id"], "ok": true, "result": result});
+            let mut reply = json!({"protocol_version": 1, "request_id": request["request_id"], "ok": true, "result": result});
+            let current = *generation.lock().unwrap();
+            if current.is_some_and(|g| request["expected_binding_generation"] != g) {
+                reply = json!({"protocol_version": 1, "request_id": request["request_id"], "ok": false,
+                    "error": {"code": "binding_conflict", "message": "Expected current binding generation",
+                        "details": {"binding_generation": current}, "retry": "refresh_inputs"}});
+            }
             let mut bytes = serde_json::to_vec(&reply).unwrap();
             bytes.push(b'\n');
             reader.get_mut().write_all(&bytes).await.unwrap();
@@ -85,6 +116,10 @@ pub(crate) struct TaskRef {
     pub at: Arc<Mutex<Option<String>>>,
     pub calls: Arc<Mutex<usize>>,
     pub retention: Arc<Mutex<Option<Value>>>,
+    /// aq-git's binding generation; it refuses any other (`None`: accepts all).
+    pub generation: Arc<Mutex<Option<u64>>>,
+    /// The aq-git error object `ref.show` answers with while set.
+    pub error: Arc<Mutex<Option<Value>>>,
     _directory: tempfile::TempDir,
 }
 impl TaskRef {
@@ -115,11 +150,15 @@ pub(crate) async fn task_ref(f: &mut Fixture, report: &mut ResultReport) -> Task
     let socket = directory.path().join("git.sock");
     let at = Arc::new(Mutex::new(None));
     let retention = Arc::new(Mutex::new(None));
+    let generation = Arc::new(Mutex::new(None));
+    let error = Arc::new(Mutex::new(None));
     let calls = ref_show_peer(
         socket.clone(),
         task_ref.clone(),
         at.clone(),
         retention.clone(),
+        generation.clone(),
+        error.clone(),
     );
     crate::common::set_source_limits(&f.db.pool().await, 1048576, 1048576).await;
     f.state.source_retention = Some(Arc::new(
@@ -142,6 +181,8 @@ pub(crate) async fn task_ref(f: &mut Fixture, report: &mut ResultReport) -> Task
         at,
         calls,
         retention,
+        generation,
+        error,
         _directory: directory,
     }
 }
@@ -237,6 +278,134 @@ async fn a_report_is_recorded_only_when_its_task_ref_is_at_the_reported_head() {
         .unwrap();
     assert_eq!(*calls.lock().unwrap(), 3);
     check_closed_grant(&pool, report.binding.attempt_id, auth.id()).await;
+}
+
+/// Live 2026-12-25: approving a Home source branch raised the binding
+/// generation while attempts ran, and every retry of their reports was
+/// answered 503. Only an unbroken chain of refs-only changes is accepted.
+#[tokio::test]
+async fn a_report_survives_a_source_approval_but_no_other_binding_change() {
+    let (mut f, _, mut report) = prepare(true, true).await;
+    let auth = context(&f).await;
+    let pool = f.db.pool().await;
+    let served = task_ref(&mut f, &mut report).await;
+    let launch = async || -> (Uuid, Uuid, i64) {
+        sqlx::query_as(
+            "SELECT (execution_spec#>>'{source,project_id}')::uuid,
+                    (execution_spec#>>'{source,repository_id}')::uuid,
+                    (execution_spec#>>'{source,repository_binding_generation}')::bigint
+             FROM profiled_launches WHERE attempt_id=$1",
+        )
+        .bind(report.binding.attempt_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let (project, repository, launched) = launch().await;
+    let head = "4".repeat(40);
+    *served.at.lock().unwrap() = Some(head.clone());
+    let named = Pushed::At(PushedRef {
+        reference: served.task_ref.clone(),
+        head,
+    });
+    let approve = async |generation: i64| {
+        sqlx::query(
+            "INSERT INTO repository_binding_ref_changes
+             (repository_id,generation,project_id,operation_id,recorded_at_ms) VALUES($1,$2,$3,$4,1)",
+        )
+        .bind(repository)
+        .bind(generation)
+        .bind(project)
+        .bind(Uuid::new_v4())
+        .execute(&pool)
+        .await
+        .unwrap();
+    };
+
+    // Another change, then a source approval: the approval does not hide it.
+    approve(launched + 2).await;
+    *served.generation.lock().unwrap() = Some(launched as u64 + 2);
+    let refused = results::record_pushed(&f.state, &auth, &report, &headers(&named)).await;
+    assert_eq!(refused.map_err(|e| e.status().as_u16()).err(), Some(503));
+    assert_eq!(record_count(&pool, report.report_id).await, 0);
+
+    // Every change since the launch only approved sources: the retry is recorded.
+    approve(launched + 1).await;
+    results::record_pushed(&f.state, &auth, &report, &headers(&named))
+        .await
+        .unwrap();
+    assert_eq!(record_count(&pool, report.report_id).await, 1);
+    assert_eq!(
+        launch().await.2,
+        launched,
+        "the launch keeps its generation"
+    );
+}
+
+/// Live 2026-12-20: a recovered worker reported an attempt whose task had
+/// meanwhile completed through another attempt, so the task ref had moved past
+/// its head. The 409 held the worker's slot for good. An attempt that no longer
+/// holds its task gets a settled receipt that records, checks and delivers
+/// nothing; one that still holds it keeps the 409.
+#[tokio::test]
+async fn a_stale_attempt_with_a_moved_task_ref_is_answered_as_settled() {
+    let (mut f, _, mut report) = prepare(true, true).await;
+    let auth = context(&f).await;
+    let pool = f.db.pool().await;
+    let served = task_ref(&mut f, &mut report).await;
+    let moved = "5".repeat(40);
+    *served.at.lock().unwrap() = Some(moved.clone());
+    let named = Pushed::At(PushedRef {
+        reference: served.task_ref.clone(),
+        head: "4".repeat(40),
+    });
+    let refused = results::record_pushed(&f.state, &auth, &report, &headers(&named)).await;
+    assert_eq!(refused.map_err(|e| e.status().as_u16()).err(), Some(409));
+    assert_eq!(*served.calls.lock().unwrap(), 1);
+
+    // Synthetic: the release guard wants an owner-verified release record.
+    let hold = async |holds: bool| {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL session_replication_role=replica")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE execution_attempts SET holds_task=$2 WHERE attempt_id=$1")
+            .bind(report.binding.attempt_id)
+            .bind(holds)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    };
+    hold(false).await;
+    let settled = results::record_pushed(&f.state, &auth, &report, &headers(&named))
+        .await
+        .unwrap();
+    settled.validate_for(&report).unwrap();
+    assert_eq!(*served.calls.lock().unwrap(), 1, "the head is not checked");
+    assert_eq!(*served.at.lock().unwrap(), Some(moved));
+    assert_eq!(record_count(&pool, report.report_id).await, 0);
+    let kept: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM delivery_pushed_results WHERE attempt_id=$1)
+               +(SELECT count(*) FROM delivery_result_facts WHERE report_id=$2)",
+    )
+    .bind(report.binding.attempt_id)
+    .bind(report.report_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(kept, 0, "nothing is retained or delivered");
+
+    // The settled receipt carries the owner pins a recorded one would, which
+    // the worker requires before it archives the attempt.
+    hold(true).await;
+    *served.at.lock().unwrap() = Some("4".repeat(40));
+    let recorded = results::record_pushed(&f.state, &auth, &report, &headers(&named))
+        .await
+        .unwrap();
+    assert_eq!(settled.expected_outcome, recorded.expected_outcome);
+    assert_eq!(settled.stopped_receipt, recorded.stopped_receipt);
 }
 
 #[tokio::test]
@@ -683,10 +852,10 @@ async fn older_missing_source_requires_an_exact_current_base_and_no_prior_branch
         .unwrap();
     assert_eq!(bound.head, base);
     tx.commit().await.unwrap();
-    check_missing_head_redispatch(&f, &report).await;
+    check_missing_head_redispatch(&f, &report, None).await;
 }
 
-async fn check_missing_head_redispatch(f: &Fixture, report: &ResultReport) {
+async fn check_missing_head_redispatch(f: &Fixture, report: &ResultReport, prior: Option<Uuid>) {
     use aq_delivery::retained_publication::{authorize_redispatch, identity};
     let pool = f.db.pool().await;
     let id = report.report_id;
@@ -699,7 +868,7 @@ async fn check_missing_head_redispatch(f: &Fixture, report: &ResultReport) {
     .await
     .unwrap();
     let retained = identity(
-        &pool,
+        &mut pool.acquire().await.unwrap(),
         f.selection.lineage.project_id,
         id,
         &revision,
@@ -719,10 +888,34 @@ async fn check_missing_head_redispatch(f: &Fixture, report: &ResultReport) {
     let retry = async |actor| authorize_redispatch(&pool, &retained, Uuid::new_v4(), actor).await;
     // A generic policy decision with no missing-head evidence is protected.
     assert!(retry(f.actor).await.is_err());
+    observe_missing_head(f, id).await;
+    assert!(retry(Uuid::nil()).await.is_err());
+    if let Some(prior) = prior {
+        // Recording an exact base must not become a permanent bypass. The
+        // explicit redispatch checks prior grants again before clearing a hold.
+        for lease in [Some(&f.profiled.source.base.hex), None] {
+            sqlx::query("UPDATE delivery_git_grants SET lease=$2 WHERE attempt_id=$1")
+                .bind(prior)
+                .bind(lease)
+                .execute(&pool)
+                .await
+                .unwrap();
+            if lease.is_some() {
+                assert!(retry(f.actor).await.is_err());
+            }
+        }
+    }
+    let receipt = retry(f.actor).await.unwrap();
+    assert_eq!(receipt["state"], "queued");
+    assert_eq!(receipt["hold_cleared"], true);
+}
+
+async fn observe_missing_head(f: &Fixture, id: Uuid) {
+    let pool = f.db.pool().await;
     let ns = Uuid::new_v4();
     sqlx::query("INSERT INTO playbook_namespaces(namespace_id,generation,name,workspace_id,project_id,owner_user_id,catalog_digest,source_digest)
         VALUES($1,1,'delivery-test',$1,$2,$3,repeat('a',64),repeat('b',64))")
-        .bind(ns).bind(retained.project_id).bind(f.actor).execute(&pool).await.unwrap();
+        .bind(ns).bind(f.selection.lineage.project_id).bind(f.actor).execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO playbook_grants(grant_id,namespace_id,generation,revision,owner_user_id,scope,expires_at_ms,payload_digest)
         VALUES($1,$1,1,1,$2,'{}',1,repeat('a',64))")
         .bind(ns).bind(f.actor).execute(&pool).await.unwrap();
@@ -732,8 +925,13 @@ async fn check_missing_head_redispatch(f: &Fixture, report: &ResultReport) {
     sqlx::query("INSERT INTO playbook_effects(namespace_id,generation,intent_id,run_id,command_name,request_digest,command_fingerprint,input_digest,grant_id,grant_revision,operation_id,status,receipt,created_at_ms)
         VALUES($1,1,'read','first','work.read',repeat('a',64),repeat('b',64),repeat('c',64),$1,1,$1,'observed',$2,1)")
         .bind(ns).bind(json!({"facts":{"head":"","outcome":"success"}})).execute(&pool).await.unwrap();
-    assert!(retry(Uuid::nil()).await.is_err());
-    let receipt = retry(f.actor).await.unwrap();
-    assert_eq!(receipt["state"], "queued");
-    assert_eq!(receipt["hold_cleared"], true);
 }
+
+#[path = "pushed_ref/lapsed.rs"]
+mod lapsed;
+
+#[path = "pushed_ref/returned.rs"]
+mod returned;
+
+#[path = "pushed_ref/stopped_result.rs"]
+mod stopped_result;

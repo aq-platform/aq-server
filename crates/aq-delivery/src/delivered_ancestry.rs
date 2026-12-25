@@ -22,8 +22,10 @@
 //!   and so is a patch this reader cannot parse exactly: unverifiable, never
 //!   delivered.
 
+mod collisions;
 mod renumbered;
 mod text_edits;
+pub use collisions::{MigrationCollision, catalog_collisions, migration_collisions};
 pub use renumbered::Renumbering;
 pub(crate) use renumbered::{MIGRATIONS, migration};
 use std::collections::BTreeMap;
@@ -622,10 +624,7 @@ pub struct Overlap {
 
 /// List every ambiguous path that can be reviewed. A malformed patch, a
 /// reverted change or a removed path cannot be cleared by this review.
-pub(crate) fn reviewable_overlaps(
-    original: &[u8],
-    later: &[u8],
-) -> Result<Vec<Overlap>, &'static str> {
+pub fn reviewable_overlaps(original: &[u8], later: &[u8]) -> Result<Vec<Overlap>, &'static str> {
     let parse_error = |(why, _): Refusal| why;
     let original = transitions(original, Intermediate::After).map_err(parse_error)?;
     let later = transitions(later, Intermediate::Before).map_err(parse_error)?;

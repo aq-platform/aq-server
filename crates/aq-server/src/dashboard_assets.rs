@@ -1,170 +1,25 @@
 //! Optional startup-verified immutable dashboard bundle; never a filesystem server.
-mod manifest;
 use crate::{AppState, authz::CurrentUser, error::AppError};
-use anyhow::{Context, Result, ensure};
-use aq_dashboard_contract::release_manifest::assets::{
-    self, Files, MAX_TOTAL, asset_cache_control, mime,
+pub use aq_dashboard_contract::bundle::DashboardAssets;
+use aq_dashboard_contract::{bundle::Asset, release_manifest::assets};
+#[cfg(test)]
+use aq_dashboard_contract::{
+    bundle::MAX_MANIFEST,
+    release_manifest::assets::{asset_cache_control, mime},
 };
 use axum::{
     Router,
-    body::{Body, Bytes},
+    body::Body,
     extract::{FromRequestParts, Request, State},
     http::{HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
-use manifest::Manifest;
+#[cfg(test)]
 use sha2::{Digest as _, Sha256};
-use std::{
-    collections::BTreeMap,
-    fs::{File, OpenOptions},
-    io::Read,
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::{
-            ffi::OsStrExt,
-            fs::{MetadataExt, OpenOptionsExt},
-        },
-    },
-    path::Path,
-    sync::Arc,
-};
-const MAX_MANIFEST: u64 = 256 * 1024;
-#[derive(Clone)]
-struct Asset {
-    bytes: Bytes,
-    mime: &'static str,
-    cache_control: &'static str,
-}
-/// A configured trusted operator bundle, verified once before background owners
-/// start. Cloned responses share bounded bytes; requests never open a pathname.
-pub struct DashboardAssets {
-    digest: String,
-    files: BTreeMap<String, Asset>,
-    manifest: Asset,
-}
-impl DashboardAssets {
-    /// Lowercase SHA256 of the exact verified manifest bytes, not a re-encoding.
-    pub fn digest(&self) -> &str {
-        &self.digest
-    }
-    pub fn load(directory: &Path) -> Result<Self> {
-        ensure!(
-            !directory.as_os_str().is_empty(),
-            "dashboard directory must not be empty"
-        );
-        let root = OpenOptions::new()
-            .read(true)
-            .custom_flags(
-                nix::libc::O_DIRECTORY
-                    | nix::libc::O_NOFOLLOW
-                    | nix::libc::O_NONBLOCK
-                    | nix::libc::O_CLOEXEC,
-            )
-            .open(directory)
-            .context("dashboard root directory unavailable")?;
-        let original = root.metadata()?;
-        let bytes = read_file(&root, "dashboard-manifest.json", MAX_MANIFEST, None)?;
-        let manifest: Manifest =
-            serde_json::from_slice(&bytes).context("invalid dashboard manifest")?;
-        manifest.validate_compatibility()?;
-        let files = load_assets(&root, manifest.files)?;
-        let current = std::fs::symlink_metadata(directory)?;
-        ensure!(
-            current.is_dir() && (current.dev(), current.ino()) == (original.dev(), original.ino()),
-            "dashboard root changed while loading"
-        );
-        Ok(Self {
-            files,
-            digest: hex::encode(Sha256::digest(&bytes)),
-            manifest: Asset {
-                bytes: Bytes::from(bytes),
-                mime: "application/json",
-                cache_control: "no-cache",
-            },
-        })
-    }
-}
-fn load_assets(root: &File, declaration: Files) -> Result<BTreeMap<String, Asset>> {
-    let entries = declaration.validated()?;
-    let assets = if entries.keys().any(|p| p.starts_with("assets/")) {
-        Some(open_at(root, "assets", true)?)
-    } else {
-        None
-    };
-    let mut files = BTreeMap::new();
-    for (name, entry) in entries {
-        let bytes = if let Some(file) = name.strip_prefix("assets/") {
-            read_file(
-                assets
-                    .as_ref()
-                    .context("dashboard assets directory missing")?,
-                file,
-                entry.bytes,
-                Some(entry.bytes),
-            )?
-        } else {
-            read_file(root, &name, entry.bytes, Some(entry.bytes))?
-        };
-        ensure!(
-            hex::encode(Sha256::digest(&bytes)) == entry.sha256,
-            "dashboard asset integrity mismatch"
-        );
-        ensure!(
-            name != "index.html" || !bytes.is_empty(),
-            "empty dashboard index"
-        );
-        let asset = Asset {
-            bytes: Bytes::from(bytes),
-            mime: mime(&name).context("dashboard MIME missing")?,
-            cache_control: asset_cache_control(&name),
-        };
-        files.insert(name, asset);
-    }
-    Ok(files)
-}
-fn open_at(directory: &File, name: &str, is_directory: bool) -> Result<File> {
-    ensure!(
-        !name.is_empty()
-            && !name.contains('/')
-            && !name.contains('\0')
-            && name != "."
-            && name != "..",
-        "dashboard member name"
-    );
-    let name = std::ffi::CString::new(std::ffi::OsStr::new(name).as_bytes())?;
-    let flags = nix::libc::O_RDONLY
-        | nix::libc::O_NOFOLLOW
-        | nix::libc::O_NONBLOCK
-        | nix::libc::O_CLOEXEC
-        | if is_directory {
-            nix::libc::O_DIRECTORY
-        } else {
-            0
-        };
-    let fd = unsafe { nix::libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
-    ensure!(fd >= 0, "dashboard member unavailable");
-    Ok(unsafe { File::from_raw_fd(fd) })
-}
-fn read_file(directory: &File, name: &str, limit: u64, exact: Option<u64>) -> Result<Vec<u8>> {
-    ensure!(limit <= MAX_TOTAL, "dashboard file bound");
-    let file = open_at(directory, name, false)?;
-    let before = file.metadata()?;
-    ensure!(
-        before.is_file()
-            && before.nlink() == 1
-            && before.len() <= limit
-            && exact.is_none_or(|n| n == before.len()),
-        "dashboard member must be a bounded regular single-link file"
-    );
-    let mut bytes = Vec::with_capacity(before.len() as usize);
-    file.take(limit + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= limit && exact.is_none_or(|n| n == bytes.len() as u64),
-        "dashboard file changed size"
-    );
-    Ok(bytes)
-}
+#[cfg(test)]
+use std::path::Path;
+use std::sync::Arc;
 fn spa(path: &str) -> bool {
     if path.len() > 512 {
         return false;
@@ -172,14 +27,25 @@ fn spa(path: &str) -> bool {
     let Some(path) = path.strip_prefix('/') else {
         return false;
     };
+    if path.starts_with("plugins/") {
+        return true;
+    }
     match path.split('/').collect::<Vec<_>>().as_slice() {
         [""]
         | [
-            "overview" | "supervisor" | "work" | "results" | "decisions" | "agents" | "playbooks"
-            | "knowledge" | "settings",
+            "overview" | "supervisor" | "supervisors" | "performance" | "work" | "results"
+            | "decisions" | "agents" | "playbooks" | "knowledge" | "settings",
         ] => true,
         ["settings", "intelligence"] => true,
-        ["work" | "decisions" | "agents" | "knowledge", id] | ["playbooks", "runs", id] => {
+        ["work" | "decisions" | "agents" | "knowledge", id]
+        | ["performance", "tasks", id]
+        | ["agents", "worker", id] => assets::valid_segment(id, 128),
+        // A run's id is `event-sha256:<hex>`; a browser may send its colon encoded.
+        ["playbooks", "runs", id] => {
+            let id = ["event-sha256:", "event-sha256%3A", "event-sha256%3a"]
+                .iter()
+                .find_map(|prefix| id.strip_prefix(prefix))
+                .unwrap_or(id);
             assets::valid_segment(id, 128)
         }
         ["results", id, "revisions", revision] => {
@@ -195,7 +61,7 @@ pub(crate) async fn browser_not_found(state: AppState, request: Request) -> Opti
     let index = request
         .extensions()
         .get::<Arc<DashboardAssets>>()?
-        .files
+        .files()
         .get("index.html")?
         .clone();
     if !accepts_dashboard_navigation(&request) {
@@ -215,10 +81,12 @@ fn accepts_dashboard_navigation(request: &Request) -> bool {
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.contains("text/html"));
     let browser_method = matches!(*request.method(), Method::GET | Method::HEAD);
-    let reserved = ["/api", "/v1", "/assets"].iter().any(|p| {
-        path.strip_prefix(p)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    });
+    let reserved = ["/api", "/v1", "/assets", "/plugin-assets"]
+        .iter()
+        .any(|p| {
+            path.strip_prefix(p)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        });
     browser_method && accepts_html && !reserved
 }
 async fn serve(asset: &Asset, state: &AppState, request: Request) -> Result<Response, AppError> {
@@ -250,7 +118,7 @@ fn handler(asset: Asset, spa_route: bool) -> axum::routing::MethodRouter<AppStat
 }
 pub(crate) fn routes(assets: Arc<DashboardAssets>) -> Router<AppState> {
     let index = assets
-        .files
+        .files()
         .get("index.html")
         .expect("validated dashboard index")
         .clone();
@@ -258,12 +126,15 @@ pub(crate) fn routes(assets: Arc<DashboardAssets>) -> Router<AppState> {
         .route("/index.html", handler(index.clone(), false))
         .route(
             "/dashboard-manifest.json",
-            handler(assets.manifest.clone(), false),
+            handler(assets.manifest().clone(), false),
         );
     for path in [
         "/",
         "/overview",
         "/supervisor",
+        "/supervisors",
+        "/performance",
+        "/performance/tasks/{taskId}",
         "/work",
         "/work/{taskId}",
         "/results",
@@ -272,16 +143,18 @@ pub(crate) fn routes(assets: Arc<DashboardAssets>) -> Router<AppState> {
         "/decisions/{decisionId}",
         "/agents",
         "/agents/{sessionId}",
+        "/agents/worker/{nodeId}",
         "/playbooks",
         "/playbooks/runs/{runId}",
         "/knowledge",
         "/knowledge/{nodeId}",
         "/settings",
         "/settings/intelligence",
+        "/plugins/{*path}",
     ] {
         router = router.route(path, handler(index.clone(), true));
     }
-    for (name, asset) in &assets.files {
+    for (name, asset) in assets.files() {
         if name.starts_with("assets/") {
             router = router.route(&format!("/{name}"), handler(asset.clone(), false));
         }
@@ -296,8 +169,12 @@ mod test_bundle;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aq_dashboard_contract::release_manifest::assets::MAX_TOTAL;
     use serde_json::json;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::{
+        ffi::OsStrExt,
+        fs::{PermissionsExt, symlink},
+    };
     pub(super) fn bundle() -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -317,11 +194,11 @@ mod tests {
         std::fs::write(root.path().join("index.html"), b"replacement").unwrap();
         std::fs::remove_file(root.path().join("assets/app.js")).unwrap();
         assert_eq!(
-            &assets.files["index.html"].bytes[..],
+            &assets.files()["index.html"].bytes[..],
             b"<html>trusted dashboard</html>"
         );
         assert_eq!(
-            &assets.files["assets/app.js"].bytes[..],
+            &assets.files()["assets/app.js"].bytes[..],
             b"console.log('fixture')"
         );
     }

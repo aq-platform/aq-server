@@ -5,10 +5,7 @@ use super::{
     driver::Driver,
 };
 use crate::{AppState, authz::RequireOwner};
-use aq_playbook_host::{
-    Request,
-    runner::{InspectionKind, InspectionQuery},
-};
+use aq_playbook_host::runner::{InspectionKind, InspectionPage, InspectionQuery};
 use axum::{
     Extension, Json, Router,
     extract::{Path, Query},
@@ -17,6 +14,7 @@ use axum::{
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::Value;
+use sqlx::PgConnection;
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
@@ -25,14 +23,13 @@ pub mod definitions;
 pub mod playbook_view;
 
 const MAX_BYTES: usize = catalog::MAX_BYTES;
-/// Engine pages examined by one ranged runs request; a sparse range returns a
-/// short page whose `next_cursor` resumes the scan.
+/// Pages of runs examined by one ranged runs request.
 const RANGE_SCAN_PAGES: usize = 8;
 pub use aq_playbook_domain::inspection::{
     AdmissionView, EffectView, NamespaceView, Page, PageQuery, ReceiptView, RunDetail, RunView,
     RunsQuery, VERSION,
 };
-use aq_playbook_domain::inspection::{effect, project_page, receipt, run};
+use aq_playbook_domain::inspection::{effect, newest_runs, project_page, receipt, run, run_items};
 fn bounded<T: Serialize>(v: T) -> Result<Json<T>> {
     bounded_to(v, MAX_BYTES)
 }
@@ -43,154 +40,113 @@ fn bounded_to<T: Serialize>(v: T, limit: usize) -> Result<Json<T>> {
     }
     Ok(Json(v))
 }
-struct InspectionRead<T> {
-    kind: InspectionKind,
-    run: Option<String>,
-    project: fn(Value) -> Result<T>,
-}
-impl InspectionRead<RunView> {
-    fn runs(run_id: Option<String>) -> Self {
-        Self {
-            kind: InspectionKind::Runs,
-            run: run_id,
-            project: run,
-        }
-    }
-}
-impl InspectionRead<EffectView> {
-    fn effects(run_id: String) -> Self {
-        Self {
-            kind: InspectionKind::Effects,
-            run: Some(run_id),
-            project: effect,
-        }
-    }
-}
-impl InspectionRead<ReceiptView> {
-    fn receipts(run_id: String) -> Self {
-        Self {
-            kind: InspectionKind::Receipts,
-            run: Some(run_id),
-            project: receipt,
-        }
-    }
-}
 impl Driver {
+    /// Read stored engine rows between two checks that `actor` may.
     async fn public_page<T>(
         &self,
         actor: Uuid,
-        read: InspectionRead<T>,
-        query: PageQuery,
+        project: Option<Uuid>,
+        raw: impl AsyncFnOnce(&mut PgConnection) -> Result<InspectionPage>,
+        view: fn(Value) -> Result<T>,
     ) -> Result<Page<T>> {
-        let namespace = self.service.inspection_namespace(query.project_id).await?;
-        let limit = query.validate(&namespace)?;
+        let namespace = self.service.inspection_namespace(project).await?;
         self.service.authorize_inspection(actor).await?;
-        let runs_read = matches!(read.kind, InspectionKind::Runs);
-        let raw = self
-            .owner
-            .call(
-                Request::Inspect {
-                    query: InspectionQuery {
-                        kind: read.kind,
-                        run: read.run,
-                        after: query.after,
-                        limit,
-                    },
-                },
-                Duration::from_secs(2),
-            )
-            .await
-            .map_err(aq_playbook_domain::inspection::owner_read_error)?;
-        let raw = if cfg!(feature = "scoped_playbooks") && runs_read && query.project_id.is_some() {
-            let mut raw: aq_playbook_host::runner::InspectionPage =
-                serde_json::from_value(raw).map_err(|_| Error::Unknown)?;
-            if raw.items.len() > limit {
-                return Err(Error::Unknown);
-            }
-            let mut items = Vec::new();
-            for item in raw.items {
-                let root = item["root"].as_str().ok_or(Error::Unknown)?;
-                if Some(self.service.run_project(root).await?) == query.project_id {
-                    items.push(item);
-                }
-            }
-            raw.items = items;
-            serde_json::to_value(raw).map_err(|_| Error::Unknown)?
-        } else {
-            raw
-        };
-        let page = project_page(
-            &namespace,
-            raw,
-            limit,
-            self.service.current_time(),
-            read.project,
-        )?;
+        let mut tx = self.service.tx().await?;
+        let raw = raw(&mut tx).await?;
+        tx.commit().await?;
+        let page = project_page(&namespace, raw, self.service.current_time(), view)?;
         self.service.authorize_inspection(actor).await?;
         Ok(page)
     }
-    pub async fn inspect_runs(&self, actor: Uuid, query: RunsQuery) -> Result<Page<RunView>> {
-        query.validate()?;
-        let mut page = if query.ranged() {
-            self.ranged_runs(actor, &query).await?
-        } else {
-            self.public_page(
-                actor,
-                InspectionRead::runs(None),
-                query.page(query.after.clone(), query.limit),
-            )
-            .await?
+    async fn run_page<T>(
+        &self,
+        actor: Uuid,
+        (kind, run): (InspectionKind, &str),
+        query: PageQuery,
+        view: fn(Value) -> Result<T>,
+    ) -> Result<Page<T>> {
+        let namespace = self.service.inspection_namespace(query.project_id).await?;
+        let stored = InspectionQuery {
+            kind,
+            run: Some(run.into()),
+            limit: query.validate(&namespace)?,
+            after: query.after,
         };
+        let namespace = &self.service.namespace;
+        let read = async |db: &mut PgConnection| run_items(db, namespace, &stored).await;
+        self.public_page(actor, query.project_id, read, view).await
+    }
+    /// One page of runs, newest first. `project_runs`: keep only the runs of
+    /// the query's project, whatever the build.
+    async fn runs_page(
+        &self,
+        actor: Uuid,
+        query: &RunsQuery,
+        page: PageQuery,
+        project_runs: bool,
+    ) -> Result<Page<RunView>> {
+        let namespace = self.service.inspection_namespace(query.project_id).await?;
+        let limit = page.validate(&namespace)?;
+        let namespace = &self.service.namespace;
+        let read = async |db: &mut PgConnection| {
+            newest_runs(db, namespace, query, page.after.as_deref(), limit).await
+        };
+        let mut found = self.public_page(actor, query.project_id, read, run).await?;
+        self.keep_project(&mut found.items, query.project_id, project_runs)
+            .await?;
+        Ok(found)
+    }
+    /// Drop the runs of other projects than the one asked for.
+    async fn keep_project(
+        &self,
+        runs: &mut Vec<RunView>,
+        project: Option<Uuid>,
+        project_runs: bool,
+    ) -> Result<()> {
+        let filter = cfg!(feature = "scoped_playbooks") || project_runs;
+        let Some(wanted) = project.filter(|_| filter) else {
+            return Ok(());
+        };
+        for run in std::mem::take(runs) {
+            let project = if project_runs {
+                self.service.recorded_run_project(&run.root).await?
+            } else {
+                self.service.run_project(&run.root).await?
+            };
+            if project == wanted {
+                runs.push(run);
+            }
+        }
+        Ok(())
+    }
+    pub async fn inspect_runs(&self, actor: Uuid, query: RunsQuery) -> Result<Page<RunView>> {
+        self.inspect_runs_in(actor, query, false).await
+    }
+    /// `project_runs`: keep only the runs of `query.project_id` in any build.
+    pub async fn inspect_runs_in(
+        &self,
+        actor: Uuid,
+        query: RunsQuery,
+        project_runs: bool,
+    ) -> Result<Page<RunView>> {
+        query.validate()?;
+        let first = query.page(query.after.clone(), query.limit);
+        let limit = first.limit.unwrap_or(25);
+        let mut page = self.runs_page(actor, &query, first, project_runs).await?;
+        // A project's runs may be sparse in a range: look a few pages further.
+        // A short page's `next_cursor` resumes the scan.
+        for _ in 1..RANGE_SCAN_PAGES {
+            if !query.ranged() || page.next_cursor.is_none() || page.items.len() >= limit {
+                break;
+            }
+            let rest = query.page(page.next_cursor, Some(limit - page.items.len()));
+            let more = self.runs_page(actor, &query, rest, project_runs).await?;
+            page.items.extend(more.items);
+            page.next_cursor = more.next_cursor;
+        }
         self.enrich_runs(&mut page.items).await?;
         self.service.authorize_inspection(actor).await?;
         Ok(page)
-    }
-    /// Runs are ordered by id, not admission time, so a range is a bounded
-    /// filtered scan over engine pages.
-    async fn ranged_runs(&self, actor: Uuid, query: &RunsQuery) -> Result<Page<RunView>> {
-        let namespace = self.service.inspection_namespace(query.project_id).await?;
-        let limit = query
-            .page(query.after.clone(), query.limit)
-            .validate(&namespace)?;
-        let mut after = query.after.clone();
-        let mut items: Vec<RunView> = Vec::new();
-        let mut header = None;
-        for _ in 0..RANGE_SCAN_PAGES {
-            let page = self
-                .public_page(actor, InspectionRead::runs(None), query.page(after, None))
-                .await?;
-            after = page.next_cursor.clone();
-            let mut matched = page
-                .items
-                .iter()
-                .filter(|view| query.contains(view.admitted_at_ms))
-                .cloned();
-            let header = header.insert(Page {
-                items: Vec::new(),
-                next_cursor: None,
-                ..page
-            });
-            for view in matched.by_ref() {
-                if items.len() == limit {
-                    // A further match exists: resume after the last returned run.
-                    return Ok(Page {
-                        next_cursor: items.last().map(|v| v.id.clone()),
-                        items,
-                        ..header.clone()
-                    });
-                }
-                items.push(view);
-            }
-            if after.is_none() {
-                break;
-            }
-        }
-        // Either the scan ended or its budget is spent and `after` resumes it.
-        Ok(Page {
-            items,
-            next_cursor: after,
-            ..header.ok_or(Error::Unknown)?
-        })
     }
     pub async fn inspect_run_timeline(
         &self,
@@ -203,22 +159,25 @@ impl Driver {
             return Err(Error::Invalid);
         }
         let runs = self
-            .public_page(
-                actor,
-                InspectionRead::runs(Some(id.clone())),
-                query.first(1),
-            )
+            .run_page(actor, (InspectionKind::Runs, &id), query.first(1), run)
             .await?;
         let mut found = runs.items;
+        self.keep_project(&mut found, query.project_id, false)
+            .await?;
         self.enrich_runs(&mut found).await?;
         let run = found.into_iter().next().ok_or(Error::Forbidden)?;
         let steps = self.step_timeline(&run).await?;
         let mut effects = self
-            .public_page(actor, InspectionRead::effects(id.clone()), query.first(25))
+            .run_page(
+                actor,
+                (InspectionKind::Effects, &id),
+                query.first(25),
+                effect,
+            )
             .await?;
         self.effect_rejections(&mut effects.items).await?;
         let receipts = self
-            .public_page(actor, InspectionRead::receipts(id), query)
+            .run_page(actor, (InspectionKind::Receipts, &id), query, receipt)
             .await?;
         self.service.authorize_inspection(actor).await?;
         Ok(RunDetail {
@@ -255,6 +214,17 @@ impl Driver {
         Ok(())
     }
 }
+fn catalog_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/api/playbooks/inspection/catalog/definitions",
+            catalog::read(catalog::Kind::Definitions),
+        )
+        .route(
+            "/api/playbooks/inspection/catalog/activations",
+            catalog::read(catalog::Kind::Activations),
+        )
+}
 pub fn routes(driver: Arc<Driver>) -> Router<AppState> {
     Router::new()
         .route("/api/playbooks/inspection/runs", get(runs))
@@ -265,23 +235,18 @@ pub fn routes(driver: Arc<Driver>) -> Router<AppState> {
             get(playbook_view::definition_graph),
         )
         .route(
-            "/api/playbooks/inspection/catalog/definitions",
-            catalog::read(catalog::Kind::Definitions),
-        )
-        .route(
-            "/api/playbooks/inspection/catalog/activations",
-            catalog::read(catalog::Kind::Activations),
-        )
-        .route(
             "/api/playbooks/inspection/loaded-definitions",
             get(definitions::loaded_definitions),
         )
+        .layer(axum::middleware::from_fn_with_state(gate(), read_gate))
+        // Catalog reads wait for the engine's operation in progress, so they
+        // have their own gate and cannot use up the others' places.
+        .merge(catalog_routes().layer(axum::middleware::from_fn_with_state(gate(), read_gate)))
         .layer(Extension(driver))
-        // 2 run (the bridge pool has 2 connections), 8 more wait briefly.
-        .layer(axum::middleware::from_fn_with_state(
-            Arc::new(crate::read_gate::ReadGate::new(2, 8)),
-            read_gate,
-        ))
+}
+/// 2 run (the bridge pool has 2 connections), 8 more wait briefly.
+fn gate() -> Arc<crate::read_gate::ReadGate> {
+    Arc::new(crate::read_gate::ReadGate::new(2, 8))
 }
 async fn read_gate(
     axum::extract::State(gate): axum::extract::State<Arc<crate::read_gate::ReadGate>>,
@@ -310,9 +275,18 @@ async fn read_gate(
 async fn runs(
     RequireOwner(actor): RequireOwner,
     Extension(d): Extension<Arc<Driver>>,
-    Query(q): Query<RunsQuery>,
+    supervisor: Option<Extension<aq_supervisor_control::read::DelegatedSupervisor>>,
+    Query(mut q): Query<RunsQuery>,
 ) -> Result<Json<Page<RunView>>> {
-    bounded(d.inspect_runs(actor.id, q).await?)
+    // A project supervisor reads only the runs of its own project (task 95309e37).
+    let scoped = super::api::supervisor_project(supervisor);
+    if let Some(project) = scoped {
+        if q.project_id.is_some_and(|requested| requested != project) {
+            return Err(Error::Forbidden);
+        }
+        q.project_id = Some(project);
+    }
+    bounded(d.inspect_runs_in(actor.id, q, scoped.is_some()).await?)
 }
 async fn detail(
     RequireOwner(actor): RequireOwner,

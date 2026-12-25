@@ -37,9 +37,11 @@ mod cancellation;
 mod context;
 mod delivery_commands;
 mod delivery_decisions;
+pub(crate) mod delivery_lfs;
 mod delivery_port;
 #[cfg(feature = "scoped_playbooks")]
 mod delivery_receipts;
+pub(crate) mod delivery_repairs;
 mod effects;
 mod events;
 use events::HostEvent;
@@ -49,6 +51,8 @@ mod environment_commands;
 mod integration;
 mod messages;
 mod requests;
+#[cfg(feature = "research_loops")]
+mod research;
 pub(in crate::playbooks) mod routing;
 mod work;
 pub use delivery_commands::{DeliveryOps, ServerDelivery};
@@ -89,6 +93,16 @@ pub trait WorkGraph: Send + Sync {
     async fn activation_tree(&self, _workspace: Uuid, _id: Uuid) -> Result<Value> {
         Err(Error::Unknown)
     }
+    /// The task's incoming relationships with their nodes (a Graph context,
+    /// one level deep): what [`aq_playbook_domain::delivery_input::blockers`]
+    /// reads. `Null`, no dependencies, where a port has no Graph.
+    async fn dependencies(&self, _workspace: Uuid, _id: Uuid) -> Result<Value> {
+        Ok(Value::Null)
+    }
+    /// Check the exact prior request without sending a new mutation.
+    async fn mutation_recorded(&self, _workspace: Uuid, _body: &Value) -> Result<bool> {
+        Err(Error::Unknown)
+    }
     /// Returns the HTTP status and the decoded body.
     async fn mutate(&self, workspace: Uuid, body: Value) -> Result<(u16, Value)>;
 }
@@ -116,19 +130,41 @@ impl WorkGraph for GatewayGraph {
         .map_err(|_| Error::Unknown)?
         .map_err(|_| Error::Unknown)
     }
+    async fn dependencies(&self, workspace: Uuid, task: Uuid) -> Result<Value> {
+        tokio::time::timeout(
+            GRAPH_CALL,
+            crate::agent_access::dependency_context(&self.0, workspace, task),
+        )
+        .await
+        .map_err(|_| Error::Unknown)?
+        .map_err(|_| Error::Unknown)
+    }
+    async fn mutation_recorded(&self, workspace: Uuid, body: &Value) -> Result<bool> {
+        let (status, result) = self.request(workspace, body, true).await?;
+        Ok((200..300).contains(&status) && !result.is_null())
+    }
     async fn mutate(&self, workspace: Uuid, body: Value) -> Result<(u16, Value)> {
-        if !crate::agent_access::settlement_request_valid(&body) {
+        self.request(workspace, &body, false).await
+    }
+}
+
+impl GatewayGraph {
+    async fn request(&self, workspace: Uuid, body: &Value, lookup: bool) -> Result<(u16, Value)> {
+        if !crate::agent_access::settlement_request_valid(body) {
             return Err(Error::Invalid);
         }
-        let bytes = serde_json::to_vec(&body)?;
+        let bytes = serde_json::to_vec(body)?;
         let (status, raw) = tokio::time::timeout(
             GRAPH_CALL,
-            crate::agent_access::settlement_post(&self.0, workspace, bytes),
+            crate::agent_access::settlement_graph_request(&self.0, workspace, bytes, lookup),
         )
         .await
         .map_err(|_| Error::Unknown)?
         .map_err(|_| Error::Unknown)?;
-        if status.is_success() && !crate::agent_access::settlement_response_valid(&raw) {
+        if status.is_success()
+            && !(lookup && raw.is_null())
+            && !crate::agent_access::settlement_response_valid(&raw)
+        {
             return Err(Error::Unknown);
         }
         Ok((status.as_u16(), raw))
@@ -298,6 +334,9 @@ impl Service {
             "candidate.publish" => self.candidate_publish(owner, command).await,
             "message.send" => self.host_message_send(owner, command).await,
             "decision.request" => self.host_decision_request(owner, command).await,
+            aq_playbook_host::RERUN_CHECKS if self.profile.is_delivery() => {
+                self.rerun_checks(owner, command).await
+            }
             "branch.publish" if self.profile.is_delivery() => {
                 self.publish_branch(owner, command).await
             }
@@ -311,6 +350,12 @@ impl Service {
                 && aq_playbook_domain::review_domain::DELIVERY_COMMANDS.contains(&name) =>
             {
                 self.delivery_command(owner, command).await
+            }
+            #[cfg(feature = "research_loops")]
+            name if aq_playbook_domain::review_domain::RESEARCH_COMMANDS.contains(&name)
+                && aq_playbook_host::research_command(self.registry(), name).is_some() =>
+            {
+                self.research_command(owner, command).await
             }
             _ => Err(Error::Invalid),
         }
@@ -328,6 +373,13 @@ impl Service {
         let (reply, closed) = match stage {
             Some(Stage::Retained(result)) => (Some(result), false),
             None if self.profile.is_delivery() => {
+                if let Some(answer) = self.decided(&mut tx, intent).await? {
+                    let receipt = EffectReceipt::new(&answer.outcome, &answer.output);
+                    self.record(&mut tx, command.retained(&identity), receipt)
+                        .await?;
+                    tx.commit().await?;
+                    return Ok(Some(answer));
+                }
                 let closed = aq_playbook_domain::host_operations::close_unadmitted_delivery(
                     &mut tx,
                     &self.namespace,

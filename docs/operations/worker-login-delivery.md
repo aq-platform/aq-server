@@ -108,7 +108,15 @@ credential profile: `credential` (`id@version`, the value
 `provider.credential.reload` and `report_rejection` take), `id`, `version`,
 `revision`, `enabled`, `provisionable` and `needs_reload`; never login bytes,
 paths or endpoints. Contract `-2` only adds `profiles`; every `-1` field,
-including the `credential_profiles` count, is unchanged. The global supervisor digest has a
+including the `credential_profiles` count, is unchanged. Contract
+`human-provider-accounts-3` (`schema_version` 3) only adds a `sign_in` object
+to each profile and account and a top-level `sign_in_fresh_for_ms`. The
+object is `verified`, `needs_reload` or `unknown` with a `reason`,
+`evidence_at_ms` and `fresh_until_ms`. An account takes its first refused
+enabled profile, else its verified one with the newest evidence, else its
+first profile. See
+[provider-records.md](../implementation/provider-records.md#sign-in-state)
+for the states, the freshness bound and how evidence is collected. The global supervisor digest has a
 "Provider logins needing a reload" finding. Any newer stored version (a reload,
 `import-login`, or a refresh) clears it in the same transaction. The server
 never calls the provider's token endpoint itself. A refusal observed by a
@@ -118,7 +126,8 @@ worker/CLI can also be reported by the owner or global supervisor:
 `credential`, `revision`, the provider's `provider_message` (only those two
 answers are accepted; the text is classified and not stored) and optionally the
 stored `version` it was seen on; a report about a superseded version changes
-nothing. A source rejected by the probe is remembered by digest and is not probed
+nothing. It also marks a login imported with `provider.login.import` that has
+no source file. A newer import clears that mark. A source rejected by the probe is remembered by digest and is not probed
 again until its contents change. Log in again with the CLI on the source host,
 then reload with a new operation ID.
 
@@ -170,6 +179,9 @@ the refresh token.
 Unlike Codex/Claude, no read-only Google validation endpoint is qualified by
 this task. Google reload validates the file locally, without a network probe
 or server-side token refresh; provider acceptance is checked by `agy`.
+A Google login's sign-in state is therefore `unknown` with reason
+`no_live_probe`, unless it was refused (`needs_reload`). A local format check
+is not recorded as sign-in evidence.
 If the refresh token no longer works, sign in again on the host and import or
 reload the new file. Sharing is coordinated through AQ's existing source-file
 rules; it cannot prevent an unrelated host CLI from refreshing concurrently.
@@ -225,9 +237,99 @@ observations keyed by `node_id` and `receiver_id`, with `features` (a JSON array
 the last poll time `seen_at_ms`, `version` and `held_slot_boot_id`. These routes
 require the owner role.
 
+### Releasing a held slot
+
+Only the owner or a global supervisor can order a release. Migration 0297
+adds a private `slot_release_target` to new orders. It records the boot ID,
+hold start time and code from the worker's fresh report for that slot. A
+repeat submission with the same operation ID keeps its original target.
+
+At an eligible poll, the server checks the latest report for the current
+boot again. Stale, missing, superseded or ambiguous reports defer delivery.
+A fresh report showing the hold gone or replaced completes an unclaimed
+order with `ok: false`, phase `dispatch`, and error `slot_not_reported_held`
+or `hold_changed`. No receiver was assigned and no release ran. Check the
+current hold before ordering another release with a new operation ID.
+
+Orders queued before migration 0297 have no target. If the slot is still
+held, the server leaves the order queued. Have the operator inspect and
+resolve that hold on the worker. Once a fresh report shows the slot clear,
+a release-capable poll closes the obsolete order. A running order stays
+assigned to its original receiver. That receiver can replay a cached
+receipt when the slot clears. If a new hold replaces the old one, inspect
+the receiver's saved receipt and reconcile the original operation before
+requesting any further releases. A changed hold never causes automatic
+completion of a running order. The order expires after its deadline
+instead (see "Stuck checks" below).
+
+A release is refused while an attempt on that slot still holds its task.
+Settle the attempt first.
+
+Roll out the server before submitting releases. Older servers lack these
+dispatch checks. The receiver wire format is unchanged and carries only
+the slot number as the target. The server can compare reported holds up
+to dispatch. It cannot detect a change on the worker after its last report.
+
+### Stuck checks: listing, expiry and cancel
+
+A node runs one owner check at a time. While a check is `queued` or
+`running`, every new check for the node is refused with "A worker check is
+already queued or running" (`manual_session_refused` through the command
+bridge). This includes `worker.slot.release`. Before migration 0359 nothing
+but a receipt closed a check, so any of these blocked the node forever:
+
+- a kind that no receiver on the node advertises (for example the default
+  `sandbox_startup_v1` on a node with only a `local_diagnosis` receiver)
+- a release whose hold changed after a receiver claimed it (the claimant is
+  not handed it again)
+- an order without a target from before migration 0297 whose slot stays held
+- a receiver that restarted and lost its claim
+
+`worker.check.list` (`GET /api/worker-checks`, owner or global supervisor)
+lists every queued or running check on each node: `operation_id`, `kind`,
+`requested_by` (`actor_id`, `caller_kind`, `supervisor_id`), `node_id`,
+`boot_id` (the node's boot at request time) next to `current_boot_id`,
+`slot`, `state`, `age_ms`, `last_progress_at_ms`, `expires_at_ms`,
+`expiry_due` and `progressing`. It also returns the latest 50 closure
+receipts. `platform.diagnostics` returns the same list under
+`worker_checks.active`.
+
+A check expires when one of these holds:
+
+- `no_progress`: 15 minutes (`no_progress_ms`) pass after its request while
+  it is queued, or after its claim while it is running.
+- `boot_gone`: the check is running and the node is on a boot other than
+  the one the check was requested on. A queued check can still go to the
+  new boot's receiver. A queued release is checked against the new boot's
+  report when it is dispatched.
+- `node_revoked`: the node is revoked.
+
+Expiry runs when a check is requested for the node, on the node's receiver
+polls and on the server's minute sweep. The check's status becomes `expired`
+and its result is `{"ok":false,"phase":"expired","error":<reason_code>}`.
+
+`worker.check.cancel` (`POST /api/worker-checks/{operation_id}/cancel` with
+a `reason`, owner or global supervisor) cancels one check. A repeat answers
+the same receipt. A repeat with another reason is a conflict. Cancelling an
+already expired check answers its expiry receipt. The command refuses a
+check that already finished with a receipt (HTTP 409). It also refuses a
+check that is progressing, meaning claimed, within its deadline, and its
+claimant polled in the last two minutes (HTTP 409). Wait for that check's
+receipt or deadline.
+
+Expiry and cancellation each write an immutable receipt to
+`worker_check_closures`: the outcome, `reason_code`, the reason, who closed
+the check (`server`, `owner` or `global_supervisor`), the previous status,
+the receiver and the times. The server refuses a late receipt for a closed
+check with HTTP 404. A claimed release that is closed this way may still
+run on the worker. Check the worker's next slot report before you order
+another release.
+
+### Receiver polling
+
 The enrolled receiver polls `/v1/worker/diagnostics`, executes its built-in check,
 and returns a bounded typed receipt. A missing/offline receiver leaves the job
-queued. Results include rootless/cgroup settings, image presence, recent-session
+queued until it expires (see below). Results include rootless/cgroup settings, image presence, recent-session
 metadata, and the exact create/start/tmux failure of an isolated probe using the
 agent's Docker API settings. Provider files, node credentials, arbitrary host
 commands and existing agent logs are excluded. The probe's uniquely named
@@ -244,11 +346,10 @@ receipt replay.
 | `X-AQ-Receiver-ID` | `hosted` or `local_diagnosis` |
 | `X-AQ-Receiver-Features` | Comma-separated job kind names the receiver supports |
 
-Hosted receivers may advertise all four owner job kinds,
-`held_slot_diagnosis_v1`, `receipt_recovery_v1` and `receipt_recovery_cached_v1`.
-A receiver that compares new terminal acknowledgments to the exact sealed
-request also advertises `receipt_recovery_ack_v1` as a capability.
-The server accepts only `held_slot_diagnosis_v1` for `local_diagnosis`.
+Hosted receivers may advertise all four owner job kinds and
+`held_slot_diagnosis_v1`. A `local_diagnosis` receiver can advertise
+`held_slot_diagnosis_v1` and `slot_release_v1`. The server ignores other
+features from the local receiver.
 Each scoped job requires the matching feature. An ineligible poll returns HTTP 200 with
 `{"operation_id":null}` and the job stays queued until an eligible receiver
 polls. Owner jobs and held-slot diagnoses are assigned to the claiming
@@ -263,10 +364,9 @@ including distinct `unsupported` and `identity_mismatch` outcomes.
 The `legacy` receiver ID in readback covers requests without a receiver ID.
 Version 1 receivers with no capability headers can still run
 `sandbox_startup_v1`. A receiver with no ID can advertise `slot_release_v1`,
-or the held-slot diagnosis and receipt recovery features with version 2.
+or the held-slot diagnosis feature with version 2.
 Legacy slot release and held-slot diagnosis accept headerless receipt replays
-for claims made with no ID. Receipt recovery requires a v2 advertisement
-naming `receipt_recovery_v1` on both polls and receipts.
+for claims made with no ID.
 Legacy receivers advertise no installer or restart capability. An operator
 can bootstrap a legacy hosted node by running the hosted installer on the
 machine. The remote deployer needs a fresh hosted receiver that advertises
@@ -339,62 +439,24 @@ prior service invocation. Only then can it submit an external stop proof to
 the existing POST route with the same current registration parameter.
 The server rechecks the reservation before applying the ordinary lost-attempt
 rules. Success frees compute. The task may still be held by its retry policy.
-Workers with a sealed journal continue to use normal receipt recovery.
+Workers with a sealed journal replay their own receipts through ordinary recovery.
 
-### Recover sealed receipts for a held attempt
+### Source custody of a stopped attempt
 
-When a matched worker journal has stopped but the server lost its terminal
-receipts, a project or global supervisor with the `enqueue` scope calls
-`worker.receipt_recovery.request` with the held-slot `target`, a new
-`operation_id` and an audit `reason` (1 to 512 characters). The server resolves
-the project from the sealed launch and slot assignment, as for diagnosis. It
-then requires a current worker hold for that slot, a cancelling unreleased
-claim, or a recorded stop with released compute and a retained task claim.
-Migration 254 keeps these operations in `worker_receipt_recoveries`, apart from
-the read-only diagnosis queue. The reason stays in the server audit.
+A stopped attempt with a git grant keeps its task until its source custody is
+known. Custody is one read of the task branch in aq-git, taken on each
+settlement pass:
 
-The job goes out on the diagnostics poll only to a receiver that sends
-`X-AQ-Receiver-Version: 2` and names `receipt_recovery_v1` in
-`X-AQ-Receiver-Features`. It has the held-slot job's shape: `operation_id`,
-`kind` `receipt_recovery_v1`, `node_id`, the original `boot_id`, `slot`,
-`expected_attempt_id` and `expected_generation`. It never carries `machine_id`
-or the reason. The worker checks its sealed outbox and identity and queries the
-receipt-inventory-v2 endpoint. It replays only the missing items through the
-unchanged `profiled-v2/stopped` and `profiled/results` routes, using the
-original bytes and push headers. This operation writes no execution state.
+- The branch moved from the grant's lease: the source is retained at that head.
+- The report says nothing changed, or the agent took no turn: there is nothing
+  to keep.
+- The report says something changed and the branch is still at the lease: the
+  push is owed. It is recorded on the attempt's grant
+  (`delivery_git_grants.push_owed`), which accepts the push from then on, and
+  the task is held `source_push_owed` unless another hold (a pause, say) is
+  already its current one. The hold ends by itself when a later read sees the
+  branch move.
 
-A matching inventory item can include `stopped` alongside `started`. Both carry
-`request_digest`, `ack_digest` and `ack_body_b64` over the original protocol
-wire encoding. The server validates the stored acknowledgment against the
-paired request before returning it. A refusal discloses neither acknowledgment.
-
-A stopped claim can still occupy compute when its original result is missing.
-One automatic continuation is possible after an earlier automatic recovery
-recorded the exact stop during its dispatch window and returned a conflict
-with no inventory refusal or reported replay. The server requires the verified
-diagnosis, matching cancellation and phase stop, original assignment, fresh
-available slot, a new receiver boot and `receipt_recovery_ack_v1`. It reuses the
-normal recovery job and the original assignment boot. Redelivery preserves
-the new operation ID. A further refusal ends automatic recovery. A recorded
-result, stale report or changed scope prevents this continuation. Neither the
-diagnosis nor the continuation releases compute or declares success.
-
-The acknowledgment uses the existing `{operation_id, report}` envelope with
-phase `receipt_recovery`. Its `details` are `status`, `refusal` (an inventory
-refusal code or null), `replayed`, `release`, `handoff` and
-`inventory_contract` (`receipt-inventory-v2`). `ok` is true only for
-`recovered` or `already_complete`. A success also needs a delivered handoff for
-the current central report with delivery facts, the recorded stop on that node
-and released compute. Otherwise the acknowledgment is refused. A repeated
-identical acknowledgment is accepted, and a changed one gets 409.
-
-Read `worker.receipt_recovery.show` with the operation ID. `status` is
-`queued`, `running`, `completed`, `refused` (the receiver's typed blocker is in
-`result.details`) or `unavailable` (the server-side `blocker`, for example
-`receiver_unsupported`, `slot_reassigned`, `stale_boot` or `recovery_expired`).
-Repeat the same request after a lost response. The receiver must claim the job
-within 60 seconds, and then has five minutes to report. If the hold clears
-after dispatch and the acknowledgment is lost, a receiver that also names
-`receipt_recovery_cached_v1` is handed the job again with that kind, and it
-returns its saved report without replaying again. Task completion, effects and
-source retention still settle through their ordinary owners.
+An aq-git read error changes nothing; the next pass reads again. The worker's
+ordinary recovery resends an undelivered stopped or result report after a
+restart. No person or supervisor command settles custody.

@@ -23,12 +23,14 @@ use serde_json::{Value, json};
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 pub(crate) mod creation;
+mod reapprove;
+mod repin;
+pub(crate) use repin::repin;
+mod request_body;
 mod source;
 mod store;
 
 pub(crate) use aq_project_policy::workspace::{Requirement, Service};
-#[derive(Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
 pub(crate) enum RequestBody {
     One(Requirement),
     Batch { workspace: Vec<Requirement> },
@@ -75,6 +77,10 @@ enum Resolution {
 }
 pub(crate) fn owner_routes() -> Router<AppState> {
     Router::new()
+        .route(
+            "/api/workspace-bindings/reapprove",
+            post(reapprove::reapprove),
+        )
         .route(
             "/api/projects/{home}/tasks/{task}/workspace",
             get(show).post(request),
@@ -176,7 +182,6 @@ pub(crate) async fn withdraw_request(
     let project = home.binding.project_id;
     let mut tx = s.store.pool.begin().await.map_err(db)?;
     caller.fence(s, &mut tx).await?;
-    #[cfg(feature = "supervisor_full_access")]
     if let Caller::Owner(actor) = &caller
         && aq_supervisor_control::owner::fence(
             &mut tx,
@@ -289,6 +294,14 @@ pub(crate) async fn apply(
     tx.commit().await.map_err(db)?;
     Ok(receipt)
 }
+/// Fence a binding revision for a caller outside this module.
+pub(crate) async fn fence_binding(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    revision: u64,
+) -> Result<()> {
+    store::fence(tx, id, revision).await
+}
 async fn decide(
     State(s): State<AppState>,
     RequireOwner(actor): RequireOwner,
@@ -320,18 +333,13 @@ async fn select_all(
         .any(|r| matches!(r, Requirement::Service { .. }))
     {
         if !cfg!(feature = "project_environments") {
-            return Err(AppError::Maintenance(
-                "Task workspace services require an AQ server built with project_environments"
-                    .into(),
-            ));
+            return Err(AppError::WorkspaceServicesUnsupported);
         }
         if !crate::task_workspace_resume::available_services(s, &home.binding)
             .await?
             .contains("postgres")
         {
-            return Err(conflict(
-                "Workspace service postgres is unavailable: no live worker lists an allowed environment that provides it. Continue without this service; no request was recorded.",
-            ));
+            return Err(AppError::WorkspaceServiceUnavailable);
         }
     }
     let mut requirements = Vec::with_capacity(requested.len());
@@ -562,4 +570,25 @@ async fn eligible(
         ));
     }
     Ok(disposition)
+}
+
+/// Check structured scope before presenting the corresponding owner choice.
+pub(crate) async fn validate_owner_approval(
+    state: &AppState,
+    scope: &aq_wait_engine::question::WorkspaceApproval,
+) -> Result<()> {
+    let home = home_task(state, scope.home_project_id, scope.task_id).await?;
+    let target = super::current(state, scope.target_project_id).await?;
+    if home.binding.graph_workspace_id != scope.workspace_id
+        || target.revision != scope.target_project_revision
+        || scope.access != "read"
+    {
+        return Err(bad(
+            "workspace approval must name the exact current read scope",
+        ));
+    }
+    aq_project_policy::workspace::request_disposition(&home, &target, Access::Read).map_err(
+        |_| AppError::Forbidden("workspace sharing policy refuses approved scope".into()),
+    )?;
+    Ok(())
 }

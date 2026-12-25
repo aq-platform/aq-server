@@ -17,7 +17,7 @@ pub(crate) mod family;
 pub struct Refusal {
     pub owner: String,
     pub detail: String,
-    pub code: Option<&'static str>,
+    pub code: Option<String>,
     /// Set when a case the previous artifact proved no longer passes: the
     /// run is not refused but ends as a question to the owner, whose `owner`
     /// text names the cases.
@@ -41,7 +41,7 @@ impl Refusal {
         Self {
             owner: message.clone(),
             detail: message,
-            code: Some(code),
+            code: Some(code.into()),
             regressed: vec![],
             #[cfg(feature = "scoped_playbooks")]
             differences: vec![],
@@ -71,7 +71,8 @@ pub struct Inputs {
 pub struct Saved {
     pub artifact: Artifact,
     /// `{change, cases: {kept, changed, dropped}}` against the previous
-    /// artifact; `None` without one.
+    /// artifact, and `cases.retired` when an accepted change retired some;
+    /// `None` without one.
     pub comparison: Option<Value>,
     /// The cases as the owner reads them: `{name, situation, result, passed}`.
     /// The previous artifact's cases the run did not write again come last.
@@ -97,7 +98,7 @@ pub(crate) fn workspace(
         )
     })?;
     let engine_record = {
-        calls.verify_callees(record)?;
+        calls.verify_callees(record, draft)?;
         request::record_for_compiler(record, &inputs.facts_version, calls.callables.clone())
     };
     Ok(draft::Workspace {
@@ -531,15 +532,17 @@ pub(crate) fn case_view(report: &CaseReport) -> Value {
 
 /// Replace only the cases named in an accepted feedback report, using the
 /// server's replay. Other proven situations retain their exact expectations.
+/// A named case that does not finish on the new playbook proves nothing about
+/// it: it is retired from the cases, and its name is returned.
 #[cfg(feature = "scoped_playbooks")]
 pub(crate) fn accept_cases(
     artifact: &Artifact,
     children: &[Artifact],
-    cases: &mut [Case],
+    cases: &mut Vec<Case>,
     inputs: &mut Inputs,
     config: &Config,
     accepted: &[Value],
-) -> Result<(), Refusal> {
+) -> Result<Vec<String>, Refusal> {
     use aq_playbooks_simulation::cases::ExpectedCall;
     let named: Vec<_> = inputs
         .previous_cases
@@ -571,12 +574,14 @@ pub(crate) fn accept_cases(
         })
         .collect();
     let reports = run_dropped(artifact, children, &replay, cases, config, &mut vec![])?;
+    let mut retired = vec![];
     for ((old, observed), report) in named.iter().zip(&replay).zip(reports) {
         let Some(outcome) = report.outcome else {
-            return Err(Refusal::new(
-                DOES_NOT_CHECK,
-                "an accepted case did not finish",
-            ));
+            // Only the old case: one the agent wrote anew is still checked.
+            cases.retain(|case| case != old);
+            inputs.previous_cases.retain(|case| case != old);
+            retired.push(old.name.clone());
+            continue;
         };
         let mut replacement = observed.clone();
         replacement.expect.outcome = outcome;
@@ -594,7 +599,23 @@ pub(crate) fn accept_cases(
             }
         }
     }
-    Ok(())
+    if !retired.is_empty() {
+        tracing::info!(
+            source = %inputs.record.id,
+            count = retired.len(),
+            "retiring accepted cases that cannot run on the new playbook"
+        );
+    }
+    Ok(retired)
+}
+
+/// Lists the cases [`accept_cases`] retired in the comparison, as
+/// `cases.retired`; absent when there are none.
+#[cfg(feature = "scoped_playbooks")]
+pub(crate) fn note_retired(saved: &mut Saved, retired: Vec<String>) {
+    if let Some(comparison) = saved.comparison.as_mut().filter(|_| !retired.is_empty()) {
+        comparison["cases"]["retired"] = json!(retired);
+    }
 }
 
 #[cfg(feature = "scoped_playbooks")]
@@ -659,6 +680,118 @@ pub(crate) mod tests {
 
     pub(crate) fn draft() -> Value {
         serde_json::from_str(example("draft.json")).unwrap()
+    }
+
+    #[test]
+    fn owner_cases_are_immutable_required_and_run_on_the_addressed_artifact() {
+        use crate::owner_tests::{OwnerTest, check};
+        let config = Config::default();
+        let saved = check_saved(&draft(), &cases(), &inputs(), &config).unwrap();
+        let exact = saved
+            .case_files
+            .iter()
+            .find(|c| c.name == "task-gone")
+            .unwrap()
+            .clone();
+        let test = OwnerTest {
+            id: uuid::Uuid::new_v4(),
+            playbook: saved.artifact.content.playbook.id.clone(),
+            name: exact.name.clone(),
+            situation: exact.situation.clone(),
+            case: Some(serde_json::to_value(&exact).unwrap()),
+            last_result: None,
+        };
+        let mut results = vec![];
+        check(
+            std::slice::from_ref(&test),
+            &[(&saved.artifact, &saved.case_files)],
+            &config,
+            &mut results,
+        )
+        .unwrap();
+        assert_eq!(results[0].1["passed"], true);
+        let mut changed = saved.case_files.clone();
+        changed
+            .iter_mut()
+            .find(|c| c.name == exact.name)
+            .unwrap()
+            .expect
+            .outcome = "failed".into();
+        let refused = check(
+            std::slice::from_ref(&test),
+            &[(&saved.artifact, &changed)],
+            &config,
+            &mut results,
+        )
+        .unwrap_err();
+        assert!(refused.detail.contains("changed exact case"));
+        assert!(refused.code.unwrap().contains("task-gone"));
+        assert!(refused.regressed.is_empty());
+        changed.retain(|c| c.name != exact.name);
+        assert!(
+            check(
+                std::slice::from_ref(&test),
+                &[(&saved.artifact, &changed)],
+                &config,
+                &mut results
+            )
+            .unwrap_err()
+            .detail
+            .contains("missing")
+        );
+        // An omitted child must not accidentally run its requirement on the parent.
+        let child = OwnerTest {
+            playbook: format!("{}.child", test.playbook),
+            ..test.clone()
+        };
+        assert!(
+            check(
+                &[child],
+                &[(&saved.artifact, &saved.case_files)],
+                &config,
+                &mut results
+            )
+            .unwrap_err()
+            .detail
+            .contains("missing playbook")
+        );
+        let mut failing_draft = draft();
+        failing_draft["steps"]["unreadable"]["op"]["outcome"] = json!("failed");
+        let ws = workspace(&failing_draft, &inputs(), &crate::calls::Context::default()).unwrap();
+        let failing_artifact = aq_playbooks_compiler::draft::seal(&ws).unwrap();
+        let refused = check(
+            &[test],
+            &[(&failing_artifact, &saved.case_files)],
+            &config,
+            &mut results,
+        )
+        .unwrap_err();
+        assert!(refused.code.unwrap().contains("task-gone"));
+        assert_eq!(results.last().unwrap().1["passed"], false);
+    }
+
+    /// A library source is offered every active playbook: one that needs a
+    /// command outside this source's catalog refuses only a draft that calls it.
+    #[test]
+    fn only_a_called_callee_must_fit_the_sources_capabilities() {
+        let sealed = check_saved(&draft(), &cases(), &inputs(), &Config::default()).unwrap();
+        let mut callee = draft::callable(&sealed.artifact);
+        callee.capabilities = BTreeSet::from(["pull_request.rerun_checks".to_owned()]);
+        let mut inputs = inputs();
+        inputs.record.callees = vec!["aq.checks".into(), "aq.gone".into()];
+        let mut calls = crate::calls::Context::default();
+        calls.callables.insert("aq.checks".into(), callee);
+        let check =
+            |draft: &Value| check_saved_inner(draft, &cases(), &inputs, &Config::default(), &calls);
+        check(&draft()).unwrap();
+        for (binding, code) in [
+            ("aq.checks", "callee_capabilities"),
+            ("aq.gone", "callee_not_active"),
+        ] {
+            let mut calling = draft();
+            calling["steps"]["read"]["op"] = json!({"kind": "call", "dependency": binding});
+            assert_eq!(check(&calling).unwrap_err().code.as_deref(), Some(code));
+        }
     }
 
     #[test]

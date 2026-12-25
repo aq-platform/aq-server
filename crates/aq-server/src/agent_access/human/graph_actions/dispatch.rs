@@ -1,6 +1,7 @@
 //! Execute a validated Graph action against the observed subject and retain its native intent.
 use super::*;
 use crate::agent_access::{settlement_post, settlement_service_identity};
+use crate::project_bindings::workspace::creation;
 /// Graph refused the change itself (for example an open child of a task being completed).
 const GRAPH_REJECTED: &str = "graph_rejected";
 pub(super) struct Dispatch<'a, P> {
@@ -113,6 +114,18 @@ impl<P: GraphPayload> Dispatch<'_, P> {
         if let Some(change) = self.payload.route_change() {
             return subject.route(self.state, change).await;
         }
+        if let Some(edit) = self.payload.cross_dependency() {
+            return cross_project::execute(
+                self.state,
+                self.user,
+                self.request,
+                &record,
+                subject.id,
+                edit,
+                self.payload.resume_held(),
+            )
+            .await;
+        }
         let mutations = match self.mutations(graph, &subject).await? {
             Ok(mutations) => mutations,
             Err(outcome) => return Ok(outcome),
@@ -121,10 +134,31 @@ impl<P: GraphPayload> Dispatch<'_, P> {
             return Ok(Outcome::refused(reason));
         }
         let edge = async {
-            let operations:Vec<_>=self.action.guards.iter().map(|(id,version)|json!({"op":"update_node","id":id,"expected_version":version,"patch":{}})).chain(mutations).collect();
+            let mut operations:Vec<_>=self.action.guards.iter().map(|(id,version)|json!({"op":"update_node","id":id,"expected_version":version,"patch":{}})).chain(mutations).collect();
             let id = self.payload.operation_id();
-            let bytes = self.body(id, &operations)?;
+            let finding = self
+                .payload
+                .reviewed_dependency()
+                .and_then(|(_, finding, _)| finding);
+            let bytes = self.body(graph, &subject, id, &mut operations).await?;
             let service = settlement_service_identity(graph, subject.workspace)?;
+            let workspace = match creation::prepare(
+                self.state,
+                &record,
+                id,
+                self.payload.workspace_requirements(),
+            )
+            .await
+            {
+                Ok(workspace) => workspace,
+                Err(AppError::WorkspaceServiceUnavailable) => {
+                    return Ok(Outcome::refused("workspace_service_unavailable"));
+                }
+                Err(AppError::WorkspaceServicesUnsupported) => {
+                    return Ok(Outcome::refused("workspace_services_unsupported"));
+                }
+                Err(error) => return Err(error),
+            };
             let recovery = self
                 .payload
                 .reopen_unretained()
@@ -140,6 +174,8 @@ impl<P: GraphPayload> Dispatch<'_, P> {
                 service: &service,
                 body: &bytes,
                 recovery,
+                finding,
+                workspace: &workspace,
                 #[cfg(feature = "project_environments")]
                 needs_task: (P::KIND == needs::ACTION).then_some((
                     subject.id,
@@ -157,10 +193,30 @@ impl<P: GraphPayload> Dispatch<'_, P> {
                 settlement_post(graph, subject.workspace, bytes),
             )
             .await;
-            match posted {
-                Ok(Ok(response)) => Ok(subject.outcome::<P>(graph, response, &operations).await),
-                _ => Ok(Outcome::unknown()),
+            let outcome = match posted {
+                Ok(Ok(response)) => subject.outcome::<P>(graph, response, &operations).await,
+                _ => Outcome::unknown(),
+            };
+            if outcome.disposition == Disposition::Confirmed
+                && let Some(finding) = finding
+            {
+                super::super::super::dependency_findings::resolved(
+                    &self.state.store.pool,
+                    finding,
+                    id,
+                )
+                .await?;
             }
+            if !workspace.is_empty() {
+                return journal::settle_workspace(
+                    self.state,
+                    record.binding.project_id,
+                    id,
+                    outcome,
+                )
+                .await;
+            }
+            Ok(outcome)
         };
         let Some(blocker) = self.payload.resume_held() else {
             return edge.await;
@@ -255,12 +311,72 @@ impl<P: GraphPayload> Dispatch<'_, P> {
         }
         Ok(None)
     }
-    fn body(&self, id: Uuid, operations: &[Value]) -> Result<Vec<u8>> {
-        let reason = self
+    async fn body(
+        &self,
+        graph: &Runtime,
+        subject: &Subject,
+        id: Uuid,
+        operations: &mut Vec<Value>,
+    ) -> Result<Vec<u8>> {
+        let mut reason = self
             .request
             .reason
             .clone()
             .unwrap_or_else(|| format!("AQ dashboard action {} {id}", P::KIND));
+        if let Some((edge_id, finding, replacement_why)) = self.payload.reviewed_dependency() {
+            let context =
+                crate::agent_access::dependency_context(graph, subject.workspace, subject.id)
+                    .await?;
+            let matches = |edge: &&Value| {
+                edge["id"] == json!(edge_id)
+                    && edge["edge_type"] == "blocks"
+                    && edge["deleted"] == false
+            };
+            let edge = match context["edges"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(matches)
+            {
+                Some(edge) => edge.clone(),
+                None if context["truncated"] == true => graph
+                    .block_edges(
+                        subject.workspace,
+                        subject.id,
+                        false,
+                        self.state.clock.as_ref(),
+                    )
+                    .await
+                    .map_err(|_| unavailable())?
+                    .iter()
+                    .find(matches)
+                    .cloned()
+                    .ok_or_else(invalid)?,
+                None => return Err(invalid()),
+            };
+            if edge["target"] != json!(subject.id) {
+                return Err(invalid());
+            }
+            if let Some(finding) = finding {
+                use super::super::super::dependency_findings;
+                let cited = dependency_findings::removal_reason(
+                    &self.state.store.pool,
+                    (subject.workspace, self.payload.project_id(), subject.id),
+                    &edge,
+                    finding,
+                )
+                .await?;
+                reason = match self.request.reason.as_deref() {
+                    Some(note) => format!("{cited}: {note}"),
+                    None => cited,
+                };
+            }
+            if let Some(why) = replacement_why {
+                operations.push(json!({"op":"add_edge","id":id,"source":edge["source"],
+                    "target":subject.id,"edge_type":"blocks","description":why.trim(),
+                    "source_revision":null,"target_revision":null}));
+            }
+        }
         let body = json!({"idempotency_key":format!("aq-dashboard-action:{id}"),"reason":reason,"operations":operations});
         if !contract::upstream_valid("MutationRequest", &body) {
             return Err(invalid());

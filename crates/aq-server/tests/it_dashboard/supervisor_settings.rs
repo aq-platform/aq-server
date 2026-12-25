@@ -26,10 +26,10 @@ impl Fixture {
         selection::bind(&env).await;
         let scoped = supervisor_token(&env.state, &env.pool, Some(PROJECT)).await;
         let global = supervisor_token(&env.state, &env.pool, None).await;
-        #[cfg(all(feature = "scoped_playbooks", feature = "supervisor_full_access"))]
+        #[cfg(feature = "scoped_playbooks")]
         let machine =
             aq_server::build_worker_router_with_owner_app(env.state.clone(), env.app.clone());
-        #[cfg(not(all(feature = "scoped_playbooks", feature = "supervisor_full_access")))]
+        #[cfg(not(feature = "scoped_playbooks"))]
         let machine = aq_server::build_worker_router(env.state.clone());
         Self {
             env,
@@ -433,7 +433,7 @@ async fn project_settings_allow_global_supervisor_and_owner_writes() {
 }
 
 #[tokio::test]
-async fn project_legacy_replacements_resolve_in_the_settings_catalog() {
+async fn project_settings_remain_discoverable_after_legacy_removal() {
     let f = Fixture::new().await;
     let mut entries = Vec::new();
     let mut after = Value::Null;
@@ -450,110 +450,22 @@ async fn project_legacy_replacements_resolve_in_the_settings_catalog() {
             break;
         }
     }
-    let mut checked = 0;
-    for spec in aq_server::commands::registry().commands() {
-        let Some(replacement) = spec.replaced_by else {
-            continue;
-        };
-        // Collection replacements name a discoverable parent; project placeholders
-        // use the real bound project, so binding and reporting units must exist.
-        let key = replacement
-            .key
-            .replace("project.<id>", &format!("project.{PROJECT}"));
-        let key = key
-            .strip_suffix(".<id>")
-            .or_else(|| key.strip_suffix(".<node_id>"))
-            .unwrap_or(&key);
-        assert!(
-            entries.iter().any(|entry| entry["key"] == key),
-            "{}: {key}",
-            spec.name
-        );
-        checked += 1;
+    for suffix in [
+        "binding",
+        "delivery_reporting",
+        "manual_slots",
+        "supervisor",
+    ] {
+        let key = key(PROJECT, suffix);
+        assert!(entries.iter().any(|entry| entry["key"] == key), "{key}");
     }
-    assert_eq!(checked, 36);
-}
-
-// The limited supervisor build retains the nest only for sources and runs.
-#[cfg(not(feature = "supervisor_full_access"))]
-#[tokio::test]
-async fn project_and_global_supervisors_use_only_non_settings_admin_paths() {
-    let f = Fixture::new().await;
-    for token in [&f.scoped, &f.global] {
-        for settings in [
-            "routing",
-            "routing-document",
-            "intelligence-profiles",
-            "intelligence-profiles/standard-high",
-            "internal-work",
-            "internal-work/operations/00000000-0000-0000-0000-000000000001",
-            "source-retention-limits",
-            "node-limits",
-            "unknown",
-        ] {
-            let path = format!("/v1/supervisor/admin/api/settings/{settings}");
-            for method in ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"] {
-                assert_eq!(
-                    f.request(Some(token), method, &path, Value::Null).await.0,
-                    StatusCode::NOT_FOUND,
-                    "{method} {path}"
-                );
-            }
-        }
-        for path in [
-            "/v1/supervisor/admin/api/playbooks/sources",
-            "/v1/supervisor/admin/api/internal-work/runs",
-        ] {
-            let (status, body) = f.request(Some(token), "GET", path, Value::Null).await;
-            assert_eq!(status, StatusCode::OK, "{path}: {body}");
-        }
-    }
-    assert_eq!(
-        f.request(
-            Some(&f.scoped),
-            "POST",
-            "/v1/supervisor/admin/api/playbooks/sources",
-            json!({})
-        )
-        .await
-        .0,
-        StatusCode::FORBIDDEN
-    );
-}
-
-#[test]
-fn manual_slots_maximum_matches_the_published_catalog() {
-    let generated = aq_server::commands::document();
-    let published: Value = serde_json::from_str(include_str!(
-        "../../../../protocol/commands/v1/commands.json"
-    ))
-    .unwrap();
-    let owner = |catalog: &Value| {
-        catalog["commands"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|entry| entry["name"] == "session.manual.slots.set")
-            .unwrap()["principals"]["owner"]
-            .clone()
-    };
-    let slots = owner(&generated);
-    assert_eq!(
-        slots["params_schema"]["properties"]["slots"]["maximum"],
-        1024
-    );
-    assert_eq!(owner(&published), slots);
 }
 
 #[cfg(feature = "scoped_playbooks")]
 #[tokio::test]
 async fn authenticated_library_actions_are_scoped_and_cannot_use_legacy_authoring_writes() {
     let f = Fixture::new().await;
-    let prefix = if cfg!(feature = "supervisor_full_access") {
-        "/v1/supervisor/owner/api/playbooks"
-    } else {
-        "/v1/supervisor/admin/api/playbooks"
-    };
+    let prefix = "/v1/supervisor/owner/api/playbooks";
     let path = format!("{prefix}/library");
     let scoped = json!({"name":"Team checks","purpose":"Check a change","scope":{"kind":"project","project_id":PROJECT}});
     let server =

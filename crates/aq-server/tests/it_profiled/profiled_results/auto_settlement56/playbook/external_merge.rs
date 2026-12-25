@@ -245,9 +245,15 @@ impl Case {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        let id = publication::identity(&pool, project, report, &revision, repo)
-            .await
-            .unwrap();
+        let id = publication::identity(
+            &mut pool.acquire().await.unwrap(),
+            project,
+            report,
+            &revision,
+            repo,
+        )
+        .await
+        .unwrap();
         let target = DeliveryTarget {
             git: GitTarget {
                 repository_id: repo,
@@ -647,3 +653,5 @@ mod stuck_merge;
 
 #[path = "external_merge/receipt_replay.rs"]
 mod receipt_replay;
+#[path = "external_merge/version_recovery.rs"]
+mod version_recovery;

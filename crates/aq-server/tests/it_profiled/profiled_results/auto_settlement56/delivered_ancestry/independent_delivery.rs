@@ -23,10 +23,25 @@ struct Case {
 
 impl Case {
     async fn new() -> Self {
-        let mut held = Box::pin(granted_profiled(
+        Box::pin(Self::with(transport::ProcessOutcome::Failed)).await
+    }
+
+    async fn with(outcome: transport::ProcessOutcome) -> Self {
+        Box::pin(Self::with_report(outcome, false)).await
+    }
+
+    async fn with_report(outcome: transport::ProcessOutcome, no_change: bool) -> Self {
+        let conclusion =
+            no_change.then_some("Changes: none; Checks: verification passed; Limits: none");
+        Box::pin(Self::concluding(outcome, conclusion)).await
+    }
+
+    async fn concluding(outcome: transport::ProcessOutcome, unchanged: Option<&str>) -> Self {
+        let mut held = Box::pin(granted_report_concluding(
             fixture().await,
-            transport::ProcessOutcome::Failed,
+            outcome,
             Some(read_only_profile()),
+            unchanged,
         ))
         .await;
         let pool = held.env.f.db.pool().await;
@@ -113,8 +128,8 @@ impl Case {
 
     async fn original(&self) -> (Vec<u8>, Value) {
         sqlx::query_as(
-            "SELECT r.report_bytes,to_jsonb(p) FROM profiled_result_reports r
-             JOIN delivery_pushed_results p USING(report_id) WHERE r.report_id=$1",
+            "SELECT r.report_bytes,COALESCE(to_jsonb(p),'null'::jsonb) FROM profiled_result_reports r
+             LEFT JOIN delivery_pushed_results p USING(report_id) WHERE r.report_id=$1",
         )
         .bind(self.held.env.report.report_id)
         .fetch_one(&self.pool)
@@ -223,6 +238,77 @@ impl Case {
         assert_eq!(self.held.env.writes.load(Ordering::SeqCst), 0);
         assert!(self.held.env.holds_task().await);
     }
+}
+
+#[tokio::test]
+async fn independent_accept_uses_complete_path_evidence_without_binary_patches() {
+    use path_proof::{Evidence, LaterPath};
+
+    let c = Box::pin(Case::new()).await;
+    let held = &c.held;
+    let env = &held.env;
+    super::super::replacement::seed_agent_binding(env, &read_only_profile()).await;
+    env.recovery.cas.store(true, Ordering::SeqCst);
+    let shown = c.show().await;
+    let decision = c.decision(&shown["basis"]);
+
+    // Both patch reads refuse. The original deadline is the typed aq-git
+    // response, not a transport timeout. No patch can rescue a bad path proof.
+    let original = (held.base.clone(), DELIVERED.into());
+    for (later, evidence, code) in [
+        (LaterPath::Edited, Evidence::Complete, "deadline_exceeded"),
+        (LaterPath::Intact, Evidence::Missing, "limit_exceeded"),
+        (LaterPath::Intact, Evidence::Truncated, "deadline_exceeded"),
+        (LaterPath::Intact, Evidence::TruncatedDiff, "limit_exceeded"),
+    ] {
+        path_proof::history_at(held, DELIVERED, later, evidence);
+        {
+            let mut refusals = held.git.patch_refusals.lock().unwrap();
+            refusals.insert(original.clone(), code);
+            refusals.insert((DELIVERED.into(), MAIN.into()), "limit_exceeded");
+        }
+        c.refuses(decision.clone(), observed::UNVERIFIABLE).await;
+    }
+
+    path_proof::history_at(held, DELIVERED, LaterPath::Intact, Evidence::Complete);
+    let offset = held.git.requests.lock().unwrap().len();
+    let (status, accepted) = c.call(Some(decision.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+    let change = &accepted["receipt"]["provenance"]["change"];
+    assert!(change.get("original_sha256").is_none(), "{change}");
+    assert!(change.get("later_sha256").is_none(), "{change}");
+    let proof = &change["later_path_proof"];
+    assert_eq!(proof["kind"], "original_paths_v1");
+    assert_eq!(proof["base"], json!(held.base));
+    assert_eq!(proof["original_head"], DELIVERED);
+    assert_eq!(proof["published_head"], MAIN);
+    let entries = proof["entries"].as_object().unwrap();
+    assert_eq!(entries.len(), 9, "{proof}");
+    assert_eq!(entries[&hex::encode("exec")]["mode"], "100755");
+    assert_eq!(entries[&hex::encode("link")]["mode"], "120000");
+    assert!(entries[&hex::encode("deleted")].is_null());
+
+    {
+        let requests = held.git.requests.lock().unwrap();
+        let requests = &requests[offset..];
+        assert!(requests.iter().any(|r| r["operation"] == "diff"));
+        assert!(
+            requests
+                .iter()
+                .any(|r| { r["operation"] == "tree" && r["params"]["entry"]["encoding"] == "hex" })
+        );
+        assert!(
+            requests.iter().all(|r| r["operation"] != "diff.patch"),
+            "{requests:?}"
+        );
+    }
+    assert_eq!(accepted["settlement"]["disposition"], "confirmed");
+    let (status, replayed) = c.call(Some(decision)).await;
+    assert_eq!(status, StatusCode::OK, "{replayed}");
+    assert_eq!(replayed, accepted);
+    assert_eq!(c.decisions().await, 1);
+    assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+    assert!(!env.holds_task().await);
 }
 
 #[tokio::test]
@@ -431,6 +517,144 @@ async fn independent_accept_rechecks_main_binding_target_and_claim_after_ci() {
     )
     .await;
     assert!(!env.holds_task().await);
+}
+
+#[tokio::test]
+async fn policy_held_merge_with_a_read_only_checkout_can_be_reviewed_once() {
+    let c = Box::pin(Case::new()).await;
+    let env = &c.held.env;
+    let original = c.original().await;
+    super::super::replacement::seed_agent_binding(env, &read_only_profile()).await;
+    env.recovery.cas.store(true, Ordering::SeqCst);
+    sqlx::query(
+        "INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms)
+        VALUES($1,$2,'held','policy',$3)",
+    )
+    .bind(env.report.report_id)
+    .bind(c.task)
+    .bind(NOW as i64)
+    .execute(&c.pool)
+    .await
+    .unwrap();
+    // The operator reconciled a protected merge of the retained work.
+    // Ordinary replay leaves the policy hold intact. Independent review
+    // must still prove the exact merge, CI and every criterion.
+    let basis = c.show().await["basis"].clone();
+    let mut wrong = c.decision(&basis);
+    wrong["delivered_head"] = json!("6".repeat(40));
+    sqlx::query(
+        "INSERT INTO delivery_merge_evidence(operation_id,project_id,task_id,attempt_id,result_id,
+         pull_request,target,target_ref,expected_head_sha,merge_sha,observed_at_ms)
+         VALUES($1,$2,$3,$4,$5,236,$9,'refs/heads/main',$6,$7,$8)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(env.f.selection.lineage.project_id)
+    .bind(c.task)
+    .bind(env.report.binding.attempt_id)
+    .bind(env.report.report_id)
+    .bind(&c.held.head)
+    .bind(DELIVERED)
+    .bind(NOW as i64)
+    .bind(json!({"git":{"repository_id":basis["repository_id"],"binding_generation":basis["binding_generation"]}}))
+    .execute(&c.pool)
+    .await
+    .unwrap();
+    c.refuses(wrong, "already has a verified delivery").await;
+    // A read-only checkout has no separate delivery to approve. Its
+    // request still has to match this attempt's approved grant.
+    let sibling = Uuid::new_v4();
+    let repository = Uuid::new_v4();
+    let home = env.f.selection.lineage.project_id;
+    sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation)
+        VALUES($1,1,jsonb_build_object('enabled',true,'repository_id',$2::text,'repository_binding_generation',1),1,'{}')")
+        .bind(sibling).bind(repository.to_string()).execute(&c.pool).await.unwrap();
+    sqlx::query("INSERT INTO task_workspace_sources(home_project_id,task_id,target_project_id,project_revision,
+        repository_id,binding_generation,commit_oid,access,state) VALUES($1,$2,$3,1,$4,1,$5,'read','approved')")
+        .bind(home).bind(c.task).bind(sibling).bind(repository).bind(&c.held.base)
+        .execute(&c.pool).await.unwrap();
+    c.refuses(c.decision(&basis), "workspace delivery requires")
+        .await;
+    sqlx::query("INSERT INTO task_workspace_git_grants(attempt_id,home_project_id,task_id,target_project_id,project_revision,
+        repository_id,binding_generation,commit_oid,access,task_ref,checkout_head)
+        VALUES($1,$2,$3,$4,1,$5,1,$6,'read',$7,$6)")
+        .bind(env.report.binding.attempt_id).bind(home).bind(c.task).bind(sibling).bind(repository)
+        .bind(&c.held.base).bind(format!("refs/heads/aq/{}", c.task))
+        .execute(&c.pool).await.unwrap();
+    // Adding a worker after this checkout cannot change what was reviewed.
+    sqlx::query(
+        "UPDATE project_execution_bindings SET revision=2,
+        binding=jsonb_set(binding,'{allowed_node_ids}',jsonb_build_array($2::uuid))
+        WHERE project_id=$1",
+    )
+    .bind(sibling)
+    .bind(Uuid::new_v4())
+    .execute(&c.pool)
+    .await
+    .unwrap();
+    // An approved input and the exact frozen grant must still agree.
+    for (state, pin) in [("denied", &c.held.base), ("approved", &c.held.head)] {
+        sqlx::query("UPDATE task_workspace_sources SET state=$2,commit_oid=$3 WHERE task_id=$1")
+            .bind(c.task)
+            .bind(state)
+            .bind(pin)
+            .execute(&c.pool)
+            .await
+            .unwrap();
+        c.refuses(c.decision(&basis), "workspace delivery requires")
+            .await;
+    }
+    sqlx::query("UPDATE task_workspace_sources SET commit_oid=$2 WHERE task_id=$1")
+        .bind(c.task)
+        .bind(&c.held.base)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    let decision = c.decision(&c.show().await["basis"]);
+    // Reconciliation can refine a policy hold to a failed-process hold.
+    // That still leaves the same protected merge for independent review.
+    assert_eq!(
+        settlement::complete_by_playbook(&env.f.state, env.report.report_id)
+            .await
+            .unwrap(),
+        Settled::NotDeliverable
+    );
+    assert!(env.holds_task().await);
+    assert_eq!(c.show().await["basis"], basis);
+    // A follow-up preserved this query but rewrote the same line. An
+    // automatic verdict or evidence for any other path is insufficient.
+    let repo = Repo::new();
+    let base = repo.write("dashboard.sql", "SELECT false;\n").commit();
+    let delivered = repo.write("dashboard.sql", "SELECT true;\n").commit();
+    let main = repo
+        .write("dashboard.sql", "SELECT true AS ready;\n")
+        .commit();
+    let (_, later) = repo.history(&base, &delivered, &main);
+    c.held
+        .git
+        .patches
+        .lock()
+        .unwrap()
+        .insert((DELIVERED.into(), MAIN.into()), later);
+    c.refuses(decision.clone(), "reviewed_paths").await;
+    let mut decision = decision;
+    decision["reviewed_paths"] = json!({"README":"Wrong path"});
+    c.refuses(decision.clone(), "dashboard.sql").await;
+    decision["reviewed_paths"] =
+        json!({"dashboard.sql":"The query still returns true, now aliased as ready."});
+    for _ in 0..2 {
+        let (status, reply) = c.call(Some(decision.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let proof = &reply["receipt"]["provenance"]["change"];
+        assert_eq!(proof["reviewed_paths"], decision["reviewed_paths"]);
+        for key in ["original_sha256", "later_sha256"] {
+            assert!(proof[key].as_str().is_some_and(|v| !v.is_empty()));
+        }
+        assert_eq!(reply["settlement"]["disposition"], "confirmed", "{reply}");
+    }
+    assert_eq!(c.decisions().await, 1);
+    assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+    assert!(!env.holds_task().await);
+    assert_eq!(c.original().await, original);
 }
 
 #[tokio::test]
@@ -734,6 +958,9 @@ async fn independent_delivery_refuses_stale_unrelated_or_gated_evidence() {
         .lock()
         .unwrap()
         .insert(key.clone(), later);
+    let mut reviewed = decision.clone();
+    reviewed["reviewed_paths"] = json!({"dashboard.sql":"Cannot override a revert"});
+    c.refuses(reviewed, "delivered_change_reverted").await;
     c.refuses(decision.clone(), "delivered_change_reverted")
         .await;
     c.held
@@ -761,4 +988,476 @@ async fn independent_delivery_refuses_stale_unrelated_or_gated_evidence() {
     )
     .await;
     assert!(env.holds_task().await);
+}
+
+/// Task f1f50943, the M8 shape: a successful result's own pull request never
+/// merged. A repair pull request carried the change to protected main with
+/// rewritten commits, and the task's acceptance criteria changed meanwhile.
+/// The supervisor re-pins the decision at the current task version with a
+/// recorded reason, and the guarded Graph completion expects that version.
+#[tokio::test]
+async fn a_repair_merge_after_an_acceptance_change_settles_by_explicit_repin() {
+    let c = Box::pin(Case::with(transport::ProcessOutcome::Success)).await;
+    let env = &c.held.env;
+    super::super::replacement::seed_agent_binding(env, &read_only_profile()).await;
+    env.recovery.cas.store(true, Ordering::SeqCst);
+    // The repair rewrote the commits: main carries DELIVERED, not the retained head.
+    assert_ne!(c.held.head, DELIVERED);
+    let pinned = c.show().await["basis"].clone();
+    assert!(pinned.get("acceptance_basis").is_none(), "{pinned}");
+    let pinned_version = pinned["task_version"].as_u64().unwrap();
+    // An unchanged basis takes no re-pin.
+    let mut unneeded = c.decision(&pinned);
+    unneeded["repin_reason"] = json!("Nothing changed.");
+    c.refuses(unneeded, "repin_reason applies only").await;
+
+    let criteria = "1. The M8 change is on protected main.\n2. CI is green on main.";
+    env.recovery.edit_task(|node| {
+        node["acceptance_criteria"] = json!(criteria);
+        node["content_revision"] = json!(node["content_revision"].as_u64().unwrap() + 1);
+    });
+    let shown = c.show().await;
+    let basis = &shown["basis"];
+    let repin = &basis["acceptance_basis"];
+    assert_eq!(repin["kind"], "repinned_to_current_task_version", "{shown}");
+    assert_eq!(repin["pinned_task"]["version"], pinned_version);
+    assert_eq!(
+        repin["pinned_acceptance_criteria"],
+        pinned["acceptance_criteria"]
+    );
+    assert_eq!(basis["task_version"], pinned_version + 1);
+    assert_eq!(repin["task"]["version"], basis["task_version"]);
+    assert_eq!(
+        basis["acceptance_criteria"],
+        json!([{"id":"authorized-task-text-1","text":criteria}])
+    );
+    assert!(repin["action"].as_str().unwrap().contains("repin_reason"));
+    assert_eq!(c.decisions().await, 0, "show records nothing");
+
+    // Without a reason the changed basis is refused with the next step.
+    let decision = c.decision(basis);
+    for reason in ["pinned acceptance basis changed", "repin_reason"] {
+        c.refuses(decision.clone(), reason).await;
+    }
+    let mut decided = decision;
+    decided["repin_reason"] = json!(
+        "Repair PR #950 carried the M8 change after its migration repair; each current criterion holds on protected main."
+    );
+    let mut stale = decided.clone();
+    stale["task_version"] = json!(pinned_version);
+    c.refuses(stale, "read result.delivery.independent.show again")
+        .await;
+
+    let (status, accepted) = c.call(Some(decided.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+    let receipt = &accepted["receipt"];
+    let recorded = &receipt["task"]["acceptance_basis"];
+    assert_eq!(recorded["reason"], decided["repin_reason"]);
+    assert_eq!(recorded["pinned_task"]["version"], pinned_version);
+    assert_eq!(
+        recorded["acceptance_criteria"],
+        basis["acceptance_criteria"]
+    );
+    assert!(recorded.get("action").is_none(), "{recorded}");
+    assert_eq!(
+        receipt["task"]["expected"]["version"],
+        basis["task_version"]
+    );
+    assert_eq!(receipt["original"]["outcome"], "success");
+    assert_eq!(receipt["provenance"]["delivered_head"], DELIVERED);
+    assert_eq!(receipt["acceptance"], decided["acceptance"]);
+    assert_eq!(accepted["settlement"]["disposition"], "confirmed");
+    assert!(!env.holds_task().await);
+    {
+        let bodies = env.bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(
+            bodies[0]["operations"],
+            json!([{"op":"update_node","id":c.task,"expected_version":basis["task_version"],
+                "patch":{"task_state":"completed"}}])
+        );
+    }
+    let (status, replayed) = c.call(Some(decided)).await;
+    assert_eq!(status, StatusCode::OK, "{replayed}");
+    assert_eq!(replayed, accepted);
+    assert_eq!(c.decisions().await, 1);
+    assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+}
+
+async fn workspace_source(c: &Case, access: &str) -> Uuid {
+    let (home, sibling, repository) = (
+        c.subject["project_id"]
+            .as_str()
+            .unwrap()
+            .parse::<Uuid>()
+            .unwrap(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+    sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation)
+        VALUES($1,1,jsonb_build_object('enabled',true,'repository_id',$2::text,'repository_binding_generation',1),1,'{}')")
+        .bind(sibling).bind(repository.to_string()).execute(&c.pool).await.unwrap();
+    sqlx::query("INSERT INTO task_workspace_sources(home_project_id,task_id,target_project_id,project_revision,
+        repository_id,binding_generation,commit_oid,access,state) VALUES($1,$2,$3,1,$4,1,repeat('d',40),$5,'approved')")
+        .bind(home).bind(c.task).bind(sibling).bind(repository).bind(access).execute(&c.pool).await.unwrap();
+    sqlx::query("INSERT INTO task_workspace_git_grants(attempt_id,home_project_id,task_id,target_project_id,project_revision,
+        repository_id,binding_generation,commit_oid,access,task_ref,checkout_head)
+        VALUES($1,$2,$3,$4,1,$5,1,repeat('d',40),$7,$6,repeat('d',40))")
+        .bind(c.held.env.report.binding.attempt_id).bind(home).bind(c.task).bind(sibling).bind(repository)
+        .bind(format!("refs/heads/aq/{}", c.task)).bind(access).execute(&c.pool).await.unwrap();
+    sibling
+}
+
+fn no_change_decision(c: &Case, basis: &Value) -> Value {
+    let mut decision = c.decision(basis);
+    decision["no_change"] = json!(true);
+    let main = basis.get("published_head").cloned().unwrap_or(json!(MAIN));
+    decision["published_head"] = main.clone();
+    decision["delivered_base"] = main.clone();
+    decision["delivered_head"] = main;
+    decision["reason"] =
+        json!("The verification result fulfills every criterion without changing source.");
+    decision
+}
+
+/// The verifier ran on synced main with only its Home checkout. No
+/// workspace-source rows or changed commit range are needed, even when a
+/// later independent change overlaps a path the verifier reviewed.
+#[tokio::test]
+async fn no_change_home_only_verifier_accepts_without_abandon_or_patch_survival() {
+    for overlapping_later_edit in [false, true] {
+        let c = Box::pin(Case::with_report(transport::ProcessOutcome::Success, true)).await;
+        let env = &c.held.env;
+        super::super::replacement::seed_agent_binding(env, &read_only_profile()).await;
+        env.recovery.cas.store(true, Ordering::SeqCst);
+        let original = c.original().await;
+        if !overlapping_later_edit {
+            // The verifier's unchanged pushed head is exactly synced main.
+            let mut main = c.main().await;
+            main.head = c.held.base.clone();
+            main.retention_handle = Uuid::new_v4();
+            main.synced_at_ms = NOW + 1;
+            env.f.time.store((NOW + 1) as i64, Ordering::SeqCst);
+            main_sync::record(&c.pool, &main, NOW + 1).await.unwrap();
+            *c.forge.head.lock().unwrap() = main.head.clone();
+            *c.forge.status_head.lock().unwrap() = main.head;
+        }
+        if overlapping_later_edit {
+            let repo = Repo::new();
+            let base = repo.write("dashboard.sql", "SELECT false;\n").commit();
+            let delivered = repo.write("dashboard.sql", "SELECT true;\n").commit();
+            let main = repo
+                .write("dashboard.sql", "SELECT true AS ready;\n")
+                .commit();
+            let (_, later) = repo.history(&base, &delivered, &main);
+            c.held
+                .git
+                .patches
+                .lock()
+                .unwrap()
+                .insert((DELIVERED.into(), MAIN.into()), later);
+        }
+        let basis = c.show().await["basis"].clone();
+        assert_eq!(basis["no_change"]["kind"], "no_change_workspace");
+        assert_eq!(basis["no_change"]["sources"].as_object().unwrap().len(), 1);
+        if overlapping_later_edit {
+            // A change-range decision still needs the path review it names.
+            // The verifier's explicit no-change decision has no such range.
+            c.refuses(c.decision(&basis), "reviewed_paths").await;
+        }
+        let decision = no_change_decision(&c, &basis);
+        let offset = c.held.git.requests.lock().unwrap().len();
+        let (status, accepted) = c.call(Some(decision.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{accepted}");
+        assert_eq!(
+            accepted["receipt"]["attempt_disposition"],
+            "accepted_no_change"
+        );
+        assert_eq!(
+            accepted["receipt"]["provenance"]["change"],
+            basis["no_change"]
+        );
+        assert_eq!(accepted["settlement"]["disposition"], "confirmed");
+        assert!(!env.holds_task().await);
+        assert_eq!(c.original().await, original);
+        assert_eq!(c.call(Some(decision)).await, (status, accepted));
+        assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+        let abandoned: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM profiled_stopped_dispositions WHERE attempt_id=$1",
+        )
+        .bind(env.report.binding.attempt_id)
+        .fetch_one(&c.pool)
+        .await
+        .unwrap();
+        assert_eq!(abandoned, 0);
+        let requests = c.held.git.requests.lock().unwrap();
+        assert!(
+            requests[offset..]
+                .iter()
+                .all(|r| !matches!(r["operation"].as_str(), Some("diff" | "diff.patch"))),
+            "{:?}",
+            &requests[offset..]
+        );
+    }
+}
+
+#[tokio::test]
+async fn no_change_home_only_refusals_name_missing_report_and_workspace_evidence() {
+    for (outcome, no_change, field) in [
+        (transport::ProcessOutcome::Failed, true, "report.outcome"),
+        (
+            transport::ProcessOutcome::Success,
+            false,
+            "report.conclusion",
+        ),
+    ] {
+        let c = Box::pin(Case::with_report(outcome, no_change)).await;
+        let basis = c.show().await["basis"].clone();
+        c.refuses(no_change_decision(&c, &basis), field).await;
+    }
+    let c = Box::pin(Case::with_report(transport::ProcessOutcome::Success, true)).await;
+    let basis = c.show().await["basis"].clone();
+    let mut unspecified = no_change_decision(&c, &basis);
+    unspecified.as_object_mut().unwrap().remove("no_change");
+    c.refuses(unspecified, "no_change must be true").await;
+    let inserted = sqlx::query(
+        "INSERT INTO delivery_pushed_results(report_id,attempt_id,task_ref,head)
+        VALUES($1,$2,$3,repeat('4',40)) ON CONFLICT(report_id) DO UPDATE SET head=EXCLUDED.head",
+    )
+    .bind(c.held.env.report.report_id)
+    .bind(c.held.env.report.binding.attempt_id)
+    .bind(format!("refs/heads/aq/{}", c.task))
+    .execute(&c.pool)
+    .await
+    .unwrap();
+    assert_eq!(inserted.rows_affected(), 1);
+    c.refuses(no_change_decision(&c, &basis), "no_change.sources")
+        .await;
+}
+
+/// Workers write `Changes: none` as one `;`-separated field of an inline
+/// conclusion, in any position (task 363a2982). A stored conclusion has no
+/// line breaks; the parser's unit test covers the line-separated form. A
+/// conclusion that reports a change, or has no Changes field, is refused with
+/// the expected field form.
+#[tokio::test]
+async fn no_change_accept_reads_an_inline_changes_none_field() {
+    for conclusion in [
+        "Outcome: done; Changes: none; Final tree matches attempt base",
+        "Outcome: done; Checks: verification passed; Changes: none",
+    ] {
+        let c = Box::pin(Case::concluding(
+            transport::ProcessOutcome::Success,
+            Some(conclusion),
+        ))
+        .await;
+        let env = &c.held.env;
+        super::super::replacement::seed_agent_binding(env, &read_only_profile()).await;
+        env.recovery.cas.store(true, Ordering::SeqCst);
+        let basis = c.show().await["basis"].clone();
+        assert_eq!(
+            basis["no_change"]["kind"], "no_change_workspace",
+            "{conclusion:?}: {basis}"
+        );
+        let (status, accepted) = c.call(Some(no_change_decision(&c, &basis))).await;
+        assert_eq!(status, StatusCode::OK, "{conclusion:?}: {accepted}");
+        assert_eq!(
+            accepted["receipt"]["attempt_disposition"],
+            "accepted_no_change"
+        );
+    }
+    for conclusion in [
+        "Outcome: done; Changes: edited dashboard.sql; Checks: verification passed",
+        "Outcome: done; Final tree matches attempt base",
+    ] {
+        let c = Box::pin(Case::concluding(
+            transport::ProcessOutcome::Success,
+            Some(conclusion),
+        ))
+        .await;
+        let basis = c.show().await["basis"].clone();
+        c.refuses(
+            no_change_decision(&c, &basis),
+            // The JSON detail escapes the quoted field form.
+            r#"include the field \"Changes: none\""#,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn supervisor_accepts_no_change_read_share_and_completes_with_evidence() {
+    // Include the real failure shape: no retained pushed result head.
+    for missing_head in [false, true] {
+        let c = Box::pin(Case::with_report(transport::ProcessOutcome::Success, true)).await;
+        let sibling = workspace_source(&c, "read").await;
+        let env = &c.held.env;
+        super::super::replacement::seed_agent_binding(env, &read_only_profile()).await;
+        env.recovery.cas.store(true, Ordering::SeqCst);
+        if !missing_head {
+            sqlx::query(
+                "INSERT INTO delivery_pushed_results(report_id,attempt_id,task_ref,head)
+                VALUES($1,$2,$3,$4) ON CONFLICT(report_id) DO UPDATE SET head=EXCLUDED.head",
+            )
+            .bind(env.report.report_id)
+            .bind(env.report.binding.attempt_id)
+            .bind(format!("refs/heads/aq/{}", c.task))
+            .bind(&c.held.base)
+            .execute(&c.pool)
+            .await
+            .unwrap();
+        }
+        let original = c.original().await;
+        let basis = c.show().await["basis"].clone();
+        assert_eq!(basis["no_change"]["kind"], "no_change_workspace");
+        assert_eq!(
+            basis["no_change"]["sources"][sibling.to_string()]["changed"],
+            false
+        );
+        let decision = no_change_decision(&c, &basis);
+        let mut incomplete = decision.clone();
+        incomplete["acceptance"] = json!({});
+        c.refuses(incomplete, "criterion evidence").await;
+        for field in ["delivered_base", "delivered_head"] {
+            let mut changed_range = decision.clone();
+            changed_range[field] = json!(c.held.base);
+            c.refuses(changed_range, "three exact commit IDs").await;
+        }
+        let mut failing = decision.clone();
+        failing["commands"][0]["exit_code"] = json!(1);
+        c.refuses(failing, "every CI command").await;
+        let mut wrong_main = decision.clone();
+        wrong_main["published_head"] = json!("e".repeat(40));
+        wrong_main["delivered_base"] = wrong_main["published_head"].clone();
+        wrong_main["delivered_head"] = wrong_main["published_head"].clone();
+        c.refuses(wrong_main, "latest synced main").await;
+        let other =
+            common::supervisor::supervisor_token(&env.f.state, &c.pool, Some(sibling)).await;
+        let mut params = c.subject.clone();
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(decision.as_object().unwrap().clone());
+        let (status, refused) = common::supervisor::supervised(
+            &c.machine,
+            &other,
+            "result.delivery.independent.accept",
+            params,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+        let (status, accepted) = c.call(Some(decision.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{accepted}");
+        assert_eq!(
+            accepted["receipt"]["attempt_disposition"],
+            "accepted_no_change"
+        );
+        assert_eq!(accepted["receipt"]["reviewer"]["kind"], "supervisor");
+        assert_eq!(
+            accepted["receipt"]["provenance"]["change"],
+            basis["no_change"]
+        );
+        assert_eq!(accepted["receipt"]["acceptance"], decision["acceptance"]);
+        assert_eq!(accepted["settlement"]["disposition"], "confirmed");
+        assert_eq!(
+            accepted["settlement"]["evidence"]["report"],
+            accepted["receipt"]["original"]["report"]
+        );
+        assert_eq!(
+            accepted["settlement"]["evidence"]["independent_delivery"],
+            decision["operation_id"]
+        );
+        assert!(!env.holds_task().await);
+        assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+        assert_eq!(c.held.decision().await.as_deref(), Some("completed"));
+        assert_eq!(c.original().await, original);
+        assert_eq!(c.call(Some(decision)).await, (status, accepted));
+        assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+        let abandoned: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM profiled_stopped_dispositions WHERE attempt_id=$1",
+        )
+        .bind(env.report.binding.attempt_id)
+        .fetch_one(&c.pool)
+        .await
+        .unwrap();
+        assert_eq!(abandoned, 0);
+        assert!(!c.held.git.operations().contains(&"diff.patch".into()));
+    }
+}
+
+#[tokio::test]
+async fn no_change_accept_refuses_changed_home_failed_report_and_missing_workspace_input() {
+    for (outcome, no_change, field) in [
+        (
+            transport::ProcessOutcome::Success,
+            false,
+            "report.conclusion",
+        ),
+        (transport::ProcessOutcome::Failed, true, "report.outcome"),
+    ] {
+        let c = Box::pin(Case::with_report(outcome, no_change)).await;
+        workspace_source(&c, "read").await;
+        let basis = json!({"repository_id":admitted(&c.held.env).await.repository_id,
+            "attempt_id":c.held.env.report.binding.attempt_id,"assignment_generation":c.held.env.report.binding.assignment_generation,
+            "task_version":c.held.env.expected_version,"acceptance_criteria":[{"id":"criterion-1"}]});
+        c.refuses(no_change_decision(&c, &basis), field).await;
+    }
+
+    let c = Box::pin(Case::with_report(transport::ProcessOutcome::Success, true)).await;
+    let sibling = workspace_source(&c, "read").await;
+    let basis = c.show().await["basis"].clone();
+    let decision = no_change_decision(&c, &basis);
+    sqlx::query("UPDATE task_workspace_sources SET state='pending' WHERE target_project_id=$1")
+        .bind(sibling)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    c.refuses(decision.clone(), "no_change.sources").await;
+    sqlx::query("UPDATE task_workspace_sources SET state='approved' WHERE target_project_id=$1")
+        .bind(sibling)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO delivery_pushed_results(report_id,attempt_id,task_ref,head)
+        VALUES($1,$2,$3,repeat('4',40)) ON CONFLICT(report_id) DO UPDATE SET head=EXCLUDED.head",
+    )
+    .bind(c.held.env.report.report_id)
+    .bind(c.held.env.report.binding.attempt_id)
+    .bind(format!("refs/heads/aq/{}", c.task))
+    .execute(&c.pool)
+    .await
+    .unwrap();
+    c.refuses(decision, "no_change.sources").await;
+}
+
+#[tokio::test]
+async fn no_change_accept_rechecks_workspace_after_ci_and_refuses_changed_sibling() {
+    let c = Box::pin(Case::with_report(transport::ProcessOutcome::Success, true)).await;
+    let sibling = workspace_source(&c, "read").await;
+    let basis = c.show().await["basis"].clone();
+    let decision = no_change_decision(&c, &basis);
+    c.refuses_with_change(
+        decision.clone(),
+        &c.forge.pause_status,
+        async {
+            sqlx::query(
+                "UPDATE task_workspace_sources SET state='pending' WHERE target_project_id=$1",
+            )
+            .bind(sibling)
+            .execute(&c.pool)
+            .await
+            .unwrap();
+        },
+        "no_change.sources",
+    )
+    .await;
+    let c = Box::pin(Case::with_report(transport::ProcessOutcome::Success, true)).await;
+    let basis = c.show().await["basis"].clone();
+    let decision = no_change_decision(&c, &basis);
+    let sibling = workspace_source(&c, "write").await;
+    sqlx::query("INSERT INTO task_workspace_result_sources(attempt_id,target_project_id,result_head,status,recorded_at_ms)
+        VALUES($1,$2,repeat('e',40),'pushed',1)")
+        .bind(c.held.env.report.binding.attempt_id).bind(sibling).execute(&c.pool).await.unwrap();
+    c.refuses(decision, "no_change.sources").await;
 }

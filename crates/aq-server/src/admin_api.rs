@@ -101,17 +101,22 @@ struct StatusResponse {
     update: serde_json::Value,
     /// `[workers.install]`: the hosted worker installer as published now.
     worker_install: Option<serde_json::Value>,
-    /// This boot, the deployed commit and `server.restart` / `server.deploy`.
+    /// This boot, the deployed commit and `server.restart` / `server.deploy`
+    /// (for the owner with each operation's reason and detail).
     control: serde_json::Value,
 }
 
-async fn status(State(state): State<AppState>, _user: CurrentUser) -> Json<StatusResponse> {
+async fn status(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+) -> Json<StatusResponse> {
+    let owner = user.role == Role::Owner;
     Json(StatusResponse {
         version: version_info(),
         health: "ok",
         update: crate::updates::status_summary(&state),
         worker_install: state.config.workers.install.published(),
-        control: crate::server_control::status(&state, crate::server_control::boot()).await,
+        control: crate::server_control::status(&state, crate::server_control::boot(), owner).await,
     })
 }
 
@@ -217,6 +222,11 @@ async fn revoke_worker(
     _owner: RequireOwner,
     Path(id): Path<String>,
 ) -> Result<StatusCode, AppError> {
+    if aq_supervisor_control::read::acting_supervisor().is_some() {
+        return Err(AppError::Forbidden(
+            "Use worker.revoke for supervised dead-node recovery".into(),
+        ));
+    }
     let id: Uuid = id
         .parse()
         .map_err(|_| AppError::BadRequest("worker id must be a UUID".to_string()))?;

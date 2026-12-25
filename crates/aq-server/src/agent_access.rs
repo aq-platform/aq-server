@@ -1,6 +1,8 @@
 //! Online attempt credentials, scoped graph reads, durable graph intent and mail.
 mod agent_tasks;
 mod contract;
+pub(crate) mod dependency_findings;
+pub(crate) mod dependency_waits;
 mod draft_tasks;
 pub(crate) mod grant_check;
 mod graph;
@@ -92,6 +94,36 @@ pub(crate) async fn settlement_node(
     }
 }
 
+/// One page of a workspace's live (not retired) tasks, for the Results task
+/// projection. Only the fixed nodes route and a Graph-issued cursor are sent.
+pub(crate) async fn task_page(
+    rt: &Runtime,
+    workspace: Uuid,
+    limit: u16,
+    cursor: Option<&str>,
+) -> std::result::Result<Value, crate::error::AppError> {
+    let mut query = vec![
+        ("kind".to_string(), "task".to_string()),
+        ("limit".to_string(), limit.to_string()),
+    ];
+    if let Some(cursor) = cursor {
+        query.push(("cursor".into(), cursor.into()));
+    }
+    let raw = rt
+        .human_get(
+            &format!("/v1/workspaces/{workspace}/nodes"),
+            &query,
+            16 * 1024 * 1024,
+        )
+        .await?;
+    if !contract::upstream_valid("NodePage", &raw) {
+        return Err(crate::error::AppError::UpdatesUnavailable(
+            "Invalid Graph task page".into(),
+        ));
+    }
+    Ok(raw)
+}
+
 /// Read a versioned snapshot of the same structural tree shown in Work.
 pub(crate) async fn activation_tree(
     rt: &Runtime,
@@ -119,6 +151,34 @@ pub(crate) async fn activation_tree(
         return Err(crate::error::AppError::UpdatesUnavailable(
             "Invalid Graph subtree".into(),
         ));
+    }
+    Ok(raw)
+}
+
+/// The task's incoming relationships, one level deep: the tasks that block it
+/// with their states (catalog 2.13.0 `input_revision`).
+pub(crate) async fn dependency_context(
+    rt: &Runtime,
+    workspace: Uuid,
+    task: Uuid,
+) -> std::result::Result<Value, crate::error::AppError> {
+    let unavailable =
+        || crate::error::AppError::UpdatesUnavailable("Graph dependencies unavailable".into());
+    let raw = rt
+        .human_get(
+            &format!("/v1/workspaces/{workspace}/nodes/{task}/context"),
+            &[
+                ("depth".into(), "1".into()),
+                ("direction".into(), "incoming".into()),
+                ("limit".into(), "200".into()),
+                ("max_bytes".into(), "262144".into()),
+            ],
+            262_144,
+        )
+        .await
+        .map_err(|_| unavailable())?;
+    if !contract::upstream_valid("Context", &raw) || raw["node"]["id"] != json!(task) {
+        return Err(unavailable());
     }
     Ok(raw)
 }
@@ -419,9 +479,11 @@ pub fn machine_routes(state: AppState) -> Router<AppState> {
         .merge(human::comments::machine_routes())
         .merge(results::machine_routes())
         .merge(presentation::routes())
+        .merge(dependency_findings::routes())
         .merge(agent_tasks::machine_routes())
         .merge(workspace::routes())
         .route("/v1/agent/context", get(context))
+        .route("/v1/agent/server/deployment", get(server_deployment))
         .route("/v1/agent/graph/read", post(read))
         .with_state(state.clone())
         .merge(
@@ -670,14 +732,23 @@ async fn issue(
             _ => Error("internal"),
         })?;
     let a = lock_attempt(&state, &mut tx, request.attempt.attempt_id, node.id()).await?;
-    if a.identity != request.identity || a.attempt != request.attempt {
+    // A re-adopted attempt's channel reopens under the boot that re-adopted it (WS2).
+    let rebound =
+        aq_machine_control::readoption::boot(&mut tx, node.id(), a.attempt.attempt_id).await?;
+    let boot = rebound.unwrap_or(a.identity.boot_id);
+    if boot != request.identity.boot_id || a.attempt != request.attempt {
         return Err(Error("stale_generation"));
     }
     let row=sqlx::query("SELECT binding,profile,context,revoked,credential_version,authority_revision FROM agent_launch_bindings WHERE attempt_id=$1 FOR UPDATE").bind(request.attempt.attempt_id).fetch_optional(&mut *tx).await?.ok_or(Error("scope_denied"))?;
     if row.get::<bool, _>("revoked") {
         return Err(Error("session_revoked"));
     }
-    let old: i64 = row.get("credential_version");
+    let mut old: i64 = row.get("credential_version");
+    // The re-adopting service never held the earlier credential, so it starts from 0. The boot
+    // check above already fenced out the service that did; the new verifier replaces its token.
+    if rebound.is_some() && request.expected_credential_version == 0 {
+        old = 0;
+    }
     if request.expected_credential_version != old as u64 || old == i64::MAX {
         return Err(Error("id_conflict"));
     }
@@ -777,6 +848,13 @@ async fn authenticate_locked(
 async fn context(State(state): State<AppState>, headers: HeaderMap) -> Result<Response> {
     let p = authenticate(&state, &headers).await?;
     Ok(ok(p.bounded_context_response()?))
+}
+/// `server.deployment`: the deployed commit and whether a restart or deploy is
+/// open, as `server.status` shows them to a viewer: no reason or detail.
+async fn server_deployment(State(state): State<AppState>, headers: HeaderMap) -> Result<Response> {
+    authenticate(&state, &headers).await?;
+    let boot = crate::server_control::boot();
+    Ok(ok(crate::server_control::status(&state, boot, false).await))
 }
 async fn read(
     State(state): State<AppState>,

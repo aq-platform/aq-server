@@ -1,6 +1,19 @@
 //! Dashboard and operational reads.
 use super::*;
 
+/// Any task agent: no grant, and nothing a deploy's reason or detail holds.
+const fn deployment() -> CommandSpec {
+    let mut c = read(
+        "server.deployment",
+        "",
+        TargetRule::Own,
+        "The commit the AQ server runs (deployed_commit, source_revision) and whether a server.restart or server.deploy is open (open_operation: its state, the phases the host has started in progress, or null) and how the last one ended (last_operation: state and typed error). Never the reason or detail, which server.status shows the owner",
+    );
+    c.grant = None;
+    c.agent = Some(Route::get("/v1/agent/server/deployment", &[]));
+    c
+}
+
 pub(super) const COMMANDS: &[CommandSpec] = &[
     owner(
         "dashboard.bootstrap",
@@ -268,7 +281,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "attempt.show",
         "dashboard.read",
         TargetRule::Own,
-        "One execution attempt's state",
+        "One execution attempt's state, including worker_build: the node's registered worker_version captured when offered and worker_commit (the 8-40 hex commit suffix after +, or null when unavailable); null for attempts predating build capture",
     )
     .with_owner(Some(Route::get(
         "/api/execution/attempts/{id}",
@@ -277,9 +290,10 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner(
         "server.status",
         "dashboard.read",
-        "The server's version, health and update state, this boot (control.boot_id, control.booted_at_ms), the deployed commit and the state of server.restart and server.deploy (control)",
+        "The server's version, health and update state, this boot (control.boot_id, control.booted_at_ms), the deployed commit and the state of server.restart and server.deploy (control): the open and last operation with its reason, the phases the host has started (progress) and its detail (a failed step's command, exit and output tail, a failed health check's last probe, and the host's log tail)",
         "/api/status",
     ),
+    deployment(),
     read(
         "server.release_checks",
         "dashboard.read",
@@ -287,6 +301,12 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "Whether a commit of the configured AQ Server release may be deployed: the exact repository, push event, branch, commit, workflow, run id and conclusion of each required GitHub Actions workflow (ci.yml and server-image.yml on main by default), read through the server's GitHub App with no credential exposed. state is qualified only when every required run succeeded, pending until each has finished, and failed, cancelled or superseded otherwise; runs for a pull request, another branch or another commit are listed as ignored and never qualify. rollout cross-checks the deployed commit and any open or last server.deploy; ready_to_deploy is true only when nothing blocks (not_ready says what does). Read-only: deploying stays server.deploy",
     )
     .with_owner(Some(Route::get("/api/server/release-checks/{commit}", &[]))),
+    owner(
+        "server.logs",
+        "dashboard.read",
+        "The last lines of one log on the AQ host, such as a worker service, the session host, aq-git, the server, PostgreSQL or host control (owner and global supervisor; read-only). Without source it lists the names the host configures (sources). lines asks for fewer than the host's bound. Credentials are redacted on the host. A source the host cannot read answers available false with the reason",
+        "/api/server/logs",
+    ),
     owner(
         "supervisor.list",
         "dashboard.read",
@@ -300,12 +320,6 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "/api/manual-agents",
     ),
     owner(
-        "intelligence.list",
-        "dashboard.read",
-        "The intelligence profiles (levels): each document with its candidates",
-        "/api/settings/intelligence-profiles",
-    ),
-    owner(
         "intelligence.registry.show",
         "dashboard.read",
         "The intelligence registry: credentials and recent observations",
@@ -316,7 +330,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner(
         "platform.diagnostics",
         "dashboard.read",
-        "Platform diagnostics: recent server warnings and errors, Postgres lock waits and long statements, owner-loop lag and the event rate (global supervisor and owner; read-only; bounded by the supervisor Settings)",
+        "Platform diagnostics: the standing health check (health: builds behind main, held slots, runs that lost work or ended with no result report, low disk and the last reclaim, questions pending on a closed task; each finding names the command that clears it), recent server warnings and errors, Postgres lock waits and long statements, owner-loop lag and the event rate (global supervisor and owner; read-only; bounded by the supervisor Settings)",
         "/api/platform/diagnostics",
     ),
 ];

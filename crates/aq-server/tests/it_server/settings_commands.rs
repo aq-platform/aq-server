@@ -1,7 +1,9 @@
 //! S1: real command and listener routes over the role store and journal.
 mod controls;
 mod credentials;
+mod git_admission;
 mod host_exec;
+mod removal;
 mod stall;
 mod stores;
 mod values;
@@ -77,10 +79,7 @@ enabled=true
             source_retention: None,
         };
         let admin = aq_server::build_admin_router(state.clone());
-        #[cfg(feature = "supervisor_full_access")]
         let machine = aq_server::build_worker_router_with_owner_app(state.clone(), admin.clone());
-        #[cfg(not(feature = "supervisor_full_access"))]
-        let machine = aq_server::build_worker_router(state.clone());
         Self {
             _db: db,
             state,
@@ -409,7 +408,6 @@ async fn create_delete_listing_and_project_scope_use_the_normal_listener_routes(
     let global = supervisor_token(&f.state, &f.pool, None).await;
     let scoped = supervisor_token(&f.state, &f.pool, Some(project)).await;
 
-    #[cfg(feature = "supervisor_full_access")]
     assert_refusal(
         f.request(
             Some(&global),
@@ -644,6 +642,41 @@ async fn scoped_playbook_dashboard_settings_use_one_revision_per_key() {
             format!("{prefix}.delivery.required_checks"),
             Value::Null,
             Some(json!([])),
+        ),
+        (
+            format!("{prefix}.delivery.max_returns"),
+            json!(3),
+            Some(json!(0)),
+        ),
+        (
+            format!("{prefix}.delivery.max_check_runs"),
+            json!(5),
+            Some(json!(2)),
+        ),
+        (
+            "global.playbooks.sandbox_check_max_commands".to_owned(),
+            json!(32),
+            Some(json!(1)),
+        ),
+        (
+            "global.playbooks.sandbox_check_max_command_bytes".to_owned(),
+            json!(4096),
+            Some(json!(0)),
+        ),
+        (
+            format!("{prefix}.sandbox_check"),
+            json!([]),
+            Some(json!(["cargo test"])),
+        ),
+        (
+            format!("{prefix}.node_check"),
+            json!([]),
+            Some(json!(["pg_isready"])),
+        ),
+        (
+            format!("{prefix}.node_check_limit_secs"),
+            json!(600),
+            Some(json!(0)),
         ),
     ] {
         let read = format!("{path}?key={key}");

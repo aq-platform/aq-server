@@ -100,6 +100,7 @@ async fn refused(c: &mut Case, code: &str) -> Value {
     let (status, body) = poll(c).await;
     assert_eq!(status, 200, "{body}");
     assert!(offered(&body).is_empty(), "{body}");
+    crate::common::native_offer::assembled(c).await;
     let work = full_work(c, c.env.lineage.task_id).await;
     assert_eq!(work["readiness"]["state"], "held", "{work}");
     let reason = work["readiness"]["reasons"][0].clone();
@@ -251,17 +252,19 @@ async fn a_routed_environment_is_used_when_the_profile_pins_none() {
     assert_eq!(reason["environment"], "web", "{reason}");
 }
 
-/// A retry keeps the environment of the attempt it continues, whatever the
-/// route says: routed to `web` (on no node) after the first attempt ran in
-/// `confined-worktree`, the replacement is offered there.
+/// Current routing takes precedence over predecessor placement, and current
+/// capacity wakes the replacement without an owner retry.
 #[tokio::test]
-async fn a_continuation_keeps_its_environment_over_the_route() {
+async fn a_continuation_follows_the_current_route_over_its_prior_environment() {
     let mut c = setup().await;
     environments(&mut c, roles::ENVIRONMENT).await;
     unpin(&c).await;
     let first = offer(&mut c).await;
     fail_and_release(&c, first).await;
     routed(&c, "web", &[]);
+    let reason = refused(&mut c, "no_node_has_environment").await;
+    assert_eq!(reason["environment"], "web");
+    routed(&c, roles::ENVIRONMENT, &[]);
     let second = offer(&mut c).await;
     assert_ne!(second, first);
     assert_eq!(placed(&c, second).await, roles::ENVIRONMENT);
@@ -366,7 +369,7 @@ async fn boot_definitions_and_admitted_versions_read_through_one_catalog() {
     };
     assert_eq!(catalog.definition(&reference), Some(body));
     // Nodes are told the admitted versions, not the boot allowlist.
-    let nodes = serde_json::to_value(catalog.admitted_for_nodes()).unwrap();
+    let nodes = serde_json::to_value(catalog.admitted_for_node(c.env.env.node)).unwrap();
     assert_eq!(nodes.as_array().unwrap().len(), 2, "{nodes}");
     // Each names the definition a node lists for it, which the catalog resolves.
     let mut first = nodes[0].clone();
@@ -589,7 +592,7 @@ pub(super) async fn definition_of(c: &Case) -> aq_admission::ArtifactRef {
         aq_server::profiled_execution::definitions::catalog(&c.env.env.state, &c.env.env.pool)
             .await
             .unwrap();
-    let nodes = serde_json::to_value(catalog.admitted_for_nodes()).unwrap();
+    let nodes = serde_json::to_value(catalog.admitted_for_node(c.env.env.node)).unwrap();
     serde_json::from_value(nodes[0]["definition"].clone()).unwrap()
 }
 /// What the inventory writer stores for the node's installed `harnesses`.
@@ -836,10 +839,8 @@ async fn a_pruned_environment_is_no_longer_listed_or_offered() {
 /// and a worker that has pulled its image. The ticket keeps the exact branch
 /// checkpoint that its stopped attempt already pushed.
 #[tokio::test]
-async fn a_fresh_retry_in_a_newly_admitted_environment_keeps_the_task_branch_lease() {
+async fn a_settings_change_waits_for_current_environment_then_automatically_replaces() {
     use super::git_grant::granted_offer;
-    use super::holds::{owner_actions, retry_with};
-    use crate::common::native_offer::fail;
     use aq_delivery::git_grant::fake::{FakeGitHttp, git};
 
     let mut c = setup().await;
@@ -868,17 +869,9 @@ async fn a_fresh_retry_in_a_newly_admitted_environment_keeps_the_task_branch_lea
         &fake.repository,
         &["update-ref", &grant.task_ref, &checkpoint],
     );
-    fail(&c, original.attempt_id).await;
+    fail_and_release(&c, original.attempt_id).await;
 
     on_web(&mut c).await;
-    owner_actions(&mut c).await;
-    let (status, body) = retry_with(&c, Uuid::new_v4(), Some("qualified environment"), false).await;
-    assert_eq!(status, 422, "{body}");
-    assert_eq!(body["code"], "replacement_project_revision_changed");
-    let (status, body) = retry_with(&c, Uuid::new_v4(), Some("qualified environment"), true).await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["data"]["disposition"], "confirmed");
-
     refused(&mut c, "no_node_has_environment").await;
     ready(&c, json!([TEMPLATE])).await;
     republish(&c).await;
@@ -961,4 +954,87 @@ async fn unofferable_successor_is_not_readmitted_on_repeated_ticks() {
     .await
     .unwrap();
     assert_eq!(attempts, (1, 1), "the predecessor still holds the task");
+}
+
+async fn admit_node_version(c: &Case, harness: &aq_selection::InstalledHarness) {
+    let carried = json!([{"harness": harness.harness, "version": harness.cli_version}]);
+    sqlx::query(
+        r#"INSERT INTO environment_versions(environment_id,version,project_id,template_digest,image,provides,harnesses,warm,admitted_at)
+           VALUES('example.web','2',$1,$2,'registry.example/web@'||$2,'["node"]',$3,'[]',now()+interval '1 second')"#,
+    )
+    .bind(c.env.lineage.project_id)
+    .bind(TEMPLATE)
+    .bind(carried)
+    .execute(&c.env.env.pool)
+    .await
+    .unwrap();
+}
+
+/// The catalog has advanced, but the worker still lists the old definition.
+/// Ordinary task labels must match the exact version, just like services.
+#[tokio::test]
+async fn an_old_inventory_cannot_supply_a_new_task_capability() {
+    let mut c = setup().await;
+    let harness = on_web(&mut c).await;
+    ready(&c, json!([TEMPLATE])).await;
+    republish(&c).await;
+    admit_node_version(&c, &harness).await;
+    needs(&c, &["node"]);
+    let reason = refused(&mut c, "no_node_has_environment").await;
+    assert_eq!(reason["environment"], "example.web");
+    assert!(reason.get("additional_needs").is_none());
+    assert!(
+        reason["message"]
+            .as_str()
+            .unwrap()
+            .contains("provides node")
+    );
+    republish(&c).await;
+    let work = full_work(&c, c.env.lineage.task_id).await;
+    assert_eq!(work["readiness"]["state"], "ready", "{work}");
+    let attempt = offer(&mut c).await;
+    assert_eq!(placed(&c, attempt).await, "example.web");
+}
+
+#[tokio::test]
+async fn unpinned_task_uses_live_fit_when_default_is_offline() {
+    let mut c = setup().await;
+    let harness = on_web(&mut c).await;
+    let env = &mut c.env.env;
+    env.body["allowed_environments"] = json!(["web", "example.web"]);
+    env.body["default_environment"] = json!("web");
+    let body = json!({"operation_id":Uuid::new_v4(),"expected_revision":4,"binding":env.body});
+    let (status, v) =
+        selection::call(&env.app, &selection::path(), Some(body), "owner@localhost").await;
+    assert_eq!(status, 200, "{v}");
+    admit_node_version(&c, &harness).await;
+    ready(&c, json!([TEMPLATE])).await;
+    republish(&c).await;
+    routed(&c, "web", &["node"]);
+    let reason = refused(&mut c, "no_node_has_environment").await;
+    assert_eq!(reason["environment"], "web");
+    needs(&c, &["node"]);
+    let attempt = offer(&mut c).await;
+    assert_eq!(placed(&c, attempt).await, "example.web");
+}
+
+#[tokio::test]
+async fn removing_the_prior_environment_reports_current_capacity_and_settings_restore_wakes_it() {
+    let mut c = setup().await;
+    environments(&mut c, roles::ENVIRONMENT).await;
+    unpin(&c).await;
+    let predecessor = offer(&mut c).await;
+    fail_and_release(&c, predecessor).await;
+    for environment in ["web", roles::ENVIRONMENT] {
+        sqlx::query("UPDATE project_execution_bindings SET revision=revision+1,binding=jsonb_set(jsonb_set(binding,'{allowed_environments}',$2),'{default_environment}',$3) WHERE project_id=$1")
+            .bind(c.env.lineage.project_id).bind(json!([environment])).bind(json!(environment))
+            .execute(&c.env.env.pool).await.unwrap();
+        if environment == "web" {
+            let reason = refused(&mut c, "no_node_has_environment").await;
+            assert_eq!(reason["environment"], "web");
+        }
+    }
+    let next = offer(&mut c).await;
+    assert_ne!(next, predecessor);
+    assert_eq!(placed(&c, next).await, roles::ENVIRONMENT);
 }

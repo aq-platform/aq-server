@@ -911,6 +911,8 @@ async fn lost_engine_connection_does_not_fabricate_shutdown_release_ack() {
     )
     .await
     .unwrap();
+    // No new session either: the owner cannot take the namespace again.
+    std::fs::remove_file(s._dir.path().join(".s.PGSQL.5432")).unwrap();
     for task in s._peer.connections.lock().unwrap().drain(..) {
         task.abort();
     }
@@ -924,6 +926,62 @@ async fn lost_engine_connection_does_not_fabricate_shutdown_release_ack() {
     .await
     .unwrap();
     assert!(incarnation.is_none());
+}
+
+/// 2026-12-21: PostgreSQL crashed and ended every session, the engine's too.
+/// The driver takes the namespace again on a new session under the same
+/// runtime owner, with no restart and no owner action.
+#[tokio::test]
+async fn a_lost_engine_session_is_taken_again_without_a_restart() {
+    let s = setup().await;
+    let config: Config = toml::from_str(&s.text).unwrap();
+    let mut state = s.f.state.clone();
+    state.config = Arc::new(config);
+    let runtime = aq_server::playbooks::runtime::Runtime::start(
+        &state,
+        state.config.playbooks.clone().unwrap(),
+    )
+    .await
+    .unwrap();
+    let pool = s.f.db.pool().await;
+    let namespace = runtime.driver.service.namespace.engine_namespace();
+    let session = || {
+        sqlx::query_as::<_, (i32, i64)>(
+            "SELECT owner_backend_pid,incarnation FROM aq_playbooks.namespaces WHERE namespace=$1",
+        )
+        .bind(&namespace)
+        .fetch_one(&pool)
+    };
+    let adopted = || {
+        sqlx::query_scalar::<_, Option<Uuid>>(
+            "SELECT runtime_incarnation FROM playbook_namespaces WHERE namespace_id=$1",
+        )
+        .bind(s.namespace)
+        .fetch_one(&pool)
+    };
+    let (lost, incarnation) = session().await.unwrap();
+    let owner = adopted().await.unwrap();
+    sqlx::query("SELECT pg_terminate_backend($1)")
+        .bind(lost)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut taken = None;
+    for _ in 0..400 {
+        let quantum = runtime.driver.quantum().await;
+        let (pid, now) = session().await.unwrap();
+        if quantum.is_ok() && pid != lost {
+            taken = Some(now);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let taken = taken.expect("the driver never took the namespace again");
+    assert!(taken > incarnation, "a new engine incarnation");
+    assert_eq!(adopted().await.unwrap(), owner, "the same runtime owner");
+    runtime.driver.inspect_binding("mail".into()).await.unwrap();
+    runtime.driver.stop().await.unwrap();
+    runtime.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -1073,6 +1131,13 @@ async fn inspection_discovers_actual_admissions_runs_and_public_timeline() {
         .execute(&mut *host_command)
         .await
         .unwrap();
+    // The engine's own inspector takes this row; these reads do not use it.
+    let engine = format!("aq/{}/1", s.namespace);
+    sqlx::query("SELECT 1 FROM aq_playbooks.namespaces WHERE namespace=$1 FOR UPDATE")
+        .bind(&engine)
+        .execute(&mut *host_command)
+        .await
+        .unwrap();
     let (locked_list, locked_detail) =
         tokio::join!(get(&base, list_path), get(&base, &detail_path));
     host_command.rollback().await.unwrap();
@@ -1121,8 +1186,41 @@ async fn inspection_discovers_actual_admissions_runs_and_public_timeline() {
     .await;
     assert_eq!(future["items"], json!([]));
     assert!(future["next_cursor"].is_null());
+    // Newest first by admission time, then id, across pages.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT set_config('aq_playbooks.writer_namespace',$1,true)")
+        .bind(&engine)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    for (id, at) in [("a-old", 1), ("b-new", 3), ("c-tie", 2), ("d-tie", 2)] {
+        let mut value = json!({"id":id,"artifact":"a","entry":"main","step":"s","status":"completed",
+            "outcome":null,"reason":null,"root":id,"parent":null,"children":[],"dependencies":{},"pending":null});
+        value["admitted_at_ms"] = json!(at);
+        sqlx::query("INSERT INTO aq_playbooks.run_history(namespace,kind,item_key,run_id,root_id,sequence,finished_at_ms,public_value) VALUES($1,'runs',$2,$2,$2,0,$3,$4)")
+            .bind(&engine).bind(id).bind(at).bind(value).execute(&mut *tx).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let mut listed = vec![];
+    let mut after = String::new();
+    loop {
+        let path = format!("/api/playbooks/inspection/runs?limit=3{after}");
+        let page = get(&base, &path).await;
+        listed.extend(page["items"].as_array().unwrap().iter().map(|run| {
+            let id = run["id"].as_str().unwrap().to_owned();
+            (run["admitted_at_ms"].as_i64().unwrap(), id)
+        }));
+        let Some(next) = page["next_cursor"].as_str() else {
+            break;
+        };
+        after = format!("&after={next}");
+    }
+    assert!(listed.is_sorted_by(|a, b| a > b), "{listed:?}");
+    let last: Vec<_> = listed.iter().rev().take(4).map(|(_, id)| id).collect();
+    assert_eq!(last, ["a-old", "c-tie", "d-tie", "b-new"]);
     for path in [
         "/api/playbooks/inspection/runs?limit=26".to_string(),
+        "/api/playbooks/inspection/runs?after=not-a-cursor".to_string(),
         "/api/playbooks/inspection/runs?since_ms=10&until_ms=10".to_string(),
         "/api/playbooks/inspection/runs?since_ms=-1".to_string(),
         format!(

@@ -4,8 +4,6 @@ use axum::{Router, body::Body, http::Request};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
-mod recovery;
-
 const REQUEST: &str = "worker.hold_diagnosis.request";
 const SHOW: &str = "worker.hold_diagnosis.show";
 const POLL: &str = "/v1/worker/diagnostics";
@@ -89,6 +87,7 @@ async fn supervisor_held_slot_diagnosis_uses_the_enrolled_receiver_wire() {
     report.observed_at_ms = now;
     report.sandbox_admission = None;
     report.slot_availability = Some(aq_dashboard_contract::SlotAvailabilityReport {
+        recovery_incidents: Vec::new(),
         node_id: node,
         boot_id: current_boot,
         observed_at_ms: now,
@@ -96,6 +95,7 @@ async fn supervisor_held_slot_diagnosis_uses_the_enrolled_receiver_wire() {
             slot,
             code: "local_recovery".into(),
             since_ms: now - 5_000,
+            identity: None,
         }],
     });
     aq_swarm::machine::record(&pool, node, &report, now)
@@ -206,11 +206,14 @@ async fn supervisor_held_slot_diagnosis_uses_the_enrolled_receiver_wire() {
     let diagnosis = json!({
         "schema_version":1,"node_id":node,"slot":slot,"observed_at_ms":chrono::Utc::now().timestamp_millis(),
         "expected_attempt_id":attempt,"expected_generation":generation,"hold_code":"recovery_exhausted",
-        "hold_attempt_id":attempt,"missing_evidence":"physical_stop_missing","recovery_owner":"aq_owner",
+        "hold_attempt_id":attempt,"missing_evidence":"exact_output_retention_receipt_missing",
+        "recovery_owner":"aq_owner",
+        "recovery_failures":{"count":8,"last_cause":"source_transport_unconfirmed"},
         "journal_attempt":{
             "boot_id":boot,"journal_revision":17,"attempt_id":attempt,"generation":generation,
-            "task_id":f.selection.lineage.task_id,"physical_stop_recorded":false,"stopped_receipt_digest":null,
-            "result_scope_recorded":false,"result_receipt_recorded":false
+            "task_id":f.selection.lineage.task_id,"physical_stop_recorded":true,
+            "stopped_receipt_digest":"b".repeat(64),"result_scope_recorded":true,
+            "result_receipt_recorded":false
         }
     });
     let ack = json!({"operation_id":operation_id,"report":{
@@ -256,6 +259,33 @@ async fn supervisor_held_slot_diagnosis_uses_the_enrolled_receiver_wire() {
     let mut unsafe_code = ack.clone();
     unsafe_code["report"]["details"]["diagnosis"]["hold_code"] = json!("a_local_path");
     assert_eq!(receipt(unsafe_code).await.0, StatusCode::BAD_REQUEST);
+    for (path, field, value) in [
+        (
+            "/report/details/diagnosis",
+            "missing_evidence",
+            json!("unrecognized_gap"),
+        ),
+        (
+            "/report/details/diagnosis/journal_attempt",
+            "output_transfer",
+            json!({"private_detail":"/fixture/local-output"}),
+        ),
+        (
+            "/report/details/diagnosis/recovery_failures",
+            "last_cause",
+            json!("unrecognized_source_failure"),
+        ),
+        (
+            "/report/details/diagnosis/recovery_failures",
+            "raw_log",
+            json!("fixture private recovery log"),
+        ),
+    ] {
+        let mut malformed = ack.clone();
+        malformed.pointer_mut(path).unwrap()[field] = value;
+        let (status, body) = receipt(malformed).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}/{field}: {body}");
+    }
     let mut stale = ack.clone();
     stale["report"]["details"]["diagnosis"]["observed_at_ms"] = json!(now - 120_000);
     assert_eq!(receipt(stale).await.0, StatusCode::CONFLICT);
@@ -265,11 +295,19 @@ async fn supervisor_held_slot_diagnosis_uses_the_enrolled_receiver_wire() {
     let verified = read(&supervisor, show.clone()).await;
     assert_eq!(verified.0, StatusCode::OK, "{}", verified.1);
     assert_eq!(verified.1["status"], "completed");
-    recovery::exercise(&worker, &f.credential, &supervisor, &outside, &target).await;
-    recovery::cleared_hold(&worker, &f.credential, &supervisor, &target, &pool, &report).await;
-    recovery::reused_slot(&worker, &supervisor, &target, &pool, project).await;
     assert_eq!(verified.1["result"]["diagnosis"], diagnosis);
+    let stop: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM held_slot_stop_proofs WHERE operation_id=$1)",
+    )
+    .bind(operation_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!stop);
     assert_eq!(receipt(ack.clone()).await.0, StatusCode::OK);
+    let mut changed = ack.clone();
+    changed["report"]["details"]["diagnosis"]["recovery_failures"]["count"] = json!(9);
+    assert_eq!(receipt(changed).await.0, StatusCode::CONFLICT);
     assert_eq!(read(&global, show.clone()).await, verified);
     let rows: i64 =
         sqlx::query_scalar("SELECT count(*) FROM held_slot_diagnostics WHERE operation_id=$1")
@@ -294,7 +332,6 @@ async fn supervisor_held_slot_diagnosis_uses_the_enrolled_receiver_wire() {
     }
     drop(conn);
 
-    let missing_id = Uuid::new_v4();
     let hosted = |body| {
         receiver_poll(
             &worker,
@@ -304,26 +341,104 @@ async fn supervisor_held_slot_diagnosis_uses_the_enrolled_receiver_wire() {
             body,
         )
     };
-    assert_eq!(
-        queue(&global, json!({"operation_id":missing_id,"target":target}))
+    for mirrored in [false, true] {
+        let missing_id = Uuid::new_v4();
+        assert_eq!(
+            queue(&global, json!({"operation_id":missing_id,"target":target}))
+                .await
+                .1["status"],
+            "queued"
+        );
+        assert_eq!(hosted(json!({})).await.1["operation_id"], json!(missing_id));
+        let mut missing = diagnosis.clone();
+        missing["observed_at_ms"] = json!(chrono::Utc::now().timestamp_millis());
+        missing["journal_attempt"] = Value::Null;
+        missing["missing_evidence"] = json!("journal_missing");
+        missing.as_object_mut().unwrap().remove("recovery_failures");
+        let mut missing_ack = json!({"operation_id":missing_id,"report":{
+            "phase":"held_slot_diagnosis","ok":false,"details":{"status":"unavailable","diagnosis":missing}
+        }});
+        if mirrored {
+            let details = &mut missing_ack["report"]["details"];
+            details["missing_evidence"] = json!("journal_missing");
+            let mut mismatched = missing_ack.clone();
+            mismatched["report"]["details"]["missing_evidence"] = json!("hold_unreadable");
+            assert_eq!(hosted(mismatched).await.0, StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(receipt(missing_ack.clone()).await.0, StatusCode::NOT_FOUND);
+        let (status, body) = hosted(missing_ack.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let show_missing = json!({"operation_id":missing_id});
+        let (status, gap) = read(&supervisor, show_missing.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{gap}");
+        assert_eq!(gap["status"], "unavailable");
+        assert_eq!(gap["result"]["diagnosis"], missing);
+        if mirrored {
+            assert_eq!(gap["result"]["missing_evidence"], "journal_missing");
+        } else {
+            assert!(gap["result"].get("missing_evidence").is_none());
+            missing_ack["report"]["details"]["missing_evidence"] =
+                json!("legacy_diagnosis_unavailable");
+        }
+        assert_eq!(hosted(missing_ack.clone()).await.0, StatusCode::OK);
+        assert_eq!(read(&supervisor, show_missing).await.1, gap);
+        missing_ack["report"]["details"]["diagnosis"]["recovery_owner"] =
+            json!("enrolled_worker_owner");
+        assert_eq!(hosted(missing_ack).await.0, StatusCode::CONFLICT);
+    }
+
+    // A mismatch names the worker's actual binding, including its originating
+    // boot, rather than repeating or inferring the requested assignment.
+    for expected in [
+        json!({"status":"known","attempt_id":Uuid::new_v4(),
+            "assignment_generation":generation + 1,"boot_id":Uuid::new_v4()}),
+        json!({"status":"unknown","missing_evidence":"journal_missing"}),
+    ] {
+        let mismatch_id = Uuid::new_v4();
+        assert_eq!(
+            queue(
+                &supervisor,
+                json!({"operation_id":mismatch_id,"target":target})
+            )
             .await
             .1["status"],
-        "queued"
-    );
-    assert_eq!(hosted(json!({})).await.1["operation_id"], json!(missing_id));
-    let mut missing = diagnosis.clone();
-    missing["journal_attempt"] = Value::Null;
-    missing["missing_evidence"] = json!("journal_missing");
-    let missing_ack = json!({"operation_id":missing_id,"report":{
-        "phase":"held_slot_diagnosis","ok":false,"details":{"status":"unavailable","diagnosis":missing}
-    }});
-    assert_eq!(receipt(missing_ack.clone()).await.0, StatusCode::NOT_FOUND);
-    assert_eq!(hosted(missing_ack).await.0, StatusCode::OK);
-    let gap = read(&supervisor, json!({"operation_id":missing_id}))
+            "queued"
+        );
+        assert_eq!(
+            compatible_poll(&worker, &f.credential).await["operation_id"],
+            json!(mismatch_id)
+        );
+        let details = json!({"status":"assignment_mismatch","expected_identity":expected});
+        let mismatch = json!({"operation_id":mismatch_id,"report":{
+            "phase":"held_slot_diagnosis","ok":false,"details":details
+        }});
+        let (status, body) = receipt(mismatch.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let shown = read(&supervisor, json!({"operation_id":mismatch_id})).await;
+        assert_eq!(shown.0, StatusCode::OK, "{}", shown.1);
+        assert_eq!(shown.1["status"], "unavailable");
+        assert_eq!(shown.1["result"], details);
+        let stored: Value =
+            sqlx::query_scalar("SELECT result FROM held_slot_diagnostics WHERE operation_id=$1")
+                .bind(mismatch_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, details);
+        assert_eq!(receipt(mismatch.clone()).await.0, StatusCode::OK);
+        let mut changed = mismatch;
+        changed["report"]["details"]["expected_identity"] =
+            json!({"status":"unknown","missing_evidence":"hold_unreadable"});
+        assert_eq!(receipt(changed).await.0, StatusCode::CONFLICT);
+        let proof: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM held_slot_stop_proofs WHERE operation_id=$1)",
+        )
+        .bind(mismatch_id)
+        .fetch_one(&pool)
         .await
-        .1;
-    assert_eq!(gap["status"], "unavailable");
-    assert_eq!(gap["result"]["diagnosis"], missing);
+        .unwrap();
+        assert!(!proof);
+    }
 
     let late_id = Uuid::new_v4();
     assert_eq!(
@@ -384,13 +499,7 @@ fn held_slot_commands_match_the_registry_contract() {
     ))
     .unwrap();
     let registry = aq_server::commands::document();
-    for name in [
-        REQUEST,
-        SHOW,
-        "worker.slot.release",
-        "worker.receipt_recovery.request",
-        "worker.receipt_recovery.show",
-    ] {
+    for name in [REQUEST, SHOW, "worker.slot.release"] {
         let command = |doc: &Value| {
             doc["commands"]
                 .as_array()
@@ -404,18 +513,24 @@ fn held_slot_commands_match_the_registry_contract() {
     }
 }
 
-#[tokio::test]
-async fn global_supervisor_releases_a_slot_the_worker_reports_held() {
-    let (f, _, _source_dir) = common::source_exports::setup().await;
-    let pool = f.db.pool().await;
-    let node = f.node.node_id;
-    let boot = Uuid::new_v4();
+async fn report_release_hold(pool: &sqlx::PgPool, node: Uuid) {
+    report_hold(pool, node, 3).await;
+}
+
+/// A fresh worker report, on a new boot, that `slot` is held. Returns the boot.
+pub(super) async fn report_hold(pool: &sqlx::PgPool, node: Uuid, slot: u32) -> Uuid {
+    report_hold_on(pool, node, Uuid::new_v4(), slot).await
+}
+
+/// A fresh worker report from `boot` that `slot` is held. Returns the boot.
+pub(super) async fn report_hold_on(pool: &sqlx::PgPool, node: Uuid, boot: Uuid, slot: u32) -> Uuid {
     sqlx::query(
-        "INSERT INTO delegated_node_boots(node_id,boot_id,registration) VALUES($1,$2,'{}')",
+        "INSERT INTO delegated_node_boots(node_id,boot_id,registration) VALUES($1,$2,'{}')
+         ON CONFLICT(node_id) DO UPDATE SET boot_id=EXCLUDED.boot_id",
     )
     .bind(node)
     .bind(boot)
-    .execute(&pool)
+    .execute(pool)
     .await
     .unwrap();
     let now = chrono::Utc::now().timestamp_millis() as u64;
@@ -427,18 +542,29 @@ async fn global_supervisor_releases_a_slot_the_worker_reports_held() {
     report.sandbox_admission = None;
     // The server knows no attempt for this slot: only the worker's report counts.
     report.slot_availability = Some(aq_dashboard_contract::SlotAvailabilityReport {
+        recovery_incidents: Vec::new(),
         node_id: node,
         boot_id: boot,
         observed_at_ms: now,
         unavailable: vec![aq_dashboard_contract::UnavailableSlot {
-            slot: 3,
+            slot,
             code: "recovery_exhausted".into(),
             since_ms: now - 5_000,
+            identity: None,
         }],
     });
-    aq_swarm::machine::record(&pool, node, &report, now)
+    aq_swarm::machine::record(pool, node, &report, now)
         .await
         .unwrap();
+    boot
+}
+
+#[tokio::test]
+async fn global_supervisor_releases_a_slot_the_worker_reports_held() {
+    let (f, _, _source_dir) = common::source_exports::setup().await;
+    let pool = f.db.pool().await;
+    let node = f.node.node_id;
+    report_release_hold(&pool, node).await;
 
     // The bridge runs the owner's command for a supervisor.
     let worker = aq_server::build_worker_router_with_owner_app(
@@ -501,4 +627,217 @@ async fn global_supervisor_releases_a_slot_the_worker_reports_held() {
         (&json!("completed"), &done)
     );
     assert_eq!(features, json!(["slot_release_v1"]));
+}
+
+#[tokio::test]
+async fn only_the_local_receiver_claiming_an_advertised_release_can_complete_it() {
+    let (f, _, _source_dir) = common::source_exports::setup().await;
+    let pool = f.db.pool().await;
+    let node = f.node.node_id;
+    report_release_hold(&pool, node).await;
+    let admin = aq_server::build_admin_router(f.state.clone());
+    let worker = build_worker_router(f.state.clone());
+    let id = Uuid::new_v4();
+    let order = json!({"operation_id":id,"kind":"slot_release_v1","slot":3});
+    assert_eq!(
+        call(
+            &admin,
+            &format!("/api/worker-diagnostics/{node}"),
+            Some(order),
+            None,
+            true
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let (status, feed) = call(&admin, "/api/worker-diagnostics", None, None, false).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(feed["jobs"][0]["id"], json!(id));
+    assert!(feed["jobs"][0].get("slot_release_target").is_none());
+    let local =
+        |features, body| receiver_poll(&worker, &f.credential, "local_diagnosis", features, body);
+    let advertise = "held_slot_diagnosis_v1,slot_release_v1";
+    assert_eq!(
+        local("held_slot_diagnosis_v1", json!({})).await.1["operation_id"],
+        Value::Null
+    );
+    let (status, job) = local(advertise, json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        job,
+        json!({"operation_id":id,"kind":"slot_release_v1","slot":3,"installer_sha256":null})
+    );
+    // Poll response lost. The original receiver can recover its claim.
+    assert_eq!(local(advertise, json!({})).await.1, job);
+    let hosted = |body| receiver_poll(&worker, &f.credential, "hosted", "slot_release_v1", body);
+    assert_eq!(hosted(json!({})).await.1["operation_id"], Value::Null);
+    // A different hold must not receive the same release after a lost poll.
+    sqlx::query("UPDATE node_machine_reports SET report=jsonb_set(report,'{slot_availability,unavailable,0,code}',to_jsonb('local_recovery'::text)) WHERE node_id=$1")
+        .bind(node).execute(&pool).await.unwrap();
+    assert_eq!(
+        local(advertise, json!({})).await,
+        (StatusCode::OK, json!({"operation_id":null}))
+    );
+    // When the hold is gone only the claimant may recover its cached receipt.
+    sqlx::query("UPDATE node_machine_reports SET report=jsonb_set(report,'{slot_availability,unavailable}','[]') WHERE node_id=$1")
+        .bind(node).execute(&pool).await.unwrap();
+    assert_eq!(hosted(json!({})).await.1["operation_id"], Value::Null);
+    assert_eq!(local(advertise, json!({})).await.1, job);
+    let receipt = json!({"operation_id":id,"report":{"ok":true,"phase":"slot_release"}});
+    assert_eq!(hosted(receipt.clone()).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(local(advertise, receipt.clone()).await.0, StatusCode::OK);
+    assert_eq!(local(advertise, receipt).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn release_defers_uncertain_holds_and_retires_only_obsolete_unclaimed_orders() {
+    let (f, _, _source_dir) = common::source_exports::setup().await;
+    let pool = f.db.pool().await;
+    let node = f.node.node_id;
+    report_release_hold(&pool, node).await;
+    let admin = aq_server::build_admin_router(f.state.clone());
+    let worker = build_worker_router(f.state.clone());
+    let path = format!("/api/worker-diagnostics/{node}");
+    let release = |id| {
+        call(
+            &admin,
+            &path,
+            Some(json!({"operation_id":id,"kind":"slot_release_v1","slot":3})),
+            None,
+            true,
+        )
+    };
+    let poll = || {
+        receiver_poll(
+            &worker,
+            &f.credential,
+            "local_diagnosis",
+            "slot_release_v1",
+            json!({}),
+        )
+    };
+    let read = |id| {
+        sqlx::query_scalar::<_, Value>(
+            "SELECT to_jsonb(j) FROM worker_diagnostic_jobs j WHERE id=$1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+    };
+
+    let first = Uuid::new_v4();
+    assert_eq!(release(first).await.0, StatusCode::OK);
+    let initial = read(first).await.unwrap();
+    let (received, report): (i64, Value) =
+        sqlx::query_as("SELECT received_at_ms, report FROM node_machine_reports WHERE node_id=$1")
+            .bind(node)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let update = |time, report| {
+        sqlx::query("UPDATE node_machine_reports SET received_at_ms=$2,report=$3 WHERE node_id=$1")
+            .bind(node)
+            .bind(time)
+            .bind(report)
+            .execute(&pool)
+    };
+
+    let mut ambiguous = report.clone();
+    let held = &report["slot_availability"]["unavailable"][0];
+    ambiguous["slot_availability"]["unavailable"] = json!([held, held]);
+    update(received, ambiguous).await.unwrap();
+    assert_eq!(poll().await, (StatusCode::OK, json!({"operation_id":null})));
+    assert_eq!(read(first).await.unwrap(), initial);
+    let mut replacement = report.clone();
+    replacement["slot_availability"]["unavailable"][0]["since_ms"] = json!(received - 1);
+    update(received - 60_000, replacement.clone())
+        .await
+        .unwrap();
+    assert_eq!(poll().await, (StatusCode::OK, json!({"operation_id":null})));
+    assert_eq!(read(first).await.unwrap(), initial);
+    let mut other_boot = replacement.clone();
+    other_boot["slot_availability"]["boot_id"] = json!(Uuid::new_v4());
+    update(received, other_boot).await.unwrap();
+    assert_eq!(poll().await, (StatusCode::OK, json!({"operation_id":null})));
+    assert_eq!(read(first).await.unwrap(), initial);
+
+    // A fresh report for a different hold, even with the same slot and code.
+    update(received, replacement).await.unwrap();
+    assert_eq!(release(first).await.0, StatusCode::OK);
+    assert_eq!(poll().await, (StatusCode::OK, json!({"operation_id":null})));
+    let closed = read(first).await.unwrap();
+    assert_eq!(closed["status"], "completed");
+    assert!(closed["receiver_id"].is_null());
+    assert_eq!(
+        closed["result"],
+        json!({"ok":false,"phase":"dispatch","error":"hold_changed"})
+    );
+
+    // A new boot invalidates the order even if all slot fields still match.
+    let before_boot = Uuid::new_v4();
+    assert_eq!(release(before_boot).await.0, StatusCode::OK);
+    let boot = Uuid::new_v4();
+    sqlx::query("UPDATE delegated_node_boots SET boot_id=$2 WHERE node_id=$1")
+        .bind(node)
+        .bind(boot)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut report = report;
+    report["slot_availability"]["boot_id"] = json!(boot);
+    report["slot_availability"]["unavailable"][0]["since_ms"] = json!(received - 1);
+    update(received, report.clone()).await.unwrap();
+    assert_eq!(poll().await, (StatusCode::OK, json!({"operation_id":null})));
+    assert_eq!(
+        read(before_boot).await.unwrap()["result"]["error"],
+        "hold_changed"
+    );
+
+    // Before the migration the server did not record an identity. It cannot
+    // guess that today's hold belongs to yesterday's order.
+    let old = Uuid::new_v4();
+    assert_eq!(release(old).await.0, StatusCode::OK);
+    sqlx::query("UPDATE worker_diagnostic_jobs SET slot_release_target=NULL WHERE id=$1")
+        .bind(old)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let queued = read(old).await.unwrap();
+    assert_eq!(poll().await, (StatusCode::OK, json!({"operation_id":null})));
+    assert_eq!(read(old).await.unwrap(), queued);
+    let mut absent = report;
+    absent["slot_availability"]["unavailable"][0]["slot"] = json!(2);
+    update(received, absent).await.unwrap();
+    assert_eq!(poll().await, (StatusCode::OK, json!({"operation_id":null})));
+    let closed = read(old).await.unwrap();
+    assert_eq!(closed["status"], "completed");
+    assert!(closed["receiver_id"].is_null());
+    assert_eq!(
+        closed["result"],
+        json!({"ok":false,"phase":"dispatch","error":"slot_not_reported_held"})
+    );
+    // The old order no longer blocks a new request for a different slot.
+    let next = Uuid::new_v4();
+    assert_eq!(
+        call(
+            &admin,
+            &path,
+            Some(json!({"operation_id":next,"kind":"slot_release_v1","slot":2})),
+            None,
+            true
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(poll().await.1["operation_id"], json!(next));
+    // A running order inherited from an older server is equally ambiguous.
+    sqlx::query("UPDATE worker_diagnostic_jobs SET slot_release_target=NULL WHERE id=$1")
+        .bind(next)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let running = read(next).await.unwrap();
+    assert_eq!(poll().await, (StatusCode::OK, json!({"operation_id":null})));
+    assert_eq!(read(next).await.unwrap(), running);
 }

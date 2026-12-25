@@ -117,7 +117,7 @@ original ID.
 ### Dependency project scope
 
 `task.dependency.add` supports blockers in the dependent task's project only.
-Cross-project links use the separate owner API below. Owner and supervisor callers receive HTTP 422 with the non-retryable
+Cross-project links use the explicit supervisor commands or owner API below. Owner and supervisor callers receive HTTP 422 with the non-retryable
 code `blocker_not_in_project` if the blocker ID is absent from that workspace or
 is assigned to another project. A genuinely missing blocker receives the same
 code; it does not assert that the ID exists elsewhere. Resolve or create the
@@ -127,7 +127,34 @@ is recorded and no hold is released.
 
 ### Cross-project dependencies
 
-With an owner account, use the dashboard or `/api/human/projects/{project_id}/tasks/{task_id}/cross-project-dependencies`.
+Supervisors use `task.dependency.cross_project.add` and
+`task.dependency.cross_project.remove` through `aq run` (also listed by
+`aq_discover`). Both take `project_id`, `task_id`, `expected_version` (the
+subject task's decimal revision), and an `operation_id`. Add also takes
+`blocker_project_id` and `blocker_id`; remove takes `edge_id`. Global supervisors
+may select any bound subject project; project supervisors may change only a
+subject in their own project, including a blocker in another project.
+
+For example:
+
+```sh
+aq run task.dependency.cross_project.add \
+  --param project_id=<subject-project> --param task_id=<subject-task> \
+  --param expected_version=1 --param blocker_project_id=<blocker-project> \
+  --param blocker_id=<blocker-task> --reason 'Wait for prerequisite'
+```
+
+Use the command's `reason` for the audit record. Add accepts `resume_held: true`
+with the same semantics as `task.dependency.add`: only a resumable limit hold
+qualifies, the edge is confirmed before the override is recorded, and the
+stopped attempt retains its claim until replacement. Refusals release no hold.
+Each operation is audited and replays under its original ID; after an uncertain
+response, use `operation.show` with that ID. Refresh the subject revision before
+a new operation. Graph remains responsible for cycles, duplicates, task state,
+and readiness when the remote blocker completes.
+
+With an owner account, use the dashboard, the CLI (`aqv2 tasks dependencies show|list|add|remove`; see
+[`crates/aqv2/README.md`](../../crates/aqv2/README.md#cross-project-dependencies)) or `/api/human/projects/{project_id}/tasks/{task_id}/cross-project-dependencies`.
 The endpoint requires a configured Graph server with migration 0013. Local project supervisors and task agents cannot read the other project's tasks through these routes.
 
 GET lists incoming blockers and outgoing dependents in `items`. The page also includes the current task `version` as a decimal string, `can_add`, and `next_cursor` (UUID or null).

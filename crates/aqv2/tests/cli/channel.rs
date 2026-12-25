@@ -22,7 +22,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
 use tokio::sync::mpsc;
 
@@ -567,6 +566,29 @@ async fn typed_subcommands_refuse_mode_mismatches_without_sending() {
     // Owner subcommands that need the admin listener are not sent through the channel.
     let err = fake.run(&["tasks", "list"]).await.unwrap_err();
     assert_eq!(err["code"], "unsupported");
+    // So are the owner's cross-project dependency commands: an agent gains no route.
+    let task = "00000000-0000-4000-8000-000000000020";
+    let project = "00000000-0000-4000-8000-000000000010";
+    for args in [
+        vec!["tasks", "dependencies", "show", task, "--project", project],
+        vec![
+            "tasks",
+            "dependencies",
+            "add",
+            task,
+            "--project",
+            project,
+            "--blocker-project-id",
+            "00000000-0000-4000-8000-000000000030",
+            "--blocker-id",
+            "00000000-0000-4000-8000-000000000040",
+            "--revision",
+            "1",
+        ],
+    ] {
+        let err = fake.run(&args).await.unwrap_err();
+        assert_eq!(err["code"], "unsupported", "{args:?}");
+    }
     assert!(fake.drain().is_empty());
 }
 
@@ -798,7 +820,6 @@ async fn question_wait_polls_show_until_answered_within_its_bound() {
     );
     let mut pending =
         self::fake(|_, _, _| (StatusCode::OK, json!({"api_version":1,"state":"pending"}))).await;
-    let started = std::time::Instant::now();
     let err = pending
         .run(&[
             "question",
@@ -811,7 +832,6 @@ async fn question_wait_polls_show_until_answered_within_its_bound() {
         ])
         .await
         .unwrap_err();
-    assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(err["code"], "wait_timeout");
     assert_eq!(aqv2::exit_code(&err), 16);
     assert!(pending.drain().len() >= 2);

@@ -39,7 +39,16 @@ impl Service {
         // delivery outcomes (`synced`, `merged`, ...): a delivery operation is
         // reported while it runs, and once it has completed its answer is the
         // one `aq.delivery.completed` event, which the join already holds.
-        if aq_playbook_domain::review_domain::DELIVERY_COMMANDS.contains(&op.command.as_str()) {
+        // A research batch is reported the same way: its answer is the one
+        // `aq.research.batch_completed` event.
+        #[cfg(feature = "research_loops")]
+        let research = op.command == aq_playbook_host::RESEARCH_BATCH_START;
+        #[cfg(not(feature = "research_loops"))]
+        let research = false;
+        if aq_playbook_domain::review_domain::DELIVERY_COMMANDS.contains(&op.command.as_str())
+            || research
+        {
+            let kind = if research { "research" } else { "delivery" };
             let result = HostResult {
                 outcome: if op.status == "running" {
                     "running"
@@ -47,7 +56,7 @@ impl Service {
                     "refused"
                 }
                 .into(),
-                output: json!({"reference": format!("delivery:{operation}"), "subject": op.request["subject"]}),
+                output: json!({"reference": format!("{kind}:{operation}"), "subject": op.request["subject"]}),
             };
             return Ok(result);
         }

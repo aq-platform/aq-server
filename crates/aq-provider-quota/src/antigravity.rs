@@ -1,8 +1,8 @@
 use super::*;
 use aq_dashboard_contract::{AntigravityQuotaPool, AntigravityQuotaWindow};
 use aq_selection::{
-    AvailabilityObservation,
-    antigravity_quota::{Balance, Pool, balances},
+    AvailabilityObservation, UsageMeasurement,
+    antigravity_quota::{Balance, Pool, Window, balances},
 };
 
 fn project_window(balance: Option<Balance<'_>>) -> AntigravityQuotaWindow {
@@ -130,6 +130,47 @@ pub async fn antigravity_usage(
     )
 }
 
+/// One balancing measurement per pool, keyed by the pool's limit provider,
+/// from its most used measured window. Empty for an account without pools.
+pub fn pool_usage(usage: &ProviderUsage) -> Vec<(&'static str, Option<UsageMeasurement>)> {
+    let ms = |at: &aq_dashboard_contract::Timestamp| {
+        u64::try_from(DateTime::parse_from_rfc3339(&at.0).ok()?.timestamp_millis()).ok()
+    };
+    let measure = |pool: Pool, (window, id, reading): (Window, &str, &AntigravityQuotaWindow)| {
+        let remaining = reading.remaining_percent?;
+        let observed_at_ms = ms(&reading.observation.as_ref()?.observed_at)?;
+        // A full bucket reports no reset; its window starts at first use.
+        let resets_at_ms = match &reading.resets_at {
+            Some(at) => ms(at)?,
+            None if remaining == 100.0 => observed_at_ms.checked_add(window.duration_ms())?,
+            None => return None,
+        };
+        Some(UsageMeasurement {
+            window_id: format!("{}.{id}", pool.id()),
+            used_percent: 100.0 - remaining,
+            observed_at_ms,
+            resets_at_ms,
+        })
+    };
+    Pool::ALL
+        .into_iter()
+        .filter_map(|pool| {
+            let reported = usage
+                .antigravity_quota_pools
+                .iter()
+                .find(|p| p.id == pool.id())?;
+            let binding = [
+                (Window::Weekly, "weekly", &reported.weekly),
+                (Window::FiveHour, "five_hour", &reported.five_hour),
+            ]
+            .into_iter()
+            .filter_map(|window| measure(pool, window))
+            .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent));
+            Some((pool.limit_provider(), binding))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,7 +207,7 @@ mod tests {
         let row = json!({"provider":"google","account_ref":"subscription","source":"antigravity_cli_usage",
         "observed_at_ms":5000,"pools":{
             "gemini":{"weekly":{"remaining_percent":85.1,"resets_at_ms":10000},"five_hour":{"remaining_percent":0,"resets_at_ms":8000}},
-            "claude_and_gpt":{"weekly":{"remaining_percent":100,"resets_at_ms":null},"five_hour":{"remaining_percent":100,"resets_at_ms":null}}
+            "claude_and_gpt":{"weekly":{"remaining_percent":40,"resets_at_ms":9000},"five_hour":{"remaining_percent":100,"resets_at_ms":null}}
         }});
         std::fs::write(
             file.path(),
@@ -182,6 +223,7 @@ mod tests {
             credential_profiles: 1,
             login_state: None,
             profiles: vec![],
+            sign_in: None,
         };
         let (usage, partial) =
             antigravity_usage(account("subscription"), &[], &sources, 6000).await;
@@ -197,6 +239,27 @@ mod tests {
         assert_eq!(
             usage.antigravity_quota_pools[1].five_hour.remaining_percent,
             Some(100.0)
+        );
+        // Each pool balances on its own binding window, under its own limit provider.
+        let pools = pool_usage(&usage);
+        let measured: Vec<_> = pools
+            .iter()
+            .map(|(provider, u)| {
+                let u = u.as_ref().unwrap();
+                (
+                    *provider,
+                    u.window_id.as_str(),
+                    u.used_percent,
+                    u.resets_at_ms,
+                )
+            })
+            .collect();
+        assert_eq!(
+            measured,
+            [
+                ("google", "gemini.five_hour", 100.0, 8000),
+                ("google-claude", "claude_and_gpt.weekly", 60.0, 9000),
+            ]
         );
         let (other, partial) = antigravity_usage(account("other"), &[], &sources, 6000).await;
         assert!(partial);

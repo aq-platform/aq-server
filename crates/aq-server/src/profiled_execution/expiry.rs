@@ -131,6 +131,8 @@ impl ClosureSweep {
     }
 }
 const REWORK_SWEEP_EVERY: u32 = 15;
+/// Interval between pages of the stopped attempt settlement sweep.
+const STOPPED_SWEEP_EVERY: Duration = Duration::from_secs(15);
 /// Ticks (seconds) between batches of the uncertain dashboard operation sweep.
 const UNCERTAIN_SWEEP_EVERY: u32 = 20;
 
@@ -192,6 +194,22 @@ pub async fn check_checkpoint_recovery(state: &AppState) -> Result<(), AppError>
 pub async fn run(state: AppState, stop: watch::Receiver<bool>) {
     // A slow source read must not delay expiry, retry or delivery for other tasks.
     // Keep one cursor and one in-flight page. Shutdown drops any outstanding read.
+    #[cfg(feature = "project_environments")]
+    let placement_state = state.clone();
+    #[cfg(feature = "project_environments")]
+    let placements = async move {
+        let mut scan = crate::agent_access::human::placement::Sweep::default();
+        let mut ticks = tokio::time::interval(Duration::from_secs(3));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticks.tick().await;
+            if let Err(error) = scan.tick(&placement_state).await {
+                tracing::warn!(?error, "placement scan deferred");
+            }
+        }
+    };
+    #[cfg(not(feature = "project_environments"))]
+    let placements = std::future::pending::<()>();
     let offer_state = state.clone();
     let refresh_offer_waits = async {
         let mut sweep = crate::agent_access::human::offer_waits::Sweep::default();
@@ -216,9 +234,51 @@ pub async fn run(state: AppState, stop: watch::Receiver<bool>) {
             }
         }
     };
+    // Stopped attempts settle on their own loop (task 0643291e). In the shared
+    // housekeeping loop one 4 s budget covered a whole page, aq-git reads
+    // included, behind every other step: under a slow database each page timed
+    // out unlogged and finished attempts kept effects `unknown` and retention
+    // `pending` for good. Each attempt now has its own bound.
+    let stopped_state = state.clone();
+    let settle_stopped = async {
+        if stopped_state.config.profiled_execution.is_none() {
+            return std::future::pending::<()>().await;
+        }
+        let mut sweep = super::stopped_settlement::Sweep::default();
+        let mut reboots = super::reboot_stop::Sweep::default();
+        let mut ticks = tokio::time::interval_at(
+            tokio::time::Instant::now() + STOPPED_SWEEP_EVERY,
+            STOPPED_SWEEP_EVERY,
+        );
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticks.tick().await;
+            // A rebooted node's released slot proves its old attempts stopped;
+            // the settlement page below then settles their effects and source.
+            match reboots.tick(&stopped_state).await {
+                Ok(progress) if progress.closed > 0 => tracing::info!(
+                    proven = progress.closed,
+                    "reboot stops proven for attempts of rebooted nodes"
+                ),
+                Ok(_) => {}
+                Err(error) => tracing::warn!(?error, "reboot stop sweep deferred"),
+            }
+            match sweep.tick(&stopped_state).await {
+                Ok(progress) => tracing::debug!(
+                    inspected = progress.inspected,
+                    settled = progress.closed,
+                    refused = progress.refused,
+                    "stopped attempt settlement sweep"
+                ),
+                Err(error) => tracing::warn!(?error, "stopped attempt settlement sweep deferred"),
+            }
+        }
+    };
     tokio::select! {
+        _ = settle_stopped => {},
         _ = evaluate_checkpoints => {},
         _ = refresh_offer_waits => {},
+        _ = placements => {},
         _ = run_housekeeping(state, stop) => {},
     }
 }

@@ -78,6 +78,9 @@ enum InboxState {
 struct ListQuery {
     #[serde(default)]
     state: InboxState,
+    /// Only this owner's explicitly hidden, still pending supervisor questions.
+    #[serde(default)]
+    dismissed_only: bool,
     limit: Option<u16>,
     project_id: Option<Uuid>,
     cursor: Option<String>,
@@ -133,6 +136,9 @@ fn binding(user: &User, query: &ListQuery, limit: u16) -> Result<Binding> {
         InboxState::Closed => ("closed", "answered_desc_id_desc"),
     };
     let mut filters = json!({"state": state});
+    if query.dismissed_only {
+        filters["dismissed_only"] = json!(true);
+    }
     if let Some((id, revision)) = query.result()? {
         filters["result"] = json!([id, revision]);
     }
@@ -226,6 +232,16 @@ fn item(row: &sqlx::postgres::PgRow, task_title: Option<String>) -> Result<Quest
             .map(|o| QuestionOption {
                 option_id: o.option_id,
                 label: o.label,
+                workspace_approval: o.workspace_approval.map(|scope| {
+                    crate::dashboard_api::contract::QuestionWorkspaceApproval {
+                        home_project_id: scope.home_project_id,
+                        task_id: scope.task_id,
+                        workspace_id: scope.workspace_id,
+                        target_project_id: scope.target_project_id,
+                        target_project_revision: scope.target_project_revision,
+                        access: scope.access,
+                    }
+                }),
             })
             .collect()
     });
@@ -269,10 +285,35 @@ fn item(row: &sqlx::postgres::PgRow, task_title: Option<String>) -> Result<Quest
     })
 }
 
+/// Applied both when writing the dismissal and when reading it. A new
+/// review on the same task makes the question visible again. Older stores
+/// without supervisor questions have no rows with a null attempt.
+pub(crate) const DISMISSIBLE: &str = "
+    question_decisions.attempt_id IS NULL
+    AND to_jsonb(question_decisions)->>'asked_by' IN ('global_supervisor','project_supervisor')
+    AND question_decisions.result_id IS NULL
+    AND NOT EXISTS (SELECT 1 FROM question_checkpoints c
+        WHERE c.decision_id=question_decisions.decision_id)
+    AND NOT EXISTS (SELECT 1 FROM human_decision_requests h JOIN review_subjects s USING(subject_digest)
+        WHERE h.state='pending' AND (h.decision_id=question_decisions.decision_id
+          OR s.report_id=question_decisions.decision_id OR s.task_id=question_decisions.decision_id
+          OR s.task_id=question_decisions.task_id))";
+
+/// Shared with the Overview question count. A plain question: reminder
+/// dismissal deliberately has no effect on the owner's inbox.
+pub(crate) fn dismissed(principal: &'static str) -> String {
+    format!("EXISTS (SELECT 1 FROM dashboard_attention_dismissals d
+        WHERE d.principal_id={principal}
+        AND d.attention_id='supervisor_question:'||question_decisions.decision_id::text||':'||question_decisions.project_id::text
+        AND d.expected_revision=question_decisions.decision_revision::text
+        AND {DISMISSIBLE})")
+}
+
 impl ListQuery {
     async fn rows(
         &self,
         pool: &sqlx::PgPool,
+        principal: Uuid,
         after: Option<(i64, Uuid)>,
         limit: u16,
     ) -> Result<(Vec<sqlx::postgres::PgRow>, &'static str)> {
@@ -288,11 +329,20 @@ impl ListQuery {
                 "answered_at_ms",
             ),
         };
-        let sql = format!(
-            "SELECT {} FROM question_decisions WHERE ($1::uuid IS NULL OR project_id=$1) AND ($5::uuid IS NULL OR (result_id=$5 AND result_revision=$6)) AND {filter} ORDER BY {order} LIMIT $4",
-            columns()
-        );
         let result = self.result()?;
+        let owner_inbox = self.state == InboxState::Open
+            && result.is_none()
+            && aq_supervisor_control::read::acting_supervisor().is_none();
+        if self.dismissed_only && !owner_inbox {
+            return Err(ApiError::invalid());
+        }
+        let sql = format!(
+            "SELECT {} FROM question_decisions WHERE ($1::uuid IS NULL OR project_id=$1)
+             AND ($5::uuid IS NULL OR (result_id=$5 AND result_revision=$6)) AND {filter}
+             AND ($7::uuid IS NULL OR ({})=$8) ORDER BY {order} LIMIT $4",
+            columns(),
+            dismissed("$7")
+        );
         let rows = sqlx::query(&sql)
             .bind(self.project_id)
             .bind(after.map(|(at, _)| at))
@@ -300,6 +350,8 @@ impl ListQuery {
             .bind(i64::from(limit) + 1)
             .bind(result.map(|(id, _)| id))
             .bind(result.map(|(_, revision)| revision))
+            .bind(owner_inbox.then_some(principal))
+            .bind(self.dismissed_only)
             .fetch_all(pool)
             .await
             .map_err(|_| ApiError::unavailable())?;
@@ -330,7 +382,7 @@ async fn list(
         }
         None => (None, at + CURSOR_TTL_MS),
     };
-    let (rows, key) = query.rows(&state.store.pool, after, limit).await?;
+    let (rows, key) = query.rows(&state.store.pool, user.id, after, limit).await?;
     let more = rows.len() > usize::from(limit);
     let page = &rows[..rows.len().min(usize::from(limit))];
     let mut titles = Titles::new(state, user);
@@ -366,7 +418,7 @@ async fn list(
 
 async fn detail(state: &AppState, user: &User, id: Uuid) -> Result<QuestionInboxDetail> {
     let row = sqlx::query(&format!(
-        "SELECT {} FROM question_decisions WHERE decision_id=$1",
+        "SELECT {} FROM question_decisions WHERE decision_id=$1 AND state<>'closed'",
         columns()
     ))
     .bind(id)

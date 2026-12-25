@@ -1,8 +1,9 @@
 //! The spool directory both sides share:
-//! `requests/` (written by the server), `claimed/` (a request the host started)
-//! and `receipts/` (written by the host). Every file is written to a dot-file
-//! and renamed, so a reader never sees half a file.
-use crate::protocol::{Receipt, Request};
+//! `requests/` (written by the server), `claimed/` (a request the host started),
+//! `progress/` (the phases it has started) and `receipts/` (written by the
+//! host). Every file is written to a dot-file and renamed, so a reader never
+//! sees half a file.
+use crate::protocol::{Progress, Receipt, Request};
 use std::{
     fs,
     io::{self, Write},
@@ -34,6 +35,19 @@ pub(crate) fn read_bounded(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Writes `value` to `path` as a whole: a reader never sees half a file.
+pub(crate) fn write_new(path: &Path, value: &impl serde::Serialize) -> io::Result<()> {
+    let bytes = serde_json::to_vec(value)?;
+    let temp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    f.write_all(&bytes)?;
+    f.sync_all()?;
+    fs::rename(temp, path)
+}
+
 impl Spool {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self { dir: dir.into() }
@@ -60,6 +74,14 @@ impl Spool {
     /// already claimed it (or it is gone), so the operation may still run.
     pub fn withdraw(&self, operation: Uuid) -> bool {
         fs::remove_file(self.file("requests", operation)).is_ok()
+    }
+    /// A claimed operation can still be changing the live service.
+    pub fn is_claimed(&self, operation: Uuid) -> io::Result<bool> {
+        self.file("claimed", operation).try_exists()
+    }
+
+    pub fn is_pending(&self, operation: Uuid) -> io::Result<bool> {
+        self.file("requests", operation).try_exists()
     }
     /// The host's receipt, if there is one. A file that does not read as a
     /// well-formed receipt for this operation is an error, not an answer.
@@ -126,6 +148,26 @@ impl Spool {
         let bytes = serde_json::to_vec(receipt).map_err(|_| invalid("receipt"))?;
         self.write("receipts", receipt.operation_id, &bytes)
     }
+    /// The host's side: the phases started so far.
+    pub fn write_progress(&self, progress: &Progress) -> io::Result<()> {
+        let bytes = serde_json::to_vec(progress).map_err(|_| invalid("progress"))?;
+        self.write("progress", progress.operation_id, &bytes)
+    }
+    /// The host's progress on an operation, if it has started one. Like a
+    /// receipt, a file that is not well-formed progress for it is an error.
+    pub fn progress(&self, operation: Uuid) -> io::Result<Option<Progress>> {
+        let bytes = match read_bounded(&self.file("progress", operation)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let progress: Progress =
+            serde_json::from_slice(&bytes).map_err(|_| invalid("progress is not valid"))?;
+        if progress.operation_id != operation || !progress.well_formed() {
+            return Err(invalid("progress is not valid"));
+        }
+        Ok(Some(progress))
+    }
     /// Whether a claimed request has no receipt: the host stopped part-way.
     pub fn claimed_without_receipt(&self) -> io::Result<Vec<Uuid>> {
         let entries = match fs::read_dir(self.dir.join("claimed")) {
@@ -160,6 +202,7 @@ mod tests {
             requested_at_ms: 1,
             expires_at_ms: 2,
             reason: "reload credentials".into(),
+            worker: None,
         }
     }
 
@@ -182,6 +225,42 @@ mod tests {
         spool.write_receipt(&receipt).unwrap();
         assert_eq!(spool.receipt(req.operation_id).unwrap(), Some(receipt));
         assert!(spool.claimed_without_receipt().unwrap().is_empty());
+    }
+
+    #[test]
+    fn progress_round_trips_and_a_foreign_or_overlong_file_is_refused() {
+        use crate::protocol::{Mark, PROGRESS_MAX_PHASES, PROGRESS_SCHEMA, Phase, Progress};
+        let dir = tempfile::tempdir().unwrap();
+        let spool = Spool::new(dir.path());
+        let id = Uuid::from_u128(1);
+        assert_eq!(spool.progress(id).unwrap(), None);
+        let mark = Mark {
+            phase: Phase::Build,
+            at_ms: 5,
+        };
+        let progress = Progress {
+            schema: PROGRESS_SCHEMA.into(),
+            operation_id: id,
+            phases: vec![mark.clone()],
+        };
+        spool.write_progress(&progress).unwrap();
+        assert_eq!(spool.progress(id).unwrap(), Some(progress.clone()));
+        let other = Progress {
+            operation_id: Uuid::from_u128(2),
+            ..progress.clone()
+        };
+        fs::write(
+            dir.path().join("progress").join(format!("{id}.json")),
+            serde_json::to_vec(&other).unwrap(),
+        )
+        .unwrap();
+        assert!(spool.progress(id).is_err());
+        let long = Progress {
+            phases: vec![mark; PROGRESS_MAX_PHASES + 1],
+            ..progress
+        };
+        spool.write_progress(&long).unwrap();
+        assert!(spool.progress(id).is_err());
     }
 
     #[test]

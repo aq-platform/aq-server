@@ -64,10 +64,17 @@ pub(super) async fn prepare(
     {
         return Ok(None);
     }
+    let generation = aq_delivery::binding_refs::current(
+        &mut *tx,
+        result.spec.source.repository_id,
+        result.spec.source.repository_binding_generation,
+    )
+    .await
+    .map_err(db)?;
     if !available(&mut tx).await?
         || !result.is_current_report_head
         || binding.repository_id != result.spec.source.repository_id
-        || binding.repository_binding_generation != result.spec.source.repository_binding_generation
+        || binding.repository_binding_generation != generation
         || !matches!(
             result.report.outcome,
             aq_admission::transport::ProcessOutcome::Success
@@ -213,26 +220,187 @@ pub(crate) async fn active(db: &mut PgConnection, task: Uuid) -> Result<Option<P
     }
     Ok(Some(plan))
 }
+const OWNER_RETRIES_FORMAT: i32 = 349;
+pub(crate) const ATTEMPT_CONFLICT: &str = "retained_integration_attempt_exhausted";
+
 pub(crate) async fn bind(
     tx: &mut Transaction<'_, Postgres>,
     task: Uuid,
     attempt: Uuid,
+    predecessor: Option<Uuid>,
 ) -> Result<(), AppError> {
     if let Some(plan) = active(tx, task).await? {
-        sqlx::query("INSERT INTO retained_local_integration_attempts(operation_id,attempt_id) VALUES($1,$2)")
-            .bind(plan.operation).bind(attempt).execute(&mut **tx).await.map_err(db)?;
+        if !has_binding(tx, plan.operation).await? {
+            bind_attempt(tx, plan.operation, attempt).await?;
+        } else if let Some((operation, predecessor)) = retry_slot(tx, &plan, predecessor).await? {
+            sqlx::query("INSERT INTO retained_local_integration_retry_attempts(operation_id,integration_operation,predecessor,attempt_id) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING")
+                .bind(operation).bind(plan.operation).bind(predecessor).bind(attempt)
+                .execute(&mut **tx).await.map_err(db)?;
+            let saved: Option<Uuid> = sqlx::query_scalar("SELECT attempt_id FROM retained_local_integration_retry_attempts WHERE operation_id=$1")
+                .bind(operation).fetch_optional(&mut **tx).await.map_err(db)?;
+            if saved != Some(attempt) {
+                return Err(AppError::Conflict(ATTEMPT_CONFLICT.into()));
+            }
+        } else {
+            // Preserve the original binding's idempotent replay.
+            bind_attempt(tx, plan.operation, attempt).await?;
+        }
     }
     Ok(())
 }
-pub(super) async fn exhausted(db: &mut PgConnection, task: Uuid) -> Result<bool, AppError> {
-    let Some(plan) = active(db, task).await? else {
-        return Ok(false);
-    };
+// Immutable evidence: a replay must agree on both unique identities. Do not
+// update on conflict, since that would overwrite the first attempt's lineage.
+async fn bind_attempt(
+    tx: &mut Transaction<'_, Postgres>,
+    operation: Uuid,
+    attempt: Uuid,
+) -> Result<(), AppError> {
+    sqlx::query("INSERT INTO retained_local_integration_attempts(operation_id,attempt_id) VALUES($1,$2) ON CONFLICT DO NOTHING")
+        .bind(operation).bind(attempt).execute(&mut **tx).await.map_err(db)?;
+    let saved: Option<Uuid> = sqlx::query_scalar(
+        "SELECT attempt_id FROM retained_local_integration_attempts WHERE operation_id=$1",
+    )
+    .bind(operation)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?;
+    if saved != Some(attempt) {
+        return Err(AppError::Conflict(ATTEMPT_CONFLICT.into()));
+    }
+    Ok(())
+}
+
+async fn has_binding(db: &mut PgConnection, operation: Uuid) -> Result<bool, AppError> {
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM retained_local_integration_attempts WHERE operation_id=$1)",
     )
-    .bind(plan.operation)
+    .bind(operation)
     .fetch_one(db)
     .await
     .map_err(crate::error::db)
+}
+
+// An override belongs to the exact latest predecessor in this integration.
+// The immutable consumption row permits one successor, including concurrent polls.
+async fn retry_slot(
+    db: &mut PgConnection,
+    plan: &Plan,
+    predecessor: Option<Uuid>,
+) -> Result<Option<(Uuid, Uuid)>, AppError> {
+    if !retries_available(db).await? {
+        return Ok(None);
+    }
+    let predecessor = match predecessor {
+        Some(attempt) => Some(attempt),
+        None => aq_machine_control::owner_retry::predecessor(db, plan.task.task_id)
+            .await
+            .map_err(|_| AppError::Internal)?,
+    };
+    sqlx::query_as("SELECT o.operation_id,o.attempt_id FROM task_limit_overrides o
+        WHERE o.task_id=$1 AND o.attempt_id=$2 AND o.hold_code='retained_integration_attempt_exhausted'
+        AND (EXISTS(SELECT 1 FROM retained_local_integration_attempts a WHERE a.operation_id=$3 AND a.attempt_id=o.attempt_id)
+          OR EXISTS(SELECT 1 FROM retained_local_integration_retry_attempts a WHERE a.integration_operation=$3 AND a.attempt_id=o.attempt_id)
+          OR o.attempt_id=$4 OR profiled_never_granted_valid(o.attempt_id))
+        AND NOT EXISTS(SELECT 1 FROM retained_local_integration_retry_attempts a WHERE a.operation_id=o.operation_id)
+        ORDER BY o.recorded_at_ms,o.operation_id LIMIT 1")
+        .bind(plan.task.task_id).bind(predecessor).bind(plan.operation).bind(plan.predecessor)
+        .fetch_optional(db).await.map_err(crate::error::db)
+}
+
+pub(crate) async fn retries_available(db: &mut PgConnection) -> Result<bool, AppError> {
+    sqlx::query_scalar("SELECT value::int >= $1 FROM meta WHERE key='state_format_version'")
+        .bind(OWNER_RETRIES_FORMAT)
+        .fetch_one(db)
+        .await
+        .map_err(crate::error::db)
+}
+
+pub(super) async fn owner_retry_ready(db: &mut PgConnection, task: Uuid) -> Result<bool, AppError> {
+    let Some(plan) = active(db, task).await? else {
+        return Ok(false);
+    };
+    Ok(retry_slot(db, &plan, None).await?.is_some())
+}
+
+pub(crate) async fn exhausted(db: &mut PgConnection, task: Uuid) -> Result<bool, AppError> {
+    let Some(plan) = active(db, task).await? else {
+        return Ok(false);
+    };
+    Ok(has_binding(db, plan.operation).await? && retry_slot(db, &plan, None).await?.is_none())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::Connection;
+
+    #[tokio::test]
+    async fn attempt_binding_replays_and_refuses_both_identity_conflicts() {
+        let database = crate::test_support::TestDb::create().await;
+        let mut conn = PgConnection::connect_with(&database.options())
+            .await
+            .unwrap();
+        // Use the actual retained-input schema, including both unique keys and
+        // the immutability trigger, with only its referenced parent identities.
+        sqlx::raw_sql(
+            "CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT);
+             CREATE TABLE execution_attempts(attempt_id UUID PRIMARY KEY);
+             CREATE TABLE profiled_result_reports(report_id UUID PRIMARY KEY);",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let version = crate::test_support::migration("retained_local_integrations");
+        let (_, migration) = crate::migration_catalog::MIGRATIONS
+            .iter()
+            .find(|(number, _)| *number as u32 == version)
+            .unwrap();
+        sqlx::raw_sql(migration).execute(&mut conn).await.unwrap();
+        let operations = [Uuid::new_v4(), Uuid::new_v4()];
+        let attempts = [Uuid::new_v4(), Uuid::new_v4()];
+        for (operation, attempt) in operations.into_iter().zip(attempts) {
+            sqlx::query("INSERT INTO execution_attempts VALUES($1)")
+                .bind(attempt)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO profiled_result_reports VALUES($1)")
+                .bind(attempt)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO retained_local_integrations VALUES($1,$2,$2,$3,'{}',$4)")
+                .bind(operation)
+                .bind(attempt)
+                .bind(Uuid::new_v4())
+                .bind("a".repeat(64))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+        for _ in 0..2 {
+            let mut tx = conn.begin().await.unwrap();
+            bind_attempt(&mut tx, operations[0], attempts[0])
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+        for (operation, attempt) in [(operations[0], attempts[1]), (operations[1], attempts[0])] {
+            let mut tx = conn.begin().await.unwrap();
+            assert!(matches!(
+                bind_attempt(&mut tx, operation, attempt).await,
+                Err(AppError::Conflict(reason)) if reason == ATTEMPT_CONFLICT
+            ));
+            // A unique violation would abort the transaction. A typed refusal
+            // must leave the original immutable binding readable and unchanged.
+            let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+                "SELECT operation_id,attempt_id FROM retained_local_integration_attempts",
+            )
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+            assert_eq!(rows, vec![(operations[0], attempts[0])]);
+            tx.rollback().await.unwrap();
+        }
+    }
 }

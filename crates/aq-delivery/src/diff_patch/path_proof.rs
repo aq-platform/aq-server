@@ -1,4 +1,4 @@
-//! Compare the complete set of paths touched by a bounded original patch.
+//! Compare the complete set of paths changed between two commits.
 //! The selected patch uses the original patch's own path inventory. Complete
 //! directory reads establish absence as well as exact object identity and
 //! executable mode for the unchanged-path proof.
@@ -182,23 +182,82 @@ impl Trees<'_> {
     }
 }
 
-/// Only called after the entire original patch passed its normal size and
-/// digest checks. Incomplete observations and later changes cannot prove delivery.
+/// The most entries one migration directory listing may hold.
+const MAX_CATALOG_ENTRIES: usize = 1000;
+
+/// Every migration path `commit` holds, read from central aq-git's tree of
+/// [`crate::delivered_ancestry::MIGRATIONS`] (task a0e401db). Used when the
+/// patch between two commits is larger than `diff.patch` serves: the two
+/// listings answer which migration numbers each side holds without reading a
+/// single blob. A commit without that directory holds no migrations. A listing
+/// aq-git truncated, or any entry outside the contract, proves nothing.
+pub async fn migration_catalog(
+    socket: &Path,
+    repo: Repository,
+    commit: &str,
+) -> Result<Vec<String>, PatchError> {
+    use crate::delivered_ancestry::MIGRATIONS;
+    if !hex40(commit) {
+        return Err(PatchError::Protocol);
+    }
+    let read = async {
+        let mut trees = Trees {
+            socket,
+            repo,
+            cache: BTreeMap::new(),
+        };
+        let directory = MIGRATIONS.trim_end_matches('/').as_bytes();
+        let Some(entry) = trees.lookup(commit, directory).await? else {
+            return Ok(Vec::new());
+        };
+        if entry.mode != "040000" {
+            return Ok(Vec::new());
+        }
+        let reply = call(
+            socket,
+            Some(repo),
+            "tree",
+            json!({"oid":typed(&entry.oid),"limit":MAX_CATALOG_ENTRIES}),
+        )
+        .await?;
+        let mut paths = Vec::new();
+        for row in entries(&reply, MAX_CATALOG_ENTRIES)? {
+            let path = path_bytes(row)?;
+            let name = path.strip_prefix(MIGRATIONS.as_bytes()).unwrap_or(&path);
+            let name = std::str::from_utf8(name).map_err(|_| PatchError::Protocol)?;
+            if name.contains('/') {
+                return Err(PatchError::Protocol);
+            }
+            if row["type"] == "blob" {
+                paths.push(format!("{MIGRATIONS}{name}"));
+            }
+        }
+        Ok(paths)
+    };
+    tokio::time::timeout(Duration::from_secs(45), read)
+        .await
+        .map_err(|_| PatchError::Unavailable)?
+}
+
+/// A complete, nonempty name-status diff identifies every path to compare.
+/// An incomplete listing or a later edit cannot establish preservation.
 pub async fn unchanged_paths(
     socket: &Path,
     repo: Repository,
-    original: &Patch,
+    original: CommitRange<'_>,
     published: &str,
 ) -> Result<Option<Value>, PatchError> {
-    if !hex40(&original.base)
-        || !hex40(&original.target)
-        || !hex40(published)
-        || original.bytes.is_empty()
-    {
+    if !original.is_valid() || !hex40(published) {
         return Err(PatchError::Protocol);
     }
     let verify = async {
-        let reply = call(socket, Some(repo), "diff", json!({"base":typed(&original.base),"target":typed(&original.target),"limit":MAX_PATHS})).await?;
+        let reply = call(
+            socket,
+            Some(repo),
+            "diff",
+            json!({"base":typed(original.base),"target":typed(original.target),"limit":MAX_PATHS}),
+        )
+        .await?;
         let mut trees = Trees {
             socket,
             repo,
@@ -212,7 +271,7 @@ pub async fn unchanged_paths(
                 Some("A" | "M" | "T") => false,
                 _ => return Err(PatchError::Protocol),
             };
-            let original_entry = trees.lookup(&original.target, &path).await?;
+            let original_entry = trees.lookup(original.target, &path).await?;
             // A file-to-directory transition is represented as a deleted file
             // plus added descendants. Exact equality of the whole directory is
             // sufficient for that deleted file path.

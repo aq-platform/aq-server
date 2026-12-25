@@ -47,7 +47,6 @@ async fn setup() -> Env {
     setup_with(false).await
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn supervisors_inspect_only_the_requested_projects_admission_metadata() {
     use axum::http::StatusCode;
@@ -123,6 +122,67 @@ async fn supervisors_inspect_only_the_requested_projects_admission_metadata() {
             .await
             .unwrap();
     assert_eq!(pending, 2);
+    driver.stop().await.unwrap();
+}
+/// Task 95309e37: a project supervisor runs `playbook.status`,
+/// `playbook.driver.recover` and `playbook.inspection.runs` for its own
+/// project. Each answer is scoped to that project: the engine's held events
+/// and global recovery stay with the owner and the global supervisor, and
+/// another project's runs are refused.
+#[tokio::test]
+async fn project_supervisors_run_playbook_status_recovery_and_runs_for_their_own_project() {
+    use axum::http::StatusCode;
+    use common::supervisor::{supervised, supervisor_token};
+
+    let e = setup().await;
+    let pool = e.f.db.pool().await;
+    let home = e.service.namespace.project_id;
+    let other = Uuid::new_v4();
+    let driver = Arc::new(
+        aq_server::playbooks::driver::Driver::start(
+            e.service.clone(),
+            aq_playbook_host::Limits::default(),
+            protected_factory(source_url(&e)),
+        )
+        .await
+        .unwrap(),
+    );
+    let admin =
+        aq_server::build_admin_router_with_playbooks(e.f.state.clone(), Some(driver.clone()));
+    let app = aq_server::build_worker_router_with_owner_app(e.f.state.clone(), admin);
+    let scoped = supervisor_token(&e.f.state, &pool, Some(home)).await;
+    let global = supervisor_token(&e.f.state, &pool, None).await;
+
+    let (status, body) = supervised(&app, &scoped, "playbook.status", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["scope"]["project_id"], json!(home), "{body}");
+    assert!(body.get("held_events").is_none(), "{body}");
+    let (status, body) = supervised(&app, &global, "playbook.status", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["held_events"].is_array(), "{body}");
+    assert!(body.get("scope").is_none(), "{body}");
+
+    let (status, body) = supervised(&app, &scoped, "playbook.driver.recover", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["scope"]["project_id"], json!(home), "{body}");
+    assert_eq!(body["engine"], "not_run", "{body}");
+    assert_eq!(body["unresolved"], json!([]), "{body}");
+    let (status, body) = supervised(&app, &global, "playbook.driver.recover", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.get("scope").is_none(), "{body}");
+    assert!(body["delivery"]["checked"].is_u64(), "{body}");
+
+    let runs = "playbook.inspection.runs";
+    for params in [json!({}), json!({"project_id":home})] {
+        let (status, body) = supervised(&app, &scoped, runs, params).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["namespace"]["project_id"], json!(home), "{body}");
+    }
+    let (status, body) = supervised(&app, &scoped, runs, json!({"project_id":other})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    // Other engine controls stay with the owner and the global supervisor.
+    let (status, body) = supervised(&app, &scoped, "playbook.driver.stop", json!({})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     driver.stop().await.unwrap();
 }
 async fn setup_with(graph_events: bool) -> Env {
@@ -681,6 +741,26 @@ async fn actual_engine_commit_lost_aq_ack_recovers_same_run_after_owner_restart_
     driver.stop().await.unwrap();
 }
 
+/// Register the same scoped event contracts the live activation catalog supplies.
+#[cfg(feature = "scoped_playbooks")]
+async fn install_event_contracts(
+    driver: &aq_server::playbooks::driver::Driver,
+    e: &Env,
+    artifact: &aq_playbook_host::model::Artifact,
+) {
+    let mut catalog = aq_playbook_authoring::scoped_activations::Catalog::default();
+    catalog
+        .artifacts
+        .insert(artifact.digest.clone(), artifact.clone());
+    let derived = catalog
+        .specialize(e.service.namespace.project_id, &artifact.digest)
+        .unwrap();
+    driver
+        .install(derived[&artifact.digest].clone())
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn actual_protected_engine_host_queues_one_message_and_replays_fixed_event_outbox() {
     use aq_playbook_host::model::*;
@@ -721,6 +801,8 @@ async fn actual_protected_engine_host_queues_one_message_and_replays_fixed_event
     );
     let a = Artifact::seal(a.content).unwrap();
     let hash = a.digest.clone();
+    #[cfg(feature = "scoped_playbooks")]
+    install_event_contracts(&driver, &e, &a).await;
     driver.install(a).await.unwrap();
     let binding = driver
         .activate("mail-policy".into(), hash, e.grant, 1)
@@ -1316,10 +1398,10 @@ async fn outbox_replay_delivers_each_event_once() {
     let mut a = pure_artifact();
     a.content.registry =
         aq_server::playbooks::review_domain::CatalogProfile::GraphEvents3.registry();
-    driver
-        .install(aq_playbook_host::model::Artifact::seal(a.content).unwrap())
-        .await
-        .unwrap();
+    let installed = aq_playbook_host::model::Artifact::seal(a.content).unwrap();
+    #[cfg(feature = "scoped_playbooks")]
+    install_event_contracts(&driver, &e, &installed).await;
+    driver.install(installed).await.unwrap();
     assert_eq!(driver.test_collect_graph_events().await.unwrap(), 1);
     assert_eq!(driver.test_collect_graph_events().await.unwrap(), 0);
     let first = driver.test_commit_event_without_aq_ack().await.unwrap();
@@ -1825,6 +1907,18 @@ async fn engine_controls_answer_through_commands_as_their_routes_do() {
     let via = command(&app, "playbook.status", json!({})).await;
     assert_eq!(via.0, 200, "{}", via.1);
     assert_eq!(via, direct);
+    // Task 7817fa9e: the start-up reinstall is degraded until it has run;
+    // with no active authored playbook it is ready and delivery not authored.
+    let reinstall = &via.1["playbook_reinstall"];
+    assert_eq!(reinstall["status"], "degraded", "{reinstall}");
+    assert_eq!(reinstall["delivery"], "pending", "{reinstall}");
+    let reinstalls = aq_playbook_authoring::Server::reinstalls(&e.f.state);
+    aq_playbook_authoring::complete::reinstall::pass(&e.f.state, &reinstalls).await;
+    let after = command(&app, "playbook.status", json!({})).await;
+    let reinstall = &after.1["playbook_reinstall"];
+    assert_eq!(reinstall["status"], "ready", "{reinstall}");
+    assert_eq!(reinstall["delivery"], "not_authored", "{reinstall}");
+    assert_eq!(reinstall["sources"], json!([]), "{reinstall}");
     assert_eq!(
         via.1["held_events"][0]["event_id"],
         event.to_string(),
@@ -2790,6 +2884,189 @@ async fn rows_in_progress_or_held_survive_deletion() {
     assert_eq!(effects, ["d", "j", "p"]);
 }
 
+/// Rows each relation's scans produced or filtered out in an `EXPLAIN
+/// (ANALYZE, FORMAT JSON)` plan, summed over loops.
+fn rows_read(plan: &serde_json::Value, read: &mut std::collections::BTreeMap<String, f64>) {
+    if let Some(relation) = plan["Relation Name"].as_str() {
+        let n = |key: &str| plan[key].as_f64().unwrap_or(0.0);
+        *read.entry(relation.into()).or_default() +=
+            (n("Actual Rows") + n("Rows Removed by Filter")) * n("Actual Loops");
+    }
+    for child in plan["Plans"].as_array().into_iter().flatten() {
+        rows_read(child, read);
+    }
+}
+
+/// Task 90800000: the host operation pass of the drive quantum checked every
+/// finished operation, and asked `playbook_run_finished` about every effect of
+/// the generation, before it skipped the newest keep_finished. At 60,000
+/// operations that took 3.7 s, past the bridge's 2 s statement timeout. The
+/// timeout reads as overloaded, so the driver stayed `active` with no reason
+/// while the pass held the namespace row lock, deleted nothing and got slower
+/// as the backlog grew. A pass now reads about keep_finished index entries and
+/// checks at most delete_batch operations, keeps what it kept before, and
+/// leaves no transaction or lock behind, also when it fails.
+#[tokio::test]
+async fn a_host_operation_backlog_is_deleted_in_bounded_passes() {
+    const N: i64 = 60_000;
+    let e = setup().await;
+    let pool = e.f.db.pool().await;
+    let (ns, g) = (
+        e.service.namespace.namespace_id,
+        e.service.namespace.generation,
+    );
+    let retention = aq_playbook_host::retention::Retention::default();
+    let (keep, batch) = retention.bounds().unwrap();
+    let table = TABLES
+        .iter()
+        .position(|t| *t == "playbook_host_operations")
+        .unwrap();
+    // The engine's history, with its run index (engine migration 0006).
+    finish_run(&e, "run-0").await;
+    sqlx::raw_sql("CREATE INDEX IF NOT EXISTS run_history_by_run ON aq_playbooks.run_history(namespace,kind,run_id,item_key)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO aq_playbooks.run_history SELECT $1,'runs','run-'||i,'run-'||i,'run-'||i,i,i,'{}' FROM generate_series(1,$2) i")
+        .bind(e.service.namespace.engine_namespace())
+        .bind(N)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // One finished operation per finished run, completed at i. The three
+    // newest past keep_finished belong to a run that has not finished, so
+    // they stay; one operation still runs.
+    let live = N - keep - 3;
+    sqlx::query("INSERT INTO playbook_effects(namespace_id,generation,intent_id,run_id,command_name,request_digest,command_fingerprint,input_digest,grant_id,grant_revision,operation_id,status,receipt,created_at_ms) SELECT $1,$2,'op-'||i,CASE WHEN i>$5 AND i<=$5+3 THEN 'live' ELSE 'run-'||i END,'main.sync',$4,$4,$4,$3,1,gen_random_uuid(),'accepted','{\"handle\":\"h\"}',i FROM generate_series(1,$6) i")
+        .bind(ns).bind(g).bind(e.grant).bind("a".repeat(64)).bind(live).bind(N)
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO playbook_host_operations(operation_id,namespace_id,generation,intent_id,command_name,subject_id,subject_revision,request,status,output,created_at_ms,completed_at_ms) SELECT gen_random_uuid(),$1,$2,'op-'||i,'main.sync','work-'||i,1,'{}','synced','{}',i,i FROM generate_series(1,$3) i")
+        .bind(ns).bind(g).bind(N)
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO playbook_host_operations(operation_id,namespace_id,generation,intent_id,command_name,subject_id,subject_revision,request,status,created_at_ms) VALUES(gen_random_uuid(),$1,$2,'running','main.sync','work-running',1,'{}','running',0)")
+        .bind(ns).bind(g)
+        .execute(&pool).await.unwrap();
+    sqlx::raw_sql("ANALYZE playbook_host_operations; ANALYZE playbook_effects; ANALYZE aq_playbooks.run_history")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // What one pass reads, whatever the backlog: the newest keep_finished
+    // through the index, then one batch. The old statement read all 60,000
+    // operations and every effect.
+    let (_, sql) = aq_playbook_host::retention::TABLES[table];
+    let mut tx = pool.begin().await.unwrap();
+    let plan: serde_json::Value =
+        sqlx::query_scalar(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {sql}"))
+            .bind(ns)
+            .bind(g)
+            .bind(keep)
+            .bind(batch)
+            .bind(NOW as i64)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    tx.rollback().await.unwrap();
+    let mut read = Default::default();
+    rows_read(&plan[0]["Plan"], &mut read);
+    let operations = read["playbook_host_operations"];
+    let effects = read.get("playbook_effects").copied().unwrap_or_default();
+    assert!(
+        operations <= (keep + 3 * batch) as f64,
+        "{operations} operations read: {read:?}"
+    );
+    assert!(
+        effects <= (2 * batch) as f64,
+        "{effects} effects read: {read:?}"
+    );
+
+    let finished = |since: i64| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM playbook_host_operations WHERE namespace_id=$1 AND status<>'running' AND completed_at_ms>$2")
+                .bind(ns).bind(since).fetch_one(&pool).await.unwrap()
+        }
+    };
+    let unlocked = || {
+        let pool = pool.clone();
+        async move {
+            // The bridge's rollback of a failed pass may still be on its way.
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("SET LOCAL lock_timeout='2s'")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("SELECT 1 FROM playbook_namespaces WHERE namespace_id=$1 FOR UPDATE")
+                .bind(ns)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.rollback().await.unwrap();
+            let idle: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND application_name='aq-playbook-bridge' AND state LIKE 'idle in transaction%'")
+                .fetch_one(&pool).await.unwrap();
+            assert_eq!(idle, 0, "a bridge session was left in its transaction");
+        }
+    };
+
+    // A pass that cannot finish (a row of its batch is locked past the
+    // bridge's lock timeout) fails, rolls back and leaves the namespace free.
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT 1 FROM playbook_host_operations WHERE namespace_id=$1 AND intent_id=$2 FOR UPDATE",
+    )
+    .bind(ns)
+    .bind(format!("op-{}", N - keep - 10))
+    .execute(&mut *holder)
+    .await
+    .unwrap();
+    let failure = e
+        .service
+        .prune(&e.runtime, &retention, table)
+        .await
+        .unwrap_err();
+    assert_eq!(failure.error, Error::Overloaded, "{failure}");
+    holder.rollback().await.unwrap();
+    unlocked().await;
+    assert_eq!(finished(0).await, N);
+
+    // At the defaults, inside the bridge's own timeouts: the batch below the
+    // newest keep_finished, except the live run's three operations.
+    let deleted = e
+        .service
+        .prune(&e.runtime, &retention, table)
+        .await
+        .unwrap();
+    assert_eq!(deleted, (batch - 3) as u64);
+    unlocked().await;
+    assert_eq!(finished(N - keep).await, keep);
+    assert_eq!(finished(0).await, N - batch + 3);
+    let kept: Vec<String> = sqlx::query_scalar("SELECT intent_id FROM playbook_host_operations WHERE namespace_id=$1 AND completed_at_ms<=$2 AND completed_at_ms>$2-$3 ORDER BY completed_at_ms")
+        .bind(ns).bind(N - keep).bind(batch)
+        .fetch_all(&pool).await.unwrap();
+    assert_eq!(
+        kept,
+        (live + 1..=live + 3)
+            .map(|i| format!("op-{i}"))
+            .collect::<Vec<_>>()
+    );
+    // The next pass takes the next batch; the running operation stays.
+    let deleted = e
+        .service
+        .prune(&e.runtime, &retention, table)
+        .await
+        .unwrap();
+    assert_eq!(deleted, (batch - 3) as u64);
+    assert_eq!(finished(0).await, N - 2 * batch + 6);
+    let running: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM playbook_host_operations WHERE namespace_id=$1 AND status='running'",
+    )
+    .bind(ns)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(running, 1);
+}
+
 #[tokio::test]
 async fn a_repeat_of_a_deleted_operation_is_not_executed_twice() {
     let e = setup().await;
@@ -2846,6 +3123,7 @@ async fn a_repeat_of_a_deleted_operation_is_not_executed_twice() {
 mod plugins;
 
 mod artifact_routes;
+pub(crate) mod effect_retention;
 
 #[cfg(feature = "scoped_playbooks")]
 #[path = "playbook_bridge/scoped_projects.rs"]

@@ -5,7 +5,6 @@
 //! peer here, serving real `git diff` output), records delivery once and lets
 //! the policy decide.
 use super::*;
-#[cfg(feature = "supervisor_full_access")]
 #[path = "delivered_ancestry/followthrough.rs"]
 mod followthrough;
 use aq_delivery::main_sync::{self, MainSync};
@@ -24,7 +23,6 @@ mod reviewed_correction;
 
 #[path = "delivered_ancestry/alternate_integration.rs"]
 mod alternate_integration;
-#[cfg(feature = "supervisor_full_access")]
 #[path = "delivered_ancestry/independent_delivery.rs"]
 mod independent_delivery;
 
@@ -216,6 +214,7 @@ struct Git {
     contains: Arc<AtomicBool>,
     ancestry: Arc<Mutex<HashMap<(String, String), bool>>>,
     patches: Arc<Mutex<Patches>>,
+    patch_refusals: Arc<Mutex<HashMap<(String, String), &'static str>>>,
     path_reads: Arc<Mutex<HashMap<(String, String), Value>>>,
     retained_heads: Arc<Mutex<HashMap<Uuid, String>>>,
     requests: Arc<Mutex<Vec<Value>>>,
@@ -243,6 +242,7 @@ impl Git {
             contains: Arc::new(AtomicBool::new(true)),
             ancestry: Arc::default(),
             patches: Arc::default(),
+            patch_refusals: Arc::default(),
             path_reads: Arc::default(),
             retained_heads: Arc::default(),
             requests: Arc::default(),
@@ -254,6 +254,7 @@ impl Git {
             git.requests.clone(),
         );
         let path_reads = git.path_reads.clone();
+        let patch_refusals = git.patch_refusals.clone();
         let retained_heads = git.retained_heads.clone();
         let repo = git.repo.clone();
         let followed = git.followed.clone();
@@ -273,6 +274,8 @@ impl Git {
                     "ok":false,"error":{"code":code,"details":{}}})
                 };
                 let result = match op {
+                    // A no-change verifier can leave the task branch absent.
+                    "ref.show" => json!({"ref":p["ref"],"oid":null}),
                     "repo.retain_ref" => {
                         let (scope, remote, time, available, pause) = {
                             let mut followed = followed.lock().unwrap();
@@ -323,7 +326,7 @@ impl Git {
                             "retention_handle":handle,"synced_at_ms":time.load(Ordering::SeqCst)})
                     }
                     "capabilities" => {
-                        json!({"operations":["contains","diff.patch"],"limits":{"diff_patch_bytes":4194304}})
+                        json!({"operations":["contains","diff.patch","diff","tree"],"limits":{"diff_patch_bytes":4194304}})
                     }
                     "contains" => {
                         let pause = pause_contains.lock().unwrap().take();
@@ -378,14 +381,27 @@ impl Git {
                         json!({"oid":p["oid"],"tree":typed(repo.oid(&format!("{head}^{{tree}}"))),
                             "parents":[typed(repo.oid(&format!("{head}^")))]})
                     }
-                    op @ ("diff" | "tree") => {
-                        path_reads.lock().unwrap()[&(op.to_string(), p.to_string())].clone()
-                    }
+                    op @ ("diff" | "tree") => path_reads
+                        .lock()
+                        .unwrap()
+                        .get(&(op.to_string(), p.to_string()))
+                        .cloned()
+                        .unwrap_or_else(|| json!({"truncated":true})),
                     "diff.patch" => {
                         let key = (
                             p["base"]["hex"].as_str().unwrap().to_owned(),
                             p["target"]["hex"].as_str().unwrap().to_owned(),
                         );
+                        let refusal = patch_refusals.lock().unwrap().get(&key).copied();
+                        if let Some(code) = refusal {
+                            let reply = missing(code);
+                            reader
+                                .get_mut()
+                                .write_all(format!("{reply}\n").as_bytes())
+                                .await
+                                .unwrap();
+                            continue;
+                        }
                         let bytes = patches.lock().unwrap().get(&key).cloned().or_else(|| {
                             repo.lock().unwrap().as_ref().map(|repo| {
                                 repo.git(&["diff", "--binary", "--full-index", &key.0, &key.1])
@@ -855,6 +871,35 @@ async fn granted_profiled(
     outcome: transport::ProcessOutcome,
     graph_profile: Option<Value>,
 ) -> Held {
+    Box::pin(granted_report(f, outcome, graph_profile, false)).await
+}
+
+async fn granted_report(
+    f: Fixture,
+    outcome: transport::ProcessOutcome,
+    graph_profile: Option<Value>,
+    no_change: bool,
+) -> Held {
+    let conclusion =
+        no_change.then_some("Changes: none; Checks: verification passed; Limits: none");
+    Box::pin(granted_report_concluding(
+        f,
+        outcome,
+        graph_profile,
+        conclusion,
+    ))
+    .await
+}
+
+/// A Git-granted report. `unchanged` is the conclusion of a result that
+/// pushed no source change; `None` keeps a changed result.
+async fn granted_report_concluding(
+    f: Fixture,
+    outcome: transport::ProcessOutcome,
+    graph_profile: Option<Value>,
+    unchanged: Option<&str>,
+) -> Held {
+    let no_change = unchanged.is_some();
     let (f, _, mut report) = Box::pin(prepare_on(
         f,
         true,
@@ -866,19 +911,25 @@ async fn granted_profiled(
     ))
     .await;
     report.outcome = outcome;
+    if let Some(conclusion) = unchanged {
+        report.conclusion = Label::new(conclusion).unwrap();
+    }
     let env = Box::pin(finish_auto_env(
         f,
         report,
         axum::http::StatusCode::OK,
-        ReportSource::Pushed { changed: true },
+        ReportSource::Pushed {
+            changed: !no_change,
+        },
     ))
     .await;
     let head: String =
         sqlx::query_scalar("SELECT head FROM delivery_pushed_results WHERE report_id=$1")
             .bind(env.report.report_id)
-            .fetch_one(&env.f.db.pool().await)
+            .fetch_optional(&env.f.db.pool().await)
             .await
-            .unwrap();
+            .unwrap()
+            .unwrap_or_else(|| env.checkpoint.clone());
     let held = Box::pin(synced(env, head)).await;
     let operations: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM playbook_host_operations WHERE request#>>'{result_ready,result_id}'=$1::text",
@@ -1138,7 +1189,7 @@ async fn queue_first(
             .await
             .unwrap();
     let id = publication::identity(
-        &pool,
+        &mut pool.acquire().await.unwrap(),
         source.project_id,
         report,
         &revision,
@@ -1374,3 +1425,5 @@ mod external_settlement;
 mod path_proof;
 #[path = "delivered_ancestry/squash.rs"]
 mod squash;
+#[path = "delivered_ancestry/stale_publication.rs"]
+mod stale_publication;

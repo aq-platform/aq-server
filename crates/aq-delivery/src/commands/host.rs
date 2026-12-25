@@ -143,11 +143,9 @@ pub struct Accepting<'a> {
     /// `branch.publish`: the task's recorded pull request, when an earlier
     /// result finished it ([`super::retirement`]).
     pub retired: Option<super::RetiredPullRequest>,
-    /// `branch.publish` after an expired hold returned the task: the head the
-    /// forge branch is at now (`Some(None)`: the branch is gone). The
-    /// publication leases on it, so commits pushed to the pull request since
-    /// the last publication are replaced and cannot hold the task again.
-    pub overwrite: Option<Option<String>>,
+    /// The command comes from a playbook run the task's own agent started
+    /// (P34): it acts on the task branch's current head, not on a result.
+    pub checks_run: bool,
 }
 
 /// The request the host freezes when it accepts a command from the playbook's
@@ -176,6 +174,9 @@ pub async fn frozen_request(
         None => None,
     };
     let number = |(n, _): &(i64, String)| u64::try_from(*n).unwrap_or(0);
+    if accepting.checks_run {
+        return checks_run_request(pool, accepting, request, known, input, now_ms).await;
+    }
     match command {
         "branch.publish" => {
             let Some(task) = task.filter(|_| !accepting.head.is_empty()) else {
@@ -200,8 +201,6 @@ pub async fn frozen_request(
                 request["expected_old"] = json!(retired.lease);
                 request["pull_request"] = Value::Null;
                 request["retired_pull_request"] = json!(retired.number);
-            } else if let Some(lease) = &accepting.overwrite {
-                request["expected_old"] = json!(lease);
             }
         }
         "pull_request.open" => {
@@ -268,6 +267,94 @@ pub async fn frozen_request(
     Ok(Ok(request))
 }
 
+/// The request of a command from a task agent's check run (P34): publish
+/// the task branch, open a draft pull request, or wait for its checks. The
+/// pull request a finished result left is never reused.
+async fn checks_run_request(
+    pool: &PgPool,
+    accepting: Accepting<'_>,
+    mut request: Value,
+    known: Option<(i64, String)>,
+    input: &Value,
+    now_ms: i64,
+) -> Result<Result<Value, &'static str>, DeliveryError> {
+    let Some(task) = accepting.task else {
+        return Ok(Err("unknown_task"));
+    };
+    request["started_by_task"] = json!(task.to_string());
+    let open = known
+        .as_ref()
+        .filter(|(_, state)| state == "open")
+        .and_then(|(n, _)| u64::try_from(*n).ok());
+    request["pull_request"] = json!(open);
+    match accepting.command {
+        "branch.publish" => {
+            if let Some(target) = &accepting.target {
+                request["publication_target"] = serde_json::to_value(target)?;
+            }
+        }
+        "pull_request.open" => {
+            let (title, body) = accepting
+                .text
+                .clone()
+                .ok_or(DeliveryError::InvalidInput("pull request text"))?;
+            request["title"] = json!(title);
+            request["body"] = json!(body);
+            request["draft"] = json!(true);
+            let mut retired = super::retired::retired_numbers(pool, task).await?;
+            if let Some((n, _)) = known.filter(|_| open.is_none()) {
+                retired.extend(u64::try_from(n));
+            }
+            if !retired.is_empty() {
+                request["retired_pull_requests"] = json!(retired);
+            }
+        }
+        "pull_request.await_checks" => {
+            accepting.freeze_wait(&mut request, input, now_ms)?;
+            // Not pinned to a result head or a frozen target: the checks of
+            // the pull request head as it is decide.
+            request["result_head"] = Value::Null;
+            request.as_object_mut().map(|r| r.remove("check_target"));
+        }
+        _ => return Ok(Err("unknown_task")),
+    }
+    Ok(Ok(request))
+}
+
+/// Mark the draft pull request a task agent's check run opened ready for
+/// review before delivery publishes a result over it; `false` while GitHub
+/// has not done so (the step waits).
+async fn ready_checks_draft(
+    db: &mut PgConnection,
+    delivery: &Delivery,
+    target: &DeliveryTarget,
+    task: Uuid,
+) -> Result<bool, DeliveryError> {
+    let draft: Option<i64> = sqlx::query_scalar(
+        "SELECT number FROM delivery_pull_requests WHERE task_id=$1 AND checks_draft",
+    )
+    .bind(task)
+    .fetch_optional(&mut *db)
+    .await?;
+    let Some(number) = draft.and_then(|n| u64::try_from(n).ok()) else {
+        return Ok(true);
+    };
+    if let Err(error) = delivery
+        .forge()
+        .ready_for_review(&target.github, number)
+        .await
+    {
+        tracing::warn!(%task, pull_request = number, %error,
+            "could not mark the check run's draft pull request ready");
+        return Ok(false);
+    }
+    sqlx::query("UPDATE delivery_pull_requests SET checks_draft=FALSE WHERE task_id=$1")
+        .bind(task)
+        .execute(&mut *db)
+        .await?;
+    Ok(true)
+}
+
 impl Accepting<'_> {
     async fn checked_head(
         &self,
@@ -275,13 +362,14 @@ impl Accepting<'_> {
         request: &Value,
     ) -> Result<Option<String>, DeliveryError> {
         if let (Some((attempt, result)), Some(target)) = (self.result_ids, &self.target) {
+            let checked = crate::binding_refs::same_target_sql("request->'check_target'", "$3");
             let head: Option<Option<String>> = sqlx::query_scalar(
-                "SELECT request#>>'{head_evidence,head}' FROM playbook_host_operations
+                &format!("SELECT request#>>'{{head_evidence,head}}' FROM playbook_host_operations
                  WHERE subject_id=$1 AND command_name='pull_request.await_checks' AND status='passed'
-                 AND request->>'result_head'=$2 AND request->'check_target'=$3
-                 AND request->>'pull_request'=$4 AND request#>>'{result_ready,attempt_id}'=$5
-                 AND request#>>'{result_ready,result_id}'=$6
-                 ORDER BY completed_at_ms DESC,operation_id DESC LIMIT 1",
+                 AND request->>'result_head'=$2 AND {checked}
+                 AND request->>'pull_request'=$4 AND request#>>'{{result_ready,attempt_id}}'=$5
+                 AND request#>>'{{result_ready,result_id}}'=$6
+                 ORDER BY completed_at_ms DESC,operation_id DESC LIMIT 1")
             )
             .bind(self.task.map(|task| task.to_string()))
             .bind(self.head)
@@ -373,12 +461,13 @@ pub struct DeliveryRuntime<'a> {
     pub target: Option<&'a DeliveryTarget>,
 }
 /// The forge lease recorded by a previous successful publication of this
-/// task: the head it published, or the head a recorded refresh moved it to.
+/// task (including a fast-forward re-lease, `result.publication.re_lease`):
+/// the head it published, or the head a recorded refresh moved it to.
 pub async fn published_head<'c>(
     db: impl sqlx::PgExecutor<'c>,
     task: Uuid,
 ) -> Result<Option<String>, sqlx::Error> {
-    Ok(sqlx::query_scalar("SELECT COALESCE(r.merged_head,r.from_head,o.head) FROM (SELECT head FROM (SELECT output->>'head' AS head,to_timestamp(completed_at_ms::double precision/1000) AS recorded_at FROM playbook_host_operations WHERE command_name='branch.publish' AND status='published' AND subject_id=$1::text UNION ALL SELECT evidence#>>'{observation,head}',recorded_at FROM retained_publication_recoveries WHERE evidence#>>'{identity,task_id}'=$1::text AND evidence#>>'{observation,state}'='published') publications ORDER BY recorded_at DESC LIMIT 1) o LEFT JOIN delivery_branch_refreshes r ON r.task_id=$1 AND r.result_head=o.head")
+    Ok(sqlx::query_scalar("SELECT COALESCE(r.merged_head,r.from_head,o.head) FROM (SELECT head FROM (SELECT output->>'head' AS head,to_timestamp(completed_at_ms::double precision/1000) AS recorded_at FROM playbook_host_operations WHERE command_name='branch.publish' AND status='published' AND subject_id=$1::text UNION ALL SELECT evidence#>>'{observation,head}',recorded_at FROM retained_publication_recoveries WHERE evidence#>>'{identity,task_id}'=$1::text AND evidence#>>'{observation,state}'='published' UNION ALL SELECT head,recorded_at FROM retained_publication_lease_receipts WHERE task_id=$1) publications ORDER BY recorded_at DESC LIMIT 1) o LEFT JOIN delivery_branch_refreshes r ON r.task_id=$1 AND r.result_head=o.head")
         .bind(task)
         .fetch_optional(db)
         .await?
@@ -409,7 +498,8 @@ async fn eligible_merge_head<'c>(
     result: &str,
     request: &Value,
 ) -> Result<Option<String>, DeliveryError> {
-    sqlx::query_scalar(
+    let checked = crate::binding_refs::same_target_sql("request->'check_target'", "$5");
+    sqlx::query_scalar(&format!(
         "WITH publication AS (
             SELECT (SELECT merged_head FROM delivery_branch_refreshes
                     WHERE project_id=$1 AND task_id=$2 AND repository_id=$3 AND result_head=$4)
@@ -417,10 +507,10 @@ async fn eligible_merge_head<'c>(
          ), checked AS (
             SELECT request->'head_evidence' AS evidence FROM playbook_host_operations
             WHERE subject_id=$2::uuid::text AND command_name='pull_request.await_checks'
-              AND status='passed' AND request->>'result_head'=$4 AND request->'check_target'=$5
-              AND request->>'pull_request'=$6 AND request#>>'{result_ready,attempt_id}'=$7
-              AND request#>>'{result_ready,result_id}'=$8
-              AND request#>>'{result_ready,project_id}'=$1::uuid::text
+              AND status='passed' AND request->>'result_head'=$4 AND {checked}
+              AND request->>'pull_request'=$6 AND request#>>'{{result_ready,attempt_id}}'=$7
+              AND request#>>'{{result_ready,result_id}}'=$8
+              AND request#>>'{{result_ready,project_id}}'=$1::uuid::text
             ORDER BY completed_at_ms DESC,operation_id DESC LIMIT 1
          )
          SELECT COALESCE(
@@ -428,8 +518,8 @@ async fn eligible_merge_head<'c>(
               AND evidence->>'verified_from'=COALESCE(publication.refreshed,$4)
               AND evidence->'base_merges'>'0'::jsonb AND evidence->'owner_commits'='0'::jsonb),
              publication.refreshed)
-         FROM publication",
-    )
+         FROM publication"
+    ))
     .bind(project)
     .bind(task)
     .bind(target.git.repository_id)
@@ -582,6 +672,8 @@ pub async fn run_step(
         service: delivery,
         target,
     } = runtime;
+    let request = &crate::binding_refs::rebased(&mut *db, request, target).await?;
+    let frozen = FrozenCommand { request, ..frozen };
     let project = request_uuid(request, "project").ok_or(DeliveryError::InvalidInput("project"))?;
     let task = request_uuid(request, "task");
     let step = match (command, target, delivery) {
@@ -607,6 +699,14 @@ pub async fn run_step(
         (_, None, _) => Some(without_target(command)),
         (_, Some(_), None) => without_delivery(command),
         (_, Some(target), Some(delivery)) => {
+            let checks_run = request["started_by_task"].is_string();
+            if command == "branch.publish"
+                && !checks_run
+                && let Some(task) = task
+                && !ready_checks_draft(db, delivery, target, task).await?
+            {
+                return Ok(None);
+            }
             let report = request_uuid(&request["result_ready"], "result_id");
             let explicit = match (command, report) {
                 ("branch.publish", Some(report)) => {
@@ -647,10 +747,11 @@ pub async fn run_step(
                     return Ok(blocked);
                 }
             }
-            let admitted = if command == "branch.publish" {
-                if request
-                    .get("publication_target")
-                    .is_some_and(|p| serde_json::to_value(target).ok().as_ref() != Some(p))
+            let admitted = if command == "branch.publish" && !checks_run {
+                // A target frozen before a change of Home source approvals only
+                // is still this target (task d4894acd).
+                if let Some(frozen) = request.get("publication_target")
+                    && !crate::binding_refs::same_target(&mut *db, frozen, target).await?
                 {
                     return Ok(Some(Completion::refused("no_branch")));
                 }
@@ -659,6 +760,14 @@ pub async fn run_step(
                 if crate::retained_publication::dispatched(pool, operation, identity.report_id)
                     .await?
                 {
+                    if let Some(Step::Done(completion)) =
+                        retained_publication::resume::waiting_upload(
+                            db, delivery, target, &identity, frozen,
+                        )
+                        .await?
+                    {
+                        return Ok(Some(completion));
+                    }
                     return Ok(Some(
                         crate::retained_publication::recover_step(
                             pool, db, delivery, target, frozen, now_ms,
@@ -671,13 +780,37 @@ pub async fn run_step(
                 None
             };
             let refreshing = matches!(command, "pull_request.await_checks" | "branch.publish");
-            let with = match task.filter(|_| refreshing) {
+            // Whether this step may decide and record a branch refresh.
+            let mut refresh_slot = true;
+            let with = match task.filter(|_| refreshing && !checks_run) {
                 Some(task) => {
                     // Waits of one repository decide and record their refreshes one at a time.
-                    if !lock_refresh(db, target).await? {
+                    refresh_slot = lock_refresh(db, target).await?;
+                    if !refresh_slot && command == "branch.publish" {
                         return Ok(None);
                     }
-                    Some(with_refresh(db, request, target, task, now_ms).await?)
+                    let mut prepared = with_refresh(db, request, target, task, now_ms).await?;
+                    if !refresh_slot && prepared["refresh"]["allow"].is_boolean() {
+                        // Task 22a14ccd: a wait that yields the refresh slot
+                        // still looks at its pull request and its deadline.
+                        // Returning before the look kept a green wait running
+                        // for as long as the slot stayed contended, and its
+                        // result was never merged. It asks for no refresh.
+                        prepared["refresh"]["allow"] = json!(false);
+                    }
+                    Some(prepared)
+                }
+                // A custom playbook can call the legacy command directly.
+                // Only enable the additional repository hook for a project
+                // that explicitly selected it in Settings.
+                None if command == "branch.renumber_migrations" => {
+                    let mut prepared = request.clone();
+                    let enabled: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT FROM scoped_playbook_settings WHERE key=$1 AND value='true'::jsonb)"
+                    ).bind(format!("project.{project}.delivery.renumber_migrations"))
+                        .fetch_one(&mut *db).await?;
+                    prepared["version_tool_enabled"] = json!(enabled);
+                    Some(prepared)
                 }
                 None => None,
             };
@@ -757,7 +890,12 @@ pub async fn run_step(
                 result_guard::record_hold(db, task, report, result_guard::OWNER_DRAFT, now_ms)
                     .await?;
             }
-            if let (Some(task), Some(refreshed)) = (task, &run.refreshed) {
+            if let (Some(task), Some(refreshed)) = (task, &run.refreshed)
+                // Without the slot only GitHub's verified merge of an earlier
+                // refresh is kept: the merge pins its head. A place in the
+                // queue is left to the wait that holds the slot.
+                && (refresh_slot || matches!(refreshed, Refreshed::Merged(_)))
+            {
                 let result = request["result_head"]
                     .as_str()
                     .ok_or(DeliveryError::InvalidInput("result_head"))?;
@@ -817,6 +955,13 @@ pub async fn run_step(
     }
     if let (Some(task), Some(seen)) = (task, &completion.pull_request) {
         record_pull_request(pool, task, seen, now_ms, false).await?;
+        if command == "pull_request.open" && request["draft"] == true {
+            sqlx::query("UPDATE delivery_pull_requests SET checks_draft=TRUE WHERE task_id=$1 AND number=$2")
+                .bind(task)
+                .bind(i64::try_from(seen.number).unwrap_or(0))
+                .execute(pool)
+                .await?;
+        }
     }
     // A close or the publication of another head ends the branch's refresh.
     // A merge keeps it, so that a replay still accepts the merged head;
@@ -924,12 +1069,17 @@ impl MergeStep<'_> {
         {
             return Ok(None);
         }
-        let retained: Option<(Value, String)> = sqlx::query_as(
+        let mut retained: Option<(Value, String)> = sqlx::query_as(
             "SELECT target,merge_sha FROM delivery_merge_evidence WHERE operation_id=$1",
         )
         .bind(operation)
         .fetch_optional(&mut *db)
         .await?;
+        if let (Some((merged, _)), Some(target)) = (&mut retained, runtime.target)
+            && crate::binding_refs::same_target(&mut *db, merged, target).await?
+        {
+            *merged = current.clone();
+        }
         let (delivery, target) = match self.runtime(runtime, retained.as_ref(), &current) {
             std::ops::ControlFlow::Continue(pair) => pair,
             std::ops::ControlFlow::Break(step) => return Ok(step),
@@ -1055,14 +1205,26 @@ impl MergeStep<'_> {
             .observe_default_branch(pool, self.project, target, self.now_ms)
             .await
         {
-            tracing::warn!(project = %self.project, %error, "post-merge default branch checks deferred");
+            tracing::warn!(project = %self.project, forge_error_class = error.forge_class(), %error,
+                "post-merge default branch checks deferred");
         }
+        let repair_head: Option<String> = sqlx::query_scalar(
+            "SELECT to_jsonb(r)->>'repair_head' FROM delivery_branch_refreshes r
+             WHERE task_id=$1 AND project_id=$2 AND repository_id=$3 AND result_head=$4",
+        )
+        .bind(self.task)
+        .bind(self.project)
+        .bind(target.git.repository_id)
+        .bind(result)
+        .fetch_optional(db)
+        .await?
+        .flatten();
         Ok(Some(
             delivery
                 .finish_merge(
                     TaskOperation::new(operation, target, self.task),
                     pr,
-                    (result, pin),
+                    (repair_head.as_deref().unwrap_or(result), pin),
                 )
                 .await,
         ))

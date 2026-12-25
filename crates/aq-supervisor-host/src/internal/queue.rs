@@ -261,7 +261,7 @@ async fn finish(job: Job, config: &InternalConfig, pool: &PgPool) -> Result<()> 
     let ran = tokio::select! {
         biased;
         result = &mut run => Some(result),
-        () = tokio::time::sleep_until(stop_at.into()) => None,
+        () = tokio::time::sleep_until(stop_at) => None,
     };
     let Some(result) = ran else {
         session.terminate();

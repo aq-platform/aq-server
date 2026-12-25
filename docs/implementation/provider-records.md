@@ -47,6 +47,30 @@ Generated bodies are kept in `provider_generated_definitions`.
 The composed revision is the configured one plus the number of records, so
 each added record installs a higher revision.
 
+## Antigravity observations
+
+For Google/Antigravity, the generated source keeps the catalog's original
+`aq-observation` parser and its source descriptor. The server also lists
+the two reviewed `aq-observation-engine` identities for the exact 1.5.25
+CLI binary and catalog entry. Worker releases 61d4371b and 16ac98e9 share
+one identity. Release 2c8b835b has another because its shared normalizer
+changed. Registration alone grants no parser authority.
+
+The worker's pinned CLI replay in
+`crates/aq-observation/tests/normalizers/antigravity.rs` checks 27 recorded
+streams against a loopback provider. Fixture F23 reports 276 input tokens
+and 1024 separate cache reads. Its 56 output tokens already include 50
+thinking tokens. The layout descriptor covers these overlap flags. Each
+parser has priority 1 and its own category claim. Usage stays partial.
+
+Before adding an engine identity, verify the exact release archive against
+its capability artifact, replay the selected CLI fixtures and check the
+proposed catalog with `scripts/check-observation-parsers.py`. After a
+server rollout, verify the effective observation catalog and accepted
+events from a new attempt. Existing generations retain their authority.
+On installations using the provider-records cutover, configured sources
+come from the imported base and take precedence over generated entries.
+
 ## Applying without a restart
 
 The server keeps a live view (`Config::provider_records`), rebuilt from the
@@ -100,6 +124,63 @@ Rate cards refresh locally after a Settings save and on other processes at their
 next registry fence. An `"all"` local endpoint only admits machines that have
 an address in `local_endpoints`.
 
+## Sign-in state
+
+Contract `provider-sign-in-1` (`aq_login_store::sign_in`). `provider.list`
+gives each record a `sign_in` object and `provider.show` gives one for the
+record. Both answers also carry `server_time_ms` (the server clock, Unix ms),
+`sign_in_fresh_for_ms` (1800000) and `sign_in_contract`.
+`provider.login.import` answers the record's `sign_in` after it probes the
+imported login. Its stored receipt still holds only record ID, provider and
+version. `provider.accounts` carries the same object on each profile and
+account (see [worker-login-delivery.md](../operations/worker-login-delivery.md)).
+
+```json
+{"state": "verified", "reason": null, "evidence_at_ms": 1766580000000,
+ "fresh_until_ms": 1766581800000}
+```
+
+| `state` | `reason` | Meaning |
+| --- | --- | --- |
+| `verified` | null | A read-only provider probe accepted the record's newest stored login at `evidence_at_ms`. Holds until `fresh_until_ms`. |
+| `needs_reload` | `refresh_token_reused`, `invalid_grant` | The provider refused the newest stored login at `evidence_at_ms` (a probe answer or `provider.credential.report_rejection`). Not selected. A newer login (import or reload) clears it. `fresh_until_ms` is null because a refusal does not expire. |
+| `unknown` | `evidence_stale` | Acceptance at `evidence_at_ms` is older than the bound (`fresh_until_ms` has passed). |
+| `unknown` | `not_validated` | The newest login has not been accepted yet: it was never probed, or the probe got no answer (transport failure, or a provider status that is not a refusal). |
+| `unknown` | `no_live_probe` | The provider has no qualified read-only probe (Google). Only the login's format is checked. |
+| `unknown` | `no_login` | No login is stored: an upload-only record before its first import, or a source file that was missing at startup. |
+| `unknown` | `not_a_login` | An API key or credential-free local endpoint. These have no sign-in. |
+
+The server applies the bound when it answers. A client that keeps an answer
+should treat `verified` as `unknown` once `fresh_until_ms` is not after its
+own estimate of the server time, which is the client's clock adjusted by the
+skew observed against `server_time_ms`.
+
+Evidence sources:
+
+- An import is probed right away when its record has no current evidence.
+  Every new version starts without evidence, so a replay with the same
+  `operation_id` does not probe again.
+- `provider.credential.reload`, and the 60-second source adoption for Codex
+  and Google, probe the source file before it is adopted.
+- The same 60-second timer re-probes every enabled subscription login that
+  has a live probe and a stored login (an import, a refreshed version or the
+  startup source file) once its evidence is 10 minutes old. A refused login
+  is not probed again.
+- A probe is a read-only authenticated GET of the provider's usage endpoint
+  (Codex `https://chatgpt.com/backend-api/wham/usage`, also with an OpenCode
+  ChatGPT login, and Claude `https://api.anthropic.com/api/oauth/usage`). It
+  never refreshes a token. The network call holds no lock, and its answer is
+  recorded only while the probed login is still the newest version.
+- An operator version (import or reload) deletes the older login's
+  acceptance. A node's refresh write-back keeps it, because it renews the
+  same login.
+- `provider.credential.report_rejection` marks a login imported without a
+  source file, as it marks one with a `source_file`.
+
+Nothing in these answers, the evidence tables (`credential_login_validations`,
+`credential_login_states`) or the logs holds login bytes, paths, fingerprints
+or provider response text.
+
 ## Not in this slice
 
 - The config cutover (import of
@@ -116,7 +197,10 @@ an address in `local_endpoints`.
 - `cargo test -p aq-provider-records`: catalog validation, generation for
   every harness, the identity rule, machine scope, local endpoints, limits.
 - `it_access`, module `intelligence::provider_records`, with
-  `--features provider_records`. Two tests need no database: upload-only lineage and default store checks, and every generated
+  `--features provider_records`. `intelligence::provider_records::sign_in`
+  covers sign-in state for imported and file logins (verified, refused,
+  unanswered and stale), and checks that no login material appears in
+  answers, logs or tables. Two tests need no database: upload-only lineage and default store checks, and every generated
   adapter passes the server's result-startup opt-in and its qualification
   passes the inventory match. The rest use the test database: add and replay,
   a second server view that applies the record at its fence, remove and

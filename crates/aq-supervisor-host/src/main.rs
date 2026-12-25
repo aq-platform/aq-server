@@ -20,6 +20,12 @@ async fn run() -> Result<()> {
     if args.get(1).is_some_and(|s| s == "github") {
         return aq_supervisor_host::github::client(&args[2..]).await;
     }
+    if args.len() == 4 && args[1] == "codex-idle" {
+        return aq_supervisor_host::session::launch::codex_idle(
+            std::path::Path::new(&args[2]),
+            args[3].as_bytes(),
+        );
+    }
     if args.len() == 3 && args[1] == "session-native" {
         return aq_supervisor_host::session::launch::native(std::path::Path::new(&args[2]));
     }
@@ -29,7 +35,6 @@ async fn run() -> Result<()> {
     if args.len() == 2 && args[1] == "mcp" {
         return aq_supervisor_host::mcp::run().await;
     }
-    #[cfg(feature = "supervisor_full_access")]
     if args.len() == 4 && args[1] == "repo" && args[2] == "sync" {
         let project = args[3]
             .parse()

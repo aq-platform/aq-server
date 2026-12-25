@@ -14,7 +14,10 @@ fn mapped(error: cross::Error) -> AppError {
     match error {
         cross::Error::Invalid => AppError::BadRequest(error.to_string()),
         cross::Error::Missing => AppError::NotFound(error.to_string()),
-        cross::Error::Conflict => AppError::Conflict(error.to_string()),
+        cross::Error::Conflict
+        | cross::Error::AttemptHoldsTask(_)
+        | cross::Error::Busy
+        | cross::Error::ProjectDisabled(_) => AppError::Conflict(error.to_string()),
         cross::Error::Unavailable => unavailable(),
     }
 }
@@ -95,6 +98,11 @@ async fn dispatch(
             .await
     }
     .map_err(mapped)?;
+    if let Some(why) = edit.as_ref().and_then(Edit::why) {
+        let edge =
+            serde_json::from_value(response["edge_id"].clone()).map_err(|_| unavailable())?;
+        Edit::retain_why(&mut tx, edge, why).await.map_err(mapped)?;
+    }
     tx.commit().await.map_err(|_| unavailable())?;
     Ok(Json(response))
 }

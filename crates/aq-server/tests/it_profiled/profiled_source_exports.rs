@@ -541,27 +541,15 @@ async fn save_staging_cap_and_reserve(supervisor: bool) {
     ));
     let (app, request) = if supervisor {
         let token = common::supervisor::supervisor_token(&f.state, &pool, None).await;
-        #[cfg(feature = "supervisor_full_access")]
-        let (app, path) = (
-            aq_server::build_worker_router_with_owner_app(
-                f.state.clone(),
-                aq_server::build_admin_router(f.state.clone()),
-            ),
-            "/api/v1/commands/settings.source_retention_limits.set".to_owned(),
+        let app = aq_server::build_worker_router_with_owner_app(
+            f.state.clone(),
+            aq_server::build_admin_router(f.state.clone()),
         );
-        #[cfg(not(feature = "supervisor_full_access"))]
-        let (app, path) = (
-            aq_server::build_worker_router(f.state.clone()),
-            format!("/v1/supervisor/admin{PATH}"),
-        );
-        (app, {
-            let request = if cfg!(feature = "supervisor_full_access") {
-                Request::post(path)
-            } else {
-                Request::put(path)
-            };
-            request.header("authorization", format!("Bearer {token}"))
-        })
+        (
+            app,
+            Request::post("/api/v1/commands/settings.set")
+                .header("authorization", format!("Bearer {token}")),
+        )
     } else {
         (
             aq_server::build_admin_router(f.state.clone()),
@@ -575,8 +563,15 @@ async fn save_staging_cap_and_reserve(supervisor: bool) {
         .body(())
         .unwrap();
     let write_body = |params: serde_json::Value| {
-        let value = if supervisor && cfg!(feature = "supervisor_full_access") {
-            serde_json::json!({"params": params})
+        let value = if supervisor {
+            serde_json::json!({
+                "operation_id": params["operation_id"],
+                "params": {
+                    "key": "global.source_retention_limits",
+                    "value": params["limits"],
+                    "expected_revision": params["expected_revision"],
+                }
+            })
         } else {
             params
         };
@@ -1069,3 +1064,6 @@ mod pressure;
 
 #[path = "profiled_source_exports/bundles.rs"]
 mod bundles;
+
+#[path = "profiled_source_exports/scan.rs"]
+mod scan;

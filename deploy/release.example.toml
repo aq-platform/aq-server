@@ -1,0 +1,32 @@
+# The host's paths and names for scripts/release.py and scripts/roll.py.
+# Every key is required and every path is absolute. See
+# docs/operations/host-control.md, "Release scripts".
+
+# operations/<operation id>/ holds each operation's plan and logs.
+state_dir = "/var/lib/aq/host-control"
+# One directory per release copy, plus the `current` and `fallback` links that
+# aq-host-control keeps. The same path as scripts_dir in the host file.
+scripts_dir = "/var/lib/aq/host-control/scripts"
+# Held while the server container changes; share it with other host tools that do that.
+server_lock = "/var/lib/aq/host-control/server.lock"
+# A database dump per deploy, agent_q-before-<unix time>.dump. Rotate them yourself.
+backups_dir = "/var/lib/aq/backups"
+# A git mirror with refs/remotes/origin/main.
+repository = "/srv/aq/aq-server.git"
+# The Compose file with the server service's `image:` line, and a JSON object
+# of the variables Compose renders the project with.
+compose_override = "/etc/aq/compose.release.yaml"
+compose_environment = "/etc/aq/compose-environment.json"
+# manager.py, manager.json and maintenance.lock of the supervisor fleet.
+fleet_dir = "/var/lib/aq/supervisors"
+aq = "/usr/local/bin/aq"
+
+server_container = "aq-server-1"
+postgres_container = "aq-postgres-1"
+# The server and the worker listener, as the host reaches them.
+origin = "http://127.0.0.1:8080"
+worker_origin = "http://127.0.0.1:8081"
+# The local repository of composed fleet images.
+supervisor_image = "aq-supervisor"
+# The fleet manager's systemd user unit.
+fleet_service = "aq-supervisors.service"

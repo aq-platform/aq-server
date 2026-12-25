@@ -1,0 +1,63 @@
+{
+  "commands": {
+    "ext.example.lookup": {
+      "name": "ext.example.lookup",
+      "version": "1.0.0",
+      "input": {
+        "type": "object",
+        "required": [
+          "reference"
+        ],
+        "properties": {
+          "reference": {
+            "type": "string",
+            "max_length": 64
+          }
+        }
+      },
+      "outcomes": {
+        "ok": {
+          "type": "object",
+          "required": [
+            "title"
+          ],
+          "properties": {
+            "title": {
+              "type": "string",
+              "max_length": 128
+            }
+          }
+        },
+        "refused": {
+          "type": "object",
+          "required": [
+            "reason"
+          ],
+          "properties": {
+            "reason": {
+              "type": "string",
+              "max_length": 64
+            }
+          }
+        }
+      },
+      "capabilities": [
+        "ext.example"
+      ],
+      "scopes": [
+        "project"
+      ],
+      "effect": "mutation",
+      "recovery": "keyed_idempotent",
+      "asynchronous": null,
+      "cancellation": false,
+      "public_result_fields": [
+        "title"
+      ],
+      "sensitive_input_fields": [],
+      "max_payload_bytes": 8192,
+      "deadline_ms": 2000
+    }
+  },
+  "events": {}
+}

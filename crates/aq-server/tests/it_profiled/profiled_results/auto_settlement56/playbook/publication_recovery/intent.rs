@@ -251,6 +251,34 @@ async fn concurrent_reconciliations_resume_the_intent_once() {
     c.resumed_once(dispatch);
 }
 
+/// The LFS publication scenario (L11): a refused upload was never sent again,
+/// because aq-git does not journal why it failed.
+#[tokio::test]
+async fn a_failed_lfs_upload_names_its_cause_and_the_same_operation_is_sent_until_it_lands() {
+    let c = Box::pin(Case::new()).await;
+    c.journal.absent_by_default.store(true, Ordering::SeqCst);
+    let operation = c.dispatch().await;
+    c.journal.set(operation, "intent");
+    *c.journal.upload_failures.lock().unwrap() =
+        vec!["lfs_object_unavailable", "lfs_remote_denied"];
+    let mut request = c.request();
+    request["lfs_publication_wait"] = json!({"cause":"lfs_remote_denied"});
+    for code in ["lfs_remote_denied", "lfs_object_unavailable"] {
+        let step = c.step(operation, &request).await;
+        assert_eq!(step.outcome, "refused");
+        assert_eq!(step.lfs_failure, Some(code));
+        assert!(c.pushes().is_empty());
+    }
+    // Another publication of the result that may still land forbids sending it.
+    let peer = c.original().await;
+    c.journal.set(peer, "dispatched");
+    c.step(operation, &request).await;
+    assert!(c.pushes().is_empty());
+    c.journal.set(peer, "absent");
+    assert_eq!(c.step(operation, &request).await.outcome, "published");
+    c.resumed_once(operation);
+}
+
 #[tokio::test]
 async fn a_dispatched_journal_is_never_sent_again() {
     let c = Box::pin(Case::new()).await;

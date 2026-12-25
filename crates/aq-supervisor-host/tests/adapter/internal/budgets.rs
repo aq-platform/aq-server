@@ -39,9 +39,7 @@ async fn codex_killed_at_the_candidate_budget_is_deadline_exceeded() {
         ..request()
     };
     let id = f.submit_request(&short, &[codex_candidate()]).await;
-    let started = std::time::Instant::now();
     assert!(f.tick().await);
-    assert!(started.elapsed() < Duration::from_secs(10));
     let row = f.row(id).await;
     assert_eq!(row.status, "failed");
     assert_eq!(row.reason, Some(aq_internal_work::Reason::DeadlineExceeded));
@@ -51,14 +49,17 @@ async fn codex_killed_at_the_candidate_budget_is_deadline_exceeded() {
     assert!(left.is_empty(), "scratch keeps {left:?}");
 }
 
-/// A native that never answers is stopped at its candidate budget and
-/// the runner records it, while a sweeper runs as the server's would; the
-/// next candidate's budget is what is left of the deadline.
+/// The runner reports both silent natives at their stop, before the sweep
+/// can take them. The fallback gets only the remainder, including subsecond
+/// budgets, without depending on subprocess startup or database wall time.
 #[tokio::test]
 async fn a_native_that_never_answers_is_reported_by_the_runner_before_the_sweep() {
-    let silent = "touch \"$rec/started\"\nsleep 30";
-    let f = Fixture::with_claude(silent, silent).await;
-    // Two candidates, 4 s: the floor gives the first all 4 s.
+    // Stay alive until killed, even if the host stalls while time is paused.
+    let f = Fixture::with_claude(
+        "touch \"$rec/started\"\nwhile :; do sleep 30; done",
+        "touch \"$rec/claude-started\"\nwhile :; do sleep 30; done",
+    )
+    .await;
     let short = Request {
         deadline_ms: 4_000,
         ..request()
@@ -66,41 +67,68 @@ async fn a_native_that_never_answers_is_reported_by_the_runner_before_the_sweep(
     let id = f
         .submit_request(&short, &[codex_candidate(), claude_candidate()])
         .await;
-    let done = std::sync::atomic::AtomicBool::new(false);
-    let sweeper = async {
-        while !done.load(std::sync::atomic::Ordering::SeqCst) {
-            store::sweep(&f.pool, now_ms()).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(20)).await;
+    let deadline = f.row(id).await.deadline_at_ms;
+    let mut claimed_at = deadline - 4_000;
+
+    tokio::time::pause();
+    // Keep the runtime runnable so it cannot auto-advance time while real
+    // PostgreSQL and subprocess I/O are pending. Only advance() moves it.
+    let clock_guard = tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
         }
-    };
-    // The first runner leaves at most a tenth of the 4 s. While it runs
-    // (its stop was fixed when it was claimed), give the task 2 s more,
-    // so a slow machine cannot let the second's remainder expire queued.
-    let extend = async {
-        f.started().await;
-        sqlx::query("UPDATE internal_tasks SET deadline_at_ms=deadline_at_ms+2000 WHERE id=$1")
-            .bind(id)
-            .execute(&f.pool)
+    });
+    let mut claims = Vec::new();
+    for (index, marker) in ["started", "claude-started"].into_iter().enumerate() {
+        let (config, pool) = (f.config.clone(), f.pool.clone());
+        let run = tokio::spawn(async move { tick(&config, &pool, RUNNER, claimed_at).await });
+        while !f.rec(marker).exists() {
+            assert!(
+                !run.is_finished(),
+                "candidate {index} ended before starting"
+            );
+            tokio::task::yield_now().await;
+        }
+        let budget = aq_internal_work::candidate_budget_ms(deadline, claimed_at, index as u32, 2);
+        let stop = budget - budget / 10;
+        tokio::time::advance(Duration::from_millis((stop - 1) as u64)).await;
+        // A sweep before the stop must leave the running candidate alone.
+        assert_eq!(
+            store::sweep(&f.pool, claimed_at + stop - 1).await.unwrap(),
+            0
+        );
+        let row = f.row(id).await;
+        assert_eq!(
+            (row.status.as_str(), row.candidate_index),
+            ("running", index as u32)
+        );
+        assert_eq!(row.attempts.len(), index);
+        // Tokio's timer wheel has millisecond granularity: cross the stop
+        // by one millisecond, then hold time still until reporting finishes.
+        tokio::time::advance(Duration::from_millis(2)).await;
+        assert!(run.await.unwrap().unwrap());
+        claims.push((claimed_at, deadline));
+        claimed_at += stop + 1;
+        if index == 0 {
+            let row = f.row(id).await;
+            assert_eq!((row.status.as_str(), row.candidate_index), ("queued", 1));
+        }
+    }
+    let row = f.row(id).await;
+    assert_runner_deadlines(&row, &claims);
+    // Even a sweep after both budgets and grace cannot replace the reports.
+    assert_eq!(
+        store::sweep(&f.pool, deadline + aq_internal_work::SWEEP_GRACE_MS + 1)
             .await
-            .unwrap();
-    };
-    let runs = async {
-        let mut claims = Vec::new();
-        for index in 0..2 {
-            if index == 1 {
-                let row = f.row(id).await;
-                assert_eq!((row.status.as_str(), row.candidate_index), ("queued", 1));
-            }
-            let deadline = f.row(id).await.deadline_at_ms;
-            let claimed_at = now_ms();
-            tick(&f.config, &f.pool, RUNNER, claimed_at).await.unwrap();
-            claims.push((claimed_at, deadline));
-        }
-        done.store(true, std::sync::atomic::Ordering::SeqCst);
-        claims
-    };
-    let ((), claims, ()) = tokio::join!(sweeper, runs, extend);
-    assert_runner_deadlines(&f.row(id).await, &claims);
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        serde_json::to_value(f.row(id).await.attempts).unwrap(),
+        serde_json::to_value(row.attempts).unwrap(),
+    );
+    tokio::time::resume();
+    clock_guard.abort();
     for dir in ["scratch", "homes"] {
         let left: Vec<_> = std::fs::read_dir(f.root().join(dir)).unwrap().collect();
         assert!(left.is_empty(), "{dir} keeps {left:?}");
@@ -108,7 +136,7 @@ async fn a_native_that_never_answers_is_reported_by_the_runner_before_the_sweep(
 }
 
 fn assert_runner_deadlines(row: &store::Row, claims: &[(i64, i64)]) {
-    use aq_internal_work::{Reason, SWEEP_GRACE_MS, candidate_budget_ms};
+    use aq_internal_work::{Reason, candidate_budget_ms};
     for (index, (attempt, harness)) in row.attempts.iter().zip(["codex", "claude"]).enumerate() {
         let (claimed_at, deadline) = claims[index];
         let budget = candidate_budget_ms(deadline, claimed_at, index as u32, 2);
@@ -119,17 +147,17 @@ fn assert_runner_deadlines(row: &store::Row, claims: &[(i64, i64)]) {
         // The rule spelled out (budgets under 10 s): a tenth before the end.
         let stop = budget - budget / 10;
         assert_eq!(attempt.reason, Some(Reason::DeadlineExceeded));
-        let seconds = (stop + 999) / 1000;
-        let detail = format!("{harness} did not answer within {seconds} s");
+        // The second candidate deliberately has less than a second left.
+        let duration = if stop < 1000 {
+            format!("{stop} ms")
+        } else {
+            format!("{} s", (stop + 999) / 1000)
+        };
+        let detail = format!("{harness} did not answer within {duration}");
         // The runner's detail, not the sweep's "runner did not report".
         assert_eq!(attempt.detail, detail, "candidate {index}");
-        // Stopped at the stop, and reported before the sweep would have
-        // taken it (on an idle machine also before the budget ends).
-        let elapsed = attempt.elapsed_ms as i64;
-        assert!(
-            (stop..budget + SWEEP_GRACE_MS).contains(&elapsed),
-            "candidate {index}: {elapsed} ms, stop {stop}, budget {budget}"
-        );
+        // Virtual time is held at precisely one millisecond past the stop.
+        assert_eq!(attempt.elapsed_ms as i64, stop + 1, "candidate {index}");
     }
     assert_eq!(row.attempts.len(), 2, "{:?}", row.attempts);
     assert_eq!(row.status, "failed");

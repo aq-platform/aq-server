@@ -3,6 +3,7 @@
 mod node;
 mod owner;
 mod readiness;
+mod verified;
 
 use crate::{AppState, error::AppError, profiled_execution::results::RecordedResult};
 use serde::Serialize;
@@ -13,6 +14,9 @@ use uuid::Uuid;
 pub(crate) use node::routes as worker_routes;
 pub(crate) use owner::routes as admin_routes;
 pub(crate) use readiness::merge_wait;
+pub(crate) use verified::{accept_home_merge, accepted_main_head, policy_held_alternate};
+
+pub(crate) const TARGET_ACCEPTANCE_REQUIRED: &str = "workspace delivery requires target acceptance. Replay result.delivery.merged for a verified alternate-branch merge";
 
 #[derive(Clone, Serialize)]
 struct Source {
@@ -82,6 +86,89 @@ async fn load(
     db: &mut Transaction<'_, Postgres>,
     result: &RecordedResult,
 ) -> Result<Option<Plan>, AppError> {
+    load_plan(state, db, result, false).await
+}
+
+/// A supervisor may accept verification work with no source delta. A missing
+/// pushed head is allowed only for the explicit no-change report; inherited
+/// edits are still compared with the original lineage base.
+pub(crate) async fn no_change_evidence(
+    state: &AppState,
+    db: &mut Transaction<'_, Postgres>,
+    result: &RecordedResult,
+) -> Result<Option<serde_json::Value>, AppError> {
+    Ok(inspect_no_change_evidence(state, db, result).await?.ok())
+}
+
+/// Required evidence for an explicit independent no-change decision. Name
+/// the report or workspace field the reviewer must repair on refusal.
+pub(crate) async fn require_no_change_evidence(
+    state: &AppState,
+    db: &mut Transaction<'_, Postgres>,
+    result: &RecordedResult,
+) -> Result<serde_json::Value, AppError> {
+    inspect_no_change_evidence(state, db, result)
+        .await?
+        .map_err(|missing| {
+            conflict(&format!(
+                "independent delivery refused: missing evidence: {missing}"
+            ))
+        })
+}
+
+async fn inspect_no_change_evidence(
+    state: &AppState,
+    db: &mut Transaction<'_, Postgres>,
+    result: &RecordedResult,
+) -> Result<Result<serde_json::Value, &'static str>, AppError> {
+    if !matches!(
+        result.report.outcome,
+        aq_admission::transport::ProcessOutcome::Success
+    ) {
+        return Ok(Err("report.outcome must be success"));
+    }
+    // Workers write the field inline, for example
+    // "Outcome: done; Changes: none; Checks: ...", or on its own line.
+    if !aq_delivery::git_grant::concludes_changes_none(result.report.conclusion.as_str()) {
+        return Ok(Err(
+            "report.conclusion must report Changes: none: include the field \"Changes: none\" \
+             as a `;`- or line-separated field (for example \"Outcome: done; Changes: none; \
+             Checks: ...\"), and no other Changes: value",
+        ));
+    }
+    if !result.report.source_receipt_ids.is_empty()
+        && !matches!(
+            crate::profiled_execution::settlement::retained_bundle_head(db, result).await?,
+            Some((_, false))
+        )
+    {
+        return Ok(Err(
+            "report.source_receipt_ids must prove an unchanged retained source",
+        ));
+    }
+    let Some(plan) = load_plan(state, db, result, true).await? else {
+        return Ok(Err("no_change.sources requires a retained workspace plan"));
+    };
+    if !plan.complete() {
+        return Ok(Err(
+            "no_change.sources must include every approved workspace input and Home",
+        ));
+    }
+    if plan.sources.values().any(|source| source.changed) {
+        return Ok(Err(
+            "no_change.sources must prove every source unchanged, including Home",
+        ));
+    }
+    Ok(Ok(serde_json::json!({"kind":"no_change_workspace",
+        "inputs_digest":plan.digest()?,"sources":plan.sources})))
+}
+
+async fn load_plan(
+    state: &AppState,
+    db: &mut Transaction<'_, Postgres>,
+    result: &RecordedResult,
+    no_change: bool,
+) -> Result<Option<Plan>, AppError> {
     if !available(state) {
         return Ok(None);
     }
@@ -91,7 +178,9 @@ async fn load(
         spec.task.task_id,
         result.report.binding.attempt_id,
     );
-    if !has_scope(state, db, attempt, home, task).await? {
+    // Independent no-change review also covers a Home-only checkout. Keep
+    // the same Home grant, lineage and binding checks as a workspace plan.
+    if !no_change && !has_scope(state, db, attempt, home, task).await? {
         return Ok(None);
     }
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
@@ -120,7 +209,10 @@ async fn load(
            b.binding#>>'{publication,mode}' AS publication_mode,
            coalesce(w.state='approved' AND w.access=g.access AND w.project_revision=g.project_revision
              AND w.repository_id=g.repository_id AND w.binding_generation=g.binding_generation
-             AND w.commit_oid=g.commit_oid AND b.revision=g.project_revision
+             AND w.commit_oid=g.commit_oid
+             -- A completed read is evidence of its pinned input. Only a writable
+             -- target needs publication authority on the current revision.
+             AND (b.revision=g.project_revision OR (g.access='read' AND b.revision>g.project_revision))
              AND b.binding->>'repository_id'=g.repository_id::text
              AND b.binding->>'repository_binding_generation'=g.binding_generation::text
              AND b.binding->>'enabled'='true',false) AS approved
@@ -178,7 +270,10 @@ async fn load(
      .fetch_optional(&mut **db).await.map_err(crate::error::db)?;
     match home_result {
         Some(row) if row.get::<bool, _>("enrolled") => {
-            if let Some(head) = row.get::<Option<String>, _>("head") {
+            let head = row
+                .get::<Option<String>, _>("head")
+                .or_else(|| no_change.then(|| source.resolved_object.hex.clone()));
+            if let Some(head) = head {
                 let base =
                     aq_machine_control::lineage_base(db, task, &source.resolved_object.hex).await?;
                 let changed = base.as_deref() != Some(head.as_str());
@@ -291,15 +386,16 @@ fn siblings_unchanged(plan: &Plan) -> bool {
 enum Integrated {
     /// No sibling changed: the Home required checks cover the merged result.
     HomeChecks,
-    /// The human owner recorded a passing run at the exact checkout set.
-    OwnerAttestation,
+    /// The owner, or the global supervisor, recorded a passing run at the
+    /// exact checkout set.
+    Attestation,
 }
 
 impl Integrated {
     fn basis(self) -> &'static str {
         match self {
             Self::HomeChecks => "home_required_checks",
-            Self::OwnerAttestation => "owner_attestation",
+            Self::Attestation => "owner_attestation",
         }
     }
 }
@@ -313,7 +409,7 @@ async fn integrated(db: &mut PgConnection, plan: &Plan) -> Result<Option<Integra
     }
     Ok(check_passed(db, plan)
         .await?
-        .then_some(Integrated::OwnerAttestation))
+        .then_some(Integrated::Attestation))
 }
 
 async fn target_accepted(
@@ -388,7 +484,8 @@ pub(crate) async fn has_scope(
     }
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM task_workspace_git_grants WHERE attempt_id=$1)
-         OR EXISTS(SELECT 1 FROM task_workspace_sources WHERE home_project_id=$2 AND task_id=$3 AND state IN ('pending','approved'))",
+         OR EXISTS(SELECT 1 FROM task_workspace_sources WHERE home_project_id=$2 AND task_id=$3 AND state IN ('pending','approved'))
+         OR EXISTS(SELECT 1 FROM task_workspace_offer_fences WHERE attempt_id=$1 AND scope#>'{source_extensions,primary_lfs_v1}' IS NOT NULL)",
     ).bind(attempt).bind(project).bind(task).fetch_one(db).await.map_err(crate::error::db)
 }
 
@@ -758,7 +855,7 @@ mod tests {
          .bind(owner).execute(&mut *conn).await.unwrap();
         assert_eq!(
             integrated(&mut conn, &plan).await.unwrap(),
-            Some(Integrated::OwnerAttestation)
+            Some(Integrated::Attestation)
         );
         assert!(
             readiness::reason(&mut conn, &plan, (attempt, report, operation))
@@ -766,6 +863,99 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// R4: no sign-off only a person can give. The global supervisor records
+    /// the run it has seen for the exact set of heads; delivery then proceeds,
+    /// and a head that changes afterwards leaves the record void.
+    #[tokio::test]
+    async fn the_global_supervisor_attests_checks_for_the_exact_heads_and_a_changed_head_voids_it()
+    {
+        use aq_playbook_domain::delivery_runs::MergeReadiness;
+        let database = crate::test_support::TestDb::create().await;
+        let (_store, owner) = owner(&database).await;
+        let pool = database.pool().await;
+        let mut conn = pool.acquire().await.unwrap();
+        let (home, sibling, supervisor) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let mut plan = Plan {
+            home,
+            task: Uuid::new_v4(),
+            sources: BTreeMap::from([(home, source(home, 'a')), (sibling, source(sibling, 'b'))]),
+            missing_projects: vec![],
+        };
+        let heads = |plan: &Plan| -> BTreeMap<Uuid, String> {
+            plan.sources
+                .iter()
+                .map(|(project, source)| (*project, source.head.clone()))
+                .collect()
+        };
+        let evidence = "https://github.com/example/home/actions/runs/7";
+        let passed = owner::Verdict::Passed;
+        // A run of other heads, or of only some of them, attests nothing.
+        let mut stale = heads(&plan);
+        stale.insert(sibling, "c".repeat(40));
+        let partial = BTreeMap::from([(home, "a".repeat(40))]);
+        for wrong in [stale, partial] {
+            let stamp = (Uuid::new_v4(), owner, 1);
+            let refused = owner::attest_checks(&mut conn, &plan, stamp, &wrong, passed, evidence);
+            assert!(matches!(refused.await, Err(AppError::Conflict(_))));
+        }
+        assert_eq!(integrated_check_rows(&mut conn, &plan).await, 0);
+
+        let operation = Uuid::new_v4();
+        let exact = heads(&plan);
+        owner::attest_checks(
+            &mut conn,
+            &plan,
+            (operation, owner, 1),
+            &exact,
+            passed,
+            evidence,
+        )
+        .await
+        .unwrap();
+        owner::by_supervisor(&mut conn, operation, supervisor, 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            integrated(&mut conn, &plan).await.unwrap(),
+            Some(Integrated::Attestation)
+        );
+        assert!(matches!(
+            plan_merge_readiness(&mut conn, &plan, false).await.unwrap(),
+            MergeReadiness::Proceed
+        ));
+        let read = owner::read_plan(&mut conn, &plan).await.unwrap();
+        assert_eq!(
+            read["integrated_checks"]["satisfied_by"],
+            "supervisor_attestation"
+        );
+        let ids = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        assert!(
+            readiness::reason(&mut conn, &plan, ids)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // The sibling's head moves: the record names another set, and the
+        // merge waits again for a run of the new one.
+        plan.sources.get_mut(&sibling).unwrap().head = "c".repeat(40);
+        assert_eq!(integrated(&mut conn, &plan).await.unwrap(), None);
+        assert!(matches!(
+            plan_merge_readiness(&mut conn, &plan, false).await.unwrap(),
+            MergeReadiness::PendingEvidence
+        ));
+        let reason = readiness::reason(&mut conn, &plan, ids).await.unwrap();
+        let message = reason.expect("the merge waits again")["message"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            message.contains("task.workspace.delivery.attest"),
+            "{message}"
+        );
+        assert!(message.len() <= 512, "{message}");
     }
 
     #[tokio::test]

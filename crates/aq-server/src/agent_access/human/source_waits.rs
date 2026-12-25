@@ -29,14 +29,59 @@ pub(super) async fn refresh(
     let Some((value, recorded)) = row else {
         return Ok(false);
     };
-    if !matches!(
-        serde_json::from_value::<OfferRefusal>(value.clone()),
-        Ok(OfferRefusal::SourceObservation { .. })
-    ) {
+    let Ok(OfferRefusal::SourceObservation {
+        reason: previous,
+        claim_id,
+        stage,
+        git_operation_id,
+        git_refusal,
+    }) = serde_json::from_value(value.clone())
+    else {
         return Ok(false);
+    };
+    // Reading the configured ref cannot prove that the selected export is retained.
+    if previous != SourceFailure::RetentionInspectionUnavailable
+        && stage.as_deref() == Some("retained source inspection")
+    {
+        return Ok(true);
     }
     let now = (state.clock)().timestamp_millis();
     if !force && now.saturating_sub(recorded) < RECHECK_MS {
+        return Ok(true);
+    }
+    if previous == SourceFailure::RetentionInspectionUnavailable {
+        // A ref observation says nothing about this transfer. Probe only the
+        // recorded handle, even if the orphan reaper has released its quota.
+        // A failed probe keeps the original actionable hold and evidence.
+        let Some(operation) = git_operation_id else {
+            return Ok(true);
+        };
+        let original = aq_profiled_state::source_export::stored::OriginalRequest::load(
+            pool,
+            operation,
+            binding.project_id,
+        )
+        .await
+        .map_err(crate::error::db)?;
+        let Some(request) = original.and_then(|r| r.into_request(operation, binding.project_id))
+        else {
+            return Ok(true);
+        };
+        let healthy = crate::source_retention::profiled_base::probe_retention(state, &request)
+            .await
+            .is_ok();
+        // An explicit owner retry may request one full recheck even if an
+        // orphan's transfer handle has since been collected. Ordinary assembly
+        // still verifies source and retention; this is no launch authority.
+        if healthy || force {
+            sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND project_id=$2 AND refusal=$3 AND recorded_at_ms=$4")
+                .bind(task).bind(binding.project_id).bind(value).bind(recorded)
+                .execute(pool).await.map_err(crate::error::db)?;
+        } else {
+            sqlx::query("UPDATE task_offer_refusals SET recorded_at_ms=$5 WHERE task_id=$1 AND project_id=$2 AND refusal=$3 AND recorded_at_ms=$4")
+                .bind(task).bind(binding.project_id).bind(value).bind(recorded).bind(now)
+                .execute(pool).await.map_err(crate::error::db)?;
+        }
         return Ok(true);
     }
     // Bounded I/O also bounds one sweep page when Git is unavailable. Never
@@ -53,7 +98,8 @@ pub(super) async fn refresh(
         Ok(Err(_)) => Some(SourceFailure::InvalidObservation),
         Err(_) => Some(SourceFailure::GitReadBusy),
     };
-    // Do not clear a failure for a different binding or a concurrent offer.
+    // A concurrent settings edit invalidates this observation. Let the next
+    // poll evaluate current settings without retaining a revision-change hold.
     let current = crate::project_bindings::current(state, binding.project_id).await?;
     let failure = if serde_json::to_value(&current.binding).map_err(|_| unavailable())?
         != serde_json::to_value(binding).map_err(|_| unavailable())?
@@ -62,9 +108,21 @@ pub(super) async fn refresh(
     } else {
         failure
     };
-    if let Some(reason) = failure {
-        let next = serde_json::to_value(OfferRefusal::SourceObservation { reason })
-            .map_err(|_| unavailable())?;
+    if let Some(reason) = failure.filter(|r| {
+        !matches!(
+            r,
+            SourceFailure::BindingChanged | SourceFailure::PolicyChanged
+        )
+    }) {
+        let same_reason = reason == previous;
+        let next = serde_json::to_value(OfferRefusal::SourceObservation {
+            reason,
+            claim_id: claim_id.filter(|_| same_reason),
+            stage: stage.filter(|_| same_reason),
+            git_operation_id: git_operation_id.filter(|_| same_reason),
+            git_refusal: git_refusal.filter(|_| same_reason),
+        })
+        .map_err(|_| unavailable())?;
         sqlx::query("UPDATE task_offer_refusals SET refusal=$5,recorded_at_ms=$6 WHERE task_id=$1 AND project_id=$2 AND refusal=$3 AND recorded_at_ms=$4")
             .bind(task).bind(binding.project_id).bind(value).bind(recorded)
             .bind(next).bind((state.clock)().timestamp_millis())

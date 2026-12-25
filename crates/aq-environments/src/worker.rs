@@ -1,17 +1,16 @@
 //! Spec 0017 §6.3, §6.6: the node routes (and, from [`crate::agent`], the
-//! agent's `environment.try` routes). Builder nodes (the operator's
-//! `template-build` worker group, `[projects.worker_groups]` in the server
-//! config) claim and complete build and try jobs; every enrolled node reads
-//! the admitted environments and reports which templates it has pulled.
+//! agent's `environment.try` routes). Builder nodes (the Setting
+//! `global.environments.builders`, read at every claim and completion) claim
+//! and complete build and try jobs; every enrolled node reads the admitted
+//! environments and reports which templates it has pulled.
 //! Generic over the host server, which authenticates the node.
 // Handlers refuse with a ready `Response`, as axum handlers do.
 #![allow(clippy::result_large_err)]
 use crate::{BootEnvironments, Catalog};
-use aq_project_policy::ProjectConfig;
 use aq_protocol::{ApiError, BAD_REQUEST, CONFLICT, FORBIDDEN, INTERNAL, NOT_FOUND};
 use aq_role_settings::environments::EnvironmentLimits;
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, Extension, State};
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -19,11 +18,8 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use std::sync::Arc;
 use uuid::Uuid;
 
-/// The worker group whose nodes may claim and complete jobs.
-pub const BUILDERS: &str = "template-build";
 /// The most bytes a Job result may take on the wire, from the Settings: its
 /// free text (logs, run output, toolchain output) totals at most `log_bytes`,
 /// and the rest it reports comes from its recipes (`max_recipe_bytes`). JSON
@@ -49,30 +45,16 @@ pub trait Host<E: IntoResponse>: AsRef<PgPool> + Clone + Send + Sync + 'static {
     fn git_socket(&self) -> Option<&std::path::Path>;
 }
 
-/// The routes, for the builders the operator's `projects` config lists in
-/// its `template-build` worker group (read once, as the config is).
-pub fn routes<S: Host<E>, E: IntoResponse + Send + 'static>(projects: &ProjectConfig) -> Router<S> {
-    reports::<S, E>(projects).merge(crate::agent::routes::<S, E>())
-}
-
 /// Give worker reports a protected pool while agent commands keep the caller's state.
 pub fn routes_with_worker_state<S: Host<E>, E: IntoResponse + Send + 'static>(
-    projects: &ProjectConfig,
     worker: S,
 ) -> Router<S> {
-    reports::<S, E>(projects)
+    reports::<S, E>()
         .with_state(worker)
         .merge(crate::agent::routes::<S, E>())
 }
 
-fn reports<S: Host<E>, E: IntoResponse + Send + 'static>(projects: &ProjectConfig) -> Router<S> {
-    let builders: Builders = Arc::from(
-        projects
-            .worker_groups
-            .get(BUILDERS)
-            .cloned()
-            .unwrap_or_default(),
-    );
+fn reports<S: Host<E>, E: IntoResponse + Send + 'static>() -> Router<S> {
     Router::new()
         .route("/v1/worker/environments", get(admitted::<S, E>))
         .route("/v1/worker/environments/ready", post(ready::<S, E>))
@@ -82,9 +64,8 @@ fn reports<S: Host<E>, E: IntoResponse + Send + 'static>(projects: &ProjectConfi
             // Bounded per request by `result_bytes`, read from the Settings.
             post(complete::<S, E>).layer(DefaultBodyLimit::disable()),
         )
-        .layer(Extension(builders))
+        .merge(crate::qualify::routes::<S, E>())
 }
-type Builders = Arc<[Uuid]>;
 
 /// A job for a builder, queued by `environment.try` or `environment.build`.
 pub struct NewJob<'a> {
@@ -163,16 +144,23 @@ async fn node<S: Host<E>, E: IntoResponse>(
         .await
         .map_err(IntoResponse::into_response)
 }
+/// The node, when the Setting `global.environments.builders` lists it.
 async fn builder<S: Host<E>, E: IntoResponse>(
     host: &S,
-    builders: &[Uuid],
     headers: &HeaderMap,
 ) -> Result<Uuid, Response> {
     let node = node(host, headers).await?;
-    match builders.contains(&node) {
+    let listed: bool = sqlx::query_scalar(
+        "SELECT value->'builders' ? $1 FROM environment_settings WHERE singleton",
+    )
+    .bind(node.to_string())
+    .fetch_one(host.as_ref())
+    .await
+    .map_err(|e| refused(internal("builder check", node, None, e)))?;
+    match listed {
         true => Ok(node),
         false => Err(refused(Error::Forbidden(
-            "this node is not in the template-build worker group",
+            "this node is not listed in the Setting global.environments.builders",
         ))),
     }
 }
@@ -183,7 +171,7 @@ async fn admitted<S: Host<E>, E: IntoResponse>(State(host): State<S>, headers: H
     let catalog = Catalog::load(host.as_ref(), &boot)
         .await
         .map_err(|e| refused(internal("read", node, None, e)))?;
-    Ok(Json(json!({"environments": catalog.admitted_for_nodes()})).into_response())
+    Ok(Json(json!({"environments": catalog.admitted_for_node(node)})).into_response())
 }
 
 #[derive(Deserialize)]
@@ -225,12 +213,8 @@ type Claimed = (
     Option<String>,
     String,
 );
-async fn claim<S: Host<E>, E: IntoResponse>(
-    State(host): State<S>,
-    Extension(builders): Extension<Builders>,
-    headers: HeaderMap,
-) -> Reply {
-    let node = builder(&host, &builders, &headers).await?;
+async fn claim<S: Host<E>, E: IntoResponse>(State(host): State<S>, headers: HeaderMap) -> Reply {
+    let node = builder(&host, &headers).await?;
     let pool = host.as_ref();
     let limits = aq_role_settings::environment_limits(pool).await;
     let (limits, _) = limits.map_err(|e| refused(internal("claim", node, None, e)))?;
@@ -465,11 +449,10 @@ fn check(
 }
 async fn complete<S: Host<E>, E: IntoResponse>(
     State(host): State<S>,
-    Extension(builders): Extension<Builders>,
     headers: HeaderMap,
     body: Body,
 ) -> Reply {
-    let node = builder(&host, &builders, &headers).await?;
+    let node = builder(&host, &headers).await?;
     let limits = aq_role_settings::environment_limits(host.as_ref()).await;
     let (limits, _) = limits.map_err(|e| refused(internal("complete", node, None, e)))?;
     let bound = result_bytes(&limits);

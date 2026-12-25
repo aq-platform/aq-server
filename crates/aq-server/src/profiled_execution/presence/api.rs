@@ -8,6 +8,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
+use tracing::Instrument;
+
 struct Error(AppError);
 impl From<AppError> for Error {
     fn from(e: AppError) -> Self {
@@ -51,13 +53,20 @@ async fn inventory(
     let mut diagnostic = InventoryAttempt {
         state: &state,
         node_id: auth.id(),
+        boot_id: request.identity.boot_id,
         request_id: uuid::Uuid::new_v4(),
         operation_id: request.operation_id,
         stage: "validate",
         completed: false,
     };
+    let span = tracing::info_span!(
+        "worker_inventory", node_id = %auth.id(), boot_id = %request.identity.boot_id,
+        request_id = %diagnostic.request_id, operation_id = %request.operation_id,
+    );
     let result =
-        super::inventory::record_with_stage(&state, &auth, &request, &mut diagnostic.stage).await;
+        super::inventory::record_with_stage(&state, &auth, &request, &mut diagnostic.stage)
+            .instrument(span)
+            .await;
     diagnostic.completed = true;
     let mut response = match result {
         Ok(receipt) => {
@@ -72,7 +81,7 @@ async fn inventory(
             Json(receipt).into_response()
         }
         Err(error) => {
-            diagnostic.reject(diagnostic.stage, &error);
+            diagnostic.reject(diagnostic.stage, "handler_error", &error);
             Error(error).into_response()
         }
     };
@@ -90,6 +99,7 @@ async fn inventory(
 struct InventoryAttempt<'a> {
     state: &'a AppState,
     node_id: uuid::Uuid,
+    boot_id: uuid::Uuid,
     request_id: uuid::Uuid,
     operation_id: uuid::Uuid,
     stage: &'static str,
@@ -97,11 +107,16 @@ struct InventoryAttempt<'a> {
 }
 
 impl InventoryAttempt<'_> {
-    fn reject(&self, stage: &'static str, error: &AppError) {
+    fn reject(&self, stage: &'static str, cause: &'static str, error: &AppError) {
+        let cause = if cause == "handler_error" && matches!(error, AppError::Busy) {
+            "database_contention_or_saturation"
+        } else {
+            cause
+        };
         let status = error.status().as_u16();
         let code = error.to_api_error().error;
         tracing::warn!(
-            node_id = %self.node_id, request_id = %self.request_id,
+            node_id = %self.node_id, boot_id = %self.boot_id, cause, error = ?error, request_id = %self.request_id,
             operation_id = %self.operation_id, stage, status, %code, "worker inventory rejected"
         );
         if let Ok(now) = super::now(self.state) {
@@ -123,7 +138,7 @@ impl Drop for InventoryAttempt<'_> {
     fn drop(&mut self) {
         // Admission cancels the handler future at its existing request deadline.
         if !self.completed {
-            self.reject(self.stage, &AppError::Busy);
+            self.reject(self.stage, "admission_deadline", &AppError::Busy);
         }
     }
 }

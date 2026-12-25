@@ -70,6 +70,22 @@ pub fn rebased(
     original: &Value,
     current: &TaskContext,
 ) -> Option<TaskRevision> {
+    (completion_change(pinned, original, current)? == CompletionChange::Metadata)
+        .then(|| current.revision.clone())
+}
+
+/// Only a verified merge may use the second case, after Graph confirms readiness.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CompletionChange {
+    Metadata,
+    AddedPrerequisites,
+}
+
+pub fn completion_change(
+    pinned: &TaskRevision,
+    original: &Value,
+    current: &TaskContext,
+) -> Option<CompletionChange> {
     let now = &current.revision;
     let raw = &current.context;
     if now.workspace_id != pinned.workspace_id
@@ -88,8 +104,68 @@ pub fn rebased(
     }
     let root = pinned.task_id.to_string();
     let before = of_snapshot(original, pinned)?;
-    let after = of(&root, &raw["node"], raw["edges"].as_array()?)?;
-    (before == after).then(|| now.clone())
+    let mut after = of(&root, &raw["node"], raw["edges"].as_array()?)?;
+    if before == after {
+        return Some(CompletionChange::Metadata);
+    }
+    if original["coverage"]["status"] != "complete" {
+        return None;
+    }
+    // Drop only new incoming blocks edges. Every original edge must still
+    // exist, and every other part of the assignment must match.
+    let prior = before["edges"].as_array()?;
+    after["edges"].as_array_mut()?.retain(|edge| {
+        edge[0] != "blocks" || edge[2] != root || edge[1] == root || prior.contains(edge)
+    });
+    (before == after).then_some(CompletionChange::AddedPrerequisites)
+}
+
+/// Why a supervisor may not complete a verified exact merge at the current
+/// version: the edit since admission changed what the work depends on.
+pub const DEPENDENCIES_CHANGED: &str = "dependencies_changed";
+pub const CONTENT_TYPE_CHANGED: &str = "content_type_changed";
+pub const TASK_NOT_CURRENT: &str = "task_not_current_active_revision";
+
+/// Task 353e5757: whether a supervisor may settle a verified exact merge at
+/// the current revision `current` of a task admitted at `pinned`. Unlike
+/// [`completion_change`], the operator's narrowing of the title, body or
+/// acceptance criteria is allowed (as are labels, estimate and other Graph
+/// metadata, which the startup projection does not carry). The task's
+/// dependencies (its edges) and content type must be exactly those the
+/// work was admitted with. The caller checks the workspace scope and role,
+/// which AQ retains outside the projection. `Err` names the refusal.
+pub fn operator_edit(
+    pinned: &TaskRevision,
+    original: &Value,
+    current: &TaskContext,
+) -> Result<(), &'static str> {
+    let now = &current.revision;
+    let raw = &current.context;
+    if now.workspace_id != pinned.workspace_id
+        || now.task_id != pinned.task_id
+        || now.version <= pinned.version
+        || now.content_revision < pinned.content_revision
+        || current.truncated
+        || raw["truncated"] != false
+        || raw["node"]["task_state"] != "active"
+        || raw["node"]["retired"] != false
+        || raw["node"]["deleted"] != false
+        || raw["node"]["version"] != json!(now.version)
+        || raw["node"]["content_revision"] != json!(now.content_revision)
+    {
+        return Err(TASK_NOT_CURRENT);
+    }
+    let root = pinned.task_id.to_string();
+    let before = of_snapshot(original, pinned).ok_or(TASK_NOT_CURRENT)?;
+    let edges = raw["edges"].as_array().ok_or(TASK_NOT_CURRENT)?;
+    let after = of(&root, &raw["node"], edges).ok_or(TASK_NOT_CURRENT)?;
+    if before["edges"] != after["edges"] {
+        return Err(DEPENDENCIES_CHANGED);
+    }
+    if before["content_type"] != after["content_type"] {
+        return Err(CONTENT_TYPE_CHANGED);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -222,6 +298,55 @@ mod tests {
             None,
             "a changed edge type"
         );
+    }
+
+    #[test]
+    fn only_additions_can_wait_for_prerequisite_completion() {
+        let classify =
+            |node, edges| completion_change(&pinned(), &snapshot(), &current(node, edges));
+        let extra = edge(11, 4, 2, "blocks");
+        let mut edges = dependency();
+        edges.push(extra.clone());
+        assert_eq!(
+            classify(raw_node(3, 3), edges.clone()),
+            Some(CompletionChange::AddedPrerequisites)
+        );
+        let mut partial = snapshot();
+        partial["coverage"]["status"] = json!("partial");
+        assert_eq!(
+            completion_change(&pinned(), &partial, &current(raw_node(3, 3), edges.clone())),
+            None
+        );
+        assert_eq!(classify(raw_node(3, 3), vec![extra]), None);
+        let mut edited = raw_node(3, 3);
+        edited["acceptance_criteria"] = json!("New criteria");
+        assert_eq!(classify(edited, edges.clone()), None);
+        edges.push(edge(12, 5, 2, "relates_to"));
+        assert_eq!(classify(raw_node(3, 3), edges), None);
+    }
+
+    #[test]
+    fn an_operator_may_narrow_the_text_but_not_the_dependencies() {
+        let edit = |node, edges| operator_edit(&pinned(), &snapshot(), &current(node, edges));
+        let mut narrowed = raw_node(3, 3);
+        narrowed["title"] = json!("Fix the loop (server half)");
+        narrowed["acceptance_criteria"] = json!("Server tests pass");
+        narrowed["labels"] = json!(["bug", "server"]);
+        narrowed["metadata"]["aq:story_points"] = json!(2);
+        assert_eq!(edit(narrowed.clone(), dependency()), Ok(()));
+        // The same edit is still a content change for automatic completion.
+        assert_eq!(rebased_for(narrowed.clone(), dependency()), None);
+        let mut added = dependency();
+        added.push(edge(12, 5, 2, "blocks"));
+        assert_eq!(edit(narrowed.clone(), added), Err(DEPENDENCIES_CHANGED));
+        assert_eq!(edit(narrowed.clone(), vec![]), Err(DEPENDENCIES_CHANGED));
+        let mut kind = narrowed.clone();
+        kind["content_type"] = json!("decision");
+        assert_eq!(edit(kind, dependency()), Err(CONTENT_TYPE_CHANGED));
+        let mut closed = narrowed;
+        closed["task_state"] = json!("canceled");
+        assert_eq!(edit(closed, dependency()), Err(TASK_NOT_CURRENT));
+        assert_eq!(edit(raw_node(2, 2), dependency()), Err(TASK_NOT_CURRENT));
     }
 
     #[test]

@@ -136,6 +136,7 @@ async fn tick(pool: &PgPool, now: i64) -> Tick {
         worker_scope(),
         false,
         Default::default(),
+        async |_| Vec::new(),
         digest_in,
     )
     .await
@@ -288,6 +289,120 @@ async fn digest_wake(
     (digest, body)
 }
 
+async fn acknowledge(pool: &PgPool, conversation: Uuid, sent: i64) {
+    sqlx::query("INSERT INTO supervisor_inbox_receipts(message_id,disposition,acknowledged_at_ms)
+        SELECT message_id,'read',$2+1 FROM supervisor_digests WHERE conversation_id=$1 AND composed_at_ms=$2")
+        .bind(conversation).bind(sent).execute(pool).await.unwrap();
+}
+
+/// A saved text is in force only once it is compiled: the digest names the
+/// source whose active run is of another text, to whoever compiles it.
+#[tokio::test]
+async fn a_source_saved_after_its_active_run_is_named_until_it_is_compiled() {
+    let db = TestDb::create().await;
+    let _store = db.store().await;
+    let pool = db.pool().await;
+    let (project, own) = supervised(&pool).await;
+    let global = enable_supervisor(&pool, None).await;
+    for (id, project, text) in [
+        ("delivery", None, "New policy"),
+        ("checks", None, "Old policy"),
+        ("triage", Some(project), "New policy"),
+    ] {
+        sqlx::query("INSERT INTO playbook_sources(id,kind,binding,scope,purpose,judgment_purpose,commands,events,capabilities,facts,revision,updated_at_ms,project_id,markdown,description_markdown) VALUES($1,'registered','aq.'||$1,'project','Policy','playbook_call','[]','[]','[]','[]',2,$2,$3,$4,$4)")
+            .bind(id).bind(NOW - 5 * MINUTE).bind(project).bind(text).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO playbook_authoring_runs(source_id,source_revision,source_digest,facts_digest,record_digest,status,active,artifact_digest,artifact,created_at_ms) VALUES($1,1,$2,'','','saved',TRUE,'','{}',1)")
+            .bind(id).bind(aq_playbook_authoring::source_digest("Old policy")).execute(&pool).await.unwrap();
+    }
+    assert_eq!(tick(&pool, NOW).await.delivered, 2);
+    let body = |mail: Vec<(serde_json::Value, String)>| mail.last().unwrap().1.clone();
+    let sent = body(inbox(&pool, global).await);
+    let named = "playbook delivery: its text was saved 5m ago and is newer than its active run";
+    assert!(sent.contains(named), "{sent}");
+    assert!(sent.contains("playbook.library.compile"), "{sent}");
+    assert!(!sent.contains("playbook checks"), "{sent}");
+    let sent = body(inbox(&pool, own).await);
+    assert!(sent.contains("playbook triage:"), "{sent}");
+    assert!(!sent.contains("playbook delivery"), "{sent}");
+
+    sqlx::query("UPDATE playbook_authoring_runs SET source_digest=$1")
+        .bind(aq_playbook_authoring::source_digest("New policy"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE playbook_sources SET description_markdown='New policy'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    tick(&pool, NOW + INTERVAL).await;
+    let sent = body(inbox(&pool, own).await);
+    assert!(!sent.contains("playbook triage:"), "{sent}");
+}
+
+#[tokio::test]
+async fn global_follows_up_only_after_escalation_and_receipt() {
+    use aq_stall_ladder::followthrough::{Ledger, Observation, Outcome, Policy, holds, step};
+    let db = TestDb::create().await;
+    let _store = db.store().await;
+    let pool = db.pool().await;
+    let (project, local) = supervised(&pool).await;
+    let global = enable_supervisor(&pool, None).await;
+    let task = Uuid::new_v4();
+    crate::common::supervisor::pending_chat(&pool, project, task).await;
+    let mut obs = Observation {
+        now_ms: NOW as u64,
+        ..Default::default()
+    };
+    obs.supervised.insert(project);
+    obs.transitions.push(holds::review(
+        project,
+        task,
+        Uuid::new_v4(),
+        "policy".into(),
+        (NOW - 30 * MINUTE) as u64,
+        "retained result".into(),
+    ));
+    let mut ledger = Ledger::default();
+    let (mut cursor, mut local_cursor) = (0, 0);
+    for i in [0, 3, 6, 12, 13, 19, 20] {
+        let now = NOW + i * INTERVAL;
+        obs.now_ms = now as u64;
+        if i == 20 {
+            obs.transitions.clear();
+            obs.terminal.insert(task);
+        }
+        for notice in step(&mut ledger, &obs, &Policy::v1()) {
+            ledger.settle(notice.id(), Outcome::Done, obs.now_ms);
+        }
+        sqlx::query(
+            "INSERT INTO supervisor_followthrough(singleton,ledger) VALUES(true,$1)
+            ON CONFLICT(singleton) DO UPDATE SET ledger=excluded.ledger",
+        )
+        .bind(json!(ledger))
+        .execute(&pool)
+        .await
+        .unwrap();
+        tick(&pool, now).await;
+        let (_, mail) = digest_wake(&pool, global, now, &mut cursor).await;
+        let body = mail.unwrap_or_default();
+        assert_eq!(
+            body.contains("You own escalated holds through pickup"),
+            matches!(i, 6 | 13),
+            "global instruction at interval {i}"
+        );
+        assert_eq!(
+            body.contains(&task.to_string()),
+            matches!(i, 6 | 13),
+            "global interval {i}"
+        );
+        let (_, local_mail) = digest_wake(&pool, local, now, &mut local_cursor).await;
+        assert!(local_mail.is_none());
+        if i == 12 {
+            acknowledge(&pool, global, NOW + 6 * INTERVAL).await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn project_digest_wakes_only_for_changes_across_reminder_and_retention() {
     let db = TestDb::create().await;
@@ -304,6 +419,8 @@ async fn project_digest_wakes_only_for_changes_across_reminder_and_retention() {
     assert!(first.unwrap().contains(&trouble.held.to_string()));
     let (global_digest, first) = digest_wake(&pool, global, NOW, &mut global_cursor).await;
     assert!(first.unwrap().contains(&global_trouble.held.to_string()));
+
+    acknowledge(&pool, global, NOW).await;
 
     // At the real reminder threshold, the global control still gets its
     // reminder. Every due project composition has the same identity.
@@ -598,15 +715,14 @@ async fn scheduling_observations_keep_poll_units_and_distinct_task_ids_in_one_mi
         .await
         .unwrap();
     }
-    for (task, at) in [
-        (tasks[0], NOW),
-        (tasks[0], NOW + 1),
-        (tasks[1], NOW + 2),
-        (Uuid::nil(), NOW + 3),
-        (Uuid::new_v4(), NOW - MINUTE),
+    for (task, count, first, last) in [
+        (tasks[0], 2, NOW - 3 * MINUTE, NOW + 1),
+        (tasks[1], 1, NOW + 2, NOW + 2),
+        (Uuid::nil(), 1, NOW + 3, NOW + 3),
+        (Uuid::new_v4(), 5, NOW - 3 * MINUTE, NOW - MINUTE),
     ] {
-        sqlx::query("INSERT INTO performance_scheduling_decisions(operation_id,task_id,reason,observed_at_ms) VALUES($1,$2,'project_node_ineligible',$3)")
-            .bind(Uuid::new_v4()).bind(task).bind(at).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO performance_scheduling_decisions(task_id,reason,cause,count,first_seen_at_ms,last_seen_at_ms) VALUES($1,'project_node_ineligible','',$2,$3,$4)")
+            .bind(task).bind(count).bind(first).bind(last).execute(&pool).await.unwrap();
     }
     let sources = store::gather(&pool, NOW + 10, &Default::default(), worker_scope())
         .await
@@ -653,4 +769,268 @@ async fn a_project_digest_leaves_out_other_projects_and_fleet_capacity() {
             "{other_mail:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn actor_activity_and_current_delivery_attempt_drive_the_digest() {
+    let db = TestDb::create().await;
+    let _store = db.store().await;
+    let pool = db.pool().await;
+    let (project, conversation) = supervised(&pool).await;
+    let t = trouble(&pool, project).await;
+    let (actor, session): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT actor_id,session_id FROM supervisor_controls WHERE conversation_id=$1",
+    )
+    .bind(conversation)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_ne!(actor, session);
+    sqlx::query("INSERT INTO command_audit(audit_id,recorded_at_ms,caller_kind,caller_id,command,decision,request_id)
+        VALUES($1,$2,'supervisor',$3,'task.list','allow',$1)")
+        .bind(Uuid::new_v4()).bind(NOW - 1).bind(actor).execute(&pool).await.unwrap();
+    let old = Uuid::new_v4();
+    let current = Uuid::new_v4();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    for attempt in [old, current] {
+        sqlx::query("INSERT INTO execution_attempts(attempt_id,task_id,node_id,offer_id,session_id,holds_task,state)
+            VALUES($1,$2,$3,$4,$5,$6,'{}')")
+            .bind(attempt).bind(t.refused).bind(Uuid::new_v4()).bind(Uuid::new_v4()).bind(Uuid::new_v4())
+            .bind(attempt == current).execute(&mut *tx).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    // Reclaiming the same task cannot make old failures current. Unknown
+    // or absent provenance must never hide otherwise actionable failures.
+    for (attempt, visible) in [
+        (json!(old), false),
+        (json!(current), true),
+        (json!("unknown"), true),
+        (json!(null), true),
+    ] {
+        sqlx::query("UPDATE playbook_host_operations SET request=$1 WHERE subject_id=$2")
+            .bind(json!({"result_ready":{"attempt_id":attempt}}))
+            .bind(t.refused.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let sources = store::gather(&pool, NOW, &Default::default(), worker_scope())
+            .await
+            .unwrap();
+        let supervisor = sources
+            .supervisors
+            .iter()
+            .find(|s| s.conversation == conversation)
+            .unwrap();
+        assert_eq!(supervisor.last_command_ms, Some(NOW - 1));
+        assert_eq!(
+            sources
+                .failures
+                .iter()
+                .any(|f| f.subject == t.refused.to_string()),
+            visible,
+            "{attempt}"
+        );
+    }
+}
+
+/// Self-repair plan R25: the standing health check reads its rows from the
+/// database, and the same findings reach the digests.
+#[tokio::test]
+async fn the_standing_health_check_reads_each_item_and_names_what_clears_it() {
+    use aq_playbook_domain::supervisor_digest::health;
+    const HOUR: i64 = 60 * MINUTE;
+    const GIB: i64 = 1 << 30;
+    let db = TestDb::create().await;
+    let _store = db.store().await;
+    let pool = db.pool().await;
+    let (project, conversation) = supervised(&pool).await;
+    let global = enable_supervisor(&pool, None).await;
+    let (node, platform) = (Uuid::new_v4(), Uuid::new_v4());
+    let [lost, silent, cancelled, turnless, finishing, asked] = [(); 6].map(|()| Uuid::new_v4());
+    let (old, head) = ("a".repeat(40), "b".repeat(40));
+    let mut tx = pool.begin().await.unwrap();
+    // Fixture construction only: rows stand in for workers, runs and the owner.
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+    // Builds: the worker and the server both run a commit main left two days ago.
+    sqlx::query("INSERT INTO nodes(id,name,credential_hash,worker_version,protocol_version,enrolled_at,last_seen_at) VALUES($1,'desk-1',$1::text,$2,1,now(),to_timestamp($3::double precision/1000))")
+        .bind(node).bind(format!("0.5.1+{old}")).bind(NOW)
+        .execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO server_operations(operation_id,kind,reason,requested_by,requested_via,requested_at_ms,deadline_ms,boot_id,state,commit_sha,finished_at_ms) VALUES($1,'deploy','ship',$1,'owner',1,2,$1,'succeeded',$2,3)")
+        .bind(Uuid::new_v4()).bind(&old)
+        .execute(&mut *tx).await.unwrap();
+    for (commit, seen) in [(&old, NOW - 48 * HOUR), (&head, NOW - HOUR)] {
+        sqlx::query("INSERT INTO default_branch_checks(project_id,head,observed_at_ms,state,failing) VALUES($1,$2,$3,'green','[]')")
+            .bind(platform).bind(commit).bind(seen)
+            .execute(&mut *tx).await.unwrap();
+    }
+
+    // A slot held for two hours, and both disks under 64 GiB.
+    let report = json!({
+        "disk_free_bytes": 50 * GIB, "machine": {"key": "desk"},
+        "slot_availability": {"observed_at_ms": NOW, "unavailable": [
+            {"slot": 4, "code": "result_source_retention_failed", "since_ms": NOW - 2 * HOUR,
+             "identity": {"status": "known", "attempt_id": lost}},
+            {"slot": 5, "code": "finishing_attempt", "since_ms": NOW - MINUTE, "identity": {"status": "unknown"}}]}
+    });
+    sqlx::query("INSERT INTO node_machine_reports(node_id,report,received_at_ms) VALUES($1,$2,$3)")
+        .bind(node)
+        .bind(report)
+        .bind(NOW)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    // Malformed reports of other workers are skipped and hide nothing.
+    for report in [
+        json!({"disk_free_bytes": "low", "slot_availability": {"observed_at_ms": NOW, "unavailable": "none"}}),
+        json!({"disk_free_bytes": null, "slot_availability": {"observed_at_ms": NOW, "unavailable": [
+            {"slot": "one", "code": "held", "since_ms": 1}, {"slot": 1, "since_ms": 1}, 7]}}),
+    ] {
+        let node = Uuid::new_v4();
+        sqlx::query("INSERT INTO nodes(id,name,credential_hash,worker_version,protocol_version,enrolled_at) VALUES($1,$1::text,$1::text,'0.5.1',1,now())")
+            .bind(node)
+            .execute(&mut *tx).await.unwrap();
+        sqlx::query(
+            "INSERT INTO node_machine_reports(node_id,report,received_at_ms) VALUES($1,$2,$3)",
+        )
+        .bind(node)
+        .bind(report)
+        .bind(NOW)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    sqlx::query("INSERT INTO node_storage_reports(subject,used_bps,report,observed_at_ms) VALUES('central',9000,$1,$2)")
+        .bind(json!({"disk_free_bytes": 40 * GIB})).bind(NOW)
+        .execute(&mut *tx).await.unwrap();
+
+    // Five started runs settled after their stop. Only two lost something:
+    // one gave up unpushed work, one had a turn and sent no result report.
+    // A cancelled run owes no report, a run without a turn had no work, and
+    // a run that still holds its task may still report.
+    for (attempt, disposition, turns) in [
+        (lost, "unpushed_work_not_retained", None),
+        (silent, "no_source", Some(3)),
+        (cancelled, "no_source", Some(3)),
+        (turnless, "unpushed_work_not_retained", Some(0)),
+        (finishing, "worker_report_pending", Some(3)),
+    ] {
+        let task = Uuid::new_v4();
+        sqlx::query("INSERT INTO execution_attempts(attempt_id,task_id,node_id,offer_id,session_id,holds_task,state) VALUES($1,$2,$3,$4,$5,$6,'{}')")
+            .bind(attempt).bind(task).bind(node).bind(Uuid::new_v4()).bind(Uuid::new_v4()).bind(attempt == finishing)
+            .execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO profiled_launches(attempt_id,decision_id,source_observation_id,launch_binding,launch_manifest,manifest_digest,execution_spec,execution_spec_digest,graph_task_observation,source_binding,offer_expires_at_ms) VALUES($1,$2,$2,'{}','{}',repeat('a',64),$3,repeat('b',64),'{}','{}',1)")
+            .bind(attempt).bind(Uuid::new_v4()).bind(json!({"lifecycle": {"project_id": project}}))
+            .execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO profiled_started_receipts(attempt_id,node_id,operation_id,request_bytes,request_digest,receipt_bytes,before_record_revision) VALUES($1,$2,$3,'{}',encode(sha256('{}'),'hex'),'{}',1)")
+            .bind(attempt).bind(node).bind(Uuid::new_v4())
+            .execute(&mut *tx).await.unwrap();
+        if let Some(turns) = turns {
+            sqlx::query("INSERT INTO profiled_stopped_receipts(attempt_id,node_id,operation_id,request_bytes,request_digest,proof_bytes,proof_digest,receipt_bytes,before_record_revision,before_grant_revision) VALUES($1,$2,$3,$4,encode(sha256($4),'hex'),'{}',encode(sha256('{}'),'hex'),'{}',1,1)")
+                .bind(attempt).bind(node).bind(Uuid::new_v4()).bind(json!({"agent_turns": turns}).to_string().into_bytes())
+                .execute(&mut *tx).await.unwrap();
+        }
+        sqlx::query("INSERT INTO stopped_attempt_settlements(attempt_id,task_id,trigger,source_disposition,evidence,recorded_at_ms,updated_at_ms) VALUES($1,$2,'slot_freed',$3,'{}',$4,$4)")
+            .bind(attempt).bind(task).bind(disposition).bind(NOW - 30 * MINUTE)
+            .execute(&mut *tx).await.unwrap();
+    }
+    sqlx::query("INSERT INTO profiled_cancellations(attempt_id,cancellation_id,binding,reason,authority_revision,recorded_at_ms) VALUES($1,$2,$3,'owner',1,1)")
+        .bind(cancelled).bind(Uuid::new_v4()).bind(json!({"attempt_id": cancelled}))
+        .execute(&mut *tx).await.unwrap();
+
+    // A question asked three hours ago by a task AQ completed an hour ago.
+    let question = Uuid::new_v4();
+    sqlx::query("INSERT INTO question_decisions(decision_id,attempt_id,operation_id,node_id,project_id,workspace_id,task_id,session,attempt_generation,question,question_digest,subject_revision,decision_revision,state,expires_at_ms,wait_id,created_at_ms) VALUES($1,$2,$2,$3,$4,$2,$5,'{}',1,'Which one?','d','1',1,'pending',$6,$2,$7)")
+        .bind(question).bind(Uuid::new_v4()).bind(node).bind(project).bind(asked).bind(NOW + HOUR).bind(NOW - 3 * HOUR)
+        .execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO profiled_auto_settlements(report_id,attempt_id,policy_actor,disposition,evidence,created_at_ms,updated_at_ms,operation_id,workspace_id,task_id,expected_version,expected_content_revision,payload_bytes,receipt) VALUES($1,$1,'aq.settlement.default-policy@1','confirmed','{}',$3,$3,$1,$1,$2,1,1,'{}','{}')")
+        .bind(Uuid::new_v4()).bind(asked).bind(NOW - HOUR)
+        .execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+
+    // The one read.
+    let limits = aq_role_settings::supervisor::SupervisorLimits::default();
+    let mut conn = pool.acquire().await.unwrap();
+    let found = health::read(&mut conn, NOW, &limits, NOW - MINUTE)
+        .await
+        .unwrap();
+    drop(conn);
+    let mut causes: Vec<(&str, &str)> = found
+        .iter()
+        .map(|f| (f.cause.as_str(), f.subject.as_str()))
+        .collect();
+    causes.sort();
+    let (lost_id, silent_id, question_id, slot) = (
+        lost.to_string(),
+        silent.to_string(),
+        question.to_string(),
+        format!("{node}/4"),
+    );
+    assert_eq!(
+        causes,
+        [
+            ("build behind main", "the server"),
+            ("build behind main", "worker desk-1"),
+            ("disk space low", "central"),
+            ("disk space low", "machine desk"),
+            ("question pending on a closed task", question_id.as_str()),
+            ("run ended with no result report", silent_id.as_str()),
+            ("slot held", slot.as_str()),
+            ("unpushed work not retained", lost_id.as_str()),
+        ],
+        "{found:#?}"
+    );
+    let detail = |cause: &str, subject: &str| {
+        &found
+            .iter()
+            .find(|f| f.cause == cause && f.subject == subject)
+            .unwrap()
+            .detail
+    };
+    assert!(detail("build behind main", "worker desk-1").contains("main has been ahead of it for 2d 0h (now at bbbbbbbbbbbb). Roll the node to main with worker.rollout.start"), "{found:#?}");
+    assert!(
+        detail("slot held", &slot).contains(&format!(
+            "held as result_source_retention_failed for attempt {lost} for 2h 0m"
+        )),
+        "{found:#?}"
+    );
+    assert!(
+        detail("disk space low", "central")
+            .contains("AQ orders no reclaim while reclaim_interval_ms is 0"),
+        "{found:#?}"
+    );
+
+    // Every digest checks it: the project's own items go to its supervisor,
+    // the fleet's to the global one.
+    tick(&pool, NOW).await;
+    let body = &inbox(&pool, conversation).await[0].1;
+    assert!(body.contains("\n\nStanding health checks:\n"), "{body}");
+    assert!(
+        body.contains(&format!("question {question} of task {asked}")),
+        "{body}"
+    );
+    assert!(
+        body.contains("unpushed work not retained (1):")
+            && body.contains("run ended with no result report (1):"),
+        "{body}"
+    );
+    assert!(!body.contains("build behind main"), "{body}");
+    let body = &inbox(&pool, global).await[0].1;
+    assert!(
+        body.contains("build behind main (2):")
+            && body.contains("slot held (1):")
+            && body.contains("disk space low (2):"),
+        "{body}"
+    );
+    assert!(
+        !body.contains("question pending on a closed task"),
+        "{body}"
+    );
 }

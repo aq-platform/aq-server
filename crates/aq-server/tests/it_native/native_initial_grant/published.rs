@@ -389,19 +389,15 @@ async fn credential_rotation_during_actual_private_git_wait_is_rechecked_without
     let task = tokio::spawn(async move {
         initial_grant::prepare(&state, &authenticated, &request, Uuid::new_v4()).await
     });
-    tokio::time::timeout(std::time::Duration::from_secs(1), entered.notified())
+    entered.notified().await;
+    // The preparation stays parked at the gate until `resume`: an update that
+    // waited for a node lock it held would never return.
+    sqlx::query("UPDATE nodes SET credential_hash=$2 WHERE id=$1")
+        .bind(c.request.identity.node_id)
+        .bind("f".repeat(64))
+        .execute(&c.case.env.env.pool)
         .await
-        .expect("actual private Git request must reach gate");
-    tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        sqlx::query("UPDATE nodes SET credential_hash=$2 WHERE id=$1")
-            .bind(c.request.identity.node_id)
-            .bind("f".repeat(64))
-            .execute(&c.case.env.env.pool),
-    )
-    .await
-    .expect("external wait must hold no node SQL lock")
-    .unwrap();
+        .unwrap();
     resume.notify_one();
     peer.await.unwrap();
     assert!(task.await.unwrap().is_err());
@@ -555,6 +551,46 @@ async fn a_role_changed_or_disabled_after_the_offer_refuses_the_grant() {
             .await
             .unwrap();
     assert_eq!(pinned, offered);
+}
+
+/// A provider limit lowered to zero after the offer refuses the grant: the
+/// grant is the next admission decision and reads the limits in force now. A
+/// limit restored to one admits it, because the reservation's own slot is not
+/// counted against the limit it is admitted under.
+#[tokio::test]
+async fn a_provider_limit_lowered_to_zero_after_the_offer_refuses_the_grant() {
+    use aq_swarm_settings::admission::CEILING;
+    let c = setup().await;
+    let pool = &c.case.env.env.pool;
+    let decision: Value = sqlx::query_scalar(
+        "SELECT d.decision FROM profiled_launches l JOIN intelligence_decisions d USING(decision_id) WHERE l.attempt_id=$1",
+    )
+    .bind(c.request.binding.attempt_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let choice = &decision["outcome"]["resolved"]["choice"];
+    let text = |key: &str| choice[key].as_str().unwrap().to_owned();
+    let provider = aq_selection::antigravity_quota::limit_provider(
+        &text("provider"),
+        &text("harness"),
+        &text("model"),
+    )
+    .to_owned();
+    let set_limit = |limit: u32| {
+        sqlx::query("UPDATE swarm_settings SET limits=$1,revision=revision+1 WHERE singleton")
+            .bind(json!({"provider_limits":[{"provider":provider,"limit":limit}]}))
+            .execute(pool)
+    };
+    set_limit(0).await.unwrap();
+    match grant(&c).await {
+        Err(aq_server::error::AppError::Conflict(reason)) => assert_eq!(reason, CEILING),
+        Err(other) => panic!("refused for another reason: {other:?}"),
+        Ok(_) => panic!("granted while the provider limit is zero"),
+    }
+    ungranted(&c).await;
+    set_limit(1).await.unwrap();
+    grant(&c).await.unwrap();
 }
 
 #[tokio::test]

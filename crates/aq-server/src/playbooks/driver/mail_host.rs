@@ -26,11 +26,13 @@ impl DomainHost for MailHost {
         });
         match context {
             Ok(namespace) => {
+                self.service.execution_root = Some(root.to_owned());
                 self.service.execution_project = Some(namespace.project_id);
                 self.service.execution_workspace = Some(namespace.workspace_id);
                 true
             }
             Err(_) => {
+                self.service.execution_root = None;
                 self.service.execution_project = None;
                 self.service.execution_workspace = None;
                 false
@@ -347,6 +349,20 @@ impl MailHost {
             Err(Error::Unknown) => DispatchResult::Unknown {
                 reason: aq_playbook_domain::host_rejection::HOST_OUTCOME_UNKNOWN.into(),
             },
+            // A busy database or a passed deadline decides nothing about the
+            // result: recovery resumes the settlement, gives the recorded
+            // decision, or closes the command with this cause.
+            Err(error @ (Error::Overloaded | Error::DeadlineExpired | Error::DeadlineElapsed))
+                if self.service.profile.is_delivery()
+                    && matches!(
+                        intent.command.name.as_str(),
+                        "work.complete" | "work.return"
+                    ) =>
+            {
+                DispatchResult::Unknown {
+                    reason: error.to_string(),
+                }
+            }
             Err(error) => DispatchResult::Rejected {
                 reason: error.to_string(),
             },

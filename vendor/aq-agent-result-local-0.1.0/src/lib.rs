@@ -1,9 +1,11 @@
 //! Pure local claims/projections only. Matching JSON, file presence, a nonce,
 //! kernel lock or lease projection cannot construct execution/stop authority.
+mod permission_plans;
 use aq_session_protocol::{
     ArtifactRef, ContractError, Digest, LaunchBinding, SessionIdentity, Text, Validate,
     canonical_bytes, canonical_digest,
 };
+pub use permission_plans::ResultAdapterKind;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -94,17 +96,18 @@ impl Validate for Binding {
                 && matches!(self.launch.session, SessionIdentity::Remote { .. })
                 && self.expected_outcome.id.as_str() == "aq.expected-outcome"
                 && self.expected_outcome.version.as_str() == "1"
-                && !self.operation_id.is_nil()
-                && !self.report_id.is_nil()
-                && !self.nonce.is_nil()
-                && self.operation_id != self.report_id
-                && self.nonce != self.operation_id
-                && self.nonce != self.report_id,
+                && self.has_distinct_ids(),
             "local result binding",
         )
     }
 }
 impl Binding {
+    fn has_distinct_ids(&self) -> bool {
+        let ids = [self.operation_id, self.report_id, self.nonce];
+        ids.iter()
+            .enumerate()
+            .all(|(i, id)| !id.is_nil() && !ids[..i].contains(id))
+    }
     pub fn digest(&self) -> Result<Digest, ContractError> {
         canonical_digest(self)
     }
@@ -201,6 +204,10 @@ pub enum RecoveryCode {
     StopUnknown,
     SourceRetentionUnknown,
     ReportUnknown,
+    /// The server refused the report upload with a retryable failure (e.g. `500
+    /// handler_error`) until the resends ran out. The exact report stays in the node's
+    /// journal and is sent again on the next recovery or restart.
+    ReportUploadPending,
     ScopeChanged,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

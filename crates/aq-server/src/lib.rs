@@ -8,14 +8,19 @@ pub mod config;
 pub mod dashboard_api;
 pub mod dashboard_assets;
 pub mod delegated_permits;
+pub mod disk_reclaim;
 mod host_exec;
+mod plugin_assets;
 mod scheduling_diagnostics;
 mod task_workspace_resume;
 pub use aq_delivery as delivery;
+#[cfg(feature = "project_environments")]
+mod environment_settings;
 pub mod error;
 pub mod execution;
 pub mod execution_permits;
 pub mod hibernation;
+pub mod hold_ends;
 pub mod identity;
 pub mod intelligence;
 mod internal_work;
@@ -24,6 +29,7 @@ pub use internal_work::InternalWork;
 pub mod lifecycle_artifacts;
 pub mod machine_actions;
 pub mod machine_api;
+pub mod machine_cli;
 mod manual_agents;
 pub mod node_storage;
 pub mod notifications;
@@ -31,6 +37,7 @@ pub mod observations;
 mod owner_gates;
 pub mod panic_guard;
 
+mod capability_refresh;
 mod credential_reload;
 mod delivery_holds;
 pub mod platform_diagnostics;
@@ -45,11 +52,15 @@ mod pull_request_interventions;
 pub use aq_human_http::read_gate;
 pub mod milestones;
 pub mod readiness;
+mod recovery_repairs;
 pub mod repository_onboarding;
+#[cfg(feature = "research_loops")]
+pub mod research;
 pub mod result_media;
 pub mod results_feedback;
 pub mod reviews;
 mod role_settings;
+mod route_refusals;
 pub mod routing;
 pub mod row_retention;
 pub mod server_control;
@@ -197,7 +208,8 @@ impl AppState {
 async fn harden(req: Request, next: Next) -> Response {
     let api = req.uri().path() == "/api" || req.uri().path().starts_with("/api/");
     let mut resp = aq_request_site::record(req, next).await; // for the refusal log
-    let success = resp.status().is_success();
+    let resp_status = resp.status();
+    let success = resp_status.is_success();
     let h = resp.headers_mut();
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -205,7 +217,7 @@ async fn harden(req: Request, next: Next) -> Response {
     );
     let cache = h.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok());
     let cacheable_asset = !api
-        && success
+        && (success || resp_status == StatusCode::NOT_MODIFIED)
         && matches!(
             cache,
             Some("no-cache" | "private, max-age=31536000, immutable")
@@ -317,10 +329,15 @@ pub fn build_admin_router_with_optional_owners(
         .map(result_media::api::routes)
         .unwrap_or_else(|| result_media::api::unavailable_routes(false));
 
+    let plugin_routes = plugin_assets::routes(plugin_assets::startup(
+        &state.config,
+        state.config.playbooks.as_ref().map(|config| config.profile),
+    ));
     let supervisor_terminals = manual_agents::supervisor_terminals(&state).0;
 
     let app = Router::new()
         .merge(supervisor_terminals)
+        .merge(plugin_routes)
         .merge(
             dashboard
                 .as_ref()
@@ -341,7 +358,9 @@ pub fn build_admin_router_with_optional_owners(
         .merge(profiled_execution::disposition::routes(state.clone()))
         .merge(results_feedback::routes())
         .merge(provider_accounts::routes())
+        .merge(machine_cli::routes())
         .merge(credential_reload::routes())
+        .merge(capability_refresh::routes())
         .merge(provider_record_routes())
         .merge(pull_request_interventions::routes())
         .merge(delivery_holds::routes())
@@ -431,7 +450,6 @@ pub fn build_worker_router(state: AppState) -> Router {
     build_worker_router_inner(state, None, None)
 }
 /// Machine routes plus the owner bridge, which forwards to `owner_app`.
-#[cfg(feature = "supervisor_full_access")]
 pub fn build_worker_router_with_owner_app(state: AppState, owner_app: Router) -> Router {
     build_worker_router_inner(state, None, Some(owner_app))
 }
@@ -464,7 +482,6 @@ fn build_worker_router_inner(
     let closure = closure.merge(profiled_execution::project_execution::machine_routes());
     #[cfg(feature = "project_environments")]
     let closure = closure.merge(aq_environments::worker::routes_with_worker_state(
-        &state.config.projects,
         state.control_view(),
     ));
 
@@ -494,6 +511,10 @@ fn build_worker_router_inner(
         ))
         .merge(profiled_execution::started::routes(state.clone()))
         .merge(profiled_execution::stopped::routes(state.clone()))
+        .merge(profiled_execution::disposition::source_loss::routes(
+            state.clone(),
+        ))
+        .merge(profiled_execution::no_grant::routes(state.clone()))
         .merge(profiled_execution::terminal_retention::routes(
             state.clone(),
         ))
@@ -505,6 +526,7 @@ fn build_worker_router_inner(
         .merge(profiled_execution::artifact_api::routes(state.clone()))
         .merge(profiled_execution::source_api::routes(state.clone()))
         .merge(node_storage::routes(state.clone()))
+        .merge(disk_reclaim::routes(state.clone()))
         .merge(observations::api::routes(state.clone()))
         .merge(observations::api::transport_routes(state.clone()))
         .merge(intelligence::worker_routes())
@@ -526,7 +548,7 @@ fn build_worker_router_inner(
         .route("/healthz", get(healthz))
         .route("/readyz", get(readiness::readyz))
         .route("/dependency-readyz", get(readiness::dependency_readyz))
-        .fallback(not_found)
+        .fallback(route_refusals::worker_fallback)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(from_fn_with_state(
             state.clone(),
@@ -608,6 +630,8 @@ async fn run_with_listeners_and_dashboard(
         rx.clone(),
     ));
     let retention_task = tokio::spawn(row_retention::run(state.clone(), rx.clone()));
+    // Keeps the Results feed's Graph task projection and highlight cards current.
+    tokio::spawn(results_feedback::highlights::run(state.clone(), rx.clone()));
     tokio::spawn(aq_machine_control::warn_widened_bindings(
         state.store.pool.clone(),
     ));
@@ -619,6 +643,7 @@ async fn run_with_listeners_and_dashboard(
         tokio::spawn(checkpoint_feedback::run(state.clone(), rx.clone()));
     let expiry_task = tokio::spawn(profiled_execution::expiry::run(state.clone(), rx.clone()));
     let source_gc_task = tokio::spawn(source_retention::gc::run(state.clone(), rx.clone()));
+    tokio::spawn(source_retention::admission::run(state.clone(), rx.clone()));
     let login_sync_task = tokio::spawn(credential_reload::run(state.clone(), rx.clone()));
     tokio::spawn(aq_delivery::repository_onboarding::app::rotate(
         state.store.pool.clone(),
@@ -667,7 +692,6 @@ async fn run_with_listeners_and_dashboard(
         }
         .open_later(state.clone(), failed, build),
     };
-    #[cfg(feature = "supervisor_full_access")]
     let followthrough_task = tokio::spawn(stall::followthrough::run(
         state.clone(),
         admin_app.clone(),
@@ -712,11 +736,8 @@ async fn run_with_listeners_and_dashboard(
     let _ = login_sync_task.await;
     expiry_task.abort();
     let _ = expiry_task.await;
-    #[cfg(feature = "supervisor_full_access")]
-    {
-        followthrough_task.abort();
-        let _ = followthrough_task.await;
-    }
+    followthrough_task.abort();
+    let _ = followthrough_task.await;
     stall_task.abort();
     let _ = stall_task.await;
     internal_work_task.abort();

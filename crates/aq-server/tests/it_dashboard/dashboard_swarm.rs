@@ -1,5 +1,6 @@
 //! Swarm read (spec 0007 phase 2): machine grouping, load, agents, states.
 mod slots;
+mod template_inventory;
 use crate::common;
 use aq_server::execution::profiled::{Status, Stop};
 use aq_session_protocol::ProfiledGrant;
@@ -132,6 +133,7 @@ pub(super) async fn journal(pool: &sqlx::PgPool, node_id: Uuid, boot_id: Uuid, n
     let mut report = windows_report();
     report.observed_at_ms = now;
     report.slot_availability = Some(aq_dashboard_contract::SlotAvailabilityReport {
+        recovery_incidents: Vec::new(),
         node_id,
         boot_id,
         observed_at_ms: now,

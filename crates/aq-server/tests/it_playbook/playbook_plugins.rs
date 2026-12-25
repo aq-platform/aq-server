@@ -292,6 +292,11 @@ fn producer_artifact(registry: &Registry) -> Artifact {
 fn consumer_artifact(registry: &Registry) -> Artifact {
     let event = &registry.events[EVENT];
     let mut consumer = pure_artifact().content;
+    #[cfg(feature = "scoped_playbooks")]
+    consumer
+        .playbook
+        .required_capabilities
+        .insert("ext.test".into());
     consumer.registry.events.insert(EVENT.into(), event.clone());
     consumer.playbook.triggers.push(Trigger {
         id: "pinged".into(),
@@ -321,12 +326,18 @@ async fn plugin_timeout_retries_and_trigger_delivery_replays_once() {
     let producer = producer_artifact(service.registry());
     let artifact = producer.digest.clone();
     let consumer = consumer_artifact(service.registry());
-    let consumer_id = consumer.digest.clone();
-    driver.install(consumer).await.unwrap();
-    driver
-        .activate("consume".into(), consumer_id.clone(), e.grant, 1)
-        .await
-        .unwrap();
+    #[cfg(feature = "scoped_playbooks")]
+    let consumer_id = save_consumer(&e, &consumer).await;
+    #[cfg(not(feature = "scoped_playbooks"))]
+    let consumer_id = {
+        let consumer_id = consumer.digest.clone();
+        driver.install(consumer).await.unwrap();
+        driver
+            .activate("consume".into(), consumer_id.clone(), e.grant, 1)
+            .await
+            .unwrap();
+        consumer_id
+    };
     driver.install(producer).await.unwrap();
     let binding = driver
         .activate("produce".into(), artifact.clone(), grant, 1)
@@ -413,9 +424,74 @@ async fn plugin_timeout_retries_and_trigger_delivery_replays_once() {
     for _ in 0..3 {
         restarted.quantum().await.unwrap();
     }
+    #[cfg(feature = "scoped_playbooks")]
+    {
+        let active: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM playbook_engine_bindings WHERE artifact=$1)",
+        )
+        .bind(&consumer_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(!active, "incompatible consumer must not accept new events");
+        let saved: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM playbook_authoring_runs WHERE source_id='consume' AND active)")
+            .fetch_one(&pool).await.unwrap();
+        assert!(saved, "keep the assignment for recovery");
+    }
     let reason: String = sqlx::query_scalar("SELECT receipt->'output'->>'reason' FROM playbook_effects WHERE receipt->'output'->>'reason' = 'plugin_unavailable'")
         .fetch_one(&pool).await.unwrap();
     assert_eq!(reason, "plugin_unavailable");
     assert_eq!(files.calls().len(), 4);
     restarted.stop().await.unwrap();
+    #[cfg(feature = "scoped_playbooks")]
+    {
+        files.update_registry(|registry| registry.events.get_mut(EVENT).unwrap().retention_ms -= 1);
+        let restored = Driver::start(
+            e.service.clone().with_plugins(files.discover()),
+            aq_playbook_host::Limits::default(),
+            protected_factory(source_url(&e)),
+        )
+        .await
+        .unwrap();
+        restored.quantum().await.unwrap();
+        let active: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM playbook_engine_bindings WHERE artifact=$1")
+                .bind(&consumer_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(active, 1, "the same saved assignment should recover");
+        assert_eq!(
+            files.calls().len(),
+            4,
+            "restoring a plugin must not replay the effect"
+        );
+        restored.stop().await.unwrap();
+    }
+}
+
+/// A saved, assigned trigger is specialized by the production driver before fanout.
+#[cfg(feature = "scoped_playbooks")]
+async fn save_consumer(e: &Env, consumer: &Artifact) -> String {
+    use aq_playbook_authoring::scoped_activations::Catalog;
+    let pool = e.f.db.pool().await;
+    let binding = &consumer.content.playbook.id;
+    sqlx::query("INSERT INTO playbook_sources(id,kind,binding,scope,purpose,judgment_purpose,commands,events,capabilities,facts,markdown,revision,updated_at_ms)
+        VALUES('consume','registered',$1,'project','Plugin consumer','routing_classification','[]','[]','[]','[]','Plugin consumer',1,1)")
+        .bind(binding).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO playbook_authoring_runs(source_id,source_revision,source_digest,facts_digest,record_digest,status,artifact_digest,artifact,markdown,created_at_ms,active)
+        VALUES('consume',1,$1,$1,$1,'saved',$2,$3,'Plugin consumer',1,true)")
+        .bind(aq_playbook_authoring::source::source_digest("Plugin consumer"))
+        .bind(&consumer.digest).bind(json!(consumer)).execute(&pool).await.unwrap();
+    let project = e.service.namespace.project_id;
+    sqlx::query("INSERT INTO scoped_playbook_settings(key,value,revision) VALUES($1,$2,1)")
+        .bind(format!("project.{project}.playbooks.delivery"))
+        .bind(json!("consume"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let catalog = Catalog::read(&pool).await.unwrap();
+    catalog.specialize(project, &consumer.digest).unwrap()[&consumer.digest]
+        .digest
+        .clone()
 }

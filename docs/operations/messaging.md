@@ -113,6 +113,41 @@ that exact delivery without admitting a new message or restoring agent authority
 Inbox and body reads recheck credential expiry after database work and before
 returning content; the credential expiry is bounded by the admitted grant.
 
+## Delivery state (2026-12-24)
+
+Acceptance and delivery are separate. A send receipt's `queued` and a
+`session.message.send` or `session.nudge` operation's `confirmed` say only that
+the message is stored in the session mailbox. Session mail now records a
+`pending` delivery row for its exact recipient attempt when it is accepted;
+`/v2/worker/messages/poll` hands out that same delivery ID.
+
+Both action kinds return `delivery` on the operation (submit, replay and
+`GET /api/v1/operations/{id}`), and the owner session read
+(`/api/v1/sessions/{id}/operations`) lists the newest 50 session-mailbox
+messages as `messages`. Each is a `MessageDelivery`, observed when read and
+never journaled:
+
+| `state` | Meaning |
+| --- | --- |
+| `queued` | Accepted; no worker has claimed it yet. |
+| `claimed` | The worker acknowledged `received_by_node`. |
+| `handed_to_harness` | The worker handed it to the harness; no agent receipt yet. |
+| `delivered` | The agent recorded a `received` or `read` receipt (`receipt`). |
+| `held` | `reason: inbox_only`: a nudge kept in the inbox and never injected. |
+| `expired` | `reason: not_claimed`: unclaimed at `claim_deadline` (acceptance + 120 s). A later claim still moves it on. |
+| `failed` | `reason: attempt_ended` (stale delivery, or the launch binding is revoked or gone) or `delivery_unknown`. |
+
+The worker claim accepts `message.read` from the frozen profile or from the
+attempt's sealed launch grants under the project ceiling, the same rule the
+agent's own inbox read applies. Native launches carry the grant only.
+
+Injection into the native session is the worker's part of the contract:
+poll `/v2/worker/messages/poll` for each running attempt, journal each delivery
+ID before any harness effect, acknowledge `received_by_node`, inject the body at
+a safe input boundary, then acknowledge `handed_to_harness` (or
+`delivery_unknown`). Until a worker does this, session mail is reported
+`queued` and then `expired`/`not_claimed`, never delivered.
+
 ## Supervisor coordination
 
 Long-running supervisors use `message.send` on the command surface, routed to

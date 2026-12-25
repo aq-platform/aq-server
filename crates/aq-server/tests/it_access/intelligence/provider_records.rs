@@ -6,6 +6,7 @@ use aq_selection::InstalledHarness;
 use aq_server::profiled_execution::producer::result_startup_accepts;
 
 mod cutover;
+mod sign_in;
 
 const STARTUP: &str = include_str!("../../fixtures/agent-result-startup-v1.md");
 
@@ -99,7 +100,19 @@ fn generated_definitions_pass_result_startup_and_inventory_for_every_harness() {
             harnesses: &harnesses,
             sources: &[],
         };
-        let generated = aq_provider_records::generate(&records, &base).unwrap();
+        let original = aq_provider_records::generate(&records, &base).unwrap();
+        let prior = original
+            .harnesses
+            .iter()
+            .find(|h| h.harness == "antigravity")
+            .unwrap();
+        let generated = aq_provider_records::generate_with_native_terminal(
+            &records,
+            &base,
+            Some(&prior.qualification),
+        )
+        .unwrap();
+        assert_eq!(generated.harnesses.len(), original.harnesses.len() + 1);
         let composed = aq_provider_records::compose(None, &records, &generated)
             .unwrap()
             .unwrap();
@@ -676,6 +689,12 @@ async fn login_import_versions_refusals_and_private_receipts() {
     let (status, first) = call(&app, path, Some(command(body.clone())), Session::Owner).await;
     assert_eq!(status, StatusCode::OK, "{first}");
     assert_eq!(first["version"], 1);
+    // Google has no qualified read-only probe: explicitly unknown.
+    assert_eq!(
+        first["sign_in"],
+        json!({"state": "unknown", "reason": "no_live_probe",
+            "evidence_at_ms": null, "fresh_until_ms": null})
+    );
     let (_, replay) = call(&app, path, Some(command(body.clone())), Session::Owner).await;
     assert_eq!(replay, first);
     let mut newer = login.clone();

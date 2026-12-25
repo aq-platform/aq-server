@@ -849,6 +849,73 @@ async fn machine_control_generation_conflicts_and_idempotent_handoffs() {
     assert_eq!(s, StatusCode::BAD_REQUEST);
 }
 
+/// A commit a node kept instead of pushing is shown on its task, once, with where it is and why;
+/// only the attempt's own node may report it.
+#[tokio::test]
+async fn a_kept_push_is_shown_on_its_task() {
+    let f = crate::common::profiled::fixture().await;
+    let (attempt, pool, _) = crate::machine_store::granted(&f).await;
+    let worker = build_worker_router(f.state.clone());
+    let (_, v) = send(
+        &worker,
+        "POST",
+        "/v1/worker/slots",
+        Some(&f.credential),
+        Some(slots_body("desk", 2)),
+    )
+    .await;
+    let sibling = v["slots"][0]["credential"].as_str().unwrap().to_string();
+    let commit = "86b330a0".repeat(5);
+    let report = |attempt: uuid::Uuid| {
+        json!({"schema_version": 1, "attempt_id": attempt, "commit": commit,
+            "reference": format!("refs/aq-kept/{attempt}"),
+            "reason": "push refused (HTTP 403)\nby aq-git"})
+    };
+    let post = async |credential: &str, body: Value| {
+        send(
+            &worker,
+            "POST",
+            "/v1/worker/kept-pushes",
+            Some(credential),
+            Some(body),
+        )
+        .await
+    };
+    // Refused as 400: a worker keeps its report on a 404, which means a server without the route.
+    assert_eq!(
+        post(&sibling, report(attempt)).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post(&f.credential, report(uuid::Uuid::new_v4())).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    for _ in 0..2 {
+        let (s, v) = post(&f.credential, report(attempt)).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    let comments: Vec<(uuid::Uuid, String, String)> =
+        sqlx::query_as("SELECT task_id,author_kind,body FROM task_comments")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let task: uuid::Uuid =
+        sqlx::query_scalar("SELECT task_id FROM execution_attempts WHERE attempt_id=$1")
+            .bind(attempt)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(comments.len(), 1, "{comments:?}");
+    assert_eq!((comments[0].0, comments[0].1.as_str()), (task, "system"));
+    for part in [
+        commit.as_str(),
+        &format!("refs/aq-kept/{attempt}"),
+        "push refused (HTTP 403) by aq-git",
+    ] {
+        assert!(comments[0].2.contains(part), "{}", comments[0].2);
+    }
+}
+
 #[tokio::test]
 async fn control_sends_node_count_only_to_schema_two_and_counts_are_per_node() {
     let h = harness().await;
@@ -888,9 +955,26 @@ async fn control_sends_node_count_only_to_schema_two_and_counts_are_per_node() {
         assert_eq!(body["slots"], count);
         assert_eq!(
             body["limits"],
-            json!({"sandbox_headroom_bytes": 1024, "build_cache_keys_kept": 3})
+            json!({"sandbox_headroom_bytes": 1024, "build_cache_keys_kept": 3}),
+            "older workers refuse an unknown limit, so an unset one is omitted"
         );
     }
+    sqlx::query(
+        "UPDATE role_settings SET node_limits=node_limits || '{\"recovery_pass_limit\":0}'",
+    )
+    .execute(&h._db.pool().await)
+    .await
+    .unwrap();
+    let (status, body) = send(
+        &h.worker,
+        "POST",
+        "/v1/worker/control",
+        Some(&r.credential),
+        Some(json!({"schema_version":2})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["limits"]["recovery_pass_limit"], 0);
 }
 
 /// Spec 0022: schema 3 retains authenticated bundle inventory for selection and
@@ -1059,4 +1143,212 @@ async fn control_desired_harnesses_follow_machine_scope_without_restart() {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(body.get("harnesses").is_none(), "{body}");
     }
+}
+
+/// The legacy agent-channel merge checkpoint body (task 7543bea6).
+fn commit_body() -> Value {
+    json!({"message": "Merge main", "merge": "main"})
+}
+
+fn assert_typed_refusal(v: &Value, code: &str, method: &str, path: &str) {
+    assert_eq!(v["code"], code, "{v}");
+    assert_eq!(v["error"], code, "{v}");
+    assert_eq!(v["effect"], "none", "{v}");
+    assert_eq!(v["retryable"], false, "{v}");
+    assert_eq!(v["method"], method, "{v}");
+    assert_eq!(v["path"], path, "{v}");
+    let id = v["request_id"].as_str().expect("request_id");
+    uuid::Uuid::parse_str(id).expect("request_id is a UUID");
+}
+
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+impl std::io::Write for Log {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_legacy_workspace_commit_gets_a_typed_route_retired_refusal() {
+    let h = harness().await;
+    let path = "/v1/agent/workspace/commits";
+    let (s, v) = send(&h.worker, "POST", path, None, Some(commit_body())).await;
+    assert_eq!(s, StatusCode::GONE, "{v}");
+    assert_typed_refusal(&v, "route_retired", "POST", path);
+    assert_eq!(
+        v["replacement"],
+        json!({"method": "POST", "path": path, "served_by": "node_agent_channel"})
+    );
+    assert_eq!(v["minimum_worker_version"], "0.5.1");
+
+    // A current node (0.5.1) forwarding it is told the route is retired.
+    let r = enroll(&h).await;
+    let current = json!({"worker_version": "0.5.1+377bdb59a1b9", "protocol_version": 1});
+    let (s, v) = send(
+        &h.worker,
+        "POST",
+        "/v1/worker/heartbeat",
+        Some(&r.credential),
+        Some(current),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = send(
+        &h.worker,
+        "POST",
+        path,
+        Some(&r.credential),
+        Some(commit_body()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::GONE, "{v}");
+    assert_typed_refusal(&v, "route_retired", "POST", path);
+    assert!(
+        !v.to_string().contains(&r.node_id.to_string()),
+        "the node id is logged, not returned: {v}"
+    );
+
+    let fetch = "/v1/agent/workspace/fetch";
+    let (s, v) = send(&h.worker, "POST", fetch, None, Some(json!({"ref": "main"}))).await;
+    assert_eq!(s, StatusCode::GONE, "{v}");
+    assert_typed_refusal(&v, "route_retired", "POST", fetch);
+}
+
+#[tokio::test]
+async fn a_workspace_commit_from_a_node_below_the_minimum_gets_upgrade_required() {
+    let h = harness().await;
+    // `enroll_body` registers worker version 0.1.0.
+    let r = enroll(&h).await;
+    let path = "/v1/agent/workspace/commits";
+    let (s, v) = send(
+        &h.worker,
+        "POST",
+        path,
+        Some(&r.credential),
+        Some(commit_body()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UPGRADE_REQUIRED, "{v}");
+    assert_typed_refusal(&v, "upgrade_required", "POST", path);
+    assert_eq!(v["minimum_worker_version"], "0.5.1");
+    assert_eq!(v["replacement"]["served_by"], "node_agent_channel");
+}
+
+#[tokio::test]
+async fn an_unknown_machine_api_path_gets_a_typed_route_not_found_refusal() {
+    let h = harness().await;
+    for (method, path) in [
+        ("POST", "/v1/agent/workspace/no-such-route"),
+        ("GET", "/v1/worker/no-such-route"),
+        ("POST", "/v2/worker/no-such-route"),
+        ("POST", "/v1/git/seeds"),
+    ] {
+        let (s, v) = send(&h.worker, method, path, None, Some(json!({}))).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{path}: {v}");
+        assert_typed_refusal(&v, "route_not_found", method, path);
+        assert_eq!(v["replacement"], Value::Null, "{v}");
+    }
+    // Outside the machine prefixes the generic answer is unchanged.
+    let (s, v) = send(&h.worker, "GET", "/api/status", None, None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(v["error"], "not_found", "{v}");
+    assert!(v.get("effect").is_none(), "{v}");
+}
+
+#[tokio::test]
+async fn a_machine_api_refusal_logs_the_real_path_node_and_code() {
+    let h = harness().await;
+    let r = enroll(&h).await;
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let path = "/v1/agent/workspace/commits";
+    let (_, retired) = send(
+        &h.worker,
+        "POST",
+        path,
+        Some(&r.credential),
+        Some(commit_body()),
+    )
+    .await;
+    let (_, unknown) = send(&h.worker, "POST", "/v1/agent/nowhere?cursor=9", None, None).await;
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("API request refused"))
+        .collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    let (first, second) = (lines[0], lines[1]);
+    assert!(first.contains("method=POST"), "{first}");
+    assert!(first.contains(&format!("path={path}")), "{first}");
+    assert!(first.contains(&format!("node_id={}", r.node_id)), "{first}");
+    assert!(first.contains("code=upgrade_required"), "{first}");
+    assert!(first.contains("status=426"), "{first}");
+    assert!(
+        first.contains(retired["request_id"].as_str().unwrap()),
+        "{first}"
+    );
+    assert!(second.contains("path=/v1/agent/nowhere"), "{second}");
+    assert!(!second.contains("cursor"), "{second}");
+    assert!(second.contains("node_id=(unauthenticated)"), "{second}");
+    assert!(second.contains("code=route_not_found"), "{second}");
+    assert!(
+        second.contains(unknown["request_id"].as_str().unwrap()),
+        "{second}"
+    );
+    assert!(!text.contains("route=(unmatched)"), "{text}");
+}
+
+#[tokio::test]
+async fn machine_report_accepts_and_persists_held_slot_identities() {
+    let h = harness().await;
+    let enrolled = enroll(&h).await;
+    let pool = h._db.pool().await;
+    let boot = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO delegated_node_boots(node_id,boot_id,registration) VALUES($1,$2,'{}')",
+    )
+    .bind(enrolled.node_id)
+    .bind(boot)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut report = machine_report(100);
+    let observed = report["observed_at_ms"].as_u64().unwrap();
+    report["slot_availability"] = json!({
+        "node_id":enrolled.node_id,"boot_id":boot,"observed_at_ms":observed,
+        "unavailable":[
+            {"slot":1,"code":"local_recovery","since_ms":observed,
+             "identity":{"status":"known","attempt_id":uuid::Uuid::new_v4(),
+                "assignment_generation":u64::MAX,"boot_id":uuid::Uuid::new_v4()}},
+            {"slot":2,"code":"local_recovery","since_ms":observed,
+             "identity":{"status":"unknown","missing_evidence":"recovery_in_progress"}},
+            {"slot":4,"code":"local_recovery","since_ms":observed}
+        ]
+    });
+    let (status, body) = post_machine(&h, &enrolled.credential, report.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stored: Value =
+        sqlx::query_scalar("SELECT report FROM node_machine_reports WHERE node_id=$1")
+            .bind(enrolled.node_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, report);
+    let mut conn = pool.acquire().await.unwrap();
+    let slots =
+        aq_machine_control::slot_availability::latest(&mut conn, enrolled.node_id, now_ms(&h))
+            .await
+            .unwrap();
+    assert_eq!(json!(slots.report.unwrap()), report["slot_availability"]);
 }

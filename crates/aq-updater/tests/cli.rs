@@ -2,12 +2,19 @@
 //! `verify-manifest` exit codes, and (with `test-verifier`) the test signing
 //! round trip.
 
+mod common;
+
 use aq_release::{
     HistoryEntry, ImageRefs, Outcome, ProtocolRange, ReleaseManifest, Step, UpdateState,
     UpdateStatus,
 };
 use aq_updater::journal::{InFlight, Journal, JournalState, lock, read_history};
 use chrono::Utc;
+use nix::sys::signal::{
+    Signal::{SIGHUP, SIGINT, SIGTERM},
+    kill,
+};
+use nix::unistd::Pid;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -324,6 +331,7 @@ fn bad_config_exits_2() {
 
 #[test]
 fn run_once_with_nothing_to_do_publishes_idle_status() {
+    skip_without_spool_group!();
     let h = H::new();
     // A stale marker from a crash, and a malformed request.
     let spool = h.state_dir.join("spool");
@@ -358,6 +366,7 @@ fn assert_idle_rejection(state_dir: &Path, spool: &Path) {
 
 #[test]
 fn run_once_keeps_maintenance_for_needs_operator() {
+    skip_without_spool_group!();
     let h = H::new();
     seed_needs_operator(&h.state_dir);
     let o = h.run(&["run", "--once"]);
@@ -508,6 +517,7 @@ fn status_escapes_control_characters_in_history() {
 
 #[test]
 fn run_once_exits_with_a_stuck_request_entry() {
+    skip_without_spool_group!();
     let h = H::new();
     let requests = h.state_dir.join("spool/requests");
     std::fs::create_dir_all(requests.join("x.json")).unwrap();
@@ -584,26 +594,19 @@ fn spawn_with_path(h: &H, bin: &Path, args: &[&str]) -> std::process::Child {
         .unwrap()
 }
 
-fn signal(pid: u32, sig: &str) {
-    let ok = Command::new("kill")
-        .args([sig, &pid.to_string()])
-        .status()
-        .unwrap()
-        .success();
-    assert!(ok, "kill {sig} {pid}");
-}
-
 /// Ctrl-C, a dropped SSH session or a SIGTERM during a manual install never
 /// kill aq-updater mid-operation: the running docker command completes and
 /// its outcome is recorded.
 #[test]
 fn install_finishes_through_interrupts() {
+    skip_without_spool_group!();
     let h = H::new();
     let bin = slow_docker(&h.root, "pull");
     let child = spawn_with_path(&h, &bin, &["install", "1.2.3"]);
     wait_for(&h.root.join("started"), "docker pull to start");
-    for sig in ["-INT", "-HUP", "-TERM", "-INT"] {
-        signal(child.id(), sig);
+    let pid = Pid::from_raw(child.id().try_into().unwrap());
+    for sig in [SIGINT, SIGHUP, SIGTERM, SIGINT] {
+        kill(pid, sig).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     let o = child.wait_with_output().unwrap();
@@ -633,6 +636,7 @@ fn install_finishes_through_interrupts() {
 /// installed state format (a `docker compose exec`).
 #[test]
 fn restore_previous_finishes_through_interrupts() {
+    skip_without_spool_group!();
     let h = H::new();
     let bin = slow_docker(&h.root, "compose");
     {
@@ -647,8 +651,9 @@ fn restore_previous_finishes_through_interrupts() {
     }
     let child = spawn_with_path(&h, &bin, &["restore-previous"]);
     wait_for(&h.root.join("started"), "docker compose to start");
-    for sig in ["-HUP", "-INT", "-TERM"] {
-        signal(child.id(), sig);
+    let pid = Pid::from_raw(child.id().try_into().unwrap());
+    for sig in [SIGHUP, SIGINT, SIGTERM] {
+        kill(pid, sig).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     let o = child.wait_with_output().unwrap();

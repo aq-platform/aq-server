@@ -248,7 +248,7 @@ fn record_run(
 }
 
 /// The array at `key` (or the body itself).
-fn array(v: Value, key: Option<&str>) -> GitHubResult<Vec<Value>> {
+pub(super) fn array(v: Value, key: Option<&str>) -> GitHubResult<Vec<Value>> {
     let v = match key {
         Some(key) => v.get(key).cloned().unwrap_or(Value::Null),
         None => v,

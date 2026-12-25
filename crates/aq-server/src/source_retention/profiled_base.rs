@@ -26,6 +26,14 @@ fn refused() -> AppError {
 fn pending() -> AppError {
     AppError::UpdatesUnavailable("source export remains owned; reconcile original operation".into())
 }
+fn inspection_error(error: AppError) -> AppError {
+    match error {
+        AppError::UpdatesUnavailable(_) => AppError::SourceObservation(
+            aq_role_settings::refusals::SourceFailure::RetentionInspectionUnavailable,
+        ),
+        error => error,
+    }
+}
 fn canonical(value: &impl Serialize) -> Result<Vec<u8>> {
     let mut value = serde_json::to_value(value).map_err(|_| AppError::Internal)?;
     value.sort_all_objects();
@@ -160,6 +168,33 @@ fn matches_reservation(m: &GitManifest, request: &Request) -> bool {
         && m.binding_generation == request.binding_generation
         && m.transfer_id == request.operation_id.to_string()
 }
+fn matches_export_response(
+    manifest: &GitManifest,
+    response: &Value,
+    operation: Uuid,
+) -> Result<bool> {
+    let mut transfer = response.clone();
+    if let Some(coverage) = transfer
+        .as_object_mut()
+        .and_then(|reply| reply.remove("lfs"))
+    {
+        let valid = coverage.as_object().is_some_and(|fields| fields.len() == 3)
+            && coverage["coverage_sha256"]
+                .as_str()
+                .is_some_and(aq_delivery::offer_source::lfs::digest)
+            && coverage["revisions"]
+                .as_u64()
+                .is_some_and(|count| count > 0)
+            && coverage["objects"].as_u64().is_some_and(|count| count > 0);
+        if !valid {
+            return Ok(false);
+        }
+    }
+    manifest
+        .matches_export_response(&transfer, operation)
+        .map_err(|_| refused())
+}
+
 fn verify_manifest(
     request: &Request,
     m: &GitManifest,
@@ -172,9 +207,7 @@ fn verify_manifest(
     if m.caller_correlation != correlation(request) || !m.has_producer() {
         return Err(refused());
     }
-    if !m
-        .matches_export_response(response, request.operation_id)
-        .map_err(|_| AppError::Internal)?
+    if !matches_export_response(m, response, request.operation_id)?
         || canonical(response)?.len() > MAX_MANIFEST
     {
         return Err(refused());
@@ -252,11 +285,30 @@ async fn exchange(rt: &Runtime, request: &Value, cap: usize, timeout: Duration) 
     })?
 }
 async fn inspect(rt: &Runtime, request: &Request) -> Result<Value> {
-    let body = json!({"protocol_version":1,"request_id":format!("profiled-retention-{}",Uuid::new_v4()),"operation":"retention.inspect","repository_id":request.repository_id,"expected_binding_generation":request.binding_generation,"params":{"handle_id":request.operation_id,"limit":1},"deadline_ms":5000});
-    let value = exchange(rt, &body, MAX_RETENTION, Duration::from_secs(5)).await?;
+    // Retention metadata can queue behind Git work on a large store. Use the
+    // configured budget, capped below the 30 s observation lifetime so there is
+    // still time to publish. A failure parks assembly on this exact handle.
+    let deadline_ms = rt.config.git_deadline_ms.min(20_000);
+    let body = json!({"protocol_version":1,"request_id":format!("profiled-retention-{}",Uuid::new_v4()),"operation":"retention.inspect","repository_id":request.repository_id,"expected_binding_generation":request.binding_generation,"params":{"handle_id":request.operation_id,"limit":1},"deadline_ms":deadline_ms});
+    let started = std::time::Instant::now();
+    let value = exchange(rt, &body, MAX_RETENTION, Duration::from_millis(deadline_ms)).await?;
+    tracing::debug!(handle = %request.operation_id, git_method = "retention.inspect",
+        elapsed_ms = started.elapsed().as_millis(), deadline_ms,
+        "source export retention inspected");
     verify_retention(request, &value)?;
     Ok(value)
 }
+/// Read-only recovery of a persisted inspection hold. This grants no launch
+/// authority and never reserves, exports, releases or rewrites retained source.
+pub(crate) async fn probe_retention(state: &AppState, request: &Request) -> Result<()> {
+    request.validate().map_err(|_| refused())?;
+    let _slot = aq_machine_control::limits::EXPORT_INSPECTIONS
+        .enter()
+        .ok_or_else(pending)?;
+    let rt = runtime(state)?;
+    inspect(&rt, request).await.map(|_| ())
+}
+
 /// The caller must persist a token reservation before I/O and hold its owner
 /// through verification and settlement. This returns facts, not launch authority.
 pub async fn verify_export(state: &AppState, token: &ReservedExport) -> Result<VerifiedExport> {
@@ -303,7 +355,7 @@ pub(crate) async fn verify_export_with_slot(
     })?.map_err(|_| pending())?.inspect_err(|error| {
         tracing::warn!(%operation, ?error, "source export file verification failed");
     })?;
-    let retention = inspect(&rt, request).await?;
+    let retention = inspect(&rt, request).await.map_err(inspection_error)?;
     let now = stamp(state)?;
     let expires = observed_at_ms.checked_add(30_000).ok_or_else(refused)?;
     if now < observed_at_ms || now >= expires {
@@ -455,7 +507,19 @@ pub async fn inspect_retained(
     let _slot = aq_machine_control::limits::EXPORT_INSPECTIONS
         .enter()
         .ok_or_else(pending)?;
-    inspect_retained_inner(state, token, fact).await
+    inspect_retained_inner(state, token, fact, false).await
+}
+/// Assembly failures park on an exact handle; worker reads retain their
+/// existing retryable transport error contract.
+pub(crate) async fn inspect_retained_for_offer(
+    state: &AppState,
+    token: &ReservedExport,
+    fact: &VerifiedExport,
+) -> Result<RetentionObservation> {
+    let _slot = aq_machine_control::limits::EXPORT_INSPECTIONS
+        .enter()
+        .ok_or_else(|| inspection_error(pending()))?;
+    inspect_retained_inner(state, token, fact, true).await
 }
 /// Read-only continuing-execution proof. Cold exports cannot consume this gate.
 /// The caller still owns current assignment/auth and post-lock freshness fences.
@@ -478,7 +542,7 @@ pub(crate) async fn inspect_retained_for_prepare(
 ) -> Result<RetentionObservation> {
     tokio::time::timeout(
         Duration::from_secs(2),
-        inspect_retained_inner(state, token, fact),
+        inspect_retained_inner(state, token, fact, false),
     )
     .await
     .map_err(|_| AppError::PhasePrepareUnavailable {
@@ -498,14 +562,21 @@ async fn inspect_retained_inner(
     state: &AppState,
     token: &ReservedExport,
     fact: &VerifiedExport,
+    for_offer: bool,
 ) -> Result<RetentionObservation> {
     fact.validate_for(token)?;
     let rt = runtime(state)?;
     let start = stamp(state)?;
-    let inspection = inspect(&rt, token.request()).await?;
+    let inspection = inspect(&rt, token.request()).await;
+    let inspection = if for_offer {
+        inspection.map_err(inspection_error)?
+    } else {
+        inspection?
+    };
     let end = stamp(state)?;
     let expires = start.checked_add(30_000).ok_or_else(refused)?;
     if end < start || end >= expires {
+        // The observation expired. Retry the read using the same verified export.
         return Err(pending());
     }
     let observation = RetentionObservation {
@@ -557,6 +628,7 @@ impl ChunkRange {
     }
 }
 /// Bounded I/O; route fences authority/retention and workers verify the whole artifact digest.
+/// The file gate lets workers download a linked base while offer exports queue for bulk I/O.
 pub(crate) async fn read_chunk(
     state: &AppState,
     linked: &LinkedExport,
@@ -569,7 +641,6 @@ pub(crate) async fn read_chunk(
         return Err(refused());
     }
     let rt = runtime(state)?;
-    let _bulk = rt.bulk.try_acquire().map_err(|_| pending())?;
     let slot = file_slot()?;
     let root = rt.config.git_root.clone();
     let fact = fact.clone();

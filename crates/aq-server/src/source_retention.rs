@@ -21,7 +21,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{Postgres, Row, Transaction};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -59,6 +59,8 @@ pub struct Runtime {
     pub config: SourceRetentionConfig,
     bulk: Semaphore,
     finalize_gate: tokio::sync::Mutex<()>,
+    /// `global.git_admission_limits` was written ([`admission::run`]).
+    admission_changed: tokio::sync::Notify,
 }
 impl Runtime {
     pub fn new(config: SourceRetentionConfig) -> anyhow::Result<Self> {
@@ -88,6 +90,7 @@ impl Runtime {
         Ok(Self {
             bulk: Semaphore::new(config.bulk_concurrency),
             finalize_gate: tokio::sync::Mutex::new(()),
+            admission_changed: tokio::sync::Notify::new(),
             config,
         })
     }
@@ -142,6 +145,18 @@ pub fn admin_routes() -> Router<AppState> {
             "/api/projects/{project}/source-transfers/{transfer}/reconcile",
             post(finalize::reconcile),
         )
+        .route(
+            "/api/source-retention/lfs-backups",
+            post(lfs::backup::capture_route),
+        )
+        .route(
+            "/api/source-retention/lfs-backups/{backup}/restore",
+            post(lfs::backup::restore_route),
+        )
+        .route(
+            "/api/source-retention/lfs-backups/{backup}/release",
+            post(lfs::backup::release_route),
+        )
         .layer(DefaultBodyLimit::max(16384))
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -150,6 +165,8 @@ pub struct BeginRequest {
     pub identity: aq_worker_protocol::NodeIdentity,
     pub operation_id: Uuid,
     pub manifest: TransferManifest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_sequence: Option<i64>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -179,11 +196,14 @@ mod base;
 mod confirmation;
 mod finalize;
 mod reconciliation;
+pub(crate) mod task_ref;
 use aq_delivery::source_transport::{GitManifest, RetentionRecord, successful_reply};
 mod upload;
 use base::{base_download, base_status, provision_base};
 pub use confirmation::{RecordedSourceConfirmation, load_confirmed_locked};
-pub(crate) use confirmation::{first_confirmed_locked, first_for_report_locked};
+pub(crate) use confirmation::{
+    first_confirmed_locked, first_for_report_locked, latest_for_attempt_locked, lost_checkpoint,
+};
 use finalize::finalize;
 use upload::{begin, chunk, status};
 
@@ -318,6 +338,7 @@ fn check_manifest(
 
 struct Transfer {
     manifest: TransferManifest,
+    checkpoint_sequence: Option<i64>,
     op: Uuid,
     manifest_offset: u64,
     bundle_offset: u64,
@@ -327,7 +348,7 @@ struct Transfer {
     receipt: Option<CentralRetentionReceipt>,
 }
 async fn transfer(tx: &mut Transaction<'_, Postgres>, node: Uuid, id: Uuid) -> Result<Transfer> {
-    let r=sqlx::query("SELECT manifest,attempt_id,repository_id,artifact_id,import_operation_id,manifest_offset,bundle_offset,state,dispatch_intent,staging_released,receipt FROM source_transfers WHERE transfer_id=$1 AND node_id=$2 FOR UPDATE").bind(id).bind(node).fetch_optional(&mut **tx).await.map_err(internal)?.ok_or_else(||AppError::NotFound("source transfer not found".into()))?;
+    let r=sqlx::query("SELECT manifest,attempt_id,repository_id,artifact_id,import_operation_id,manifest_offset,bundle_offset,state,dispatch_intent,staging_released,receipt,checkpoint_sequence FROM source_transfers WHERE transfer_id=$1 AND node_id=$2 FOR UPDATE").bind(id).bind(node).fetch_optional(&mut **tx).await.map_err(internal)?.ok_or_else(||AppError::NotFound("source transfer not found".into()))?;
     let manifest: TransferManifest = serde_json::from_value(r.get("manifest")).map_err(internal)?;
     let op: Uuid = r.get("import_operation_id");
     if manifest.transfer_id != id
@@ -340,6 +361,7 @@ async fn transfer(tx: &mut Transaction<'_, Postgres>, node: Uuid, id: Uuid) -> R
     }
     Ok(Transfer {
         manifest,
+        checkpoint_sequence: r.get("checkpoint_sequence"),
         op,
         manifest_offset: r.get::<i64, _>("manifest_offset") as u64,
         bundle_offset: r.get::<i64, _>("bundle_offset") as u64,
@@ -352,6 +374,22 @@ async fn transfer(tx: &mut Transaction<'_, Postgres>, node: Uuid, id: Uuid) -> R
             .transpose()
             .map_err(internal)?,
     })
+}
+
+async fn live_checkpoint_authority(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    a: &crate::execution::authority::AuthorityView,
+) -> Result<()> {
+    use crate::execution::authority::{Kind, require_current_boot};
+    require_current_boot(tx, &a.identity, a.attempt.attempt_id).await?;
+    let now = (state.clock)().timestamp_millis().max(0) as u64;
+    if a.kind != Kind::ProfiledV1 || a.retention_released || !a.running_at(now) {
+        return Err(conflict(
+            "live checkpoint requires a running managed attempt",
+        ));
+    }
+    Ok(())
 }
 fn response(id: Uuid, t: &Transfer) -> TransferStatus {
     TransferStatus {
@@ -418,4 +456,7 @@ pub mod profiled_base;
 
 pub mod result_retention;
 
+pub mod admission;
 pub mod gc;
+
+pub(crate) mod lfs;

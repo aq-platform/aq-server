@@ -2121,6 +2121,13 @@
                   "minLength": 1,
                   "type": "string"
                 },
+                "input": {
+                  "description": "Whether the comment is input: something new the task's next attempt can\nact on. It ends the holds that wait for input and lets delivery decide\nagain; a status note does neither. Omitted, a person's comment is input\nand a supervisor's is not.",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
                 "operation_id": {
                   "format": "uuid",
                   "type": "string"
@@ -2505,6 +2512,15 @@
                   "default": false,
                   "description": "Make the subject, held at a limit an owner retry overrides, wait for the blocker instead:\nafter the edge is added, the hold's override is recorded, and the task is replaced once\nthe blocker completes. A task without such a hold is refused and no edge is added.",
                   "type": "boolean"
+                },
+                "why": {
+                  "description": "What the task consumes from the blocker. Omitted means ordering only.",
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [
@@ -2514,6 +2530,108 @@
                 "blocker_id"
               ],
               "title": "DependencyAdd",
+              "type": "object"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ]
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "task.dependency.cross_project.add"
+            },
+            "payload": {
+              "$id": "urn:aq:dashboard-actions:1:task.dependency.cross_project.add:payload",
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "blocker_id": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "blocker_project_id": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "expected_version": {
+                  "pattern": "^[1-9][0-9]{0,18}$",
+                  "type": "string"
+                },
+                "operation_id": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "project_id": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "resume_held": {
+                  "default": false,
+                  "description": "Replace a resumable limit hold with a wait on the blocker.",
+                  "type": "boolean"
+                },
+                "why": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "operation_id",
+                "project_id",
+                "expected_version",
+                "blocker_project_id",
+                "blocker_id"
+              ],
+              "title": "Add",
+              "type": "object"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ]
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "task.dependency.cross_project.remove"
+            },
+            "payload": {
+              "$id": "urn:aq:dashboard-actions:1:task.dependency.cross_project.remove:payload",
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "edge_id": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "expected_version": {
+                  "pattern": "^[1-9][0-9]{0,18}$",
+                  "type": "string"
+                },
+                "operation_id": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "project_id": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "operation_id",
+                "project_id",
+                "expected_version",
+                "edge_id"
+              ],
+              "title": "Remove",
               "type": "object"
             }
           },
@@ -2544,6 +2662,14 @@
                   "pattern": "^[1-9][0-9]{0,18}$",
                   "type": "string"
                 },
+                "finding_id": {
+                  "description": "An agent finding to record in the Graph history as the reason.",
+                  "format": "uuid",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "operation_id": {
                   "format": "uuid",
                   "type": "string"
@@ -2551,6 +2677,15 @@
                 "project_id": {
                   "format": "uuid",
                   "type": "string"
+                },
+                "replacement_why": {
+                  "description": "Replace the edge atomically with a new why, keeping both endpoints.",
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [
@@ -2669,6 +2804,15 @@
                     "target": {
                       "format": "uuid",
                       "type": "string"
+                    },
+                    "why": {
+                      "description": "What the target consumes from the source. Omitted means ordering only.",
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "type": [
+                        "string",
+                        "null"
+                      ]
                     }
                   },
                   "required": [
@@ -2945,6 +3089,107 @@
         {
           "properties": {
             "kind": {
+              "const": "task.pause"
+            },
+            "payload": {
+              "$defs": {
+                "Until": {
+                  "additionalProperties": false,
+                  "description": "The merge, deploy or task a pause or a delivery hold waits for (self-repair R10). AQ ends\nthe pause or hold when it has happened. It names exactly one of `task_id`, `pull_request`\nand `commit`: `task` waits for the task to close, `merge` for the task's or the numbered\npull request's merge, and `deploy` for that merge, or the commit, to run in the deployed\nserver. `project_id` is the project of the task or pull request (default: the held task's).",
+                  "properties": {
+                    "commit": {
+                      "pattern": "^[0-9a-f]{40}$",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "on": {
+                      "$ref": "#/$defs/UntilEvent"
+                    },
+                    "project_id": {
+                      "format": "uuid",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "pull_request": {
+                      "format": "int64",
+                      "maximum": 1000000000,
+                      "minimum": 1,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "task_id": {
+                      "format": "uuid",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "on"
+                  ],
+                  "type": "object"
+                },
+                "UntilEvent": {
+                  "enum": [
+                    "merge",
+                    "deploy",
+                    "task"
+                  ],
+                  "type": "string"
+                }
+              },
+              "$id": "urn:aq:dashboard-actions:1:task.pause:payload",
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "description": "`task.pause`: no attempt of the task starts until `task.resume`, or until the event\n`until` names has happened.",
+              "properties": {
+                "expected_version": {
+                  "pattern": "^[1-9][0-9]{0,18}$",
+                  "type": "string"
+                },
+                "operation_id": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "project_id": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "until": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/Until"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "operation_id",
+                "project_id",
+                "expected_version"
+              ],
+              "title": "TaskPause",
+              "type": "object"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ]
+        },
+        {
+          "properties": {
+            "kind": {
               "const": "task.reopen"
             },
             "payload": {
@@ -3035,13 +3280,50 @@
         {
           "properties": {
             "kind": {
+              "const": "task.resume"
+            },
+            "payload": {
+              "$id": "urn:aq:dashboard-actions:1:task.resume:payload",
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "expected_version": {
+                  "pattern": "^[1-9][0-9]{0,18}$",
+                  "type": "string"
+                },
+                "operation_id": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "project_id": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "operation_id",
+                "project_id",
+                "expected_version"
+              ],
+              "title": "Execution",
+              "type": "object"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ]
+        },
+        {
+          "properties": {
+            "kind": {
               "const": "task.retry"
             },
             "payload": {
               "$id": "urn:aq:dashboard-actions:1:task.retry:payload",
               "$schema": "https://json-schema.org/draft/2020-12/schema",
               "additionalProperties": false,
-              "description": "`task.retry`: the owner releases a settled attempt for a replacement attempt. With `fresh`\nthe task instead starts from the project's current pinned source under the current binding,\na first attempt rather than a replacement; only for a task held by\n`replacement_project_revision_changed`. `enqueue` explicitly authorizes delivery\nafter a supervisor dequeue, once this retry is confirmed.",
+              "description": "`task.retry`: rerunnable delivery holds return a delivery_rerun receipt. Verified\nsource conflicts, or an owner reason overriding an exhausted lineage retry budget,\nrelease a replacement from the retained task branch head to integrate current main.\nA source conflict is verified when delivery recorded a pull request conflict for the\nheld result, or when a retry with an owner reason or `source_conflict` finds that the\nheld result's retained head uses a migration number the latest synced main already\ntook. Such a retry releases one integration replacement whatever delivery held the\nresult for (returns_exhausted, publish_conflict, a policy hold), keeps the result, its\npull request and supervisor queue holds, keeps the delivery return count, and names the\nconflict in its receipts (`source_conflict`, `source_conflict_main`).\nThe owner releases a settled attempt for a replacement attempt. With `fresh`\nthe task instead starts from the project's current pinned source under the current binding,\na first attempt rather than a replacement; only for a task held by\n`replacement_project_revision_changed`. `enqueue` explicitly authorizes delivery\nafter a supervisor dequeue, once this retry is confirmed.",
               "properties": {
                 "enqueue": {
                   "description": "Explicitly allow delivery to enqueue after a recorded supervisor dequeue.",
@@ -3061,6 +3343,10 @@
                 "project_id": {
                   "format": "uuid",
                   "type": "string"
+                },
+                "source_conflict": {
+                  "description": "Assert that the held result's retained head conflicts with current main. The retry\nverifies it against the latest synced main and refuses with\n`source_conflict_unverifiable` or `source_conflict_not_found` instead of rerunning\ndelivery when it cannot.",
+                  "type": "boolean"
                 }
               },
               "required": [
@@ -3799,6 +4085,71 @@
       ],
       "type": "object"
     },
+    "DeliveryReason": {
+      "description": "Why a message is held, expired or failed.",
+      "oneOf": [
+        {
+          "const": "not_claimed",
+          "description": "No worker claimed the message before `claim_deadline`.",
+          "type": "string"
+        },
+        {
+          "const": "attempt_ended",
+          "description": "The recipient attempt ended or its launch binding was revoked first.",
+          "type": "string"
+        },
+        {
+          "const": "delivery_unknown",
+          "description": "The worker reported that the harness may or may not have received it.",
+          "type": "string"
+        },
+        {
+          "const": "inbox_only",
+          "description": "A nudge stored inbox-only: input was unknown or a human held the pane.",
+          "type": "string"
+        }
+      ]
+    },
+    "DeliveryState": {
+      "description": "Where one session-addressed mailbox message is on its way to the agent.",
+      "oneOf": [
+        {
+          "const": "queued",
+          "description": "Accepted and waiting for the session's worker to claim it.",
+          "type": "string"
+        },
+        {
+          "const": "claimed",
+          "description": "The worker received it and has not yet handed it to the harness.",
+          "type": "string"
+        },
+        {
+          "const": "handed_to_harness",
+          "description": "The worker handed it to the harness; the agent has not acknowledged it.",
+          "type": "string"
+        },
+        {
+          "const": "delivered",
+          "description": "The agent recorded a `received` or `read` receipt.",
+          "type": "string"
+        },
+        {
+          "const": "held",
+          "description": "Kept in the inbox and never injected (see `reason`).",
+          "type": "string"
+        },
+        {
+          "const": "expired",
+          "description": "Not claimed within the claim bound. A later claim still moves it on.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "It will not reach the session automatically (see `reason`).",
+          "type": "string"
+        }
+      ]
+    },
     "Dependency": {
       "additionalProperties": false,
       "properties": {
@@ -3813,6 +4164,15 @@
         "target": {
           "format": "uuid",
           "type": "string"
+        },
+        "why": {
+          "description": "What the target consumes from the source. Omitted means ordering only.",
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -3998,6 +4358,61 @@
       ],
       "description": "One scalar run input."
     },
+    "MessageDelivery": {
+      "additionalProperties": false,
+      "properties": {
+        "accepted_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "claim_deadline": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "When a message still unclaimed is reported `expired`."
+        },
+        "message_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DeliveryReason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "receipt": {
+          "description": "The agent's receipt (`received` or `read`), when one exists.",
+          "pattern": "^(received|read)$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/DeliveryState"
+        },
+        "updated_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When the current state was recorded (handoff, receipt or failure)."
+        }
+      },
+      "required": [
+        "message_id",
+        "state",
+        "accepted_at",
+        "claim_deadline"
+      ],
+      "type": "object"
+    },
     "MilestoneCaptureInput": {
       "additionalProperties": false,
       "properties": {
@@ -4070,6 +4485,14 @@
           "maxItems": 100,
           "type": "array"
         },
+        "blocking_refs": {
+          "description": "Non-confirmed only: the subjects that blocked the operation, for example the attempt\nthat holds the task or the blocker that is not visible. Absent when nothing names one.",
+          "items": {
+            "$ref": "#/$defs/EntityRef"
+          },
+          "maxItems": 8,
+          "type": "array"
+        },
         "created_at": {
           "$ref": "#/$defs/Timestamp"
         },
@@ -4081,6 +4504,17 @@
           "maxProperties": 32,
           "type": "object"
         },
+        "delivery": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MessageDelivery"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Delivery of the message a confirmed `session.message.send` or `session.nudge`\nqueued, observed when the operation is returned. `confirmed` means only that\nthe message is queued in the session mailbox; this says whether it reached\nthe session. Absent for other kinds. Never part of the retained receipt."
+        },
         "disposition": {
           "$ref": "#/$defs/Disposition"
         },
@@ -4089,7 +4523,7 @@
           "type": "string"
         },
         "reason": {
-          "description": "Why a `rejected` operation was refused, when its domain owner names a reason (absent\notherwise). `busy`: the owner's rows were contended, nothing was changed, and a new\nsubmission may succeed.",
+          "description": "Why a non-confirmed operation did not confirm, when its domain owner names a reason (absent\notherwise). `busy`: the owner's rows were contended, nothing was changed, and a new\nsubmission may succeed.",
           "maxLength": 64,
           "minLength": 1,
           "pattern": "^[a-z][a-z0-9_]*$",
@@ -4114,6 +4548,16 @@
         },
         "scope": {
           "$ref": "#/$defs/Scope"
+        },
+        "settle_command": {
+          "description": "Non-confirmed only: the command that settles the first blocking subject, when one does\n(for example `attempt.cancel` for a running attempt that holds the task).",
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "subject_refs": {
           "items": {
@@ -4354,6 +4798,57 @@
     },
     "Timestamp": {
       "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+      "type": "string"
+    },
+    "Until": {
+      "additionalProperties": false,
+      "description": "The merge, deploy or task a pause or a delivery hold waits for (self-repair R10). AQ ends\nthe pause or hold when it has happened. It names exactly one of `task_id`, `pull_request`\nand `commit`: `task` waits for the task to close, `merge` for the task's or the numbered\npull request's merge, and `deploy` for that merge, or the commit, to run in the deployed\nserver. `project_id` is the project of the task or pull request (default: the held task's).",
+      "properties": {
+        "commit": {
+          "pattern": "^[0-9a-f]{40}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "on": {
+          "$ref": "#/$defs/UntilEvent"
+        },
+        "project_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pull_request": {
+          "format": "int64",
+          "maximum": 1000000000,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "task_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "on"
+      ],
+      "type": "object"
+    },
+    "UntilEvent": {
+      "enum": [
+        "merge",
+        "deploy",
+        "task"
+      ],
       "type": "string"
     },
     "Verdict": {

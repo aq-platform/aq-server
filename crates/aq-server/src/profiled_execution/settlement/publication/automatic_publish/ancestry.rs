@@ -13,6 +13,7 @@ use aq_delivery::{
     source_checks::hex40,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 mod external;
 mod granted;
@@ -21,10 +22,8 @@ pub use aq_delivery::retained_publication::MERGE_IN_FLIGHT;
 pub(crate) use external::settle_external;
 pub use granted::PUBLICATION_IN_FLIGHT;
 pub(crate) use granted::fence_recovery_settlement;
-#[cfg(feature = "supervisor_full_access")]
 pub(crate) use granted::recovery_candidate;
 pub(in crate::profiled_execution::settlement) use retained::current_landing;
-#[cfg(feature = "supervisor_full_access")]
 pub(crate) use retained::recovery_candidate as retained_recovery_candidate;
 
 /// The owner's receipt: the exact original result it binds, the published main
@@ -78,7 +77,6 @@ pub(crate) async fn observe(
             "operation ID, exact heads and executed CI commands required".into(),
         ));
     }
-    #[cfg(feature = "supervisor_full_access")]
     if crate::stall::followthrough::RECOVERY
         .try_with(|r| r.operation != o.operation_id || r.attempt != o.attempt_id)
         .unwrap_or(false)
@@ -206,7 +204,15 @@ async fn verify_change(
     git: &GitTarget,
     o: &Observation,
 ) -> Result<Verdict> {
-    verify_history(state, patch_base, git, &o.original_head, &o.published_head).await
+    verify_history(
+        state,
+        patch_base,
+        git,
+        &o.original_head,
+        &o.published_head,
+        None,
+    )
+    .await
 }
 
 async fn verify_history(
@@ -215,6 +221,7 @@ async fn verify_history(
     git: &GitTarget,
     original_head: &str,
     published_head: &str,
+    review: Option<&BTreeMap<String, String>>,
 ) -> Result<Verdict> {
     let socket = &state
         .source_retention
@@ -241,6 +248,7 @@ async fn verify_history(
                 original_head,
                 original_head,
                 published_head,
+                review,
             )
             .await
         }
@@ -258,31 +266,43 @@ async fn verify_survival(
     original_head: &str,
     integrated_head: &str,
     published_head: &str,
+    review: Option<&BTreeMap<String, String>>,
 ) -> Result<Verdict> {
     let repository = diff_patch::Repository {
         repository_id: git.repository_id,
         binding_generation: git.binding_generation,
     };
-    let read = |base: &str, target: &str| {
-        let (base, target) = (base.to_owned(), target.to_owned());
-        async move {
-            let range = CommitRange {
-                base: &base,
-                target: &target,
-            };
-            diff_patch::read(socket, repository, range, MAX_PATCH_BYTES).await
-        }
+    let range = CommitRange {
+        base,
+        target: original_head,
     };
-    let original = read(base, original_head).await;
+    // For independent delivery, exact tree entries can prove the entire
+    // change survived without materializing binary patches. Keep the normal
+    // patch and overlap review for any inconclusive or contested comparison.
+    if review.is_some_and(BTreeMap::is_empty)
+        && let Ok(Some(proof)) =
+            diff_patch::unchanged_paths(socket, repository, range, published_head).await
+    {
+        return Ok(Verdict::Delivered {
+            patches: json!({"later_path_proof":proof}),
+        });
+    }
+    let original = diff_patch::read(socket, repository, range, MAX_PATCH_BYTES).await;
     let later = if integrated_head == published_head {
         Ok(None)
     } else {
-        read(integrated_head, published_head).await.map(Some)
+        let later = CommitRange {
+            base: integrated_head,
+            target: published_head,
+        };
+        diff_patch::read(socket, repository, later, MAX_PATCH_BYTES)
+            .await
+            .map(Some)
     };
     let (original, later) = match (original, later) {
         (Ok(original), Ok(later)) => (original, later),
-        (Ok(original), Err(PatchError::LimitExceeded { .. })) => {
-            return match diff_patch::unchanged_paths(socket, repository, &original, published_head)
+        (Ok(original), Err(PatchError::LimitExceeded { .. })) if !original.bytes.is_empty() => {
+            return match diff_patch::unchanged_paths(socket, repository, range, published_head)
                 .await
             {
                 Ok(Some(proof)) => Ok(Verdict::Delivered {
@@ -308,19 +328,38 @@ async fn verify_survival(
         }
     };
     let later_bytes = later.as_ref().map_or(&[][..], |p| p.bytes.as_slice());
-    // Judged per path, mode and blob; anything not exact stays held.
+    // Only independent acceptance carries a review. Automatic settlement
+    // always holds ambiguous edits, even when the paths are reviewable.
+    let mut patches = json!({"original_sha256":original.sha256,"later_sha256":later.as_ref().map_or("",|p| p.sha256.as_str())});
     match survival(&original.bytes, later_bytes) {
         Survival::Intact => {}
         Survival::Reverted { path } => {
             return Ok(Verdict::Held(REVERTED, json!({"path":path})));
         }
         Survival::Unverifiable { path, why } => {
-            return Ok(Verdict::Held(UNVERIFIABLE, json!({"path":path,"why":why})));
+            let Some(evidence) = review else {
+                return Ok(Verdict::Held(UNVERIFIABLE, json!({"path":path,"why":why})));
+            };
+            let Ok(paths) =
+                aq_delivery::delivered_ancestry::reviewable_overlaps(&original.bytes, later_bytes)
+            else {
+                return Ok(Verdict::Held(UNVERIFIABLE, json!({"path":path,"why":why})));
+            };
+            if paths.len() != evidence.len()
+                || paths.iter().any(|p| !evidence.contains_key(&p.path))
+            {
+                return Ok(Verdict::Held(
+                    UNVERIFIABLE,
+                    json!({
+                        "action":"Review the later edits against the criteria. If preserved, supply reviewed_paths for exactly these paths to result.delivery.independent.accept",
+                        "overlaps":paths
+                    }),
+                ));
+            }
+            patches["reviewed_paths"] = json!(evidence);
         }
     }
-    Ok(Verdict::Delivered {
-        patches: json!({"original_sha256":original.sha256,"later_sha256":later.map(|p| p.sha256).unwrap_or_default()}),
-    })
+    Ok(Verdict::Delivered { patches })
 }
 
 /// Task 98fd1031: whether the independently delivered change `base..head`
@@ -333,6 +372,7 @@ pub(crate) async fn verify_delivered_change(
     state: &AppState,
     git: &GitTarget,
     (base, head, published): (&str, &str, &str),
+    review: &BTreeMap<String, String>,
 ) -> Result<std::result::Result<Value, (&'static str, Value)>> {
     let socket = &state
         .source_retention
@@ -356,11 +396,19 @@ pub(crate) async fn verify_delivered_change(
     }
     // Main fast-forwarded to the delivered head itself: nothing came later.
     let verdict = if head == published {
-        verify_survival(socket, git, base, head, head, published).await?
+        verify_survival(socket, git, base, head, head, published, Some(review)).await?
     } else {
-        verify_history(state, Some(base), git, head, published).await?
+        verify_history(state, Some(base), git, head, published, Some(review)).await?
     };
     Ok(match verdict {
+        Verdict::Delivered { ref patches }
+            if !review.is_empty() && patches.get("reviewed_paths").is_none() =>
+        {
+            Err((
+                UNVERIFIABLE,
+                json!("no reviewed_paths expected for this change"),
+            ))
+        }
         Verdict::Delivered { patches } => Ok(patches),
         Verdict::Held(reason, detail) => Err((reason, detail)),
     })

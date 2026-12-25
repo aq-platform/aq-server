@@ -14,21 +14,6 @@ const ROUTING_ENABLED: &str = "global.routing.enabled";
 const AVAILABILITY: &str = "global.availability";
 
 impl Fixture {
-    async fn legacy_command(
-        &self,
-        token: Option<&str>,
-        name: &str,
-        params: Value,
-    ) -> (StatusCode, Value) {
-        self.request(
-            token,
-            "POST",
-            &format!("/api/v1/commands/{name}"),
-            json!({"params": params, "operation_id": Uuid::new_v4()}),
-        )
-        .await
-    }
-
     async fn global_actor(&self) -> Uuid {
         sqlx::query_scalar("SELECT c.actor_id FROM supervisor_controls c JOIN global_supervisor_conversation g USING(conversation_id)")
             .fetch_one(&self.pool).await.unwrap()
@@ -98,9 +83,9 @@ async fn an_internal_work_purpose_set_changes_that_purpose_only() {
         "standard-high"
     );
 
-    // The legacy read shows the same value and revision.
+    // The dashboard REST read shows the same value and revision.
     let legacy = ok(f
-        .legacy_command(None, "internal.settings.show", json!({}))
+        .request(None, "GET", "/api/settings/internal-work", Value::Null)
         .await);
     assert_eq!(legacy["revision"], second["revision"]);
     assert_eq!(legacy["overrides"]["result_processing"], "standard-high");
@@ -142,7 +127,7 @@ async fn an_internal_work_purpose_set_changes_that_purpose_only() {
         )
         .await);
     let legacy = ok(f
-        .legacy_command(None, "internal.settings.show", json!({}))
+        .request(None, "GET", "/api/settings/internal-work", Value::Null)
         .await);
     assert_eq!(legacy["revision"], cleared["revision"]);
     assert!(
@@ -194,7 +179,12 @@ async fn the_routing_switch_is_fenced_and_journaled() {
         json!([{"key": ROUTING_ENABLED, "message": reason}])
     );
     let (status, legacy) = f
-        .legacy_command(None, "routing.set", json!({"enabled": true}))
+        .request(
+            None,
+            "POST",
+            "/api/settings/routing",
+            json!({"enabled": true}),
+        )
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{legacy}");
     assert!(legacy.to_string().contains(reason), "{legacy}");
@@ -233,15 +223,18 @@ async fn the_routing_switch_is_fenced_and_journaled() {
         .unwrap();
     assert_eq!(updated_by, Some(f.owner));
 
-    // The legacy set applies at the current revision.
+    // The dashboard REST set applies at the current revision.
     sqlx::query("UPDATE routing_state SET enabled=TRUE")
         .execute(&f.pool)
         .await
         .unwrap();
-    ok(
-        f.legacy_command(None, "routing.set", json!({"enabled": false}))
-            .await,
-    );
+    ok(f.request(
+        None,
+        "POST",
+        "/api/settings/routing",
+        json!({"enabled": false}),
+    )
+    .await);
     assert_eq!(
         f.get(None, ROUTING).await["revision"],
         (revision + 2).to_string()
@@ -268,6 +261,7 @@ async fn the_global_supervisor_sets_a_project_supervisor_level_but_not_its_own()
         .expect("a level candidate a supervisor runs");
     let selection =
         json!({"profile_id": choice["profile_id"], "candidate_id": choice["candidate_id"]});
+    crate::common::supervisor::seed_control_history(&f.pool, f.owner).await;
     let key = format!("global.supervisors.{conversation}");
     let field = format!("{key}.intelligence_profile");
     let read = f.get(Some(&token), &key).await;
@@ -375,7 +369,7 @@ async fn a_playbook_source_record_is_read_only_and_names_the_register_command() 
         );
         assert_eq!(refused["use"], "playbook.source.register");
     }
-    // The built-in source's document is the server's (global.documents.routing).
+    // The built-in source's text changes in the playbook library.
     assert_refusal(
         f.command(
             None,

@@ -72,7 +72,13 @@ fn task_and_worker_summary(kind: &str) -> Option<&'static str> {
         "task.complete" => "Close an active task by hand, with a reason, when no attempt holds it",
         "task.delete" => "Delete a task and its relationships; its history is kept",
         "task.dependency.add" => {
-            "Make one task block another; with resume_held, a task held at a limit waits on it instead"
+            "Same-project dependency. Add a blocker while a stopped or finished attempt holds the task (including result_ready and replacement_facts_ready); the next admission waits. Use resume_held only to override an eligible limit hold. Non-confirmed reasons: task_held_by_attempt (running cross-project subject; blocking_refs names the attempt, settle_command attempt.cancel), version_mismatch, blocker_not_visible, project_disabled, busy, graph_rejected, dependency_conflict, invalid_dependency, operation_pending, effect_unknown, or the specific limit/safety hold code."
+        }
+        "task.dependency.cross_project.add" => {
+            "Cross-project dependency. Add a blocker while a stopped or finished attempt holds the task (including result_ready and replacement_facts_ready); the next admission waits. Use resume_held only to override an eligible limit hold. Non-confirmed reasons: task_held_by_attempt (running cross-project subject; blocking_refs names the attempt, settle_command attempt.cancel), version_mismatch, blocker_not_visible, project_disabled, busy, graph_rejected, dependency_conflict, invalid_dependency, operation_pending, effect_unknown, or the specific limit/safety hold code."
+        }
+        "task.dependency.cross_project.remove" => {
+            "Remove a cross-project blocking dependency from a task"
         }
         "task.dependency.remove" => "Remove a blocking dependency between two tasks",
         "task.parent.set" => {
@@ -83,8 +89,12 @@ fn task_and_worker_summary(kind: &str) -> Option<&'static str> {
             "Reopen an unattempted task, or recover a completed task by naming its unretained result and giving a reason"
         }
         "task.reprioritize" => "Set a task's priority (higher runs first)",
+        "task.pause" => {
+            "Pause a task, with a reason: no attempt of it starts until task.resume; a running attempt continues. Name what the pause waits for in until (a merge, a deploy or a task) whenever it waits for one: AQ then ends the pause by itself when that has happened"
+        }
+        "task.resume" => "End a task's pause, with a reason, so AQ offers it again",
         "task.retry" => {
-            "Release a settled attempt for replacement; with enqueue=true, explicitly allow delivery after a supervisor dequeue; with fresh, use current source after a changed binding or unpublished delivery. Local fast-forward recovery supplies the retained patch and original criteria to one integration attempt; result.integration.check records its separate CI receipt"
+            "Release a settled attempt for replacement from the retained task branch head to integrate current main for a verified source conflict or an owner retry with reason overriding an exhausted lineage retry budget; a held result whose retained head has a recorded pull request conflict, or a migration number the latest synced main already took (checked with an owner reason or source_conflict=true), gets one integration replacement whatever delivery held it for, keeping its pull request, queue holds and return count, with source_conflict receipts; source_conflict=true refuses with source_conflict_unverifiable or source_conflict_not_found when the conflict cannot be shown; rerunnable delivery holds return delivery_rerun and start no agent; with enqueue=true, explicitly allow delivery after a supervisor dequeue; with fresh, use current source after a changed binding or unpublished delivery. Local fast-forward recovery supplies the retained patch and original criteria to one integration attempt; result.integration.check records its separate CI receipt"
         }
         "task.needs.set" => {
             "Set or clear a task’s environment capabilities before admission or after stopped work is reconciled"

@@ -39,6 +39,11 @@ pub struct Config {
         deserialize_with = "crate::intelligence::config::deserialize_registry"
     )]
     pub intelligence: Option<std::sync::Arc<crate::intelligence::config::LoadedRegistry>>,
+    /// Optional exact, existing AG bundle qualification for the additional
+    /// native terminal recipe. The headless adapter remains independently valid.
+    #[cfg(feature = "provider_records")]
+    #[serde(default)]
+    pub antigravity_native_terminal_for: Option<aq_selection::ArtifactRef>,
     /// Spec 0022 §2: the registry and definitions generated from provider
     /// records, rebuilt at the admission fence. Never configured.
     #[cfg(feature = "provider_records")]
@@ -56,10 +61,6 @@ pub struct Config {
     /// C3b environment template allowlist (C4); absent means no sandbox pins.
     #[serde(default, deserialize_with = "aq_environment_templates::deserialize")]
     pub templates: Option<std::sync::Arc<aq_environment_templates::Allowlist>>,
-    /// Spec 0017 §6.4: the AQ base template, recorded at startup.
-    #[cfg(feature = "project_environments")]
-    #[serde(default)]
-    pub environment_base: Option<aq_environments::commands::Base>,
     #[serde(default)]
     pub intelligence_preferences_file: Option<PathBuf>,
     pub format_version: u32,
@@ -124,6 +125,9 @@ pub enum Environment {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
+    /// One discovery and catalog overlay, shared by human routes and the bridge.
+    #[serde(skip)]
+    pub(crate) plugins: std::sync::OnceLock<crate::plugin_assets::Startup>,
     #[serde(default = "default_plugins_dir")]
     pub plugins_dir: PathBuf,
     #[serde(default = "default_state_root")]
@@ -533,8 +537,8 @@ mod tests {
             discord_decisions: None,
             profiled_execution: None,
             templates: None,
-            #[cfg(feature = "project_environments")]
-            environment_base: None,
+            #[cfg(feature = "provider_records")]
+            antigravity_native_terminal_for: None,
             #[cfg(feature = "provider_records")]
             provider_records: Default::default(),
             #[cfg(feature = "provider_records")]
@@ -542,6 +546,7 @@ mod tests {
             format_version: 1,
             environment: env,
             server: ServerConfig {
+                plugins: Default::default(),
                 plugins_dir: default_plugins_dir(),
                 state_root: default_state_root(),
                 vault_dir: PathBuf::new(),

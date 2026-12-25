@@ -157,6 +157,13 @@ async fn locked(
     request: &Prepare,
 ) -> Result<Locked, AppError> {
     crate::worker_api::lock_current_node(tx, auth).await?;
+    super::git_grant::workspaces::extensions::fence_locked(
+        state,
+        tx,
+        request.binding.attempt_id,
+        auth.id(),
+    )
+    .await?;
     let runtime =
         registration::current_runtime_locked(state, tx, auth.id(), request.identity.boot_id)
             .await?;
@@ -258,7 +265,7 @@ async fn locked(
     let old = original(tx, request).await?;
     if old.is_none() {
         // Exact replay reads its existing grant; this fence is for new issuance.
-        if aq_machine_control::holds::owner_gate(tx, view.task_id)
+        if aq_machine_control::holds::gate(tx, view.task_id)
             .await
             .map_err(crate::machine_api::mapped)?
             .is_some()
@@ -297,6 +304,7 @@ async fn locked(
             return Err(refused());
         }
         resolver::fence_for_preparation(state, tx, &decision, &request.binding).await?;
+        resolver::fence_capacity_for_grant(tx, &decision, request.binding.attempt_id).await?;
     }
     let selected = decision
         .outcome
@@ -494,6 +502,12 @@ pub async fn prepare(
     let mut tx = begin(state).await?;
     let before = locked(state, &mut tx, auth, request).await?;
     tx.commit().await.map_err(db)?;
+    super::git_grant::workspaces::extensions::verify_launch(
+        state,
+        request.binding.attempt_id,
+        auth,
+    )
+    .await?;
     let graph = graph::observe(state, &before.graph, &before.decision).await?;
     let retention = crate::source_retention::profiled_base::inspect_retained(
         state,

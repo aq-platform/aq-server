@@ -22,13 +22,15 @@ SPEC.loader.exec_module(CHECK)
 # The example catalog retains legacy pins; the selected bundle worker computes new digests.
 LEGACY_CODEX = "feadbbde6a051b5f839c6592b92f3fdf04b42a609a2beb14aef2e832f5373b22"
 LAPTOP_CODEX = "a6855e88540d36fff894720f6ee66abd805689fdd7b4823f5ae4d272e343e901"
-RELEASE_CODEX = "5d59c8ee1e7674a548971fc859d215f41ffd26ff39b0cf33dbe7b5e5e6b31a0c"
+RELEASE_CODEX = "09923750e9bc84e1e636a12fbfb55909041f420c9951ae12aa510d5646931240"
 LEGACY_CLAUDE = "9288a6738990e4f9c64681c523adb32dc0fb8178509be0506cfb78ce9a201c11"
-CLAUDE = "b166876daf59f1971bb92f98a06e5da4cd69d34dc152c7e9a36314ea9d95614d"
-WORKER_REVISION = "21109e21f176d9572238534a095aedee7a842375"
+CLAUDE = "0d82a03be66e84635f85957aef008892a95f04fa897962c3c778fb1c917b2638"
+WORKER_REVISION = "e7c19cdb149e35bf57511c21cee21632b8f5bcae"
 CODEX_ID, VERSION = "codex-rollout-67f0994", "0.0.1-engine"
 SELECTED_CLI = "0.177.3"
 UNRELATED = hashlib.sha256(b"an unrelated parser build").hexdigest()
+CALL = dict(input_tokens=10, output_tokens=3, cached_input_tokens=2, cache_write_input_tokens=0,
+            reasoning_output_tokens=1, total_tokens=13)
 
 
 def example_catalog():
@@ -132,7 +134,7 @@ class ParserDriftTests(unittest.TestCase):
         release = CHECK.release(CHECK.DEFAULT_MANIFEST)
         self.assertEqual(release["parsers"]["codex"]["parser"], (CODEX_ID, VERSION, RELEASE_CODEX))
         self.assertEqual(release["parsers"]["claude"]["parser"][2], CLAUDE)
-        self.assertEqual(release["parsers"]["codex"]["counter_basis"], "native_cumulative")
+        self.assertEqual(release["parsers"]["codex"]["counter_basis"], "native_message_call")
 
     def test_a_catalog_listing_the_release_parser_beside_the_legacy_one_passes(self):
         config = self.config(self.codex_catalog(LEGACY_CODEX, RELEASE_CODEX))
@@ -214,10 +216,10 @@ class ParserDriftTests(unittest.TestCase):
         rows = [
             {"type": "session_meta", "payload": {"id": "session", "cli_version": cli}},
             {"type": "turn_context", "payload": {"model": model}},
+            # One complete native call, as the pinned release's per-call Codex parser requires.
             {"type": "event_msg", "payload": {"type": "token_count", "info": {
-                "total_token_usage": {"input_tokens": 10, "cached_input_tokens": 2, "output_tokens": 3,
-                                      "reasoning_output_tokens": 1, "total_tokens": 13},
-                "last_token_usage": None}}},
+                "total_token_usage": dict(CALL), "last_token_usage": dict(CALL),
+                "last_usage_includes_reasoning": True}}},
         ]
         path = self.dir / "rollout.jsonl"
         path.write_text("".join(json.dumps(r) + "\n" for r in rows))
@@ -233,7 +235,7 @@ class ParserDriftTests(unittest.TestCase):
             "cli": {"name": "codex", "version": SELECTED_CLI},
             "transcript": {"path": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()},
             "model_attribution": {"models": list(models), "verified": True},
-            "counter_semantics": {"counter_basis": "native_cumulative", "verified": True},
+            "counter_semantics": {"counter_basis": "native_message_call", "verified": True},
             "missing_values": {"absent_fields": "unknown_never_zero", "verified": True},
             "qualified_by": "operator",
             "qualified_at": "2026-12-06",
@@ -367,7 +369,7 @@ class ParserDriftTests(unittest.TestCase):
         return path
 
     @staticmethod
-    def event(digest=RELEASE_CODEX, at=2_000, basis="cumulative", mark="contribution_recorded", model="gpt-5.1-codex"):
+    def event(digest=RELEASE_CODEX, at=2_000, basis="per_call", mark="contribution_recorded", model="gpt-5.1-codex"):
         unknown = {"kind": "unknown", "reason": "not_reported"}
         usage = {"call": {"provider": "openai", "account_reference": "acct", "model": model, "native_call_id": "c"},
                  "basis": {"kind": basis, "counter_id": "total", "counter_generation": 1},
@@ -404,7 +406,7 @@ class ParserDriftTests(unittest.TestCase):
         cases = {
             "before the change": self.event(at=999),
             "legacy parser": self.event(digest=LEGACY_CODEX),
-            "per-call basis": self.event(basis="per_call"),
+            "cumulative basis": self.event(basis="cumulative"),
             "unresolved accounting": self.event(mark="unresolved"),
             "no model": self.event(model=""),
         }

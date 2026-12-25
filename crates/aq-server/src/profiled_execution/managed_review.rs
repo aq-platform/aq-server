@@ -75,6 +75,7 @@ async fn retained_identity(
             receipt_id,
             retention_handle: retained.receipt.retention_handle,
         }),
+        pin_candidate: None,
     })
 }
 
@@ -94,9 +95,13 @@ pub(super) async fn scope(
     if has_onboarding {
         return Err(refused("the repository requires forge verification"));
     }
+    let generation =
+        aq_delivery::binding_refs::current(&mut **tx, id.repository_id, id.binding_generation)
+            .await
+            .map_err(crate::error::db)?;
     if !binding.enabled
         || binding.repository_id != id.repository_id
-        || binding.repository_binding_generation != id.binding_generation
+        || binding.repository_binding_generation != generation
         || binding.graph_workspace_id != workspace
     {
         return Err(refused(
@@ -116,7 +121,7 @@ pub(super) async fn scope(
     Ok(Scope::new(
         id.project_id,
         id.repository_id,
-        id.binding_generation,
+        generation,
         &target.target,
     ))
 }
@@ -142,7 +147,7 @@ pub(super) async fn checks(
         .ok_or_else(|| refused("no retained source"))?;
     let repo = Repository {
         id: id.repository_id,
-        generation: id.binding_generation,
+        generation: main.binding_generation,
     };
     let read = |operation, params| offer_source::read(socket, repo, operation, params);
     let source = read(

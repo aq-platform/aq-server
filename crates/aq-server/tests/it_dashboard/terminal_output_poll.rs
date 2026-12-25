@@ -659,6 +659,15 @@ async fn worker_control_and_upload_survive_report_saturation_and_upload_remains_
     assert_eq!(degraded["telemetry"], "degraded");
     assert_eq!(degraded["reason"], "telemetry_ingress_refused");
     assert_eq!(degraded["last_output_at_ms"], NOW);
+    assert_eq!(
+        degraded["telemetry_ingress_refusal"]["reason"],
+        "runtime_owner_changed"
+    );
+    assert_eq!(degraded["telemetry_ingress_refusal"]["status"], 503);
+    assert_eq!(
+        degraded["telemetry_ingress_refusal"]["route"],
+        "/v1/terminal-relay/upload"
+    );
     let response = read("/api/platform/diagnostics".into()).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let body = response.into_body().collect().await.unwrap().to_bytes();
@@ -667,6 +676,20 @@ async fn worker_control_and_upload_survive_report_saturation_and_upload_remains_
         diagnostics["terminal_upload_refused_total"]["runtime_owner_changed"],
         1
     );
+    // The same refusal, labelled by the uploading node, kind and reason (task f7c06f8f).
+    let refusals = &diagnostics["upload_refusals"];
+    assert_eq!(
+        refusals["labels"],
+        serde_json::json!(["node_id", "kind", "reason"])
+    );
+    let labelled = serde_json::json!({"node_id": f.node.node_id, "kind": "terminal_telemetry",
+        "reason": "runtime_owner_changed", "count": 1});
+    assert!(refusals["total"].as_array().unwrap().contains(&labelled));
+    let events = refusals["events"].as_array().unwrap();
+    assert!(events.iter().any(|e| e["reason"] == "runtime_owner_changed"
+        && e["kind"] == "terminal_telemetry"
+        && e["status"] == 503
+        && e["at_ms"].as_i64().unwrap() > 0));
 }
 
 #[tokio::test]
@@ -733,6 +756,67 @@ async fn upload_without_watcher_discards_output_and_keeps_peer_checks() {
     );
 }
 
+/// WS2: after a worker restart the re-adopted host relays as its launch boot.
+/// That peer is current only while the node's current boot re-adopted the attempt.
+#[tokio::test]
+async fn a_readopted_host_uploads_as_its_launch_boot_until_a_later_boot_drops_it() {
+    let (f, _dir, r) = Box::pin(setup()).await;
+    let upload = unwatched_upload(&r);
+    let router = aq_server::build_worker_router(f.state.clone());
+    let send = |body: &PeerUpload| {
+        let request = Request::post("/v1/terminal-relay/upload")
+            .header("authorization", format!("Bearer {}", f.credential))
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(body).unwrap()))
+            .unwrap();
+        let router = router.clone();
+        async move { router.oneshot(request).await.unwrap().status() }
+    };
+    let pool = f.db.pool().await;
+    let restart = |boot: Uuid| {
+        sqlx::query(
+            "UPDATE execution_nodes SET state=jsonb_set(state,'{identity,boot_id}',to_jsonb($2::text)) \
+             WHERE node_id=$1",
+        )
+        .bind(f.node.node_id)
+        .bind(boot)
+        .execute(&pool)
+    };
+    let subscription = watch(&f, &r, 15000).await;
+    let restarted = Uuid::new_v4();
+    restart(restarted).await.unwrap();
+    // Not re-adopted: the launch boot is stale.
+    assert!(send(&upload).await.is_client_error());
+    assert_eq!(http(&f, &request(&r)).await.0, StatusCode::CONFLICT);
+    sqlx::query("INSERT INTO slot_readoptions(attempt_id,node_id,boot_id,readopted_at_ms) VALUES($1,$2,$3,1)")
+        .bind(f.profiled.offer.binding.attempt_id)
+        .bind(f.node.node_id)
+        .bind(restarted)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(send(&upload).await, StatusCode::OK);
+    // Its watchers reach the re-adopted host.
+    let (code, body) = http(&f, &request(&r)).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let envelope: Envelope = serde_json::from_value(body).unwrap();
+    assert!(
+        matches!(&envelope.effects[..], [Effect::Watch(w)] if w.subscription_id == subscription),
+        "{envelope:?}"
+    );
+    // The relay speaks for its terminal's boot, never the current one.
+    let mut current = upload.clone();
+    current.peer = Peer::Remote {
+        node_id: f.node.node_id,
+        boot_id: restarted,
+    };
+    assert!(send(&current).await.is_client_error());
+    // A later boot that did not re-adopt the attempt drops it.
+    restart(Uuid::new_v4()).await.unwrap();
+    assert!(send(&upload).await.is_client_error());
+    assert_eq!(http(&f, &request(&r)).await.0, StatusCode::CONFLICT);
+}
+
 #[tokio::test]
 async fn relay_internal_failures_have_safe_named_http_errors() {
     let (f, _dir, r) = Box::pin(setup()).await;
@@ -770,4 +854,39 @@ async fn relay_internal_failures_have_safe_named_http_errors() {
         assert_eq!(body["error"], code);
         assert!(!String::from_utf8_lossy(&bytes).contains("unavailable_terminal_sessions"));
     }
+}
+
+#[tokio::test]
+async fn upload_pool_pressure_is_bounded_and_the_same_upload_recovers() {
+    let (f, _dir, r) = Box::pin(setup()).await;
+    let pool = f.state.store.terminal_upload_pool_for_testing();
+    let worker = aq_server::build_worker_router(f.state.clone());
+    let mut held = Vec::new();
+    for _ in 0..pool.options().get_max_connections() {
+        held.push(pool.acquire().await.unwrap());
+    }
+    let request = || {
+        Request::post("/v1/terminal-relay/upload")
+            .header("authorization", format!("Bearer {}", f.credential))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&unwatched_upload(&r)).unwrap(),
+            ))
+            .unwrap()
+    };
+    let response = worker.clone().oneshot(request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()["retry-after"], "5");
+    assert_eq!(
+        f.state
+            .store
+            .admission_for_testing()
+            .terminal_upload_refusals()["database_busy"],
+        1
+    );
+    drop(held);
+    assert_eq!(
+        worker.oneshot(request()).await.unwrap().status(),
+        StatusCode::OK
+    );
 }

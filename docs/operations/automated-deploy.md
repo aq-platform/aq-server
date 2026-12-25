@@ -565,7 +565,7 @@ built with `provider_records`. Select
 `server-image.yml` run and use its verified digest reference as
 `cutover_image`. For a managed supervisor fleet, use the signed
 `ghcr.io/aq-platform/aq-supervisor-host:sha-<same commit>` receipt and
-[update the adapter's expected features](supervisor-base.md#install-the-host-adapter-update).
+[update the adapter's expected features](host-control.md#release-scripts).
 Keep the existing Compose override that reads `AQ_SERVER_IMAGE` from
 `release.env`. Use the live stack's Compose command as `aqc` (see A6).
 Set `DEPLOY` to the live deploy configuration's `[deploy].state_dir` and
@@ -709,6 +709,47 @@ with the existing host rollback. If reverting the worker rollout too, use the
 retained installers after the previous server is back.
 Check the previous image's readiness, then restore owner availability. Resume
 each timer once its tracked image is approved for the restored stack.
+
+## Compatibility feature label
+
+A host-owned release adapter (`release.py build`, `prepare_fleet`) compares
+both images' `io.agent-q.supervisor-features` label with a feature string it
+hard-codes. The installed adapter expects the string the last deployed server
+(`a09fb704`) was built with:
+
+```text
+project_environments,supervisor_full_access,provider_records,scoped_playbooks
+```
+
+PR #1018 retired `supervisor_full_access` and dropped it from
+`server-image.yml`'s `CARGO_FEATURES`, so main's images were labelled
+`project_environments,provider_records,scoped_playbooks`. From then on, every
+server deploy failed at the adapter's label comparison (line 122,
+`RuntimeError: Unexpected supervisor feature set`), reported as
+`build_failed`, and production stayed on `a09fb704`. The adapter is maintained
+on the host ([host-control.md](host-control.md)) and nobody could edit it.
+
+For compatibility only, the repository therefore keeps `supervisor_full_access`
+as an inert Cargo feature. It is `[]` in aq-server, and aq-supervisor-host
+only forwards it. `CARGO_FEATURES` in `server-image.yml` is again the
+four-feature string above, in that order. Both Dockerfiles label their image
+from that build argument, so the server and supervisor base images carry the
+string the adapter expects. The release receipts, `release-pair.py
+check-image` and `release-images.py publish` compare the same value. No
+supervisor full-access behaviour is restored: no code is gated on the feature.
+`python3 scripts/check-compat-features.py` runs in the `deploy tests` job and
+fails if any Rust source mentions the feature, if a manifest makes it do
+anything but forward itself, or if the workflow string, `PRODUCTION_FEATURES`
+in `scripts/release-pair.py` or a Dockerfile label changes.
+
+The repository's `scripts/release.py` reads the expected string from the image
+label, so the flag can go once the host runs it
+([Release scripts](host-control.md#release-scripts)). Remove
+`supervisor_full_access` from `CARGO_FEATURES`, both crate manifests and
+`ci.yml`. In the same change, update `PRODUCTION_FEATURES` in
+`scripts/release-pair.py`, `EXPECTED_LABEL` in
+`scripts/check-compat-features.py`, `HOST_ADAPTER_FEATURES` in
+`scripts/test-release-pair.py` and the documents that quote the string.
 
 ## Day to day
 

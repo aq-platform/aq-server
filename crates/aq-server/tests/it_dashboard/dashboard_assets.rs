@@ -39,7 +39,7 @@ impl IdentityVerifier for VerifiedFixture {
         })
     }
 }
-fn bundle() -> tempfile::TempDir {
+pub(super) fn bundle() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
     test_bundle::write_bundle(root.path(), INDEX, JS);
     std::fs::write(
@@ -49,7 +49,7 @@ fn bundle() -> tempfile::TempDir {
     .unwrap();
     root
 }
-async fn state() -> (TestDb, AppState) {
+pub(super) async fn state() -> (TestDb, AppState) {
     let db = TestDb::create().await;
     let store = db.store().await;
     let config = toml::from_str(
@@ -89,7 +89,7 @@ enabled=false
     };
     (db, state)
 }
-async fn request(
+pub(super) async fn request(
     app: &Router,
     mut builder: axum::http::request::Builder,
     email: Option<&str>,
@@ -358,6 +358,9 @@ async fn assert_only_spa_paths(app: &Router) {
     for path in [
         "/overview",
         "/supervisor",
+        "/supervisors",
+        "/performance",
+        "/performance/tasks/a",
         "/work",
         "/work/a.b_-9",
         "/results",
@@ -366,8 +369,11 @@ async fn assert_only_spa_paths(app: &Router) {
         "/decisions/a",
         "/agents",
         "/agents/a",
+        "/agents/worker/a",
         "/playbooks",
         "/playbooks/runs/a",
+        "/playbooks/runs/event-sha256:0af",
+        "/playbooks/runs/event-sha256%3A0af",
         "/knowledge",
         "/knowledge/a",
         "/settings",
@@ -391,6 +397,10 @@ async fn assert_only_spa_paths(app: &Router) {
         "/work/..",
         "/work/%2e%2e",
         "/work/a%2fb",
+        "/work/event-sha256:0af",
+        "/performance/tasks/a%2fb",
+        "/agents/worker/..",
+        "/playbooks/runs/event-sha256%3A..",
         "/assets/../index.html",
         "/settings/",
         "/knowledge/a/b",

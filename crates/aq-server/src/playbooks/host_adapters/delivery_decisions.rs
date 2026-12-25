@@ -27,29 +27,92 @@ impl DeliverySettlement for ServerSettlement {
         settled.map_err(|e| pending("work.complete", result, e))
     }
     async fn send_back(&self, result: Uuid, reason: &str) -> Result<Settled> {
+        if repair_return(reason)
+            && super::delivery_repairs::supported(&self.0)
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM delivery_repairs WHERE original_result=$1)",
+            )
+            .bind(result)
+            .fetch_one(&self.0.store.pool)
+            .await?
+        {
+            return Ok(Settled::Stale);
+        }
         use crate::profiled_execution::settlement::return_by_playbook as send_back;
         let settled = send_back(&self.0, result, reason).await;
         settled.map_err(|e| pending("work.return", result, e))
     }
-    async fn merged_elsewhere(&self, result: Uuid, owner: Uuid) -> Result<bool> {
-        crate::profiled_execution::human_results::record_task_branch_merge(&self.0, result, owner)
+    async fn unsettled_merge(&self, task: Uuid, result: Uuid, now_ms: i64) -> Result<()> {
+        let mut tx = self.0.store.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,224))")
+            .bind(result.to_string())
+            .execute(&mut *tx)
+            .await?;
+        let (project, merge, reason): (Uuid, Uuid, String) = sqlx::query_as("SELECT m.project_id,m.operation_id,COALESCE(d.reason,'settlement pending') FROM delivery_merge_evidence m LEFT JOIN delivery_decisions d ON d.result_id=m.result_id WHERE m.result_id=$1 ORDER BY m.observed_at_ms LIMIT 1")
+            .bind(result).fetch_one(&mut *tx).await?;
+        let key = decisions::notify_key(&format!("verified_merge_unsettled/{result}"))?;
+        if !decisions::told(&mut tx, project, &key).await? {
+            // A merge that does not verify the retained result never settles
+            // it: name what differs instead of an unexplained pending state.
+            let body = match decisions::merge_mismatch(&mut tx, task, result).await? {
+                Some(m) if m.retained_head.as_deref() != Some(m.merged_head.as_str()) => format!(
+                    "Merge receipt {} of pull request #{} cannot settle task {task}, result {result}: the merged head {} does not match the retained result head {}. The result stays held (current delivery reason: {reason}); report the merge of the exact retained head, or decide the task as its owner.",
+                    m.operation_id,
+                    m.pull_request,
+                    m.merged_head,
+                    m.retained_head.as_deref().unwrap_or("(unknown)"),
+                ),
+                Some(m) => format!(
+                    "Merge receipt {} of pull request #{} cannot settle task {task}, result {result}: it does not match the retained result's project, repository or protected target branch. The result stays held (current delivery reason: {reason}).",
+                    m.operation_id, m.pull_request,
+                ),
+                None => format!(
+                    "Verified merge receipt {merge} could not settle task {task}, result {result} (current delivery reason: {reason}). Inspect the current owner, scope or settlement gate; delivery reconciliation will retry."
+                ),
+            };
+            let message = crate::agent_access::supervisor_conversation::system_message_in(
+                &mut tx,
+                Some(project),
+                &body,
+                now_ms as u64,
+            )
             .await
-            .map_err(|e| pending("hold expiry", result, e))
+            .map_err(|_| Error::Unknown)?;
+            decisions::record_told(&mut tx, project, &key, message, now_ms).await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
     async fn release_unavailable_source(&self, owner: Uuid) -> Result<Vec<Uuid>> {
         crate::profiled_execution::disposition::expire_unavailable(&self.0, owner)
             .await
             .map_err(|error| pending("source custody reconciliation", owner, error))
     }
-    async fn release_stopped(&self, owner: Uuid, cutoff_ms: i64) -> Result<Vec<Uuid>> {
-        crate::profiled_execution::disposition::expire(&self.0, owner, cutoff_ms)
-            .await
-            .map_err(|error| {
-                tracing::warn!(?error, "expired stopped attempts not released");
-                Error::Unknown
-            })
+    async fn repair_holds(&self) -> Result<Vec<Uuid>> {
+        if !super::delivery_repairs::supported(&self.0) {
+            return Ok(Vec::new());
+        }
+        Ok(sqlx::query_scalar(
+            "SELECT DISTINCT r.original_result FROM delivery_repairs r
+             JOIN delivery_decisions d ON d.result_id=r.original_result AND d.decision='held'",
+        )
+        .fetch_all(&self.0.store.pool)
+        .await?)
     }
 }
+fn repair_return(reason: &str) -> bool {
+    matches!(reason, "checks_failed" | "merge_conflict")
+}
+
+/// Holds a refused return does not replace: each waits for its own server
+/// condition or command.
+const KEPT_HOLDS: [&str; 5] = [
+    "supervisor_dequeued",
+    decisions::NOT_DELIVERABLE,
+    decisions::OWNER_DRAFT,
+    decisions::ACTORLESS_LINEAGE,
+    aq_delivery::retained_publication::HOST_REFUSAL_HOLD,
+];
 fn pending(command: &str, result: Uuid, error: crate::error::AppError) -> Error {
     tracing::warn!(command, %result, ?error, "playbook decision remains pending");
     Error::Unknown
@@ -133,10 +196,9 @@ impl Service {
         self.finish(intent, &identity, answer).await
     }
 
-    /// A refused settlement cannot release the attempt. Stop automatic reannouncement
-    /// and expiry, preserving final decisions and gates with their own owner action.
-    /// Only returned decisions can carry detail, so record the owner and wake
-    /// condition in the same transaction on the refusing effect.
+    /// Preserve an active repair's recheck. Another refused return holds the
+    /// result for policy under its current facts: delivery decides again when
+    /// they move, or on `task.retry`. Record the wake on the refusing effect.
     pub(super) async fn hold_refused_return(
         &self,
         db: &mut PgConnection,
@@ -144,18 +206,41 @@ impl Service {
         receipt: &mut Value,
     ) -> Result<()> {
         let (task, result) = decision_subject(input)?;
+        if input["reason"].as_str().is_some_and(repair_return)
+            && self.host.as_ref().is_some_and(|host| super::delivery_repairs::supported(&host.state))
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM delivery_repairs WHERE original_result=$1 AND original_task=$2)",
+            ).bind(result).bind(task).fetch_one(&mut *db).await?
+        {
+            receipt["return_hold"] = json!({
+                "task_id": task,
+                "result_id": result,
+                "wake_condition": "checks recover or an owner resolves the delivery hold",
+            });
+            return Ok(());
+        }
+        let latest = self.delivery.latest_in(db, task).await?;
+        let facts = match latest.filter(|l| l.result_id == result) {
+            Some(l) => {
+                let at = (l.workspace_id, l.project_id, task);
+                let ops = self.ports()?.delivery_ops.as_ref();
+                aq_playbook_domain::delivery_store::hold_digest(db, ops, at, "policy").await?
+            }
+            None => String::new(),
+        };
         let held = sqlx::query(
-            "INSERT INTO delivery_decisions AS d (result_id,task_id,decision,reason,decided_at_ms)
-             VALUES ($1,$2,'held','policy',$3)
-             ON CONFLICT (result_id) DO UPDATE SET reason='policy',
+            "INSERT INTO delivery_decisions AS d (result_id,task_id,decision,reason,decided_at_ms,facts_digest)
+             VALUES ($1,$2,'held','policy',$3,$5)
+             ON CONFLICT (result_id) DO UPDATE SET reason='policy',facts_digest=EXCLUDED.facts_digest,
                decided_at_ms=CASE WHEN d.reason='policy' THEN d.decided_at_ms ELSE EXCLUDED.decided_at_ms END
              WHERE d.task_id=EXCLUDED.task_id AND d.decision='held'
-               AND ((d.reason=ANY($4)) IS NOT TRUE OR d.reason IN ('returns_exhausted','policy'))",
+               AND (d.reason=ANY($4)) IS NOT TRUE",
         )
         .bind(result)
         .bind(task)
         .bind(self.now()?)
-        .bind(&decisions::OWNER_GATED_HOLDS[..])
+        .bind(&KEPT_HOLDS[..])
+        .bind(facts)
         .execute(db)
         .await?;
         if held.rows_affected() == 1 {
@@ -163,10 +248,35 @@ impl Service {
                 "task_id": task,
                 "result_id": result,
                 "owner_user_id": self.namespace.owner_user_id,
-                "wake_condition": "owner task.retry authorized",
+                "wake_condition": "its facts change or task.retry",
             });
         }
         Ok(())
+    }
+
+    /// The answer to a lost `work.complete` or `work.return` that needs no
+    /// settlement: its result is decided already (a recorded merge can
+    /// complete the task first), or is not the task's latest. It changes
+    /// nothing, so recovery gives it whatever the command's deadline.
+    pub(super) async fn decided(
+        &self,
+        db: &mut PgConnection,
+        intent: &Intent,
+    ) -> Result<Option<HostResult>> {
+        let name = intent.command.name.as_str();
+        if !matches!(name, "work.complete" | "work.return") {
+            return Ok(None);
+        }
+        match self.named(intent).await {
+            Ok(Ok((_, latest))) => {
+                let decided = decisions::decision(db, latest.result_id).await?;
+                Ok(decisions::already(name, decided.as_deref()))
+            }
+            Ok(Err(reason)) => Ok(Some(decisions::refused(reason))),
+            // Not this grant's target: the command is closed at its deadline.
+            Err(Error::Forbidden) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     async fn pending_decision(
@@ -226,14 +336,31 @@ impl Service {
         }
         #[cfg(feature = "scoped_playbooks")]
         let detail = detail.or_else(|| intent.input["detail"].as_str());
+        let at = (latest.workspace_id, latest.project_id, task);
+        let ops = self.ports()?.delivery_ops.as_ref();
+        let reason = intent.input["reason"].as_str().unwrap_or_default();
+        let facts =
+            aq_playbook_domain::delivery_store::hold_digest(&mut tx, ops, at, reason).await?;
         decisions::hold(
             &mut tx,
             (task, latest.result_id),
-            &intent.input,
+            (&intent.input, &facts),
             detail,
             self.now()?,
         )
         .await?;
+        use crate::routing::result_reviews::{NOT_MET, PARTIAL, record};
+        let reason = text(&intent.input, "reason")?;
+        if matches!(reason, PARTIAL | NOT_MET) {
+            record(
+                &mut tx,
+                latest.result_id,
+                reason,
+                self.operation(intent)?,
+                self.now()?,
+            )
+            .await?;
+        }
         (self.settle_fresh(tx, command.retained(&identity), decisions::held())).await
     }
 
@@ -265,9 +392,14 @@ impl Service {
         if !told {
             let now = self.now()?;
             let at = u64::try_from(now).map_err(|_| Error::Invalid)?;
-            use crate::agent_access::supervisor_conversation::system_message_in;
-            let message = system_message_in(&mut tx, Some(project), &body, at);
-            let message = message.await.map_err(|error| match error {
+            use crate::agent_access::supervisor_conversation::{system_message_in, system_wait_in};
+            let wakes = decisions::notification_wakes(&mut tx, origin).await?;
+            let message = if wakes {
+                system_message_in(&mut tx, Some(project), &body, at).await
+            } else {
+                system_wait_in(&mut tx, Some(project), &body, at).await
+            };
+            let message = message.map_err(|error| match error {
                 crate::error::AppError::BadRequest(_) => Error::Invalid,
                 crate::error::AppError::Maintenance(_) => Error::Overloaded,
                 _ => Error::Unknown,
@@ -292,7 +424,7 @@ impl Service {
 
     /// A single-phase command's retained answer, or `None` for a fresh one.
     /// It never leaves a pending row.
-    fn single_phase(stage: Option<Stage>) -> Result<Option<HostResult>> {
+    pub(super) fn single_phase(stage: Option<Stage>) -> Result<Option<HostResult>> {
         match stage.ok_or(Error::Unknown)? {
             Stage::Retained(result) => Ok(Some(result)),
             Stage::Pending(_) => Err(Error::Unknown),

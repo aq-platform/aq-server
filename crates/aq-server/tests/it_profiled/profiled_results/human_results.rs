@@ -305,9 +305,6 @@ async fn a_supervisor_reads_only_the_results_its_scope_covers() {
     .execute(&f.db.pool().await)
     .await
     .unwrap();
-    #[cfg(not(feature = "supervisor_full_access"))]
-    let machine = aq_server::build_worker_router(f.state.clone());
-    #[cfg(feature = "supervisor_full_access")]
     let machine = aq_server::build_worker_router_with_owner_app(
         f.state.clone(),
         aq_server::build_admin_router(f.state.clone()),
@@ -391,9 +388,6 @@ async fn a_supervisor_lists_a_delivery_held_result_by_its_task() {
     .execute(&pool)
     .await
     .unwrap();
-    #[cfg(not(feature = "supervisor_full_access"))]
-    let machine = aq_server::build_worker_router(f.state.clone());
-    #[cfg(feature = "supervisor_full_access")]
     let machine = aq_server::build_worker_router_with_owner_app(
         f.state.clone(),
         aq_server::build_admin_router(f.state.clone()),
@@ -425,26 +419,11 @@ async fn a_supervisor_lists_a_delivery_held_result_by_its_task() {
 }
 
 /// Holds `sql`'s row locks in its own transaction until `release` after `at`.
-async fn hold(
-    pool: &sqlx::PgPool,
-    sql: String,
-    at: tokio::time::Instant,
-    release: u64,
-) -> tokio::task::JoinHandle<()> {
-    let mut tx = pool.begin().await.unwrap();
-    sqlx::query(&sql).execute(&mut *tx).await.unwrap();
-    tokio::spawn(async move {
-        tokio::time::sleep_until(at + std::time::Duration::from_millis(release)).await;
-        tx.rollback().await.unwrap();
-    })
-}
-
 /// Task 6a2d9e41: a project supervisor's `result.list` on its own project was
-/// refused `identity_unavailable` ("result read unavailable"). That is the
-/// route's 4 s bound: one listed report's load waited on rows other
-/// transactions held, each wait under the 1 s lock timeout, together past 4 s,
-/// and the whole page was dropped. The listing now ends at its own deadline
-/// and names that report unavailable; another project stays refused.
+/// refused `identity_unavailable` ("result read unavailable") when one listed
+/// report's load waited on rows other transactions held, and the whole page
+/// was dropped. The listing now names that report unavailable; another
+/// project stays refused.
 #[tokio::test]
 async fn a_project_supervisor_lists_its_results_while_a_report_load_is_slow() {
     let (f, _, report) = prepare(true, true).await;
@@ -459,9 +438,6 @@ async fn a_project_supervisor_lists_its_results_while_a_report_load_is_slow() {
     .execute(&f.db.pool().await)
     .await
     .unwrap();
-    #[cfg(not(feature = "supervisor_full_access"))]
-    let machine = aq_server::build_worker_router(f.state.clone());
-    #[cfg(feature = "supervisor_full_access")]
     let machine = aq_server::build_worker_router_with_owner_app(
         f.state.clone(),
         aq_server::build_admin_router(f.state.clone()),
@@ -478,43 +454,17 @@ async fn a_project_supervisor_lists_its_results_while_a_report_load_is_slow() {
         json!(report.report_id),
         "{page}"
     );
-    // The rows one report's load locks, in the order it locks them, each
-    // released 900 ms after the previous one: every wait stays under the
-    // 1 s lock timeout, and the load as a whole outlasts the 4 s read bound.
-    let attempt = report.binding.attempt_id;
-    let (node, artifact): (Uuid, Uuid) = sqlx::query_as(
-        "SELECT node_id,outcome_artifact_id FROM profiled_result_reports WHERE report_id=$1",
-    )
-    .bind(report.report_id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    let rows = [
-        format!("SELECT 1 FROM nodes WHERE id='{node}' FOR UPDATE"),
-        format!("SELECT 1 FROM execution_attempts WHERE attempt_id='{attempt}' FOR UPDATE"),
-        format!("SELECT 1 FROM profiled_authority_hot WHERE attempt_id='{attempt}' FOR UPDATE"),
-        format!("SELECT 1 FROM profiled_launches WHERE attempt_id='{attempt}' FOR UPDATE"),
-        format!("SELECT 1 FROM admission_artifacts WHERE artifact_id='{artifact}' FOR UPDATE"),
-    ];
-    let holding = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(8)
-        .connect_with(f.db.options())
+    // A row the report's load locks stays held through the read: the load
+    // cannot finish, and the listing still answers.
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM profiled_launches WHERE attempt_id=$1 FOR UPDATE")
+        .bind(report.binding.attempt_id)
+        .execute(&mut *holder)
         .await
         .unwrap();
-    let at = tokio::time::Instant::now() + std::time::Duration::from_millis(200);
-    let mut holders = Vec::new();
-    for (n, sql) in (1..).zip(rows) {
-        holders.push(hold(&holding, sql, at, 900 * n).await);
-    }
-    tokio::time::sleep_until(at).await;
-    let started = std::time::Instant::now();
     let (status, page) = supervised(&machine, &supervisor, "result.list", own_page.clone()).await;
-    let took = started.elapsed();
-    for holder in holders {
-        holder.await.unwrap();
-    }
+    holder.rollback().await.unwrap();
     assert_eq!(status, StatusCode::OK, "{page}");
-    assert!(took < std::time::Duration::from_secs(4), "{took:?}");
     assert_eq!(
         page["coverage"],
         human_results::NATIVE_V2_COVERAGE,

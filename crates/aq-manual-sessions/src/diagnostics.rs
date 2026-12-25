@@ -6,9 +6,10 @@ use axum::{
     routing::{get, post},
 };
 use sqlx::Row;
+pub mod checks;
 pub mod held_slot;
 mod receiver;
-pub mod recovery;
+mod release;
 use receiver::Receiver;
 
 const SANDBOX_STARTUP: &str = "sandbox_startup_v1";
@@ -19,6 +20,7 @@ pub(super) fn human_routes() -> Router<Service> {
     Router::new()
         .route("/api/worker-diagnostics", get(list))
         .route("/api/worker-diagnostics/{node}", post(request))
+        .merge(checks::routes())
         .layer(DefaultBodyLimit::max(4096))
 }
 pub(super) fn worker_routes() -> Router<Service> {
@@ -28,7 +30,7 @@ pub(super) fn worker_routes() -> Router<Service> {
 }
 async fn list(State(s): State<Service>, headers: HeaderMap) -> Result<Json<Value>> {
     (s.owner)(headers).await?;
-    let jobs:Vec<Value>=sqlx::query_scalar("SELECT DISTINCT ON (j.node_id) to_jsonb(j)-'actor_id' FROM worker_diagnostic_jobs j JOIN nodes n ON n.id=j.node_id WHERE n.revoked_at IS NULL ORDER BY j.node_id,j.created_at_ms DESC,j.id DESC").fetch_all(&s.pool).await?;
+    let jobs:Vec<Value>=sqlx::query_scalar("SELECT DISTINCT ON (j.node_id) to_jsonb(j)-'actor_id'-'slot_release_target' FROM worker_diagnostic_jobs j JOIN nodes n ON n.id=j.node_id WHERE n.revoked_at IS NULL ORDER BY j.node_id,j.created_at_ms DESC,j.id DESC").fetch_all(&s.pool).await?;
     let receivers:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(r) FROM worker_diagnostic_receivers r JOIN nodes n ON n.id=r.node_id WHERE n.revoked_at IS NULL").fetch_all(&s.pool).await?;
     Ok(Json(
         json!({"jobs":jobs,"receivers":receivers,"server_time_ms":now()}),
@@ -43,10 +45,12 @@ struct Request {
     installer_sha256: Option<String>,
     /// The held slot a `slot_release_v1` frees.
     slot: Option<u32>,
+    archive_id: Option<Uuid>,
 }
 /// Orders the worker to free one slot it reports held: its receiver leaves the order in the
 /// slot's state and the worker archives that state instead of holding or retrying it.
 const SLOT_RELEASE: &str = "slot_release_v1";
+const SLOT_RECOVER: &str = "slot_recover_archive_v1";
 fn default_kind() -> String {
     SANDBOX_STARTUP.into()
 }
@@ -56,10 +60,14 @@ impl Request {
             self.kind.as_str(),
             self.installer_sha256.as_deref(),
             self.slot,
+            self.archive_id,
         ) {
-            (SANDBOX_STARTUP | SERVICE_RESTART, None, None) => true,
-            (SLOT_RELEASE, None, Some(slot)) => (1..=1024).contains(&slot),
-            (RECEIVER_UPDATE, Some(hash), None) => {
+            (SANDBOX_STARTUP | SERVICE_RESTART, None, None, None) => true,
+            (SLOT_RELEASE, None, Some(slot), None) => (1..=1024).contains(&slot),
+            (SLOT_RECOVER, None, Some(slot), Some(archive)) => {
+                (1..=1024).contains(&slot) && !archive.is_nil()
+            }
+            (RECEIVER_UPDATE, Some(hash), None, None) => {
                 hash.len() == 64
                     && hash
                         .bytes()
@@ -74,6 +82,7 @@ impl Request {
             && row.get::<String, _>("kind") == self.kind
             && row.get::<Option<String>, _>("installer_sha256") == self.installer_sha256
             && row.get::<Option<i32>, _>("slot") == self.slot.map(|s| s as i32)
+            && row.get::<Option<Uuid>, _>("archive_id") == self.archive_id
     }
 }
 async fn request(
@@ -96,7 +105,7 @@ async fn request(
         .map_err(management::storage)?;
     super::logins::live(&mut tx, node).await?;
     if let Some(row) = sqlx::query(
-        "SELECT actor_id,node_id,kind,installer_sha256,slot FROM worker_diagnostic_jobs WHERE id=$1",
+        "SELECT actor_id,node_id,kind,installer_sha256,slot,archive_id FROM worker_diagnostic_jobs WHERE id=$1",
     )
     .bind(req.operation_id)
     .fetch_optional(&mut *tx)
@@ -111,7 +120,7 @@ async fn request(
     }
     let held_slot: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM held_slot_diagnostics WHERE operation_id=$1
-         UNION ALL SELECT 1 FROM worker_receipt_recoveries WHERE operation_id=$1)",
+)",
     )
     .bind(req.operation_id)
     .fetch_one(&mut *tx)
@@ -121,26 +130,42 @@ async fn request(
             "Operation was used for a different worker request",
         ));
     }
+    // A check past its deadline or boot no longer blocks this one.
+    checks::expire(&mut tx, Some(node), now()).await?;
     let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM worker_diagnostic_jobs WHERE node_id=$1 AND status IN ('queued','running'))").bind(node).fetch_one(&mut *tx).await?;
     if active {
         return Err(conflict("A worker check is already queued or running"));
     }
-    if let Some(slot) = req.slot {
-        // Only the worker's own report is consulted, never the server's attempt records:
-        // the two disagreeing is when a slot stays held.
-        use aq_machine_control::slot_availability::{SlotAvailabilityState, latest};
-        let seen = latest(&mut tx, node, now() as u64)
-            .await
-            .map_err(management::storage)?;
-        let held = seen.state == SlotAvailabilityState::Fresh
-            && seen
-                .report
-                .is_some_and(|r| r.unavailable.iter().any(|s| s.slot == slot));
-        if !held {
-            return Err(conflict("The worker does not report this slot as held"));
-        }
-    }
-    sqlx::query("INSERT INTO worker_diagnostic_jobs(id,node_id,actor_id,kind,installer_sha256,slot,status,created_at_ms,updated_at_ms) VALUES($1,$2,$3,$4,$5,$6,'queued',$7,$7)").bind(req.operation_id).bind(node).bind(actor).bind(req.kind).bind(req.installer_sha256).bind(req.slot.map(|s| s as i32)).bind(now()).execute(&mut *tx).await?;
+    let target = match (req.kind.as_str(), req.slot) {
+        (SLOT_RELEASE, Some(slot)) => Some(release::target(&mut tx, node, slot).await?),
+        _ => None,
+    };
+    let boot = held_slot::identity(&mut tx, node).await?.1;
+    let supervisor = s.supervisor().map(|(id, _)| id);
+    sqlx::query(
+        "INSERT INTO worker_diagnostic_jobs
+        (id,node_id,actor_id,kind,installer_sha256,slot,status,created_at_ms,updated_at_ms,slot_release_target,
+         archive_id,boot_id,caller_kind,supervisor_id)
+        VALUES($1,$2,$3,$4,$5,$6,'queued',$7,$7,$8,$9,$10,$11,$12)",
+    )
+    .bind(req.operation_id)
+    .bind(node)
+    .bind(actor)
+    .bind(req.kind)
+    .bind(req.installer_sha256)
+    .bind(req.slot.map(|s| s as i32))
+    .bind(now())
+    .bind(target)
+    .bind(req.archive_id)
+    .bind(boot)
+    .bind(if supervisor.is_some() {
+        "global_supervisor"
+    } else {
+        "owner"
+    })
+    .bind(supervisor)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(Json(json!({"operation_id":req.operation_id})))
 }
@@ -187,20 +212,14 @@ async fn poll(
         return Err(bad("Invalid worker diagnostic receipt"));
     }
     let receiver = Receiver::from_headers(&headers)?;
+    let supports_release = receiver.supports(SLOT_RELEASE);
     let supports_hold = receiver.supports(held_slot::KIND);
-    let supports_recovery = receiver.supports(recovery::KIND);
-    let reads_cache = supports_recovery && receiver.supports(recovery::CACHED);
-    let compares_ack = receiver.supports(recovery::ACK);
     let hold_receipt = req
         .report
         .as_ref()
         .is_some_and(|r| r["phase"] == held_slot::PHASE);
-    let recovery_receipt = req
-        .report
-        .as_ref()
-        .is_some_and(|r| r["phase"] == recovery::PHASE);
     let mut tx = s.pool.begin().await?;
-    if supports_hold || hold_receipt || supports_recovery || recovery_receipt {
+    if supports_release || supports_hold || hold_receipt {
         aq_machine_control::allocation::lock(&mut tx, node)
             .await
             .map_err(management::storage)?;
@@ -214,12 +233,7 @@ async fn poll(
         return Err(Error::enrolled_worker_required());
     }
     if let (Some(id), Some(report)) = (req.operation_id, req.report) {
-        if recovery_receipt {
-            if !supports_recovery {
-                return Err(conflict("Receipt recovery receiver not advertised"));
-            }
-            recovery::save(&mut tx, node, id, report).await?;
-        } else if hold_receipt {
+        if hold_receipt {
             let report = serde_json::from_value(report)
                 .map_err(|_| bad("Invalid held-slot diagnostic receipt"))?;
             held_slot::save(&mut tx, node, receiver.id, id, report).await?;
@@ -232,7 +246,8 @@ async fn poll(
         tx.commit().await?;
         return Ok(Json(json!({"operation_id":null})));
     }
-    let boot = if supports_hold || supports_recovery {
+    checks::expire(&mut tx, Some(node), now()).await?;
+    let boot = if supports_hold {
         held_slot::identity(&mut tx, node).await?.1
     } else {
         None
@@ -243,25 +258,26 @@ async fn poll(
         tx.commit().await?;
         return Ok(Json(job));
     }
-    if supports_recovery
-        && let Some(job) = recovery::dispatch(&mut tx, node, reads_cache, compares_ack).await?
-    {
-        tx.commit().await?;
-        return Ok(Json(job));
-    }
+    let release_id = if supports_release {
+        release::dispatchable(&mut tx, node, receiver.id).await?
+    } else {
+        None
+    };
     let job: Option<Value> = sqlx::query_scalar(
         "UPDATE worker_diagnostic_jobs SET status='running', receiver_id=$2,
             updated_at_ms=CASE WHEN status='queued' THEN $4 ELSE updated_at_ms END
          WHERE node_id=$1 AND (status='queued' OR (status='running' AND receiver_id=$2))
-            AND kind=ANY($3)
+            AND kind=ANY($3) AND (kind<>$5 OR id=$6)
          RETURNING jsonb_build_object(
             'operation_id',id,'kind',kind,'installer_sha256',installer_sha256,'slot',slot
-         )",
+         ) || CASE WHEN archive_id IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('archive_id',archive_id) END",
     )
     .bind(node)
     .bind(receiver.id)
     .bind(receiver.job_kinds())
     .bind(now())
+    .bind(SLOT_RELEASE)
+    .bind(release_id)
     .fetch_optional(&mut *tx)
     .await?;
     let job = if supports_hold
@@ -269,14 +285,6 @@ async fn poll(
         && let Some(boot) = boot
     {
         held_slot::restart::inspect(&mut tx, node, boot, receiver.id).await?
-    } else {
-        job
-    };
-    let job = if supports_recovery
-        && job.is_none()
-        && let Some(boot) = boot
-    {
-        recovery::restart::replay(&mut tx, node, boot, reads_cache, compares_ack).await?
     } else {
         job
     };

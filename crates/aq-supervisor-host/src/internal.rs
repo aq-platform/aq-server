@@ -24,9 +24,12 @@ use sqlx::PgPool;
 use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Duration,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    time::Instant,
+};
 
 mod config;
 mod directories;
@@ -175,15 +178,11 @@ fn login_secrets(config: &InternalConfig) -> Vec<zeroize::Zeroizing<String>> {
         .into_iter()
         .collect();
     if let Some(login) = config.codex.as_ref().and_then(codex_login) {
-        secrets.extend(
-            ["id_token", "access_token", "refresh_token"]
-                .iter()
-                .filter_map(|key| {
-                    login["tokens"][key]
-                        .as_str()
-                        .map(|s| Zeroizing::new(s.to_owned()))
-                }),
-        );
+        secrets.extend(crate::subscription::CODEX_SECRETS.iter().filter_map(|key| {
+            login["tokens"][key]
+                .as_str()
+                .map(|s| Zeroizing::new(s.to_owned()))
+        }));
     }
     secrets
 }

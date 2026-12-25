@@ -4,7 +4,8 @@ pub use api::settings::ManualSlots;
 mod attempt;
 mod conversation;
 mod diagnostics;
-pub use diagnostics::{held_slot as held_slot_diagnostics, recovery as receipt_recovery};
+pub use diagnostics::checks as worker_checks;
+pub use diagnostics::held_slot as held_slot_diagnostics;
 mod history;
 mod host;
 pub mod intelligence;
@@ -126,7 +127,11 @@ pub struct Service {
     origin: Option<(String, bool)>,
     login_materials: Option<logins::Materials>,
     compute_witness: Option<ComputeWitness>,
+    acting_supervisor: Option<ActingSupervisor>,
 }
+/// The supervisor a bridged owner request runs for: its actor and, for a
+/// project supervisor, its project. `None` when the owner calls directly.
+pub type ActingSupervisor = Arc<dyn Fn() -> Option<(Uuid, Option<Uuid>)> + Send + Sync>;
 impl Service {
     pub fn new(
         pool: PgPool,
@@ -145,7 +150,15 @@ impl Service {
             origin: None,
             login_materials: None,
             compute_witness: None,
+            acting_supervisor: None,
         }
+    }
+    pub fn acting_supervisor(mut self, acting: ActingSupervisor) -> Self {
+        self.acting_supervisor = Some(acting);
+        self
+    }
+    fn supervisor(&self) -> Option<(Uuid, Option<Uuid>)> {
+        self.acting_supervisor.as_ref().and_then(|acting| acting())
     }
     pub fn load_project_sources(mut self, load: LoadProjectSources) -> Self {
         self.load_project_sources = Some(load);

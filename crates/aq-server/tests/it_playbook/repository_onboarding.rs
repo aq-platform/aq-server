@@ -26,6 +26,7 @@ struct Fake {
     allow_profiles: bool,
     branch: String,
     tree: Vec<Value>,
+    source_profile: Option<serde_json::Map<String, Value>>,
     signing: bool,
     registers: Vec<Value>,
     syncs: Vec<Value>,
@@ -39,6 +40,16 @@ struct Fake {
     rules_gate: Option<(Arc<Notify>, Arc<Notify>)>,
     /// `project.create`: the repository does not exist until it is created.
     creation: Option<Creation>,
+    /// Branches the remote has besides the default branch (full refs).
+    remote_branches: Vec<String>,
+    /// Refs `repo.binding-update` allowed besides the default branch.
+    extra_refs: Vec<String>,
+    /// Accepted `repo.binding-update` params, and their replies by operation.
+    binding_updates: Vec<Value>,
+    binding: Option<Value>,
+    updated: std::collections::BTreeMap<String, Value>,
+    /// The next `repo.sync` fails once.
+    fail_sync: bool,
 }
 #[derive(Default)]
 struct Creation {
@@ -320,4 +331,6 @@ async fn delivery_target(
         .unwrap()
 }
 mod adoption;
+mod branch;
 mod cli;
+mod refs;

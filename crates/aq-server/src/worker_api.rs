@@ -256,13 +256,22 @@ async fn heartbeat(
 async fn machine(
     State(state): State<AppState>,
     headers: HeaderMap,
-    ApiJson(report): ApiJson<aq_swarm::machine::MachineReport>,
+    ApiJson(mut report): ApiJson<aq_swarm::machine::MachineReport>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     report
         .validate()
         .map_err(|r| bad(&format!("invalid machine report: {r}")))?;
     let node = authenticate(&state, &headers).await?;
     let now = u64::try_from((state.clock)().timestamp_millis()).map_err(|_| AppError::Internal)?;
+    if let Some(availability) = report.slot_availability.as_mut() {
+        for evidence in &mut availability.recovery_incidents {
+            evidence.cause = aq_delivery::github::redact_credentials(&evidence.cause)
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(512)
+                .collect();
+        }
+    }
     aq_swarm::machine::record(&state.store.pool, node.id, &report, now)
         .await
         .map_err(|e| match e {
@@ -273,27 +282,17 @@ async fn machine(
     Ok(Json(serde_json::json!({"recorded": true})))
 }
 
-#[derive(serde::Serialize)]
-struct EnrolledProbeResponse {
-    #[serde(flatten)]
-    probe: ProbeResponse,
-    capabilities: [&'static str; 1],
-}
-
 async fn probe(
     State(state): State<AppState>,
     headers: HeaderMap,
     ApiJson(req): ApiJson<ProbeRequest>,
-) -> Result<Json<EnrolledProbeResponse>, AppError> {
+) -> Result<Json<ProbeResponse>, AppError> {
     authenticate(&state, &headers).await?;
     if req.nonce.chars().count() > 64 {
         return Err(bad("nonce must be at most 64 characters"));
     }
-    Ok(Json(EnrolledProbeResponse {
-        probe: ProbeResponse {
-            nonce: req.nonce,
-            server_time: (state.clock)(),
-        },
-        capabilities: ["receipt_inventory_v2"],
+    Ok(Json(ProbeResponse {
+        nonce: req.nonce,
+        server_time: (state.clock)(),
     }))
 }

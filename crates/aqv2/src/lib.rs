@@ -14,6 +14,7 @@ pub mod catalog;
 mod chat;
 pub mod cli;
 mod client;
+mod dependencies;
 #[cfg(feature = "project_environments")]
 mod environment;
 pub mod flags;
@@ -145,8 +146,9 @@ pub fn exit_code(error: &Value) -> u8 {
     }
     match code {
         "invalid_arguments" => 2,
-        "stale_revision" | "operation_conflict" => 11,
-        "invalid_setting" => 12,
+        "stale_revision" | "operation_conflict" | "dependency_conflict" => 11,
+        "invalid_setting" | "dependency_rejected" => 12,
+        "dependency_outcome_unknown" => 10,
         "operation_unconfirmed" => {
             let op = &error["operation"];
             let disposition = op["data"]["disposition"]

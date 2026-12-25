@@ -1,6 +1,7 @@
-//! Spec 0017 §6.3, §6.6: builder nodes (the operator's `template-build`
-//! worker group) claim and complete environment jobs; every enrolled node
-//! reads the admitted environments and reports which it has pulled.
+//! Spec 0017 §6.3, §6.6: builder nodes (the Setting
+//! `global.environments.builders`) claim and complete environment jobs; every
+//! enrolled node reads the admitted environments and reports which it has
+//! pulled.
 use std::sync::Arc;
 
 use aq_environments::worker::{NewJob, enqueue};
@@ -46,7 +47,12 @@ async fn harness() -> Harness {
     let (project, repository) = (Uuid::new_v4(), Uuid::new_v4());
     sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation) VALUES($1,1,$2,1,'{}')")
         .bind(project).bind(json!({"name": "example", "repository_id": repository})).execute(&pool).await.unwrap();
-    let config: Config = toml::from_str(&format!(
+    sqlx::query("UPDATE environment_settings SET value=jsonb_set(value,'{builders}',$1)")
+        .bind(json!([nodes[0], nodes[1]]))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let config: Config = toml::from_str(
         r#"
 format_version = 1
 environment = "development"
@@ -60,11 +66,8 @@ dev_email = "owner@localhost"
 [bootstrap]
 owner_email = "owner@localhost"
 enabled = true
-[projects.worker_groups]
-template-build = ["{}", "{}"]
 "#,
-        nodes[0], nodes[1]
-    ))
+    )
     .unwrap();
     let state = AppState {
         internal_work: Default::default(),
@@ -127,7 +130,7 @@ fn built(job: Uuid) -> Value {
 }
 
 #[tokio::test]
-async fn only_a_template_build_node_can_claim() {
+async fn only_a_listed_builder_node_can_claim() {
     let h = harness().await;
     let id = job(&h, "build").await;
     let (status, body) = send(&h, "/v1/worker/environments/claim", NODE, Some(json!({}))).await;
@@ -748,3 +751,5 @@ async fn the_job_grant_refuses_push_other_repositories_other_nodes_and_expired_c
         "nothing refused reached aq-git"
     );
 }
+
+mod qualifications;

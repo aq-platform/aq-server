@@ -20,6 +20,10 @@ pub const TASK_BRANCH_PREFIX: &str = "refs/heads/aq/";
 /// Spec 0017 §6.2: the namespace of the attempts' try refs, never published.
 pub const TRY_PREFIX: &str = "refs/heads/aq-try/";
 
+mod returned;
+pub(crate) use returned::empty_push;
+pub use returned::{ReturnCheckout, ReturnOperations, ReturnRequest};
+
 /// A commit retained under a handle by `repo.retain_ref`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetainedRef {
@@ -133,6 +137,35 @@ pub trait GitPort: Send + Sync {
     ) -> Result<Value, GitFailure> {
         Err(GitFailure::protocol())
     }
+    /// Whether `ancestor` is `descendant` or one of its ancestors in the
+    /// central repository (aq-git `contains`, strict commit ancestry). A read.
+    /// An ancestor central aq-git does not have answers `object_unavailable`.
+    async fn contains(
+        &self,
+        _repo: &GitTarget,
+        _ancestor: &str,
+        _descendant: &str,
+    ) -> Result<bool, GitFailure> {
+        Err(GitFailure::protocol())
+    }
+
+    /// Publishes `reference` (under [`TASK_BRANCH_PREFIX`]) to the remote as a
+    /// fast-forward of `expected_old` only: unlike [`Self::publish_ref`] the
+    /// request carries no `update: replace`, so aq-git refuses any update the
+    /// remote ref's history does not contain. The source is the central ref at
+    /// exactly `expected_source`, or the retained checkpoint `candidate`.
+    async fn publish_fast_forward(
+        &self,
+        _operation: Uuid,
+        _repo: &GitTarget,
+        _reference: &str,
+        _expected_old: &str,
+        _expected_source: &str,
+        _candidate: Option<CheckpointCandidate<'_>>,
+    ) -> Result<RefPublication, GitFailure> {
+        Err(GitFailure::protocol())
+    }
+
     /// Syncs `reference` from the remote and pins its head (`repo.retain_ref`).
     async fn retain_ref(
         &self,
@@ -248,6 +281,81 @@ impl SocketGit {
             return Err(GitFailure::protocol());
         }
         Ok(())
+    }
+
+    /// Git submodules M9: retain one exact commit of the central pool (an
+    /// empty candidate at it) under `operation`, whose ID is the handle.
+    pub async fn retain_source(
+        &self,
+        repo: &GitTarget,
+        operation: Uuid,
+        head: &str,
+    ) -> Result<(), GitFailure> {
+        self.retain_exact(repo, operation, head, None, "Retain parent source")
+            .await
+    }
+
+    /// Retain the exact commit `head` of the central pool (an empty candidate at it) under
+    /// `operation`, whose ID is the handle: a replacement's base whose original retention
+    /// handle central aq-git no longer holds. A replay answers the same candidate.
+    pub async fn retain_replacement_base(
+        &self,
+        repo: &GitTarget,
+        operation: Uuid,
+        head: &str,
+    ) -> Result<(), GitFailure> {
+        self.retain_exact(repo, operation, head, None, "Retain replacement source")
+            .await
+    }
+
+    /// Git submodules M9: `candidate.create` with the one authorized pin
+    /// transition. The candidate starts at the parent commit the transition
+    /// names, merges the unchanged-pin `source` (none for a pin-only update)
+    /// and ends in aq-git's trusted pin commit. Returns that commit after
+    /// checking the echoed base, sources, handle and transition. A replay
+    /// under the same operation ID answers the same candidate.
+    pub async fn create_pin_candidate(
+        &self,
+        repo: &GitTarget,
+        operation: Uuid,
+        (base, source): (&str, Option<(&str, Uuid)>),
+        pin: &crate::PinUpdate,
+        message: &str,
+    ) -> Result<String, GitFailure> {
+        let base_oid = sha1(base)?;
+        if !pin.valid()
+            || pin.parent_commit.hex != base
+            || pin.parent_repository_id != repo.repository_id
+        {
+            return Err(GitFailure::protocol());
+        }
+        let mut sources = Vec::new();
+        if let Some((oid, handle)) = source {
+            sources.push(json!({"oid":sha1(oid)?,"retention_handle":handle}));
+        }
+        let transition = serde_json::to_value(pin).map_err(|_| GitFailure::protocol())?;
+        let params = json!({
+            "base": base_oid, "sources": sources,
+            "commit": {"name":"AQ", "email":"aq@example.invalid", "message":message},
+            "pin_update": transition,
+        });
+        let result = self
+            .call((operation, "candidate.create"), repo, params)
+            .await?;
+        let id = json!(operation);
+        let candidate = sha1_hex(&result["candidate"])?;
+        if result["state"] != "ready"
+            || result["candidate_id"] != id
+            || result["retention_handle"] != id
+            || result["base"] != base_oid
+            || result["sources"] != json!(sources)
+            || result["clean_prefix"] != result["candidate"]
+            || result["pin_update"] != transition
+            || candidate == base
+        {
+            return Err(GitFailure::protocol());
+        }
+        Ok(candidate)
     }
 
     pub fn new(socket: impl Into<PathBuf>) -> Self {
@@ -481,11 +589,14 @@ impl SocketGit {
             _ => return Err(GitFailure::protocol()),
         };
         // Unknown historical/future phases stay unrecorded rather than exposing text.
-        // `intent` is aq-git's durable pre-dispatch phase: the push was not yet sent.
+        // `intent` and `lfs_range_validated` (its Git LFS range is checked, the
+        // upload may have failed) are aq-git's durable pre-dispatch phases: the
+        // push was not yet sent. It journals `dispatched` before any push.
         let phase = result["phase"].as_str().filter(|s| {
             matches!(
                 *s,
                 "intent"
+                    | "lfs_range_validated"
                     | "queued"
                     | "prepared"
                     | "dispatched"
@@ -598,6 +709,56 @@ impl SocketGit {
 
 #[async_trait::async_trait]
 impl GitPort for SocketGit {
+    async fn contains(
+        &self,
+        repo: &GitTarget,
+        ancestor: &str,
+        descendant: &str,
+    ) -> Result<bool, GitFailure> {
+        let params = json!({"ancestor": sha1(ancestor)?, "descendant": sha1(descendant)?});
+        let result = self
+            .call((Uuid::new_v4(), "contains"), repo, params)
+            .await?;
+        match result["contains"].as_bool() {
+            Some(contains) if result["semantics"] == "strict_commit_ancestry_v1" => Ok(contains),
+            _ => Err(GitFailure::protocol()),
+        }
+    }
+
+    async fn publish_fast_forward(
+        &self,
+        operation: Uuid,
+        repo: &GitTarget,
+        reference: &str,
+        expected_old: &str,
+        expected_source: &str,
+        candidate: Option<CheckpointCandidate<'_>>,
+    ) -> Result<RefPublication, GitFailure> {
+        let reference = task_ref(reference)?;
+        let old = sha1(expected_old)?;
+        if candidate.is_some_and(|candidate| candidate.head != expected_source) {
+            return Err(GitFailure::protocol());
+        }
+        // No `update`: aq-git's default publication only fast-forwards the lease.
+        let params = match candidate {
+            Some(candidate) => {
+                json!({"candidate_id":candidate.id,"target":reference,"expected_old":old})
+            }
+            None => json!({"source_ref":reference,"target":reference,"expected_old":old,
+                "expected_source":sha1(expected_source)?}),
+        };
+        match self.call((operation, "publish"), repo, params).await {
+            Ok(result) => {
+                RefPublication::from_reply(&result, reference, &old, Some(expected_source))
+            }
+            Err(e) if e.code == "object_unavailable" => Ok(RefPublication::NoRef),
+            Err(e) if matches!(e.code.as_str(), "target_moved" | "source_moved") => {
+                Ok(RefPublication::Moved)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     async fn inspect_publication(
         &self,
         operation: Uuid,

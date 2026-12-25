@@ -319,3 +319,87 @@ impl GitHubApp {
         Ok(evaluate(target, commit, head, &runs))
     }
 }
+
+/// The workflow whose `CARGO_FEATURES` env entry is AQ Server's production
+/// feature string. The host release adapter pins that string, so a release
+/// whose string differs from the deployed one needs the owner's adapter
+/// update before `server.deploy` (`docs/operations/host-control.md`).
+pub const FEATURES_WORKFLOW: &str = ".github/workflows/server-image.yml";
+/// A workflow file larger than this is not read.
+const MAX_WORKFLOW_BYTES: usize = 256 * 1024;
+
+/// The value of the single `CARGO_FEATURES:` entry in `text` (as
+/// `scripts/release-pair.py check-workflow` reads it), or `None` when there
+/// is none or more than one.
+pub fn workflow_features(text: &str) -> Option<String> {
+    let mut found = text.lines().filter_map(|line| {
+        let rest = line.trim_start().strip_prefix("CARGO_FEATURES:")?;
+        let rest = rest.split(" #").next().unwrap_or_default().trim();
+        let value = rest.trim_matches(|c| c == '"' || c == '\'');
+        (!value.is_empty() && !value.contains(char::is_whitespace)).then(|| value.to_owned())
+    });
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
+}
+
+#[derive(Deserialize)]
+struct FileContents {
+    #[serde(default)]
+    encoding: String,
+    #[serde(default)]
+    content: String,
+}
+
+impl GitHubApp {
+    /// The production feature string at each of `commits`, read from
+    /// [`FEATURES_WORKFLOW`] with `GET /contents` (one installation token).
+    /// `None` for a commit without the workflow or without one entry.
+    pub async fn production_features(
+        &self,
+        target: &ReleaseTarget,
+        commits: &[&str],
+    ) -> GitHubResult<Vec<Option<String>>> {
+        use base64::Engine;
+        if !valid_login(&target.owner) || !valid_repository(&target.name) {
+            return Err(GitHubApiError::InvalidInput("invalid owner or repository"));
+        }
+        if !commits.iter().all(|c| is_commit(c)) {
+            return Err(GitHubApiError::InvalidInput(
+                "commit is not a full lowercase commit id",
+            ));
+        }
+        let token = self.installation_token(&target.owner, &target.name).await?;
+        let prefix = format!("/repos/{}/{}", target.owner, target.name);
+        let path = format!("/contents/{FEATURES_WORKFLOW}");
+        let mut out = Vec::with_capacity(commits.len());
+        for commit in commits {
+            let file: GitHubResult<FileContents> = self
+                .client()
+                .send(
+                    ApiRequest::new(Method::GET, &path)
+                        .query(&[("ref", *commit)])
+                        .under(&prefix),
+                    Auth::Installation(&token),
+                )
+                .await;
+            let file = match file {
+                Err(GitHubApiError::NotFound) => {
+                    out.push(None);
+                    continue;
+                }
+                other => other?,
+            };
+            if file.encoding != "base64" || file.content.len() > MAX_WORKFLOW_BYTES * 2 {
+                return Err(GitHubApiError::Protocol(
+                    "unexpected workflow file encoding or size".into(),
+                ));
+            }
+            let packed: String = file.content.split_whitespace().collect();
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(packed)
+                .map_err(|_| GitHubApiError::Protocol("invalid workflow file content".into()))?;
+            out.push(workflow_features(&String::from_utf8_lossy(&bytes)));
+        }
+        Ok(out)
+    }
+}

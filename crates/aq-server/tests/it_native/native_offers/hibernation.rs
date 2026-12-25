@@ -607,6 +607,9 @@ async fn verify_retained_parking_handoff(wait_deadline_reached: bool) {
     // The predecessor's original result: suspended, neither success nor failure.
     let source = retain_checkpoint(&p.c, &p.start.binding, &"5".repeat(40)).await;
     let report = ResultReport {
+        agent_turns: None,
+        provider_limit: None,
+        started_head: None,
         schema_version: 1,
         operation_id: Uuid::new_v4(),
         report_id: Uuid::new_v4(),
@@ -659,7 +662,6 @@ async fn verify_retained_parking_handoff(wait_deadline_reached: bool) {
     assert_eq!(p.question().await["state"], "pending");
     if wait_deadline_reached {
         verify_question_readiness(&p, p.decision_id).await;
-        #[cfg(feature = "supervisor_full_access")]
         verify_supervisor_retry_refused(&mut p).await;
     } else {
         let now = p.clock.load(Ordering::SeqCst) as u64;
@@ -909,7 +911,6 @@ async fn seed_checkpoint_question(p: &Parked, report: Uuid) -> Uuid {
     .unwrap()
 }
 
-#[cfg(feature = "supervisor_full_access")]
 async fn verify_supervisor_retry_refused(p: &mut Parked) {
     super::holds::owner_actions(&mut p.c).await;
     let token = crate::common::supervisor::supervisor_token(p.state(), p.pool(), None).await;

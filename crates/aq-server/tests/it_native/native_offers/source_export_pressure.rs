@@ -101,6 +101,161 @@ async fn states(c: &Case, seeded: &[Uuid]) -> Vec<(String, i64)> {
         .unwrap()
 }
 
+// Make the recovery probe due without aging the fixture's node inventory.
+async fn refresh_inspection_holds(c: &Case) {
+    sqlx::query("UPDATE task_offer_refusals SET recorded_at_ms=recorded_at_ms-30000 WHERE refusal->>'reason'='retention_inspection_unavailable'")
+        .execute(&c.env.env.pool).await.unwrap();
+    let mut sweep = aq_server::agent_access::human::offer_waits::Sweep::default();
+    sweep.tick(&c.env.env.state).await.unwrap();
+}
+
+#[tokio::test]
+async fn slow_retention_inspection_during_assembly_uses_configured_bounded_budget() {
+    use std::{sync::atomic::Ordering, time::Duration};
+    let c = setup().await;
+    c.mode
+        .store(native_offer::SLOW_FINAL_INSPECTION, Ordering::SeqCst);
+    let (_, body) = poll(&c).await;
+    assert!(offers(&body).is_empty());
+    c.observation_entered.acquire().await.unwrap().forget();
+    // Only the peer response is held here; all fixture database setup is done.
+    // Simulate a six-second Git queue without adding a real sleep to CI.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::time::resume();
+    tokio::task::yield_now().await;
+    c.observation_resume.add_permits(1);
+    native_offer::assembled(&c).await;
+    assert_eq!(
+        c.export_journal
+            .inspection_deadline_ms
+            .load(Ordering::SeqCst),
+        20_000
+    );
+    let (_, body) = poll(&c).await;
+    let page = offers(&body);
+    assert_eq!(page.len(), 1, "{body}");
+    assert_eq!(
+        page[0].offered.offer.manifest.bindings.task_id,
+        c.env.lineage.task_id
+    );
+    assert_eq!(c.export_journal.counts(), (1, 1, 1));
+    assert!(
+        aq_role_settings::refusals::shown(&c.env.env.pool, c.env.lineage.task_id)
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn stalled_retention_inspection_holds_exact_handle_across_hourly_reaping() {
+    use std::{sync::atomic::Ordering, time::Duration};
+    for mode in [
+        native_offer::STALLED_INITIAL_INSPECTION,
+        native_offer::STALLED_FINAL_INSPECTION,
+    ] {
+        let mut c = setup().await;
+        super::holds::owner_actions(&mut c).await;
+        let task = c.env.lineage.task_id;
+        let pool = &c.env.env.pool;
+        c.mode.store(mode, Ordering::SeqCst);
+        let (_, body) = poll(&c).await;
+        assert!(offers(&body).is_empty());
+        c.observation_entered.acquire().await.unwrap().forget();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(21)).await;
+        tokio::time::resume();
+        tokio::task::yield_now().await;
+        // Finish the cancelled peer response; it must not authorize an offer.
+        c.observation_resume.add_permits(1);
+        native_offer::assembled(&c).await;
+        let hold = aq_role_settings::refusals::shown(pool, task).await.unwrap();
+        assert_eq!(hold["reason"], "retention_inspection_unavailable", "{hold}");
+        assert!(
+            hold["message"]
+                .as_str()
+                .unwrap()
+                .contains("retention.inspect")
+        );
+        let operation: Uuid =
+            sqlx::query_scalar("SELECT operation_id FROM profiled_source_exports")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(hold["git_operation_id"], json!(operation));
+        let state: String = sqlx::query_scalar("SELECT state FROM profiled_source_exports")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            state,
+            if mode == native_offer::STALLED_INITIAL_INSPECTION {
+                "pending"
+            } else {
+                "verified"
+            }
+        );
+        // Repeated failures of the exact probe do not unlock assembly. The
+        // hourly reaper may release quota once; it must not create a new cycle.
+        c.mode.store(17, Ordering::SeqCst);
+        for hour in 1..=2 {
+            let now = c.env.env.time.fetch_add(3_600_001 * hour, Ordering::SeqCst);
+            aq_server::profiled_execution::source_exports::orphans::reconcile(
+                &c.env.env.state,
+                false,
+                "reaper",
+            )
+            .await
+            .unwrap();
+            c.env.env.time.store(now, Ordering::SeqCst);
+            let state: String = sqlx::query_scalar("SELECT state FROM profiled_source_exports")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            assert_eq!(state, "released");
+            refresh_inspection_holds(&c).await;
+            let (_, body) = poll(&c).await;
+            assert!(offers(&body).is_empty(), "{body}");
+            native_offer::assembled(&c).await;
+            assert_eq!(c.export_journal.counts(), (1, 1, 1));
+            assert_eq!(
+                aq_role_settings::refusals::shown(pool, task).await.unwrap()["git_operation_id"],
+                json!(operation)
+            );
+        }
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM profiled_source_exports")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        {
+            // The owner can explicitly request one recheck if a reaped handle
+            // can no longer recover. This must not reserve anything by itself.
+            let token =
+                crate::common::supervisor::supervisor_token(&c.env.env.state, pool, None).await;
+            let request = json!({"operation_id":Uuid::new_v4(),"params":{
+                "project_id":c.env.lineage.project_id,"task_id":task,"expected_version":"1"}});
+            let retry = super::holds::supervisor_command(&c, &token, "task.retry", &request).await;
+            assert_eq!(retry["data"]["disposition"], "confirmed", "{retry}");
+            assert!(
+                aq_role_settings::refusals::shown(pool, task)
+                    .await
+                    .is_none()
+            );
+            assert_eq!(c.export_journal.counts(), (1, 1, 1));
+        }
+        c.mode.store(0, Ordering::SeqCst);
+        refresh_inspection_holds(&c).await;
+        assert!(
+            aq_role_settings::refusals::shown(pool, task)
+                .await
+                .is_none()
+        );
+        let (_, body) = poll_offered(&c).await;
+        assert_eq!(offers(&body).len(), 1, "{body}");
+    }
+}
+
 #[tokio::test]
 async fn journaled_export_deadline_and_inspection_replay_admit_two_same_base_tasks() {
     use super::node_slots::{offered, poll_slot, register};
@@ -214,6 +369,7 @@ async fn journaled_export_deadline_and_inspection_replay_admit_two_same_base_tas
     let completed = c.export_journal.show(operation);
     assert_eq!(completed["payload"], intent["payload"]);
 
+    refresh_inspection_holds(&c).await;
     // Let verification finalize, then lose the separate publication inspection.
     // The verified row can be reused without another artifact.export call.
     c.export_journal
@@ -225,6 +381,7 @@ async fn journaled_export_deadline_and_inspection_replay_admit_two_same_base_tas
     assert_eq!(c.export_journal.counts(), (1, 3, 1));
     assert_eq!(c.export_journal.show(operation), completed);
 
+    refresh_inspection_holds(&c).await;
     c.mode.store(7, Ordering::SeqCst);
     let (first, second) = tokio::join!(offered(&c, 1), offered(&c, 2));
     let mut tasks = vec![];
@@ -516,67 +673,118 @@ async fn refused_export_does_not_leave_an_unattached_source_observation() {
 }
 
 #[tokio::test]
-async fn a_failed_source_recheck_releases_staging_before_fallback() {
-    use aq_role_settings::refusals::{self, SourceFailure};
+async fn a_verified_export_survives_assembly_refusals_and_an_ungranted_offer() {
     use std::sync::atomic::Ordering;
 
-    let c = setup().await;
-    let (state, pool) = (&c.env.env.state, &c.env.env.pool);
-    let path = format!("/api/projects/{}/source-exports", c.env.lineage.project_id);
-    let (_, before) = owner(&c, "GET", &path).await;
-    assert_eq!(before["staging"]["used_bytes"], 0, "{before}");
+    let mut c = setup().await;
+    let pool = c.env.env.pool.clone();
+    let task = c.env.lineage.task_id;
+    // The first failure happens after the export was verified. The next poll
+    // must read that verified row to reach the final inspection in mode 17.
+    let mut operation = None;
+    let clock = &c.env.env.time;
+    for (mode, code, stage) in [
+        (
+            native_offer::GIT_BUSY_AFTER_EXPORT,
+            "source_git_read_busy",
+            "source recheck",
+        ),
+        (
+            17,
+            "source_retention_inspection_unavailable",
+            "retained source inspection",
+        ),
+        (
+            native_offer::EXPIRE_EXPORT_INSPECTION,
+            "source_export_unavailable",
+            "retained source inspection",
+        ),
+    ] {
+        let started = clock.load(Ordering::SeqCst);
+        c.mode.store(mode, Ordering::SeqCst);
+        let (status, body) = poll(&c).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(offers(&body).is_empty(), "{body}");
+        native_offer::assembled(&c).await;
+        if mode == native_offer::EXPIRE_EXPORT_INSPECTION {
+            // Restore the inventory's fixture clock for the next offer.
+            assert_eq!(clock.swap(started, Ordering::SeqCst), started + 30_000);
+        }
 
-    c.mode
-        .store(native_offer::GIT_BUSY_AFTER_EXPORT, Ordering::SeqCst);
-    let (status, body) = poll(&c).await;
-    assert_eq!(status, 200, "{body}");
-    assert!(offers(&body).is_empty(), "{body}");
-    native_offer::assembled(&c).await;
-    let refusal = refusals::shown(pool, c.env.lineage.task_id).await.unwrap();
-    assert_eq!(
-        refusal["reason"],
-        json!(SourceFailure::GitReadBusy),
-        "{refusal}"
-    );
+        let readiness = super::holds::work(&c, task).await;
+        let refusal = readiness["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|reason| reason["source_code"] == code)
+            .unwrap_or_else(|| panic!("{readiness}"));
+        assert_eq!(refusal["stage"], stage);
+        assert!(
+            refusal["claim_id"]
+                .as_str()
+                .unwrap()
+                .parse::<Uuid>()
+                .is_ok()
+        );
 
-    let (status, after) = owner(&c, "GET", &path).await;
-    assert_eq!(status, 200, "{after}");
-    assert_eq!(
-        after["staging"]["used_bytes"],
-        before["staging"]["used_bytes"]
-    );
-    assert_eq!(after["operations"], json!([]), "{after}");
-    let settled = after["settled_operations"].as_array().unwrap();
-    assert_eq!(settled.len(), 1, "{after}");
-    let export = &settled[0];
-    assert_eq!(export["state"], "released");
-    assert_eq!(export["release_actor"], "offer_assembly");
-    assert_eq!(export["charged_bytes"], 0);
-    assert!(export["reserved_bytes"].as_i64().unwrap() > 0);
-    let attempts: i64 = sqlx::query_scalar("SELECT count(*) FROM execution_attempts")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    assert_eq!(attempts, 0);
+        let rows: Vec<(Uuid, String, i64)> =
+            sqlx::query_as("SELECT operation_id,state,charged_bytes FROM profiled_source_exports")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let (id, state, charged) = &rows[0];
+        assert_eq!(state, "verified");
+        assert!(*charged > 0);
+        assert_eq!(*operation.get_or_insert(*id), *id);
+        c.mode.store(0, Ordering::SeqCst);
+        refresh_inspection_holds(&c).await;
+    }
+
     c.mode.store(0, Ordering::SeqCst);
-    let (status, body) = poll_offered(&c).await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(offers(&body).len(), 1, "{body}");
-
-    c.env.env.time.fetch_add(3_600_000, Ordering::SeqCst);
-    let reaped =
-        aq_server::profiled_execution::source_exports::orphans::reconcile(state, false, "reaper")
-            .await
-            .unwrap();
-    assert_eq!(reaped["items"], json!([]), "{reaped}");
-    let linked: String = sqlx::query_scalar(
-        "SELECT e.state FROM profiled_source_exports e \
-         JOIN profiled_launch_source_exports USING(operation_id)",
+    let first = offers(&poll_offered(&c).await.1).remove(0);
+    let first_attempt = first.offered.offer.binding.attempt_id;
+    aq_server::profiled_execution::cancellation::cancel(
+        &c.env.env.state,
+        first_attempt,
+        Uuid::new_v4(),
+        "Close the ungranted offer",
     )
-    .fetch_one(pool)
     .await
     .unwrap();
-    assert_eq!(linked, "verified");
+    let next = offers(&poll_offered(&c).await.1).remove(0);
+    let next_attempt = next.offered.offer.binding.attempt_id;
+    assert_ne!(first_attempt, next_attempt);
+    let started = super::lost::running_started(&mut c, &next).await;
+    assert_eq!(started.binding.attempt_id, next_attempt);
+
+    let linked: Vec<Uuid> =
+        sqlx::query_scalar("SELECT operation_id FROM profiled_launch_source_exports")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(linked, [operation.unwrap(); 2]);
+    let exports: i64 = sqlx::query_scalar("SELECT count(*) FROM profiled_source_exports")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(exports, 1);
+
+    // The running attempt protects its linked export from settled-export cleanup.
+    c.env.env.time.fetch_add(3_600_000, Ordering::SeqCst);
+    let reaped = aq_server::profiled_execution::source_exports::orphans::reconcile(
+        &c.env.env.state,
+        false,
+        "reaper",
+    )
+    .await
+    .unwrap();
+    assert_eq!(reaped["items"], json!([]), "{reaped}");
+    let state: String = sqlx::query_scalar("SELECT state FROM profiled_source_exports")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "verified");
 }
 
 /// a206 was held at 22:09:23Z; 6bb00370 hit the same failure on creation at
@@ -598,6 +806,10 @@ async fn stale_source_holds_a206_and_6bb00370_are_reobserved_without_workers() {
             },
             &OfferRefusal::SourceObservation {
                 reason: SourceFailure::ExportUnavailable,
+                claim_id: None,
+                stage: None,
+                git_operation_id: None,
+                git_refusal: None,
             },
             recorded,
         )
@@ -633,7 +845,6 @@ async fn stale_source_holds_a206_and_6bb00370_are_reobserved_without_workers() {
     }
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn source_capacity_at_creation_records_no_reservation_and_retry_is_idempotent() {
     use aq_role_settings::refusals;
@@ -647,7 +858,6 @@ async fn source_capacity_at_creation_records_no_reservation_and_retry_is_idempot
     let busy = runtime.bulk().acquire_many(slots as u32).await.unwrap();
     let (status, body) = poll(&c).await;
     assert_eq!(status, 200, "{body}");
-    native_offer::assembled(&c).await;
     assert!(offers(&body).is_empty());
     let reason = refusals::shown(pool, task).await.unwrap();
     assert_eq!(reason["reason"], "export_capacity_busy", "{reason}");
@@ -657,25 +867,17 @@ async fn source_capacity_at_creation_records_no_reservation_and_retry_is_idempot
     assert_eq!(exports["holds"], json!([]));
     assert_eq!(exports["operations"], json!([]));
     assert_eq!(exports["source_exports"]["pending_rows"], 0);
-    // A due recheck while capacity is still busy records a fresh, specific fact.
-    c.env
-        .env
-        .time
-        .fetch_add(30_000, std::sync::atomic::Ordering::SeqCst);
-    let mut sweep = aq_server::agent_access::human::offer_waits::Sweep::default();
-    sweep.tick(state).await.unwrap();
-    let checked = refusals::shown(pool, task).await.unwrap();
-    assert_eq!(checked["reason"], "export_capacity_busy");
-    assert!(checked["recorded_at_ms"].as_i64() > reason["recorded_at_ms"].as_i64());
-    drop(busy);
     let operation = Uuid::new_v4();
-    // Force a fresh read immediately, without waiting for the new 30s interval.
+    // Force a fresh read while the queued assembler is still waiting for capacity.
     let token = crate::common::supervisor::supervisor_token(state, pool, None).await;
     let request = json!({"operation_id":operation,"params":{"project_id":project,
         "task_id":task,"expected_version":"1"}});
     let first = super::holds::supervisor_command(&c, &token, "task.retry", &request).await;
     assert_eq!(first["data"]["disposition"], "confirmed", "{first}");
-    assert!(refusals::shown(pool, task).await.is_none());
+    assert_eq!(
+        refusals::shown(pool, task).await.unwrap()["reason"],
+        "export_capacity_busy"
+    );
     // Reintroducing a later failure proves replay cannot act on a new hold.
     use aq_role_settings::refusals::{OfferRefusal, RefusedTask, SourceFailure};
     refusals::record(
@@ -683,6 +885,10 @@ async fn source_capacity_at_creation_records_no_reservation_and_retry_is_idempot
         RefusedTask { task, project },
         &OfferRefusal::SourceObservation {
             reason: SourceFailure::ExportUnavailable,
+            claim_id: None,
+            stage: None,
+            git_operation_id: None,
+            git_refusal: None,
         },
         (state.clock)().timestamp_millis(),
     )
@@ -700,4 +906,6 @@ async fn source_capacity_at_creation_records_no_reservation_and_retry_is_idempot
             .unwrap(),
         0
     );
+    drop(busy);
+    native_offer::assembled(&c).await;
 }

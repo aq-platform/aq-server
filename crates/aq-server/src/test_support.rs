@@ -22,6 +22,177 @@ pub fn hold_source_bulk(state: &crate::AppState) -> tokio::sync::SemaphorePermit
         .unwrap()
 }
 
+/// The LFS acknowledgement gate a pushed result report passes before its
+/// task ref is confirmed: `(attempt, report, operation)` IDs and headers.
+#[cfg(feature = "test-support")]
+pub async fn lfs_require_pushed(
+    state: &crate::AppState,
+    node: &crate::worker_api::AuthenticatedNode,
+    report: (Uuid, Uuid, Uuid),
+    headers: &axum::http::HeaderMap,
+) -> Result<(), crate::error::AppError> {
+    crate::profiled_execution::git_grant::workspaces::extensions::checkpoint::require_pushed(
+        state, node, report, headers,
+    )
+    .await
+}
+
+/// The LFS gate a writable sibling's pushed workspace result passes before
+/// its head is recorded: the sibling of `repository`, the report's
+/// `checkpoint_operation_id` and its pushed head.
+#[cfg(feature = "test-support")]
+pub async fn lfs_require_workspace(
+    state: &crate::AppState,
+    node: &crate::worker_api::AuthenticatedNode,
+    attempt: Uuid,
+    repository: Uuid,
+    operation: Option<Uuid>,
+    head: &str,
+) -> Result<(), crate::error::AppError> {
+    use crate::profiled_execution::git_grant::workspaces::{extensions, live_grant_locked};
+    let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
+    crate::worker_api::lock_current_node(&mut tx, node).await?;
+    let project: Uuid = sqlx::query_scalar(
+        "SELECT s.target_project_id FROM task_workspace_sources s JOIN execution_attempts a
+           ON a.task_id=s.task_id WHERE a.attempt_id=$1 AND s.repository_id=$2",
+    )
+    .bind(attempt)
+    .bind(repository)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(crate::error::db)?;
+    let grant = live_grant_locked(&mut tx, attempt, node.id(), project)
+        .await
+        .map_err(crate::error::db)?
+        .ok_or(crate::error::AppError::Forbidden(
+            "no live workspace grant".into(),
+        ))?;
+    extensions::checkpoint::require_workspace(
+        state, &mut tx, node, attempt, &grant, operation, head,
+    )
+    .await?;
+    tx.commit().await.map_err(crate::error::db)
+}
+
+/// Git submodules M9b: create (or replay) the trusted pin candidate of one
+/// result from its transport source; `(candidate_id, source, head)`.
+#[cfg(feature = "test-support")]
+pub async fn pin_candidate(
+    state: &crate::AppState,
+    attempt: Uuid,
+    report: Uuid,
+    source: Option<&str>,
+) -> Result<Option<(Uuid, String, String)>, crate::error::AppError> {
+    use crate::profiled_execution::git_grant::workspaces::submodules::pin_update::candidate;
+    let source = source.map_or(candidate::Source::Unchanged, candidate::Source::Head);
+    Ok(candidate::prepare(state, attempt, report, source)
+        .await?
+        .map(|p| (p.candidate_id, p.source_head, p.head)))
+}
+
+/// Git submodules M9b: the transition the central automatic candidate path
+/// sends for a candidate of `attempt`'s result built on `base`.
+#[cfg(feature = "test-support")]
+pub async fn pin_for_base(
+    state: &crate::AppState,
+    attempt: Uuid,
+    task: Uuid,
+    base: &str,
+) -> Result<Option<aq_delivery::PinUpdate>, String> {
+    use crate::profiled_execution::git_grant::workspaces::submodules::pin_update::candidate;
+    candidate::for_base(state, attempt, task, base).await
+}
+
+/// Record one custody receipt per inventory the attempt's plan admitted, as
+/// the terminal result owner does before acknowledging the parent.
+#[cfg(feature = "test-support")]
+pub async fn lfs_retain_inventories(
+    state: &crate::AppState,
+    attempt: Uuid,
+) -> Result<(), crate::error::AppError> {
+    let mut db = state.store.pool.acquire().await.map_err(crate::error::db)?;
+    let plan =
+        crate::profiled_execution::git_grant::workspaces::extensions::stored(&mut db, attempt)
+            .await?;
+    drop(db);
+    plan.retain_inventories(state, attempt).await
+}
+
+/// Git LFS L9d: the shared preparation AQ runs before a first export or a
+/// grant. `reference` is the allowed upstream ref, or `None` for local
+/// custody only. Returns the exact refusal text on failure.
+#[cfg(feature = "test-support")]
+pub async fn lfs_prepare(
+    state: &crate::AppState,
+    repository: (Uuid, u64),
+    head: &str,
+    handle: Uuid,
+    operation: Uuid,
+    reference: Option<&str>,
+) -> Result<(), String> {
+    use crate::profiled_execution::git_grant::workspaces::extensions::registered;
+    registered::prepare(
+        state,
+        registered::Custody {
+            repo: aq_delivery::source_checks::Repository {
+                id: repository.0,
+                generation: repository.1,
+            },
+            head,
+            handle,
+            operation,
+            upstream: reference.map_or(registered::Upstream::Local, registered::Upstream::Ref),
+        },
+    )
+    .await
+    .map_err(|error| match error {
+        crate::error::AppError::WorkspaceSource(detail) => detail,
+        other => format!("{other:?}"),
+    })
+}
+
+/// One `lfs.fetch` exactly as preparation sends it, with a caller-chosen
+/// inventory digest: the aq-git error code on refusal.
+#[cfg(feature = "test-support")]
+pub async fn lfs_fetch_inventory(
+    state: &crate::AppState,
+    repository: (Uuid, u64),
+    head: &str,
+    handle: Uuid,
+    inventory_sha256: &str,
+) -> Result<(), String> {
+    crate::profiled_execution::git_grant::workspaces::extensions::registered::fetch_with_inventory(
+        state,
+        repository,
+        head,
+        handle,
+        inventory_sha256,
+    )
+    .await
+}
+
+/// One central LFS release pass of the source-retention sweep.
+#[cfg(feature = "test-support")]
+pub async fn lfs_collect(state: &crate::AppState) -> Result<usize, crate::error::AppError> {
+    crate::source_retention::lfs::collect(state).await
+}
+
+/// The production delivery wait gate, with an exact frozen publication.
+#[cfg(feature = "test-support")]
+pub async fn lfs_publication_wait(
+    pool: &PgPool,
+    socket: &std::path::Path,
+    target: &aq_delivery::commands::DeliveryTarget,
+    frozen: aq_delivery::commands::FrozenCommand<'_>,
+    failure: Option<&str>,
+    now_ms: i64,
+) -> aq_playbook_domain::Result<bool> {
+    crate::playbooks::host_adapters::delivery_lfs::retain_wait(
+        pool, socket, target, frozen, failure, now_ms, 5000,
+    )
+    .await
+}
+
 #[cfg(feature = "test-support")]
 tokio::task_local! { static STORE_PROFILE: u32; }
 
@@ -364,6 +535,17 @@ impl Drop for TestDb {
     }
 }
 
+/// The number of the migration named `name` (its file name without the number
+/// and `.sql`). Tests use it instead of a literal, so renumbering a branch's
+/// migration at merge time does not break them.
+pub fn migration(name: &str) -> u32 {
+    crate::migration_catalog::MIGRATION_NAMES
+        .iter()
+        .find(|(_, known)| *known == name)
+        .unwrap_or_else(|| panic!("no migration named {name}"))
+        .0
+}
+
 /// Execute an actual frozen SQL prefix through the production migration/guard
 /// implementation. This fixture does not activate a runtime or bypass checks.
 pub async fn migrate_profile(
@@ -475,8 +657,107 @@ pub fn scheduling_decisions(
     }
 }
 
+/// Write one poll's decision per entry (task, reason, cause) at `at_ms`, as
+/// the diagnostics flush writes a batch.
+pub async fn write_scheduling_decisions(
+    pool: &PgPool,
+    decisions: &[(Option<Uuid>, &'static str, Option<&str>)],
+    at_ms: i64,
+) -> anyhow::Result<()> {
+    use crate::scheduling_diagnostics::{Observation, write};
+    let batch: Vec<_> = decisions
+        .iter()
+        .map(|(task_id, reason, cause)| Observation::Decision {
+            operation_id: Uuid::new_v4(),
+            task_id: *task_id,
+            reason,
+            cause: cause.map(str::to_owned),
+            observed_at_ms: at_ms,
+            assembly: None,
+        })
+        .collect();
+    write(pool, &batch, 0, at_ms).await
+}
+
 #[cfg(feature = "test-support")]
 pub use crate::owner_gates::{
     discord_fixture_dispatch, discord_fixture_prompt, discord_fixture_publish,
     owner_gate_fixture_startup,
 };
+
+/// Inject an already composed startup result, including deliberately refused overlays.
+#[cfg(feature = "test-support")]
+pub fn install_plugin_discovery(
+    config: &crate::config::Config,
+    (plugins, registry): (
+        aq_playbook_host::plugins::Plugins,
+        aq_playbook_host::model::Registry,
+    ),
+) {
+    config
+        .server
+        .plugins
+        .set(crate::plugin_assets::Startup::new(
+            &config.server.plugins_dir,
+            plugins,
+            registry,
+        ))
+        .expect("plugin discovery installed once");
+}
+
+/// Exercise the checkpoint custody owner with disposable real repositories.
+#[cfg(feature = "test-support")]
+pub async fn checkpoint_child_receipts(
+    state: &crate::AppState,
+    project: Uuid,
+    task: Uuid,
+    repository: aq_delivery::source_checks::Repository,
+    commit: &str,
+    retain: bool,
+) -> Result<Vec<serde_json::Value>, crate::error::AppError> {
+    use crate::profiled_execution::git_grant::workspaces::extensions::checkpoint_children;
+    use crate::source_retention::profiled_base::workspace::children::Parent;
+    checkpoint_children(
+        state,
+        Parent {
+            project,
+            task,
+            repository,
+            commit,
+        },
+        retain,
+    )
+    .await
+}
+
+/// The retention handle a successor's lease of `commit` uses for its LFS custody.
+#[cfg(feature = "test-support")]
+pub async fn lfs_parent_handle(
+    state: &crate::AppState,
+    project: Uuid,
+    task: Uuid,
+    repository: aq_delivery::source_checks::Repository,
+    commit: &str,
+) -> Result<Uuid, crate::error::AppError> {
+    use crate::source_retention::profiled_base::workspace::children::{Parent, parent_handle};
+    parent_handle(
+        state,
+        Parent {
+            project,
+            task,
+            repository,
+            commit,
+        },
+    )
+    .await
+}
+
+#[cfg(feature = "test-support")]
+pub async fn release_settled_child_receipts(
+    state: &crate::AppState,
+    task: Uuid,
+) -> Result<(), crate::error::AppError> {
+    use crate::source_retention::profiled_base::workspace::children;
+    children::collect(state, task).await?;
+    children::reconcile(state).await
+}

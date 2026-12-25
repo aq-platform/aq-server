@@ -299,6 +299,16 @@ identify the receiving thread and its receipt.
 dashboard-actions-1 kind `question.answer`. Fixtures:
 `question-inbox-{open,closed}.json` and `question-detail.json`.
 
+`questions.dismiss@1` allows an owner to dismiss a pending supervisor
+question from their open list and Overview. The
+[dismissal contract](../../../docs/api/attention-dismissal.md) defines
+the `supervisor_question:<decision_id>:<project_id>` ID, eligibility and
+revision checks. `GET /api/questions/decisions?state=open&dismissed_only=true`
+returns only that owner's hidden pending questions in the same page format.
+Cursors are bound to the selected list. Closed, result-linked and direct
+reads are unchanged. Clearing a `question:` reminder alone leaves Decisions
+and its count unchanged.
+
 `questions.result_link@1` (enabled with `questions.read`) adds three item
 fields, null for a free-text question without a link (older servers omit
 them): `options`, the 2..10 creator-defined `{option_id, label}` in display
@@ -345,8 +355,7 @@ from the decision inbox and open owner questions from the question inbox
 escalated). View All must use the attention read below, preserving each item's
 subject link and supported action, rather than treating either inbox as the
 complete attention list. The contract tests cover pagination beyond 25
-entries, filtered totals, and that no dismissal hides an unresolved decision or
-question.
+entries, filtered totals and protection for unresolved review decisions.
 
 A `question` entry has `subject` `{type: "question", id: <decision_id>,
 revision: <decision_revision>}`, the question's `project`, the question text as
@@ -378,11 +387,10 @@ key, so it stays valid when entries are resolved or cleared between requests;
 a malformed cursor or unknown `kind` is a 422. A non-owner receives the same
 hidden overview coverage (`owner_visibility_required`) with an unknown total.
 
-Decisions and questions are never dismissible: an answered question leaves the
-list because it is answered. Only a `sandbox_admission_deferred` entry still
-has `dismissible: true`. `POST /api/v1/attention/{attention_id}/dismiss` stays
-for older clients, with `subject.revision` as `expected_revision` and the
-capability `attention.dismiss` (owner only). The [published dismissal contract](../../../docs/api/attention-dismissal.md)
+Pending review decisions stay visible. Owners with `attention.dismiss`
+can clear an Overview reminder with `dismissible: true` using
+`POST /api/v1/attention/{attention_id}/dismiss` and `subject.revision` as
+`expected_revision`. Clearing a question reminder leaves the question pending. The [published dismissal contract](../../../docs/api/attention-dismissal.md)
 describes revision conflicts, stable replay responses, protected review gates,
 and persistence. The former `/attention/dismissals` mutation is no longer exposed.
 
@@ -489,3 +497,9 @@ character boundaries, so continue from the returned `next_offset` (or
 | 401 | no current owner |
 | 403 | a project supervisor through the owner bridge |
 | 404 | an unknown conversation, or a message that is not this supervisor's mail (owner mail in its conversation or its inbox thread), including another supervisor's message |
+
+Machine CLI fetch phases and the machine-scoped update route for dashboard task
+964fcef5 are documented in [machine-cli/v1](../../machine-cli/v1/README.md).
+`SwarmMachine.cli_fetch_progress` is additive and defaults to an empty array
+when reading older fixtures. Its freshness flag and nullable start timestamp
+must be respected; the worker does not report transfer byte counts.

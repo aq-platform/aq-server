@@ -10,6 +10,7 @@ pub mod machine;
 pub mod management;
 pub mod routing;
 pub mod service;
+pub mod template_inventory;
 
 use aq_dashboard_contract::{Accuracy, Timestamp, Total};
 use chrono::{DateTime, SecondsFormat, Utc};

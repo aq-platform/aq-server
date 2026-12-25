@@ -313,6 +313,7 @@ async fn recovery_journal_capacity_is_node_boot_scoped_and_refreshes_automatical
     report.observed_at_ms = now;
     report.sandbox_admission = None;
     report.slot_availability = Some(SlotAvailabilityReport {
+        recovery_incidents: Vec::new(),
         node_id: id,
         boot_id: f.node.boot_id,
         observed_at_ms: now,
@@ -321,6 +322,18 @@ async fn recovery_journal_capacity_is_node_boot_scoped_and_refreshes_automatical
                 slot,
                 code: "local_recovery".into(),
                 since_ms: now - 5_000,
+                identity: match slot {
+                    1 => Some(aq_dashboard_contract::HeldSlotIdentity::Known {
+                        attempt_id: Uuid::from_u128(77),
+                        assignment_generation: 9,
+                        boot_id: Uuid::from_u128(88),
+                    }),
+                    2 => Some(aq_dashboard_contract::HeldSlotIdentity::Unknown {
+                        missing_evidence:
+                            aq_dashboard_contract::HeldSlotIdentityGap::JournalMissing,
+                    }),
+                    _ => None,
+                },
             })
             .collect(),
     });
@@ -340,6 +353,25 @@ async fn recovery_journal_capacity_is_node_boot_scoped_and_refreshes_automatical
         (Some(12), Some(7), Some(5))
     );
     assert_eq!(slots["availability"]["state"], "fresh");
+    let stored: Value =
+        sqlx::query_scalar("SELECT report FROM node_machine_reports WHERE node_id=$1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let expected = json!(report.slot_availability.as_ref().unwrap());
+    assert_eq!(stored["slot_availability"], expected);
+    assert_eq!(slots["availability"]["report"], expected);
+    let (_, swarm) = read(&app, "/api/v1/swarm").await;
+    let swarm_node = swarm["data"]["machines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|m| m["nodes"].as_array().unwrap())
+        .find(|n| n["node"]["id"] == json!(id))
+        .unwrap();
+    assert_eq!(swarm_node["slots"]["availability"]["report"], expected);
+
     assert_fields(
         &swarm_allocation(&app, id).await,
         json!({"compute_claims":0,"manual_sessions":0}),
@@ -420,6 +452,7 @@ async fn recovery_journal_capacity_is_node_boot_scoped_and_refreshes_automatical
             slot: 1,
             code: "local_recovery".into(),
             since_ms: now,
+            identity: None,
         });
     aq_swarm::machine::record(&pool, id, &older, now + 2)
         .await
