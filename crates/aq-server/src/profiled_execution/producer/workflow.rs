@@ -336,13 +336,12 @@ fn inventory_reason(
     inventory_rejection_reason(state, auth).unwrap_or(otherwise)
 }
 
-/// Whether a truncated Graph Context keeps `task` out of this offer. A bounded
-/// Context cannot show every blocker, so Graph's aggregate decides: a task
-/// whose blockers are all complete is offered (its startup context is marked
-/// partial), another is skipped as blocked. Only when the aggregate read fails
-/// does the truncation itself refuse the offer, and it is recorded for the
-/// task's work read.
-async fn context_withheld(
+/// Graph's aggregate gates every offer, including replacements. Even a complete
+/// local Context can omit cross-project prerequisites, and so can the aggregate
+/// itself, so Graph's cross-project dependency list gates the offer too. A
+/// failed read withholds the offer; a truncated Context also records its
+/// existing refusal.
+async fn readiness_withheld(
     state: &AppState,
     graph: &crate::agent_access::Runtime,
     diagnostics: &PollDiagnostics<'_>,
@@ -350,13 +349,14 @@ async fn context_withheld(
     task: &aq_admission::TaskRevision,
     context: &aq_profiled_state::native_offer::TaskContext,
 ) -> bool {
-    if !context.truncated {
-        return false;
-    }
-    match on_heap(|| graph.scheduling_readiness_current(task, state.clock.as_ref())).await {
+    match on_heap(|| graph.scheduling_readiness_gated(task, project, state.clock.as_ref())).await {
         Ok(summary) if summary.ready => false,
         Ok(_) => {
             diagnostics.record(Some(task.task_id), "blocked");
+            true
+        }
+        Err(_) if !context.truncated => {
+            diagnostics.record(Some(task.task_id), "graph_readiness_unavailable");
             true
         }
         Err(_) => {
@@ -889,8 +889,24 @@ pub(super) async fn poll_slot(
             },
         );
     }
+    // A zero-slot or contended poll never reaches `offers`, which checks the
+    // runtime and records it in full. Renewing the boot's last full poll keeps
+    // a node whose slots are busy or held, or that is answered again after
+    // 503 `database_busy`, from being reported `poll_stale` (task 5753153e).
+    let (workspace, answered_at) = (support.workspace, page.server_time_ms as i64);
+    let renew = || {
+        if auth.id() == request.identity.node_id {
+            aq_machine_control::worker_runtime::renew(
+                auth.id(),
+                request.identity.boot_id,
+                workspace,
+                answered_at,
+            );
+        }
+    };
     // Zero-capacity polls deliver cancellation without depending on inventory.
     if request.available.slots == 0 {
+        renew();
         // A node whose inventory the server last refused advertises nothing to offer
         // against; that is the reason, not the zero it then reports.
         let reason = inventory_rejection_reason(state, auth).unwrap_or("zero_available_slots");
@@ -901,6 +917,7 @@ pub(super) async fn poll_slot(
     }
     // Retain one assembler per node/slot across polls.
     let Some(permit) = aq_machine_control::offer_assembly::enter(auth.id(), slot) else {
+        renew();
         diagnostics.record(None, "offer_assembly_contention");
         return Ok(page);
     };
@@ -1066,7 +1083,6 @@ async fn offers(
     )
     .await
     .map_err(|_| refused("history admission gate"))?;
-    #[cfg(feature = "supervisor_full_access")]
     if gate.admission_held {
         crate::stall::followthrough::wake_for_admission(state, &mut conn, observed_at).await;
     }
@@ -1332,7 +1348,8 @@ async fn offers(
                         // Every hold names what ends it: end one whose event has happened.
                         let version = versions.get(&task).copied();
                         if let Some(version) = version {
-                            holds::recheck(pool, task, version, at).await;
+                            let under = replacement::under_retry_limit(pool, task).await?;
+                            holds::recheck(pool, task, version, under, at).await;
                         }
                         if holds::paused(pool, task).await {
                             return Ok(Assessment::Blocked(holds::PAUSED));
@@ -1432,6 +1449,23 @@ async fn offers(
             diagnostics.empty();
             return Ok(page);
         };
+        // An unavailable retention read must recover on the exact handle before
+        // assembly may reserve another export. Readiness housekeeping probes it
+        // without charging quota, including after the orphan reaper runs.
+        if crate::role_settings::tables(state) {
+            let held: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM task_offer_refusals WHERE task_id=$1 AND project_id=$2 AND refusal->>'code'='source_observation' AND refusal->>'reason'='retention_inspection_unavailable')",
+            ).bind(task.task_id).bind(policy.project_id)
+                .fetch_one(&state.store.pool).await.map_err(db)?;
+            if held {
+                diagnostics.record(
+                    Some(task.task_id),
+                    SourceFailure::RetentionInspectionUnavailable.code(),
+                );
+                skipped.insert(task.task_id);
+                continue;
+            }
+        }
         // A sibling slot is assembling this task: this slot takes the next one.
         let refused_task = RefusedTask {
             task: task.task_id,
@@ -1674,7 +1708,7 @@ async fn offers(
         let context = on_heap(|| graph.scheduling_context_current(&task, 1, 1_048_576, state))
             .await
             .map_err(|_| refused("Graph task context read"))?;
-        if context_withheld(
+        if readiness_withheld(
             state,
             graph,
             &diagnostics,
@@ -1822,7 +1856,7 @@ async fn offers(
             }
             // This poll or another may have released the predecessor since placement.
             // Let routing refresh the task before publishing an offer pinned to its revision.
-            if route.is_some_and(|r| r.can_refresh()) {
+            if route.is_some_and(|r| r.s == aq_routing::Source::Router) {
                 let placement = on_heap(|| {
                     crate::routing::placements(state, &record, std::slice::from_ref(item))
                 })
@@ -2153,7 +2187,7 @@ async fn offers(
             let context = on_heap(|| graph.scheduling_context_current(&task, 1, 1_048_576, state))
                 .await
                 .map_err(|_| refused("Graph context recheck"))?;
-            if context_withheld(
+            if readiness_withheld(
                 state,
                 graph,
                 &diagnostics,
@@ -2384,12 +2418,13 @@ async fn offers(
                 }
                 claim.stage("retained source inspection");
                 claim.waiting_for_git("retention.inspect", source_operation);
-                let inspection = on_heap(|| profiled_base::inspect_retained(state, &token, &fact))
-                    .await
-                    .map_err(|error| {
-                        invalid_export = matches!(error, AppError::Conflict(_));
-                        export_error(error)
-                    })?;
+                let inspection =
+                    on_heap(|| profiled_base::inspect_retained_for_offer(state, &token, &fact))
+                        .await
+                        .map_err(|error| {
+                            invalid_export = matches!(error, AppError::Conflict(_));
+                            export_error(error)
+                        })?;
                 // Publish only while the owner lock still fences orphan cleanup:
                 // PostgreSQL ends an owner idle past `OWNER_IDLE`.
                 if let Some((owner, ..)) = export_owner.as_mut() {
@@ -2441,6 +2476,13 @@ async fn offers(
                     if aq_swarm_settings::admission::is_wait_reason(&reason) =>
                 {
                     diagnostics.record(Some(task.task_id), "admission_wait");
+                    skipped.insert(task.task_id);
+                    return Ok(false);
+                }
+                // Assembly recorded a typed hold (requested Git history or a
+                // retained verification result): skip only this task.
+                Err(AppError::Conflict(reason)) if not_offered(&reason) => {
+                    diagnostics.record_refused(task.task_id, &reason);
                     skipped.insert(task.task_id);
                     return Ok(false);
                 }
@@ -2649,12 +2691,14 @@ mod tests {
                 started: 1,
                 history: 1,
                 never_granted: 0,
+                admission_races: 0,
                 max_never_granted: 8,
             },
             AttemptCounts {
                 started: 0,
                 history: 8,
                 never_granted: 8,
+                admission_races: 0,
                 max_never_granted: 8,
             },
             // An owner-verified never-granted closure may retry below the cap.
@@ -2662,6 +2706,7 @@ mod tests {
                 started: 0,
                 history: 1,
                 never_granted: 1,
+                admission_races: 0,
                 max_never_granted: 8,
             },
         ];
@@ -2920,6 +2965,7 @@ mod tests {
             started: 1,
             history: 1,
             never_granted: 0,
+            admission_races: 0,
             max_never_granted: 8,
         };
         assert!(replacement::precheck(&held).is_none());

@@ -52,7 +52,6 @@ pub(super) fn playbook_library(route: &crate::Route) -> Option<&'static [QueryPa
     let path = route
         .path
         .strip_prefix(crate::OWNER_PREFIX)
-        .or_else(|| route.path.strip_prefix("/v1/supervisor/admin"))
         .unwrap_or(route.path)
         .strip_prefix("/api/playbooks/library")?;
     Some(match (route.method, path) {
@@ -384,17 +383,15 @@ const SETTINGS_GET: &[QueryParam] = &[
     ),
 ];
 
-/// The declared query of the GET route at `path`. A supervisor read
-/// (`/v1/supervisor/read/...`, or the owner bridge) is the owner's handler
-/// behind a gate that passes the query string through, so it takes the owner
-/// route's params.
+/// The declared query of the GET route at `path`. A supervisor read through
+/// the owner bridge is the owner's handler behind a gate that passes the
+/// query string through, so it takes the owner route's params.
 pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
-    let path = path
-        .strip_prefix("/v1/supervisor/read")
-        .or_else(|| path.strip_prefix(crate::OWNER_PREFIX))
-        .unwrap_or(path);
+    let path = path.strip_prefix(crate::OWNER_PREFIX).unwrap_or(path);
     Some(match path {
         "/api/projects/{project_id}/tasks/{task_id}/delivery-holds" => NONE,
+        // capability_refresh.rs::show
+        "/api/worker-nodes/capabilities/refreshes/{operation_id}" => NONE,
         "/api/v1/settings/list" | "/v1/supervisor/settings/list" => SETTINGS_LIST,
         "/api/v1/settings/value" | "/v1/supervisor/settings/value" => SETTINGS_GET,
         // agent_access/human.rs::tasks
@@ -451,6 +448,8 @@ pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
         "/v1/agent/environments/try/{job_id}" => NONE,
         // aq-supervisor-control diagnostics.rs::show (operation ID in the path)
         "/v1/supervisor/held-slot-diagnostics/{operation_id}" => NONE,
+        // aq-manual-sessions diagnostics/checks.rs::list (headers only)
+        "/api/worker-checks" => NONE,
         // aq-supervisor-control read.rs (headers only)
         "/v1/supervisor/projects" => NONE,
         // results_feedback/api.rs::draft_status, ::detail
@@ -557,6 +556,7 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         }
         // project_bindings.rs::inspect, ::history
         "/api/projects/{id}"
+        | "/api/projects/{id}/binding/refs"
         | "/api/projects/{id}/admission-capacity"
         | "/api/projects/{id}/revisions/{revision}"
         | "/api/projects/{home}/tasks/{task}/workspace"
@@ -564,7 +564,7 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         // admin_api.rs::workers, ::status; execution/api.rs::inspect
         "/api/workers" | "/api/status" | "/api/execution/attempts/{id}" => NONE,
         // server_control/release_checks.rs::read
-        "/api/server/release-checks/{commit}" => NONE,
+        "/api/server/release-checks/{commit}" | "/api/worker-rollouts/{operation}" => NONE,
         // aq-server agent_access.rs::server_deployment
         "/v1/agent/server/deployment" => NONE,
         // aq-supervisor-control api.rs::list
@@ -583,13 +583,11 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         "/api/settings/intelligence-profiles"
         | "/api/settings/selection-defaults"
         | "/api/settings/profiles/limits"
-        | "/api/settings/routing-document"
         | "/api/settings/observation-limits"
         | "/api/settings/node-limits"
         | "/api/settings/authoring-limits"
         | "/api/settings/source-retention-limits"
         | "/api/settings/supervisor-document"
-        | "/api/settings/delivery-document"
         | "/api/settings/delivery-limits"
         | "/api/settings/supervisor-limits"
         | "/api/settings/global-supervisor-document"

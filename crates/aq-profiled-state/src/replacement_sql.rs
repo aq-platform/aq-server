@@ -265,6 +265,8 @@ pub async fn resumable(
 ) -> Result<Result<&'static str, &'static str>, aq_machine_control::Error> {
     Ok(
         match (limit_hold(pool, at, assessment).await?, assessment) {
+            // Retained integration needs task.retry with an explicit owner reason.
+            (Some(code @ "retained_integration_attempt_exhausted"), _) => Err(code),
             (Some(code), _) => Ok(code),
             (None, crate::replacement::Assessment::Blocked(code)) => Err(code),
             (None, _) => Err("task_not_held"),
@@ -408,7 +410,53 @@ async fn inspect_replacement(
     {
         view["slot_recovery_candidate"] = candidate;
     }
+    // An owed but unproven stop (cancelled, or past its execution deadline)
+    // names the exact missing evidence and the command that supplies it, or
+    // the reboot proof AQ records on its next pass.
+    let owed = hot["status"] == "cancelling"
+        || hot["execution_deadline_ms"]
+            .as_u64()
+            .is_some_and(|deadline| now >= deadline);
+    if holds_task
+        && let Some(evidence) =
+            aq_machine_control::lost::reboot::evidence(conn, attempt, now).await?
+        && (owed
+            || matches!(
+                evidence,
+                aq_machine_control::lost::reboot::Evidence::Proven(_)
+            ))
+    {
+        view["stop_evidence"] = evidence.view();
+    }
+    if let Some(settled) = stopped_settlement(conn, attempt).await? {
+        view["stopped_settlement"] = settled;
+    }
     Ok(Some(view))
+}
+
+/// State format that records the server's settlement of a stopped attempt
+/// without a result (`stopped_attempt_settlements`).
+pub const STOPPED_SETTLEMENT_FORMAT: u32 = 337;
+
+/// How the server settled a stopped attempt (no result, or a result naming no
+/// pending effect): its trigger, the effects and source dispositions and their
+/// evidence.
+pub async fn stopped_settlement(
+    conn: &mut sqlx::PgConnection,
+    attempt: uuid::Uuid,
+) -> Result<Option<serde_json::Value>, aq_machine_control::Error> {
+    if format(conn).await? < STOPPED_SETTLEMENT_FORMAT {
+        return Ok(None);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT jsonb_build_object('trigger',trigger,'effects_disposition',effects_disposition,
+            'source_disposition',source_disposition,'evidence',evidence,
+            'recorded_at_ms',recorded_at_ms,'updated_at_ms',updated_at_ms)
+         FROM stopped_attempt_settlements WHERE attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_optional(conn)
+    .await?)
 }
 
 async fn slot_recovery_candidate(
@@ -528,7 +576,9 @@ pub async fn record_release(
     release: &crate::replacement::Replacement,
     now: u64,
 ) -> Result<(), aq_machine_control::Error> {
-    sqlx::query("INSERT INTO profiled_replacement_releases(attempt_id,task_id,reason,stop_receipt_digest,retained_source_receipt_digest,effect_reconciliation_receipt_digest,attempts_started,recorded_at_ms) VALUES($1,$2,'failed_attempt_replacement',$3,$4,$5,$6,$7)")
+    // A delivery hold release can reclaim a released claim (Task aaa2b304).
+    // Its first immutable release record then authorizes this release too.
+    sqlx::query("INSERT INTO profiled_replacement_releases(attempt_id,task_id,reason,stop_receipt_digest,retained_source_receipt_digest,effect_reconciliation_receipt_digest,attempts_started,recorded_at_ms) VALUES($1,$2,'failed_attempt_replacement',$3,$4,$5,$6,$7) ON CONFLICT (attempt_id) DO NOTHING")
             .bind(release.predecessor)
             .bind(task)
             .bind(release.stop_receipt.digest.as_str())

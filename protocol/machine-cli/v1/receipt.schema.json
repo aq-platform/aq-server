@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CliUpdateReceipt",
+  "type": "object",
+  "properties": {
+    "bundle_digest": {
+      "type": "string"
+    },
+    "cli": {
+      "type": "string"
+    },
+    "machine": {
+      "type": "string"
+    },
+    "operation_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "requested_at_ms": {
+      "type": "integer",
+      "format": "int64"
+    },
+    "requested_by": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "version": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "operation_id",
+    "machine",
+    "cli",
+    "version",
+    "bundle_digest",
+    "requested_by",
+    "requested_at_ms"
+  ]
+}

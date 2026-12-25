@@ -46,6 +46,8 @@ struct TestOps {
     delivery: Delivery,
     target: DeliveryTarget,
     other_gate: AtomicBool,
+    /// Graph's readiness says a prerequisite task is not delivered.
+    prerequisites_unmet: AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -65,7 +67,9 @@ impl DeliveryOps for TestOps {
         _: &aq_playbook_domain::host10::ResultReady,
     ) -> HostResult<aq_playbook_domain::delivery_runs::MergeReadiness> {
         use aq_playbook_domain::delivery_runs::MergeReadiness;
-        Ok(if self.other_gate.load(Ordering::SeqCst) {
+        Ok(if self.prerequisites_unmet.load(Ordering::SeqCst) {
+            MergeReadiness::Held("task_dependencies_unmet")
+        } else if self.other_gate.load(Ordering::SeqCst) {
             MergeReadiness::PendingEvidence
         } else {
             MergeReadiness::Proceed
@@ -109,6 +113,7 @@ impl Host {
             delivery: c.delivery.clone(),
             target: c.target.clone(),
             other_gate: AtomicBool::new(false),
+            prerequisites_unmet: AtomicBool::new(false),
         });
         let graph = Arc::new(GatewayGraph(state.agent_access.clone().unwrap()));
         let service = Service::new_host2(
@@ -611,7 +616,6 @@ async fn a_racing_publish_and_hold_are_ordered_at_dispatch() {
     );
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn a_supervisor_queue_hold_requires_approval_of_the_published_head() {
     use crate::common::supervisor::{supervised, supervisor_token};
@@ -672,7 +676,6 @@ async fn a_supervisor_queue_hold_requires_approval_of_the_published_head() {
     );
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn a_project_supervisor_releases_only_its_own_task_with_attributed_evidence() {
     use crate::common::supervisor::{supervised, supervisor_token};
@@ -876,3 +879,12 @@ mod external_wait;
 
 #[path = "admission_holds/diagnosis_retry.rs"]
 mod diagnosis_retry;
+
+#[path = "admission_holds/held_custody.rs"]
+mod held_custody;
+
+#[path = "admission_holds/retained_retry.rs"]
+mod retained_retry;
+
+#[path = "admission_holds/same_pr.rs"]
+mod same_pr;

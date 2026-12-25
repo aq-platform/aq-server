@@ -1,0 +1,20 @@
+running 1 test
+SOURCE_RETENTION_OWNER group=11715 start=20825197 session=10714 root=/tmp/.tmpHiqiiT/central
+RETAINED_RECOVERY_ENTRY main_follower_error=Some(GitReadRefused { code: Some("unsupported_feature"), operation_state: None })
+RETAINED_RECOVERY_ENTRY task=00000000-0000-0000-0000-000000000003 fixture_attempt=fe2b6ae0-ee53-4939-a884-80d465e79d35 source=e0b5b19e02004f2d18129a6b0def07b7b963928d retained=e4e9aefcb07345dae8fefd7f8858f219dd3b218b target=ba8ef5b20eaefa519e1d28ad3a8613f3d72494c5
+RETAINED_RECOVERY_ENTRY admission_error=Some(SourceObservation(GitOperationFailed))
+SOURCE_RETENTION_OWNER_DRAINED group=11715
+
+thread 'profiled_source::real_git::named_main_admits_the_exact_external_commit_before_retained_recovery' (11642) panicked at crates/aq-server/tests/it_profiled/profiled_source/real_git.rs:129:9:
+real named-main admission is required before supervisor recovery: SourceObservation(GitOperationFailed)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test profiled_source::real_git::named_main_admits_the_exact_external_commit_before_retained_recovery ... FAILED
+
+failures:
+
+failures:
+    profiled_source::real_git::named_main_admits_the_exact_external_commit_before_retained_recovery
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 543 filtered out; finished in 2.92s
+
+error: test failed, to rerun pass `-p aq-server --test it_profiled`

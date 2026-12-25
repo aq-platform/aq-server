@@ -19,7 +19,6 @@ pub async fn run() -> Result<()> {
 #[derive(Default)]
 struct Bridge {
     initialized: bool,
-    #[cfg(feature = "supervisor_full_access")]
     repositories: crate::repo::SessionRepositories,
 }
 
@@ -162,7 +161,6 @@ impl Bridge {
                 let Attachment { id } = parse(args)?;
                 tool::execute("attachment-text", Some(&id.to_string()), &[]).await
             }
-            #[cfg(feature = "supervisor_full_access")]
             "repo_sync" => {
                 let args = parse::<crate::repo::SyncArguments>(args)?;
                 return self
@@ -172,7 +170,6 @@ impl Bridge {
                     .map(|value| (value, true))
                     .map_err(|e| CallError::Failed(crate::repo::sync_failure(&e)));
             }
-            #[cfg(feature = "supervisor_full_access")]
             "repo_read" => {
                 let args = parse::<crate::repo::ReadArguments>(args)?;
                 return self.repositories.read(args).await
@@ -215,7 +212,7 @@ fn definitions() -> Vec<Value> {
             }
         })
     };
-    let tools = vec![
+    vec![
         tool(
             "aq_discover",
             "List AQ commands available to this supervisor.",
@@ -240,19 +237,19 @@ fn definitions() -> Vec<Value> {
             json!({"id":{"type":"string","format":"uuid"}}),
             &["id"],
         ),
-    ];
-    #[cfg(feature = "supervisor_full_access")]
-    let tools = {
-        let mut tools = tools;
-        tools.extend([
-            tool("repo_sync", "Fetch the scoped project's repository for read-only inspection.",
-                json!({"project_id":{"type":"string","format":"uuid"}}), &["project_id"]),
-            tool("repo_read", "List a synced directory or read a tracked UTF-8 file. Use an empty path for the root. Ref defaults to main and can be aq/<task-id>.",
-                json!({"project_id":{"type":"string","format":"uuid"},"path":{"type":"string"},"ref":{"type":"string"}}), &["project_id","path"]),
-        ]);
-        tools
-    };
-    tools
+        tool(
+            "repo_sync",
+            "Fetch the scoped project's repository for read-only inspection.",
+            json!({"project_id":{"type":"string","format":"uuid"}}),
+            &["project_id"],
+        ),
+        tool(
+            "repo_read",
+            "List a synced directory or read a tracked UTF-8 file. Use an empty path for the root. Ref defaults to main and can be aq/<task-id>.",
+            json!({"project_id":{"type":"string","format":"uuid"},"path":{"type":"string"},"ref":{"type":"string"}}),
+            &["project_id", "path"],
+        ),
+    ]
 }
 
 #[cfg(test)]
@@ -299,11 +296,8 @@ mod tests {
             &names[..4],
             ["aq_discover", "aq_describe", "aq_command", "aq_attachment"]
         );
-        assert_eq!(
-            names.contains(&"repo_sync"),
-            cfg!(feature = "supervisor_full_access")
-        );
-        assert_eq!(names.contains(&"repo_read"), names.contains(&"repo_sync"));
+        assert!(names.contains(&"repo_sync"));
+        assert!(names.contains(&"repo_read"));
         assert_eq!(lines[3]["result"]["isError"], true);
         assert_eq!(lines[4]["error"]["code"], -32602);
     }

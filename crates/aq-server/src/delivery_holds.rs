@@ -24,7 +24,27 @@ pub(crate) fn routes() -> Router<AppState> {
             "/api/projects/{project_id}/tasks/{task_id}/delivery-holds/release",
             post(release),
         )
+        .route(
+            "/api/projects/{project_id}/tasks/{task_id}/delivery-holds/settle",
+            post(settle),
+        )
+        .route(
+            "/api/projects/{project_id}/tasks/{task_id}/delivery-holds/withdraw",
+            post(withdraw),
+        )
 }
+
+/// Refusal codes for a hold whose result is retained but no longer current.
+pub(crate) const RESULT_SUPERSEDED: &str = "delivery_result_superseded";
+pub(crate) const RESULT_CURRENT: &str = "delivery_result_current";
+pub(crate) const RESULT_NOT_RETAINED: &str = "delivery_result_not_retained";
+pub(crate) const RESULT_DELIVERED: &str = "delivery_result_delivered";
+pub(crate) const RESULT_SETTLED: &str = "delivery_result_already_settled";
+/// Another attempt of the task holds it (an offer made after the retry), so
+/// the retained result's attempt cannot take its claim back.
+pub(crate) const RESULT_SUCCESSOR_OFFERED: &str = "delivery_result_successor_offered";
+/// The hold no longer names the retained result, or was withdrawn.
+pub(crate) const RESULT_NOT_HELD: &str = "delivery_result_not_held";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,6 +53,7 @@ struct Hold {
     mode: Mode,
     reason: String,
     release_condition: String,
+    partial_result_id: Option<Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -43,6 +64,15 @@ struct Release {
     result_id: Uuid,
     pull_request: Option<i64>,
     published_head: Option<String>,
+    evidence: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Settle {
+    operation_id: Uuid,
+    hold_id: Uuid,
+    result_id: Uuid,
     evidence: String,
 }
 
@@ -91,7 +121,73 @@ pub(crate) async fn inspect(
     let task = Task { project, task };
     task.lock(&mut tx).await.map_err(db)?;
     let revision = task.revision(&mut tx).await.map_err(db)?;
-    task.inspect(&mut tx, &revision).await.map_err(db)
+    let mut holds = task.inspect(&mut tx, &revision).await.map_err(db)?;
+    let retained = task.retained(&mut tx).await.map_err(db)?;
+    for hold in &mut holds {
+        let hold_id = hold["hold_id"]
+            .as_str()
+            .and_then(|id| id.parse::<Uuid>().ok())
+            .ok_or(AppError::Internal)?;
+        // The newest claim this hold's release reclaimed for its result.
+        let reclaimed: Option<Value> = sqlx::query_scalar(
+            "SELECT to_jsonb(r) FROM delivery_admission_reclaims r WHERE hold_id=$1
+             ORDER BY recorded_at_ms DESC,claim_revision DESC LIMIT 1",
+        )
+        .bind(hold_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        if let Some(reclaimed) = reclaimed {
+            hold["custody_reclaimed"] = reclaimed;
+        }
+        let Some(retained) = &retained else {
+            continue;
+        };
+        let settlement: Option<Value> = sqlx::query_scalar(
+            "SELECT to_jsonb(s) FROM delivery_admission_settlements s WHERE hold_id=$1 AND result_id=$2",
+        )
+        .bind(hold_id)
+        .bind(retained.result_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        hold["retained_result"] = retained_view(retained, settlement);
+    }
+    Ok(holds)
+}
+
+/// What `task.delivery.show` reports about a result that a hold may name but
+/// that is no longer the current revision (Task aaa2b304).
+fn retained_view(
+    retained: &aq_delivery::admission_holds::Retained,
+    settlement: Option<Value>,
+) -> Value {
+    let state = if settlement.is_some() {
+        "settled_not_deliverable"
+    } else if retained.superseded {
+        "superseded"
+    } else {
+        "released"
+    };
+    json!({
+        "result_id": retained.result_id,
+        "attempt_id": retained.attempt_id,
+        "successor_attempt_id": retained.successor_attempt_id,
+        "state": state,
+        "settlement": settlement,
+    })
+}
+
+/// The refusal for a release that names the task's retained result once a
+/// newer attempt of the task has started.
+fn superseded_refusal(retained: &aq_delivery::admission_holds::Retained) -> AppError {
+    let (result, attempt) = (retained.result_id, retained.attempt_id);
+    AppError::DeliveryHoldRefused(
+        RESULT_SUPERSEDED,
+        format!(
+            "result {result} of attempt {attempt} is retained, but a newer attempt of the task has started; it can no longer be approved for delivery. Settle it with task.delivery.settle, or approve the newer attempt's result"
+        ),
+    )
 }
 
 async fn show(
@@ -100,7 +196,88 @@ async fn show(
     Path(key): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Value>, AppError> {
     authorize(&state, key).await?;
-    Ok(Json(json!({"holds": inspect(&state, key.0, key.1).await?})))
+    Ok(Json(json!({
+        "holds": inspect(&state, key.0, key.1).await?,
+        "integration_recovery": integration_recovery(&state, key.1).await?,
+    })))
+}
+
+/// The admitted integration attempt has not started yet; it waits on admission.
+pub(crate) const INTEGRATION_ADMISSION_WAIT: &str = "integration_admission_wait";
+/// The admitted integration attempt has not started yet; the next worker poll offers it.
+pub(crate) const INTEGRATION_ADMISSION_PENDING: &str = "integration_admission_pending";
+
+/// The integration attempt that `task.retry` admitted for a result delivery held on a
+/// source conflict ([`aq_delivery::git_grant::source_conflict`], or a conflict the retry
+/// verified itself, such as a migration number main already took, recorded as its
+/// `source_conflict_integration` override) while it has not started: `source_conflict`
+/// names that conflict and the override's recorded reason. The task's latest attempt is that released predecessor and none holds the task. With an
+/// admission wait recorded by the scheduler (for example `swarm_concurrency_limit_reached`)
+/// it names that wait as `reason`. The scheduler offers the attempt by itself once the wait
+/// ends; no further retry is needed. `None` otherwise.
+pub(crate) async fn integration_recovery(
+    state: &AppState,
+    task: Uuid,
+) -> Result<Option<Value>, AppError> {
+    let mut conn = state.store.pool.acquire().await.map_err(db)?;
+    let latest = aq_machine_control::holds::latest_attempt(&mut conn, task)
+        .await
+        .map_err(|_| AppError::Internal)?;
+    let Some(predecessor) = latest else {
+        return Ok(None);
+    };
+    let held: Option<(Uuid, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT h.report_id,d.reason,(SELECT o.reason FROM task_limit_overrides o
+           WHERE o.task_id=r.task_id AND o.attempt_id=r.attempt_id AND o.hold_code=$3
+             AND o.recorded_at_ms>=d.decided_at_ms ORDER BY o.recorded_at_ms DESC LIMIT 1)
+         FROM profiled_replacement_releases r
+         JOIN execution_attempts a ON a.attempt_id=r.attempt_id AND a.task_id=r.task_id AND NOT a.holds_task
+         JOIN profiled_result_heads h ON h.attempt_id=r.attempt_id
+         JOIN delivery_decisions d ON d.result_id=h.report_id AND d.task_id=r.task_id AND d.decision='held'
+         WHERE r.attempt_id=$1 AND r.task_id=$2",
+    )
+    .bind(predecessor)
+    .bind(task)
+    .bind(aq_machine_control::holds::SOURCE_CONFLICT_INTEGRATION)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db)?;
+    let Some((result, hold, verified)) = held else {
+        return Ok(None);
+    };
+    let recorded = aq_delivery::git_grant::source_conflict(&mut *conn, task, result)
+        .await
+        .map_err(db)?;
+    let conflict = match (recorded, verified) {
+        (true, detail) => json!({"kind": "pull_request_conflict", "detail": detail}),
+        (false, Some(detail)) => json!({"kind": "verified_by_retry", "detail": detail}),
+        (false, None) => return Ok(None),
+    };
+    let now = (state.clock)().timestamp_millis();
+    let wait = aq_swarm_settings::admission::task_wait(&mut conn, task, now)
+        .await
+        .map_err(db)?;
+    let admitted = format!(
+        "task.retry admitted one integration attempt for held result {result} from the retained task branch head of attempt {predecessor}. It has not started."
+    );
+    Ok(Some(match wait {
+        Some(wait) => {
+            let reason = wait.view();
+            let detail = reason["message"].as_str().unwrap_or_default();
+            json!({"code": INTEGRATION_ADMISSION_WAIT, "predecessor_attempt_id": predecessor,
+                "result_id": result, "hold_reason": hold, "reason": reason,
+                "source_conflict": conflict,
+                "blocker_owner": "aq_scheduler", "wake_condition": "admission_capacity",
+                "message": format!("{admitted} {detail} No further task.retry is needed.")})
+        }
+        None => {
+            json!({"code": INTEGRATION_ADMISSION_PENDING, "predecessor_attempt_id": predecessor,
+            "result_id": result, "hold_reason": hold, "reason": null,
+            "source_conflict": conflict,
+            "blocker_owner": "aq_scheduler", "wake_condition": "worker_poll",
+            "message": format!("{admitted} AQ offers it on the next worker poll.")})
+        }
+    }))
 }
 
 fn actor(owner: Uuid) -> Value {
@@ -168,6 +345,7 @@ async fn record(
             && saved["mode"] == input.mode.as_str()
             && saved["reason"] == input.reason
             && saved["release_condition"] == input.release_condition
+            && saved["partial_result_id"] == json!(input.partial_result_id)
             && saved["owner"] == owner
         {
             return Ok(Json(saved));
@@ -175,6 +353,11 @@ async fn record(
         return Err(conflict("operation ID reused with changed hold"));
     }
     let revision = task.revision(&mut tx).await.map_err(db)?;
+    if let Some(partial) = input.partial_result_id
+        && revision.result_id != Some(partial)
+    {
+        return Err(conflict("partial result is no longer the current result"));
+    }
     if let Some(result) = revision.result_id {
         let started: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM playbook_host_operations o
@@ -199,8 +382,8 @@ async fn record(
     }
     let saved: Value = sqlx::query_scalar(
         "INSERT INTO delivery_admission_holds AS h
-         (hold_id,project_id,task_id,mode,reason,release_condition,owner,activation,recorded_at_ms)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING to_jsonb(h)",
+         (hold_id,project_id,task_id,mode,reason,release_condition,owner,activation,recorded_at_ms,partial_result_id)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING to_jsonb(h)",
     )
     .bind(input.operation_id)
     .bind(task.project)
@@ -211,9 +394,16 @@ async fn record(
     .bind(owner)
     .bind(sqlx::types::Json(revision))
     .bind(now)
+    .bind(input.partial_result_id)
     .fetch_one(&mut *tx)
     .await
     .map_err(db)?;
+    if let Some(result) = input.partial_result_id {
+        use crate::routing::result_reviews::{PARTIAL, record};
+        record(&mut tx, result, PARTIAL, input.operation_id, now)
+            .await
+            .map_err(db)?;
+    }
     tx.commit().await.map_err(db)?;
     Ok(Json(saved))
 }
@@ -257,7 +447,7 @@ async fn release(
             && saved["evidence"] == input.evidence
             && saved["actor"] == actor
         {
-            return Ok(Json(saved));
+            return Ok(Json(with_reclaim(&mut tx, saved).await?));
         }
         return Err(conflict("operation ID reused with changed release"));
     }
@@ -285,6 +475,25 @@ async fn release(
         if omitted && (revision.pull_request, revision.published_head.clone()) == receipt {
             (current.pull_request, current.published_head) = receipt;
         }
+    }
+    // Task aaa2b304 (owner decision c871db7f, option A): the hold's retained
+    // result, whose attempt task.retry released, is approved by giving the
+    // task claim back to that attempt first, while no newer attempt exists.
+    // A refusal below rolls the reclaim back with the rest of the release.
+    if revision.result_id != Some(input.result_id)
+        && let Some(retained) = task.retained(&mut tx).await.map_err(db)?
+        && retained.result_id == input.result_id
+    {
+        reclaim(
+            &mut tx,
+            task,
+            (input.operation_id, input.hold_id),
+            &retained,
+            &actor,
+            now,
+        )
+        .await?;
+        revision = task.revision(&mut tx).await.map_err(db)?;
     }
     if revision != current {
         return Err(conflict(
@@ -339,6 +548,327 @@ async fn release(
         .execute(&mut *tx)
         .await
         .map_err(db)?;
+    let saved = with_reclaim(&mut tx, saved).await?;
+    tx.commit().await.map_err(db)?;
+    Ok(Json(saved))
+}
+
+/// A release that reclaimed the retained result's task claim reports it as
+/// `custody_reclaimed`, also on a replay of the same operation.
+async fn with_reclaim(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    mut saved: Value,
+) -> Result<Value, AppError> {
+    let operation = saved["operation_id"]
+        .as_str()
+        .and_then(|id| id.parse::<Uuid>().ok())
+        .ok_or(AppError::Internal)?;
+    let reclaimed: Option<Value> = sqlx::query_scalar(
+        "SELECT to_jsonb(r) FROM delivery_admission_reclaims r WHERE operation_id=$1",
+    )
+    .bind(operation)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?;
+    if let Some(reclaimed) = reclaimed {
+        saved["custody_reclaimed"] = reclaimed;
+    }
+    Ok(saved)
+}
+
+/// Give the task claim back to the released attempt of the retained result
+/// that the release `operation` of `hold` approves, so that delivery treats it as current again. Only
+/// the hold that names it can, before a newer attempt has started or been
+/// offered, and not once the result was settled as not deliverable. The
+/// result's branch, pull request and retained source were kept in custody.
+async fn reclaim(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    task: Task,
+    (operation, hold): (Uuid, Uuid),
+    retained: &aq_delivery::admission_holds::Retained,
+    actor: &Value,
+    now: i64,
+) -> Result<(), AppError> {
+    let (result, attempt) = (retained.result_id, retained.attempt_id);
+    if retained.superseded {
+        return Err(superseded_refusal(retained));
+    }
+    let named: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT COALESCE(h.activation->>'result_id'=$2::text,FALSE),
+           EXISTS(SELECT 1 FROM delivery_admission_withdrawals w WHERE w.hold_id=h.hold_id)
+         FROM delivery_admission_holds h WHERE h.hold_id=$1",
+    )
+    .bind(hold)
+    .bind(result.to_string())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?;
+    match named {
+        Some((true, false)) => {}
+        Some((_, true)) => {
+            return Err(AppError::DeliveryHoldRefused(
+                RESULT_NOT_HELD,
+                format!("hold {hold} was withdrawn; it cannot approve retained result {result}"),
+            ));
+        }
+        _ => {
+            return Err(AppError::DeliveryHoldRefused(
+                RESULT_NOT_HELD,
+                format!(
+                    "hold {hold} did not hold retained result {result} of attempt {attempt}; only the hold that names it can approve it"
+                ),
+            ));
+        }
+    }
+    let settled: Option<Uuid> = sqlx::query_scalar(
+        "SELECT operation_id FROM delivery_admission_settlements WHERE result_id=$1 LIMIT 1",
+    )
+    .bind(result)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?;
+    if let Some(operation) = settled {
+        return Err(AppError::DeliveryHoldRefused(
+            RESULT_SETTLED,
+            format!(
+                "retained result {result} was settled as not deliverable under operation {operation}"
+            ),
+        ));
+    }
+    aq_profiled_state::replacement_sql::lock_release(&mut *tx, task.task, attempt)
+        .await
+        .map_err(db)?;
+    let (holder, claim_revision): (Option<Uuid>, Option<i64>) = sqlx::query_as(
+        "SELECT (SELECT b.attempt_id FROM execution_attempts b WHERE b.task_id=$1 AND b.holds_task),
+           (SELECT record_revision FROM execution_attempts WHERE attempt_id=$2 AND NOT holds_task)",
+    )
+    .bind(task.task)
+    .bind(attempt)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db)?;
+    if let Some(successor) = holder.or(retained.successor_attempt_id) {
+        return Err(AppError::DeliveryHoldRefused(
+            RESULT_SUCCESSOR_OFFERED,
+            format!(
+                "attempt {successor} holds the task now, so attempt {attempt} cannot take back its claim to deliver retained result {result}. Settle the result with task.delivery.settle, or wait until that offer ends"
+            ),
+        ));
+    }
+    let claim_revision =
+        claim_revision.ok_or_else(|| conflict("retained result's attempt claim changed"))?;
+    sqlx::query(
+        "INSERT INTO delivery_admission_reclaims
+         (operation_id,hold_id,result_id,attempt_id,claim_revision,actor,recorded_at_ms)
+         VALUES($1,$2,$3,$4,$5,$6,$7)",
+    )
+    .bind(operation)
+    .bind(hold)
+    .bind(result)
+    .bind(attempt)
+    .bind(claim_revision)
+    .bind(actor)
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .map_err(db)?;
+    let reacquired = sqlx::query(
+        "UPDATE execution_attempts SET holds_task=TRUE WHERE attempt_id=$1 AND NOT holds_task",
+    )
+    .bind(attempt)
+    .execute(&mut **tx)
+    .await
+    .map_err(db)?;
+    if reacquired.rows_affected() != 1 {
+        return Err(conflict("retained result's attempt claim changed"));
+    }
+    tracing::info!(task = %task.task, %attempt, %result, hold = %hold,
+        "a delivery hold release reclaimed a retried attempt's task claim");
+    Ok(())
+}
+
+/// Task aaa2b304: record that a hold's retained result, whose attempt no
+/// longer holds the task, will not be delivered. It changes no branch, pull
+/// request or retained source: the result's branch stays in custody. Retry
+/// with the same operation ID to read the saved settlement.
+async fn settle(
+    State(state): State<AppState>,
+    RequireOwner(user): RequireOwner,
+    Path(key): Path<(Uuid, Uuid)>,
+    Json(input): Json<Settle>,
+) -> Result<Json<Value>, AppError> {
+    validate(input.operation_id, &[(&input.evidence, 2048)])?;
+    let task = authorize(&state, key).await?;
+    let mut tx = mutation(&state, task, input.operation_id).await?;
+    let now = (state.clock)().timestamp_millis().max(1);
+    let hold: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM delivery_admission_holds WHERE hold_id=$1 AND project_id=$2 AND task_id=$3)",
+    )
+    .bind(input.hold_id)
+    .bind(task.project)
+    .bind(task.task)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db)?;
+    if !hold {
+        return Err(AppError::NotFound("delivery hold for this task".into()));
+    }
+    let actor = actor(user.id);
+    let existing: Option<Value> = sqlx::query_scalar(
+        "SELECT to_jsonb(s) FROM delivery_admission_settlements s WHERE operation_id=$1",
+    )
+    .bind(input.operation_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db)?;
+    if let Some(saved) = existing {
+        if saved["hold_id"] == json!(input.hold_id)
+            && saved["result_id"] == json!(input.result_id)
+            && saved["evidence"] == input.evidence
+            && saved["actor"] == actor
+        {
+            return Ok(Json(saved));
+        }
+        return Err(conflict("operation ID reused with changed settlement"));
+    }
+    let revision = task.revision(&mut tx).await.map_err(db)?;
+    if revision.result_id == Some(input.result_id) {
+        return Err(AppError::DeliveryHoldRefused(
+            RESULT_CURRENT,
+            format!(
+                "result {} is the task's current revision; approve it with task.delivery.release",
+                input.result_id
+            ),
+        ));
+    }
+    let retained = task
+        .retained(&mut tx)
+        .await
+        .map_err(db)?
+        .filter(|r| r.result_id == input.result_id)
+        .ok_or_else(|| {
+            AppError::DeliveryHoldRefused(
+                RESULT_NOT_RETAINED,
+                format!(
+                    "result {} is not this task's retained result; inspect task.delivery.show",
+                    input.result_id
+                ),
+            )
+        })?;
+    let delivered: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM delivery_merge_evidence WHERE result_id=$1)
+             OR EXISTS(SELECT 1 FROM profiled_delivery_landings WHERE report_id=$1)",
+    )
+    .bind(input.result_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db)?;
+    if delivered {
+        return Err(AppError::DeliveryHoldRefused(
+            RESULT_DELIVERED,
+            format!("result {} already has merge evidence", input.result_id),
+        ));
+    }
+    let settled: Option<Uuid> = sqlx::query_scalar(
+        "SELECT operation_id FROM delivery_admission_settlements WHERE hold_id=$1 AND result_id=$2",
+    )
+    .bind(input.hold_id)
+    .bind(input.result_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db)?;
+    if let Some(operation) = settled {
+        return Err(AppError::DeliveryHoldRefused(
+            RESULT_SETTLED,
+            format!(
+                "hold {} already settled result {} under operation {operation}",
+                input.hold_id, input.result_id
+            ),
+        ));
+    }
+    let saved: Value = sqlx::query_scalar(
+        "INSERT INTO delivery_admission_settlements AS s
+         (operation_id,hold_id,result_id,attempt_id,evidence,actor,recorded_at_ms)
+         VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING to_jsonb(s)",
+    )
+    .bind(input.operation_id)
+    .bind(input.hold_id)
+    .bind(input.result_id)
+    .bind(retained.attempt_id)
+    .bind(input.evidence)
+    .bind(actor)
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    Ok(Json(saved))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Withdraw {
+    operation_id: Uuid,
+    hold_id: Uuid,
+    reason: String,
+}
+
+async fn withdraw(
+    State(state): State<AppState>,
+    RequireOwner(user): RequireOwner,
+    Path(key): Path<(Uuid, Uuid)>,
+    Json(input): Json<Withdraw>,
+) -> Result<Json<Value>, AppError> {
+    validate(input.operation_id, &[(&input.reason, 2048)])?;
+    let task = authorize(&state, key).await?;
+    let mut tx = mutation(&state, task, input.operation_id).await?;
+    let owner: Value = sqlx::query_scalar(
+        "SELECT owner FROM delivery_admission_holds WHERE hold_id=$1 AND project_id=$2 AND task_id=$3",
+    ).bind(input.hold_id).bind(task.project).bind(task.task)
+     .fetch_optional(&mut *tx).await.map_err(db)?
+     .ok_or_else(|| AppError::NotFound("delivery hold for this task".into()))?;
+    let actor = actor(user.id);
+    let global = aq_supervisor_control::read::acting_supervisor()
+        .is_some_and(|supervisor| supervisor.project_id.is_none());
+    if (owner["kind"] != actor["kind"] || owner["id"] != actor["id"]) && !global {
+        return Err(AppError::Forbidden(
+            "only the hold owner or global supervisor can withdraw it".into(),
+        ));
+    }
+    let existing: Option<Value> = sqlx::query_scalar(
+        "SELECT to_jsonb(w) FROM delivery_admission_withdrawals w WHERE operation_id=$1 OR hold_id=$2",
+    ).bind(input.operation_id).bind(input.hold_id).fetch_optional(&mut *tx).await.map_err(db)?;
+    if let Some(saved) = existing {
+        if saved["operation_id"] == json!(input.operation_id)
+            && saved["hold_id"] == json!(input.hold_id)
+            && saved["reason"] == input.reason
+            && saved["actor"] == actor
+        {
+            return Ok(Json(saved));
+        }
+        return Err(conflict(
+            "hold already withdrawn or operation ID reused with changed withdrawal",
+        ));
+    }
+    let now = (state.clock)().timestamp_millis().max(1);
+    let saved: Value = sqlx::query_scalar(
+        "INSERT INTO delivery_admission_withdrawals AS w
+         (operation_id,hold_id,reason,actor,recorded_at_ms)
+         VALUES($1,$2,$3,$4,$5) RETURNING to_jsonb(w)",
+    )
+    .bind(input.operation_id)
+    .bind(input.hold_id)
+    .bind(input.reason)
+    .bind(actor)
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db)?;
+    sqlx::query("UPDATE playbook_host_operations SET observed_at_ms=NULL WHERE subject_id=$1::uuid::text AND status='running' AND request->>'project'=$2")
+        .bind(task.task).bind(task.project.to_string()).execute(&mut *tx).await.map_err(db)?;
+    sqlx::query("UPDATE profiled_publication_waiters SET next_check_ms=$2 WHERE report_id IN
+        (SELECT r.report_id FROM profiled_result_reports r JOIN execution_attempts a USING(attempt_id) WHERE a.task_id=$1)")
+        .bind(task.task).bind(now).execute(&mut *tx).await.map_err(db)?;
     tx.commit().await.map_err(db)?;
     Ok(Json(saved))
 }

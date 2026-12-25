@@ -1,0 +1,9 @@
+3b29a42c27839c5bdee7d34e69c826a618f4b326e67489cea4ed00d5a1d3ad4a  crates/aq-worker/Cargo.toml
+aa77872852b22071f91ad49984955f2a902ad46fbc8a2260e87df793144e7793  crates/aq-worker/src/native/hydration.rs
+c25ee39c78986b980e1bce999d33e1e6907c710e44d513d122fc10d4ad3a79ff  crates/aq-node-git/Cargo.toml
+df982feb70b7748bc275de9090600910007bfba8b7660945d9c970b8db238aeb  crates/aq-node-git/src/lib.rs
+1bd2d713f247077549694f09315cfe1c538bc23d3846c7fa3c83d53100848906  crates/aq-node-git/src/transport/lfs.rs
+00d04c2804c1fcca3cbd5e3b61d3d832261c64ad601a4ff1f2f44b667f82929a  crates/aq-node-git/src/lfs/candidate.rs
+205c7d82a3f71b86ac2f8134dc8fbbfa589ef55a17804c037cc5cf77c831deb7  crates/aq-node-git/src/workspaces.rs
+d0fcf4f12dc1eaf759a68e500f0959e511c6f64eb6748f37f578f5041cfbaebf  crates/aq-node-git/src/workspaces/sources.rs
+b0ac0e915a58497964db0930ac61b7b6bfbb3f47fddeba65b4f3fe7a89ddc6ea  crates/aq-node-git/src/pin_update.rs

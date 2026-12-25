@@ -48,6 +48,9 @@ pub(crate) struct Decision {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reviewed_paths: BTreeMap<String, String>,
     pub reason: String,
+    /// Accept a successful no-change workspace result against current main.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_change: bool,
     /// Why the work fulfills the task's current content after its acceptance
     /// basis changed since the attempt was pinned. Required exactly when
     /// `result.delivery.independent.show` reports a re-pin; omitted from the
@@ -58,6 +61,11 @@ pub(crate) struct Decision {
 
 impl Decision {
     fn validate(&self) -> Result<()> {
+        if !self.no_change && self.delivered_base == self.delivered_head {
+            return Err(refused(
+                "no_change must be true for an unchanged delivered_base..delivered_head; supply a successful no-change report and no_change.sources evidence",
+            ));
+        }
         let heads = [
             &self.published_head,
             &self.delivered_base,
@@ -69,7 +77,13 @@ impl Decision {
             || self.assignment_generation == 0
             || self.task_version == 0
             || !heads.iter().all(|h| hex40(h))
-            || self.delivered_base == self.delivered_head
+            || if self.no_change {
+                self.delivered_base != self.published_head
+                    || self.delivered_head != self.published_head
+                    || !self.reviewed_paths.is_empty()
+            } else {
+                self.delivered_base == self.delivered_head
+            }
             || !ci::valid_commands(&self.commands)
             || !has_evidence(&self.reason)
             || self.acceptance.is_empty()
@@ -237,7 +251,11 @@ async fn eligible_locked(
     {
         return Err(refused("another settlement path owns the attempt"));
     }
-    check_workspace(state, tx, r).await?;
+    if d.is_some_and(|d| d.no_change) {
+        crate::task_workspace_delivery::require_no_change_evidence(state, tx, r).await?;
+    } else {
+        check_workspace(state, tx, r).await?;
+    }
     // The task's policy names the human owner as its reviewer: a supervisor
     // cannot give that approval, the owner's own decision is it.
     if supervisor && r.outcome.review == aq_admission::outcome::ReviewRequirement::HumanOwner {
@@ -506,6 +524,7 @@ pub(crate) async fn show(state: &AppState, s: &Subject<'_>, supervisor: bool) ->
         .map_err(db)?;
     eligible_locked(state, &mut tx, &r, s, None, supervisor).await?;
     let frozen = freeze(state, &mut tx, &r).await?;
+    let no_change = crate::task_workspace_delivery::no_change_evidence(state, &mut tx, &r).await?;
     let quiescent = refresh_stopped_facts_locked(state, &mut tx, &r)
         .await?
         .effects_quiescent;
@@ -523,6 +542,9 @@ pub(crate) async fn show(state: &AppState, s: &Subject<'_>, supervisor: bool) ->
         "effects_quiescent":quiescent,"review_requirement":r.outcome.review,
         "acceptance_criteria":judged.criteria,
     }});
+    if let Some(evidence) = no_change {
+        shown["basis"]["no_change"] = evidence;
+    }
     if let Some(repin) = judged.repin {
         shown["basis"]["acceptance_basis"] = repin;
     }
@@ -557,6 +579,11 @@ pub(crate) async fn accept(
     }
     eligible_locked(state, &mut tx, &r, s, Some(d), supervisor).await?;
     let frozen = freeze(state, &mut tx, &r).await?;
+    let no_change = if d.no_change {
+        Some(crate::task_workspace_delivery::require_no_change_evidence(state, &mut tx, &r).await?)
+    } else {
+        None
+    };
     tx.rollback().await.map_err(db)?;
     if frozen.main.head != d.published_head {
         return Err(refused(&format!(
@@ -570,14 +597,18 @@ pub(crate) async fn accept(
         d.delivered_head.as_str(),
         d.published_head.as_str(),
     );
-    let change = super::super::publication::ancestry::verify_delivered_change(
-        state,
-        &frozen.git(),
-        range,
-        &d.reviewed_paths,
-    )
-    .await?
-    .map_err(|(reason, detail)| refused(&format!("{reason}: {detail}")))?;
+    let change = if let Some(evidence) = &no_change {
+        evidence.clone()
+    } else {
+        super::super::publication::ancestry::verify_delivered_change(
+            state,
+            &frozen.git(),
+            range,
+            &d.reviewed_paths,
+        )
+        .await?
+        .map_err(|(reason, detail)| refused(&format!("{reason}: {detail}")))?
+    };
     let judged = observe_judged(state, &r).await?;
     check_judged(&judged, d)?;
     let observed = judged.revision.clone();
@@ -602,6 +633,12 @@ pub(crate) async fn accept(
         return Err(refused(
             "the delivery target, project binding or synced main changed",
         ));
+    }
+    if d.no_change
+        && crate::task_workspace_delivery::no_change_evidence(state, &mut tx, &r).await?
+            != no_change
+    {
+        return Err(refused("the no-change workspace evidence changed"));
     }
     fence_actor(state, &mut tx, actor).await?;
     // Reconcile the attempt's outstanding effects and retain its source. The
@@ -650,7 +687,7 @@ pub(crate) async fn accept(
             "repository_id":frozen.main.repository_id,"binding_generation":frozen.main.binding_generation,
             "task_id":r.spec.task.task_id,"attempt_id":attempt,
             "assignment_generation":r.report.binding.assignment_generation},
-        "attempt_disposition":DISPOSITION,
+        "attempt_disposition":if d.no_change { "accepted_no_change" } else { DISPOSITION },
         "original":{"outcome":r.report.outcome,"report":r.receipt_artifact,
             "source_receipt_ids":r.report.source_receipt_ids,"stop":hot.stop,
             "retention":hot.retention,"effects":hot.effects},
@@ -700,6 +737,9 @@ pub(crate) async fn accept(
     let mut evidence = json!({"policy_actor": ACTOR, "decided_by": DECIDED_BY,
         "decision": DECIDED_BY, "independent_delivery": d.operation_id,
         "report": r.receipt_artifact});
+    if d.no_change {
+        evidence["no_change"] = json!(true);
+    }
     if task != r.spec.task {
         evidence["expected_task"] = json!(task);
     }
@@ -781,7 +821,11 @@ async fn check_workspace(
 ) -> Result<()> {
     // A read-only checkout isn't another delivery. Validate every changed
     // target, including Home, under the normal workspace locks.
-    if !crate::task_workspace_delivery::gate(state, tx, r, false).await? {
+    if crate::task_workspace_delivery::no_change_evidence(state, tx, r)
+        .await?
+        .is_none()
+        && !crate::task_workspace_delivery::gate(state, tx, r, false).await?
+    {
         return Err(refused(
             crate::task_workspace_delivery::TARGET_ACCEPTANCE_REQUIRED,
         ));
@@ -822,6 +866,14 @@ pub(super) async fn send_fences(
     let receipt = recorded(tx, r.report.report_id)
         .await?
         .ok_or_else(unavailable)?;
+    if receipt["attempt_disposition"] == "accepted_no_change"
+        && crate::task_workspace_delivery::no_change_evidence(state, tx, r)
+            .await?
+            .as_ref()
+            != Some(&receipt["provenance"]["change"])
+    {
+        return Err(refused("the no-change workspace evidence changed"));
+    }
     let frozen = freeze(state, tx, r).await?;
     if receipt["provenance"]["published_head"] != frozen.main.head
         || receipt["provenance"]["reference"] != frozen.main.reference

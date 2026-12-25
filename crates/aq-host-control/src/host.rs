@@ -7,7 +7,8 @@
 //! step; for `logs`, the step that failed).
 use crate::executor::Steps;
 use crate::output::{self, Tail};
-use crate::protocol::{Mark, PROGRESS_SCHEMA, Progress, Request};
+use crate::protocol::{self, Mark, PROGRESS_SCHEMA, Progress, Request};
+use crate::rollout::{self, RolloutFailure};
 use crate::spool::Spool;
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -59,6 +60,14 @@ pub struct HostConfig {
     pub command_timeout_secs: u64,
     /// Builds or fetches `AQ_HOST_COMMIT`; the running build is untouched.
     pub build: Option<Vec<String>>,
+    /// Argument prefix for deploy.py. The host appends either
+    /// `apply --host-request` or `restart`, which share the deployment lock.
+    pub image_deploy: Option<Vec<String>>,
+    /// Runs the published worker image installer via an enrolled receiver.
+    pub worker_update: Option<Vec<String>>,
+    /// Optional private build log. `{operation_id}` is replaced by the request
+    /// UUID. Only a failed build's fresh log is read, redacted and bounded.
+    pub build_log: Option<PathBuf>,
     /// Runs migrations for `AQ_HOST_COMMIT`. Omit it when the server migrates at boot.
     pub migrate: Option<Vec<String>>,
     /// Makes `AQ_HOST_COMMIT` the running build and restarts the service.
@@ -68,6 +77,11 @@ pub struct HostConfig {
     /// Restores `AQ_HOST_PREVIOUS_COMMIT` (or the build before the last
     /// activation) and restarts the service.
     pub rollback: Option<Vec<String>>,
+    /// The log the supervisor rollout in `activate` (or another step) writes,
+    /// such as the roll-supervisors log. When a step fails and this file was
+    /// written while it ran, the receipt keeps its failing `prove_delivery`
+    /// probe and its redacted last lines (see [`crate::rollout`]).
+    pub supervisor_rollout_log: Option<PathBuf>,
     /// Prints, for the receipt, what the host knows about the failed
     /// `AQ_HOST_STEP` (a probe result, the tail of a log the step keeps, the
     /// server's log after a failed health check). Optional.
@@ -90,6 +104,8 @@ impl HostConfig {
         let config: Self = toml::from_str(text).map_err(|e| e.to_string())?;
         for (name, command) in [
             ("build", &config.build),
+            ("image_deploy", &config.image_deploy),
+            ("worker_update", &config.worker_update),
             ("migrate", &config.migrate),
             ("activate", &config.activate),
             ("restart", &config.restart),
@@ -106,6 +122,9 @@ impl HostConfig {
         if config.poll_secs == 0 || config.command_timeout_secs == 0 {
             return Err("poll_secs and command_timeout_secs must be above 0".into());
         }
+        if config.build_log.as_ref().is_some_and(|p| !p.is_absolute()) {
+            return Err("build_log must be an absolute path".into());
+        }
         Ok(config)
     }
 }
@@ -116,6 +135,8 @@ pub struct CommandHost {
     /// Credential values in this process's environment, which every command
     /// inherits; they never reach a receipt.
     secrets: Vec<String>,
+    /// The first rollout failure since the executor last took it.
+    rollout: Mutex<Option<RolloutFailure>>,
 }
 impl CommandHost {
     pub fn new(config: HostConfig) -> Result<Self, reqwest::Error> {
@@ -130,6 +151,7 @@ impl CommandHost {
             config,
             http,
             secrets,
+            rollout: Mutex::default(),
         })
     }
 
@@ -157,6 +179,15 @@ impl CommandHost {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        if let Some(worker) = &request.worker {
+            child
+                .env("AQ_HOST_WORKER_MACHINE", &worker.machine)
+                .env("AQ_HOST_WORKER_NODE", worker.receiver_node_id.to_string())
+                .env(
+                    "AQ_HOST_OPERATION_EXPIRES_AT_MS",
+                    request.expires_at_ms.to_string(),
+                );
+        }
         #[cfg(unix)]
         child.process_group(0);
         let mut child = child
@@ -200,6 +231,7 @@ impl CommandHost {
         let Some(argv) = command else {
             return Err(format!("the host file configures no {name} command"));
         };
+        let started = std::time::SystemTime::now();
         let (ending, err, out) = match self.capture(argv, request, commit, name).await {
             Ok(captured) => captured,
             // Not started: no exit code and no output, so say so with the argv.
@@ -210,8 +242,41 @@ impl CommandHost {
             ),
         };
         let Some(ending) = ending else { return Ok(()) };
-        let logs = self.logs(request, name).await;
-        let detail = output::failure(name, argv, &ending, &err, &out, &logs, &self.secrets);
+        // The release adapter may redirect all of its child's output to a
+        // private operation log and print only the path on stderr. Never read
+        // a path supplied by command output: the host operator chooses it.
+        let build_log = (name == "build")
+            .then_some(self.config.build_log.as_ref())
+            .flatten()
+            .and_then(|path| {
+                let path = PathBuf::from(
+                    path.to_string_lossy()
+                        .replace("{operation_id}", &request.operation_id.to_string()),
+                );
+                rollout::read_fresh_log(&path, started)
+            })
+            .map(|text| output::diagnostic_tail(&text, &self.secrets));
+        let mut logs = self.logs(request, name).await;
+        if let Some(tail) = build_log.filter(|text| !text.is_empty()) {
+            logs.push_str("\nbuild log (last lines):\n");
+            logs.push_str(&tail);
+        }
+        let mut detail = output::failure(name, argv, &ending, &err, &out, &logs, &self.secrets);
+        let log = self
+            .config
+            .supervisor_rollout_log
+            .as_deref()
+            .and_then(|path| rollout::read_fresh_log(path, started));
+        let failure =
+            rollout::from_failure(log.as_deref(), &err.text(), &out.text(), &self.secrets);
+        if let Some(failure) = failure {
+            // The cause names the probe; the generic text stays below it.
+            if let Some(cause) = failure.cause() {
+                detail = protocol::bounded(&format!("{name}: {cause}\n{detail}"));
+            }
+            let mut kept = self.rollout.lock().unwrap_or_else(|e| e.into_inner());
+            kept.get_or_insert(failure);
+        }
         tracing::warn!(operation = %request.operation_id, step = name, %detail, "host command failed");
         Err(detail)
     }
@@ -245,6 +310,37 @@ impl CommandHost {
 
 #[async_trait]
 impl Steps for CommandHost {
+    async fn deploy_image(&self, request: &Request) -> Option<Result<(), String>> {
+        let mut command = self.config.image_deploy.clone()?;
+        command.extend(["apply".into(), "--host-request".into()]);
+        let progress = Mark {
+            phase: protocol::Phase::Activate,
+            at_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_millis() as i64),
+        };
+        self.progress(request, &[progress]);
+        Some(
+            self.run(
+                "image_deploy",
+                &Some(command),
+                request,
+                request.commit.as_deref(),
+            )
+            .await,
+        )
+    }
+
+    async fn update_worker(&self, request: &Request, commit: &str) -> Result<(), String> {
+        self.run(
+            "worker_update",
+            &self.config.worker_update,
+            request,
+            Some(commit),
+        )
+        .await
+    }
+
     async fn build(&self, request: &Request, commit: &str) -> Result<(), String> {
         self.run("build", &self.config.build, request, Some(commit))
             .await
@@ -259,10 +355,27 @@ impl Steps for CommandHost {
         }
     }
     async fn activate(&self, request: &Request, commit: &str) -> Result<(), String> {
-        self.run("activate", &self.config.activate, request, Some(commit))
-            .await
+        let result = self
+            .run("activate", &self.config.activate, request, Some(commit))
+            .await;
+        // A replay can hit the adapter's old-image guard after the switch
+        // already completed. Readiness must confirm the exact target, and a
+        // supervisor rollout failure must still fail the deployment.
+        let rollout_failed = self
+            .rollout
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        if result.is_err() && !rollout_failed && self.probe(Some(commit)).await.is_ok() {
+            return Ok(());
+        }
+        result
     }
     async fn restart(&self, request: &Request) -> Result<(), String> {
+        if let Some(mut command) = self.config.image_deploy.clone() {
+            command.push("restart".into());
+            return self.run("restart", &Some(command), request, None).await;
+        }
         self.run("restart", &self.config.restart, request, None)
             .await
     }
@@ -283,6 +396,12 @@ impl Steps for CommandHost {
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
+    }
+    fn take_rollout_failure(&self) -> Option<RolloutFailure> {
+        self.rollout
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
     fn progress(&self, request: &Request, phases: &[Mark]) {
         let progress = Progress {
@@ -333,6 +452,7 @@ mod tests {
             requested_at_ms: 0,
             expires_at_ms: 1,
             reason: String::new(),
+            worker: None,
         }
     }
     /// A host whose spool cannot be created: progress is not written.
@@ -347,12 +467,263 @@ mod tests {
         CommandHost::new(HostConfig::from_toml(&text).unwrap()).unwrap()
     }
 
+    /// A local readiness endpoint whose response follows the simulated switch.
+    async fn ready_host(dir: &Path, extra: &str) -> (CommandHost, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let response_file = dir.join("readiness.json");
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                if stream.read(&mut request).await.unwrap() == 0 {
+                    continue;
+                }
+                let body = std::fs::read_to_string(&response_file).unwrap();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let config = HostConfig::from_toml(&format!(
+            "spool_dir={:?}\nhealth_url='http://{address}/readyz'\n{extra}",
+            dir.display().to_string()
+        ))
+        .unwrap();
+        (CommandHost::new(config).unwrap(), server)
+    }
+
+    #[tokio::test]
+    async fn activation_reentry_after_the_switch_succeeds_and_settles_as_deployed() {
+        use crate::executor::execute;
+        use crate::protocol::Outcome;
+        use crate::settle::{State, from_receipt};
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("activate.sh");
+        let readiness = dir.path().join("readiness.json");
+        let switched = dir.path().join("switched");
+        std::fs::write(
+            &script,
+            format!(
+                "if test -f {switched:?}; then echo 'A different release now owns the server' >&2; exit 1; fi\nprintf '%s' '{{\"database\":\"ok\",\"source_revision\":\"{commit}\"}}' > {readiness:?}\ntouch {switched:?}\n",
+                commit = "a".repeat(40),
+            ),
+        )
+        .unwrap();
+        let (h, server) = ready_host(
+            dir.path(),
+            &format!("build=['true']\nactivate=['sh',{script:?}]\nrollback=['false']"),
+        )
+        .await;
+        let req = request();
+        for _ in 0..2 {
+            let receipt = execute(&h, &req, &|| 0).await;
+            assert_eq!(receipt.outcome, Outcome::Succeeded, "{receipt:?}");
+            assert_eq!(receipt.error, None);
+            assert_eq!(receipt.commit, req.commit);
+            assert!(receipt.well_formed());
+            assert_eq!(
+                from_receipt(req.kind, req.commit.as_deref(), &receipt).state,
+                State::Succeeded
+            );
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn activation_errors_require_a_healthy_target_and_no_rollout_failure() {
+        use crate::executor::execute;
+        use crate::protocol::{ErrorCode, Outcome};
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("rollout.log");
+        let (h, server) = ready_host(
+            dir.path(),
+            &format!("activate=['sh','-c','exit 1']\nsupervisor_rollout_log={log:?}"),
+        )
+        .await;
+        for (database, revision) in [("down", "a".repeat(40)), ("ok", "b".repeat(40))] {
+            std::fs::write(
+                dir.path().join("readiness.json"),
+                serde_json::json!({"database": database, "source_revision": revision}).to_string(),
+            )
+            .unwrap();
+            assert!(h.activate(&request(), &"a".repeat(40)).await.is_err());
+        }
+        std::fs::write(
+            dir.path().join("readiness.json"),
+            serde_json::json!({"database": "ok", "source_revision": "a".repeat(40)}).to_string(),
+        )
+        .unwrap();
+        let (rollout_host, rollout_server) = ready_host(
+            dir.path(),
+            &format!(
+                "build=['true']\nactivate=['sh','-c','echo prove_delivery fresh_command: FAIL > {log}; exit 1']\nrollback=['false']\nsupervisor_rollout_log={log:?}",
+                log = log.display().to_string(),
+            ),
+        )
+        .await;
+        let mut req = request();
+        req.health_timeout_secs = 0;
+        let receipt = execute(&rollout_host, &req, &|| 0).await;
+        assert_eq!(receipt.outcome, Outcome::Failed);
+        assert_eq!(receipt.error, Some(ErrorCode::ActivationFailed));
+        assert!(receipt.detail.contains("target release remains healthy"));
+        assert!(receipt.rollout.is_some());
+        assert!(receipt.well_formed());
+        server.abort();
+        rollout_server.abort();
+    }
+
     #[test]
     fn the_host_file_refuses_unknown_keys_and_empty_commands() {
         assert!(HostConfig::from_toml("spool_dir='/x'\nhealth_url='u'\nbogus=1").is_err());
         let error = HostConfig::from_toml("spool_dir='/x'\nhealth_url='u'\nbuild=[]").unwrap_err();
         assert!(error.contains("build is an empty command"), "{error}");
         assert!(HostConfig::from_toml("spool_dir='/x'\nhealth_url='u'\npoll_secs=0").is_err());
+        assert!(
+            HostConfig::from_toml("spool_dir='/x'\nhealth_url='u'\nbuild_log='relative.log'")
+                .unwrap_err()
+                .contains("build_log must be an absolute path")
+        );
+    }
+
+    #[tokio::test]
+    async fn repository_build_wrapper_keeps_stage_and_errors_in_the_receipt() {
+        use crate::executor::execute;
+        use crate::protocol::{DETAIL_MAX_BYTES, ErrorCode};
+        use crate::settle::from_receipt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("release.sh");
+        let secret = ["private", "value"].join("-");
+        std::fs::write(
+            &script,
+            format!("echo 'stage: native overlay'\necho 'command: docker build --network=none .'\nseq 1 5000\necho 'password={secret}'\necho 'error: native composition failed' >&2\nexit 7\n"),
+        )
+        .unwrap();
+        let wrapper = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/log-build.py");
+        let logs = dir.path().join("operations");
+        let h = host_at(
+            dir.path(),
+            &format!("build=['python3',{wrapper:?},'--log-dir',{logs:?},'--','sh',{script:?}]"),
+        );
+        let req = request();
+        let receipt = execute(&h, &req, &|| 0).await;
+        assert_eq!(receipt.error, Some(ErrorCode::BuildFailed));
+        assert!(receipt.well_formed());
+        let spool = Spool::new(dir.path());
+        spool.write_receipt(&receipt).unwrap();
+        let persisted = spool.receipt(req.operation_id).unwrap().unwrap();
+        let detail = from_receipt(req.kind, req.commit.as_deref(), &persisted).detail;
+        for expected in [
+            "stage: native overlay",
+            "command: docker build --network=none .",
+            "exit code: 7",
+            "error: native composition failed",
+            "password=[redacted]",
+        ] {
+            assert!(detail.contains(expected), "{detail}");
+        }
+        assert!(detail.len() <= DETAIL_MAX_BYTES);
+        assert!(!detail.contains(&secret), "{detail}");
+        assert!(
+            logs.join(req.operation_id.to_string())
+                .join("release-build.log")
+                .is_file()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_private_release_build_log_reaches_the_failed_receipt_and_settlement() {
+        use crate::executor::execute;
+        use crate::protocol::{DETAIL_MAX_BYTES, ErrorCode, Outcome};
+        use crate::settle::{State, from_receipt};
+        let dir = tempfile::tempdir().unwrap();
+        let req = request();
+        let operation_dir = dir
+            .path()
+            .join("operations")
+            .join(req.operation_id.to_string());
+        std::fs::create_dir_all(&operation_dir).unwrap();
+        let log = operation_dir.join("release-build.log");
+        let template = dir
+            .path()
+            .join("operations/{operation_id}/release-build.log");
+        let script = dir.path().join("prepare.sh");
+        std::fs::write(
+            &script,
+            r#"log="$1/operations/$AQ_HOST_OPERATION_ID/release-build.log"
+{
+    seq 1 5000
+    echo 'stage: release.py prepare / check-image'
+    echo "API_TOKEN=$2"
+    echo 'error: server image feature set mismatch'
+} > "$log"
+echo "Private host build diagnostics: operations/$AQ_HOST_OPERATION_ID/release-build.log" >&2
+exit 1
+"#,
+        )
+        .unwrap();
+        let secret = ["sk", "-", "test-value-for-private-build-log"].concat();
+        let h = host_at(
+            dir.path(),
+            &format!(
+                "build=['sh',{script:?},{root:?},{secret:?}]\nbuild_log={template:?}",
+                root = dir.path(),
+            ),
+        );
+        let receipt = execute(&h, &req, &|| 0).await;
+        assert_eq!(receipt.outcome, Outcome::Failed);
+        assert_eq!(receipt.error, Some(ErrorCode::BuildFailed));
+        assert!(receipt.well_formed() && receipt.detail.len() <= DETAIL_MAX_BYTES);
+        let spool = Spool::new(dir.path());
+        spool.write_receipt(&receipt).unwrap();
+        let persisted = spool.receipt(req.operation_id).unwrap().unwrap();
+        let settlement = from_receipt(req.kind, req.commit.as_deref(), &persisted);
+        assert_eq!(settlement.state, State::Failed);
+        let detail = &settlement.detail;
+        assert!(
+            detail.starts_with("build: ") && detail.contains("exit code 1"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("stage: release.py prepare / check-image\nAPI_TOKEN=[redacted]\nerror: server image feature set mismatch"),
+            "{detail}"
+        );
+        assert!(
+            !detail.contains(&secret) && !detail.contains("\n1\n"),
+            "{detail}"
+        );
+
+        // A stale file, a missing operation log, and another failing step must
+        // not attribute an earlier build's diagnostics to this failure.
+        let h = host_at(
+            dir.path(),
+            &format!("build=['false']\nrestart=['false']\nbuild_log={template:?}"),
+        );
+        let old = std::time::SystemTime::now() - Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&log)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let stale = h
+            .build(&req, req.commit.as_deref().unwrap())
+            .await
+            .unwrap_err();
+        assert!(!stale.contains("feature set mismatch"), "{stale}");
+        std::fs::remove_file(&log).unwrap();
+        let missing = h
+            .build(&req, req.commit.as_deref().unwrap())
+            .await
+            .unwrap_err();
+        assert!(!missing.contains("feature set mismatch"), "{missing}");
+        std::fs::write(&log, "error: server image feature set mismatch").unwrap();
+        let restart = h.restart(&req).await.unwrap_err();
+        assert!(!restart.contains("feature set mismatch"), "{restart}");
     }
 
     #[tokio::test]
@@ -448,6 +819,112 @@ mod tests {
             settlement.detail,
             "build: `sh -c exit 1` failed: exit code 1; it wrote nothing to stdout or stderr (the build command must print why it failed)"
         );
+    }
+
+    /// A deploy whose supervisor rollout fails a `prove_delivery` probe
+    /// (task b5baa037: a Codex canary out of credits read as "Supervisor
+    /// rollout exited 1"). The receipt and the settlement name the probe and
+    /// keep the redacted, bounded rollout log tail; an unidentifiable failure
+    /// keeps the generic cause and the tail.
+    #[tokio::test]
+    async fn a_failed_supervisor_rollout_names_its_probe_and_keeps_the_log_tail() {
+        use crate::executor::execute;
+        use crate::protocol::{ErrorCode, Outcome};
+        use crate::rollout::{LOG_TAIL_MAX_BYTES, LOG_TAIL_MAX_LINES};
+        use crate::settle::from_receipt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("roll-supervisors.log");
+        // A stale log from an earlier rollout is never read.
+        std::fs::write(&log, "prove_delivery cursor_advanced: FAIL\n").unwrap();
+        let secret = ["hunter", "2", "hunter", "2"].concat();
+        let failing = format!(
+            "for i in $(seq 1 300); do echo \"roll: step $i\"; done >> {log}\n\
+             echo 'prove_delivery cursor_advanced ok' >> {log}\n\
+             echo 'prove_delivery fresh_command: FAIL canary=codex-canary (insufficient credits)' >> {log}\n\
+             echo 'codex: PASSWORD={secret} Authorization: Bearer {bearer}' >> {log}\n\
+             echo 'Supervisor rollout exited 1' >&2\nexit 1\n",
+            log = log.display(),
+            bearer = "b".repeat(40),
+        );
+        let script = dir.path().join("activate.sh");
+        std::fs::write(&script, &failing).unwrap();
+        let h = host(&format!(
+            "build=['true']\nsupervisor_rollout_log={log:?}\nactivate=['sh',{script:?}]\nrollback=['true']",
+            log = log.display().to_string(),
+            script = script.display().to_string(),
+        ));
+        // Set the stale log's time well before the command starts.
+        let old = std::time::SystemTime::now() - Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&log)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let mut req = request();
+        req.health_timeout_secs = 0;
+        let receipt = execute(&h, &req, &|| 0).await;
+        assert_eq!(receipt.error, Some(ErrorCode::RollbackFailed));
+        assert_ne!(receipt.outcome, Outcome::Succeeded);
+        assert!(receipt.well_formed(), "{receipt:?}");
+        assert!(
+            receipt.detail.starts_with(
+                "the rollback did not restore a healthy server; activate: supervisor rollout failed: prove_delivery probe fresh_command (canary codex-canary) failed\nactivate: `sh "
+            ),
+            "{}",
+            receipt.detail
+        );
+        assert!(receipt.detail.contains("Supervisor rollout exited 1"));
+        let rollout = receipt.rollout.clone().expect("the rollout failure");
+        assert_eq!(rollout.probe.as_deref(), Some("fresh_command"));
+        assert_eq!(rollout.canary.as_deref(), Some("codex-canary"));
+        let tail = &rollout.log_tail;
+        assert!(tail.len() <= LOG_TAIL_MAX_BYTES && tail.lines().count() == LOG_TAIL_MAX_LINES);
+        assert!(
+            tail.contains("prove_delivery fresh_command: FAIL")
+                && tail.contains("PASSWORD=[redacted]")
+        );
+        assert!(
+            !tail.contains(&secret) && !tail.contains(&"b".repeat(40)),
+            "{tail}"
+        );
+        assert!(
+            !tail.contains("roll: step 1\n"),
+            "only the last lines: {tail}"
+        );
+        let settled = from_receipt(req.kind, req.commit.as_deref(), &receipt);
+        assert_eq!(settled.rollout.as_ref(), Some(&rollout));
+        assert_eq!(h.take_rollout_failure(), None, "taken by the receipt");
+
+        // No probe in the log: the generic cause and the tail.
+        std::fs::write(
+            &script,
+            format!("echo 'roll: pulling images' > {}\necho 'Supervisor rollout exited 1' >&2\nexit 1\n", log.display()),
+        )
+        .unwrap();
+        let receipt = execute(&h, &req, &|| 0).await;
+        assert!(
+            receipt
+                .detail
+                .starts_with("the rollback did not restore a healthy server; activate: `sh ")
+                && !receipt.detail.contains("prove_delivery"),
+            "{}",
+            receipt.detail
+        );
+        assert!(receipt.detail.contains("Supervisor rollout exited 1"));
+        let rollout = receipt.rollout.expect("the tail is kept");
+        assert_eq!(rollout.probe, None);
+        assert!(
+            rollout.log_tail.ends_with("roll: pulling images"),
+            "{}",
+            rollout.log_tail
+        );
+
+        // A failure with no fresh log and no probe carries no rollout.
+        let plain = host(
+            "build=['true']\nactivate=['sh','-c','echo broken >&2; exit 1']\nrollback=['true']",
+        );
+        assert_eq!(execute(&plain, &req, &|| 0).await.rollout, None);
     }
 
     #[tokio::test]

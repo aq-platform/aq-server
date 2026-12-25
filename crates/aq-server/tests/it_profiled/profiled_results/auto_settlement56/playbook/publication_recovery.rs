@@ -27,11 +27,14 @@ struct Journal {
     push_allowed: AtomicBool,
     /// Every push: its operation, lease and exact source commit.
     pushes: Mutex<Vec<Push>>,
-    /// aq-git's own journal of one operation: `intent` (pending, never
-    /// dispatched), `dispatched`, `applied` or `absent` (no journal).
+    /// aq-git's own journal of one operation: `intent` or
+    /// `lfs_range_validated` (pending, never dispatched), `dispatched`, `applied` or `absent` (no journal).
     journals: Mutex<HashMap<Uuid, &'static str>>,
     /// An operation without an entry in `journals` has no aq-git journal.
     absent_by_default: AtomicBool,
+    /// Codes of the next Git LFS uploads that fail before the push. The
+    /// operation stays at `lfs_range_validated`, and its journal does not name the code.
+    upload_failures: Mutex<Vec<&'static str>>,
     /// One field of an `intent` journal that names something else.
     forged: Mutex<Option<(&'static str, Value)>>,
     checkpoint: Mutex<Option<(Uuid, Uuid)>>,
@@ -68,6 +71,9 @@ impl Journal {
             }
             "intent" => {
                 json!({"generation":1,"status":"pending","phase":"intent","published":false})
+            }
+            "lfs_range_validated" => {
+                json!({"generation":2,"status":"pending","phase":"lfs_range_validated","published":false})
             }
             "dispatched" => {
                 json!({"generation":7,"status":"pending","phase":"dispatched","published":false})
@@ -183,7 +189,16 @@ impl GitPort for Journal {
             Some("dispatched"),
             "a dispatched operation is never sent again"
         );
-        if journal == Some("intent") {
+        if let Some(code) = self.upload_failures.lock().unwrap().pop() {
+            self.set(operation, "lfs_range_validated");
+            return Err(GitFailure {
+                code: code.into(),
+                message: "private upstream response".into(),
+                transient: true,
+                details: Value::Null,
+            });
+        }
+        if matches!(journal, Some("intent" | "lfs_range_validated")) {
             // aq-git goes on with the original request it journaled: the same
             // operation UUID, source and lease, never forced.
             self.set(operation, "applied");
@@ -230,6 +245,9 @@ impl GitPort for Journal {
 /// `Some(None)` is absent and `Some(Some(head))` is at `head`.
 #[derive(Default)]
 struct Forge {
+    fresh_old: Mutex<Option<PullRequest>>,
+    fresh_main: Mutex<Option<String>>,
+    fresh_existing: Mutex<Option<PullRequest>>,
     branch: Mutex<Option<Option<String>>>,
     /// The ancestor and descendant of a branch advanced outside publication.
     ancestry: Mutex<Option<(String, String)>>,
@@ -239,6 +257,14 @@ struct Forge {
     merge_observation: Mutex<Option<aq_delivery::TaskPullRequest>>,
     merge_reads: AtomicUsize,
     enqueues: Mutex<Vec<String>>,
+    /// Pull requests withdrawn from the merge queue (task 5b1f3e0e).
+    dequeues: Mutex<Vec<u64>>,
+    /// The head of the live merge queue entry (task daa6cfd5).
+    queued: Mutex<Option<String>>,
+    /// When the last withdrawal took the entry out, on the test clock.
+    removed_at_ms: Mutex<Option<i64>>,
+    /// The test clock, when the case set one.
+    clock: Mutex<Option<Arc<std::sync::atomic::AtomicI64>>>,
 }
 impl Forge {
     fn pull_request(number: u64, head: &str) -> PullRequest {
@@ -251,6 +277,13 @@ impl Forge {
             state: aq_delivery::PullRequestState::Open,
             mergeability: aq_delivery::Mergeability::Unknown,
         }
+    }
+    fn now(&self) -> i64 {
+        self.clock
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(NOW as i64, |clock| clock.load(Ordering::SeqCst))
     }
 }
 fn unread<T>() -> GitHubResult<T> {
@@ -267,6 +300,30 @@ impl GitHubAdapter for Forge {
         Ok(self.merge_observation.lock().unwrap().clone())
     }
 
+    async fn branch_open_pull_request(
+        &self,
+        _: &GitHubRepository,
+        _: &str,
+    ) -> GitHubResult<Option<PullRequest>> {
+        Ok(self.fresh_existing.lock().unwrap().clone())
+    }
+    async fn open_fresh_or_find(
+        &self,
+        _: Uuid,
+        _: &GitHubRepository,
+        (head, _): (&str, &str),
+        _: (&str, &str),
+    ) -> GitHubResult<PullRequest> {
+        let mut existing = self.fresh_existing.lock().unwrap();
+        if let Some(pr) = existing.as_ref() {
+            return Ok(pr.clone());
+        }
+        let sha = self.branch.lock().unwrap().clone().flatten().unwrap();
+        self.opened.lock().unwrap().push(head.into());
+        let pr = Self::pull_request(422, &sha);
+        *existing = Some(pr.clone());
+        Ok(pr)
+    }
     async fn branch_has_draft(&self, _: &GitHubRepository, _: &str) -> GitHubResult<bool> {
         Ok(false)
     }
@@ -294,6 +351,24 @@ impl GitHubAdapter for Forge {
         Ok(Self::pull_request(number as u64, &sha))
     }
     async fn pull_request(&self, _: &GitHubRepository, number: u64) -> GitHubResult<PullRequest> {
+        if let Some(pr) = self
+            .fresh_old
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|pr| pr.number == number)
+        {
+            return Ok(pr.clone());
+        }
+        if let Some(pr) = self
+            .fresh_existing
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|pr| pr.number == number)
+        {
+            return Ok(pr.clone());
+        }
         let Some(Some(sha)) = self.branch.lock().unwrap().clone() else {
             return unread();
         };
@@ -329,19 +404,56 @@ impl GitHubAdapter for Forge {
         _: MergeMethod,
         head: &str,
         _: &str,
-        _: QueueWait<'_>,
+        queue: QueueWait<'_>,
     ) -> GitHubResult<MergeOutcome> {
         let checks = self.checks(repo, number, None).await?;
         assert_eq!(checks.pull_request.head_sha, head);
+        let mut queued = self.queued.lock().unwrap();
+        if queued.as_deref() == Some(head) {
+            return Ok(MergeOutcome::Queued);
+        }
+        // As GitHub's timeline does: a removal at or after the operation's
+        // bound is the last queue event the operation sees.
+        if let Some(removed_at_ms) = *self.removed_at_ms.lock().unwrap() {
+            let bound = queue
+                .enqueued_at_ms
+                .map_or(queue.since_ms, |at| at.saturating_sub(1000));
+            if removed_at_ms >= bound {
+                return Ok(MergeOutcome::QueueRemovedManually {
+                    removal: aq_delivery::QueueRemoval {
+                        actor: Some("aq-app".into()),
+                        actor_id: None,
+                        removed_at_ms,
+                        provenance: aq_delivery::RemovalProvenance::Unknown,
+                    },
+                });
+            }
+        }
         self.enqueues.lock().unwrap().push(head.into());
+        *queued = Some(head.into());
         Ok(MergeOutcome::Enqueued {
-            enqueued_at_ms: NOW as i64,
+            enqueued_at_ms: self.now(),
         })
+    }
+    async fn dequeue(&self, _: &GitHubRepository, number: u64) -> GitHubResult<bool> {
+        self.dequeues.lock().unwrap().push(number);
+        *self.queued.lock().unwrap() = None;
+        *self.removed_at_ms.lock().unwrap() = Some(self.now());
+        Ok(true)
     }
     async fn close(&self, _: &GitHubRepository, _: u64) -> GitHubResult<PullRequest> {
         unread()
     }
-    async fn branch_head(&self, _: &GitHubRepository, _: &str) -> GitHubResult<Option<String>> {
+    async fn branch_head(
+        &self,
+        _: &GitHubRepository,
+        branch: &str,
+    ) -> GitHubResult<Option<String>> {
+        if branch == "main"
+            && let Some(main) = self.fresh_main.lock().unwrap().clone()
+        {
+            return Ok(Some(main));
+        }
         self.branch.lock().unwrap().clone().map_or_else(unread, Ok)
     }
     async fn compare_commits(
@@ -360,6 +472,14 @@ impl GitHubAdapter for Forge {
                     commits: vec![],
                 })
             }
+            _ if self.fresh_main.lock().unwrap().is_some() => Ok(aq_delivery::CommitComparison {
+                ahead_by: 1,
+                behind_by: 1,
+                merge_base_commit: aq_delivery::CommitOid {
+                    sha: "b".repeat(40),
+                },
+                commits: vec![],
+            }),
             _ => unread(),
         }
     }
@@ -444,11 +564,13 @@ impl Case {
             pushes: Mutex::new(vec![]),
             journals: Mutex::new(HashMap::new()),
             absent_by_default: AtomicBool::new(false),
+            upload_failures: Mutex::default(),
             forged: Mutex::new(None),
             checkpoint: Mutex::new(None),
             publish_barriers: Mutex::default(),
         });
         let forge = Arc::new(Forge::default());
+        *forge.clock.lock().unwrap() = Some(env.f.time.clone());
         let delivery = Delivery::new(journal.clone(), forge.clone());
         let ns = Uuid::new_v4();
         sqlx::query("INSERT INTO playbook_namespaces(namespace_id,generation,name,workspace_id,project_id,owner_user_id,catalog_digest,source_digest) VALUES($1,1,'recovery',$2,$3,$4,repeat('a',64),repeat('b',64))")
@@ -1447,7 +1569,6 @@ async fn reconcile_settles_whatever_redispatch_refuses_as_already_published() {
 
 #[path = "publication_recovery/claim.rs"]
 mod claim;
-#[cfg(feature = "supervisor_full_access")]
 #[path = "publication_recovery/followthrough.rs"]
 mod followthrough;
 #[path = "publication_recovery/intent.rs"]
@@ -1540,48 +1661,64 @@ async fn abandoned_attempt_leaves_result_ready_dispatch() {
     }
 }
 
+/// The server's operations with a fixed Graph node: the task's input is
+/// what the server records of it. With the project's return limit.
+struct Inputs(
+    aq_server::playbooks::host_adapters::ServerDelivery,
+    std::sync::atomic::AtomicU64,
+);
+#[async_trait::async_trait]
+impl aq_playbook_domain::delivery_runs::DeliveryOps for Inputs {
+    async fn target(&self, p: Uuid) -> aq_playbook_domain::Result<Option<DeliveryTarget>> {
+        self.0.target(p).await
+    }
+    async fn commands(&self) -> Option<Delivery> {
+        self.0.commands().await
+    }
+    async fn pull_request_text(
+        &self,
+        w: Uuid,
+        t: Uuid,
+    ) -> aq_playbook_domain::Result<(String, String)> {
+        self.0.pull_request_text(w, t).await
+    }
+    async fn task_input(
+        &self,
+        db: &mut sqlx::PgConnection,
+        _: Uuid,
+        task: Uuid,
+    ) -> aq_playbook_domain::Result<Option<String>> {
+        let node = json!({"title": "T", "body": "B"});
+        aq_playbook_domain::delivery_input::revision(db, task, &node, &[])
+            .await
+            .map(Some)
+    }
+    async fn max_returns(
+        &self,
+        _: &mut sqlx::PgConnection,
+        _: Uuid,
+    ) -> aq_playbook_domain::Result<Option<u64>> {
+        Ok(Some(self.1.load(std::sync::atomic::Ordering::SeqCst)))
+    }
+}
+
 /// Catalog 2.13.0: a held result is announced again when what it is held
 /// under moves (here an owner comment on its task), once, and not again until
-/// it moves once more. An agent's own comment is not new input; there is no
-/// timer.
+/// it moves once more. An agent's own comment or a status note is not new
+/// input; there is no timer.
 #[tokio::test]
 async fn a_held_result_is_announced_again_when_its_input_changes() {
-    use aq_playbook_domain::{
-        delivery_decisions, delivery_input, delivery_runs::DeliveryOps, delivery_store,
-        host10::DELIVERY_BINDING,
-    };
+    held_result_is_announced_again("needs_input").await;
+}
+/// R8: a result held because its returns are used up is announced again on new
+/// input, and once when its count is under the current limit.
+#[tokio::test]
+async fn a_returns_exhausted_result_is_announced_again_on_input_or_room_under_the_limit() {
+    held_result_is_announced_again("returns_exhausted").await;
+}
+async fn held_result_is_announced_again(reason: &str) {
+    use aq_playbook_domain::{delivery_decisions, delivery_store, host10::DELIVERY_BINDING};
     use aq_server::playbooks::host_adapters::ServerDelivery;
-
-    /// The server's operations with a fixed Graph node: the task's input is
-    /// what the server records of it.
-    struct Inputs(ServerDelivery);
-    #[async_trait::async_trait]
-    impl DeliveryOps for Inputs {
-        async fn target(&self, p: Uuid) -> aq_playbook_domain::Result<Option<DeliveryTarget>> {
-            self.0.target(p).await
-        }
-        async fn commands(&self) -> Option<Delivery> {
-            self.0.commands().await
-        }
-        async fn pull_request_text(
-            &self,
-            w: Uuid,
-            t: Uuid,
-        ) -> aq_playbook_domain::Result<(String, String)> {
-            self.0.pull_request_text(w, t).await
-        }
-        async fn task_input(
-            &self,
-            db: &mut sqlx::PgConnection,
-            _: Uuid,
-            task: Uuid,
-        ) -> aq_playbook_domain::Result<Option<String>> {
-            let node = json!({"title": "T", "body": "B"});
-            delivery_input::revision(db, task, &node, &[])
-                .await
-                .map(Some)
-        }
-    }
 
     let c = Box::pin(Case::new()).await;
     sqlx::query("INSERT INTO playbook_engine_bindings VALUES($1,1,$2,'fixture',$3)")
@@ -1592,7 +1729,7 @@ async fn a_held_result_is_announced_again_when_its_input_changes() {
         .await
         .unwrap();
     let port = delivery_store::PgDelivery(c.pool.clone());
-    let operations = Inputs(ServerDelivery::new(c.env.f.state.clone()));
+    let operations = Inputs(ServerDelivery::new(c.env.f.state.clone()), 3.into());
     let limits = aq_role_settings::delivery::DeliveryLimits::default();
     let repeat = limits.decision_repeat_ms as i64;
     let plan = async |db: &mut sqlx::PgConnection, now| {
@@ -1617,14 +1754,20 @@ async fn a_held_result_is_announced_again_when_its_input_changes() {
         .await
         .unwrap();
     let (workspace, project, task) = (first.pending.workspace_id, c.id.project_id, c.id.task_id);
-    let facts = delivery_store::hold_digest(&mut db, &operations, (workspace, project, task))
+    sqlx::query("UPDATE delivery_tasks SET returns=3 WHERE task_id=$1")
+        .bind(task)
+        .execute(&c.pool)
         .await
         .unwrap();
+    let facts =
+        delivery_store::hold_digest(&mut db, &operations, (workspace, project, task), reason)
+            .await
+            .unwrap();
     assert!(!facts.is_empty());
     delivery_decisions::hold(
         &mut db,
         (task, c.id.report_id),
-        (&json!({"reason": "needs_input"}), &facts),
+        (&json!({"reason": reason}), &facts),
         Some("blocked"),
         NOW as i64,
     )
@@ -1662,10 +1805,24 @@ async fn a_held_result_is_announced_again_when_its_input_changes() {
         plan(&mut db, now).await.is_empty(),
         "an agent comment is not input"
     );
-    comment(aq_task_comments::Author::Owner {
+    let owner = aq_task_comments::Author::Owner {
         user_id: c.env.f.actor,
-    })
-    .await;
+    };
+    let note = aq_task_comments::AddComment {
+        operation_id: Uuid::new_v4(),
+        project_id: project,
+        body: "Hold kept, no change.".into(),
+        input: Some(false),
+    };
+    aq_task_comments::apply(&c.pool, &note, task, &owner, true, chrono::Utc::now())
+        .await
+        .unwrap();
+    now += repeat;
+    assert!(
+        plan(&mut db, now).await.is_empty(),
+        "a status note is not input"
+    );
+    comment(owner).await;
     now += repeat;
     let again = plan(&mut db, now).await.pop().unwrap();
     assert_eq!(again.pending, first.pending);
@@ -1684,6 +1841,92 @@ async fn a_held_result_is_announced_again_when_its_input_changes() {
     assert_eq!(stored, Some(moved));
     now += 10 * repeat;
     assert!(plan(&mut db, now).await.is_empty(), "announced once");
+
+    // The return limit, raised and restored between two looks, moves nothing.
+    let limit = |n| operations.1.store(n, std::sync::atomic::Ordering::SeqCst);
+    limit(9);
+    limit(3);
+    now += repeat;
+    assert!(plan(&mut db, now).await.is_empty());
+    limit(4);
+    now += repeat;
+    let room = plan(&mut db, now).await.pop();
+    assert_eq!(room.is_some(), reason == "returns_exhausted");
+    if let Some(room) = room {
+        delivery_store::sent(&mut db, &room, now, Uuid::new_v4())
+            .await
+            .unwrap();
+    }
+    now += 10 * repeat;
+    assert!(plan(&mut db, now).await.is_empty(), "announced once");
+
+    // Input newer than the result's attempt starts the count again; the same input does not.
+    let latest = delivery_store::DeliveryPort::latest(&port, task)
+        .await
+        .unwrap()
+        .unwrap();
+    let node = json!({"version": 1, "title": "T", "body": "B"});
+    // A launch is immutable: write the fixture's revision past its trigger.
+    let mut tx = c.pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE profiled_launches SET input_revision='before' WHERE attempt_id=$1")
+        .bind(c.id.attempt_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    for (input, returns) in [("before", 3), ("after", 0), ("", 3)] {
+        let read = delivery_store::observed(
+            &mut db,
+            task,
+            (workspace, project),
+            Some(&latest),
+            &node,
+            ((false, 0, 1), input),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read["facts"]["returns"], returns, "{input}");
+    }
+}
+
+/// R7: every workspace grant is part of a task's input: a source and the commit
+/// it is pinned at, a service and what the task was created with.
+#[tokio::test]
+async fn workspace_grants_are_task_input() {
+    let c = Box::pin(Case::new()).await;
+    let (task, project) = (c.id.task_id, c.id.project_id);
+    let mut tx = c.pool.begin().await.unwrap();
+    // Synthetic grants, without the projects and operations they name.
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let node = json!({"title": "T", "body": "B"});
+    let mut seen = Vec::new();
+    for grant in [
+        "SELECT $1::uuid,$2::uuid",
+        "INSERT INTO task_workspace_services(home_project_id,task_id,service) VALUES($1,$2,'postgres')",
+        "INSERT INTO task_workspace_creations(home_project_id,task_id,requirements) VALUES($1,$2,'[{}]')",
+        "INSERT INTO task_workspace_sources(home_project_id,task_id,target_project_id,project_revision,repository_id,binding_generation,commit_oid,access,state)
+         VALUES($1,$2,gen_random_uuid(),1,gen_random_uuid(),1,repeat('a',40),'read','approved')",
+        "UPDATE task_workspace_sources SET commit_oid=repeat('b',40) WHERE home_project_id=$1 AND task_id=$2",
+    ] {
+        sqlx::query(grant)
+            .bind(project)
+            .bind(task)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let revision = aq_playbook_domain::delivery_input::revision(&mut tx, task, &node, &[])
+            .await
+            .unwrap();
+        assert!(!seen.contains(&revision), "{grant}");
+        seen.push(revision);
+    }
 }
 
 #[tokio::test]
@@ -1766,7 +2009,6 @@ async fn redispatch_requeues_a_result_with_no_publication_and_pushes_once() {
     );
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn project_supervisor_publication_recovery_is_scoped_to_its_own_result() {
     use crate::common::supervisor::{supervised, supervisor_token};
@@ -1783,14 +2025,32 @@ async fn project_supervisor_publication_recovery_is_scoped_to_its_own_result() {
     let token = supervisor_token(state, &c.pool, Some(c.id.project_id)).await;
     let owner = aq_server::build_admin_router(state.clone());
     let machine = aq_server::build_worker_router_with_owner_app(state.clone(), owner);
-    for kind in ["redispatch", "reconcile"] {
-        let command = format!("result.publication.{kind}");
+    for kind in ["redispatch", "reconcile", "open-pull-request"] {
+        let command = if kind == "open-pull-request" {
+            "result.pull_request.open".into()
+        } else {
+            format!("result.publication.{kind}")
+        };
         let operation = Uuid::new_v4();
         let mut params = json!({"project_id":c.id.project_id,"report_id":c.id.report_id,
             "revision":c.id.revision,"repository_id":c.id.repository_id,"operation_id":operation});
         let receipt = if kind == "reconcile" {
             params["publication_operation_id"] = json!(original);
             Some(c.recover(operation, original).await.unwrap())
+        } else if kind == "open-pull-request" {
+            Some(
+                aq_delivery::commands::open_retained_pull_request(
+                    &c.pool,
+                    &c.delivery,
+                    &c.target,
+                    &c.id,
+                    operation,
+                    c.env.f.actor,
+                    NOW as i64,
+                )
+                .await
+                .unwrap(),
+            )
         } else {
             None
         };
@@ -1805,7 +2065,7 @@ async fn project_supervisor_publication_recovery_is_scoped_to_its_own_result() {
         let (status, out) = supervised(&machine, &token, &command, params).await;
         assert_eq!(status, StatusCode::OK, "{out}");
         if let Some(receipt) = receipt {
-            assert_eq!(out, receipt, "reconcile replays the retained observation");
+            assert_eq!(out, receipt, "recovery replays the retained receipt");
         } else {
             assert_eq!(out["publication_operation_id"], json!(original));
         }
@@ -1815,3 +2075,9 @@ async fn project_supervisor_publication_recovery_is_scoped_to_its_own_result() {
 
 #[path = "publication_recovery/admission_holds.rs"]
 mod admission_holds;
+
+#[path = "publication_recovery/fresh_pr.rs"]
+mod fresh_pr;
+
+#[path = "publication_recovery/binding_refs.rs"]
+mod binding_refs;

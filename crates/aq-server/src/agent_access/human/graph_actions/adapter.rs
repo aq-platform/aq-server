@@ -116,6 +116,25 @@ impl<P: GraphPayload> ActionKind for GraphAction<P> {
             return Err(ApiError::invalid());
         }
         self.verify_task_scope(state, user, payload).await?;
+        // Task aaa2b304: name the delivery hold and retained result that keep
+        // the successor's needs unwritable, before a refusal without detail.
+        #[cfg(feature = "project_environments")]
+        if P::KIND == needs::ACTION
+            && !actions::journal::admitted(&state.store.pool, payload.operation_id()).await?
+        {
+            let task = request
+                .subject
+                .id
+                .parse()
+                .map_err(|_| ApiError::invalid())?;
+            let key = (payload.project_id(), task, user.id);
+            if let Some(refusal) = needs::retained_delivery(state, key, !self.machine())
+                .await
+                .map_err(ApiError::from)?
+            {
+                return Err(refusal);
+            }
+        }
         Ok(Scope::Project {
             project_id: payload.project_id(),
         })
@@ -191,6 +210,17 @@ impl<P: GraphPayload> ActionKind for GraphAction<P> {
             // an earlier commit. Only its original receipt settles the effect.
             _ => Outcome::unknown(),
         };
+        if outcome.disposition == Disposition::Confirmed
+            && let Some(finding) = intent.finding
+        {
+            super::super::super::dependency_findings::resolved(
+                &state.store.pool,
+                finding,
+                operation.operation_id,
+            )
+            .await
+            .map_err(ApiError::from)?;
+        }
         let outcome = if P::CREATES_WORKSPACE {
             journal::settle_workspace(state, intent.project, operation.operation_id, outcome)
                 .await

@@ -43,19 +43,31 @@ pub async fn available(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
 fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key)?.as_str()
 }
+/// The limit provider of a stored choice, manual spec or saved profile.
+fn provider(choice: &Value) -> Option<&str> {
+    Some(aq_selection::antigravity_quota::limit_provider(
+        text(choice, "provider")?,
+        text(choice, "harness").unwrap_or_default(),
+        text(choice, "model").unwrap_or_default(),
+    ))
+}
 /// The class of a stored choice that pins its own level: a manual session's
 /// spec (`intelligence_class`) or a supervisor's saved profile (`profile_id`).
 /// A level's id is the class (spec 0014 §5.2), so nothing is looked up.
 pub fn pinned_cell(choice: &Value) -> Option<Cell> {
     let class = text(choice, "intelligence_class").or_else(|| text(choice, "profile_id"))?;
     Some(Cell {
-        provider: text(choice, "provider")?.into(),
+        provider: provider(choice)?.into(),
         intelligence_class: class.into(),
     })
 }
 
 // A revoked node's attempts hold no capacity, as in the machine's running count.
-async fn occupancy(conn: &mut PgConnection) -> Result<Vec<(Cell, bool)>, sqlx::Error> {
+// `exclude` is a reservation being admitted again, so its own slot is not counted.
+async fn occupancy(
+    conn: &mut PgConnection,
+    exclude: Option<Uuid>,
+) -> Result<Vec<(Cell, bool)>, sqlx::Error> {
     // The stored compute release (format 185); frozen fixture profiles before it re-prove the stop.
     let stored: bool =
         sqlx::query_scalar("SELECT to_regclass('execution_attempt_compute') IS NOT NULL")
@@ -66,7 +78,7 @@ async fn occupancy(conn: &mut PgConnection) -> Result<Vec<(Cell, bool)>, sqlx::E
     } else {
         "NOT profiled_compute_stopped_valid(a.attempt_id,a.node_id) AND NOT EXISTS(SELECT 1 FROM lost_attempt_releases lost JOIN profiled_authority_hot h USING(attempt_id) WHERE lost.attempt_id=a.attempt_id AND lost.node_id=a.node_id AND h.state->>'status'='finished' AND h.state->'stop'=jsonb_build_object('kind','stopped','receipt',jsonb_build_object('id','aq.lost-attempt-release/'||a.attempt_id::TEXT,'version','1','digest',lost.receipt_digest)))"
     };
-    let rows=sqlx::query(&format!("SELECT d.decision#>>'{{inputs,project,intelligence_profile}}' AS profile, s.selection->'choice' AS choice, d.decision#>>'{{inputs,project,role_snapshot_digest}}' IS NOT NULL AS launched FROM execution_attempts a JOIN nodes n ON n.id=a.node_id LEFT JOIN intelligence_attempt_selections s USING(attempt_id) LEFT JOIN profiled_launches l USING(attempt_id) LEFT JOIN intelligence_decisions d USING(decision_id) WHERE a.kind='profiled_v1' AND a.holds_task AND n.revoked_at IS NULL AND {held}")).fetch_all(&mut *conn).await?;
+    let rows=sqlx::query(&format!("SELECT d.decision#>>'{{inputs,project,intelligence_profile}}' AS profile, s.selection->'choice' AS choice, d.decision#>>'{{inputs,project,role_snapshot_digest}}' IS NOT NULL AS launched FROM execution_attempts a JOIN nodes n ON n.id=a.node_id LEFT JOIN intelligence_attempt_selections s USING(attempt_id) LEFT JOIN profiled_launches l USING(attempt_id) LEFT JOIN intelligence_decisions d USING(decision_id) WHERE a.kind='profiled_v1' AND a.holds_task AND n.revoked_at IS NULL AND a.attempt_id IS DISTINCT FROM $1 AND {held}")).bind(exclude).fetch_all(&mut *conn).await?;
     let mut out = Vec::new();
     for row in rows {
         let cell = attempt_cell(&row);
@@ -82,7 +94,7 @@ async fn occupancy(conn: &mut PgConnection) -> Result<Vec<(Cell, bool)>, sqlx::E
             continue;
         }
         let cell = pinned_cell(&spec).unwrap_or_else(|| Cell {
-            provider: text(&spec, "provider").unwrap_or("unknown").into(),
+            provider: provider(&spec).unwrap_or("unknown").into(),
             intelligence_class: "__unclassified".into(),
         });
         out.push((cell, status == "pending"));
@@ -97,7 +109,7 @@ fn attempt_cell(row: &sqlx::postgres::PgRow) -> Cell {
     // names no role snapshot; its attempt is counted, unclassified, and
     // nothing of its old catalog is read.
     let launched: Option<bool> = row.get("launched");
-    let provider = text(&choice, "provider");
+    let provider = provider(&choice);
     match (launched, profile, provider) {
         (Some(true), Some(class), Some(provider)) => Cell {
             provider: provider.into(),
@@ -121,7 +133,7 @@ pub async fn counts_at(conn: &mut PgConnection, now: i64) -> Result<Vec<Count>, 
         return Ok(Vec::new());
     }
     let mut counts = BTreeMap::<Cell, (u32, u32)>::new();
-    for (cell, waiting) in occupancy(conn).await? {
+    for (cell, waiting) in occupancy(conn, None).await? {
         let count = counts.entry(cell).or_default();
         if waiting {
             count.1 = count.1.saturating_add(1);
@@ -170,6 +182,20 @@ pub async fn check(
         .and_then(|snapshot| snapshot.reason(cell)))
 }
 
+/// Admit an existing offered reservation again, for example at its initial
+/// grant: the limits in force now apply, not those its offer was admitted
+/// under, and the reservation's own slot is not counted against them. A limit
+/// lowered after the offer, including to zero, therefore refuses the grant.
+pub async fn check_reservation(
+    conn: &mut PgConnection,
+    cell: Option<&Cell>,
+    attempt: Uuid,
+) -> Result<Option<&'static str>, sqlx::Error> {
+    Ok(Capacity::load_inner(conn, false, Some(attempt))
+        .await?
+        .and_then(|snapshot| snapshot.reason(cell)))
+}
+
 /// A single locked view of all provider and class ceilings for a placement pass.
 pub(crate) struct Capacity {
     settings: crate::Settings,
@@ -180,16 +206,17 @@ pub(crate) struct Capacity {
 
 impl Capacity {
     pub(crate) async fn load(conn: &mut PgConnection) -> Result<Option<Self>, sqlx::Error> {
-        Self::load_inner(conn, false).await
+        Self::load_inner(conn, false, None).await
     }
     pub(crate) async fn for_selection(
         conn: &mut PgConnection,
     ) -> Result<Option<Self>, sqlx::Error> {
-        Self::load_inner(conn, true).await
+        Self::load_inner(conn, true, None).await
     }
     async fn load_inner(
         conn: &mut PgConnection,
         measure: bool,
+        exclude: Option<Uuid>,
     ) -> Result<Option<Self>, sqlx::Error> {
         if !available(conn).await? {
             return Ok(None);
@@ -204,9 +231,9 @@ impl Capacity {
             sqlx::query("UPDATE swarm_settings SET revision=revision WHERE singleton")
                 .execute(&mut *conn)
                 .await?;
-            Some(occupancy(conn).await?)
+            Some(occupancy(conn, exclude).await?)
         } else if measure {
-            Some(occupancy(conn).await?)
+            Some(occupancy(conn, exclude).await?)
         } else {
             None
         };
@@ -506,8 +533,41 @@ pub async fn show_task_wait(
         return Ok(());
     }
     let mut conn = pool.acquire().await?;
-    if !available(&mut conn).await? {
-        return Ok(());
+    if let Some(wait) = task_wait(&mut conn, task, now_ms).await?
+        && wait
+            .parked
+            .as_ref()
+            .is_none_or(|harnesses| same_harness_requirement(harnesses, required))
+    {
+        readiness["state"] = Value::from("waiting");
+        readiness["reasons"] = serde_json::json!([wait.view()]);
+    }
+    Ok(())
+}
+
+/// The admission wait the scheduler last recorded for `task` while no attempt holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskWait {
+    pub reason: String,
+    pub provider: String,
+    pub intelligence_class: String,
+    pub parked: Option<Vec<String>>,
+}
+impl TaskWait {
+    /// The typed readiness reason ([`wait_reason_view`]).
+    pub fn view(&self) -> Value {
+        wait_reason_view(&self.reason, &self.provider, &self.intelligence_class)
+    }
+}
+/// The unexpired admission wait of `task` that no attempt holds: what keeps the scheduler
+/// from offering its next attempt (for example [`CEILING`]). `None` before swarm controls.
+pub async fn task_wait(
+    conn: &mut PgConnection,
+    task: Uuid,
+    now_ms: i64,
+) -> Result<Option<TaskWait>, sqlx::Error> {
+    if !available(conn).await? {
+        return Ok(None);
     }
     let wait: Option<(String, String, String, Option<Vec<String>>)> = sqlx::query_as(
         "SELECT reason,provider,intelligence_class,parked_harnesses FROM swarm_waiting w
@@ -516,15 +576,16 @@ pub async fn show_task_wait(
     )
     .bind(task)
     .bind(now_ms)
-    .fetch_optional(&mut *conn)
+    .fetch_optional(conn)
     .await?;
-    if let Some((code, provider, class, parked)) = wait
-        && parked.is_none_or(|harnesses| same_harness_requirement(&harnesses, required))
-    {
-        readiness["state"] = Value::from("waiting");
-        readiness["reasons"] = serde_json::json!([wait_reason_view(&code, &provider, &class)]);
-    }
-    Ok(())
+    Ok(
+        wait.map(|(reason, provider, intelligence_class, parked)| TaskWait {
+            reason,
+            provider,
+            intelligence_class,
+            parked,
+        }),
+    )
 }
 /// The readiness reason for a stored wait row.
 pub fn wait_reason_view(code: &str, provider: &str, class: &str) -> Value {
@@ -634,6 +695,50 @@ mod wait_tests {
                 .unwrap()
                 .contains("openai standard-medium slot")
         );
+    }
+    #[test]
+    fn antigravity_claude_has_its_own_limits_and_running_counts() {
+        let choice = |model: &str| {
+            pinned_cell(
+                &serde_json::json!({"provider":"google","harness":"antigravity",
+                "model":model,"intelligence_class":"deep-high"}),
+            )
+            .unwrap()
+        };
+        let (claude, gemini) = (choice("claude-opus-5-5-high"), choice("gemini-4-neon-high"));
+        assert_eq!(claude.provider, "google-claude");
+        assert_eq!(gemini.provider, "google");
+        let limit = |provider: &str| crate::IndividualCellLimit {
+            provider: provider.into(),
+            intelligence_class: "deep-high".into(),
+            limit: Some(0),
+        };
+        let mut capacity = Capacity {
+            settings: crate::Settings {
+                limits: crate::Limits {
+                    provider_limits: vec![crate::ProviderLimit {
+                        provider: "google".into(),
+                        limit: Some(1),
+                    }],
+                    cell_limits: vec![limit("google")],
+                    ..Default::default()
+                },
+                revision: "1".into(),
+                active_mode: crate::Mode::Normal,
+                normal: None,
+                reduced: None,
+            },
+            // Membership names the credential provider only.
+            providers: Some(serde_json::json!(["google"])),
+            active: Some(vec![(claude.clone(), false)]),
+        };
+        // Gemini's paused cell and full provider limit leave Claude untouched.
+        assert_eq!(capacity.reason(Some(&claude)), None);
+        assert_eq!(capacity.reason(Some(&gemini)), Some(CEILING));
+        capacity.settings.limits.cell_limits = vec![limit("google-claude")];
+        assert_eq!(capacity.reason(Some(&claude)), Some(CEILING));
+        // The running Claude agent does not count against Gemini's provider limit.
+        assert_eq!(capacity.reason(Some(&gemini)), None);
     }
     #[test]
     fn one_advertised_harness_satisfies_the_route() {

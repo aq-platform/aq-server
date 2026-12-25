@@ -23,12 +23,12 @@ use serde_json::{Value, json};
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 pub(crate) mod creation;
+mod reapprove;
+mod request_body;
 mod source;
 mod store;
 
 pub(crate) use aq_project_policy::workspace::{Requirement, Service};
-#[derive(Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
 pub(crate) enum RequestBody {
     One(Requirement),
     Batch { workspace: Vec<Requirement> },
@@ -75,6 +75,10 @@ enum Resolution {
 }
 pub(crate) fn owner_routes() -> Router<AppState> {
     Router::new()
+        .route(
+            "/api/workspace-bindings/reapprove",
+            post(reapprove::reapprove),
+        )
         .route(
             "/api/projects/{home}/tasks/{task}/workspace",
             get(show).post(request),
@@ -176,7 +180,6 @@ pub(crate) async fn withdraw_request(
     let project = home.binding.project_id;
     let mut tx = s.store.pool.begin().await.map_err(db)?;
     caller.fence(s, &mut tx).await?;
-    #[cfg(feature = "supervisor_full_access")]
     if let Caller::Owner(actor) = &caller
         && aq_supervisor_control::owner::fence(
             &mut tx,
@@ -565,4 +568,25 @@ async fn eligible(
         ));
     }
     Ok(disposition)
+}
+
+/// Check structured scope before presenting the corresponding owner choice.
+pub(crate) async fn validate_owner_approval(
+    state: &AppState,
+    scope: &aq_wait_engine::question::WorkspaceApproval,
+) -> Result<()> {
+    let home = home_task(state, scope.home_project_id, scope.task_id).await?;
+    let target = super::current(state, scope.target_project_id).await?;
+    if home.binding.graph_workspace_id != scope.workspace_id
+        || target.revision != scope.target_project_revision
+        || scope.access != "read"
+    {
+        return Err(bad(
+            "workspace approval must name the exact current read scope",
+        ));
+    }
+    aq_project_policy::workspace::request_disposition(&home, &target, Access::Read).map_err(
+        |_| AppError::Forbidden("workspace sharing policy refuses approved scope".into()),
+    )?;
+    Ok(())
 }

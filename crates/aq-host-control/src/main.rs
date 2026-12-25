@@ -46,6 +46,7 @@ fn settle_abandoned(spool: &Spool) {
             detail: bounded("the host stopped while carrying this out; check the server"),
             commit: None,
             finished_at_ms: now_ms(),
+            rollout: None,
         };
         if let Err(error) = spool.write_receipt(&receipt) {
             tracing::error!(%error, "cannot write a receipt");
@@ -59,6 +60,10 @@ async fn handle_waiting(spool: &Spool, host: &CommandHost) {
         Err(error) => return tracing::error!(%error, "cannot read the spool"),
     };
     for request in waiting {
+        if matches!(spool.receipt(request.operation_id), Ok(Some(_))) {
+            spool.withdraw(request.operation_id);
+            continue;
+        }
         match spool.claim(request.operation_id) {
             Ok(true) => {}
             Ok(false) => continue,

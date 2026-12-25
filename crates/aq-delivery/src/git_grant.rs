@@ -24,7 +24,9 @@ pub mod fake;
 pub mod prepared;
 mod unchanged;
 pub(crate) use unchanged::repaired_base;
-pub use unchanged::{changed_nothing, recover_unchanged, reports_no_changes};
+pub use unchanged::{
+    changed_nothing, concludes_changes_none, recover_unchanged, reports_no_changes,
+};
 #[cfg(test)]
 mod tests;
 
@@ -298,6 +300,33 @@ pub async fn held_report<'e>(
         .bind(crate::result_guard::OWNER_DRAFT)
         .bind(crate::result_guard::ACTORLESS_LINEAGE)
         .fetch_optional(db).await
+}
+
+/// Whether delivery recorded a source conflict for `result`, the current result of `task`,
+/// on its exact published head: `pull_request.await_checks` or `pull_request.merge`
+/// answered `conflict`. A held result with this fact is repaired by one integration attempt
+/// from the retained task branch head (`task.retry`), never by rerunning delivery, and its
+/// hold notice says so. Both read this one predicate so that they cannot disagree.
+pub async fn source_conflict<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    task: Uuid,
+    result: Uuid,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM playbook_host_operations o
+         JOIN delivery_pushed_results p ON p.report_id=$2
+         JOIN profiled_result_heads h ON h.report_id=p.report_id
+         WHERE o.subject_id=$1::uuid::text
+           AND o.request#>>'{result_ready,result_id}'=p.report_id::text
+           AND o.request#>>'{result_ready,attempt_id}'=h.attempt_id::text
+           AND COALESCE(o.request->>'result_head',o.request->>'expected_head_sha')=p.head
+           AND o.command_name IN ('pull_request.await_checks','pull_request.merge')
+           AND o.status='conflict')",
+    )
+    .bind(task)
+    .bind(result)
+    .fetch_one(db)
+    .await
 }
 
 /// [`held_gate`]'s wait while the claiming attempt's undecided result has a first publication
@@ -981,7 +1010,7 @@ async fn record_try(pool: &PgPool, attempt: Uuid, repository: Uuid) -> Result<()
         "INSERT INTO environment_try_refs(attempt_id,repository_id,binding_generation) \
          SELECT a.attempt_id,$2,(l.execution_spec#>>'{source,repository_binding_generation}')::bigint \
          FROM execution_attempts a JOIN profiled_launches l USING(attempt_id) \
-         WHERE a.attempt_id=$1 AND a.holds_task \
+         WHERE a.attempt_id=$1 AND a.holds_task FOR SHARE OF a \
          ON CONFLICT(attempt_id) DO UPDATE SET pushed_at=now()",
     )
     .bind(attempt)
@@ -1012,10 +1041,10 @@ async fn pushed_heads(pool: &PgPool, attempt: Uuid) -> Result<Vec<String>, Refus
 /// its task, like [`record_try`].
 async fn record_head(pool: &PgPool, attempt: Uuid, new: &str) -> Result<(), Refusal> {
     let recorded = sqlx::query(
-        "UPDATE delivery_git_grants g \
+        "WITH held AS (SELECT attempt_id FROM execution_attempts WHERE attempt_id=$1 AND holds_task FOR SHARE) \
+         UPDATE delivery_git_grants g \
          SET pushed_heads=array_append(array_remove(g.pushed_heads,$2),$2) \
-         FROM execution_attempts a WHERE a.attempt_id=g.attempt_id AND g.attempt_id=$1 \
-         AND a.holds_task",
+         FROM held WHERE g.attempt_id=held.attempt_id",
     )
     .bind(attempt)
     .bind(new)

@@ -12,6 +12,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use source_loss::Refusal as SourceLossRefusal;
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -33,6 +34,8 @@ pub struct Receipt {
     pub reason: String,
     pub stop_receipt_digest: String,
     pub recorded_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_loss: Option<Value>,
 }
 
 fn db(error: sqlx::Error) -> AppError {
@@ -50,20 +53,67 @@ fn replay(
     attempt: Uuid,
     request: &Request,
     actor: Uuid,
+    custody: Option<Uuid>,
 ) -> Result<Receipt, AppError> {
+    let mismatch =
+        || custody.map_or_else(conflict, |_| SourceLossRefusal::OperationConflict.into());
     if old.len() != 1 {
-        return Err(conflict());
+        return Err(mismatch());
     }
     let receipt: Receipt =
         serde_json::from_value(old[0].get("receipt")).map_err(|_| AppError::Internal)?;
+    if custody.is_some()
+        && receipt.attempt_id == attempt
+        && receipt.operation_id != request.operation_id
+    {
+        return Err(SourceLossRefusal::AlreadyDisposed.into());
+    }
     if receipt.attempt_id != attempt
         || receipt.operation_id != request.operation_id
         || receipt.reason != request.reason
         || receipt.actor_id != actor
+        || receipt
+            .source_loss
+            .as_ref()
+            .and_then(|v| v["custody_operation_id"].as_str())
+            != custody.as_ref().map(Uuid::to_string).as_deref()
     {
-        return Err(conflict());
+        return Err(mismatch());
     }
     Ok(receipt)
+}
+
+/// The refusal of an attempt whose stop is not proven. When the attempt's
+/// node rebooted, it names the exact missing evidence and the command that
+/// supplies it ([`aq_machine_control::lost::reboot`]).
+async fn unproven(
+    state: &AppState,
+    tx: &mut sqlx::PgConnection,
+    attempt: Uuid,
+) -> Result<AppError, AppError> {
+    use aq_machine_control::lost::reboot::Evidence;
+    let now = u64::try_from((state.clock)().timestamp_millis()).map_err(|_| AppError::Internal)?;
+    let evidence = aq_machine_control::lost::reboot::evidence(tx, attempt, now)
+        .await
+        .map_err(crate::machine_api::mapped)?;
+    let AppError::Conflict(base) = conflict() else {
+        return Err(AppError::Internal);
+    };
+    Ok(AppError::Conflict(match evidence {
+        Some(Evidence::Missing(gap)) => format!(
+            "{base}; stop_not_proven: missing {} ({}); supplied by {} with {}",
+            gap.missing, gap.detail, gap.owner, gap.command
+        ),
+        Some(Evidence::Proven(proof)) => format!(
+            "{base}; stop_provable: the node rebooted (boot {} -> {}) and slot {} was released by {} operation {}; AQ records the stop on its next reconcile pass, then retry attempt.abandon",
+            proof.old_boot_id,
+            proof.new_boot_id,
+            proof.slot,
+            proof.release.by,
+            proof.release.operation_id
+        ),
+        None => base,
+    }))
 }
 
 /// Uses the same node -> attempt/hot locks as results, cancellation and
@@ -74,9 +124,18 @@ pub async fn abandon(
     attempt: Uuid,
     request: &Request,
 ) -> Result<Receipt, AppError> {
+    // A rebooted node's released slot proves the stop without the old boot:
+    // record that proof first, so the owner's abandonment can cite it.
+    match super::reboot_stop::prove(state, attempt).await {
+        Ok(super::reboot_stop::Outcome::Recorded { receipt_digest }) => {
+            tracing::info!(%attempt, %receipt_digest, "reboot stop proven before abandonment");
+        }
+        Ok(_) => {}
+        Err(error) => tracing::debug!(%attempt, ?error, "reboot stop proof deferred"),
+    }
     // Shared authorization and launch helpers also perform database I/O and can
     // return Internal. Keep their failures within this operation's refusal contract.
-    abandon_inner(state, actor, attempt, request, None)
+    abandon_inner(state, actor, attempt, request, None, None)
         .await
         .map_err(|error| {
             if matches!(error, AppError::Internal) {
@@ -90,6 +149,7 @@ pub async fn abandon(
         })
 }
 
+pub mod source_loss;
 pub(crate) mod source_unavailable;
 pub use source_unavailable::{SOURCE_RECONCILE_MS, expire_unavailable};
 
@@ -102,6 +162,7 @@ async fn abandon_inner(
     attempt: Uuid,
     request: &Request,
     source_cutoff: Option<i64>,
+    custody: Option<Uuid>,
 ) -> Result<Receipt, AppError> {
     if attempt.is_nil()
         || request.operation_id.is_nil()
@@ -153,7 +214,7 @@ async fn abandon_inner(
     .await
     .map_err(db)?;
     if !old.is_empty() {
-        let receipt = replay(&old, attempt, request, actor.id())?;
+        let receipt = replay(&old, attempt, request, actor.id(), custody)?;
         tx.commit().await.map_err(db)?;
         return Ok(receipt);
     }
@@ -165,12 +226,34 @@ async fn abandon_inner(
         .bind(attempt).fetch_one(&mut *tx).await.map_err(db)?;
     // A published delivery no longer blocks: a result delivered while its settlement was
     // still held is never settled again, and the owner had no way to release its claim.
-    let stop: Option<String> = sqlx::query_scalar("SELECT encode(sha256(receipt_bytes),'hex') FROM profiled_stopped_receipts WHERE attempt_id=$1")
-        .bind(attempt).fetch_optional(&mut *tx).await.map_err(db)?;
+    // A native Stopped receipt, or a lost-attempt release that names the hot
+    // stop (a node's own, or the server's proof of a rebooted node's stop).
+    let stop: Option<String> = sqlx::query_scalar("SELECT encode(sha256(receipt_bytes),'hex') FROM profiled_stopped_receipts WHERE attempt_id=$1 UNION ALL SELECT receipt_digest FROM lost_attempt_releases WHERE attempt_id=$1 AND $2='aq.lost-attempt-release/'||$1::text")
+        .bind(attempt).bind(hot["stop"]["receipt"]["id"].as_str().unwrap_or_default())
+        .fetch_optional(&mut *tx).await.map_err(db)?;
     let stopped = hot["status"] == "finished"
         && hot["stop"]["kind"] == "stopped"
         && stop.is_some()
         && hot["stop"]["receipt"]["digest"].as_str() == stop.as_deref();
+    if custody.is_some() {
+        if !stopped || !row.get::<bool, _>("holds_task") {
+            return Err(SourceLossRefusal::NotStopped.into());
+        }
+        let reported: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM profiled_result_reports WHERE attempt_id=$1)
+                 OR EXISTS(SELECT FROM profiled_result_heads WHERE attempt_id=$1)",
+        )
+        .bind(attempt)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
+        if reported {
+            return Err(SourceLossRefusal::ResultReported.into());
+        }
+        if !unsettled {
+            return Err(SourceLossRefusal::Protected.into());
+        }
+    }
     // A granted launch its worker closed before the agent started: its stop proof is the
     // launch closure's receipt. The server keeps such an attempt for an operator when the
     // closure does not prove that nothing ran, and this is that operator's action.
@@ -195,9 +278,22 @@ async fn abandon_inner(
                     .to_rfc3339(),
                 aq_machine_control::lapse::REASON
             )),
-            None => conflict(),
+            None => unproven(state, &mut tx, attempt).await?,
         });
     }
+    let source_loss = if let Some(custody) = custody {
+        match source_loss::verify_locked(state, &mut tx, attempt, custody, &hot).await {
+            Ok(evidence) => Some(evidence),
+            Err(error @ AppError::SourceLossRefused(..)) => {
+                // Reconciliation is independent of source disposition.
+                tx.commit().await.map_err(db)?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
     let recorded_at_ms = (state.clock)().timestamp_millis();
     if recorded_at_ms <= 0 {
         return Err(AppError::Internal);
@@ -211,6 +307,7 @@ async fn abandon_inner(
         reason: request.reason.clone(),
         stop_receipt_digest: stop.ok_or_else(conflict)?,
         recorded_at_ms,
+        source_loss,
     };
     sqlx::query("SELECT set_config('aq.stopped_disposition_owner','1',true)")
         .execute(&mut *tx)
@@ -224,9 +321,11 @@ async fn abandon_inner(
         .execute(&mut *tx)
         .await
         .map_err(db)?;
-    // Close launch-scoped access; retained source and unresolved effects keep
-    // their existing owner records and are never declared quiescent here.
-    super::journal::revoke(&mut tx, attempt).await?;
+    // Ordinary abandonment also handles launch closures. A verified stop
+    // already revoked launch access and recorded the final assignment revision.
+    if custody.is_none() {
+        super::journal::revoke(&mut tx, attempt).await?;
+    }
     refuse_abandoned_retries(&mut tx, attempt, (state.clock)()).await?;
     tx.commit().await.map_err(db)?;
     Ok(receipt)
@@ -275,6 +374,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route(
             "/api/execution/attempts/{id}/disposition",
             get(read).post(write),
+        )
+        .route(
+            "/api/execution/attempts/{id}/source-loss-disposition",
+            axum::routing::post(source_loss::write),
         )
         .route(
             "/api/execution/attempts/{id}/external-settlement",

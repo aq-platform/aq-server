@@ -1029,3 +1029,6 @@ async fn verified_merge_report_completes_a_policy_held_result_without_a_playbook
     assert_eq!(original["reason"], "policy");
     assert_eq!(original["detail"], "stale pre-merge conflict");
 }
+
+#[path = "exhausted_budget.rs"]
+mod exhausted_budget;

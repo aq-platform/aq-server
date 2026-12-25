@@ -5,6 +5,7 @@
 pub mod admission_holds;
 pub mod alternate_integration;
 pub mod artifact_files;
+pub mod binding_refs;
 pub mod commands;
 pub mod delivered_ancestry;
 
@@ -32,6 +33,7 @@ pub mod project_execution;
 mod protocol;
 pub mod publication_evidence;
 pub mod pull_request_interventions;
+pub mod queue_withdrawals;
 mod reconcile;
 pub mod repository_onboarding;
 pub mod result_guard;
@@ -107,6 +109,17 @@ pub enum DeliveryError {
     },
     #[error("retained main observation expired before use")]
     ObservationExpired,
+    /// `result.publication.re_lease` refused: `reason` is one of the stable
+    /// codes of [`retained_publication::re_lease`], and both commits are named.
+    #[error(
+        "{reason}: forge branch head {}, retained result head {result_head}",
+        forge_head.as_deref().unwrap_or("absent")
+    )]
+    LeaseRefused {
+        reason: &'static str,
+        forge_head: Option<String>,
+        result_head: String,
+    },
     #[error("delivery database error")]
     Database(#[from] sqlx::Error),
     #[error("delivery serialization error")]

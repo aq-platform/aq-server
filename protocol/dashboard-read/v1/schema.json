@@ -829,6 +829,72 @@
       ],
       "type": "string"
     },
+    "CliFetchProgress": {
+      "additionalProperties": false,
+      "properties": {
+        "bundle_digest": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cli": {
+          "type": "string"
+        },
+        "fresh": {
+          "description": "Whether the worker report is within the inventory freshness interval.",
+          "type": "boolean"
+        },
+        "last_error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "phase": {
+          "description": "requested, awaiting_report, installed, or waiting; never inferred download percent.",
+          "type": "string"
+        },
+        "started_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Server request start; null for an unsolicited worker report."
+        },
+        "state": {
+          "$ref": "#/$defs/CliFetchState"
+        },
+        "updated_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "cli",
+        "version",
+        "state",
+        "phase",
+        "updated_at",
+        "fresh"
+      ],
+      "type": "object"
+    },
+    "CliFetchState": {
+      "description": "Coarse fetch status. Workers currently report installed/waiting, not byte counters.",
+      "enum": [
+        "pending",
+        "installed",
+        "failed"
+      ],
+      "type": "string"
+    },
     "Completeness": {
       "enum": [
         "complete",
@@ -999,7 +1065,72 @@
       ],
       "type": "object"
     },
+    "DeliveryReason": {
+      "description": "Why a message is held, expired or failed.",
+      "oneOf": [
+        {
+          "const": "not_claimed",
+          "description": "No worker claimed the message before `claim_deadline`.",
+          "type": "string"
+        },
+        {
+          "const": "attempt_ended",
+          "description": "The recipient attempt ended or its launch binding was revoked first.",
+          "type": "string"
+        },
+        {
+          "const": "delivery_unknown",
+          "description": "The worker reported that the harness may or may not have received it.",
+          "type": "string"
+        },
+        {
+          "const": "inbox_only",
+          "description": "A nudge stored inbox-only: input was unknown or a human held the pane.",
+          "type": "string"
+        }
+      ]
+    },
     "DeliveryState": {
+      "description": "Where one session-addressed mailbox message is on its way to the agent.",
+      "oneOf": [
+        {
+          "const": "queued",
+          "description": "Accepted and waiting for the session's worker to claim it.",
+          "type": "string"
+        },
+        {
+          "const": "claimed",
+          "description": "The worker received it and has not yet handed it to the harness.",
+          "type": "string"
+        },
+        {
+          "const": "handed_to_harness",
+          "description": "The worker handed it to the harness; the agent has not acknowledged it.",
+          "type": "string"
+        },
+        {
+          "const": "delivered",
+          "description": "The agent recorded a `received` or `read` receipt.",
+          "type": "string"
+        },
+        {
+          "const": "held",
+          "description": "Kept in the inbox and never injected (see `reason`).",
+          "type": "string"
+        },
+        {
+          "const": "expired",
+          "description": "Not claimed within the claim bound. A later claim still moves it on.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "It will not reach the session automatically (see `reason`).",
+          "type": "string"
+        }
+      ]
+    },
+    "DeliveryState2": {
       "description": "Whether the supervisor's session was handed the message: `delivered` once\nits recorded delivery cursor for the stream reached the message,\n`pending` before, `unknown` with no session record.",
       "enum": [
         "delivered",
@@ -1563,6 +1694,79 @@
       ],
       "type": "object"
     },
+    "HeldSlotIdentity": {
+      "description": "The journal assignment behind a local hold, independent of the reporting boot.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "assignment_generation": {
+              "format": "uint64",
+              "minimum": 1,
+              "type": "integer"
+            },
+            "attempt_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "boot_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "status": {
+              "const": "known",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "attempt_id",
+            "assignment_generation",
+            "boot_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "missing_evidence": {
+              "$ref": "#/$defs/HeldSlotIdentityGap"
+            },
+            "status": {
+              "const": "unknown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "missing_evidence"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "HeldSlotIdentityGap": {
+      "description": "Fixed missing-evidence codes from the worker held-slot identity contract.",
+      "enum": [
+        "identity_not_observed",
+        "native_template_unavailable",
+        "slot_state_unavailable",
+        "hold_unreadable",
+        "hold_absent",
+        "slot_state_changed",
+        "current_state_missing",
+        "recovery_in_progress",
+        "current_state_unavailable",
+        "journal_attempt_missing",
+        "journal_format",
+        "journal_checksum",
+        "journal_node_mismatch",
+        "journal_inconsistent",
+        "journal_missing",
+        "journal_unreadable"
+      ],
+      "type": "string"
+    },
     "HoldCode": {
       "enum": [
         "worker_offline",
@@ -1713,7 +1917,7 @@
       "additionalProperties": false,
       "properties": {
         "state": {
-          "$ref": "#/$defs/DeliveryState"
+          "$ref": "#/$defs/DeliveryState2"
         }
       },
       "required": [
@@ -2236,6 +2440,61 @@
         "booting"
       ],
       "type": "string"
+    },
+    "MessageDelivery": {
+      "additionalProperties": false,
+      "properties": {
+        "accepted_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "claim_deadline": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "When a message still unclaimed is reported `expired`."
+        },
+        "message_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DeliveryReason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "receipt": {
+          "description": "The agent's receipt (`received` or `read`), when one exists.",
+          "pattern": "^(received|read)$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/DeliveryState"
+        },
+        "updated_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When the current state was recorded (handoff, receipt or failure)."
+        }
+      },
+      "required": [
+        "message_id",
+        "state",
+        "accepted_at",
+        "claim_deadline"
+      ],
+      "type": "object"
     },
     "NodeCapacity": {
       "additionalProperties": false,
@@ -3478,6 +3737,17 @@
         "option_id": {
           "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
           "type": "string"
+        },
+        "workspace_approval": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QuestionWorkspaceApproval"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Exact reapproval scope attached before presentation; choosing another\noption or answering in free text does not authorize this scope."
         }
       },
       "required": [
@@ -3511,6 +3781,45 @@
         "answered"
       ],
       "type": "string"
+    },
+    "QuestionWorkspaceApproval": {
+      "additionalProperties": false,
+      "description": "Workspace authorization offered by one supervisor question choice.",
+      "properties": {
+        "access": {
+          "type": "string"
+        },
+        "home_project_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "target_project_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "target_project_revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "task_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "workspace_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "home_project_id",
+        "task_id",
+        "workspace_id",
+        "target_project_id",
+        "target_project_revision",
+        "access"
+      ],
+      "type": "object"
     },
     "QuotaState": {
       "enum": [
@@ -3680,6 +3989,47 @@
       ],
       "type": "object"
     },
+    "RecoveryIncident": {
+      "additionalProperties": false,
+      "properties": {
+        "archive_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "attempt_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cause": {
+          "maxLength": 512,
+          "type": "string"
+        },
+        "code": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-z0-9_]+$",
+          "type": "string"
+        },
+        "slot": {
+          "format": "uint32",
+          "maximum": 1024,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "slot",
+        "code",
+        "cause"
+      ],
+      "type": "object"
+    },
     "ReferenceRevision": {
       "anyOf": [
         {
@@ -3834,6 +4184,90 @@
       "required": [
         "code",
         "since"
+      ],
+      "type": "object"
+    },
+    "SandboxTemplateEntry": {
+      "additionalProperties": false,
+      "description": "One template/harness pair; a template with no reported harness still has a row.",
+      "properties": {
+        "adapter_digest": {
+          "type": "string"
+        },
+        "adapter_id": {
+          "type": "string"
+        },
+        "boot_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "cli_version": {
+          "type": "string"
+        },
+        "harness": {
+          "type": "string"
+        },
+        "reported_at_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "template_digest": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "boot_id",
+        "template_digest",
+        "harness",
+        "cli_version",
+        "adapter_id",
+        "adapter_digest"
+      ],
+      "type": "object"
+    },
+    "SandboxTemplateInventory": {
+      "additionalProperties": false,
+      "description": "Advertised sandbox templates and matching capability metadata for one boot.\nNull boot/time/revision means unreported; unavailable string fields use\nthe literal `unreported`. An empty reported template list means none.",
+      "properties": {
+        "boot_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "inventory_revision": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "reported_at_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "templates": {
+          "items": {
+            "$ref": "#/$defs/SandboxTemplateEntry"
+          },
+          "type": "array"
+        },
+        "templates_reported": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "templates_reported",
+        "templates"
       ],
       "type": "object"
     },
@@ -4359,6 +4793,14 @@
             }
           ]
         },
+        "messages": {
+          "default": [],
+          "description": "Newest session-mailbox messages (at most 50) and how far each got.",
+          "items": {
+            "$ref": "#/$defs/MessageDelivery"
+          },
+          "type": "array"
+        },
         "nudges": {
           "items": {
             "$ref": "#/$defs/NudgeObservation"
@@ -4600,6 +5042,13 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "recovery_incidents": {
+          "items": {
+            "$ref": "#/$defs/RecoveryIncident"
+          },
+          "maxItems": 2048,
+          "type": "array"
         },
         "unavailable": {
           "items": {
@@ -5413,6 +5862,14 @@
             "null"
           ]
         },
+        "cli_fetch_progress": {
+          "default": [],
+          "description": "Latest authenticated bundle phases; empty when no reports or requests exist.",
+          "items": {
+            "$ref": "#/$defs/CliFetchProgress"
+          },
+          "type": "array"
+        },
         "control": {
           "anyOf": [
             {
@@ -5580,6 +6037,16 @@
         "node": {
           "$ref": "#/$defs/EntityRef",
           "description": "Entity type `worker`."
+        },
+        "sandbox_template_inventory": {
+          "$ref": "#/$defs/SandboxTemplateInventory",
+          "default": {
+            "boot_id": null,
+            "inventory_revision": null,
+            "reported_at_ms": null,
+            "templates": [],
+            "templates_reported": false
+          }
         },
         "sandbox_templates": {
           "description": "`sha256:<64 hex>` digests.",
@@ -5762,6 +6229,17 @@
           "minLength": 1,
           "pattern": "^[a-z0-9_]+$",
           "type": "string"
+        },
+        "identity": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HeldSlotIdentity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Absent on older workers; absence carries no assignment evidence."
         },
         "since_ms": {
           "format": "uint64",

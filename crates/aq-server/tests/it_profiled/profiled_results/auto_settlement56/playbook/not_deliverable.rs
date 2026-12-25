@@ -370,7 +370,6 @@ async fn reopen(env: &AutoEnv, operation: Uuid, report: Uuid) -> Value {
     serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
 }
 
-#[cfg(feature = "supervisor_full_access")]
 async fn reopen_as_supervisor(env: &AutoEnv, operation: Uuid) -> Value {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
@@ -445,10 +444,7 @@ async fn reopening_an_unretained_completion_is_versioned_idempotent_and_audited(
     assert_eq!(env.writes.load(Ordering::SeqCst), 0);
 
     let operation = Uuid::new_v4();
-    #[cfg(feature = "supervisor_full_access")]
     let observed = reopen_as_supervisor(&env, operation).await;
-    #[cfg(not(feature = "supervisor_full_access"))]
-    let observed = reopen(&env, operation, env.report.report_id).await;
     assert_eq!(observed["data"]["disposition"], "confirmed", "{observed}");
     let replay = reopen(&env, operation, env.report.report_id).await;
     assert_eq!(replay["data"]["disposition"], "confirmed", "{replay}");

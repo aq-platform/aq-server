@@ -33,6 +33,10 @@ pub enum AppError {
     Conflict(String),
     ExternalSettlementRefused(&'static str, String),
     PullRequestInterventionRefused(&'static str, String),
+    /// A delivery hold command refused with its typed code (409).
+    DeliveryHoldRefused(&'static str, String),
+    /// A stopped source-loss disposition or local-custody report refused with its typed code.
+    SourceLossRefused(&'static str, String),
     SourceObservation(aq_role_settings::refusals::SourceFailure),
     WorkspaceSource(String),
     DefinitionIdentityConflict,
@@ -79,6 +83,8 @@ impl AppError {
             AppError::Conflict(_)
             | AppError::ExternalSettlementRefused(..)
             | AppError::PullRequestInterventionRefused(..)
+            | AppError::DeliveryHoldRefused(..)
+            | AppError::SourceLossRefused(..)
             | AppError::SourceObservation(_)
             | AppError::WorkspaceSource(_)
             | AppError::ExecutionCancelled
@@ -119,7 +125,9 @@ impl AppError {
             ),
             AppError::Conflict(m) => (CONFLICT, m.clone()),
             AppError::ExternalSettlementRefused(code, detail)
-            | AppError::PullRequestInterventionRefused(code, detail) => (*code, detail.clone()),
+            | AppError::PullRequestInterventionRefused(code, detail)
+            | AppError::DeliveryHoldRefused(code, detail)
+            | AppError::SourceLossRefused(code, detail) => (*code, detail.clone()),
             AppError::SourceObservation(reason) => (reason.code(), reason.message().into()),
             AppError::WorkspaceSource(detail) => ("workspace_source_unavailable", detail.clone()),
             AppError::DefinitionIdentityConflict => (

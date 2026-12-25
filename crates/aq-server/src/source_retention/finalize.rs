@@ -26,8 +26,10 @@ async fn socket_import(rt: &Runtime, t: &Transfer) -> Result<Value> {
 pub(super) async fn finalize(
     State(s): State<AppState>,
     headers: HeaderMap,
+    claim: Option<axum::Extension<crate::admission::uploads::UploadClaim>>,
     ApiJson(r): ApiJson<TransferStatusRequest>,
 ) -> Result<axum::response::Response> {
+    crate::admission::uploads::claim(claim, Some(r.identity.node_id), None);
     r.validate()
         .map_err(|_| bad("invalid source status request"))?;
     let n = authenticate_upload(&s, &headers).await?;
@@ -176,6 +178,7 @@ impl Transfer {
     fn require_same_dispatch(&self, previous: &Self) -> Result<()> {
         if self.op != previous.op
             || self.manifest != previous.manifest
+            || self.checkpoint_sequence != previous.checkpoint_sequence
             || self.manifest_offset != previous.manifest_offset
             || self.bundle_offset != previous.bundle_offset
         {
@@ -234,7 +237,6 @@ impl Import<'_> {
                         "source transfer not found in project".into(),
                     ));
                 }
-                #[cfg(feature = "supervisor_full_access")]
                 if aq_supervisor_control::owner::fence(
                     tx,
                     (self.state.clock)().timestamp_millis().max(0) as u64,
@@ -305,9 +307,17 @@ impl Import<'_> {
             return Err(conflict("source upload expired"));
         }
         t.require_complete()?;
+        if t.checkpoint_sequence.is_some() {
+            live_checkpoint_authority(self.state, &mut tx, &a).await?;
+        }
         if t.dispatch_intent {
             self.check_recovery_authority(&mut tx, &a, &t).await?;
             tx.commit().await.map_err(internal)?;
+            if t.checkpoint_sequence.is_some() {
+                // The worker may retry the same immutable aq-git operation if
+                // AQ stopped after recording intent and before sending it.
+                return self.dispatch(&t).await;
+            }
             let (_, t) = self.recover(&a, &t).await?;
             return Ok(response(self.id, &t));
         }
@@ -335,7 +345,10 @@ impl Import<'_> {
             tx.commit().await.map_err(internal)?;
             return Ok(response(self.id, &latest));
         }
-        if latest.dispatch_intent {
+        if latest.checkpoint_sequence.is_some() {
+            live_checkpoint_authority(self.state, &mut tx, &a).await?;
+            self.check_recovery_authority(&mut tx, &a, &latest).await?;
+        } else if latest.dispatch_intent {
             self.check_recovery_authority(&mut tx, &a, &latest).await?;
             tx.commit().await.map_err(internal)?;
             let (_, t) = self.recover(&a, &latest).await?;
@@ -411,6 +424,24 @@ impl Import<'_> {
         }
         let (receipt, raw) = evidence?;
         reconciliation::verify_receipt(&raw, &receipt)?;
+        if latest.checkpoint_sequence.is_some() {
+            reconciliation::verify_live_checkpoint(self.runtime, &latest).await?;
+            use crate::profiled_execution::git_grant::workspaces::extensions::registered;
+            registered::prepare_checkpoint(
+                self.state,
+                registered::Custody {
+                    repo: aq_delivery::source_checks::Repository {
+                        id: receipt.repository_id,
+                        generation: receipt.binding_generation,
+                    },
+                    head: &receipt.source.hex,
+                    handle: receipt.retention_handle,
+                    operation: receipt.receipt_id,
+                    upstream: registered::Upstream::Local,
+                },
+            )
+            .await?;
+        }
         checkpoint_children(self.state, &current, &latest.manifest, true).await?;
 
         // Child retention uses its own service operations. Refresh authority
@@ -453,8 +484,14 @@ impl Import<'_> {
         }
         if latest.receipt.is_none() {
             latest.require_dispatch()?;
-            if let Some(start) = observed {
+            if latest.checkpoint_sequence.is_some() {
+                live_checkpoint_authority(self.state, tx, &current).await?;
                 self.check_recovery_authority(tx, &current, &latest).await?;
+            }
+            if let Some(start) = observed {
+                if latest.checkpoint_sequence.is_none() {
+                    self.check_recovery_authority(tx, &current, &latest).await?;
+                }
                 if start.elapsed() >= Duration::from_secs(30) {
                     return Err(AppError::UpdatesUnavailable(
                         "source import observation expired".into(),

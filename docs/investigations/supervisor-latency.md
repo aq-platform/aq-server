@@ -1,10 +1,111 @@
 # Supervisor response latency investigation
 
-Date: 2026-12-05. Assignment: `3a0f6c29-c4d1-4e58-b7a4-6f9e1d8c2b31`.
+Started: 2026-12-05; consolidated: 2026-12-20.
+Assignment: `3a0f6c29-c4d1-4e58-b7a4-6f9e1d8c2b31`.
 Scope: global and project supervisors; investigation and draft proposals only.
 No production code, settings, deployments, or supervisor sessions were changed.
 
-Current evidence status: two separate windows. Week ending 2026-12-08: 81
+## Current findings and recommendations (2026-12-20)
+
+**The retained samples locate most observed post-wake latency inside the
+supervisor turn; they do not isolate model thinking or explain the earlier
+owner-to-post tail.** The two scripts beside this report reproduce 81 owner
+messages / 72 anchored posts and a separate 982-turn telemetry sample.
+Their windows do not overlap, so they cannot form one end-to-end partition.
+Nine messages lack an exact anchor match; project coverage is small. A post's
+anchor is the newest owner mailbox cursor, not a causal reply ID.
+
+For the week ending December 8, global accepted-to-post p50/p95 is
+**22.462 / 1542.098 s** (69 pairs); project is **46.492 / 393.257 s**
+(3 pairs). In the December 12–13 window, 29 global owner-mail wakes have
+ready-to-finish p50/p95 **19.726 / 54.893 s**. Component medians are 0.088 s
+for delivery, 0.159 s for pickup and 19.556 s for the turn. These are separate
+percentiles, not additive components of the median. Per-row intervals do
+partition ready-to-finish. Summed tool spans are only an upper bound on tool
+wall time (p50 1.253 s); the residual includes model, provider and harness
+time. Pre-wake delivery/notifier wait, busy wait/throttle, startup/resume
+duration and first-post position within the turn remain unmeasured.
+
+The retained telemetry reports cache-read shares above 97%, context p95 near
+147k–155k tokens, 22 crash-to-renewal restarts, and 14 project digest wakes
+flagged as having unchanged findings. It does not record notes bytes, a
+matched lower-reasoning comparison, or reply quality. The separate
+[profile review](supervisor-profile-benchmark.md) has **zero matched requests
+per candidate** and supports no profile change. Restart cost and its causal
+effect on cache reuse are unknown; a live CLI and a provider cache are distinct.
+
+### Owner-supplied baseline ending December 6
+
+The owner's comment `830a47ee-a325-58f3-a7ac-8e430e0ae200` (December 6,
+15:11 UTC), reread through `comment.list`, supplies an earlier seven-day
+sample ending 15:10 UTC. Preserve it separately: its window overlaps the
+December 8 export, and no raw rows were supplied with the comment.
+
+| Scope | Owner messages / acknowledged | Ack median | Exact-anchor pairs | Accepted-to-post median / p90 | Ack-before-post subset / ack-to-post median |
+| --- | --- | --- | --- | --- | --- |
+| Global | 37 / 37 | 4.5 s | 30 | 32.4 / 246.8 s | 22 / 28.6 s |
+| Project, two conversations | 11 / 11 | 4.4 s | 8 | 88.8 s / unavailable | 6 / 30.2 s |
+
+These are attributed owner measurements, not independently recomputed results.
+Source tables are `mailbox_messages`, `supervisor_conversation_ids`,
+`supervisor_inbox_receipts` and `supervisor_posts`; the join uses the same
+conversation and cursor and the first post at/after acceptance. Unmatched
+messages are not proven unanswered. Neither acknowledgment interval measures
+notifier delivery or model think time. Do not combine this sample with the
+later export or infer improvement from their different medians.
+
+### Ranked next decisions
+
+Effort below is an engineering estimate, not an implementation commitment.
+The original five follow-ups are retained below; no duplicates were created.
+
+| Rank | Recommendation and present status | Expected gain / evidence boundary | Effort |
+| --- | --- | --- | --- |
+| 1 | Correlate owner acceptance, wake identity, native consumption, first durable post and lifecycle; investigate crashes before tuning warmth | Makes the 1542 s historical global tail attributable. No measured latency reduction yet; startup/resume and pre-wake waits are missing. | 2 engineer-days for collection/analysis; fixes need diagnosis |
+| 2 | Trace project digest re-delivery and verify cursor recovery across restart/adoption; preserve owner-first order and throttle bypass | Up to 14 redundant turns avoided in the observed ~27 h window, if confirmed redundant; their median duration is 8.321 s. Repeated findings do not establish which sender or suppression path failed. Replay remains unverified without message/wake IDs. | 2 engineer-days for investigation and focused checks; overlaps rank 1 |
+| 3 | Connect both owner chats to the existing activity read; use truthful working/reading and stale/disconnected states | Immediate feedback can reduce uncertainty and repeat messages; no direct response-time saving measured. Server projection exists; dashboard rendering is unverified here. | Original estimate: server 1 + dashboard 2 engineer-days; remaining dashboard work needs review |
+| 4 | Verify the existing bounded inline delivery and retained-identity send reconciliation in the fleet | Short mail avoids a body-read call by source design. Reconciliation avoids duplicate sends after uncertain transport. No before/after live saving or duplicate rate is measured. | Original estimates: delivery 2, reconciliation 1 engineer-day; implementation now exists |
+| 5 | Keep persistent sessions without synthetic keep-alive prompts; consider bounded notes and owner-aware idle renewal; withhold a profile change | High cache-read shares already exist. Smaller context/lower reasoning could reduce turn cost, but gain and quality are unmeasured. Notes bytes and matched warm/resumed/fresh costs are missing. | Original review estimate: 2 engineer-days; any experiment needs separate authorization |
+
+### Existing delivery and thinking-indicator support
+
+Current source includes bounded inline JSON mail, owner-priority delivery,
+cursor journaling and retained-operation reconciliation. It also exposes
+`supervisor.activity` at `GET /api/supervisors/{conversation_id}/activity`.
+The [dashboard-read contract](../../protocol/dashboard-read/v1/README.md)
+defines `scope`, `session_instance_id`, `phase`, `activity`, `tool_name`,
+`observed_at_ms`, `freshness`, `fresh_until_ms`, `source` and bounded
+`recent_actions` (at most 10). Both global and project conversations use the
+same read, with scope authorization. These are implemented follow-ups, not
+new server work proposed by this investigation.
+
+The current contract explicitly says no native event feed populates
+`thinking` today. Successful nonempty input reads or explicit read receipts
+can show `reading`; a fresh busy heartbeat supports `working`; only the `gh`
+proxy tracks completion sufficiently to show `running_tool`. AQ admission
+records alone cannot show that a tool is still running. The minimal remaining
+dashboard proposal is to display that projection for each conversation, reset
+on instance changes, honor freshness/disconnection, and announce state accessibly.
+Show tool names only, never arguments, terminal text or reasoning content.
+Do not label a paste or heartbeat as native thinking. Dashboard source and
+rendering were not inspected in this repository.
+
+Live `server.deployment` read on December 20 reports server revision
+`8fdd024233acf1ebe2227b46b4bbff065ec081ef`, last deploy succeeded and no
+open deployment. Ancestry checks against the supplied history are recorded in
+the handoff below. A server deployment read does not establish supervisor
+fleet binary revisions or runtime effectiveness. No live session/events,
+usage or diagnostics were collected in this consolidation. The local
+PostgreSQL 17 database is empty and cannot supply production session samples.
+
+The following dated sections retain the investigation's provenance. Statements
+of zero samples, missing Git/deployment access, body-less pointers and proposed
+server APIs describe their historical attempts and are superseded by the
+current findings above and the later measurement sections.
+
+## Historical evidence overview
+
+Evidence through December 13: two separate windows. Week ending 2026-12-08: 81
 retained messages, 72 anchored replies; global accepted-to-post p50/p95
 **22.462 / 1542.098 s**, project **46.492 / 393.257 s**. 2026-12-12 03:15Z to
 2026-12-13 06:01Z: 982 supervisor turns from telemetry, with global owner-mail
@@ -227,6 +328,14 @@ All five were created with `aq task create --parent self --draft` in the
 authorized aq-server project, then independently read with `aq task show ID
 --json`; each returned `task_state: draft`. Estimates and acceptance criteria
 are stored in the tasks. No active task or cross-project task was created.
+
+This records their December 5 creation state. On December 20, direct
+`task.show` reads confirmed all five IDs now have `task_state: completed`
+and `verification: unverified`; some scopes/titles have since changed. The
+owner explicitly directed reuse of these five children. The table preserves
+their original estimates and proposals; no task was recreated or moved back
+to draft. Completed task state alone is not evidence of deployment or passing
+acceptance checks.
 
 | Draft ID | Title | Project | Estimate |
 | --- | --- | --- | --- |
@@ -774,8 +883,8 @@ They sum to `ready_to_finish`. All values are p50 / p95 in seconds.
 | aq-worker, digest | 34 | 0.079 / 0.167 | 0.186 / 0.451 | 8.700 / 30.162 | 0.678 / 2.122 | 8.017 / 28.475 |
 
 Global owner-mail wakes take 19.726 s at p50 and 54.893 s at p95 from wake
-ready to turn finished, with a maximum of 57.039 s. The finish comes at or
-after the reply post.
+ready to turn finished, with a maximum of 57.039 s. No reply-post ID is present;
+these intervals do not establish whether or when a durable reply was posted.
 
 A combined cause (for example `inbox_mail+owner_mail`) is counted once, under
 the first of owner_mail, inbox_mail or digest that it contains. One
@@ -786,20 +895,22 @@ global inbox_mail turn has no finish yet.
 1. Delivery and pickup are small. Together they are about 0.25 s at p50 and
    under 1 s at p95 in every group. No single interval exceeds 1.63 s. The pointer paste and
    the CLI consuming it are not where the time goes.
-2. Turn time dominates. For global owner mail, tools (upper bound) are about
-   6 % of the turn at p50. Most of the rest is model time: about 6 model spans
-   at p50 and 15 at p95. Each span is a round trip over a 84k (p50) to 145k
-   (p95) token context.
+2. Turn time dominates. For global owner mail, summed tool spans have a
+   1.253 s median against a 19.556 s turn median. Their ratio is not a
+   per-turn time share. The residual includes model, provider and harness
+   time; the export cannot isolate thinking. Model-span count is 6 at p50
+   and 15 at p95; per-turn maximum context is 84k at p50 and 145k at p95.
+   Context size for each individual model span is not exported.
 3. Busy wait is visible but unmeasured. In 4 of 29 global owner wakes, the
    wake was ready less than 1 s after the previous turn finished. The same
    holds for 56/293 global inbox, 63/245 aq-server inbox and 16/57 aq-worker
    inbox wakes. Those wakes were probably queued behind a running turn, but
    the wait itself needs `cause_at_ms`.
-4. The historical global p95 of 1542 s (week ending 2026-12-08) cannot come
-   from the post-wake path measured here, whose maximum is 57 s for owner
-   wakes. If the same holds for that week, it lies before `wake_ready`:
-   outage, restart, busy wait or throttle. This is an inference across
-   windows, not a measurement.
+4. The historical global p95 of 1542 s (week ending 2026-12-08) exceeds
+   every owner-wake interval in this later sample (maximum 57 s). Different
+   windows and absent causal joins prevent locating that tail. Pre-wake
+   outage, restart, busy wait or throttle are hypotheses to investigate,
+   not measured explanations.
 
 ### Session warmth, cache and context
 
@@ -821,11 +932,12 @@ reads, it is cache read / input. Context is the per-turn maximum
   They start at a 32k to 40k context, against 84k to 99k on warm turns. The
   launch turn itself (median 17 s to 36 s) is not much longer than a warm
   turn, but the launch-to-first-turn time is unrecorded.
-- **Crashes, not renewals, drive restarts.** There were 22 crash restarts in
+- **Crash restarts are frequent.** There were 22 crash restarts in
   about 27 hours (global 8, aq-server 10, aq-worker 4), each followed by a
   fresh renewal launch, and 1 resume restart (global `2db7fb64`). The crash
-  cause is not in the rows. Every crash throws away the warm cache and
-  context, so crashes cost more warmth than the 150k renewal threshold does.
+  cause is not in the rows. A fresh conversation resets carried context;
+  provider-cache invalidation and the relative latency cost of crashes
+  versus threshold renewals are not established by these observations.
 - **Context runs near the renewal threshold.** Context p95 is 147k to 155k,
   with a maximum of 172k, against the 150k default. Turns with wake `none`
   outside the tail (renewal follow-ons and post-launch turns) have a median
@@ -842,7 +954,7 @@ unattributed tail. Without wake or message IDs, re-delivery of a
 pre-restart cursor cannot be ruled out. This is the evidence available, not
 proof.
 
-**Unchanged-digest suppression: not effective for project supervisors.**
+**Repeated unchanged-findings digest wakes observed on project supervisors.**
 The export compares each digest wake's `findings_digest` with the
 conversation's previous one.
 
@@ -875,8 +987,8 @@ measured.
    Saves the 14 measured turns per 27 h (11 of them on aq-worker), about
    8 s each.
 2. **Find and fix supervisor crashes.** 22 crash -> renewal restarts in
-   27 h each lose a warm cache and context. This costs more warmth than the
-   renewal threshold does.
+   27 h lead to fresh context. Measure startup time and provider-cache reuse
+   before attributing a larger warmth cost to crashes than to renewal.
 3. **Restore wake attribution and add the missing fields to the export.**
    Fix wake attribution for the post-04:11Z transcript shape, so that
    `turn_started` carries a `wake_id`. Export `wake_id`, message IDs and
@@ -888,8 +1000,9 @@ measured.
    (recommendation 2 above) and lower reasoning settings act on that number.
    Benchmark them before changing defaults.
 5. **Thinking indicator.** The 0.25 s from wake ready to turn start means
-   `wake_delivered` and `turn_started` can drive a "reading/working" state
-   almost immediately. Model and tool span events can refine it.
+   a reliable consumption event can drive a "reading/working" state almost
+   immediately. Paste delivery alone cannot establish reading. Model and
+   tool span events can refine it when a native feed is available.
 
 ### Criterion status after this sample
 
@@ -899,6 +1012,66 @@ measured.
 | Delivery, idle wait/throttle, startup/resume, model, tool intervals without double counting | Delivery, pickup and turn split measured without overlap. Idle wait/throttle unmeasured (no `cause_at_ms`). Startup duration unmeasured, warmth cost measured. Model and tool split only as bounds. |
 | p50/p95 and cache/context metrics | Reported above |
 | No repeated delivered-cursor wakes across restart/adoption | Not verified (no wake IDs); no immediate post-restart wake observed |
-| Unchanged-digest suppression | Verified for global (0/118); fails for projects (14/97) |
+| Unchanged-digest suppression | No unchanged wake observed for global (0/118); 14/97 project digest wakes repeat findings; sender and suppression path remain unidentified |
 
 No production code, setting or task state was changed by this attempt.
+
+## Consolidation and handoff: 2026-12-20
+
+The supplied task `head` and `base` both pointed to `7d87d2126`; there was
+no `prepared` ref or listed conflict path. Supplied main is
+`14dc99eedce608195345ae54f83c5f44abfcc7e5`. A disposable clone of the
+read-only history fast-forwarded to that main without conflicts. After the
+complete merged tree was copied to the workspace, AQ's authorized commit
+endpoint recorded the merge as
+`ef3a1e2746e11001e0e6494c8f6976bf3da5f2c3` (`effect: applied`). This is an
+AQ-recorded integration, not just a merge in a discarded clone. All later
+task edits affect this report only. No unresolved paths remain. The mounted
+history is frozen; a newer live main and publication remain AQ's responsibility.
+No version or migration number was allocated.
+
+The `aq` executable is absent, so authorized reads used its existing command
+surface over `/aq/channel/aq.sock`: `GET /api/v1/commands`, and `POST
+/api/v1/commands/{name}` with a `params` object. Reads included `whoami`,
+`comment.list` (limit 100, no next page), `task.show` for each of the five
+existing IDs, `knowledge.show` for `5b640412-8191-451a-99ec-a3c7cddeb5cc`,
+and `server.deployment`. No alternate principal was used. Discovery exposes
+no `session.*` or `platform.*` read to this worker. The knowledge record
+remains revision 1, `verification: unverified`; all 81 CSV rows exactly
+match its authorized export, including nulls. This verifies retention and
+arithmetic, not the original production query or causal reply matching.
+
+The December 20 deployment read (17:26 UTC) reports server revision
+`8fdd024233acf1ebe2227b46b4bbff065ec081ef`. Each following ancestor check
+against that revision passed in `/aq/git-source`:
+
+| Follow-up | Merge present in deployed server history |
+| --- | --- |
+| Stale-cursor replay task `2d7f4b91` / PR #389 | `87bd0d93b` |
+| Owner throttle and digest task `ca5f8831` / PR #402 | `aa06139af` |
+| Bounded inline delivery / PR #553 | `9184af401` |
+| Activity read / PR #542 | `5db160e7e` |
+| Retained send identities / PR #641 | `1b9b5cecd` |
+
+These establish server source ancestry only. Fleet installation, effective
+replay suppression, the sender of repeated project digests, native thinking
+signals and dashboard rendering still require runtime evidence. No new
+supervisor messages, benchmark requests or task mutations were made.
+
+Current checks (earlier dated check results above were not reused as passes):
+
+| Exact command | Outcome |
+| --- | --- |
+| `python3 docs/investigations/supervisor-latency-summary.py` | Passed: 81 messages, 72 anchored pairs, 59 ordered receipt partitions; reproduces reported percentiles |
+| `python3 docs/investigations/supervisor-telemetry-summary.py` | Passed: 982 turns, 29 global owner-mail wakes, 14 unchanged-findings project digest wakes; reproduces reported intervals/cache/context figures |
+| `CARGO_TARGET_DIR=/tmp/aq-target CARGO_HOME=/tmp/aq-cargo cargo fmt --all --check` | Passed, exit 0 |
+| `PYTHONDONTWRITEBYTECODE=1 python3 scripts/migration_catalog.py` | Passed: 334 migrations |
+| `GIT_DIR=/tmp/aq-latency-merge/.git GIT_WORK_TREE=/aq/work PYTHONDONTWRITEBYTECODE=1 python3 scripts/renumber-migrations.py --base origin/main --check` | Passed: zero new migrations, no renumbering needed; frozen supplied-main comparison |
+| `CARGO_TARGET_DIR=/tmp/aq-target CARGO_HOME=/tmp/aq-cargo python3 scripts/check-test-targets.py` | Passed: all integration entry points have Cargo targets. Initial invocation without `CARGO_HOME` failed because the environment has no `HOME`; rerun uses the task-specific Cargo directory. |
+| `python3 /tmp/check-supervisor-latency-handoff.py` | Passed: 8,592 baseline paths audited; only this report differs from supplied main; 81 rows exactly match the knowledge export; five task IDs/statuses, deployment ancestry, links, whitespace and conflict-marker checks pass |
+
+The full report diff against supplied main was reviewed. Clippy, Rust runtime
+tests and feature variants were not run for this documentation-only change.
+Production component timings and a matched profile/quality comparison remain
+unverified. No generated build output is retained in the workspace. AQ handles
+final commit recording and publication; hosted delivery checks remain pending.

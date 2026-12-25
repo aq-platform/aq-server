@@ -1,6 +1,5 @@
 //! Central supervisor scopes and operator controls, separate from worker sessions.
 pub mod activity;
-pub mod admin;
 mod api;
 mod settings;
 pub use settings::ProjectSupervisor;
@@ -9,9 +8,7 @@ pub mod authority;
 pub mod delivery;
 mod diagnostics;
 pub mod extract;
-#[cfg(feature = "supervisor_full_access")]
 pub mod git;
-#[cfg(feature = "supervisor_full_access")]
 pub mod owner;
 pub mod panes;
 pub mod read;
@@ -24,49 +21,37 @@ use sqlx::{Postgres, Row, Transaction};
 use std::sync::Arc;
 use uuid::Uuid;
 pub use wire::Conversation;
-/// Both supervisor modes use the project discovery and scoped read routes.
-/// The listener supplies the settings nest or owner bridge for its mode.
+/// The supervisor machine routes: project discovery, diagnostics and the
+/// owner bridge to `owner_app`, which every supervisor uses for owner commands.
 pub fn machine_routes<S: Clone + Send + Sync + 'static>(
-    human: axum::Router<S>,
-    settings: Option<axum::Router<S>>,
     owner_app: Option<axum::Router>,
     pool: sqlx::PgPool,
     clock: Arc<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>,
 ) -> axum::Router<S> {
     let clock: read::Clock = Arc::new(move || clock().timestamp_millis() as u64);
     let supervisor = read::projects(pool.clone(), clock.clone())
-        .merge(read::routes(human, pool.clone(), clock.clone()))
         .merge(diagnostics::routes(pool.clone(), clock.clone()));
-    let supervisor = match settings {
-        Some(settings) => supervisor.merge(admin::routes(settings, pool.clone(), clock.clone())),
+    match owner_app {
+        Some(app) => supervisor.merge(owner::routes(app, pool, clock)),
         None => supervisor,
-    };
-    #[cfg(feature = "supervisor_full_access")]
-    if let Some(app) = owner_app {
-        return supervisor.merge(owner::routes(app, pool, clock));
     }
-    #[cfg(not(feature = "supervisor_full_access"))]
-    let _ = owner_app;
-    supervisor
 }
 /// The supervisor git route `/v1/supervisor/git` on the machine listener,
 /// forwarding fetches to aq-git's git `socket` once aq-git's operation socket
-/// `operations` has synced `main`: mounted only with supervisor_full_access
-/// and a configured git socket.
+/// `operations` has synced `main`: mounted only with a configured git socket.
 pub fn git_routes<S: Clone + Send + Sync + 'static>(
     pool: &sqlx::PgPool,
     clock: &Arc<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>,
     socket: Option<&std::path::Path>,
     operations: Option<&std::path::Path>,
 ) -> axum::Router<S> {
-    #[cfg(feature = "supervisor_full_access")]
     if let Some(socket) = socket {
         let clock = clock.clone();
         let clock: read::Clock = Arc::new(move || clock().timestamp_millis() as u64);
         let operations = operations.map(std::path::Path::to_owned);
         return git::routes(pool.clone(), clock, socket.to_owned(), operations);
     }
-    let _ = (pool, clock, socket, operations);
+    let _ = (pool, clock, operations);
     axum::Router::new()
 }
 /// Scope identity is immutable; the caller supplies owner authorization. These

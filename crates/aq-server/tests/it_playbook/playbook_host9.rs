@@ -1993,6 +1993,45 @@ mod delivery {
         }
     }
 
+    /// An answer the table refuses blocks its run for good: the effect happened,
+    /// but no receipt of it can be kept (`pull_request.rerun_checks` before 0353).
+    #[tokio::test]
+    async fn every_answer_of_a_served_command_can_be_recorded() {
+        let f = common::profiled::fixture().await;
+        let mut db = f.db.pool().await.acquire().await.unwrap();
+        sqlx::query("CREATE TEMP TABLE recorded (LIKE playbook_effects INCLUDING CONSTRAINTS)")
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        let (_, mut catalog) = vendored_delivery_catalog("2.14.0");
+        // A lookup records nothing.
+        catalog.commands.remove("operation.get").unwrap();
+        for (name, contract) in &catalog.commands {
+            // An asynchronous command records its admission here and its
+            // completion in playbook_host_operations.
+            let answers = contract.outcomes.keys().filter(|answer| {
+                contract.asynchronous.is_none()
+                    || ["accepted", "refused"].contains(&answer.as_str())
+            });
+            for answer in answers {
+                let digest = "0".repeat(64);
+                sqlx::query(
+                    "INSERT INTO recorded(namespace_id,generation,intent_id,run_id,command_name,
+                     request_digest,command_fingerprint,input_digest,grant_id,grant_revision,
+                     operation_id,status,receipt,created_at_ms)
+                     VALUES($1,1,'i','r',$2,$3,$3,$3,$1,1,$1,$4,'{}',1)",
+                )
+                .bind(Uuid::new_v4())
+                .bind(name)
+                .bind(digest)
+                .bind(answer)
+                .execute(&mut *db)
+                .await
+                .unwrap_or_else(|error| panic!("{name} answered {answer}: {error}"));
+            }
+        }
+    }
+
     /// Catalogs 2.6.0 to 2.10.0, vendored and pinned byte for byte.
     fn vendored_delivery_catalog(version: &str) -> (Value, aq_playbook_host::model::Registry) {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2720,6 +2759,7 @@ mod delivery {
     mod decisions;
     mod judgment;
     mod publication_fixture;
+    mod retention_stall;
 
     #[tokio::test]
     async fn a_stopped_result_is_announced_once_and_again_after_the_decision_repeat_setting() {
@@ -2887,6 +2927,32 @@ mod delivery {
         h.publication_requested(task, pending).await;
         h.later(10_000_000);
         assert_eq!(h.asked().await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_held_announcement_blocks_another_until_it_ends() {
+        let h = delivery(false).await;
+        h.activated().await;
+        h.stopped(h.scope.project_id, "success");
+        assert_eq!(h.asked().await, 1);
+        // The engine refused the event (2026-12-21: its storage was lost). It
+        // is held, and a retry delivers it, so it still owns the result.
+        let pool = h.pool().await;
+        let set = |from: &str, to: &str, reason: Option<&str>| {
+            sqlx::query("UPDATE playbook_outbox SET status=$3,held_reason=$4 WHERE namespace_id=$1 AND status=$2")
+                .bind(h.service.namespace.namespace_id)
+                .bind(from.to_owned())
+                .bind(to.to_owned())
+                .bind(reason.map(str::to_owned))
+                .execute(&pool)
+        };
+        set("pending", "unknown", Some("refused")).await.unwrap();
+        h.later(10_000_000);
+        assert_eq!(h.asked().await, 0, "the held event still owns the result");
+        // Retried, it fans out to no run: it ended without a decision.
+        set("unknown", "pending", None).await.unwrap();
+        h.acknowledge_ready(Some(&[]), true).await;
+        assert_eq!(h.asked().await, 1, "announced again once it ended");
     }
 
     #[tokio::test]
@@ -3427,9 +3493,12 @@ mod delivery {
         };
         use aq_server::playbooks::host_adapters::DeliveryOps;
         mod enqueue_guard;
+        mod lfs_publication;
         // Task 6e732601: a rejected first read recovers on the timer to one publication.
         mod queue_recovery;
         mod read_recovery;
+        // Task 384d1ac2: a conflicted publication re-leased onto the forge head.
+        mod re_lease;
         mod retired_pr;
 
         fn oid(c: char) -> String {
@@ -3439,6 +3508,8 @@ mod delivery {
         /// Both the central git and the forge, scripted.
         struct Fake {
             disabled: Mutex<bool>,
+            /// The task input the server reads.
+            input: Mutex<Option<String>>,
             log: Mutex<Vec<String>>,
             checks: Mutex<(ChecksState, Vec<String>)>,
             pr_state: Mutex<PullRequestState>,
@@ -3450,6 +3521,9 @@ mod delivery {
             merge_sha: Mutex<String>,
             branch_head: Mutex<String>,
             refresh_refused: Mutex<bool>,
+            /// The head GitHub's branch update makes (`None`: it leaves the
+            /// head as it is). The updated head is clean with pending checks.
+            refresh_to: Mutex<Option<String>>,
             pr_head: Mutex<String>,
             pr_base: Mutex<String>,
             parents: Mutex<Vec<String>>,
@@ -3466,6 +3540,8 @@ mod delivery {
             dependencies_unmet: Mutex<bool>,
             repair_branch: Mutex<Option<String>>,
             queue: Mutex<Option<queue_recovery::Queue>>,
+            /// Central aq-git's `contains` answer (`None`: the ancestor is not there).
+            descends: Mutex<Option<bool>>,
         }
         #[async_trait::async_trait]
         impl GitPort for Fake {
@@ -3486,6 +3562,40 @@ mod delivery {
                 )
             }
 
+            async fn contains(
+                &self,
+                _: &GitTarget,
+                ancestor: &str,
+                descendant: &str,
+            ) -> std::result::Result<bool, GitFailure> {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("contains {ancestor} {descendant}"));
+                (*self.descends.lock().unwrap()).ok_or_else(|| GitFailure {
+                    code: "object_unavailable".into(),
+                    message: "no such commit".into(),
+                    transient: false,
+                    details: Value::Null,
+                })
+            }
+            async fn publish_fast_forward(
+                &self,
+                _: Uuid,
+                _: &GitTarget,
+                reference: &str,
+                expected_old: &str,
+                expected_source: &str,
+                _: Option<aq_delivery::commands::CheckpointCandidate<'_>>,
+            ) -> std::result::Result<RefPublication, GitFailure> {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("fast-forward {reference} lease {expected_old}"));
+                Ok(RefPublication::Published {
+                    head: expected_source.into(),
+                })
+            }
             async fn retain_ref(
                 &self,
                 _: Uuid,
@@ -3585,6 +3695,11 @@ mod delivery {
             }
             async fn branch_has_draft(&self, _: &GitHubRepository, _: &str) -> GitHubResult<bool> {
                 Ok(*self.owner_draft.lock().unwrap())
+            }
+            async fn ready_for_review(&self, _: &GitHubRepository, pr: u64) -> GitHubResult<()> {
+                *self.owner_draft.lock().unwrap() = false;
+                self.log.lock().unwrap().push(format!("ready {pr}"));
+                Ok(())
             }
 
             async fn open_or_find(
@@ -3780,12 +3895,17 @@ mod delivery {
                     .lock()
                     .unwrap()
                     .push(format!("update-branch {pr} {head}"));
-                match *self.refresh_refused.lock().unwrap() {
-                    true => Err(aq_delivery::github::GitHubApiError::Invalid {
+                if *self.refresh_refused.lock().unwrap() {
+                    return Err(aq_delivery::github::GitHubApiError::Invalid {
                         message: "merge conflict between base and head".into(),
-                    }),
-                    false => Ok(()),
+                    });
                 }
+                if let Some(updated) = self.refresh_to.lock().unwrap().clone() {
+                    *self.pr_head.lock().unwrap() = updated;
+                    *self.mergeability.lock().unwrap() = Mergeability::Clean;
+                    *self.checks.lock().unwrap() = (ChecksState::Pending, vec![]);
+                }
+                Ok(())
             }
             async fn refresh_queue_branch(
                 &self,
@@ -3836,6 +3956,14 @@ mod delivery {
             async fn pull_request_text(&self, _: Uuid, _: Uuid) -> Result<(String, String)> {
                 Ok(("Task title".into(), "The report".into()))
             }
+            async fn task_input(
+                &self,
+                _: &mut sqlx::PgConnection,
+                _: Uuid,
+                _: Uuid,
+            ) -> Result<Option<String>> {
+                Ok(self.0.input.lock().unwrap().clone())
+            }
             async fn merge_readiness(
                 &self,
                 _: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -3883,6 +4011,7 @@ mod delivery {
             let mut h = delivery(false).await;
             let fake = Arc::new(Fake {
                 disabled: Mutex::default(),
+                input: Mutex::new(Some("input".into())),
                 log: Mutex::default(),
                 checks: Mutex::new((ChecksState::Pending, vec![])),
                 pr_state: Mutex::new(PullRequestState::Open),
@@ -3894,6 +4023,7 @@ mod delivery {
                 merge_sha: Mutex::new(oid('d')),
                 branch_head: Mutex::new(oid('b')),
                 refresh_refused: Mutex::new(false),
+                refresh_to: Mutex::default(),
                 pr_head: Mutex::new(oid('a')),
                 pr_base: Mutex::new(oid('b')),
                 // Every head is the merge of result head a and main b.
@@ -3907,6 +4037,7 @@ mod delivery {
                 dependencies_unmet: Mutex::default(),
                 repair_branch: Mutex::default(),
                 queue: Mutex::default(),
+                descends: Mutex::default(),
             });
             // By value: the port of a shared (cloned) service is not replaced.
             h.service = h

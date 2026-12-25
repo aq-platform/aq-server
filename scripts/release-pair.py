@@ -19,6 +19,15 @@ REF = "refs/heads/main"
 RECEIPT_FILE = os.environ.get("AQ_RELEASE_RECEIPT_FILE", "release.json")
 ARTIFACT_PREFIX = os.environ.get("AQ_RELEASE_ARTIFACT_PREFIX", "release")
 IMAGES = {"server": "ghcr.io/aq-platform/aq-server", "supervisor": "ghcr.io/aq-platform/aq-supervisor-host"}
+# The production feature string: CARGO_FEATURES in server-image.yml. The
+# host release adapter (deploy/host-control/release.py, outside this
+# repository) pins the same string, so a change here must be paired with the
+# owner's adapter update (docs/operations/host-control.md, "Production feature
+# string"). `check-workflow` fails CI when the workflow and this constant differ.
+# supervisor_full_access gates no code; it stays only because the installed
+# adapter expects it (docs/operations/automated-deploy.md#compatibility-feature-label).
+PRODUCTION_FEATURES = "project_environments,supervisor_full_access,provider_records,scoped_playbooks"
+WORKFLOW_FEATURES = re.compile(r"^\s*CARGO_FEATURES:\s*(?P<value>\S+)\s*(?:#.*)?$")
 REVISION_LABEL = "org.opencontainers.image.revision"
 FEATURES_LABEL = "io.agent-q.supervisor-features"
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -126,6 +135,23 @@ def load_receipt(commit, features):
     return receipt
 
 
+def workflow_features(text):
+    """The CARGO_FEATURES value server-image.yml builds with (its env entry)."""
+    values = [m.group("value").strip("'\"") for m in map(WORKFLOW_FEATURES.match, text.splitlines()) if m]
+    require(len(values) == 1, f"expected one CARGO_FEATURES entry in {WORKFLOW}, found {len(values)}")
+    return values[0]
+
+
+def check_workflow(text):
+    features = workflow_features(text)
+    require(features == PRODUCTION_FEATURES,
+            f"{WORKFLOW} CARGO_FEATURES is {features!r} but scripts/release-pair.py PRODUCTION_FEATURES is "
+            f"{PRODUCTION_FEATURES!r}. Update PRODUCTION_FEATURES in the same change and follow "
+            "docs/operations/host-control.md (Production feature string): the host release adapter "
+            "pins this string and refuses a release built with another one.")
+    return features
+
+
 def inspect_image(image):
     records = json.loads(command("docker", "image", "inspect", image))
     require(len(records) == 1 and valid(DIGEST, records[0]["Id"]), "invalid Docker image identity")
@@ -175,10 +201,8 @@ def supervisor_behavior(image, features):
     require([reply.get("id") for reply in mcp] == [1, 2] and
             mcp[0]["result"]["serverInfo"]["name"] == "aq", "supervisor MCP initialize failed")
     tools = {tool["name"] for tool in mcp[1]["result"]["tools"]}
-    expected_repo_tools = {"repo_sync", "repo_read"} if "supervisor_full_access" in features.split(",") else set()
-    require({"aq_discover", "aq_describe", "aq_command", "aq_attachment"} <= tools and
-            tools & {"repo_sync", "repo_read"} == expected_repo_tools,
-            "supervisor MCP tools differ from the enabled features")
+    require({"aq_discover", "aq_describe", "aq_command", "aq_attachment", "repo_sync", "repo_read"} <= tools,
+            "supervisor MCP tools are missing")
     help_text = run_image(image, PLAYBOOKS, "--help")
     require(b"Usage: aq-playbooks" in help_text, "playbooks CLI help failed")
     return mcp, help_text
@@ -234,6 +258,9 @@ def main(argv=None):
     fleet.add_argument("base_id")
     fleet.add_argument("fleet_id")
     fleet.add_argument("native_manifest", type=argparse.FileType("r"), help="JSON object mapping paths to SHA-256 checksums")
+    workflow = sub.add_parser("check-workflow", help="fail unless server-image.yml builds PRODUCTION_FEATURES")
+    workflow.add_argument("path", nargs="?", type=argparse.FileType("r"), help=f"default: {WORKFLOW}")
+    sub.add_parser("features", help="print PRODUCTION_FEATURES")
     args = parser.parse_args(argv)
     try:
         if args.command == "record":
@@ -245,6 +272,16 @@ def main(argv=None):
             else:
                 server_behavior(image, args.features)
             print(image)
+        elif args.command == "check-workflow":
+            if args.path is None:
+                root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                with open(os.path.join(root, WORKFLOW), encoding="utf-8") as file:
+                    text = file.read()
+            else:
+                text = args.path.read()
+            print(check_workflow(text))
+        elif args.command == "features":
+            print(PRODUCTION_FEATURES)
         elif args.command == "pull":
             print(json.dumps(pull_release(args.commit, args.features)))
         else:

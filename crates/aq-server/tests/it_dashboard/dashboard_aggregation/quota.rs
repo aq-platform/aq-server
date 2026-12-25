@@ -108,6 +108,139 @@ fn configure_accounts(f: &mut common::profiled::Fixture, provider: &str) {
 }
 
 #[tokio::test]
+async fn antigravity_cli_snapshot_reaches_dashboard_with_account_and_freshness() {
+    use common::profiled::NOW;
+    use serde_json::json;
+    use std::sync::{Arc, atomic::Ordering};
+
+    let mut f = common::profiled::fixture().await;
+    configure_accounts(&mut f, "google");
+    let snapshot = tempfile::NamedTempFile::new().unwrap();
+    let mut value = json!({"schema_version":1,"accounts":[
+        {"provider":"google","account_ref":"account","source":"antigravity_cli_usage",
+         "observed_at_ms":NOW,"pools":{
+            "gemini":{
+                "weekly":{"remaining_percent":65,"resets_at_ms":NOW+300_000},
+                "five_hour":{"remaining_percent":0,"resets_at_ms":NOW+60_000}},
+            "claude_and_gpt":{
+                "weekly":{"remaining_percent":12.5,"resets_at_ms":NOW+300_000},
+                "five_hour":{"remaining_percent":100,"resets_at_ms":null}}}},
+        {"provider":"openai","account_ref":"codex","observed_at_ms":NOW,
+         "windows":[{"id":"primary","label":"5 hours","used_percent":21,"reset_at":(NOW+300_000)/1000}]}
+    ]});
+    std::fs::write(snapshot.path(), value.to_string()).unwrap();
+    let mut config = (*f.state.config).clone();
+    config.provider_quota = [("google", "account"), ("openai", "codex")]
+        .into_iter()
+        .map(|(provider, account)| {
+            serde_json::from_value(json!({
+                "provider_id":provider,"account_ref":account,"snapshot_file":snapshot.path()
+            }))
+            .unwrap()
+        })
+        .collect();
+    f.state.config = Arc::new(config);
+    let app = aq_server::build_admin_router(f.state.clone());
+    let (status, body) = read(&app, "/api/v1/provider-usage").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let accounts = body["data"].as_array().unwrap();
+    assert_eq!(accounts.len(), 2);
+    let google = accounts
+        .iter()
+        .find(|a| a["provider_id"] == "google")
+        .unwrap();
+    assert_eq!(google["account_ref"], "account");
+    assert_eq!(google["windows"], json!([]));
+    for (pool, weekly, five_hour) in [(0, 65.0, 0.0), (1, 12.5, 100.0)] {
+        for (window, percent) in [("weekly", weekly), ("five_hour", five_hour)] {
+            let reading = &google["antigravity_quota_pools"][pool][window];
+            assert_eq!(reading["remaining_percent"], percent);
+            assert_eq!(reading["observation"]["source"], "antigravity_cli_usage");
+            let observed = chrono::DateTime::parse_from_rfc3339(
+                reading["observation"]["observed_at"].as_str().unwrap(),
+            )
+            .unwrap();
+            let until = chrono::DateTime::parse_from_rfc3339(
+                reading["observation"]["fresh_until"].as_str().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(observed.timestamp_millis(), NOW as i64);
+            assert_eq!(
+                (until - observed).num_milliseconds(),
+                if percent == 0.0 { 60_000 } else { 120_000 }
+            );
+            assert_eq!(reading["resets_at"].is_null(), percent == 100.0);
+            if let Some(reset) = reading["resets_at"].as_str() {
+                let reset = chrono::DateTime::parse_from_rfc3339(reset).unwrap();
+                assert_eq!(
+                    reset.timestamp_millis(),
+                    (NOW + if percent == 0.0 { 60_000 } else { 300_000 }) as i64
+                );
+            }
+        }
+    }
+    let codex = accounts
+        .iter()
+        .find(|a| a["provider_id"] == "openai")
+        .unwrap();
+    assert_eq!(codex["windows"][0]["used_percent"], 21.0);
+
+    // Snapshot reads must neither persist admission observations nor advance
+    // the observation time when the same file is read again.
+    let pool = f.db.pool().await;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM intelligence_observations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    value["accounts"][0]["pools"]["gemini"]["five_hour"]["remaining_percent"] = Value::Null;
+    std::fs::write(snapshot.path(), value.to_string()).unwrap();
+    let (_, body) = read(&app, "/api/v1/provider-usage").await;
+    let google = body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["provider_id"] == "google")
+        .unwrap();
+    let missing = &google["antigravity_quota_pools"][0]["five_hour"];
+    assert!(missing["remaining_percent"].is_null());
+    assert!(missing["resets_at"].is_null());
+    assert!(missing["observation"].is_null());
+    assert_eq!(
+        google["antigravity_quota_pools"][0]["weekly"]["remaining_percent"],
+        65.0
+    );
+    value["accounts"][0]["pools"]["gemini"]["five_hour"]["remaining_percent"] = json!(0);
+    std::fs::write(snapshot.path(), value.to_string()).unwrap();
+    f.time.store((NOW + 120_000) as i64, Ordering::SeqCst);
+    let (_, body) = read(&app, "/api/v1/provider-usage").await;
+    let assert_unknown = |body: &Value| {
+        let google = body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["provider_id"] == "google")
+            .unwrap();
+        for pool in google["antigravity_quota_pools"].as_array().unwrap() {
+            for window in ["weekly", "five_hour"] {
+                for field in ["remaining_percent", "resets_at", "observation"] {
+                    assert!(pool[window][field].is_null(), "{body}");
+                }
+            }
+        }
+    };
+    assert_unknown(&body);
+    f.time.store(NOW as i64, Ordering::SeqCst);
+    value["accounts"][0]["account_ref"] = json!("another-account");
+    std::fs::write(snapshot.path(), value.to_string()).unwrap();
+    let (_, body) = read(&app, "/api/v1/provider-usage").await;
+    assert_unknown(&body);
+    std::fs::remove_file(snapshot.path()).unwrap();
+    let (_, body) = read(&app, "/api/v1/provider-usage").await;
+    assert_unknown(&body);
+}
+
+#[tokio::test]
 async fn antigravity_provider_usage_reports_remaining_by_pool_and_window() {
     use aq_server::dashboard_api::contract::{Envelope, ProviderUsage};
     use common::profiled::NOW;

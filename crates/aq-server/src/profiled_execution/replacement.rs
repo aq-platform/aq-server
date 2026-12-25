@@ -26,6 +26,30 @@ pub async fn limits(conn: &mut sqlx::PgConnection, priors: &[Prior]) -> Result<L
     Ok(Limits::of(pinned.as_ref(), &settings))
 }
 
+/// Whether `task`'s current retry-budget hold ends by its limit: its charged attempts are under
+/// the current Setting `max_attempts`. Not when they already were under the value the hold was
+/// recorded at: that hold is by a lower limit (an intelligence profile's own), which would
+/// refuse the task again on every poll.
+pub async fn under_retry_limit(pool: &sqlx::PgPool, task: Uuid) -> Result<bool, AppError> {
+    let mut conn = pool.acquire().await.map_err(internal)?;
+    let held_at = aq_machine_control::holds::retry_limit_held_at(&mut conn, task).await;
+    let Some(held_at) = held_at.map_err(internal)? else {
+        return Ok(false);
+    };
+    let counts = super::no_grant::attempt_counts_locked(&mut conn, task).await?;
+    let priors = load(&mut conn, task, counts.started).await;
+    let Some(priors) = priors.map_err(internal)? else {
+        return Ok(false);
+    };
+    let charged = charged(&priors, &limits(&mut conn, &priors).await?).0;
+    let settings = aq_role_settings::selection_defaults(&mut conn).await;
+    let now = settings.map_err(internal)?.max_attempts;
+    let held_at = held_at.unwrap_or_else(|| {
+        i64::from(aq_profiles::roles::SelectionDefaults::default().max_attempts)
+    });
+    Ok(charged < now && i64::from(charged) >= held_at)
+}
+
 pub async fn assess_task(state: &AppState, task: Uuid, now: u64) -> Result<Assessment, AppError> {
     let mut conn = state
         .store
@@ -89,6 +113,13 @@ pub(crate) async fn assess_checkpoint_continuation(
             (aq_delivery::git_grant::held_gate(conn, task).await).map_err(internal)?
     {
         return Ok(Assessment::Blocked(held));
+    }
+    // X7c: a handoff successor whose candidate can never be ready is an owner hold, never a
+    // start from the original base.
+    if let Assessment::Replace(r) = &assessment
+        && super::handoff::saved_work_unavailable(conn, task, r.predecessor).await?
+    {
+        return Ok(Assessment::Blocked(aq_machine_control::fresh::HANDOFF_HOLD));
     }
     Ok(assessment)
 }
@@ -155,6 +186,7 @@ async fn assess_on(
         && sql::delivery_unpublished(conn, task)
             .await
             .map_err(internal)?
+        && !super::local_integration::owner_retry_ready(conn, task).await?
     {
         return Ok(Assessment::Blocked(
             "replacement_after_unpublished_delivery_needs_new_source",
@@ -229,9 +261,10 @@ pub async fn override_budget(
     {
         return Err(AppError::Conflict("project_revision_changed".into()));
     }
-    let known = (holds::is_budget_hold(code) || code == "stall_quarantined")
-        && holds::has_overrides(&mut tx).await.map_err(internal)?;
     let anchored = !o.attempt_id.is_nil();
+    let known = (code != super::local_integration::ATTEMPT_CONFLICT || anchored)
+        && holds::overridable(code)
+        && holds::has_overrides(&mut tx).await.map_err(internal)?;
     let latest = if anchored {
         aq_machine_control::owner_retry::predecessor(&mut tx, task).await
     } else {
@@ -428,6 +461,11 @@ async fn release_in(
             "unpublished delivery hold changed".into(),
         ));
     }
+    if fresh.is_some_and(|f| f.hold_code == aq_machine_control::fresh::HANDOFF_HOLD)
+        && !super::handoff::saved_work_unavailable(&mut tx, task, locked.predecessor).await?
+    {
+        return Err(AppError::Conflict("handoff hold changed".into()));
+    }
     if locked.predecessor != replacement.predecessor
         || (owner_operation.is_some()
             && aq_machine_control::owner_retry::predecessor(&mut tx, task)
@@ -480,6 +518,9 @@ async fn release_in(
             at,
         );
         recorded.await.map_err(internal)?;
+        if f.hold_code == aq_machine_control::fresh::HANDOFF_HOLD {
+            super::handoff::clear_hold_in(&mut tx, task).await?;
+        }
     }
     let created = if let Some(operation) = owner_operation {
         crate::agent_access::human::task_execution::record_retry_release(
@@ -513,6 +554,13 @@ pub async fn fresh_base(
     use aq_delivery::main_sync::{MainFollower, OfferAncestry};
     use aq_role_settings::refusals::DeliveryAncestryWait;
     let pool = &state.store.pool;
+    // A reasoned retained-integration retry resumes the retained task head.
+    // It must not turn an unchanged result into a fresh-source admission.
+    let mut conn = pool.acquire().await.map_err(internal)?;
+    if super::local_integration::owner_retry_ready(&mut conn, task).await? {
+        return Ok(false);
+    }
+    drop(conn);
     let row: Option<(bool, Vec<u8>)> = sqlx::query_as(
         "SELECT EXISTS(SELECT 1 FROM profiled_result_heads h JOIN delivery_decisions d ON d.result_id=h.report_id
            WHERE h.attempt_id=x.attempt_id AND d.decision='returned' AND d.update_from_main)

@@ -32,12 +32,25 @@ pub use validate::{
 };
 
 /// The harnesses an execution profile or candidate may name (spec 0014 §5.3):
-/// the harnesses of the vendored harness catalog (spec 0022 §1) and
-/// [`GEMINI`]. A unit test keeps this list equal to the catalog's names.
-pub const HARNESSES: [&str; 5] = ["claude", "codex", GEMINI, "opencode", "antigravity"];
+/// the harnesses of the vendored harness catalog (spec 0022 §1), [`GEMINI`]
+/// and [`FIXTURE`]. A unit test keeps this list equal to the catalog's names
+/// and those two.
+pub const HARNESSES: [&str; 6] = [
+    "claude",
+    "codex",
+    GEMINI,
+    "opencode",
+    "antigravity",
+    FIXTURE,
+];
 /// The one harness without an executor, so without a catalog entry: it
 /// accepts only its own reasoning setting and any provider.
 const GEMINI: &str = "gemini";
+/// The deterministic test harness (aq-worker `aq_handoff_note::harness::FIXTURE_HARNESS`):
+/// Claude's docker-local adapter running the template image's own CLI. It has no
+/// catalog entry, so no bundle, and only a node whose configuration declares it is
+/// offered it. Like [`GEMINI`] it accepts only its own reasoning setting.
+pub const FIXTURE: &str = "fixture";
 /// The one source operation a profile permission names. It is scoped to the
 /// project's repository; it is not an agent grant, so `aq-agent-grants` does
 /// not list it.
@@ -58,7 +71,7 @@ pub fn operation_known(operation: &str) -> bool {
 pub fn harness_supports(harness: &str, effort: &str) -> bool {
     match aq_harness_catalog::catalog().harness(harness) {
         Some(entry) => entry.reasoning_levels.iter().any(|level| level == effort),
-        None => harness == GEMINI && effort == "default",
+        None => matches!(harness, GEMINI | FIXTURE) && effort == "default",
     }
 }
 /// Profile compilation and selection apply the same server retirement policy.

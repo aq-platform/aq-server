@@ -26,7 +26,9 @@ pub(super) fn rank(
         .unwrap_or(policy);
     let locality = policy.qualification.as_ref().map(|q| q.locality);
     let prefer_local = policy.qualification.as_ref().is_some_and(|q| {
-        q.risk == aq_routing::Risk::Low && q.locality == aq_routing::Locality::PreferLocal
+        // The route assessment opts narrow, tested work into local preference.
+        // Candidate approval still bounds its risk and capabilities before ranking.
+        q.risk <= aq_routing::Risk::Medium && q.locality == aq_routing::Locality::PreferLocal
     });
     let local = |row: &EvaluatedRow| {
         prefer_local
@@ -40,10 +42,15 @@ pub(super) fn rank(
         "invalid routing balancing policy",
     )?;
     for row in &mut rows {
+        let provider = crate::antigravity_quota::limit_provider(
+            &row.trace.provider,
+            &row.trace.harness,
+            &row.trace.model,
+        );
         let measurement = snapshot
             .and_then(|s| {
                 s.providers.iter().find(|m| {
-                    m.provider == row.trace.provider
+                    m.provider == provider
                         && row
                             .choice
                             .as_ref()
@@ -52,7 +59,7 @@ pub(super) fn rank(
             })
             .cloned()
             .unwrap_or_else(|| ProviderMeasurement {
-                provider: row.trace.provider.clone(),
+                provider: provider.into(),
                 account_reference: row
                     .choice
                     .as_ref()
@@ -60,7 +67,11 @@ pub(super) fn rank(
                     .unwrap_or_default(),
                 ..Default::default()
             });
-        let trace = measurement.trace(scoring, now);
+        let mut trace = measurement.trace(scoring, now);
+        trace.result_quality = snapshot
+            .zip(row.choice.as_ref())
+            .and_then(|(s, choice)| s.result_quality.iter().find(|q| q.matches(choice)))
+            .cloned();
         let permits =
             |p: &BalancingPolicy| p.allows_composition(&row.trace.harness, &row.trace.provider);
         let required = permits(policy) && installation.is_none_or(permits);
@@ -80,7 +91,7 @@ pub(super) fn rank(
         }
         let busy = trace.provider_headroom == Some(0) || trace.cell_headroom == Some(0);
         let refusal = unavailable
-            .get(&row.trace.provider)
+            .get(provider)
             .copied()
             .or(busy.then_some("swarm_concurrency_limit_reached"));
         if row.choice.is_some()
@@ -131,7 +142,12 @@ pub(super) fn rank(
             }
             None => availability,
         };
-        t.score = weighted / (f64::from(t.measurement.provider_running) + 1.0);
+        let partial_rate = t
+            .result_quality
+            .as_ref()
+            .map_or(0.0, ResultQuality::partial_rate);
+        t.score =
+            weighted / ((f64::from(t.measurement.provider_running) + 1.0) * (1.0 + partial_rate));
     }
     let preferred = route.map_or(&[][..], |r| r.preferred_harnesses.as_slice());
     let harness_order = |row: &EvaluatedRow| {

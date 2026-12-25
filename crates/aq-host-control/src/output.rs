@@ -86,6 +86,16 @@ fn secret_name(lower: &str) -> bool {
 
 const LOGS_LABEL: &str = "\n--- host logs (last lines) ---\n";
 
+/// A private build log's last 40 lines. Redact before selecting the suffix so
+/// truncation cannot separate a credential value from its assignment name.
+/// The receipt formatter applies its tighter byte budget afterwards.
+pub(crate) fn diagnostic_tail(text: &str, secrets: &[String]) -> String {
+    let text = redact(&strip_controls(text), secrets);
+    let text = text.trim_end();
+    let start = text.rmatch_indices('\n').nth(39).map_or(0, |(i, _)| i + 1);
+    take_tail(&text[start..], KEEP_BYTES).to_string()
+}
+
 /// The receipt detail of a failed step: `<step>: `<command>` failed: <ended>`,
 /// then the tails of stderr and stdout and the host's `logs` (already
 /// redacted), redacted and at most [`DETAIL_MAX_BYTES`].
@@ -153,7 +163,7 @@ pub fn with_logs(head: &str, logs: &str) -> String {
 
 /// The end of `text` in at most `max` bytes: whole lines while any fit, else
 /// the last bytes at a character boundary.
-fn take_tail(text: &str, max: usize) -> &str {
+pub(crate) fn take_tail(text: &str, max: usize) -> &str {
     let mut text = text.trim_end();
     while text.len() > max {
         match text.find('\n') {
@@ -302,7 +312,10 @@ fn redact_words(line: &str) -> String {
         let word = &rest[..end];
         let key = word.len() >= 16 && KEY_PREFIXES.iter().any(|p| word.starts_with(p));
         let jwt = word.len() >= 24 && word.starts_with("eyJ") && word.matches('.').count() == 2;
-        let bearer = previous.eq_ignore_ascii_case("bearer") && word.len() >= 8;
+        // `Bearer [redacted]` stays as it is, so redacting twice changes nothing.
+        let bearer = previous.eq_ignore_ascii_case("bearer")
+            && word.len() >= 8
+            && !(word == "redacted" && out.ends_with('['));
         out.push_str(if key || jwt || bearer { REDACTED } else { word });
         previous = word;
         rest = &rest[end..];
@@ -369,6 +382,33 @@ mod tests {
         ]
         .map(|(n, v)| (n.to_string(), v.to_string()));
         assert_eq!(secret_values(vars), ["postgres://a:b@c/d", "abcdefgh12345"]);
+    }
+
+    #[test]
+    fn private_build_tail_redacts_before_keeping_forty_lines_and_bounding_bytes() {
+        let secret = key();
+        let text = format!(
+            "{}\x1b[31mstage: check-image\x1b[0m\nAPI_TOKEN={secret}\nerror: feature set mismatch\n",
+            "old build output\n".repeat(100)
+        );
+        let tail = diagnostic_tail(&text, &[]);
+        assert_eq!(tail.lines().count(), 40);
+        assert!(
+            tail.ends_with("stage: check-image\nAPI_TOKEN=[redacted]\nerror: feature set mismatch")
+        );
+        assert!(!tail.contains(&secret) && !tail.contains('\x1b'));
+        let long = diagnostic_tail(&format!("{}\nerror: last line", "é".repeat(20000)), &[]);
+        assert!(long.len() <= KEEP_BYTES);
+        assert!(long.ends_with("error: last line"));
+        let block = format!(
+            "-----BEGIN {} KEY-----\n{}\n-----END PRIVATE KEY-----\nerror: build failed",
+            "PRIVATE",
+            "private material\n".repeat(60)
+        );
+        assert_eq!(
+            diagnostic_tail(&block, &[]),
+            "[redacted private key]\nerror: build failed"
+        );
     }
 
     #[test]

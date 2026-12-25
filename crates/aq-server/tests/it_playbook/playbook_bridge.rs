@@ -47,7 +47,6 @@ async fn setup() -> Env {
     setup_with(false).await
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn supervisors_inspect_only_the_requested_projects_admission_metadata() {
     use axum::http::StatusCode;
@@ -130,7 +129,6 @@ async fn supervisors_inspect_only_the_requested_projects_admission_metadata() {
 /// project. Each answer is scoped to that project: the engine's held events
 /// and global recovery stay with the owner and the global supervisor, and
 /// another project's runs are refused.
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn project_supervisors_run_playbook_status_recovery_and_runs_for_their_own_project() {
     use axum::http::StatusCode;
@@ -1909,6 +1907,18 @@ async fn engine_controls_answer_through_commands_as_their_routes_do() {
     let via = command(&app, "playbook.status", json!({})).await;
     assert_eq!(via.0, 200, "{}", via.1);
     assert_eq!(via, direct);
+    // Task 7817fa9e: the start-up reinstall is degraded until it has run;
+    // with no active authored playbook it is ready and delivery not authored.
+    let reinstall = &via.1["playbook_reinstall"];
+    assert_eq!(reinstall["status"], "degraded", "{reinstall}");
+    assert_eq!(reinstall["delivery"], "pending", "{reinstall}");
+    let reinstalls = aq_playbook_authoring::Server::reinstalls(&e.f.state);
+    aq_playbook_authoring::complete::reinstall::pass(&e.f.state, &reinstalls).await;
+    let after = command(&app, "playbook.status", json!({})).await;
+    let reinstall = &after.1["playbook_reinstall"];
+    assert_eq!(reinstall["status"], "ready", "{reinstall}");
+    assert_eq!(reinstall["delivery"], "not_authored", "{reinstall}");
+    assert_eq!(reinstall["sources"], json!([]), "{reinstall}");
     assert_eq!(
         via.1["held_events"][0]["event_id"],
         event.to_string(),
@@ -3113,6 +3123,7 @@ async fn a_repeat_of_a_deleted_operation_is_not_executed_twice() {
 mod plugins;
 
 mod artifact_routes;
+pub(crate) mod effect_retention;
 
 #[cfg(feature = "scoped_playbooks")]
 #[path = "playbook_bridge/scoped_projects.rs"]

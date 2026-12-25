@@ -15,3 +15,20 @@
 Operator requirement: central aq-git must offer the `diff.patch` operation and `limits.diff_patch_bytes` in `capabilities` (aq-git PR 24 or later; check `aq-git --socket <central.sock> --json capabilities`). An older aq-git yields `patch.served: false, reason: unsupported` and the `retrieve` fallback; nothing else about the other routes changes. Until the service is upgraded, no patch is served.
 
 Reading holds one aq-git exchange of up to 20 s and one patch at a time server-wide (a second concurrent request is `503 overloaded`); the response can reach about 5.6 MiB.
+
+## Dependency findings
+
+An attempt can submit structured findings with `aq run task.dependency.report
+--param 'findings=[{"kind":"needed_nothing","blocker_id":"<task UUID>"}]'`.
+The direct endpoint is `POST /v1/agent/tasks/dependencies/report` with
+`api_version: 1` and `findings`. The credential supplies the reporting task and
+attempt. The same fields go in `dependency_findings` when using `result.present`.
+Exact result reads include the findings associated with the attempt. See the
+[finding schema](dependency-finding.schema.json).
+
+Identical findings for one task share a finding ID. AQ sends actionable mail to
+the enabled project supervisor first and falls back to the global supervisor
+when necessary. A supervisor can pass the finding ID to
+`task.dependency.remove` to name it in the edge's Graph history. To keep the
+dependency and change its purpose, the same action accepts `replacement_why`
+and replaces the versioned edge in one Graph mutation.

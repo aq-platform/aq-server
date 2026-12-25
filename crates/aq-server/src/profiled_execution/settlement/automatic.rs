@@ -40,6 +40,7 @@ pub(crate) mod independent;
 pub(super) mod publication_retry;
 pub(super) mod rebase;
 pub(super) mod reviewed_revision;
+pub(crate) mod version_recovery;
 pub(crate) use reviewed_revision::{
     observe_reviewed_overlap_task, reviewed_overlap_owner_gates, reviewed_revision_owner_gates,
 };
@@ -937,6 +938,10 @@ async fn prepare_locked(
     let graph = graph_identity(rt, task.workspace_id)?;
     let op = Uuid::new_v4();
     let reason = match evidence["reviewed_revision"].as_str() {
+        None if evidence["no_change"] == true => format!(
+            "Accepted no-change workspace result {} fulfills the task",
+            r.report.report_id
+        ),
         None if evidence["independent_delivery"].is_string() => format!(
             "Independently verified delivery {} fulfills the task held by result {}",
             evidence["independent_delivery"]
@@ -1715,17 +1720,6 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
         .as_ref()
         .is_none_or(|s| s.disposition == AutoDisposition::Held);
     let reworked = existing.is_some_and(|s| s.disposition == AutoDisposition::ReworkRequired);
-    if !reworked
-        && aq_machine_control::owner_retry::single_start_lineage(
-            &mut tx,
-            r.spec.task.task_id,
-            r.report.binding.attempt_id,
-        )
-        .await
-        .map_err(db)?
-    {
-        return Ok(Settled::Stale);
-    }
     if !reworked && (!held || !fenced) {
         tx.commit().await.map_err(db)?;
         return Ok(Settled::Stale);

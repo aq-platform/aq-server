@@ -1,6 +1,7 @@
 //! Independent, bounded request budgets. Control requests also use a separate
 //! PostgreSQL pool, so held general/bulk work cannot consume their connections.
 pub(crate) mod telemetry;
+pub mod uploads;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
@@ -75,6 +76,7 @@ struct TelemetryRefusals {
     last: Option<Instant>,
     terminal_uploads: BTreeMap<&'static str, u64>,
     observation_quota: BTreeMap<Uuid, Instant>,
+    attempts: BTreeMap<Uuid, telemetry::Refusal>,
 }
 
 pub struct Admission {
@@ -94,6 +96,7 @@ pub struct Admission {
     terminal_interactive: Lane,
     terminal_read: Lane,
     agent_command: Lane,
+    uploads: uploads::UploadRefusals,
 }
 impl Admission {
     pub fn new(limits: &LaunchLimits) -> Self {
@@ -115,6 +118,7 @@ impl Admission {
             terminal_interactive: Lane::queued(8),
             terminal_read: Lane::queued(4),
             agent_command: Lane::queued(32),
+            uploads: uploads::UploadRefusals::default(),
         }
     }
 
@@ -170,6 +174,11 @@ impl Admission {
                 (at.elapsed() <= Duration::from_millis(grace_ms)).then_some(node)
             })
             .collect()
+    }
+
+    /// Terminal upload refusals by claimed node, upload kind and reason.
+    pub fn upload_refusals(&self) -> &uploads::UploadRefusals {
+        &self.uploads
     }
 
     pub fn terminal_upload_refusals(&self) -> BTreeMap<&'static str, u64> {
@@ -347,7 +356,7 @@ async fn terminal_upload(admission: &Admission, request: Request, next: Next) ->
             } else {
                 "terminal upload queue wait exceeded"
             };
-            return busy(class, path, message, arrival.elapsed());
+            return refused_by_gate(busy(class, path, message, arrival.elapsed()), reason);
         }
     };
     match tokio::time::timeout_at(deadline, next.run(request)).await {
@@ -382,14 +391,22 @@ async fn terminal_upload(admission: &Admission, request: Request, next: Next) ->
         }
         Err(_) => {
             admission.refused(class, "deadline");
-            busy(
+            let response = busy(
                 class,
                 "/v1/terminal-relay/upload",
                 "terminal upload deadline exceeded",
                 arrival.elapsed(),
-            )
+            );
+            refused_by_gate(response, "deadline")
         }
     }
+}
+
+fn refused_by_gate(mut response: Response, reason: &'static str) -> Response {
+    response
+        .extensions_mut()
+        .insert(uploads::GateRefusal(reason));
+    response
 }
 
 fn terminal_backpressure(response: &mut Response) {
@@ -515,10 +532,7 @@ fn busy(class: Class, path: &str, message: &'static str, elapsed: Duration) -> R
 // A scoped switch can still commit after this listener stops waiting.
 // In particular, retrying a rollback can select a different predecessor.
 fn playbook_switch(path: &str) -> bool {
-    let path = path
-        .strip_prefix("/v1/supervisor/owner")
-        .or_else(|| path.strip_prefix("/v1/supervisor/admin"))
-        .unwrap_or(path);
+    let path = path.strip_prefix("/v1/supervisor/owner").unwrap_or(path);
     if let Some(name) = path.strip_prefix("/api/v1/commands/") {
         return matches!(
             name,
@@ -562,14 +576,18 @@ async fn gate_inner(
         Class::AgentCommand => (&admission.agent_command, Duration::from_secs(20)),
         Class::GitTransfer => (&admission.bulk, Duration::MAX),
     };
-    let Ok(_permits) = lane.admit((timeout / 4).min(MAX_QUEUE_WAIT)).await else {
-        admission.refused(class, "capacity");
-        return busy(
-            class,
-            &path,
-            "request capacity exhausted; retry the same operation",
-            arrival.elapsed(),
-        );
+    let _permits = match lane.admit((timeout / 4).min(MAX_QUEUE_WAIT)).await {
+        Ok(permits) => permits,
+        Err(reason) => {
+            admission.refused(class, "capacity");
+            let response = busy(
+                class,
+                &path,
+                "request capacity exhausted; retry the same operation",
+                arrival.elapsed(),
+            );
+            return refused_by_gate(response, reason);
+        }
     };
     let post = request.method() == axum::http::Method::POST;
     let handled = next.run(request);
@@ -594,14 +612,15 @@ async fn gate_inner(
                     arrival.elapsed(),
                 );
                 response.headers_mut().remove(header::RETRY_AFTER);
-                return response;
+                return refused_by_gate(response, "deadline");
             }
-            busy(
+            let response = busy(
                 class,
                 &path,
                 "request deadline exceeded; reconcile or retry the same operation",
                 arrival.elapsed(),
-            )
+            );
+            refused_by_gate(response, "deadline")
         }
     }
 }
@@ -617,11 +636,78 @@ pub async fn gate(
     if telemetry {
         request.extensions_mut().insert(identity.clone());
     }
-    let response = gate_inner(State(admission), request, next).await;
+    let upload = uploads::UploadKind::of(&path);
+    let claim = uploads::UploadClaim::default();
+    if upload.is_some() {
+        request.extensions_mut().insert(claim.clone());
+    }
+    let (request, injected) = match upload {
+        Some(kind) => injected(&admission, kind, &path, &claim, request).await,
+        None => (request, None),
+    };
+    let response = match injected {
+        Some(response) => response,
+        None => gate_inner(State(admission.clone()), request, next).await,
+    };
     if telemetry && (response.status().is_client_error() || response.status().is_server_error()) {
-        identity.refused(&path, &response);
+        identity.refused(&admission, &path, &response);
+    }
+    if let Some(kind) = upload
+        && let Some(reason) = uploads::reason(&response)
+    {
+        // Terminal telemetry claims its node through the telemetry identity.
+        claim.claim(identity.node(), None);
+        let status = response.status().as_u16();
+        admission.uploads.record(kind, reason, status, &claim);
     }
     response
+}
+
+/// A test-injected upload refusal, shaped as the gate or a handler returns it.
+/// Except for a queue refusal, which comes before the body is read, the body's
+/// claimed node and attempt are recorded as a handler would.
+#[cfg(feature = "test-support")]
+async fn injected(
+    admission: &Admission,
+    kind: uploads::UploadKind,
+    path: &str,
+    claim: &uploads::UploadClaim,
+    request: Request,
+) -> (Request, Option<Response>) {
+    let Some(reason) = admission.uploads.injected(kind) else {
+        return (request, None);
+    };
+    if !reason.starts_with("queue_") {
+        let body = axum::body::to_bytes(request.into_body(), 1 << 20).await;
+        let body: serde_json::Value = body
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let id = |pointer: &str| body.pointer(pointer)?.as_str()?.parse().ok();
+        claim.claim(id("/identity/node_id"), id("/binding/attempt_id"));
+    }
+    let response = if reason == "handler_error" {
+        crate::error::AppError::Internal.into_response()
+    } else {
+        busy(
+            classify(path),
+            path,
+            "injected test refusal",
+            Duration::ZERO,
+        )
+    };
+    let request = Request::new(axum::body::Body::empty());
+    (request, Some(refused_by_gate(response, reason)))
+}
+#[cfg(not(feature = "test-support"))]
+async fn injected(
+    _: &Admission,
+    _: uploads::UploadKind,
+    _: &str,
+    _: &uploads::UploadClaim,
+    request: Request,
+) -> (Request, Option<Response>) {
+    (request, None)
 }
 
 #[cfg(test)]

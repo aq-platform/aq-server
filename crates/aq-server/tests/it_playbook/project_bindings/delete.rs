@@ -139,7 +139,6 @@ fn names(listed: &Value) -> bool {
     listed.to_string().contains(&P.to_string())
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn global_supervisor_discovers_deletes_and_replays_but_project_supervisor_is_refused() {
     use crate::common::supervisor::{supervised, supervisor_token};

@@ -208,6 +208,11 @@ pub fn init_tracing() {
         )
         .with(ring_layer())
         .init();
+    // sqlx asks `log::log_enabled!(Debug)` after every statement. Through the
+    // `log` bridge a refused question leaves its refusal in tracing-subscriber's
+    // per-layer filter state, and the next event on the thread is dropped from
+    // stderr and the ring. This answers it before the bridge.
+    log::set_max_level(log::LevelFilter::Info);
 }
 
 pub use aq_notification_service::scrub;
@@ -294,6 +299,15 @@ pub async fn collect(
          FROM command_audit WHERE command='gh' AND recorded_at_ms >= $1 \
          GROUP BY caller_id ORDER BY 3 DESC LIMIT $2"
     ).bind(now_ms - window).bind(rows).fetch_all(&mut *tx).await?;
+    let lfs_waits: Vec<(Uuid, Value)> = sqlx::query_as(
+        "SELECT operation_id,request->'lfs_publication_wait' FROM playbook_host_operations
+         WHERE command_name='branch.publish' AND status='running' AND request?'lfs_publication_wait'
+         ORDER BY observed_at_ms NULLS FIRST,operation_id LIMIT $1",
+    )
+    .bind(rows.min(16))
+    .fetch_all(&mut *tx)
+    .await?;
+    let worker_checks = aq_manual_sessions::worker_checks::active(&mut tx, now_ms).await?;
     tx.rollback().await?;
 
     let (lines, warnings, errors) = ring.recent(rows as usize);
@@ -307,6 +321,11 @@ pub async fn collect(
                 json!({"supervisor_id":id,"commands":commands,"rest_requests":requests})).collect::<Vec<_>>()},
         },
         "bounds": {"rows": rows, "query_chars": chars},
+        // Owner checks queued or running per node (worker.check.list, worker.check.cancel).
+        "worker_checks": {
+            "no_progress_ms": aq_manual_sessions::worker_checks::NO_PROGRESS_MS,
+            "active": worker_checks,
+        },
         "server_log": {
             "warnings_kept": warnings,
             "errors_kept": errors,
@@ -316,6 +335,8 @@ pub async fn collect(
             "target": DISPATCH_TARGET,
             "ticks": ticks.into_iter().map(line).collect::<Vec<_>>(),
             "lines": dispatch.into_iter().map(line).collect::<Vec<_>>(),
+            "lfs_publication_waits": lfs_waits.iter().filter_map(|(operation, wait)|
+                crate::playbooks::host_adapters::delivery_lfs::diagnostic(*operation, wait)).collect::<Vec<_>>(),
         },
         "postgres": {
             "lock_waits": waits.into_iter().map(|(pid, kind, mode, relation, waiting_ms, blocked_by, query)| json!({
@@ -359,7 +380,24 @@ async fn read(
         .map_err(crate::error::db)?;
     diagnostics["terminal_upload_refused_total"] =
         json!(state.store.admission.terminal_upload_refusals());
+    diagnostics["upload_refusals"] = state.store.admission.upload_refusals().diagnostics();
     diagnostics["aq_git_bundles"] =
         crate::profiled_execution::source_exports::deletions::diagnostics(&state).await?;
     Ok(Json(diagnostics))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// sqlx asks both facades whether statements are logged, after each one.
+    #[test]
+    fn the_event_after_a_statement_is_not_dropped() {
+        init_tracing();
+        let _ = log::log_enabled!(target: "sqlx::query", log::Level::Debug)
+            || tracing::enabled!(target: "sqlx::query", Level::DEBUG);
+        tracing::warn!(target: "aq_refusal", "first event after a statement");
+        let (lines, ..) = LogRing::global().recent(8);
+        assert!(lines.iter().any(|line| line.text.contains("first event")));
+    }
 }

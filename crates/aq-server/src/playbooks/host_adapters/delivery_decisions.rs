@@ -52,9 +52,24 @@ impl DeliverySettlement for ServerSettlement {
             .bind(result).fetch_one(&mut *tx).await?;
         let key = decisions::notify_key(&format!("verified_merge_unsettled/{result}"))?;
         if !decisions::told(&mut tx, project, &key).await? {
-            let body = format!(
-                "Verified merge receipt {merge} could not settle task {task}, result {result} (current delivery reason: {reason}). Inspect the current owner, scope or settlement gate; delivery reconciliation will retry."
-            );
+            // A merge that does not verify the retained result never settles
+            // it: name what differs instead of an unexplained pending state.
+            let body = match decisions::merge_mismatch(&mut tx, task, result).await? {
+                Some(m) if m.retained_head.as_deref() != Some(m.merged_head.as_str()) => format!(
+                    "Merge receipt {} of pull request #{} cannot settle task {task}, result {result}: the merged head {} does not match the retained result head {}. The result stays held (current delivery reason: {reason}); report the merge of the exact retained head, or decide the task as its owner.",
+                    m.operation_id,
+                    m.pull_request,
+                    m.merged_head,
+                    m.retained_head.as_deref().unwrap_or("(unknown)"),
+                ),
+                Some(m) => format!(
+                    "Merge receipt {} of pull request #{} cannot settle task {task}, result {result}: it does not match the retained result's project, repository or protected target branch. The result stays held (current delivery reason: {reason}).",
+                    m.operation_id, m.pull_request,
+                ),
+                None => format!(
+                    "Verified merge receipt {merge} could not settle task {task}, result {result} (current delivery reason: {reason}). Inspect the current owner, scope or settlement gate; delivery reconciliation will retry."
+                ),
+            };
             let message = crate::agent_access::supervisor_conversation::system_message_in(
                 &mut tx,
                 Some(project),
@@ -209,7 +224,7 @@ impl Service {
             Some(l) => {
                 let at = (l.workspace_id, l.project_id, task);
                 let ops = self.ports()?.delivery_ops.as_ref();
-                aq_playbook_domain::delivery_store::hold_digest(db, ops, at).await?
+                aq_playbook_domain::delivery_store::hold_digest(db, ops, at, "policy").await?
             }
             None => String::new(),
         };
@@ -298,7 +313,9 @@ impl Service {
         let detail = detail.or_else(|| intent.input["detail"].as_str());
         let at = (latest.workspace_id, latest.project_id, task);
         let ops = self.ports()?.delivery_ops.as_ref();
-        let facts = aq_playbook_domain::delivery_store::hold_digest(&mut tx, ops, at).await?;
+        let reason = intent.input["reason"].as_str().unwrap_or_default();
+        let facts =
+            aq_playbook_domain::delivery_store::hold_digest(&mut tx, ops, at, reason).await?;
         decisions::hold(
             &mut tx,
             (task, latest.result_id),
@@ -307,6 +324,18 @@ impl Service {
             self.now()?,
         )
         .await?;
+        use crate::routing::result_reviews::{NOT_MET, PARTIAL, record};
+        let reason = text(&intent.input, "reason")?;
+        if matches!(reason, PARTIAL | NOT_MET) {
+            record(
+                &mut tx,
+                latest.result_id,
+                reason,
+                self.operation(intent)?,
+                self.now()?,
+            )
+            .await?;
+        }
         (self.settle_fresh(tx, command.retained(&identity), decisions::held())).await
     }
 

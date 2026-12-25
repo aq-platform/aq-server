@@ -85,7 +85,7 @@ pub(super) async fn read(
     let ready = digest["task_state"] == "active"
         && raw["retired"] == false
         && graph
-            .scheduling_readiness_current(&revision, state.clock.as_ref())
+            .scheduling_readiness_gated(&revision, project, state.clock.as_ref())
             .await
             .map_err(|_| unavailable())?
             .ready;

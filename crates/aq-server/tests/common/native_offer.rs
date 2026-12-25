@@ -27,10 +27,14 @@ use uuid::Uuid;
 pub const HANDOFF_CANDIDATE: &str = "6666666666666666666666666666666666666666";
 pub const GIT_BUSY_AFTER_EXPORT: u8 = 19;
 pub const EXPIRE_EXPORT_INSPECTION: u8 = 21;
+pub const SLOW_FINAL_INSPECTION: u8 = 22;
+pub const STALLED_FINAL_INSPECTION: u8 = 23;
+pub const STALLED_INITIAL_INSPECTION: u8 = 24;
 #[derive(Default)]
 pub struct ExportJournal {
     pub deadlines: AtomicU8,
     pub fail_inspection_after: AtomicU8,
+    pub inspection_deadline_ms: std::sync::atomic::AtomicU64,
     records: Mutex<BTreeMap<Uuid, ExportRecord>>,
 }
 
@@ -116,6 +120,53 @@ impl ExportJournal {
     }
 }
 
+/// Graph's answer about a [`Case::dependents`] edge: the relationship pages of
+/// either end and each dependent's readiness. `None` for any other request.
+fn dependency_page(
+    uri: &axum::http::Uri,
+    (workspace, task): (Uuid, Uuid),
+    dependents: &[Uuid],
+    mode: u8,
+) -> Option<Value> {
+    if dependents.is_empty() {
+        return None;
+    }
+    let path = uri.path();
+    let outgoing = uri
+        .query()
+        .is_some_and(|q| q.contains("direction=outgoing"));
+    let edge = |dependent: &Uuid| {
+        json!({"id":Uuid::new_v5(dependent, b"aq.test.dependent"),"workspace_id":workspace,
+            "source":task,"target":dependent,"edge_type":"blocks","source_revision":null,
+            "target_revision":null,"version":1,"deleted":false,
+            "created_at":"2026-01-01T00:00:00Z","description":null})
+    };
+    let page = |items: Vec<Value>| json!({"total":items.len(),"items":items,"next_cursor":null});
+    if path.ends_with(&format!("/nodes/{task}/relationships")) {
+        return Some(page(if outgoing {
+            dependents.iter().map(edge).collect()
+        } else {
+            vec![]
+        }));
+    }
+    let dependent = dependents
+        .iter()
+        .find(|d| path.contains(&format!("/nodes/{d}/")))?;
+    if path.ends_with("/relationships") {
+        return Some(page(if outgoing {
+            vec![]
+        } else {
+            vec![edge(dependent)]
+        }));
+    }
+    // The task completes only in mode 10; until then it blocks its dependents.
+    let open: Vec<Uuid> = (mode != 10).then_some(task).into_iter().collect();
+    path.ends_with("/readiness").then(|| {
+        json!({"ready":open.is_empty(),"total_blockers":1,"satisfied_blockers":1-open.len(),
+            "unsatisfied_blocker_ids":open,"unsatisfied_blockers_truncated":false})
+    })
+}
+
 fn take_fault(counter: &AtomicU8) -> bool {
     counter
         .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -124,6 +175,8 @@ fn take_fault(counter: &AtomicU8) -> bool {
 
 /// Graph reports a complete context and an empty, ready blocker aggregate.
 pub const READY_WITHOUT_BLOCKERS: u8 = 20;
+/// `(edge_id, blocker_id, blocker_state)` rows of Graph's cross-project dependency list.
+pub type CrossEdges = Arc<std::sync::Mutex<Vec<(Uuid, Uuid, &'static str)>>>;
 pub struct Case {
     pub env: SelectionFixture,
     pub request: Poll,
@@ -152,6 +205,19 @@ pub struct Case {
     /// Direct `blocks` prerequisites of the task, `(task_id, task_state)`,
     /// returned in its Graph Context (for example a cross-project child task).
     pub blockers: Arc<std::sync::Mutex<Vec<(Uuid, &'static str)>>>,
+    /// Cross-project prerequisites appear in the aggregate, outside local Context.
+    pub remote_blockers: Arc<std::sync::Mutex<Vec<(Uuid, &'static str)>>>,
+    /// Cross-project `blocks` edges into the task as Graph's dependency list
+    /// reports them, `(edge_id, blocker_id, blocker_state)`: neither the
+    /// aggregate nor the ready list counts them, as a Graph that leaves remote
+    /// edges out of readiness does. Each committed cross-project add is
+    /// listed here with an active blocker.
+    pub cross_edges: CrossEdges,
+    /// Tasks that wait on the task (Graph `blocks` edges from it), for example
+    /// [`Case::second_task`]. Empty by default; when set, Graph answers both
+    /// ends' relationship pages and reports each one unready until the task
+    /// completes (mode 10).
+    pub dependents: Arc<std::sync::Mutex<Vec<Uuid>>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -541,6 +607,10 @@ async fn setup_with(
     let added = edges.clone();
     let blockers = Arc::new(std::sync::Mutex::new(Vec::<(Uuid, &'static str)>::new()));
     let peer_blockers = blockers.clone();
+    let remote_blockers = Arc::new(std::sync::Mutex::new(Vec::<(Uuid, &'static str)>::new()));
+    let peer_remote_blockers = remote_blockers.clone();
+    let dependents = Arc::new(std::sync::Mutex::new(Vec::<Uuid>::new()));
+    let peer_dependents = dependents.clone();
     let mutations = axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
         let mut node = updated.clone();
         let op = &body["operations"][0];
@@ -561,6 +631,8 @@ async fn setup_with(
     });
     let app = axum::Router::new().fallback(axum::routing::get(move |uri: axum::http::Uri| {
         let listed_blockers = peer_blockers.lock().unwrap().clone();
+        let remote_blockers = peer_remote_blockers.lock().unwrap().clone();
+        let dependents = peer_dependents.lock().unwrap().clone();
         let mut node = node.clone();
         let other = other.clone();
         node["metadata"] = peer_metadata.lock().unwrap().clone();
@@ -575,6 +647,7 @@ async fn setup_with(
                 let value = match path {
                     "ready" | "nodes" => json!({"items":[node],"next_cursor":null}),
                     path if path.starts_with("ready/") => json!({"items":[node],"next_cursor":null}),
+                    path if path.ends_with("/readiness") => json!({"ready":true,"total_blockers":0,"satisfied_blockers":0,"unsatisfied_blocker_ids":[],"unsatisfied_blockers_truncated":false}),
                     path if path.ends_with("/context") => json!({"node":node,"nodes":[],"edges":[],"pinned_revisions":[],"truncated":false,"omitted_relationships":{}}),
                     _ => node,
                 };
@@ -629,6 +702,8 @@ async fn setup_with(
                     None
                 };
                 json!({"items":item.into_iter().collect::<Vec<_>>(),"next_cursor":null})
+            } else if let Some(page) = dependency_page(&uri, (workspace, task), &dependents, mode) {
+                page
             } else if uri.path().ends_with("/context")
                 && uri.path().contains(&second_task.to_string())
             {
@@ -671,6 +746,13 @@ async fn setup_with(
                 let page: Vec<Value> = edges.iter().skip(start).take(50).cloned().collect();
                 let next = (start + page.len() < edges.len()).then(|| page.last().unwrap()["id"].clone());
                 json!({"items":page,"next_cursor":next,"total":edges.len()})
+            } else if uri.path().ends_with("/readiness") && mode != 16 {
+                let for_task = uri.path().ends_with(&format!("/nodes/{task}/readiness"));
+                let all: Vec<_> = listed_blockers.iter().chain(&remote_blockers).filter(|_| for_task).collect();
+                let open: Vec<_> = all.iter().filter(|(_, state)| *state != "completed").map(|(id, _)| *id).collect();
+                json!({"ready":open.is_empty() && ![3, 8, 10].contains(&mode),
+                    "total_blockers":all.len(),"satisfied_blockers":all.len()-open.len(),
+                    "unsatisfied_blocker_ids":open,"unsatisfied_blockers_truncated":false})
             } else if uri.path().ends_with("/context") {
                 if mode == 1 {
                     node["version"] = json!(2);
@@ -707,13 +789,46 @@ async fn setup_with(
         }
     }));
     let cross_edges = edges.clone();
+    let cross_listed: CrossEdges = Arc::default();
+    let (cross_added, cross_read) = (cross_listed.clone(), cross_listed.clone());
     let cross = axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
         let edge = json!({"id":body["operation_id"],"source":body["change"]["blocker_id"],
             "target":body["task_id"],"edge_type":"blocks"});
         cross_edges.lock().unwrap().push(edge);
+        let id = |v: &Value| v.as_str().unwrap().parse::<Uuid>().unwrap();
+        let (edge, blocker) = (id(&body["operation_id"]), id(&body["change"]["blocker_id"]));
+        let mut listed = cross_added.lock().unwrap();
+        if !listed.iter().any(|(e, ..)| *e == edge) {
+            listed.push((edge, blocker, "active"));
+        }
         std::future::ready((
             [("X-AQ-Graph-API-Version", "1")],
             axum::Json(json!({"edge_id":body["operation_id"],"version":"2"})),
+        ))
+    })
+    .get(move |uri: axum::http::Uri| {
+        // Echo the queried task, as Graph does; only the root task has edges here.
+        let queried = uri.query().and_then(|q| {
+            q.split('&')
+                .find_map(|kv| kv.strip_prefix("task_id="))
+                .and_then(|id| id.parse::<Uuid>().ok())
+        });
+        let for_task = queried == Some(task);
+        let remote_project = Uuid::new_v5(&task, b"aq.test.remote-project");
+        let items: Vec<Value> = cross_read
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|_| for_task)
+            .map(|(edge, blocker, state)| {
+                json!({"edge_id":edge,"direction":"incoming","satisfied":*state == "completed",
+                    "other":{"project_id":remote_project,"workspace_id":Uuid::new_v5(&task, b"aq.test.remote-workspace"),
+                        "task_id":blocker,"title":"Remote prerequisite","task_state":state}})
+            })
+            .collect();
+        std::future::ready((
+            [("X-AQ-Graph-API-Version", "1")],
+            axum::Json(json!({"task_id":queried,"version":"1","can_add":true,"items":items,"next_cursor":null})),
         ))
     });
     let app = app
@@ -1025,6 +1140,16 @@ async fn setup_with(
             tokio::time::timeout(std::time::Duration::from_secs(4), inspection_resume.acquire())
                 .await.expect("resume final publication inspection").unwrap().forget();
         }
+        let mode = export_mode.load(Ordering::SeqCst);
+        if export_inspection
+            && matches!(mode, SLOW_FINAL_INSPECTION | STALLED_FINAL_INSPECTION | STALLED_INITIAL_INSPECTION)
+            && retention_inspections.fetch_add(1, Ordering::SeqCst)
+                == u8::from(mode != STALLED_INITIAL_INSPECTION)
+        {
+            journal.inspection_deadline_ms.store(r["deadline_ms"].as_u64().unwrap(), Ordering::SeqCst);
+            inspection_entered.add_permits(1);
+            inspection_resume.acquire().await.unwrap().forget();
+        }
         let mut raw = None;
         let requested_repo = r["repository_id"].as_str().and_then(|v| Uuid::parse_str(v).ok());
         let child_repo = requested_repo.filter(|repo| *repo != repository
@@ -1033,7 +1158,7 @@ async fn setup_with(
             "capabilities" if lfs.source_exchange.load(Ordering::SeqCst) =>
                 json!({"git":{"lfs":{"source_exchange":"verified_range_v1"}}}),
             "capabilities" => json!({}),
-            "repo.show"=>json!({"repository_id":child_repo.unwrap_or(repository),"binding_generation":1,"identity":"synthetic-native-repository","mode":"central","object_format":"sha1"}),
+            "repo.show"=>json!({"repository_id":child_repo.unwrap_or(repository),"binding_generation":1,"identity":"synthetic-native-repository","mode":"central","object_format":"sha1","feature_profile":"no_attributes_v1"}),
             "repo.retain_ref"=>json!({"ref":r["params"]["ref"],"head":{"algorithm":"sha1","hex":"a".repeat(40)},"retention_handle":handle,"synced_at_ms":export_clock.load(Ordering::SeqCst)}),
             "repo.observation"=>{let at=export_clock.load(Ordering::SeqCst);json!({"observation_id":Uuid::new_v4(),"started_at_ms":at-1,"completed_at_ms":at,"binding_generation":1,"covered_refs":["refs/heads/main"],"last_refresh_error":null,"refs":{"refs/heads/main":"a".repeat(40)}})},
             "inspect" if export_mode.load(Ordering::SeqCst) == GIT_BUSY_AFTER_EXPORT
@@ -1176,6 +1301,15 @@ async fn setup_with(
                 json!({"operation_id":r["operation_id"],"attempt_id":p["attempt_id"],"base":p["base"],
                     "source":p["source"],"binding_generation":r["expected_binding_generation"],
                     "repository_id":r["repository_id"],"retention_state":"active","historical":false})
+            }
+            "artifact.import" => {
+                let result = import_checkpoint(&root, &r, producer).await;
+                if result.get("refused").is_none() {
+                    let handle = result["retention_handle"].as_str().unwrap().to_owned();
+                    let head = result["source"]["hex"].as_str().unwrap().to_owned();
+                    retained.lock().unwrap().insert(handle, (false, head));
+                }
+                result
             }
             "retention.release" => {
                 lfs.return_operations.lock().unwrap().push(r.clone());
@@ -1326,6 +1460,9 @@ async fn setup_with(
         source_pins,
         source_inventories,
         blockers,
+        remote_blockers,
+        cross_edges: cross_listed,
+        dependents,
         lfs_manifests,
         lfs_peer,
         second_task,
@@ -1473,6 +1610,34 @@ fn create_git_directory(path: &std::path::Path) {
         .mode(0o700)
         .create(path)
         .unwrap();
+}
+
+/// Import the test worker's bundle into the central fixture's real Git store.
+async fn import_checkpoint(root: &std::path::Path, request: &Value, installation: Uuid) -> Value {
+    use aq_delivery::source_transport::GitManifest;
+    let handle = request["params"]["artifact_handle"].as_str().unwrap();
+    let repository = request["repository_id"].as_str().unwrap();
+    let incoming = root.join("artifacts/incoming").join(handle);
+    let manifest: GitManifest =
+        serde_json::from_slice(&std::fs::read(incoming.join("manifest.json")).unwrap()).unwrap();
+    let reference = format!("refs/aq-git/transfers/{handle}");
+    let output = tokio::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(root.join("git-http-repositories").join(repository))
+        .args(["fetch", "--no-tags", "--no-write-fetch-head"])
+        .arg(incoming.join("objects.bundle"))
+        .arg(format!("{reference}:{reference}"))
+        .output()
+        .await
+        .unwrap();
+    if !output.status.success() {
+        return json!({"refused":{"code":"invalid_bundle","message":"fixture Git rejected bundle","retry":"never"}});
+    }
+    let canonical = serde_json::to_vec(&manifest).unwrap();
+    json!({"repository_id":repository,"binding_generation":manifest.binding_generation,
+        "transfer_id":handle,"retention_handle":handle,"source":manifest.source,
+        "manifest_digest":Digest::of(&canonical),"receiver_installation_id":installation,
+        "retention_state":"active","historical":false})
 }
 
 fn write_git_file(path: std::path::PathBuf, bytes: impl AsRef<[u8]>) {

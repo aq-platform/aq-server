@@ -26,8 +26,10 @@ pub mod repair;
 mod work_observation;
 pub use renumber::{RENUMBER_TIMEOUT, RenumberScope};
 pub use work_observation::record_queue;
+mod fresh_pr;
 mod requeue;
 mod retired;
+pub use fresh_pr::open_retained_pull_request;
 pub use retired::{REFUSAL_HOLD, RetiredPullRequest, finished_elsewhere, retirement};
 
 pub(crate) use git::empty_push;
@@ -144,6 +146,9 @@ pub struct Completion {
     /// What failed, in words, retained after the diagnostic (`<diagnostic>: <detail>`).
     /// Only on completions whose diagnostic no query matches exactly.
     pub detail: Option<String>,
+    /// aq-git's code of a Git LFS upload that failed before any push. aq-git keeps
+    /// that publication pending and does not journal the code, so only this says why.
+    pub lfs_failure: Option<&'static str>,
     /// Ancestry of the pull request head whose required checks passed.
     pub head_evidence: Option<Box<HeadEvidence>>,
 }
@@ -155,6 +160,7 @@ impl Completion {
             pull_request: None,
             diagnostic: None,
             detail: None,
+            lfs_failure: None,
             head_evidence: None,
         }
     }
@@ -324,6 +330,19 @@ fn failure_diagnostic(failure: &git::GitFailure) -> &'static str {
     }
 }
 
+fn lfs_failure(failure: &git::GitFailure) -> Option<&'static str> {
+    [
+        "lfs_object_unavailable",
+        "lfs_object_corrupt",
+        "lfs_credentials_unavailable",
+        "lfs_grant_revoked",
+        "lfs_remote_denied",
+        "lfs_remote_unavailable",
+    ]
+    .into_iter()
+    .find(|code| *code == failure.code)
+}
+
 impl Delivery {
     /// Exact original aq-git journal, bounded to structured diagnostics. Never resends publish.
     /// aq-git's own `operation_not_found` answer is `absent`: it holds no journal of that
@@ -461,9 +480,28 @@ impl Delivery {
             .map_err(|_| ())
     }
 
+    /// Remove pull request `pr` from the target's merge queue. A merge gate
+    /// that refuses a result after AQ enqueued it must withdraw that entry,
+    /// or the queue lands the held result anyway. `Ok(false)`: it was not
+    /// queued (nothing removed). `Err`: the forge could not be asked; the
+    /// caller keeps the merge pending and asks again.
+    pub async fn withdraw_from_queue(&self, target: &DeliveryTarget, pr: u64) -> Result<bool, ()> {
+        self.github
+            .dequeue(&target.github, pr)
+            .await
+            .map_err(|error| {
+                tracing::warn!(pull_request = pr, %error, "could not withdraw a held merge from the merge queue");
+            })
+    }
+
     /// The forge adapter, for reads outside the catalog commands.
     pub(crate) fn forge(&self) -> &dyn GitHubAdapter {
         self.github.as_ref()
+    }
+
+    /// The central aq-git port, for calls outside the catalog commands.
+    pub(crate) fn git_port(&self) -> &dyn GitPort {
+        self.git.as_ref()
     }
 
     pub fn new(git: Arc<dyn GitPort>, github: Arc<dyn GitHubAdapter>) -> Self {
@@ -549,6 +587,7 @@ impl Delivery {
             Ok(RefPublication::Moved) => Completion::new("conflict", json!({})),
             Err(e) => Completion {
                 diagnostic: Some(failure_diagnostic(&e)),
+                lfs_failure: lfs_failure(&e),
                 ..Completion::refused("unreachable")
             },
         };

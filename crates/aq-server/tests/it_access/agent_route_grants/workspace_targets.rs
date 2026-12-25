@@ -4,6 +4,7 @@ use aq_server::{
     profiled_execution::config::{ProfiledConfig, ProjectPolicy},
     source_retention::{Runtime, SourceRetentionConfig},
 };
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -449,5 +450,297 @@ async fn concurrent_discovery_stays_inside_its_deadline_while_main_sync_stalls()
     }
     // No remote sync.
     assert_eq!(retains.load(Ordering::SeqCst), 0);
+    git.abort();
+}
+
+/// Task 49be299a: an attempt's `task.workspace.request` was refused "Invalid
+/// workspace request body" for every shape. Each documented shape must pass
+/// the command dispatcher, with the operation ID outside params, inside them,
+/// or both; a malformed body must name its problem in the stored receipt.
+#[tokio::test]
+async fn documented_request_shapes_pass_the_command_dispatcher() {
+    let mut e = setup_with(Some(
+        json!([{"operation":"task.workspace.request","scope":"attempt:self"}]),
+    ))
+    .await;
+    let home: Uuid = serde_json::from_value(e.binding["project_id"].clone()).unwrap();
+    seed(&e, home, Uuid::new_v4(), json!([]), true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let git_socket = dir.path().join("git.sock");
+    let listener = tokio::net::UnixListener::bind(&git_socket).unwrap();
+    let (handle, commit) = (Uuid::new_v4(), "a".repeat(40));
+    let git = tokio::spawn(serve_git(listener, handle, commit.clone()));
+    e.state.source_retention = Some(Arc::new(
+        Runtime::new(SourceRetentionConfig {
+            git_root: dir.path().join("git"),
+            git_socket,
+            staging_root: dir.path().join("staging"),
+            bulk_concurrency: 1,
+            incomplete_ttl_secs: 60,
+            keep_per_task: 2,
+            max_age: 3600,
+            git_deadline_ms: 30_000,
+        })
+        .unwrap(),
+    ));
+    // One readable target per source request, so each request is a new one.
+    let mut targets = Vec::new();
+    let mut projects = Vec::new();
+    for _ in 0..8 {
+        let (project, repository) = (Uuid::new_v4(), Uuid::new_v4());
+        let share = json!([{"operation":"workspace.share.read","scope_reference":format!("project:{home}")}]);
+        seed(&e, project, repository, share, true).await;
+        projects.push(ProjectPolicy {
+            project_id: project,
+            enabled: true,
+            priority: 0,
+            source: SourceSelection::Immutable {
+                object: ObjectId {
+                    format: ObjectFormat::Sha1,
+                    hex: commit.clone(),
+                },
+            },
+            retention_handle: handle,
+            placement: None,
+            agent_grants: None,
+        });
+        targets.push(project);
+    }
+    Arc::make_mut(&mut e.state.config).profiled_execution = Some(Arc::new(ProfiledConfig {
+        revision: 1,
+        qualified_runtimes: vec![],
+        projects,
+        definition_bodies: vec![],
+    }));
+    e.app = aq_server::build_worker_router(e.state.clone());
+    let route = "/api/v1/commands/task.workspace.request";
+    // Outer only, params only, both, neither.
+    let placements = |params: Value| {
+        let op = Uuid::new_v4();
+        let mut inner = params.clone();
+        inner["operation_id"] = json!(op);
+        [
+            (Some(op), json!({"operation_id":op,"params":params})),
+            (Some(op), json!({"params":inner})),
+            (Some(op), json!({"operation_id":op,"params":inner})),
+            (None, json!({"params":params})),
+        ]
+    };
+    let mut targets = targets.into_iter();
+    for shape in ["source", "service", "batch"] {
+        for index in 0..4 {
+            let params = match shape {
+                "source" => json!({"target_project_id":targets.next().unwrap(),"access":"read"}),
+                "service" => json!({"service":"postgres"}),
+                _ => {
+                    json!({"workspace":[{"target_project_id":targets.next().unwrap(),"access":"read"}]})
+                }
+            };
+            let requested = params["target_project_id"]
+                .as_str()
+                .or(params["workspace"][0]["target_project_id"].as_str())
+                .map(str::to_owned);
+            let (op, request) = placements(params)[index].clone();
+            let (status, body) = structured(&e, route, &request).await;
+            if shape == "service" {
+                // Accepted as a request: refused only because no worker
+                // provides PostgreSQL in this fixture.
+                assert!(
+                    matches!(
+                        status,
+                        StatusCode::CONFLICT | StatusCode::SERVICE_UNAVAILABLE
+                    ),
+                    "{request}: {status} {body}"
+                );
+                let reason = if cfg!(feature = "project_environments") {
+                    "no live worker"
+                } else {
+                    "project_environments"
+                };
+                assert!(
+                    body["message"].as_str().unwrap().contains(reason),
+                    "{request}: {body}"
+                );
+            } else {
+                assert_eq!(status, StatusCode::OK, "{request}: {body}");
+                let requested = json!(requested.unwrap());
+                let source = body["sources"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|source| source["target_project_id"] == requested);
+                assert_eq!(source.unwrap()["state"], "approved", "{body}");
+            }
+            if let Some(op) = op {
+                // The same request replays its receipt.
+                assert_eq!(
+                    structured(&e, route, &request).await,
+                    (status, body.clone())
+                );
+                let changed =
+                    json!({"operation_id":op,"params":{"service":"postgres","extra":true}});
+                assert_eq!(
+                    structured(&e, route, &changed).await.0,
+                    StatusCode::CONFLICT
+                );
+                let (status, receipt) = structured(
+                    &e,
+                    "/api/v1/commands/operation.show",
+                    &json!({"params":{"operation_id":op}}),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{receipt}");
+                if shape == "service" {
+                    assert_eq!(receipt["refusal"], body);
+                } else {
+                    assert_eq!(receipt["result"], body);
+                }
+            }
+        }
+    }
+
+    // A malformed body names its problem, and the receipt keeps that refusal.
+    let target = Uuid::new_v4();
+    for (params, problem) in [
+        (
+            json!({"target_project_id":target,"access":"reed"}),
+            "unknown variant `reed`",
+        ),
+        (
+            json!({"target_project_id":target,"access":"read","ref":"main"}),
+            "unknown field `ref`",
+        ),
+        (
+            json!({"target_project_id":target}),
+            "missing field `access`",
+        ),
+        (json!({"service":"mysql"}), "unknown variant `mysql`"),
+        (
+            json!({"service":"postgres","padding":"x".repeat(5000)}),
+            "length limit",
+        ),
+        (
+            json!({"workspace":[]}),
+            "workspace must name distinct projects",
+        ),
+        (json!({"workspace":"postgres"}), "invalid type"),
+        (json!({"workspace":[null]}), "workspace[0]"),
+        (
+            json!({"service":"postgres","access":"read"}),
+            "`service` cannot be combined",
+        ),
+        (
+            json!({"workspace":[{"service":"postgres","x":1}]}),
+            "workspace[0]",
+        ),
+        (
+            json!({"target_project_id":"not-a-uuid","access":"read"}),
+            "target_project_id",
+        ),
+        (
+            json!({"target_project_id":target,"access":"read","operation_id":Uuid::new_v4()}),
+            "operation_id",
+        ),
+    ] {
+        let operation_id = Uuid::new_v4();
+        let request = json!({"operation_id":operation_id,"params":params});
+        let (status, refusal) = structured(&e, route, &request).await;
+        assert!(status.is_client_error(), "{request}: {status} {refusal}");
+        assert!(
+            refusal["error"] == "invalid_request" || refusal["code"] == "invalid_request",
+            "{request}: {refusal}"
+        );
+        let message = refusal["message"].as_str().unwrap();
+        assert!(message.contains(problem), "{request}: {refusal}");
+        let (_, receipt) = structured(
+            &e,
+            "/api/v1/commands/operation.show",
+            &json!({"params":{"operation_id":operation_id}}),
+        )
+        .await;
+        assert_eq!(receipt["state"], "rejected", "{receipt}");
+        assert_eq!(receipt["refusal"], refusal);
+        assert_eq!(
+            structured(&e, route, &request).await,
+            (status, refusal.clone())
+        );
+        let other = json!({"operation_id":operation_id,"params":{"service":"postgres"}});
+        assert_eq!(
+            structured(&e, route, &other).await.0,
+            StatusCode::CONFLICT,
+            "a different body with the same operation ID conflicts"
+        );
+    }
+
+    // Malformed envelopes also retain an operation ID supplied only in params.
+    let operation_id = Uuid::new_v4();
+    let params = json!({"operation_id":operation_id,"service":"postgres"});
+    let malformed = json!({"params":params,"unexpected":true});
+    let (status, refusal) = structured(&e, route, &malformed).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refusal}");
+    assert_eq!(refusal["code"], "invalid_request");
+    assert!(
+        refusal["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown field `unexpected`"),
+        "{refusal}"
+    );
+    let (_, receipt) = structured(
+        &e,
+        "/api/v1/commands/operation.show",
+        &json!({"params":{"operation_id":operation_id}}),
+    )
+    .await;
+    assert_eq!(receipt["refusal"], refusal);
+    assert_eq!(structured(&e, route, &malformed).await, (status, refusal));
+    let (status, conflict) = structured(&e, route, &json!({"params":params})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert!(
+        conflict["message"]
+            .as_str()
+            .unwrap()
+            .contains("operation ID already used"),
+        "{conflict}"
+    );
+
+    // Before this fix, outer + params operation IDs could retain a refusal.
+    // Keep the original params digest so those receipts still replay exactly.
+    let operation_id = Uuid::new_v4();
+    let mut params = json!({"service":"postgres","operation_id":operation_id});
+    params.sort_all_objects();
+    let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&params).unwrap()));
+    let legacy = json!({"error":"invalid_request","message":"Invalid workspace request body"});
+    let attempt: Uuid = serde_json::from_value(e.binding["attempt_id"].clone()).unwrap();
+    sqlx::query("INSERT INTO task_workspace_request_operations(attempt_id,operation_id,request_digest,http_status,response) VALUES($1,$2,$3,422,$4)")
+        .bind(attempt).bind(operation_id).bind(digest).bind(&legacy)
+        .execute(&e.pool).await.unwrap();
+    let request = json!({"operation_id":operation_id,"params":params});
+    assert_eq!(
+        structured(&e, route, &request).await,
+        (StatusCode::UNPROCESSABLE_ENTITY, legacy)
+    );
+    let changed = json!({"operation_id":operation_id,"params":{"service":"postgres"}});
+    assert_eq!(
+        structured(&e, route, &changed).await.0,
+        StatusCode::CONFLICT
+    );
+
+    // Parameters at the top level are not a CommandRequest; say which field.
+    let (status, refusal) = structured(
+        &e,
+        route,
+        &json!({"target_project_id":target,"access":"read"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refusal}");
+    assert_eq!(refusal["code"], "invalid_request");
+    assert!(
+        refusal["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown field `access`"),
+        "{refusal}"
+    );
     git.abort();
 }

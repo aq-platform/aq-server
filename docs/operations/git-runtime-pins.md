@@ -6,7 +6,7 @@ Every input is selected by an exact protected identity:
 
 | Input | Pin | Where |
 | --- | --- | --- |
-| aq-worker source | `d7e5762bd4e207964b7685e40546a7b34f86d441` on aq-worker `main`, archive `c4a0133d…` | `vendor/worker-candidate.json`, vendored archive |
+| aq-worker source | `c6dc09e0d0296757ec06e6434a408e6044aeec07` on aq-worker `main`, archive `1cf7f782…` (rebuilt from the AQ checkout without Git, not a byte-exact `git archive`; see `archive_command`) | `vendor/worker-candidate.json`, vendored archive |
 | aq-git source | `71a9f7bd3edf807403d548492361b75c4c70a89e` on aq-git `main`, archive `711d850f…` | `vendor/git-candidate.json`, fetched in the build |
 | aq-git executable | built per image from that source; identity in its attestation | `/usr/share/agent-q/aq-git-build.json` |
 | Git | 2.56.0 source release `26c56c29…` | vendored `vendor/aq-git-0.2.0/git-2.56.0.tar.xz` |
@@ -20,8 +20,9 @@ pin is current. The worker image carries that file as
 again.
 
 The protected checks behind each pin are listed under `protected_checks` in
-the manifests: aq-git correctness run 50299512293, aq-worker tests and packaged
-native Git workspaces run 50356327197, and build/publish run 50356327233. Worker
+the manifests: aq-git correctness run 50299512293. The aq-worker pin
+`c6dc09e0` lists none yet; its protected aq-worker runs were not available when
+it was vendored. Worker
 CI proves the worker's own image. Product qualification still needs the
 product image checks below.
 
@@ -40,7 +41,8 @@ python3 scripts/refresh-runtime-inputs.py --git /path/to/git-2.56.0 aq-git \
 
 `worker` refuses a revision that is not on aq-worker's protected `main`. It then
 replaces `vendor/aq-worker-source.tar.gz`, updates `worker-candidate.json` and
-its checksum, and re-derives the shared session sources
+its checksum, refreshes the public contract sources and their inventories,
+and re-derives the shared session sources
 (`vendor/aq-manual-session-0.1.0` and friends). `aq-git` refetches the aq-git
 archive and the Git LFS release and checks them against the worker's pin and
 aq-git's protected `main`. It rewrites `vendor/git-candidate.json` and
@@ -49,6 +51,16 @@ regenerates the build stages. `caps.json` is the output of
 replaces the pinned capability contract, which the image check compares
 exactly. Without `--capabilities` the previous contract is kept, and a changed
 contract fails the image check.
+
+Public contract refresh preserves server dependency manifests and refuses a
+changed upstream package version, manifest, source inventory, or locally
+edited contract. Those need an explicit dependency update before refreshing.
+The worker command also derives `vendor/worker-native-sources.sha256` from the
+archive. The candidate check and worker image build verify these production
+entry points and LFS/submodule transport files before compilation; the image
+retains that inventory. The X6r prerequisite merges, protected checks and
+unchanged production source hashes are recorded in
+[`X6r-worker-source-evidence.json`](../implementation/X6r-worker-source-evidence.json).
 
 `python3 scripts/refresh-runtime-inputs.py stages [--check]` regenerates (or
 checks) `scripts/Dockerfile.aq-git` and the blocks between
@@ -90,7 +102,9 @@ probe per image as the image user, with `--network none`
   computed independently on the host, and checkout must restore the exact asset
   bytes from the local store. A plain file must survive the same round trip;
 - for the worker image, the packaged worker pin must equal the central
-  candidate.
+  candidate, the worker's embedded manifest and native source inventory must
+  match the selected inputs, and `aq-worker --version` must include the exact
+  selected revision as well as its package version.
 
 Each run writes `git-runtime-qualification.json` beside `evidence.json`. It
 holds the image IDs and repository digests, each image's aq-git attestation,
@@ -102,6 +116,9 @@ artifacts. The release workflow retains it for the pushed digests as
 ## Reproducing
 
 - **Fixture and mocked driver tests** (no Docker, network or credentials):
+  `python3 scripts/test-worker-candidate.py` (public contract refresh,
+  source inventories, obsolete contract reference, edited inputs and official
+  override refusals),
   `python3 scripts/test-git-candidate.py` (manifest, generated stages, stale
   worker pins, fetch by identity from a local fixture repository, protected
   ancestry, refresh/rollback reproducibility, Git LFS release tampering) and

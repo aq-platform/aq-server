@@ -90,6 +90,9 @@ fn show(fake: &Shared, r: &Value, target: &str) -> Outcome {
             .chain(f.extra_refs.iter().map(String::as_str))
             .collect();
         let mut shown = json!({"repository_id":r["repository_id"],"binding_generation":f.generation,"mode":"central","object_format":"sha1","identity":"historical-seed","allowed_refs":allowed,"allowed_targets":allowed,"remote_url":f.remote});
+        if let Some(binding) = &f.binding {
+            shown = binding.clone();
+        }
         shown
             .as_object_mut()
             .unwrap()
@@ -146,14 +149,20 @@ fn binding_update(fake: &Shared, r: &Value, target: &str) -> Outcome {
     }
     let binding = r["params"]["binding"].clone();
     assert_eq!(binding["binding_generation"], f.generation + 1);
-    assert_eq!(binding["allowed_refs"], binding["allowed_targets"]);
+    assert!(
+        binding["allowed_targets"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(target))
+    );
     assert!(
         r["params"]["reason"]
             .as_str()
             .is_some_and(|s| !s.is_empty())
     );
     f.generation += 1;
-    f.extra_refs = binding["allowed_targets"]
+    f.binding = Some(binding.clone());
+    f.extra_refs = binding["allowed_refs"]
         .as_array()
         .unwrap()
         .iter()

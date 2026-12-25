@@ -18,6 +18,7 @@ use crate::{
     },
     stable_id,
 };
+use aq_delivery::result_guard::{OWNER_DRAFT, end_owner_draft};
 use aq_playbook_host::model::{EventContract, EventEnvelope};
 use serde_json::Value;
 use sqlx::{Connection, PgConnection, PgPool, Row};
@@ -481,6 +482,13 @@ pub async fn observed(
             .to_owned();
     }
     facts.input_revision = input_revision.to_owned();
+    // New input since the result's attempt was offered starts the count again, once: the next
+    // attempt is offered with that input.
+    if !(facts.input_revision.is_empty() || facts.attempt_input_revision.is_empty())
+        && facts.input_revision != facts.attempt_input_revision
+    {
+        facts.returns = 0;
+    }
     Ok(host10::read_output(task, version, &work, &facts))
 }
 
@@ -635,27 +643,69 @@ fn moved_pending(moved: &Moved, result: &Uuid) -> Option<Pending> {
     moved.get(result).map(|(pending, _)| *pending)
 }
 
-/// The digest of what a held result of `task` is held under now
+/// The digest of what a result of `task` held for `reason` is held under now
 /// ([`host10::ResultFacts::hold_digest`]): `""`, which no hold digest equals,
 /// when the task's input cannot be read.
 pub async fn hold_digest(
     db: &mut PgConnection,
     operations: &dyn DeliveryOps,
     (workspace, project, task): (Uuid, Uuid, Uuid),
+    reason: &str,
 ) -> Result<String> {
     let Some(input) = operations.task_input(db, workspace, task).await? else {
         return Ok(String::new());
     };
     let mut facts = result_facts(db, task, project, None).await?;
     facts.input_revision = input;
-    Ok(facts.hold_digest())
+    let returns_left = reason == "returns_exhausted"
+        && operations
+            .max_returns(db, project)
+            .await?
+            .is_some_and(|max| max == 0 || u64::from(facts.returns) < max);
+    Ok(facts.hold_digest(returns_left))
 }
 
-/// Held results whose pull request, checks, task input or pending question
-/// changed since their hold was placed or last announced (catalog 2.13.0):
-/// delivery announces them again and its document decides from the new
-/// facts. A hold the server placed (no digest) is not looked at here. Each
-/// is looked at once every `repeat_ms` at most, oldest first.
+/// Marks every held result of each project whose delivery artifact changes to
+/// be announced once: the new document decides holds placed under the old one.
+/// `artifacts` are the (project, binding, digest) about to be projected, so
+/// call it in that transaction, before the projection is replaced. `''` equals
+/// no hold digest; NULL is looked at only on an owner draft hold
+/// ([`moved_holds`]).
+pub async fn reannounce_holds(
+    db: &mut PgConnection,
+    namespace: (Uuid, i64),
+    artifacts: &[(Uuid, String, String)],
+) -> Result<u64> {
+    let projects: Vec<Uuid> = artifacts.iter().map(|a| a.0).collect();
+    let bindings: Vec<&str> = artifacts.iter().map(|a| a.1.as_str()).collect();
+    let digests: Vec<&str> = artifacts.iter().map(|a| a.2.as_str()).collect();
+    let marked = sqlx::query(
+        "UPDATE delivery_decisions d SET facts_digest=''
+         FROM profiled_result_reports r JOIN profiled_launches l USING(attempt_id)
+         WHERE d.decision='held' AND r.report_id=d.result_id
+         AND (l.execution_spec#>>'{lifecycle,project_id}')::uuid IN (
+             SELECT n.project FROM unnest($3::uuid[],$4::text[],$5::text[]) AS n(project,binding,digest)
+             WHERE NOT EXISTS(SELECT 1 FROM playbook_engine_bindings b WHERE b.namespace_id=$1
+                 AND b.generation=$2 AND b.binding=n.binding AND b.artifact=n.digest))",
+    )
+    .bind(namespace.0)
+    .bind(namespace.1)
+    .bind(projects)
+    .bind(bindings)
+    .bind(digests)
+    .execute(db)
+    .await?;
+    Ok(marked.rows_affected())
+}
+
+/// Held results whose pull request, checks, task input, pending question or
+/// room under the return limit (`returns_exhausted`) changed since their hold
+/// was placed or last announced (catalog 2.13.0): delivery announces them
+/// again and its document decides from the new facts. An owner draft hold, which the server places without a digest, is
+/// asked of the forge too, and ends when the draft is gone: the result is then
+/// undecided and announced as such. Any other hold the server placed (no
+/// digest) is looked at only once [`reannounce_holds`] or a retry has marked
+/// it. Each is looked at once every `repeat_ms` at most, oldest first.
 async fn moved_holds(
     db: &mut PgConnection,
     operations: &dyn DeliveryOps,
@@ -666,14 +716,15 @@ async fn moved_holds(
 ) -> Result<Moved> {
     let rows = sqlx::query(
         "SELECT d.task_id,(l.execution_spec#>>'{task,workspace_id}')::uuid AS workspace_id,
-         (l.execution_spec#>>'{lifecycle,project_id}')::uuid AS project_id,a.attempt_id,d.result_id,d.facts_digest
+         (l.execution_spec#>>'{lifecycle,project_id}')::uuid AS project_id,a.attempt_id,d.result_id,COALESCE(d.reason,'') AS reason,
+         COALESCE(d.facts_digest,'') AS facts_digest,d.reason IS NOT DISTINCT FROM $4 AS owner_draft
          FROM delivery_decisions d JOIN profiled_result_heads h ON h.report_id=d.result_id
          JOIN execution_attempts a ON a.attempt_id=h.attempt_id AND a.task_id=d.task_id
          JOIN nodes n ON n.id=a.node_id
          JOIN profiled_launches l ON l.attempt_id=a.attempt_id
          JOIN profiled_authority_hot ah ON ah.attempt_id=a.attempt_id
          LEFT JOIN delivery_tasks t ON t.task_id=d.task_id
-         WHERE d.decision='held' AND d.facts_digest IS NOT NULL AND a.holds_task AND n.revoked_at IS NULL
+         WHERE d.decision='held' AND (d.facts_digest IS NOT NULL OR d.reason=$4) AND a.holds_task AND n.revoked_at IS NULL
          AND ah.state#>>'{stop,kind}'='stopped' AND ah.state->'revoked'='false'::jsonb
          AND ah.state->>'cancellation_id' IS NULL
          AND NOT EXISTS(SELECT 1 FROM profiled_stopped_dispositions x WHERE x.attempt_id=a.attempt_id)
@@ -685,6 +736,7 @@ async fn moved_holds(
     .bind(projects)
     .bind(now_ms.saturating_sub(repeat_ms))
     .bind(i64::from(limit))
+    .bind(OWNER_DRAFT)
     .fetch_all(&mut *db)
     .await?;
     let mut moved = Moved::new();
@@ -697,13 +749,33 @@ async fn moved_holds(
             result_id: row.get("result_id"),
         };
         let at = (pending.workspace_id, pending.project_id, pending.task_id);
-        let digest = hold_digest(db, operations, at).await?;
+        let digest = hold_digest(db, operations, at, row.get("reason")).await?;
         checked(db, pending.task_id, now_ms).await?;
+        if row.get("owner_draft") && owner_draft_ended(db, operations, &pending).await {
+            continue;
+        }
         if !digest.is_empty() && row.get::<&str, _>("facts_digest") != digest {
             moved.insert(pending.result_id, (pending, digest));
         }
     }
     Ok(moved)
+}
+
+/// Whether the forge shows the owner draft that holds `pending` gone, which
+/// ends the hold ([`end_owner_draft`]). A forge that does not answer in time
+/// leaves it for the next look.
+async fn owner_draft_ended(
+    db: &mut PgConnection,
+    operations: &dyn DeliveryOps,
+    pending: &Pending,
+) -> bool {
+    let ended = tokio::time::timeout(Duration::from_secs(2), async {
+        let target = operations.target(pending.project_id).await.ok()??;
+        let delivery = operations.commands().await?;
+        let held = (pending.task_id, pending.result_id);
+        end_owner_draft(db, held, (&delivery, &target)).await.ok()
+    });
+    matches!(ended.await, Ok(Some(true)))
 }
 
 /// Recheck one held result per pass. Failed probes move behind other holds.
@@ -845,8 +917,22 @@ async fn recover_held_delivery(
         let Some(target) = operations.target(project).await? else {
             return Ok(false);
         };
+        // A later generation that only changed Home source approvals keeps the
+        // result's target (task d4894acd).
+        let launched = generation.and_then(|g| g.parse::<u64>().ok());
         if target.git.repository_id != repository
-            || generation != Some(target.git.binding_generation.to_string().as_str())
+            || !match launched {
+                Some(launched) => {
+                    aq_delivery::binding_refs::refs_only(
+                        &mut *db,
+                        repository,
+                        launched,
+                        target.git.binding_generation,
+                    )
+                    .await?
+                }
+                None => false,
+            }
         {
             return Ok(false);
         }
@@ -869,7 +955,7 @@ async fn recover_held_delivery(
             return Ok(false);
         };
         if reason == "publish_conflict" {
-            let recovered = sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM retained_publication_recoveries WHERE report_id=$1 AND evidence#>>'{observation,state}'='published' AND evidence#>>'{identity,head}'=$2)")
+            let recovered = sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM retained_publication_recoveries WHERE report_id=$1 AND evidence#>>'{observation,state}'='published' AND evidence#>>'{identity,head}'=$2) OR EXISTS(SELECT 1 FROM retained_publication_lease_receipts WHERE report_id=$1 AND head=$2)")
                 .bind(row.get::<Uuid,_>("report_id")).bind(head).fetch_one(&mut *db).await?;
             return Ok(recovered || commands.observe_publication(&target, task, head).await.is_some());
         }
@@ -1266,8 +1352,50 @@ pub async fn returned_result_evidence(
     }))
 }
 
-/// Last final PR failure observed by AQ on this result's published head.
+/// What a `not_mergeable` hold on `result` says once its pull request has
+/// merged, and the choice that is left. It only states facts: whether the merge
+/// meets the task's current criteria is its supervisor's decision.
+async fn merged_hold(db: &mut PgConnection, result: Uuid) -> Result<Option<String>> {
+    let merged: Option<(i64, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT COALESCE(m.pull_request,pr.number),m.merge_sha,s.reason FROM delivery_decisions d
+         LEFT JOIN LATERAL (SELECT pull_request,merge_sha FROM delivery_merge_evidence
+           WHERE result_id=d.result_id ORDER BY observed_at_ms LIMIT 1) m ON TRUE
+         LEFT JOIN delivery_pull_requests pr ON pr.task_id=d.task_id AND pr.state='merged'
+           AND EXISTS(SELECT 1 FROM playbook_host_operations o WHERE o.subject_id=d.task_id::text
+             AND o.command_name='pull_request.merge' AND o.request->>'pull_request'=pr.number::text
+             AND o.request#>>'{result_ready,result_id}'=d.result_id::text)
+         LEFT JOIN profiled_auto_settlements s ON s.report_id=d.result_id AND s.disposition='held'
+         WHERE d.result_id=$1 AND d.decision='held' AND d.reason='not_mergeable'
+           AND (m.pull_request IS NOT NULL OR pr.number IS NOT NULL)",
+    )
+    .bind(result)
+    .fetch_optional(db)
+    .await?;
+    Ok(merged.map(|(number, commit, settlement)| {
+        let settle = match &commit {
+            Some(sha) => format!("attempt.settle_external, naming merge commit {sha} and your reason (it also settles a task whose title, text or criteria were edited since)"),
+            None => "result.delivery.merged, which records the merge first".into(),
+        };
+        let commit = commit.map_or(String::new(), |sha| format!(" as {sha}"));
+        let settlement = match settlement.as_deref() {
+            Some(aq_profiled_state::graph_completion::VERSION_CONFLICT) => {
+                " The task was edited after this result's attempt started, so its completion was refused (graph_version_conflict) and AQ does not complete it by itself.".into()
+            }
+            Some(reason) => format!(" Its completion is held ({reason})."),
+            None => String::new(),
+        };
+        format!(
+            "Pull request #{number} has already merged{commit}: nothing is left to merge.{settlement} The choice left: if the merged work meets the task's current acceptance criteria, settle the task from the merge with {settle}; if it does not, state in a task comment what is still owed."
+        )
+    }))
+}
+
+/// Last final PR failure observed by AQ on this result's published head, or
+/// that the pull request of a `not_mergeable` hold has merged.
 pub async fn held_pr_evidence(db: &mut PgConnection, result: Uuid) -> Result<Option<String>> {
+    if let Some(merged) = merged_hold(db, result).await? {
+        return Ok(Some(merged));
+    }
     let observed: Option<(String, String, String, Uuid, Option<String>, Uuid)> = sqlx::query_as(
         "SELECT o.command_name,o.status,p.head,a.task_id,o.request->>'answer_note',o.operation_id FROM delivery_pushed_results p
          JOIN profiled_result_heads h ON h.report_id=p.report_id JOIN execution_attempts a ON a.attempt_id=h.attempt_id
@@ -1310,14 +1438,31 @@ pub async fn held_pr_evidence(db: &mut PgConnection, result: Uuid) -> Result<Opt
         evidence.push_str(detail);
     }
     if aq_delivery::git_grant::held_report(&mut *db, task).await? == Some(result) {
-        evidence.push_str(
-            " AQ verified that this held result qualifies for repair through task.retry.",
-        );
-        if status == "conflict" {
-            evidence.push_str(" A replacement can integrate current main if the retained task ref and repository binding still match.");
-        }
+        evidence.push(' ');
+        evidence.push_str(&retry_repair(db, task, result).await?);
     }
     Ok(Some(evidence))
+}
+
+/// What `task.retry` does for `result`, the held current result of `task` that
+/// [`aq_delivery::git_grant::held_report`] verified. The notice routes on the same source
+/// conflict predicate as the retry ([`aq_delivery::git_grant::source_conflict`]), and it
+/// claims a repair only when the retry can admit one.
+async fn retry_repair(db: &mut PgConnection, task: Uuid, result: Uuid) -> Result<String> {
+    if !aq_delivery::git_grant::source_conflict(&mut *db, task, result).await? {
+        return Ok("AQ verified that this held result qualifies for repair through task.retry. task.retry reruns delivery without starting a worker, unless an owner supplies a reason to override an exhausted lineage retry budget and authorize replacement.".into());
+    }
+    let question = aq_profiled_state::replacement_sql::pending_owner_question(db, task, None)
+        .await
+        .map_err(|_| crate::Error::Invalid)?;
+    if let Some(question) = question {
+        return Ok(format!(
+            "AQ recorded a source conflict for this held result, but task.retry cannot start its integration attempt while owner question {question} is pending ({}). Answer the question first; task.retry then admits one integration attempt.",
+            aq_profiled_state::replacement_sql::OWNER_QUESTION_PENDING
+        ));
+    }
+    // `swarm_concurrency_limit_reached` is aq-swarm-settings' admission ceiling code.
+    Ok("AQ verified that this held result qualifies for repair through task.retry. task.retry admits one integration attempt from the retained task branch head to integrate current main if the retained task ref and repository binding still match; it does not rerun delivery, and repeating it admits no second attempt. If the task's route has no admission capacity, that attempt waits as swarm_concurrency_limit_reached on task.work and task.delivery.show, and AQ starts it when capacity frees, without another task.retry.".into())
 }
 
 /// What a merge operation's recorded queue removal says about who made it.
@@ -1580,6 +1725,8 @@ fn result_event_id(
 
 /// The last emitted event has a stable key even before its payload fans out.
 /// A missing row or a legacy acknowledgement uses the work.read history.
+/// A held event (`unknown`) is outstanding: a retry delivers it, so a
+/// second event for the same result would become a second run.
 async fn event_outstanding(
     db: &mut PgConnection,
     namespace: (Uuid, i64),
@@ -1587,11 +1734,10 @@ async fn event_outstanding(
 ) -> Result<Option<(bool, bool)>> {
     let status = sqlx::query_as::<_, (Option<bool>, bool)>(
         "SELECT CASE
-           WHEN status='pending' OR (status='engine_accepted' AND NOT fanout_complete) THEN TRUE
+           WHEN status IN ('pending','unknown') OR (status='engine_accepted' AND NOT fanout_complete) THEN TRUE
            WHEN status='engine_accepted' AND jsonb_typeof(engine_receipt->'runs')='array' THEN
              EXISTS (SELECT 1 FROM jsonb_array_elements_text(engine_receipt->'runs') AS r(id)
                      WHERE NOT playbook_run_finished($1,$2,r.id))
-           WHEN status='unknown' THEN FALSE
          END, fanout_complete
          FROM playbook_outbox
          WHERE namespace_id=$1 AND generation=$2 AND producer='aq.host.bridge@1' AND event_id=$3",
