@@ -10,10 +10,10 @@ use crate::{
         authority::{self, Policy},
         profiled::{Retention, Status},
     },
-    profiled_execution::{human_results, settlement},
+    profiled_execution::settlement,
 };
 use aq_dashboard_contract::overview::{
-    AttentionDescription, Contribution, OverviewSources, attention, total, unavailable,
+    AttentionDescription, Contribution, OverviewSources, attention, complete, total, unavailable,
 };
 use serde_json::Value;
 use sqlx::Row;
@@ -147,11 +147,12 @@ pub(super) async fn overview(
             .cmp(&a.at.0)
             .then_with(|| a.subject.id.cmp(&b.subject.id))
     });
+    let partial = !data.sources.iter().all(complete);
     let mut reply = envelope(
         state,
         scope,
         data,
-        Some("See per-source coverage; unavailable owners do not contribute zero"),
+        partial.then_some("See per-source coverage; unavailable owners do not contribute zero"),
     )?;
     reply.pending_operations = pending;
     Ok(reply)

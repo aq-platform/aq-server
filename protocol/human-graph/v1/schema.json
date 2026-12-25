@@ -3600,6 +3600,7 @@
               "original_launch_evidence_reconciled",
               "closed_launch_settlement",
               "stopped_result_reconciled",
+              "worker_poll",
               "owner_lineage_decision",
               "launch_overdue_settlement"
             ]

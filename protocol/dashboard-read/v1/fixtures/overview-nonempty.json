@@ -8,7 +8,7 @@
     "attention": [
       {
         "action": null,
-        "id": "decision:abd7887d-48f1-4db2-bb87-fc6f39dbd8ed:00000000-0000-0000-0000-000000000001",
+        "id": "decision:54c9ef43-1c3d-4e64-856f-fb8c4d90696d:00000000-0000-0000-0000-000000000001",
         "impact": "Review the owning record for current context",
         "kind": "decision",
         "project": {
@@ -18,7 +18,7 @@
         "reason": "An eligible owner can review this pending decision",
         "since": null,
         "subject": {
-          "id": "abd7887d-48f1-4db2-bb87-fc6f39dbd8ed",
+          "id": "54c9ef43-1c3d-4e64-856f-fb8c4d90696d",
           "revision": "1",
           "type": "decision"
         },
@@ -29,12 +29,13 @@
           "kind": "question.answer",
           "label": "Answer",
           "subject": {
-            "id": "5b0f3c4e-8a61-4d2f-9e37-2c1d7a9b6e10",
+            "id": "0485a787-9ecf-4197-b989-e7c0dd345321",
             "revision": "1",
             "type": "question"
           }
         },
-        "id": "question:5b0f3c4e-8a61-4d2f-9e37-2c1d7a9b6e10:00000000-0000-0000-0000-000000000001",
+        "dismissible": true,
+        "id": "question:0485a787-9ecf-4197-b989-e7c0dd345321:00000000-0000-0000-0000-000000000001",
         "impact": "The task waits for your answer",
         "kind": "question",
         "project": {
@@ -47,13 +48,13 @@
             "SQLite"
           ],
           "recommended_choice": "SQLite",
-          "task_id": "9d2e6a71-3c4b-4f58-8a19-0b7c5e2d4f63",
+          "task_id": "00000000-0000-0000-0000-000000000003",
           "text": "Which database should the migration target?"
         },
         "reason": "Which database should the migration target?",
         "since": "1970-01-01T00:16:40.000Z",
         "subject": {
-          "id": "5b0f3c4e-8a61-4d2f-9e37-2c1d7a9b6e10",
+          "id": "0485a787-9ecf-4197-b989-e7c0dd345321",
           "revision": "1",
           "type": "question"
         },
@@ -62,7 +63,7 @@
     ],
     "counts": {
       "needs_you": {
-        "accuracy": "estimated",
+        "accuracy": "exact",
         "value": 2
       },
       "ready": {
@@ -101,8 +102,8 @@
           "label": "Synthetic authority fixture"
         },
         "subject": {
-          "id": "ae2dde95-086d-4a5b-ad60-f877e404a807",
-          "revision": "sha256:cfb9d52c2ba0a0a9b34957d5e6b5163bc218bbd34bf1028255b1c3e7cb80b0fc",
+          "id": "19602965-cb9b-4eb3-8905-4fc9f127226b",
+          "revision": "sha256:c83ff93a55fc540e9a219193e2c509e923d954368afc0103ffbc80d737a17256",
           "title": "Recorded process result",
           "type": "result"
         }
@@ -160,11 +161,10 @@
       },
       {
         "coverage": {
-          "reason": "sampled_code_review_decisions; decision_transition_time_unavailable",
-          "state": "partial"
+          "state": "complete"
         },
         "observation": {
-          "coverage": "partial",
+          "coverage": "complete",
           "fresh_until": "1970-01-01T00:16:45.000Z",
           "observed_at": "1970-01-01T00:16:40.000Z",
           "quality": "reported",
@@ -176,7 +176,7 @@
         },
         "source": "reviews",
         "total": {
-          "accuracy": "estimated",
+          "accuracy": "exact",
           "value": 1
         }
       },
@@ -200,20 +200,16 @@
       },
       {
         "coverage": {
-          "reason": "recorded_native_results_only",
-          "state": "partial"
+          "state": "complete"
         },
         "observation": {
-          "coverage": "partial",
+          "coverage": "complete",
           "fresh_until": "1970-01-01T00:16:45.000Z",
           "observed_at": "1970-01-01T00:16:40.000Z",
           "quality": "reported",
           "source": "results"
         },
-        "project": {
-          "id": "00000000-0000-0000-0000-000000000001",
-          "label": "Synthetic authority fixture"
-        },
+        "project": null,
         "source": "results",
         "total": {
           "accuracy": "exact",
@@ -240,11 +236,10 @@
       },
       {
         "coverage": {
-          "reason": "dashboard_journal_only",
-          "state": "partial"
+          "state": "complete"
         },
         "observation": {
-          "coverage": "partial",
+          "coverage": "complete",
           "fresh_until": "1970-01-01T00:16:45.000Z",
           "observed_at": "1970-01-01T00:16:40.000Z",
           "quality": "reported",
@@ -267,7 +262,7 @@
     "source": "aq_dashboard_read"
   },
   "pending_operations": [],
-  "request_id": "6b473d63-1e23-49ec-bf8b-15803412a0b7",
+  "request_id": "4e5bc622-e4ec-4385-bc89-2cfdd2ec3b93",
   "scope": {
     "kind": "all_authorized"
   },
