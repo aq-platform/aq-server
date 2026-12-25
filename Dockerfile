@@ -70,9 +70,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,sharing=locked,target=/build/target \
     case "$CARGO_PROFILE" in dev|test|bench) echo "unsupported CARGO_PROFILE=$CARGO_PROFILE" >&2; exit 1;; esac \
     && find crates vendor protocol -type f -exec touch {} + \
-    && AQ_IMAGE_STATE_FORMAT="${AQ_STATE_FORMAT}" cargo build --locked --profile "$CARGO_PROFILE" -p aq-server --bin aq-server ${CARGO_FEATURES:+--features $CARGO_FEATURES} \
+    && AQ_IMAGE_STATE_FORMAT="${AQ_STATE_FORMAT}" cargo build --locked --profile "$CARGO_PROFILE" -p aq-server --bin aq-server -p aq-host-control --bin aq-host-control ${CARGO_FEATURES:+--features $CARGO_FEATURES} \
     && mkdir -p /out \
-    && cp "target/$CARGO_PROFILE/aq-server" /out/
+    && cp "target/$CARGO_PROFILE/aq-server" "target/$CARGO_PROFILE/aq-host-control" /out/
 
 FROM debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3 AS runtime
 # python3: delivery's branch.renumber_migrations runs the default branch's
@@ -100,6 +100,12 @@ LABEL org.opencontainers.image.title="agent-q-server" \
       io.agent-q.state-format="${AQ_STATE_FORMAT}" \
       io.agent-q.supervisor-features="${CARGO_FEATURES}"
 COPY --from=build /out/aq-server /usr/local/bin/aq-server
+# The host's side of server.deploy ships with the release it deploys; the host
+# copies this directory out once the release is healthy (scripts/release.py).
+COPY scripts/release.py scripts/roll.py scripts/log-build.py scripts/deploy.py scripts/release-pair.py \
+     scripts/release-images.py scripts/worker-rollout.py scripts/watchdog.py scripts/Dockerfile.supervisor-release \
+     /usr/share/agent-q/host-control/
+COPY --from=build /out/aq-host-control /usr/share/agent-q/host-control/aq-host-control
 COPY --from=aq-git-build /out/aq-git /usr/local/bin/aq-git
 COPY --from=aq-git-build /out/aq-git-build.json /usr/share/agent-q/aq-git-build.json
 COPY --from=git-build /opt/aq-git-runtime /opt/aq-git-runtime

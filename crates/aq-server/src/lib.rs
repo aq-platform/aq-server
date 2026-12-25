@@ -639,6 +639,7 @@ async fn run_with_listeners_and_dashboard(
         tokio::spawn(checkpoint_feedback::run(state.clone(), rx.clone()));
     let expiry_task = tokio::spawn(profiled_execution::expiry::run(state.clone(), rx.clone()));
     let source_gc_task = tokio::spawn(source_retention::gc::run(state.clone(), rx.clone()));
+    tokio::spawn(source_retention::admission::run(state.clone(), rx.clone()));
     let login_sync_task = tokio::spawn(credential_reload::run(state.clone(), rx.clone()));
     tokio::spawn(aq_delivery::repository_onboarding::app::rotate(
         state.store.pool.clone(),

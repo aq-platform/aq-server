@@ -1,0 +1,42 @@
+# scripts/watchdog.py: brings PostgreSQL and the AQ server back when AQ cannot.
+# See docs/operations/host-control.md, "Watchdog". Commands are argument vectors
+# (no shell). Every path is absolute.
+
+# In memory, so that a full disk cannot stop it (the unit's RuntimeDirectory).
+state_file = "/run/user/1000/aq-watchdog/state.json"
+# host-control's spool_dir and release.toml's server_lock: nothing is done while
+# an operation is open or the lock is held.
+spool_dir = "/var/lib/aq/host-control"
+server_lock = "/var/lib/aq/host-control/server.lock"
+
+# The policy, with its defaults. 0 switches a line off.
+interval_secs = 60            # time between checks; the timer fires each minute. 0: no checks
+failures_before_restart = 3   # bad checks in a row before a restart. 0: tell only, never restart
+max_restarts = 3              # restarts of one service in the window. 0: no bound
+restart_window_secs = 3600    # 0: no bound
+max_event_lag_secs = 1800     # age of the oldest unprocessed event. 0: not checked
+min_free_gib = 32             # AQ starts no agent below 32. 0: never clean up
+keep_dumps = 10               # newest deploy dumps kept. 0: remove none
+command_timeout_secs = 120    # the longest one command may run; above 0
+
+# The disk: oldest dumps first, then these commands, until there is room.
+disk_path = "/var/lib/aq"
+backups_dir = "/var/lib/aq/backups"
+# Only the sandbox daemon's exited containers. Never prune the daemon that runs
+# the AQ stack: a stopped PostgreSQL container is an exited container.
+# free_commands = [["podman", "--url", "unix:///run/user/1000/aq-sandbox/podman.sock", "container", "prune", "--force", "--filter", "until=24h"]]
+
+# Exit 0: up. Exit 75: still starting or recovering, which is never interrupted.
+database_probe = ["docker", "exec", "aq-postgres-1", "sh", "-c", "pg_isready -q -U agent_q; s=$?; [ $s = 1 ] && exit 75; exit $s"]
+database_restart = ["docker", "restart", "aq-postgres-1"]
+ready_url = "http://127.0.0.1:8080/readyz"
+server_restart = ["docker", "restart", "aq-server-1"]
+# Prints the age in seconds of the oldest event not yet processed.
+event_lag = ["docker", "exec", "aq-postgres-1", "sh", "-c", """
+export PGPASSWORD="$(cat /run/secrets/postgres_password)"
+exec psql -XAtqw -U agent_q -d agent_q -c "SELECT COALESCE(floor(extract(epoch FROM now()) - min(created_at_ms) / 1000.0), 0) FROM playbook_outbox WHERE status='pending' OR (status='engine_accepted' AND NOT fanout_complete)"
+"""]
+
+# A file that holds only a Discord webhook URL (mode 0600). Without it notices
+# go to the journal only.
+# webhook_file = "/etc/aq/watchdog-webhook"

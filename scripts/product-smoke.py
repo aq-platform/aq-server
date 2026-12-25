@@ -220,9 +220,12 @@ class Fixture:
             shutil.copy2(ROOT / name, snapshot / name)
         for name in ["crates", "vendor", "protocol"]:
             shutil.copytree(ROOT / name, snapshot / name)
-        # Dockerfile.worker installs the worker volume initializer from scripts/.
+        # Dockerfile.worker installs the worker volume initializer from scripts/, and the server
+        # stage whatever its own COPY instructions name there (the host's side of server.deploy).
         (snapshot / "scripts").mkdir()
-        shutil.copy2(ROOT / "scripts/worker-init-volumes.sh", snapshot / "scripts/worker-init-volumes.sh")
+        copies = re.findall(r"^COPY (?!--from)(?:.*\\\n)*.*", (ROOT / "Dockerfile").read_text(), re.M)
+        for name in {"worker-init-volumes.sh", *(n for c in copies for n in re.findall(r"\bscripts/(\S+)", c))}:
+            shutil.copy2(ROOT / "scripts" / name, snapshot / "scripts" / name)
         inventory = {str(p.relative_to(snapshot)): sha(p.read_bytes()) for p in sorted(snapshot.rglob("*")) if p.is_file()}
         self.record["source_inventory"] = inventory
         self.record["source_tree_sha256"] = sha(canonical(inventory))

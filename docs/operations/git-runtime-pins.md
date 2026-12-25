@@ -82,6 +82,20 @@ deployed images, select the previous release's digests from its
 candidates and attestations. Follow the worker's rollback procedure for state:
 stop admission, keep the state volume, and reconcile before offering work.
 
+## Admission limits of the central aq-git
+
+The seven admission limits of aq-git (`max_child_waiters`, `max_connections`,
+`max_admitted_requests`, `max_read_requests`, `max_sync_requests`,
+`max_mutation_requests`, `max_heavy_operations`; 0 means no limit) are the
+Setting `global.git_admission_limits`. Its defaults are aq-git's own. aq-git
+keeps them in memory only, so the server sends the whole set with
+`service.limits` when it starts, when the Setting changes, and whenever
+`capabilities.limits.admission` differs from the Setting, which it checks once a
+minute (a restarted aq-git is back on its defaults). An aq-git from before
+`service.limits` answers `unsupported_feature` and keeps the limits of its
+`git_limits.json`; that is not an error. The process limits of aq-git
+(`max_children`, memory, output, `timeout`) stay in `git_limits.json`.
+
 ## Image checks
 
 `scripts/smoke` and `scripts/execution-smoke` (`product-smoke.py`) run one

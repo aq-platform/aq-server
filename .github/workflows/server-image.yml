@@ -34,9 +34,8 @@ env:
   SUPERVISOR_REPO: ghcr.io/aq-platform/aq-supervisor-host
   # The compile-time epic flags aq runs with. Drop one here when its epic
   # is confirmed and the flag is removed (docs/operations/epic-feature-retirement.md).
-  # The host release adapter pins this exact string: change PRODUCTION_FEATURES
-  # in scripts/release-pair.py with it (CI checks) and have the owner update the
-  # adapter before the deploy (docs/operations/host-control.md).
+  # Change PRODUCTION_FEATURES in scripts/release-pair.py with it (CI checks).
+  # The host reads the string from the image label (scripts/release.py).
   # supervisor_full_access is a host-adapter compatibility flag with no code
   # gated on it: both images' io.agent-q.supervisor-features label must stay
   # this exact string until the host-owned release adapter expects otherwise

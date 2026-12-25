@@ -1148,6 +1148,38 @@ async fn release_checks_need_a_full_commit_and_their_configuration() {
     assert!(all["operations"].as_array().unwrap().is_empty());
 }
 
+/// `server.logs` through the real host side: a bounded tail with a credential
+/// removed, the list of sources, and no operation recorded for either.
+#[tokio::test]
+async fn a_host_log_is_read_bounded_and_redacted_through_the_command() {
+    use aq_host_control::logs;
+    let f = started().await;
+    let log = f.forge.path().join("worker.log");
+    let secret = ["ghs", "_", "A1b2C3d4E5f6G7h8I9j0"].concat();
+    let text = format!("older\nguardian exited\nfetch with {secret}\n");
+    std::fs::write(&log, text).unwrap();
+    let config: logs::Config = toml::from_str(&format!(
+        "max_lines=2\n[sources]\nworker=['tail','-n','{{lines}}',{log:?}]"
+    ))
+    .unwrap();
+    let read = async {
+        let one = f
+            .call("GET", "/api/server/logs?source=worker&lines=50", None)
+            .await;
+        (one, f.call("GET", "/api/server/logs", None).await)
+    };
+    let ((status, body), (_, list)) = tokio::select! {
+        read = read => read,
+        () = logs::serve(f.spool(), config, Vec::new()) => unreachable!(),
+    };
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["available"], true, "{body}");
+    assert_eq!(body["text"], "guardian exited\nfetch with [redacted]");
+    assert_eq!(list["sources"], json!(["worker"]));
+    let (_, all) = f.call("GET", "/api/server/operations", None).await;
+    assert!(all["operations"].as_array().unwrap().is_empty());
+}
+
 /// Criterion: a restart keeps running attempts. Attempts run on the workers;
 /// the server keeps their state in the database, so the restarted server (a
 /// new connection pool under a new boot) takes the same worker back: it

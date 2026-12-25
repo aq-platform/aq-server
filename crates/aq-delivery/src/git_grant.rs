@@ -312,8 +312,18 @@ pub async fn source_conflict<'e>(
     task: Uuid,
     result: Uuid,
 ) -> sqlx::Result<bool> {
+    Ok(source_conflict_operation(db, task, result).await?.is_some())
+}
+
+/// The earliest delivery operation that recorded [`source_conflict`] for `result`, so that a
+/// receipt can name it.
+pub async fn source_conflict_operation<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    task: Uuid,
+    result: Uuid,
+) -> sqlx::Result<Option<Uuid>> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM playbook_host_operations o
+        "SELECT o.operation_id FROM playbook_host_operations o
          JOIN delivery_pushed_results p ON p.report_id=$2
          JOIN profiled_result_heads h ON h.report_id=p.report_id
          WHERE o.subject_id=$1::uuid::text
@@ -321,11 +331,12 @@ pub async fn source_conflict<'e>(
            AND o.request#>>'{result_ready,attempt_id}'=h.attempt_id::text
            AND COALESCE(o.request->>'result_head',o.request->>'expected_head_sha')=p.head
            AND o.command_name IN ('pull_request.await_checks','pull_request.merge')
-           AND o.status='conflict')",
+           AND o.status='conflict'
+         ORDER BY o.created_at_ms,o.operation_id LIMIT 1",
     )
     .bind(task)
     .bind(result)
-    .fetch_one(db)
+    .fetch_optional(db)
     .await
 }
 
@@ -582,6 +593,22 @@ pub enum PushedRefusal {
     Refused(&'static str),
     /// The database or aq-git is unavailable; the same report may be retried.
     Unavailable,
+    /// aq-git answered `ref.show` with a refusal it does not ask to be sent
+    /// again (for example a binding generation it no longer serves after a
+    /// replacement), or the attempt names no binding generation to ask under:
+    /// the same report cannot be confirmed by waiting for aq-git.
+    GitRefused,
+}
+impl PushedRefusal {
+    /// The typed cause a refusal is logged and answered under.
+    pub fn cause(self) -> &'static str {
+        match self {
+            Self::BadRequest(_) => "pushed_ref_invalid",
+            Self::Refused(_) => "pushed_ref_refused",
+            Self::Unavailable => "aq_git_unavailable",
+            Self::GitRefused => "aq_git_refused",
+        }
+    }
 }
 
 /// Confirms and records what a new result report of `node`'s `attempt` says
@@ -654,10 +681,19 @@ async fn confirm_head(
         .and_then(|g| u64::try_from(g).ok());
     let target = GitTarget {
         repository_id: row.get("repository_id"),
-        binding_generation: generation.ok_or(PushedRefusal::Unavailable)?,
+        binding_generation: generation.ok_or(PushedRefusal::GitRefused)?,
     };
     let head = git.show_ref(&target, &task_ref).await;
-    let head = head.map_err(|_| PushedRefusal::Unavailable)?;
+    let head = head.map_err(|failure| {
+        tracing::warn!(repository_id = %target.repository_id,
+            binding_generation = target.binding_generation, %task_ref, code = %failure.code,
+            transient = failure.transient, "aq-git did not confirm the pushed task ref");
+        if failure.transient {
+            PushedRefusal::Unavailable
+        } else {
+            PushedRefusal::GitRefused
+        }
+    })?;
     match pushed_at {
         Some(p) if head.as_deref() != Some(p.head.as_str()) => {
             return Err(PushedRefusal::Refused(
@@ -1224,6 +1260,54 @@ pub(crate) async fn push_accepted(
         .header("aq-binding-generation", repo.binding_generation.to_string())
         .body(http_body_util::Full::new(Bytes::from(body)))
         .map_err(|_| Refusal::BadRequest("invalid git request"))?;
+    send_push(socket, request, deadline).await
+}
+
+/// The trusted central re-creation of an absent task ref at `head`, a commit
+/// central aq-git still retains (a checkpoint's retained source transfer): a
+/// receive-pack of an empty pack from the zero id, under a plain grant of
+/// `(base, task_ref)` as a worker's own push has. Git's old-value check
+/// refuses it once the ref exists, so it never moves a ref that is there.
+/// aq-git's hook still checks the pins and refuses an LFS tree. Returns the
+/// report-status text; the caller checks the ref itself.
+pub async fn restore_task_ref(
+    socket: &Path,
+    repo: &GitTarget,
+    (task_ref, base, head): (&str, &str, &str),
+    operation: Uuid,
+    max_push_bytes: u64,
+) -> Result<String, Refusal> {
+    if !task_ref.starts_with(TASK_BRANCH_PREFIX)
+        || !object_id(base)
+        || !object_id(head)
+        || head == ZERO_OID
+    {
+        return Err(Refusal::BadRequest("invalid task ref restore"));
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let body = crate::commands::empty_push(task_ref, ZERO_OID, head);
+    let request = Request::post(format!("/{}/git-receive-pack", repo.repository_id))
+        .header(header::HOST, "aq-git")
+        .header(
+            header::CONTENT_TYPE,
+            "application/x-git-receive-pack-request",
+        )
+        .header("aq-repository", repo.repository_id.to_string())
+        .header("aq-base", base)
+        .header("aq-task-ref", task_ref)
+        .header("aq-max-push-bytes", max_push_bytes.to_string())
+        .header("aq-operation", operation.to_string())
+        .body(http_body_util::Full::new(Bytes::from(body)))
+        .map_err(|_| Refusal::BadRequest("invalid git request"))?;
+    send_push(socket, request, deadline).await
+}
+
+/// Send one receive-pack and read its bounded report-status text.
+async fn send_push(
+    socket: &Path,
+    request: Request<http_body_util::Full<Bytes>>,
+    deadline: Instant,
+) -> Result<String, Refusal> {
     let response = exchange(socket, request, deadline).await?;
     let ok = response.status().is_success();
     let bytes = tokio::time::timeout_at(deadline, response.into_body().collect())

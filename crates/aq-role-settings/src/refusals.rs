@@ -319,6 +319,9 @@ pub enum SourceFailure {
     RetentionInspectionUnavailable,
     ExportCapacityBusy,
     ExportMismatch,
+    /// A replacement's retained base commit is gone: its retention handle no longer holds it,
+    /// and neither central aq-git nor the predecessor's task branch on the remote has it.
+    RetainedSourceUnrecoverable,
 }
 
 impl SourceFailure {
@@ -343,6 +346,7 @@ impl SourceFailure {
             Self::RetentionInspectionUnavailable => "source_retention_inspection_unavailable",
             Self::ExportCapacityBusy => "source_export_capacity_busy",
             Self::ExportMismatch => "source_export_mismatch",
+            Self::RetainedSourceUnrecoverable => "source_retained_source_unrecoverable",
         }
     }
 
@@ -379,6 +383,9 @@ impl SourceFailure {
                 "All source export slots are busy. No new reservation was made; AQ rechecks this task automatically."
             }
             Self::ExportMismatch => "The retained source export failed verification.",
+            Self::RetainedSourceUnrecoverable => {
+                "The replacement's retained base commit can no longer be recovered: its retention handle does not hold it and neither central aq-git nor the predecessor's task branch on the remote has it. AQ holds the task; task.retry with fresh=true starts it from the project's current source."
+            }
         }
     }
 

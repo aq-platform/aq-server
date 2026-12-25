@@ -1348,7 +1348,8 @@ async fn offers(
                         // Every hold names what ends it: end one whose event has happened.
                         let version = versions.get(&task).copied();
                         if let Some(version) = version {
-                            holds::recheck(pool, task, version, at).await;
+                            let under = replacement::under_retry_limit(pool, task).await?;
+                            holds::recheck(pool, task, version, under, at).await;
                         }
                         if holds::paused(pool, task).await {
                             return Ok(Assessment::Blocked(holds::PAUSED));
@@ -1928,9 +1929,13 @@ async fn offers(
             _ => false,
         };
         let retained = retained.filter(|_| !fresh_base);
-        // Export retained source again under the current settings.
-        let repin = (retained.as_ref().map(|r| r.token().request().clone()))
-            .filter(|r| r.project_revision != compiled.frozen.project.revision);
+        // Export retained source again under the current settings, or when central aq-git
+        // lost the predecessor's export (its base is then retained again by commit id).
+        let repin = match retained.as_ref().map(|r| r.token().request().clone()) {
+            Some(r) if r.project_revision != compiled.frozen.project.revision => Some(r),
+            Some(r) if on_heap(|| source::retained_export_lost(state, &r)).await => Some(r),
+            _ => None,
+        };
         let mut export_owner = None;
         let mut invalid_export = false;
         let stop_poll: Result<bool, AppError> = async {

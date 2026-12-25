@@ -563,6 +563,21 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         | "/api/projects/{target}/workspace-requests" => NONE,
         // admin_api.rs::workers, ::status; execution/api.rs::inspect
         "/api/workers" | "/api/status" | "/api/execution/attempts/{id}" => NONE,
+        // server_control/logs.rs::read (`Params`)
+        "/api/server/logs" => {
+            const {
+                &[
+                    opt(
+                        "source",
+                        r#"{"type":"string","minLength":1,"maxLength":128,"description":"A name from sources; omit it to list them"}"#,
+                    ),
+                    opt(
+                        "lines",
+                        r#"{"type":"integer","minimum":1,"maximum":4294967295,"description":"Default and most: the host's max_lines"}"#,
+                    ),
+                ]
+            }
+        }
         // server_control/release_checks.rs::read
         "/api/server/release-checks/{commit}" | "/api/worker-rollouts/{operation}" => NONE,
         // aq-server agent_access.rs::server_deployment
@@ -583,13 +598,11 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         "/api/settings/intelligence-profiles"
         | "/api/settings/selection-defaults"
         | "/api/settings/profiles/limits"
-        | "/api/settings/routing-document"
         | "/api/settings/observation-limits"
         | "/api/settings/node-limits"
         | "/api/settings/authoring-limits"
         | "/api/settings/source-retention-limits"
         | "/api/settings/supervisor-document"
-        | "/api/settings/delivery-document"
         | "/api/settings/delivery-limits"
         | "/api/settings/supervisor-limits"
         | "/api/settings/global-supervisor-document"

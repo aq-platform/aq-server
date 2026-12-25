@@ -10,6 +10,31 @@ fn machine_fixtures_round_trip_and_validate() {
         );
     }
 }
+/// A worker from aq-worker 563c68aa on adds `disk_capacity`; the server refused the whole
+/// report for it, and with it the node's load and slots.
+#[test]
+fn disk_capacity_is_optional_and_kept() {
+    let without: serde_json::Value = serde_json::from_str(LINUX).unwrap();
+    assert!(without.get("disk_capacity").is_none());
+    let usage = serde_json::json!({"slot_workspaces": 11, "slot_archives": 12, "kept_refs_objects": 13,
+        "harness_bundles": 14, "sandbox_images_caches": 15, "logs": 16});
+    let mut unmeasured = usage.clone();
+    unmeasured["kept_refs_objects"] = serde_json::Value::Null;
+    unmeasured["sandbox_images_caches"] = serde_json::Value::Null;
+    // As the worker serializes them: a floor or measurement it does not know is null.
+    for capacity in [
+        serde_json::json!({"free_bytes": 99, "launch_floor_bytes": 100, "reclaim_margin_bytes": 10,
+            "disk_below_floor": true, "usage": usage}),
+        serde_json::json!({"free_bytes": 99, "launch_floor_bytes": null, "reclaim_margin_bytes": 10,
+            "disk_below_floor": false, "usage": unmeasured}),
+    ] {
+        let mut sent = without.clone();
+        sent["disk_capacity"] = capacity;
+        let report: MachineReport = serde_json::from_value(sent.clone()).unwrap();
+        assert_eq!(report.validate(), Ok(()));
+        assert_eq!(serde_json::to_value(&report).unwrap(), sent);
+    }
+}
 #[test]
 fn machine_validate_rejects_each_rule() {
     let base: MachineReport = serde_json::from_str(LINUX).unwrap();

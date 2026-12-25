@@ -4,8 +4,8 @@ Examples use default deployment names. For an existing installation, preserve
 its configured units, Compose project, images and state paths; see
 [existing host configuration](deployment-name-audit.md#existing-host-configuration).
 
-For normal deploys, use the immutable base described in
-[AQ immutable image preparation](host-control.md#aq-immutable-image-preparation).
+Normal deploys use the published base ([Release scripts](host-control.md#release-scripts))
+and compile nothing on the host.
 The cache policy below applies to release preparations that compile locally.
 
 The AQ release adapter, `~/.local/share/aq/deploy/host-control/release.py`

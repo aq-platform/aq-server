@@ -41,6 +41,30 @@ pub fn migration_collisions(patch: &[u8]) -> Result<Vec<MigrationCollision>, &'s
             _ => {}
         }
     }
+    Ok(paired(head, main))
+}
+
+/// The migration-number collisions between the complete migration listings of
+/// the retained head and main (task a0e401db: a patch too large to read). As in
+/// the patch, a path both listings hold is no collision, and only catalog
+/// migration names count.
+pub fn catalog_collisions(head: &[String], main: &[String]) -> Vec<MigrationCollision> {
+    let numbered = |listing: &[String], other: &[String]| {
+        let mut numbers = BTreeMap::<u32, Vec<String>>::new();
+        for path in listing.iter().filter(|p| !other.contains(p)) {
+            if let Some((number, _)) = migration(path.as_bytes()) {
+                numbers.entry(number).or_default().push(path.clone());
+            }
+        }
+        numbers
+    };
+    paired(numbered(head, main), numbered(main, head))
+}
+
+fn paired(
+    head: BTreeMap<u32, Vec<String>>,
+    main: BTreeMap<u32, Vec<String>>,
+) -> Vec<MigrationCollision> {
     let mut collisions = Vec::new();
     for (number, heads) in head {
         for main_path in main.get(&number).into_iter().flatten() {
@@ -53,7 +77,7 @@ pub fn migration_collisions(patch: &[u8]) -> Result<Vec<MigrationCollision>, &'s
             }
         }
     }
-    Ok(collisions)
+    collisions
 }
 
 #[cfg(test)]
@@ -154,6 +178,29 @@ mod tests {
             .is_empty()
         );
         assert!(collisions(&[], &["0355_dead_node_release_receipts.sql"]).is_empty());
+    }
+
+    #[test]
+    fn complete_listings_find_the_same_collision_as_the_patch() {
+        let path = |name: &str| format!("{DIR}/{name}");
+        let shared = path("0297_slot_release_target.sql");
+        let head = [shared.clone(), path("0298_environment_modules.sql")];
+        let main = [
+            shared,
+            path("0298_delivery_merge_resolutions.sql"),
+            path("0299_retained_publication_stale_markers.sql"),
+            format!("{DIR}/README.md"),
+        ];
+        assert_eq!(
+            catalog_collisions(&head, &main),
+            [MigrationCollision {
+                number: 298,
+                head_path: path("0298_environment_modules.sql"),
+                main_path: path("0298_delivery_merge_resolutions.sql"),
+            }]
+        );
+        assert!(catalog_collisions(&main, &main).is_empty());
+        assert!(catalog_collisions(&[], &main).is_empty());
     }
 
     #[test]

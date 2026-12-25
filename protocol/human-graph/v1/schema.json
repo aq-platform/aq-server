@@ -2997,14 +2997,22 @@
             "maxLength": 96
           },
           "blocker_owner": {
-            "const": "project_owner"
+            "enum": [
+              "project_owner",
+              "repository_maintainer"
+            ]
           },
           "result_id": {
             "type": "string",
             "format": "uuid"
           },
           "wake_condition": {
-            "const": "owner_retry_authorized"
+            "enum": [
+              "owner_retry_authorized",
+              "owner_publication_redispatch",
+              "pull_request_ready_for_review",
+              "forge_branch_matches_result_or_publish_lease"
+            ]
           },
           "attempt_id": {
             "type": [
@@ -3567,6 +3575,7 @@
               "closure_does_not_prove_nonstart",
               "closed_launch_settlement_pending",
               "stopped_result_recovery_pending",
+              "stopped_source_not_found",
               "launch_overdue"
             ]
           },
@@ -3582,7 +3591,8 @@
             "enum": [
               "aq_operator",
               "aq_scheduler",
-              "aq_worker"
+              "aq_worker",
+              "project_supervisor"
             ]
           },
           "wake_condition": {
@@ -3590,6 +3600,7 @@
               "original_launch_evidence_reconciled",
               "closed_launch_settlement",
               "stopped_result_reconciled",
+              "owner_lineage_decision",
               "launch_overdue_settlement"
             ]
           },
@@ -4086,7 +4097,8 @@
           "export_unavailable",
           "retention_inspection_unavailable",
           "export_capacity_busy",
-          "export_mismatch"
+          "export_mismatch",
+          "retained_source_unrecoverable"
         ]
       },
       "HumanOfferRefusalReason": {

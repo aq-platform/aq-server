@@ -95,9 +95,7 @@ pub async fn open_retained_pull_request(
             "opening a pull request needs an operation and actor",
         ));
     }
-    if target.git.repository_id != id.repository_id
-        || target.git.binding_generation != id.binding_generation
-    {
+    if !id.accepts(&mut *pool.acquire().await?, target).await? {
         return Err(DeliveryError::InvalidInput("retained target differs"));
     }
     let task = Task {

@@ -46,6 +46,11 @@ pub fn action(blocker: &str, delivery: bool) -> Option<Action> {
             "start_handoff_fresh",
             "The handed-off attempt ended without saved work that can become its successor's base, so AQ does not start the successor. Read task.work for the predecessor and the handoff reason. If the work should continue, use task.retry with fresh=true (an explicit decision): the next attempt starts from the project's current source and the lost work is not recovered. Never restart from the original base without that decision.",
         ),
+        aq_machine_control::fresh::SOURCE_HOLD => (
+            "project_supervisor",
+            "start_replacement_fresh",
+            "The replacement's retained base commit is no longer held by its retention handle, and neither central aq-git nor the predecessor's task branch on the remote has it, so AQ cannot start the replacement on it. Use task.retry with fresh=true (an explicit decision): the next attempt starts from the project's current configured source and the receipt names the unrecoverable source.",
+        ),
         "source_unavailable" => (
             "project_supervisor",
             "inspect_unavailable_source",
