@@ -4058,6 +4058,7 @@
           "observation_expired",
           "invalid_observation",
           "export_unavailable",
+          "retention_inspection_unavailable",
           "export_capacity_busy",
           "export_mismatch"
         ]

@@ -513,9 +513,19 @@ fn held_slot_commands_match_the_registry_contract() {
 }
 
 async fn report_release_hold(pool: &sqlx::PgPool, node: Uuid) {
-    let boot = Uuid::new_v4();
+    report_hold(pool, node, 3).await;
+}
+
+/// A fresh worker report, on a new boot, that `slot` is held. Returns the boot.
+pub(super) async fn report_hold(pool: &sqlx::PgPool, node: Uuid, slot: u32) -> Uuid {
+    report_hold_on(pool, node, Uuid::new_v4(), slot).await
+}
+
+/// A fresh worker report from `boot` that `slot` is held. Returns the boot.
+pub(super) async fn report_hold_on(pool: &sqlx::PgPool, node: Uuid, boot: Uuid, slot: u32) -> Uuid {
     sqlx::query(
-        "INSERT INTO delegated_node_boots(node_id,boot_id,registration) VALUES($1,$2,'{}')",
+        "INSERT INTO delegated_node_boots(node_id,boot_id,registration) VALUES($1,$2,'{}')
+         ON CONFLICT(node_id) DO UPDATE SET boot_id=EXCLUDED.boot_id",
     )
     .bind(node)
     .bind(boot)
@@ -535,7 +545,7 @@ async fn report_release_hold(pool: &sqlx::PgPool, node: Uuid) {
         boot_id: boot,
         observed_at_ms: now,
         unavailable: vec![aq_dashboard_contract::UnavailableSlot {
-            slot: 3,
+            slot,
             code: "recovery_exhausted".into(),
             since_ms: now - 5_000,
             identity: None,
@@ -544,6 +554,7 @@ async fn report_release_hold(pool: &sqlx::PgPool, node: Uuid) {
     aq_swarm::machine::record(pool, node, &report, now)
         .await
         .unwrap();
+    boot
 }
 
 #[tokio::test]
