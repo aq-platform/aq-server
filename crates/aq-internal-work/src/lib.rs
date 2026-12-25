@@ -15,6 +15,7 @@ pub mod settings_backend;
 pub mod store;
 pub mod validate;
 
+use aq_role_settings::authoring::AuthoringLimits;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -34,10 +35,6 @@ pub const DEADLINE_MS: std::ops::RangeInclusive<u64> = 1_000..=900_000;
 pub const AGENT_DEADLINE_MS: std::ops::RangeInclusive<u64> = 1_000..=1_800_000;
 /// Allowed [`AgentWork::max_turns`].
 pub const AGENT_MAX_TURNS: std::ops::RangeInclusive<u32> = 1..=400;
-/// Most files [`AgentWork::files`] may hold.
-pub const AGENT_MAX_FILES: usize = 256;
-/// Most bytes of [`AgentWork::files`], paths and contents together.
-pub const AGENT_FILES_BYTES: usize = 4 * 1024 * 1024;
 /// The file in the workspace an agent's answer is read from; it is the raw
 /// answer `validate::answer` checks, at most `Request::max_output_bytes`.
 pub const AGENT_OUTCOME: &str = "out/outcome.json";
@@ -241,7 +238,7 @@ pub struct Request {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentWork {
     /// Workspace files by relative path (`/`-separated, no `.` or `..`
-    /// segment), at most [`AGENT_MAX_FILES`] of at most [`AGENT_FILES_BYTES`].
+    /// segment), within [`AgentWork::check_size`] when submitted.
     pub files: BTreeMap<String, String>,
     /// Within [`AGENT_MAX_TURNS`].
     pub max_turns: u32,
@@ -252,16 +249,32 @@ impl AgentWork {
         if !AGENT_MAX_TURNS.contains(&self.max_turns) {
             return Err(invalid("agent max_turns must be between 1 and 400"));
         }
-        if self.files.len() > AGENT_MAX_FILES {
-            return Err(invalid("agent work has more than 256 files"));
-        }
-        let bytes: usize = self.files.iter().map(|(p, c)| p.len() + c.len()).sum();
-        if bytes > AGENT_FILES_BYTES {
-            return Err(invalid("agent files exceed 4 MiB"));
-        }
         self.files
             .keys()
             .try_for_each(|path| self.validate_path(path))
+    }
+
+    /// Holds the files to the Settings `global.authoring_limits.workspace_files`
+    /// and `workspace_bytes`; 0 is no limit.
+    pub fn check_size(&self, limits: &AuthoringLimits) -> Result<()> {
+        let files = self.files.len() as u64;
+        let bytes: usize = self.files.iter().map(|(p, c)| p.len() + c.len()).sum();
+        for (name, unit, value, most) in [
+            ("workspace_files", "files", files, limits.workspace_files),
+            (
+                "workspace_bytes",
+                "bytes of files",
+                bytes as u64,
+                limits.workspace_bytes,
+            ),
+        ] {
+            if most != 0 && value > most {
+                return Err(Error::Invalid(format!(
+                    "agent work has {value} {unit}; the Setting global.authoring_limits.{name} allows {most} (0 is no limit)"
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn validate_path(&self, path: &str) -> Result<()> {
@@ -634,7 +647,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_work_allows_thirty_minutes_and_bounds_its_files() {
+    fn agent_work_allows_thirty_minutes_and_bounds_its_paths() {
         let ok = agent_request(
             &[("doc.md", "# Doc"), ("guide/language.md", "x")],
             200,
@@ -684,18 +697,30 @@ mod tests {
                 .validate()
                 .is_ok()
         );
-        let big = "x".repeat(AGENT_FILES_BYTES);
-        assert!(
-            agent_request(&[("big", &big)], 1, 60_000)
-                .validate()
-                .is_err()
-        );
-        let many: Vec<(String, String)> = (0..=AGENT_MAX_FILES)
-            .map(|i| (format!("f{i}"), String::new()))
-            .collect();
-        let many: Vec<(&str, &str)> = many.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
-        assert!(agent_request(&many, 1, 60_000).validate().is_err());
-        assert!(agent_request(&many[1..], 1, 60_000).validate().is_ok());
+    }
+
+    #[test]
+    fn the_settings_bound_an_agents_files_and_zero_is_no_limit() {
+        let many: Vec<String> = (0..300).map(|i| format!("f{i:03}")).collect();
+        let many: Vec<(&str, &str)> = many.iter().map(|path| (path.as_str(), "text")).collect();
+        let work = agent_request(&many, 1, 60_000).agent.unwrap();
+        // More files than the 256 a compile was once held to.
+        assert!(work.check_size(&AuthoringLimits::default()).is_ok());
+        let limits = |workspace_files, workspace_bytes| AuthoringLimits {
+            workspace_files,
+            workspace_bytes,
+            ..Default::default()
+        };
+        // 300 files of a 4 byte path and 4 bytes of text.
+        assert!(work.check_size(&limits(300, 2_400)).is_ok());
+        assert!(work.check_size(&limits(0, 0)).is_ok());
+        for (low, name) in [
+            (limits(299, 0), "workspace_files allows 299"),
+            (limits(0, 2_399), "workspace_bytes allows 2399"),
+        ] {
+            let refused = work.check_size(&low).unwrap_err().to_string();
+            assert!(refused.contains(name), "{refused}");
+        }
     }
 
     #[test]
