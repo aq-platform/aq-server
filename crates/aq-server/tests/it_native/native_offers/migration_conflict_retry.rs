@@ -8,6 +8,12 @@
 //! a conflict a reasoned retry still reruns delivery; a conflict asserted with
 //! `source_conflict` that cannot be shown is refused with a typed code, never re-held.
 //!
+//! Task a0e401db (27ccd63b, PR #784): the same retry for a result held on `publish_conflict`
+//! whose conflict delivery recorded itself (`pull_request.await_checks` answered `conflict` on
+//! the retained head), and for a retained head so far behind main that `diff.patch` refuses
+//! with `limit_exceeded`: the migration directory listings of both commits are compared
+//! instead. A refusal names the evidence that was missing.
+//!
 //! The real retry, poll and delivery-show routes run against central Git through a socket
 //! that answers `diff.patch` with a real `git diff --binary --full-index` patch from the
 //! retained head to main; the delivery facts of the held result are synthetic, as in
@@ -49,9 +55,14 @@ fn git(dir: &Path, args: &[&str]) -> Vec<u8> {
     assert!(out.status.success(), "{args:?}");
     out.stdout
 }
-/// The real full-index patch from a retained head that adds `head` to a main that adds
-/// `main`, both from one base.
-fn patch(head: &str, main: &str) -> Vec<u8> {
+/// A real repository: one base, a task commit that adds the migration `head` and a main
+/// commit that adds `main`.
+struct Fixture {
+    dir: tempfile::TempDir,
+    task: String,
+    main: String,
+}
+fn fixture(head: &str, main: &str) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path();
     let write = |name: &str, text: &str| {
@@ -75,13 +86,61 @@ fn patch(head: &str, main: &str) -> Vec<u8> {
     git(p, &["checkout", "-q", "main"]);
     write(main, "-- main\n");
     let main = commit();
-    git(p, &["diff", "--binary", "--full-index", &task, &main])
+    Fixture { dir, task, main }
+}
+/// The real full-index patch from a retained head that adds `head` to a main that adds
+/// `main`, both from one base.
+fn patch(head: &str, main: &str) -> Vec<u8> {
+    let f = fixture(head, main);
+    git(
+        f.dir.path(),
+        &["diff", "--binary", "--full-index", &f.task, &f.main],
+    )
+}
+
+/// aq-git's `tree` answer from the fixture (`git ls-tree`): the retained head reads as the
+/// fixture's task commit and [`MAIN`] as its main commit. A listing longer than `limit` is
+/// truncated.
+fn tree(f: &Fixture, head: &str, params: &Value) -> Value {
+    let oid = params["oid"]["hex"].as_str().unwrap();
+    let oid = match oid {
+        _ if oid == head => f.task.as_str(),
+        MAIN => f.main.as_str(),
+        other => other,
+    };
+    let listed = String::from_utf8(git(f.dir.path(), &["ls-tree", oid])).unwrap();
+    let wanted = (params["entry"]["value"].as_str())
+        .map(|name| String::from_utf8(hex::decode(name).unwrap()).unwrap());
+    let mut entries: Vec<Value> = (listed.lines())
+        .map(|line| {
+            let (meta, name) = line.split_once('\t').unwrap();
+            let mut meta = meta.split(' ');
+            let (mode, kind, oid) = (meta.next(), meta.next(), meta.next());
+            json!({"path":{"encoding":"utf8","value":name},"mode":mode,"type":kind,
+                "oid":{"algorithm":"sha1","hex":oid}})
+        })
+        .filter(|e| {
+            wanted
+                .as_ref()
+                .is_none_or(|w| e["path"]["value"] == w.as_str())
+        })
+        .collect();
+    let limit = params["limit"].as_u64().unwrap() as usize;
+    let truncated = entries.len() > limit;
+    entries.truncate(limit);
+    json!({"entries":entries,"truncated":truncated})
 }
 
 /// Replaces central Git's socket with one that answers `capabilities` and `diff.patch` (the
 /// patch in `served`, or `object_unavailable` without one) and forwards everything else.
-/// Records each `diff.patch` request.
-fn serve_patches(c: &mut Case, served: Arc<Mutex<Option<Vec<u8>>>>) -> Arc<Mutex<Vec<Value>>> {
+/// With a `listed` fixture, `diff.patch` refuses as `limit_exceeded` and `tree` answers from
+/// that fixture for the retained `head`. Records each `diff.patch` request.
+fn serve_patches(
+    c: &mut Case,
+    served: Arc<Mutex<Option<Vec<u8>>>>,
+    listed: Arc<Mutex<Option<Fixture>>>,
+    head: String,
+) -> Arc<Mutex<Vec<Value>>> {
     let state = &mut c.env.env.state;
     let mut config = state.source_retention.as_ref().unwrap().config.clone();
     let upstream = config.git_socket.clone();
@@ -103,6 +162,17 @@ fn serve_patches(c: &mut Case, served: Arc<Mutex<Option<Vec<u8>>>>) -> Arc<Mutex
                 "capabilities" => {
                     reply["result"] = json!({"operations":["diff.patch"],
                         "limits":{"diff_patch_bytes":aq_delivery::diff_patch::MAX_PATCH_BYTES}});
+                }
+                "diff.patch" if listed.lock().unwrap().is_some() => {
+                    requests.lock().unwrap().push(request.clone());
+                    reply = json!({"protocol_version":1, "request_id":request["request_id"],
+                        "ok":false, "error":{"code":"limit_exceeded",
+                        "message":"the patch exceeds the limit","retry":"never",
+                        "details":{"limit":aq_delivery::diff_patch::MAX_PATCH_BYTES}}});
+                }
+                "tree" if listed.lock().unwrap().is_some() => {
+                    let listed = listed.lock().unwrap();
+                    reply["result"] = tree(listed.as_ref().unwrap(), &head, &request["params"]);
                 }
                 "diff.patch" => {
                     requests.lock().unwrap().push(request.clone());
@@ -146,6 +216,8 @@ struct Held {
     result: Uuid,
     head: String,
     served: Arc<Mutex<Option<Vec<u8>>>>,
+    /// The fixture whose migration listings central Git serves after refusing the patch.
+    listed: Arc<Mutex<Option<Fixture>>>,
     patch_requests: Arc<Mutex<Vec<Value>>>,
 }
 
@@ -185,7 +257,8 @@ async fn held(reason: &str, synced: bool) -> Held {
         .unwrap();
     }
     let served = Arc::new(Mutex::new(Some(patch(HEAD_MIGRATION, MAIN_MIGRATION))));
-    let patch_requests = serve_patches(&mut c, served.clone());
+    let listed = Arc::new(Mutex::new(None));
+    let patch_requests = serve_patches(&mut c, served.clone(), listed.clone(), grant.base.clone());
     owner_actions(&mut c).await;
     Held {
         c,
@@ -194,6 +267,7 @@ async fn held(reason: &str, synced: bool) -> Held {
         result,
         head: grant.base.clone(),
         served,
+        listed,
         patch_requests,
     }
 }
@@ -299,33 +373,58 @@ async fn open_pull_requests(c: &Case) -> i64 {
     .unwrap()
 }
 
+/// What the retry verified.
+enum Evidence {
+    /// [`HEAD_MIGRATION`] on the retained head against [`MAIN_MIGRATION`] on [`MAIN`].
+    Migration,
+    /// The pull request conflict this delivery operation recorded on the retained head.
+    Recorded(Uuid),
+}
+
 /// The conflict receipts, the kept result, pull request and return count, the integration
 /// recovery task.delivery.show names, and the one attempt the next poll starts.
-async fn assert_one_integration_attempt(mut h: Held, body: &Value) -> Held {
+async fn assert_one_integration_attempt(mut h: Held, body: &Value, evidence: Evidence) -> Held {
     assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
     let types = receipts(body);
     assert!(types.contains(&"replacement_release".into()), "{body}");
     assert!(!types.contains(&"delivery_rerun".into()), "{body}");
     assert!(!types.contains(&"delivery_rerun_rehold".into()), "{body}");
     let one = |kind: &str| receipt(body, kind);
-    assert_eq!(
-        one("source_conflict"),
-        [format!("{MIGRATIONS}/{HEAD_MIGRATION}")],
-        "{body}"
-    );
-    assert_eq!(
-        one("source_conflict_main"),
-        [format!("{MIGRATIONS}/{MAIN_MIGRATION}")],
-        "{body}"
-    );
     assert_eq!(one("held_result"), [h.result.to_string()], "{body}");
     assert_eq!(one("retained_head"), [h.head.clone()], "{body}");
-    assert_eq!(one("synced_main"), [MAIN.to_owned()], "{body}");
-    // The retained head was compared with the latest synced main.
-    let compared = h.patch_requests.lock().unwrap().clone();
-    assert!(!compared.is_empty());
-    assert_eq!(compared[0]["params"]["base"]["hex"], json!(h.head));
-    assert_eq!(compared[0]["params"]["target"]["hex"], json!(MAIN));
+    let recorded = match evidence {
+        Evidence::Migration => {
+            assert_eq!(
+                one("source_conflict"),
+                [format!("{MIGRATIONS}/{HEAD_MIGRATION}")],
+                "{body}"
+            );
+            assert_eq!(
+                one("source_conflict_main"),
+                [format!("{MIGRATIONS}/{MAIN_MIGRATION}")],
+                "{body}"
+            );
+            assert_eq!(one("synced_main"), [MAIN.to_owned()], "{body}");
+            // The retained head was compared with the latest synced main.
+            let compared = h.patch_requests.lock().unwrap().clone();
+            assert!(!compared.is_empty());
+            assert_eq!(compared[0]["params"]["base"]["hex"], json!(h.head));
+            assert_eq!(compared[0]["params"]["target"]["hex"], json!(MAIN));
+            false
+        }
+        Evidence::Recorded(operation) => {
+            assert_eq!(one("source_conflict"), ["pull_request_conflict"], "{body}");
+            assert_eq!(
+                one("source_conflict_operation"),
+                [operation.to_string()],
+                "{body}"
+            );
+            assert!(one("source_conflict_main").is_empty(), "{body}");
+            // Delivery's own record is the evidence: nothing was compared.
+            assert!(h.patch_requests.lock().unwrap().is_empty());
+            true
+        }
+    };
 
     assert!(!holds_claim(&h.c, h.predecessor).await, "{body}");
     assert_eq!(releases(&h.c).await, 1);
@@ -353,15 +452,23 @@ async fn assert_one_integration_attempt(mut h: Held, body: &Value) -> Held {
     let shown = delivery_show(&h.c).await;
     let recovery = &shown["integration_recovery"];
     assert_eq!(recovery["result_id"], json!(h.result), "{shown}");
-    assert_eq!(
-        recovery["source_conflict"]["kind"], "verified_by_retry",
-        "{shown}"
-    );
     let detail = recovery["source_conflict"]["detail"].as_str().unwrap();
-    assert!(
-        detail.contains(HEAD_MIGRATION) && detail.contains(MAIN_MIGRATION),
-        "{shown}"
-    );
+    if recorded {
+        assert_eq!(
+            recovery["source_conflict"]["kind"], "pull_request_conflict",
+            "{shown}"
+        );
+        assert!(detail.contains("pull request conflict"), "{shown}");
+    } else {
+        assert_eq!(
+            recovery["source_conflict"]["kind"], "verified_by_retry",
+            "{shown}"
+        );
+        assert!(
+            detail.contains(HEAD_MIGRATION) && detail.contains(MAIN_MIGRATION),
+            "{shown}"
+        );
+    }
 
     // A second retry before the poll starts nothing more.
     let again = retry(&h.c, Some("again"), false).await;
@@ -401,20 +508,23 @@ async fn a_migration_collision_held_at_the_return_limit_gets_one_integration_att
         false,
     )
     .await;
-    Box::pin(assert_one_integration_attempt(h, &body)).await;
+    Box::pin(assert_one_integration_attempt(
+        h,
+        &body,
+        Evidence::Migration,
+    ))
+    .await;
 }
 
-/// Criterion 6: the same verified conflict for a result held on `publish_conflict` under a
-/// supervisor queue hold; the queue hold stays.
-#[tokio::test]
-async fn a_migration_collision_held_on_publish_conflict_keeps_queue_holds() {
-    let h = Box::pin(held("publish_conflict", true)).await;
+/// A supervisor queue hold on the task.
+async fn queue_hold(h: &Held) -> Uuid {
     let (project, task) = (h.c.env.lineage.project_id, h.c.env.lineage.task_id);
     let hold = Uuid::new_v4();
     sqlx::query("INSERT INTO delivery_admission_holds(hold_id,project_id,task_id,mode,reason,release_condition,owner,activation,recorded_at_ms) VALUES($1,$2,$3,'queue','supervisor review','after review','{}','{}',1000)")
         .bind(hold).bind(project).bind(task).execute(&h.c.env.env.pool).await.unwrap();
-    let body = retry(&h.c, Some("main a09fb704 took 0346"), true).await;
-    let h = Box::pin(assert_one_integration_attempt(h, &body)).await;
+    hold
+}
+async fn assert_queue_hold_kept(h: &Held, hold: Uuid) {
     let kept: (i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM delivery_admission_holds WHERE hold_id=$1),
                 (SELECT count(*) FROM delivery_admission_releases WHERE hold_id=$1),
@@ -425,6 +535,83 @@ async fn a_migration_collision_held_on_publish_conflict_keeps_queue_holds() {
     .await
     .unwrap();
     assert_eq!(kept, (1, 0, 0), "the supervisor queue hold is kept");
+}
+
+/// Criterion 6: the same verified conflict for a result held on `publish_conflict` under a
+/// supervisor queue hold; the queue hold stays.
+#[tokio::test]
+async fn a_migration_collision_held_on_publish_conflict_keeps_queue_holds() {
+    let h = Box::pin(held("publish_conflict", true)).await;
+    let hold = queue_hold(&h).await;
+    let body = retry(&h.c, Some("main a09fb704 took 0346"), true).await;
+    let h = Box::pin(assert_one_integration_attempt(
+        h,
+        &body,
+        Evidence::Migration,
+    ))
+    .await;
+    assert_queue_hold_kept(&h, hold).await;
+}
+
+/// `pull_request.await_checks` answered `conflict` for the held result's exact retained head.
+async fn record_pull_request_conflict(h: &Held) -> Uuid {
+    let lineage = &h.c.env.lineage;
+    let (namespace, operation) = (Uuid::new_v4(), Uuid::new_v4());
+    let pool = &h.c.env.env.pool;
+    sqlx::query("INSERT INTO playbook_namespaces(namespace_id,generation,name,workspace_id,project_id,owner_user_id,catalog_digest,source_digest) VALUES($1,1,'conflict',$2,$3,$4,repeat('a',64),repeat('b',64))")
+        .bind(namespace).bind(lineage.workspace_id).bind(lineage.project_id).bind(h.c.env.actor).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO playbook_host_operations(operation_id,namespace_id,generation,intent_id,command_name,subject_id,subject_revision,request,status,output,created_at_ms,completed_at_ms) VALUES($1,$2,1,$3,'pull_request.await_checks',$4,0,$5,'conflict','{}',900,900)")
+        .bind(operation).bind(namespace).bind(operation.to_string()).bind(lineage.task_id.to_string())
+        .bind(json!({"result_ready":{"result_id":h.result,"attempt_id":h.predecessor},"result_head":h.head,"pull_request":1089}))
+        .execute(pool).await.unwrap();
+    operation
+}
+
+/// Task a0e401db criterion 2: a result held on `publish_conflict` whose pull request conflict
+/// delivery recorded on the retained head. `source_conflict=true` releases one integration
+/// replacement on that record alone (no main was synced here), keeping the pull request, the
+/// queue hold and the return count, with source conflict receipts naming the record.
+#[tokio::test]
+async fn a_recorded_conflict_held_on_publish_conflict_gets_one_integration_attempt() {
+    let h = Box::pin(held("publish_conflict", false)).await;
+    let operation = record_pull_request_conflict(&h).await;
+    let hold = queue_hold(&h).await;
+    let body = retry(&h.c, None, true).await;
+    let evidence = Evidence::Recorded(operation);
+    let h = Box::pin(assert_one_integration_attempt(h, &body, evidence)).await;
+    assert_queue_hold_kept(&h, hold).await;
+}
+
+/// Task a0e401db criterion 2 (PR #784's 0298): a retained head so far behind main that
+/// central Git refuses the patch as `limit_exceeded`. The migration listings of both commits
+/// show the taken number, and the retry releases one integration replacement.
+#[tokio::test]
+async fn a_migration_collision_behind_a_patch_too_large_is_read_from_the_listings() {
+    let h = Box::pin(held("publish_conflict", true)).await;
+    *h.listed.lock().unwrap() = Some(fixture(HEAD_MIGRATION, MAIN_MIGRATION));
+    *h.served.lock().unwrap() = None;
+    let hold = queue_hold(&h).await;
+    let body = retry(&h.c, None, true).await;
+    let h = Box::pin(assert_one_integration_attempt(
+        h,
+        &body,
+        Evidence::Migration,
+    ))
+    .await;
+    assert_queue_hold_kept(&h, hold).await;
+}
+
+/// The listings of a too-large patch show no taken number: the asserted conflict is refused
+/// as not found, never re-held.
+#[tokio::test]
+async fn listings_without_a_collision_disprove_the_asserted_conflict() {
+    let h = Box::pin(held("publish_conflict", true)).await;
+    *h.listed.lock().unwrap() = Some(fixture(
+        "0356_delivery_hold_settlements.sql",
+        MAIN_MIGRATION,
+    ));
+    let body = retry(&h.c, None, true).await;
+    assert_refused(&h, &body, "source_conflict_not_found").await;
 }
 
 /// Criterion 2: with no source conflict on main (an environmental CI failure), the reasoned
@@ -450,6 +637,7 @@ async fn an_asserted_conflict_without_a_synced_main_is_refused() {
     let h = Box::pin(held("returns_exhausted", false)).await;
     let body = retry(&h.c, Some("migration conflict"), true).await;
     assert_refused(&h, &body, "source_conflict_unverifiable").await;
+    assert_missing(&body, &["no_recorded_conflict", "main_not_synced"]);
     assert!(h.patch_requests.lock().unwrap().is_empty());
 }
 
@@ -460,6 +648,45 @@ async fn an_asserted_conflict_central_git_cannot_compare_is_refused() {
     *h.served.lock().unwrap() = None;
     let body = retry(&h.c, None, true).await;
     assert_refused(&h, &body, "source_conflict_unverifiable").await;
+    assert_missing(
+        &body,
+        &["no_recorded_conflict", "migration_catalog_unreadable"],
+    );
+}
+
+/// Task a0e401db criterion 3: the patch is too large and central Git truncates the listing.
+#[tokio::test]
+async fn an_asserted_conflict_whose_listing_is_truncated_is_refused() {
+    let h = Box::pin(held("publish_conflict", true)).await;
+    let f = fixture(HEAD_MIGRATION, MAIN_MIGRATION);
+    for n in 0..1000 {
+        std::fs::write(f.dir.path().join(MIGRATIONS).join(format!("x{n}.md")), "").unwrap();
+    }
+    git(f.dir.path(), &["add", "-A"]);
+    git(f.dir.path(), &["commit", "-q", "--amend", "--no-edit"]);
+    let main = String::from_utf8(git(f.dir.path(), &["rev-parse", "HEAD"])).unwrap();
+    *h.listed.lock().unwrap() = Some(Fixture {
+        main: main.trim().to_owned(),
+        ..f
+    });
+    let body = retry(&h.c, None, true).await;
+    assert_refused(&h, &body, "source_conflict_unverifiable").await;
+    assert_missing(
+        &body,
+        &["no_recorded_conflict", "migration_catalog_unreadable"],
+    );
+}
+
+/// The refusal names each piece of missing evidence, in order.
+fn assert_missing(body: &Value, missing: &[&str]) {
+    let named: Vec<&str> = (body["data"]["blocking_refs"]
+        .as_array()
+        .into_iter()
+        .flatten())
+    .filter(|r| r["type"] == "source_conflict_missing_evidence")
+    .map(|r| r["id"].as_str().unwrap())
+    .collect();
+    assert_eq!(named, missing, "{body}");
 }
 
 /// Criterion 3: the latest synced main shows no conflict with the retained head.
