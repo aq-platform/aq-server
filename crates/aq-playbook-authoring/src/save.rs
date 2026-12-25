@@ -98,7 +98,7 @@ pub(crate) fn workspace(
         )
     })?;
     let engine_record = {
-        calls.verify_callees(record)?;
+        calls.verify_callees(record, draft)?;
         request::record_for_compiler(record, &inputs.facts_version, calls.callables.clone())
     };
     Ok(draft::Workspace {
@@ -768,6 +768,30 @@ pub(crate) mod tests {
         .unwrap_err();
         assert!(refused.code.unwrap().contains("task-gone"));
         assert_eq!(results.last().unwrap().1["passed"], false);
+    }
+
+    /// A library source is offered every active playbook: one that needs a
+    /// command outside this source's catalog refuses only a draft that calls it.
+    #[test]
+    fn only_a_called_callee_must_fit_the_sources_capabilities() {
+        let sealed = check_saved(&draft(), &cases(), &inputs(), &Config::default()).unwrap();
+        let mut callee = draft::callable(&sealed.artifact);
+        callee.capabilities = BTreeSet::from(["pull_request.rerun_checks".to_owned()]);
+        let mut inputs = inputs();
+        inputs.record.callees = vec!["aq.checks".into(), "aq.gone".into()];
+        let mut calls = crate::calls::Context::default();
+        calls.callables.insert("aq.checks".into(), callee);
+        let check =
+            |draft: &Value| check_saved_inner(draft, &cases(), &inputs, &Config::default(), &calls);
+        check(&draft()).unwrap();
+        for (binding, code) in [
+            ("aq.checks", "callee_capabilities"),
+            ("aq.gone", "callee_not_active"),
+        ] {
+            let mut calling = draft();
+            calling["steps"]["read"]["op"] = json!({"kind": "call", "dependency": binding});
+            assert_eq!(check(&calling).unwrap_err().code.as_deref(), Some(code));
+        }
     }
 
     #[test]
