@@ -2,7 +2,9 @@
 //! that carries it (spec 0013 §4.2). Everything here is the server's own
 //! copy; nothing is read back from the agent's directory except its outcome.
 use crate::{Config, Error, Result, SourceRecord};
-use aq_internal_work::{Affected, AgentWork, AnswerShape, Purpose, Request};
+use aq_internal_work::{
+    Affected, AgentWork, AnswerShape, NO_DEADLINE_MS, NO_OUTPUT_LIMIT, Purpose, Request, limit_or,
+};
 use aq_playbooks_compiler::{docs, draft};
 use aq_playbooks_model::{Artifact, Registry};
 use serde_json::{Value, json};
@@ -475,8 +477,9 @@ pub fn request(record: &SourceRecord, files: BTreeMap<String, String>, config: &
             id: record.id.clone(),
             project_id: None,
         },
-        deadline_ms: config.deadline_ms,
-        max_output_bytes: config.outcome_bytes,
+        // 0 in `global.authoring_limits` is no limit.
+        deadline_ms: limit_or(config.deadline_ms, NO_DEADLINE_MS),
+        max_output_bytes: limit_or(config.outcome_bytes, NO_OUTPUT_LIMIT),
         escalate: true,
         profile_override: None,
         agent: Some(AgentWork {
@@ -617,6 +620,20 @@ mod tests {
         assert_eq!(request.affected.id, "notify-when-ready");
         assert_eq!(request.agent.unwrap().max_turns, 200);
         assert_eq!(Config::default().validate(), Ok(()));
+        // Limits switched off in Settings are still a request internal work
+        // accepts, with no deadline, turn limit or outcome size.
+        let unlimited = Config {
+            deadline_ms: 0,
+            max_turns: 0,
+            outcome_bytes: 0,
+            ..Config::default()
+        };
+        assert_eq!(unlimited.validate(), Ok(()));
+        let request = super::request(&notify(), files(None), &unlimited);
+        request.validate().unwrap();
+        assert_eq!(request.deadline_ms, NO_DEADLINE_MS);
+        assert_eq!(request.max_output_bytes, NO_OUTPUT_LIMIT);
+        assert_eq!(request.agent.unwrap().max_turns, 0);
     }
 }
 

@@ -472,7 +472,8 @@ async fn interrupted_dirty_handoff(cancelled: bool, retained: bool, missing_ledg
     // Use a fresh AppState handle after the report, like server recovery after
     // the node stopped. The historical report remains bound to the old boot.
     let state = f.state.clone();
-    let deadline = receipt.recorded_at_ms + disposition::SOURCE_RECONCILE_MS as u64;
+    let limits = aq_role_settings::delivery::DeliveryLimits::default();
+    let deadline = receipt.recorded_at_ms + limits.source_reconcile_ms;
     f.time.store((deadline - 1) as i64, Ordering::SeqCst);
     assert!(
         disposition::expire_unavailable(&state, f.actor)
@@ -527,12 +528,24 @@ async fn interrupted_dirty_handoff(cancelled: bool, retained: bool, missing_ledg
         }
         return;
     }
-    assert_eq!(
-        disposition::expire_unavailable(&state, f.actor)
+    // The Setting at 0 switches the deadline off: nothing is given up.
+    for (source_reconcile_ms, released) in [(0, vec![]), (limits.source_reconcile_ms, vec![task])] {
+        let revision = aq_role_settings::delivery_limits(&pool).await.unwrap().1;
+        let writer = aq_role_settings::Writer::new(&pool, f.actor, deadline as i64);
+        let limits = aq_role_settings::delivery::DeliveryLimits {
+            source_reconcile_ms,
+            ..limits
+        };
+        aq_role_settings::save_delivery_limits(writer.edit(revision, Uuid::new_v4()), &limits)
             .await
-            .unwrap(),
-        [task]
-    );
+            .unwrap();
+        assert_eq!(
+            disposition::expire_unavailable(&state, f.actor)
+                .await
+                .unwrap(),
+            released
+        );
+    }
     let (held, terminal, hot): (bool, Value, Value) = sqlx::query_as(
         "SELECT a.holds_task,d.receipt,h.state FROM execution_attempts a
          JOIN profiled_stopped_dispositions d USING(attempt_id)

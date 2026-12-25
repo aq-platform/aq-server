@@ -83,7 +83,8 @@ async fn the_delivery_limits_are_defaulted_validated_and_fenced_over_http() {
         "require_landed_results": true, "check_log_bytes": 16384,
         "longest_merge_queue_wait_ms": 14400000,
         "github_poll_interval_ms": 30000, "publication_refusal_limit": 5,
-        "repair_attempt_limit": 2, "pr_head_owner_id": null});
+        "repair_attempt_limit": 2, "pr_head_owner_id": null,
+        "source_reconcile_ms": 300000});
     let (status, body) = f.owner().get(PATH).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body, json!({"limits": defaults, "revision": "0"}));
@@ -188,9 +189,12 @@ async fn the_delivery_limits_are_defaulted_validated_and_fenced_over_http() {
 fn invalid_delivery_limits(defaults: &Value) -> Vec<Value> {
     let mut cases = Vec::new();
     for field in defaults.as_object().unwrap().keys() {
-        let mut zero = defaults.clone();
-        zero[field] = json!(0);
-        cases.push(zero);
+        // 0 switches the source reconcile window off.
+        if field != "source_reconcile_ms" {
+            let mut zero = defaults.clone();
+            zero[field] = json!(0);
+            cases.push(zero);
+        }
         let mut huge = defaults.clone();
         huge[field] = json!(u64::MAX);
         cases.push(huge);
@@ -199,6 +203,7 @@ fn invalid_delivery_limits(defaults: &Value) -> Vec<Value> {
         cases.push(negative);
         // A field Settings stored before it existed reads as its default.
         if ![
+            "source_reconcile_ms",
             "require_landed_results",
             "check_log_bytes",
             "longest_merge_queue_wait_ms",
@@ -300,9 +305,12 @@ async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
     let expected = saved["revision"].clone();
     let mut cases = Vec::new();
     for field in defaults.as_object().unwrap().keys() {
-        let mut huge = defaults.clone();
-        huge[field] = json!(u64::MAX);
-        cases.push(huge);
+        // The supervisor document has no largest limit.
+        if field != "document_max_bytes" {
+            let mut huge = defaults.clone();
+            huge[field] = json!(u64::MAX);
+            cases.push(huge);
+        }
         let mut negative = defaults.clone();
         negative[field] = json!(-1);
         cases.push(negative);

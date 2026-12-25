@@ -18,6 +18,8 @@ fn catalog_defaults_and_scope_access() {
         json!(3),
         json!(5),
         json!([]),
+        json!(32),
+        json!(4096),
     ];
     assert_eq!(PATTERNS.len(), defaults.len());
     for (pattern, default) in PATTERNS.iter().zip(defaults) {
@@ -48,7 +50,7 @@ fn required_checks_states_and_validation() {
     let pattern = &PATTERNS[4];
     let states = [Value::Null, json!([]), json!(["check", "deployment"])];
     for state in &states {
-        assert!(validate_value(pattern, state));
+        assert!(validate_value(pattern, state, (0, 0)));
         assert_eq!(
             serde_json::from_str::<Value>(&state.to_string()).unwrap(),
             *state
@@ -57,38 +59,45 @@ fn required_checks_states_and_validation() {
     assert_ne!(states[0], states[1]);
     assert_ne!(states[1], states[2]);
     for bad in [json!(false), json!([1]), json!([""]), json!({})] {
-        assert!(!validate_value(pattern, &bad));
+        assert!(!validate_value(pattern, &bad, (0, 0)));
     }
     for bad in [json!(-1), json!(1.5), json!("3"), Value::Null] {
-        assert!(!validate_value(&PATTERNS[6], &bad));
+        assert!(!validate_value(&PATTERNS[6], &bad, (0, 0)));
     }
-    assert!(validate_value(&PATTERNS[6], &json!(0)));
+    assert!(validate_value(&PATTERNS[6], &json!(0), (0, 0)));
     for limit in &PATTERNS[8..10] {
         assert!(limit.key.ends_with("max_returns") || limit.key.ends_with("max_check_runs"));
         for good in [json!(0), json!(1), json!(7)] {
-            assert!(validate_value(limit, &good), "{}", limit.key);
+            assert!(validate_value(limit, &good, (0, 0)), "{}", limit.key);
         }
         for bad in [json!(-1), json!(1.5), json!("3"), Value::Null] {
-            assert!(!validate_value(limit, &bad), "{}", limit.key);
+            assert!(!validate_value(limit, &bad, (0, 0)), "{}", limit.key);
         }
     }
-    assert!(!validate_value(&PATTERNS[5], &json!("false")));
+    assert!(!validate_value(&PATTERNS[5], &json!("false"), (0, 0)));
 }
 
 #[test]
-fn sandbox_check_is_a_bounded_command_list() {
+fn sandbox_check_is_a_command_list_held_to_the_two_settings() {
     let pattern = &PATTERNS[10];
     assert_eq!(pattern.key, "project.<id>.sandbox_check");
-    let long = "x".repeat(MAX_SANDBOX_COMMAND_BYTES);
+    assert!(PATTERNS[11].key.ends_with("sandbox_check_max_commands"));
+    assert!(
+        PATTERNS[12]
+            .key
+            .ends_with("sandbox_check_max_command_bytes")
+    );
+    const LIMITS: (u64, u64) = (32, 4096);
+    let long = "x".repeat(4096);
     for good in [
         json!([]),
         json!(["cargo check", "pg_isready"]),
         json!([long]),
     ] {
-        assert!(validate_value(pattern, &good), "{good}");
+        assert!(validate_value(pattern, &good, LIMITS), "{good}");
     }
-    let many = vec![json!("true"); MAX_SANDBOX_COMMANDS + 1];
-    let too_long = "x".repeat(MAX_SANDBOX_COMMAND_BYTES + 1);
+    let many = Value::Array(vec![json!("true"); 33]);
+    let too_long = json!(["x".repeat(4097)]);
     for bad in [
         Value::Null,
         json!("cargo check"),
@@ -96,11 +105,17 @@ fn sandbox_check_is_a_bounded_command_list() {
         json!(["  "]),
         json!([1]),
         json!(["a\0b"]),
-        json!([too_long]),
-        Value::Array(many),
+        too_long.clone(),
+        many.clone(),
     ] {
-        assert!(!validate_value(pattern, &bad));
+        assert!(!validate_value(pattern, &bad, LIMITS));
     }
+    // Each limit is its own Setting, and 0 switches it off.
+    assert!(validate_value(pattern, &many, (0, 4096)));
+    assert!(!validate_value(pattern, &many, (32, 0)));
+    assert!(validate_value(pattern, &too_long, (32, 0)));
+    assert!(validate_value(pattern, &too_long, (1, 4097)));
+    assert!(!validate_value(pattern, &json!([""]), (0, 0)));
 }
 
 fn run_shared_playbook(facts: &[(Uuid, Value)]) {
