@@ -109,6 +109,38 @@ This includes a paused task whose stopped attempt keeps a blocked or failed
 result that has no delivery decision yet: the edge is added, and the retained
 result, its branch, its delivery state and the pause are unchanged.
 
+## Pauses and holds that end by themselves
+
+`task.pause` and `task.delivery.hold` accept `until`, which names the one
+thing the pause or hold waits for:
+
+```json
+{"on": "deploy", "pull_request": 1103}
+```
+
+`on` is `merge`, `deploy` or `task`. Name exactly one of `task_id`,
+`pull_request` and `commit` (`task` needs `task_id`, `merge` does not take
+`commit`), and `project_id` when it belongs to another project. Once a minute
+AQ checks each waiting pause and hold:
+
+- `merge`: delivery has recorded the merge of that pull request, or of that
+  task's pull request.
+- `deploy`: that merge commit, or the named commit, is the deployed server
+  commit or one of its ancestors. This covers the server's own repository
+  (`[host_control].repository`); a worker or central Git rollout is not seen.
+- `task`: the task is completed, canceled, retired or deleted in Graph.
+
+When it has happened AQ ends the pause (with a comment on the task) or
+withdraws the hold, and the task continues. `task.resume` and
+`task.delivery.withdraw` still end one earlier. A pause or hold without
+`until` ends only on those commands, so name the end whenever there is one.
+A fix is usable once it is deployed: wait for it with `on: "deploy"`, not
+with a dependency on the task that writes it.
+
+A pending question of a task that is completed, canceled, retired or deleted
+is closed by the same check (`question_decisions.state = 'closed'`). It leaves
+the owner's list, and a later answer is refused with `stale_revision`.
+
 Every non-confirmed disposition from these two commands includes `reason`.
 When a subject blocks the edit, `blocking_refs` names it, and `settle_command`
 names the command that settles it, when one exists:

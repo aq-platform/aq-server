@@ -98,6 +98,20 @@ a node's build changes. An owner retry with a reason still ends any of them.
 `task.pause` (with a reason and the task version) holds a task until
 `task.resume`; a running attempt continues, but nothing new starts.
 
+When a pause or a delivery hold (`task.delivery.hold`) waits for something, name
+it in `until`, and AQ ends it when that has happened:
+
+```json
+{"on": "deploy", "pull_request": 1103}
+```
+
+`on` is `merge` (the pull request, or the task's pull request, is merged),
+`deploy` (that merge, or a `commit`, runs in the deployed server) or `task`
+(the task is closed). Name exactly one of `task_id`, `pull_request` and
+`commit`; add `project_id` when it belongs to another project. Wait for a fix
+with `deploy`: a fix is usable once it is live, not when its task completes.
+A pending question is closed when its task is closed.
+
 ## Milestones and capture requirements
 
 Mark a task as a milestone when it delivers a user-visible step forward worth

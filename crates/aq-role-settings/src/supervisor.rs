@@ -114,6 +114,10 @@ limits! {
     server_deploy_enabled: 0, 0, 1;
     /// 1 lets the global supervisor run `host.exec`. Turning it off cancels active calls.
     host_exec_enabled: 0, 0, 1;
+    /// 1 lets the global supervisor approve a read-only source request between projects
+    /// itself (`workspace.binding.reapprove` with no owner decision), so it is not asked of
+    /// the owner. Off (0) by default: the owner opts in.
+    read_grants_enabled: 0, 0, 1;
     /// The least time from one `server.restart` or `server.deploy` request to
     /// the next, whatever the first one's outcome; 0 is no cool-down.
     server_control_cooldown_ms: 300_000, 0, DAY_MS;
@@ -302,6 +306,7 @@ mod tests {
             "server_restart_enabled",
             "server_deploy_enabled",
             "host_exec_enabled",
+            "read_grants_enabled",
             "server_control_cooldown_ms",
         ];
         let whole = serde_json::to_value(SupervisorLimits::default()).unwrap();

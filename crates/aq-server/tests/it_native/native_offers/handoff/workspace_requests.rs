@@ -1115,6 +1115,53 @@ async fn owner_choice_approves_exact_pending_workspace_request_and_wakes_task() 
     assert_eq!(count, 1);
 }
 
+/// Self-repair R10: with the Setting on, the global supervisor grants a pending read-only
+/// request itself, with no owner decision; write access still needs one.
+#[tokio::test]
+async fn a_supervisor_grants_a_read_only_request_when_the_setting_allows() {
+    let f = ReapprovalFixture::pending().await;
+    let before = f.source().await;
+    let mut own = f.params.clone();
+    for key in ["decision_id", "decision_revision"] {
+        own.as_object_mut().unwrap().remove(key);
+    }
+    let (status, out) = f.apply(own.clone()).await;
+    assert_eq!(status, 403, "off until the owner turns it on: {out}");
+    f.still_pending().await;
+    sqlx::query("UPDATE role_settings SET supervisor=jsonb_build_object('read_grants_enabled',1)")
+        .execute(&f.fixture.c.env.env.pool)
+        .await
+        .unwrap();
+    let mut write = own.clone();
+    write["access"] = json!("write");
+    let (status, out) = f.apply(write).await;
+    assert!((400..500).contains(&status), "{status} {out}");
+    f.still_pending().await;
+
+    let (status, out) = f.apply(own.clone()).await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out["approval"]["decision_id"], Value::Null);
+    let source = &out["sources"][0];
+    assert_eq!(source["state"], "approved");
+    assert_eq!(source["access"], "read");
+    assert_eq!(source["commit_oid"], before["commit_oid"]);
+    assert_eq!(f.blocker().await, None, "the held task wakes");
+    let audits: Vec<Value> = sqlx::query_scalar(
+        "SELECT target FROM command_audit WHERE command='workspace.binding.reapprove' AND decision='allow'",
+    ).fetch_all(&f.fixture.c.env.env.pool).await.unwrap();
+    assert_eq!(audits.len(), 1, "{audits:?}");
+    assert_eq!(audits[0]["decision_id"], Value::Null);
+    assert_eq!(audits[0]["previous"]["state"], "pending");
+    // An identical retry replays the grant without another audit.
+    let (status, replay) = f.apply(own).await;
+    assert_eq!(status, 200, "{replay}");
+    assert_eq!(replay, out);
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM command_audit WHERE command='workspace.binding.reapprove' AND decision='allow'",
+    ).fetch_one(&f.fixture.c.env.env.pool).await.unwrap();
+    assert_eq!(count, 1);
+}
+
 #[tokio::test]
 async fn owner_choice_refuses_mismatched_pending_workspace_request() {
     let mut f = ReapprovalFixture::pending().await;

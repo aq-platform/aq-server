@@ -3698,7 +3698,18 @@
           "operation_id": { "type": "string", "format": "uuid" },
           "hold_id": { "type": "string", "format": "uuid" },
           "reason": { "type": "string", "minLength": 1, "maxLength": 2048 },
-          "actor": { "$ref": "#/components/schemas/HumanDeliveryHoldActor" },
+          "actor": {
+            "description": "Who withdrew the hold. AQ itself (kind aq) when the merge, deploy or task the hold's ends_on names has happened.",
+            "anyOf": [
+              { "$ref": "#/components/schemas/HumanDeliveryHoldActor" },
+              {
+                "type": "object",
+                "properties": { "kind": { "const": "aq" } },
+                "required": ["kind"],
+                "additionalProperties": false
+              }
+            ]
+          },
           "recorded_at_ms": { "type": "integer", "minimum": 1 }
         },
         "required": ["operation_id", "hold_id", "reason", "actor", "recorded_at_ms"],
@@ -3716,6 +3727,10 @@
           "owner": { "$ref": "#/components/schemas/HumanDeliveryHoldActor" },
           "activation": { "$ref": "#/components/schemas/HumanDeliveryHoldRevision" },
           "recorded_at_ms": { "type": "integer", "minimum": 1 },
+          "ends_on": {
+            "type": ["object", "null"],
+            "description": "The merge, deploy or task the hold waits for (task.delivery.hold until). AQ withdraws the hold when it has happened. Null when the hold ends only on a command."
+          },
           "active": { "type": "boolean" },
           "current_revision": { "$ref": "#/components/schemas/HumanDeliveryHoldRevision" },
           "withdrawal": {

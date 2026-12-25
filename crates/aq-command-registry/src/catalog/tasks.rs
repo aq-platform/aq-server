@@ -133,11 +133,11 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "workspace.binding.reapprove",
         "project.admin",
-        "Refresh an approved read share to the target's current revision and configured head (re-pins and retains the new commit; repository, generation and access never change), or approve the exact pending source request it names, using an answered owner decision; use an owner-selected question.ask workspace_approval choice at its answered revision, or answer JSON naming action workspace.binding.reapprove and the exact home_project_id, task_id, workspace_id, target_project_id and access",
+        "Refresh an approved read share to the target's current revision and configured head (re-pins and retains the new commit; repository, generation and access never change), or approve the exact pending source request it names, using an answered owner decision; use an owner-selected question.ask workspace_approval choice at its answered revision, or answer JSON naming action workspace.binding.reapprove and the exact home_project_id, task_id, workspace_id, target_project_id and access. With Setting global.supervisor_limits.read_grants_enabled, leave out decision_id and decision_revision to grant read access yourself, without asking the owner",
         post_route(
             "/api/workspace-bindings/reapprove",
             &[],
-            r#"{"type":"object","additionalProperties":false,"required":["decision_id","decision_revision","home_project_id","task_id","workspace_id","target_project_id","access"],"properties":{"decision_id":{"type":"string","format":"uuid"},"decision_revision":{"type":"integer","minimum":1},"home_project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid"},"workspace_id":{"type":"string","format":"uuid"},"target_project_id":{"type":"string","format":"uuid"},"access":{"enum":["read","write"]}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["home_project_id","task_id","workspace_id","target_project_id","access"],"properties":{"decision_id":{"type":"string","format":"uuid"},"decision_revision":{"type":"integer","minimum":1},"home_project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid"},"workspace_id":{"type":"string","format":"uuid"},"target_project_id":{"type":"string","format":"uuid"},"access":{"enum":["read","write"]}}}"#,
         ),
     ),
     task_create(),

@@ -17,6 +17,7 @@ pub mod error;
 pub mod execution;
 pub mod execution_permits;
 pub mod hibernation;
+pub mod hold_ends;
 pub mod identity;
 pub mod intelligence;
 mod internal_work;

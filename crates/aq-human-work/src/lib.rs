@@ -173,7 +173,8 @@ mod tests;
 
 mod execution;
 pub use execution::{
-    Execution, TaskActivate, TaskActivateSubtree, TaskComplete, TaskDelete, TaskReopen, TaskRetry,
+    Execution, TaskActivate, TaskActivateSubtree, TaskComplete, TaskDelete, TaskPause, TaskReopen,
+    TaskRetry, Until, UntilEvent,
 };
 
 mod downstream;

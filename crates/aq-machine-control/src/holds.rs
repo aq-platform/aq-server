@@ -57,7 +57,8 @@ pub fn gate_code(code: &str) -> Option<&'static str> {
 }
 const STALL: &str = "stall_quarantined";
 const NEVER_GRANTED: &str = "never_granted_retry_bound_exhausted";
-/// The hold `task.pause` records; only `task.resume` ends it.
+/// The hold `task.pause` records. `task.resume` ends it, and so does the event its `until`
+/// names ([`pause_ended`]).
 pub const PAUSED: &str = "paused";
 /// A stopped attempt reported changes, but its task branch in aq-git is still at the grant's
 /// lease. It ends when the branch moves ([`push_arrived`]).
@@ -508,10 +509,14 @@ pub fn ends_on_words(ends_on: &Value) -> String {
             ends_on["from"].as_str().unwrap_or("absent")
         ),
         Some("command") => {
-            return format!(
-                "Ends only on {}.",
-                ends_on["command"].as_str().unwrap_or("its command")
-            );
+            let command = ends_on["command"].as_str().unwrap_or("its command");
+            return match ends_on.get("until") {
+                Some(until) => format!(
+                    "Ends by itself when {}, or on {command}.",
+                    until_words(until)
+                ),
+                None => format!("Ends only on {command}."),
+            };
         }
         _ => return "Ends when the task gets a new attempt or its claim is released.".into(),
     };
@@ -521,6 +526,28 @@ pub fn ends_on_words(ends_on: &Value) -> String {
         event
     };
     format!("Ends by itself when {event}, or on an owner retry with a reason.")
+}
+
+/// The merge, deploy or task a pause or a delivery hold waits for (`until`, self-repair R10),
+/// in words that finish "when ...".
+pub fn until_words(until: &Value) -> String {
+    let subject = match (
+        until["task_id"].as_str(),
+        until["pull_request"].as_i64(),
+        until["commit"].as_str(),
+    ) {
+        (Some(task), _, _) => format!("task {task}"),
+        (_, Some(number), _) => format!("pull request #{number}"),
+        (_, _, Some(commit)) => format!("commit {commit}"),
+        _ => "what it names".into(),
+    };
+    match (until["on"].as_str(), until["task_id"].is_string()) {
+        (Some("task"), _) => format!("{subject} is closed"),
+        (Some("merge"), true) => format!("the pull request of {subject} is merged"),
+        (Some("merge"), false) => format!("{subject} is merged"),
+        (_, true) => format!("the merge of {subject} runs in the deployed server"),
+        _ => format!("{subject} runs in the deployed server"),
+    }
 }
 
 /// The stored value of Selection Setting `key` (null when the default applies).
@@ -790,15 +817,17 @@ async fn comment_in(
     }
 }
 
-/// Records `task.pause`: hold `paused`, which only `task.resume` ends, superseding any current
-/// hold (the next assessment after the resume records a still-valid one again). A running
-/// attempt continues; the gate keeps any new one from starting. None when the task is already
-/// paused or `operation` was recorded.
+/// Records `task.pause`: hold `paused`, which `task.resume` ends, superseding any current
+/// hold (the next assessment after the resume records a still-valid one again). With `until`
+/// (the stored form of the merge, deploy or task it waits for) it also ends by itself once that
+/// has happened ([`pause_ended`]). A running attempt continues; the gate keeps any new one from
+/// starting. None when the task is already paused or `operation` was recorded.
 pub async fn pause(
     conn: &mut PgConnection,
     (project, task): (Uuid, Uuid),
     operation: Uuid,
     (actor, reason): (&str, &str),
+    until: Option<&Value>,
     now: DateTime<Utc>,
 ) -> Result<Option<Noted>, Error> {
     if !valid_owner_reason(reason) {
@@ -821,8 +850,16 @@ pub async fn pause(
         .execute(&mut *tx)
         .await?;
     let attempt = latest_attempt(&mut tx, task).await?;
+    let mut ends = ends_on(&mut tx, task, PAUSED).await?;
+    let ended_by = match until {
+        Some(until) => {
+            ends["until"] = until.clone();
+            format!("{} or task.resume", until_words(until))
+        }
+        None => "task.resume".into(),
+    };
     let body = format!(
-        "AQ: {actor} paused this task: {reason}. It is not offered, and no result of it starts an attempt, until task.resume."
+        "AQ: {actor} paused this task: {reason}. It is not offered, and no result of it starts an attempt, until {ended_by}."
     );
     let body: String = body.chars().take(2048).collect();
     let inserted = sqlx::query(
@@ -836,7 +873,7 @@ pub async fn pause(
     .bind(attempt)
     .bind(&body)
     .bind(now)
-    .bind(ends_on(&mut tx, task, PAUSED).await?)
+    .bind(ends)
     .fetch_optional(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -875,6 +912,44 @@ pub async fn resume(
     .execute(conn)
     .await?;
     Ok(ended.rows_affected() > 0)
+}
+
+/// Current pauses that wait for an event: `(project, task, until)`.
+pub async fn waiting_pauses(pool: &PgPool) -> Result<Vec<(Uuid, Uuid, Value)>, Error> {
+    Ok(sqlx::query_as(
+        "SELECT project_id,task_id,ends_on->'until' FROM task_holds \
+         WHERE cleared_at IS NULL AND reason='paused' AND ends_on ? 'until' ORDER BY held_at",
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Ends `task`'s pause because the event its `until` names has happened, and says so in a
+/// system comment. Whether a pause was current.
+pub async fn pause_ended(
+    pool: &PgPool,
+    (project, task): (Uuid, Uuid),
+    happened: &str,
+    now: DateTime<Utc>,
+) -> Result<bool, Error> {
+    let mut tx = pool.begin().await?;
+    let ended: Option<Uuid> = sqlx::query_scalar(
+        "UPDATE task_holds SET cleared_at=$2,cleared_by='ended' \
+         WHERE task_id=$1 AND cleared_at IS NULL AND reason='paused' RETURNING comment_id",
+    )
+    .bind(task)
+    .bind(now)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(comment) = ended else {
+        return Ok(false);
+    };
+    let body = format!("AQ: this task's pause ended by itself: {happened}.");
+    let id = Uuid::new_v5(&task, format!("aq.hold-ended/{comment}").as_bytes());
+    comment_in(&mut tx, (project, task), id, &body, now).await?;
+    tx.commit().await?;
+    tracing::info!(%task, happened, "task pause ended by itself");
+    Ok(true)
 }
 
 async fn has_holds(conn: &mut PgConnection) -> Result<bool, Error> {
@@ -1629,6 +1704,19 @@ mod tests {
         assert_eq!(
             words(json!({"on":"command","command":"task.resume"})),
             "Ends only on task.resume."
+        );
+        let until = |v: Value| words(json!({"on":"command","command":"task.resume","until":v}));
+        assert_eq!(
+            until(json!({"on":"deploy","pull_request":1103})),
+            "Ends by itself when pull request #1103 runs in the deployed server, or on task.resume."
+        );
+        assert_eq!(
+            until(json!({"on":"merge","task_id":"t"})),
+            "Ends by itself when the pull request of task t is merged, or on task.resume."
+        );
+        assert_eq!(
+            until(json!({"on":"task","task_id":"t"})),
+            "Ends by itself when task t is closed, or on task.resume."
         );
         assert!(words(json!({"on":"new_attempt"})).contains("new attempt"));
         assert_eq!(
