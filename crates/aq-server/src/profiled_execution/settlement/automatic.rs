@@ -731,9 +731,16 @@ async fn branch_custody(
     else {
         return Ok(false);
     };
+    let repository_id = row.get("repository_id");
     let target = GitTarget {
-        repository_id: row.get("repository_id"),
-        binding_generation: generation,
+        repository_id,
+        binding_generation: aq_delivery::binding_refs::current(
+            &mut **tx,
+            repository_id,
+            generation,
+        )
+        .await
+        .map_err(db)?,
     };
     let head = match git.show_ref(&target, &task_ref).await {
         Ok(head) => head,

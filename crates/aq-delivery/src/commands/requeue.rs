@@ -69,10 +69,11 @@ impl QueueRecovery<'_> {
         &self,
         db: &mut PgConnection,
     ) -> Result<Option<(i64, Json<Recovery>)>, DeliveryError> {
-        Ok(sqlx::query_as(
+        let same = crate::binding_refs::same_target_sql("target", "$3");
+        Ok(sqlx::query_as(&format!(
             "SELECT deadline_ms, state FROM delivery_merge_queue_recoveries
-             WHERE task_id=$1 AND result_head=$2 AND target=$3 AND pull_request=$4",
-        )
+             WHERE task_id=$1 AND result_head=$2 AND {same} AND pull_request=$4"
+        ))
         .bind(self.merge.task)
         .bind(self.result)
         .bind(self.identity)
@@ -516,10 +517,11 @@ impl QueueRecovery<'_> {
     ) -> Result<(), DeliveryError> {
         // The host's repository lock is held while reading and advancing this
         // row. This transaction commits independently, before any forge write.
-        let updated = sqlx::query(
+        let same = crate::binding_refs::same_target_sql("target", "$3");
+        let updated = sqlx::query(&format!(
             "UPDATE delivery_merge_queue_recoveries SET state=$5
-             WHERE task_id=$1 AND result_head=$2 AND target=$3 AND pull_request=$4",
-        )
+             WHERE task_id=$1 AND result_head=$2 AND {same} AND pull_request=$4"
+        ))
         .bind(self.merge.task)
         .bind(self.result)
         .bind(self.identity)

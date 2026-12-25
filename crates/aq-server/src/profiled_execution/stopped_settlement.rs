@@ -263,10 +263,17 @@ async fn read_branch(state: &AppState, attempt: Uuid) -> Result<Option<Branch>, 
     let head = match (state.source_retention.as_ref(), generation) {
         (None, _) => Err("aq_git_unconfigured"),
         (_, None) => Err("task_branch_binding_unknown"),
-        (Some(retention), Some(binding_generation)) => {
+        (Some(retention), Some(launched)) => {
+            let repository_id = row.get("repository_id");
             let target = GitTarget {
-                repository_id: row.get("repository_id"),
-                binding_generation,
+                repository_id,
+                binding_generation: aq_delivery::binding_refs::current(
+                    &state.store.pool,
+                    repository_id,
+                    launched,
+                )
+                .await
+                .map_err(db)?,
             };
             let git = SocketGit::new(&retention.config.git_socket);
             git.show_ref(&target, &task_ref).await.map_err(|error| {

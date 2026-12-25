@@ -107,16 +107,20 @@ pub(super) async fn refusal(
         return Ok(Some("retained_integration_retry_unavailable"));
     }
     let plan = crate::profiled_execution::local_integration::active(&mut conn, task).await?;
-    drop(conn);
     let Some(plan) = plan else {
         return Ok(Some("retained_integration_input_unavailable"));
     };
+    let generation =
+        aq_delivery::binding_refs::current(&mut *conn, plan.repository, plan.generation)
+            .await
+            .map_err(crate::error::db)?;
+    drop(conn);
     let binding = crate::project_bindings::current(state, project)
         .await?
         .binding;
     if plan.project != project
         || plan.repository != binding.repository_id
-        || plan.generation != binding.repository_binding_generation
+        || generation != binding.repository_binding_generation
         || plan.task.workspace_id != binding.graph_workspace_id
     {
         return Ok(Some("retained_integration_repository_changed"));
@@ -147,7 +151,7 @@ pub(super) async fn refusal(
     };
     let target = aq_delivery::commands::GitTarget {
         repository_id: plan.repository,
-        binding_generation: plan.generation,
+        binding_generation: generation,
     };
     let head = aq_delivery::commands::SocketGit::new(&retention.config.git_socket)
         .show_ref(&target, &aq_delivery::commands::task_branch(task))

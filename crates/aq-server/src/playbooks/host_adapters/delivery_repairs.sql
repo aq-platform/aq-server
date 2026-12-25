@@ -56,7 +56,7 @@ WHERE d.decision='held' AND d.reason IN ('checks_failed','returns_exhausted','me
   AND NOT EXISTS (SELECT 1 FROM profiled_stopped_dispositions s WHERE s.attempt_id=a.attempt_id)
   AND b.deleted IS NULL AND b.paused IS NULL AND b.binding->'enabled'='true'::jsonb
   AND b.binding->>'repository_id'=g.repository_id::text
-  AND b.binding->>'repository_binding_generation'=l.execution_spec#>>'{source,repository_binding_generation}'
+  AND {same_binding}
   AND ($1::uuid IS NULL OR b.project_id=$1)
   AND NOT EXISTS (SELECT 1 FROM task_holds_current t WHERE t.task_id=a.task_id
                   AND t.reason NOT IN ('returns_exhausted','delivery_policy_held','delivery_result_held'))
