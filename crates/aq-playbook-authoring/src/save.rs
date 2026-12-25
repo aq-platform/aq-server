@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) mod family;
+mod carry;
 
 /// Why a save was refused: `owner` is a sentence for the owner, without
 /// identifiers; `detail` is for the log and for whoever debugs the agent.
@@ -202,9 +203,9 @@ impl CaseChanges {
 /// The question for the owner when cases the previous artifact proved no
 /// longer pass: it names each of them.
 fn regressed(failed: &[&CaseReport], _previous: &[Case], _artifact: &Artifact) -> Refusal {
-    const LISTED: usize = 10;
+    const LISTED: usize = usize::MAX;
     let mut named: Vec<String> = (failed.iter().take(LISTED))
-        .map(|r| format!("“{}” ({})", r.name, r.situation))
+        .map(|r| format!("“{}” ({}): {}", r.name, r.situation, r.problems.join(" ")))
         .collect();
     if failed.len() > LISTED {
         named.push(format!("and {} more", failed.len() - LISTED));
@@ -268,7 +269,14 @@ fn run_dropped(
         let ran = run_cases(artifact, &cases, config.case_transitions)
             .map_err(|e| not_run(format!("{e:#}")))?;
         let mut left = config.case_transitions;
-        for (case, report) in batch.iter().zip(ran) {
+        for (case, mut report) in batch.iter().zip(ran) {
+            let missing = carry::problems(artifact, children, std::slice::from_ref(case));
+            if !missing.is_empty() {
+                report.passed = false;
+                report.problems.extend(missing);
+                reports.push(report);
+                continue;
+            }
             if report.passed || children.is_empty() || !case.calls.is_empty() {
                 reports.push(report);
                 continue;
@@ -328,16 +336,24 @@ pub(crate) fn check_cases(
     inputs: &Inputs,
     config: &Config,
 ) -> Result<Saved, Refusal> {
+    let migrated = carry::forward(&inputs.previous_cases, cases);
     let previous_cases: &[Case] = match &inputs.previous {
-        Some(_) => &inputs.previous_cases,
+        Some(_) => &migrated,
         None => &[],
     };
-    let reports = run_cases(&artifact, cases, config.case_transitions).map_err(|e| {
+    let mut reports = run_cases(&artifact, cases, config.case_transitions).map_err(|e| {
         Refusal::new(
             "The example situations saved with the playbook could not be run.",
             format!("{e:#}"),
         )
     })?;
+    for (case, report) in cases.iter().zip(&mut reports) {
+        let missing = carry::problems(&artifact, children, std::slice::from_ref(case));
+        if !missing.is_empty() {
+            report.passed = false;
+            report.problems.extend(missing);
+        }
+    }
     let failed: Vec<&CaseReport> = reports.iter().filter(|r| !r.passed).collect();
     // A case the previous artifact proved, written again unchanged, is a
     // regression; a case the run wrote anew is the agent's claim to correct.
@@ -345,13 +361,15 @@ pub(crate) fn check_cases(
         failed.into_iter().partition(|r| {
             (previous_cases.iter()).any(|old| old.name == r.name && cases.contains(old))
         });
-    if let Some(failed) = own.first() {
+    if !own.is_empty() {
+        let detail = own.iter().map(|r| format!("case {:?}: {}", r.name, r.problems.join(" "))).collect::<Vec<_>>().join("; ");
+        let failed = own[0];
         return Err(Refusal::new(
             &format!(
                 "One of the example situations saved with the playbook does not run as it says: “{}”.",
                 failed.situation
             ),
-            format!("case {:?}: {}", failed.name, failed.problems.join(" ")),
+            detail,
         ));
     }
     let changes = CaseChanges::between(previous_cases, cases);

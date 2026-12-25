@@ -430,7 +430,8 @@ pub(crate) fn workspace_files_with_callables(
     put(draft::RECORD_FILE, pretty(&compiler_record)?);
     put(draft::CATALOG_FILE, pretty(&catalog_for(record, catalog)?)?);
     put(draft::FACTS_FILE, pretty(facts)?);
-    put("GUIDE.md", docs::GUIDE.to_owned());
+    put("GUIDE.md", format!("{}\n{}", docs::GUIDE, include_str!("carry-cases.md")));
+    put("carry-cases.py", include_str!("carry-cases.py").to_owned());
     put("LANGUAGE.md", docs::LANGUAGE.to_owned());
     let mut notes = catalog_notes(record, catalog)?;
     if record.id == crate::builtin::ROUTING {
