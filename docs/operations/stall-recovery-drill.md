@@ -87,7 +87,8 @@ does not create or change them.
 - An enabled global supervisor (the stall detector reports to it).
 - No stall-settings change is pending (`SELECT revision FROM stall_settings`).
   The drill relies on the deployed windows: a hold older than 30 minutes
-  (`stall/followthrough/observe.rs`) and `REPORT_OVERDUE_MS` (30 minutes).
+  (`stall/followthrough/observe.rs`) and the Setting
+  `global.stall_limits.report_overdue_secs` (1800, 30 minutes).
 
 Write down these values before you start. Every later command uses them:
 
@@ -237,7 +238,7 @@ SELECT owner, action, blocker FROM task_attempt_recovery
 With the worker away, the slot is never reported free, so the stopped-attempt
 sweep settles A's stopped attempt at the 30-minute report boundary (`trigger`
 = `report_overdue`; `slot_freed` if the node reported the slot free before
-it stopped). Once A's hold is older than 30 minutes, the stall detector opens
+it stopped, `slot_held` if it reported the slot held). Once A's hold is older than 30 minutes, the stall detector opens
 a finding on A with B as its waiter:
 
 ```sql

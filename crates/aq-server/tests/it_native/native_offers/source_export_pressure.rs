@@ -228,7 +228,6 @@ async fn stalled_retention_inspection_holds_exact_handle_across_hourly_reaping()
             .await
             .unwrap();
         assert_eq!(count, 1);
-        #[cfg(feature = "supervisor_full_access")]
         {
             // The owner can explicitly request one recheck if a reaped handle
             // can no longer recover. This must not reserve anything by itself.
@@ -811,6 +810,7 @@ async fn stale_source_holds_a206_and_6bb00370_are_reobserved_without_workers() {
                 stage: None,
                 git_operation_id: None,
                 git_refusal: None,
+                retained_source: None,
             },
             recorded,
         )
@@ -890,6 +890,7 @@ async fn source_capacity_at_creation_records_no_reservation_and_retry_is_idempot
             stage: None,
             git_operation_id: None,
             git_refusal: None,
+            retained_source: None,
         },
         (state.clock)().timestamp_millis(),
     )

@@ -31,7 +31,10 @@
 //! branch nor terminal custody confirmation ends that finishing interval.
 //! That fallback is allowed once the worker
 //! no longer holds its slot (a fresh slot report without it, or a newer boot),
-//! once its report is [`REPORT_OVERDUE_MS`] overdue, once its execution
+//! at once when a slot report made after the stop gives a hold code (the worker
+//! gave recovery up; [`WORKER_BUSY_CODES`] are the codes of one still at work),
+//! once its report is overdue (Setting
+//! `global.stall_limits.report_overdue_secs`; 0 for never), once its execution
 //! deadline has passed (no fresh slot report or stop time is needed then), or
 //! at once for a launch refused before its harness started:
 //!
@@ -53,6 +56,12 @@
 //!   branch where the lease left it. A branch that is missing with no such
 //!   publication is recorded as `task_branch_missing`: the server reads aq-git
 //!   again on each pass and the recovery owner is the server, not the worker.
+//!   A branch aq-git does not show (`task_branch_unread`) or that stays missing
+//!   for [`SOURCE_VERIFY_LIMIT_MS`] is recorded as `source_not_found`, a typed
+//!   outcome owned by the project supervisor: retention stays pending (nothing
+//!   is invented), aq-git is still read on each pass, and a result whose pushed
+//!   head aq-git cannot confirm is then refused finally so its worker frees
+//!   the slot (live 2026-12-25, after central aq-git was replaced).
 //!   Without a Git grant the attempt's own verified input export is its source
 //!   (for a reported result, only when the result changed nothing). When none
 //!   is available the reason is recorded as the source disposition and
@@ -79,11 +88,23 @@ use serde_json::{Value, json};
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
-/// A stopped attempt whose slot is still reported held (or never reported) has
-/// this long after its Stopped receipt to report a result before it is settled.
-pub const REPORT_OVERDUE_MS: u64 = 1_800_000;
+/// The slot codes of a worker still at work on the stopped attempt's result or
+/// source. Any other code is a hold: the worker waits for someone else.
+const WORKER_BUSY_CODES: [&str; 2] = ["finishing_attempt", "recovery_retry"];
 /// A checkpoint import updated this recently may still be retained.
 const IMPORT_GRACE_MS: i64 = 300_000;
+/// How long the task branch may stay unread or missing in aq-git before the
+/// attempt's source is recorded as `source_not_found`.
+pub const SOURCE_VERIFY_LIMIT_MS: u64 = 1_800_000;
+/// The bound of the aq-git task-branch read, inside [`SETTLE_TIMEOUT`], so a
+/// slow aq-git still leaves a recorded `task_branch_unread` pass.
+const BRANCH_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+/// The source dispositions of an unverified task branch, which the limit counts.
+const UNVERIFIED: [&str; 3] = [
+    "task_branch_unread",
+    "task_branch_missing",
+    "source_not_found",
+];
 const PAGE: i64 = 8;
 /// The bound of one attempt's settlement within a sweep page.
 const SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
@@ -113,6 +134,8 @@ pub enum Settlement {
 enum Trigger {
     StopRecorded,
     SlotFreed,
+    /// The worker reports the slot held by a code that waits for someone else.
+    SlotHeld,
     ReportOverdue,
     /// The attempt's execution deadline passed: no grant lets its worker run,
     /// push or report a result any more, whatever its slot report says.
@@ -124,6 +147,7 @@ impl Trigger {
         match self {
             Self::StopRecorded => "stop_recorded",
             Self::SlotFreed => "slot_freed",
+            Self::SlotHeld => "slot_held",
             Self::ReportOverdue => "report_overdue",
             Self::DeadlineExpired => "execution_deadline_expired",
             Self::LaunchRefused => "launch_refused",
@@ -263,16 +287,36 @@ async fn read_branch(state: &AppState, attempt: Uuid) -> Result<Option<Branch>, 
     let head = match (state.source_retention.as_ref(), generation) {
         (None, _) => Err("aq_git_unconfigured"),
         (_, None) => Err("task_branch_binding_unknown"),
-        (Some(retention), Some(binding_generation)) => {
+        (Some(retention), Some(launched)) => {
+            let repository_id = row.get("repository_id");
             let target = GitTarget {
-                repository_id: row.get("repository_id"),
-                binding_generation,
+                repository_id,
+                binding_generation: aq_delivery::binding_refs::current(
+                    &state.store.pool,
+                    repository_id,
+                    launched,
+                )
+                .await
+                .map_err(db)?,
             };
             let git = SocketGit::new(&retention.config.git_socket);
-            git.show_ref(&target, &task_ref).await.map_err(|error| {
-                tracing::debug!(%attempt, ?error, "task branch unread; read again next pass");
-                "task_branch_unread"
-            })
+            let read = tokio::time::timeout(BRANCH_READ_TIMEOUT, git.show_ref(&target, &task_ref));
+            match read.await {
+                Ok(Ok(head)) => Ok(head),
+                Ok(Err(error)) => {
+                    tracing::warn!(%attempt, code = %error.code, transient = error.transient,
+                        "task branch unread in aq-git; read again next pass");
+                    Err(if error.transient {
+                        "aq_git_unavailable"
+                    } else {
+                        "aq_git_refused"
+                    })
+                }
+                Err(_) => {
+                    tracing::warn!(%attempt, "task branch read timed out; read again next pass");
+                    Err("aq_git_timeout")
+                }
+            }
         }
     };
     Ok(Some(Branch {
@@ -404,11 +448,29 @@ async fn settle_pass(
         Some(_) => None,
         None => launch_refused_locked(&mut tx, attempt).await?,
     };
+    // A stopped attempt whose slot is still reported busy (or never reported)
+    // has this long after its Stopped receipt to report a result.
+    let overdue_at = crate::stall::settings::report_overdue_ms(&mut tx)
+        .await
+        .map_err(db)?
+        .zip(stopped_at)
+        .map(|(after, at)| at.saturating_add(after));
     let (trigger, slot) = match refused {
         Some(_) => (Trigger::LaunchRefused, json!(null)),
         None => match slot_freed_locked(&mut tx, attempt, node, &binding, now).await? {
             (true, slot) => (Trigger::SlotFreed, slot),
-            (false, slot) if stopped_at.is_some_and(|at| now >= at + REPORT_OVERDUE_MS) => {
+            // A report received before the stop, or a stop with no readable time,
+            // says nothing about this attempt.
+            (false, slot)
+                if slot["hold_code"].is_string()
+                    && slot["report_received_at_ms"]
+                        .as_u64()
+                        .zip(stopped_at)
+                        .is_some_and(|(received, at)| received >= at) =>
+            {
+                (Trigger::SlotHeld, slot)
+            }
+            (false, slot) if overdue_at.is_some_and(|at| now >= at) => {
                 (Trigger::ReportOverdue, slot)
             }
             // Without a fresh slot report or a readable stop time the attempt
@@ -451,8 +513,8 @@ async fn settle_pass(
     // `now`, the row's `recorded_at_ms` when the trigger is first recorded.
     let trigger_at = match trigger {
         Trigger::StopRecorded => stopped_at,
-        Trigger::SlotFreed => slot["report_received_at_ms"].as_u64(),
-        Trigger::ReportOverdue => stopped_at.map(|at| at + REPORT_OVERDUE_MS),
+        Trigger::SlotFreed | Trigger::SlotHeld => slot["report_received_at_ms"].as_u64(),
+        Trigger::ReportOverdue => overdue_at,
         Trigger::DeadlineExpired => hot.execution_deadline_ms,
         Trigger::LaunchRefused => refused.as_ref().and_then(|r| r["recorded_at_ms"].as_u64()),
     };
@@ -510,12 +572,13 @@ async fn settle_pass(
         });
         Some("task_branch_read_pending")
     } else {
+        let since = unverified_since_locked(&mut tx, attempt).await?;
         let (disposition, receipt, fact) = source_locked(
             &mut tx,
             (&binding, attempt),
             (refused.is_some(), reported.as_ref()),
             branch.flatten(),
-            now,
+            (now, since),
         )
         .await?;
         evidence["source"] = fact;
@@ -762,7 +825,8 @@ async fn launch_refused_locked(
 
 /// Whether the attempt's worker no longer holds its slot: a fresh slot report
 /// of the node's current boot that does not list the slot, or a report from a
-/// boot other than the attempt's (the worker process that ran it is gone).
+/// boot other than the attempt's (the worker process that ran it is gone). For a
+/// slot still listed, the evidence's `hold_code` is its code when that is a hold.
 async fn slot_freed_locked(
     tx: &mut Transaction<'_, Postgres>,
     attempt: Uuid,
@@ -770,6 +834,7 @@ async fn slot_freed_locked(
     binding: &LaunchBinding,
     now: u64,
 ) -> Result<(bool, Value), AppError> {
+    use aq_dashboard_contract::HeldSlotIdentity;
     use aq_machine_control::slot_availability::{SlotAvailabilityState, latest};
     let slot: Option<i32> =
         sqlx::query_scalar("SELECT slot FROM execution_attempt_slots WHERE attempt_id=$1")
@@ -785,19 +850,20 @@ async fn slot_freed_locked(
     };
     let fresh = observation.state == SlotAvailabilityState::Fresh;
     let report = observation.report.as_ref().filter(|_| fresh);
+    let listed = report.zip(slot).and_then(|(r, slot)| {
+        (r.unavailable.iter()).find(|u| i64::from(u.slot) == i64::from(slot))
+    });
     let (freed, reason) = match (slot, report) {
         (_, None) => (false, "fresh_slot_report_missing"),
         (_, Some(r)) if r.boot_id != boot_id => (true, "worker_boot_changed"),
         (None, Some(_)) => (false, "slot_unassigned"),
-        (Some(slot), Some(r))
-            if r.unavailable
-                .iter()
-                .any(|u| i64::from(u.slot) == i64::from(slot)) =>
-        {
-            (false, "slot_reported_held")
-        }
+        (Some(_), Some(_)) if listed.is_some() => (false, "slot_reported_held"),
         (Some(_), Some(_)) => (true, "slot_reported_free"),
     };
+    let another = |identity: &Option<HeldSlotIdentity>| matches!(identity, Some(HeldSlotIdentity::Known { attempt_id, .. }) if *attempt_id != attempt);
+    let hold_code = listed
+        .filter(|u| !WORKER_BUSY_CODES.contains(&u.code.as_str()) && !another(&u.identity))
+        .map(|u| &u.code);
     // `observed_at_ms` is the worker's clock; `report_received_at_ms` is the
     // server's and is what a `slot_freed` trigger cites.
     let received = report
@@ -807,7 +873,7 @@ async fn slot_freed_locked(
         freed,
         json!({"slot": slot, "report_state": observation.state, "report_age_ms": observation.age_ms,
             "report_observed_at_ms": report.map(|r| r.observed_at_ms),
-            "report_received_at_ms": received, "reason": reason}),
+            "report_received_at_ms": received, "reason": reason, "hold_code": hold_code}),
     ))
 }
 
@@ -904,13 +970,45 @@ pub(crate) async fn effects_locked(
     Ok((disposition, Some(receipt), fact))
 }
 
+/// Since when the attempt's task branch has been unverified (unread or missing
+/// in aq-git, or already `source_not_found`), when its recorded source is one
+/// of those. A row from before this field counts from its last update.
+async fn unverified_since_locked(
+    tx: &mut Transaction<'_, Postgres>,
+    attempt: Uuid,
+) -> Result<Option<u64>, AppError> {
+    let since: Option<i64> = sqlx::query_scalar(
+        "SELECT COALESCE((evidence#>>'{source,unverified_since_ms}')::bigint, updated_at_ms)
+         FROM stopped_attempt_settlements WHERE attempt_id=$1 AND source_disposition=ANY($2)",
+    )
+    .bind(attempt)
+    .bind(&UNVERIFIED[..])
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?;
+    Ok(since.and_then(|at| u64::try_from(at).ok()))
+}
+
+/// Whether the stopped-attempt settlement recorded `source_not_found` for the
+/// attempt: aq-git did not show its task branch within [`SOURCE_VERIFY_LIMIT_MS`].
+pub(crate) async fn source_not_found(state: &AppState, attempt: Uuid) -> Result<bool, AppError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM stopped_attempt_settlements
+          WHERE attempt_id=$1 AND source_disposition='source_not_found')",
+    )
+    .bind(attempt)
+    .fetch_one(&state.store.pool)
+    .await
+    .map_err(db)
+}
+
 /// The source the attempt left: (`source_disposition`, receipt when retained, evidence).
 async fn source_locked(
     tx: &mut Transaction<'_, Postgres>,
     (binding, attempt): (&LaunchBinding, Uuid),
     (launch_refused, reported): (bool, Option<&Reported>),
     branch: Option<Branch>,
-    now: u64,
+    (now, unverified_since): (u64, Option<u64>),
 ) -> Result<(&'static str, Option<ArtifactRef>, Value), AppError> {
     let spec: ProfiledExecutionSpec = serde_json::from_value(
         sqlx::query_scalar::<_, Value>(
@@ -971,7 +1069,8 @@ async fn source_locked(
         return Ok(("checkpoint_import_pending", None, fact));
     }
     if !launch_refused && let Some(branch) = branch {
-        return branch_locked(tx, (attempt, project, task), reported, branch, now).await;
+        let at = (now, unverified_since);
+        return branch_locked(tx, (attempt, project, task), reported, branch, at).await;
     }
     // The attempt's own verified input export, as for a launch that never
     // started. A result that changed something is not in that export.
@@ -1021,18 +1120,16 @@ async fn branch_locked(
     (attempt, project, task): (Uuid, Uuid, Uuid),
     reported: Option<&Reported>,
     branch: Branch,
-    now: u64,
+    (now, unverified_since): (u64, Option<u64>),
 ) -> Result<(&'static str, Option<ArtifactRef>, Value), AppError> {
     let id = format!("aq.git-task-ref/{attempt}");
+    let since = unverified_since.unwrap_or(now).min(now);
     let head = match branch.head {
         Ok(head) => head,
         Err(reason) => {
-            return Ok((
-                "task_branch_unread",
-                None,
-                json!({"source_disposition": "task_branch_unread", "reason": reason,
-                    "ref": branch.task_ref, "owner": "aq_server"}),
-            ));
+            let fact = json!({"source_disposition": "task_branch_unread", "reason": reason,
+                "ref": branch.task_ref, "owner": "aq_server", "unverified_since_ms": since});
+            return Ok(unverified("task_branch_unread", fact, (now, since)));
         }
     };
     let retained = |disposition: &'static str, fact: Value| -> Result<_, AppError> {
@@ -1067,13 +1164,10 @@ async fn branch_locked(
     if head.is_none() && branch.lease.is_some() {
         // The branch held a pushed head once and is gone, and no merge or open
         // pull request holds it. The server reads aq-git again on each pass.
-        return Ok((
-            "task_branch_missing",
-            None,
-            json!({"source_disposition": "task_branch_missing", "ref": branch.task_ref,
-                "lease": branch.lease, "owner": "aq_server",
-                "detail": "The task branch is missing in aq-git, and no merge into main or open pull request records its head. AQ reads aq-git again on each pass."}),
-        ));
+        let fact = json!({"source_disposition": "task_branch_missing", "ref": branch.task_ref,
+            "lease": branch.lease, "owner": "aq_server", "unverified_since_ms": since,
+            "detail": "The task branch is missing in aq-git, and no merge into main or open pull request records its head. AQ reads aq-git again on each pass."});
+        return Ok(unverified("task_branch_missing", fact, (now, since)));
     }
     if reported.is_some_and(|r| r.changed_nothing) {
         return retained(
@@ -1093,6 +1187,33 @@ async fn branch_locked(
         json!({"ref": branch.task_ref, "head": head, "owed_push_given_up": true,
             "reason": "no_checkpoint_before_slot_free"}),
     )
+}
+
+/// An unverified task branch (`task_branch_unread` or `task_branch_missing`)
+/// until [`SOURCE_VERIFY_LIMIT_MS`] after `since`, then the typed outcome
+/// `source_not_found`. Neither retains anything: retention stays pending, and a
+/// branch aq-git shows on a later pass is still retained.
+fn unverified(
+    disposition: &'static str,
+    fact: Value,
+    (now, since): (u64, u64),
+) -> (&'static str, Option<ArtifactRef>, Value) {
+    if now.saturating_sub(since) < SOURCE_VERIFY_LIMIT_MS {
+        return (disposition, None, fact);
+    }
+    let found = json!({
+        "source_disposition": "source_not_found",
+        "reason": disposition,
+        "ref": fact["ref"], "lease": fact["lease"], "read_failure": fact["reason"],
+        "unverified_since_ms": since, "limit_ms": SOURCE_VERIFY_LIMIT_MS,
+        "owner": "project_supervisor",
+        "next_action": {
+            "command": "attempt.show",
+            "request": "AQ did not find the attempt's task branch in aq-git within the verification bound. A result whose pushed head aq-git cannot confirm is refused finally, so its worker frees the slot. Inspect the attempt and decide the lineage: restore the branch in aq-git (AQ still reads it on each pass), or use task.retry with fresh=true or attempt.abandon."
+        },
+        "detail": "No retained source was found: retention stays pending and nothing is invented."
+    });
+    ("source_not_found", None, found)
 }
 
 /// A verified stop ends execution authority, but the worker may still be copying

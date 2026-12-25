@@ -39,7 +39,8 @@ impl Limits {
         settings: &aq_profiles::roles::SelectionDefaults,
     ) -> Self {
         Self {
-            // A raised Setting applies to a held lineage at once (its hold ends on the change).
+            // A raised Setting applies to a held lineage at once (its hold ends once the count is
+            // under it).
             max_attempts: pinned.map_or(settings.max_attempts, |p| {
                 p.max_attempts.max(settings.max_attempts)
             }),

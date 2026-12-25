@@ -45,10 +45,12 @@ struct Request {
     installer_sha256: Option<String>,
     /// The held slot a `slot_release_v1` frees.
     slot: Option<u32>,
+    archive_id: Option<Uuid>,
 }
 /// Orders the worker to free one slot it reports held: its receiver leaves the order in the
 /// slot's state and the worker archives that state instead of holding or retrying it.
 const SLOT_RELEASE: &str = "slot_release_v1";
+const SLOT_RECOVER: &str = "slot_recover_archive_v1";
 fn default_kind() -> String {
     SANDBOX_STARTUP.into()
 }
@@ -58,10 +60,14 @@ impl Request {
             self.kind.as_str(),
             self.installer_sha256.as_deref(),
             self.slot,
+            self.archive_id,
         ) {
-            (SANDBOX_STARTUP | SERVICE_RESTART, None, None) => true,
-            (SLOT_RELEASE, None, Some(slot)) => (1..=1024).contains(&slot),
-            (RECEIVER_UPDATE, Some(hash), None) => {
+            (SANDBOX_STARTUP | SERVICE_RESTART, None, None, None) => true,
+            (SLOT_RELEASE, None, Some(slot), None) => (1..=1024).contains(&slot),
+            (SLOT_RECOVER, None, Some(slot), Some(archive)) => {
+                (1..=1024).contains(&slot) && !archive.is_nil()
+            }
+            (RECEIVER_UPDATE, Some(hash), None, None) => {
                 hash.len() == 64
                     && hash
                         .bytes()
@@ -76,6 +82,7 @@ impl Request {
             && row.get::<String, _>("kind") == self.kind
             && row.get::<Option<String>, _>("installer_sha256") == self.installer_sha256
             && row.get::<Option<i32>, _>("slot") == self.slot.map(|s| s as i32)
+            && row.get::<Option<Uuid>, _>("archive_id") == self.archive_id
     }
 }
 async fn request(
@@ -98,7 +105,7 @@ async fn request(
         .map_err(management::storage)?;
     super::logins::live(&mut tx, node).await?;
     if let Some(row) = sqlx::query(
-        "SELECT actor_id,node_id,kind,installer_sha256,slot FROM worker_diagnostic_jobs WHERE id=$1",
+        "SELECT actor_id,node_id,kind,installer_sha256,slot,archive_id FROM worker_diagnostic_jobs WHERE id=$1",
     )
     .bind(req.operation_id)
     .fetch_optional(&mut *tx)
@@ -129,17 +136,17 @@ async fn request(
     if active {
         return Err(conflict("A worker check is already queued or running"));
     }
-    let target = match req.slot {
-        Some(slot) => Some(release::target(&mut tx, node, slot).await?),
-        None => None,
+    let target = match (req.kind.as_str(), req.slot) {
+        (SLOT_RELEASE, Some(slot)) => Some(release::target(&mut tx, node, slot).await?),
+        _ => None,
     };
     let boot = held_slot::identity(&mut tx, node).await?.1;
     let supervisor = s.supervisor().map(|(id, _)| id);
     sqlx::query(
         "INSERT INTO worker_diagnostic_jobs
         (id,node_id,actor_id,kind,installer_sha256,slot,status,created_at_ms,updated_at_ms,slot_release_target,
-         boot_id,caller_kind,supervisor_id)
-        VALUES($1,$2,$3,$4,$5,$6,'queued',$7,$7,$8,$9,$10,$11)",
+         archive_id,boot_id,caller_kind,supervisor_id)
+        VALUES($1,$2,$3,$4,$5,$6,'queued',$7,$7,$8,$9,$10,$11,$12)",
     )
     .bind(req.operation_id)
     .bind(node)
@@ -149,6 +156,7 @@ async fn request(
     .bind(req.slot.map(|s| s as i32))
     .bind(now())
     .bind(target)
+    .bind(req.archive_id)
     .bind(boot)
     .bind(if supervisor.is_some() {
         "global_supervisor"
@@ -262,7 +270,7 @@ async fn poll(
             AND kind=ANY($3) AND (kind<>$5 OR id=$6)
          RETURNING jsonb_build_object(
             'operation_id',id,'kind',kind,'installer_sha256',installer_sha256,'slot',slot
-         )",
+         ) || CASE WHEN archive_id IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('archive_id',archive_id) END",
     )
     .bind(node)
     .bind(receiver.id)

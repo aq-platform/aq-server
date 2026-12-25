@@ -739,6 +739,8 @@ async fn exercise_same_boot_renewal(
     );
     let report = aq_admission::transport::ResultReport {
         agent_turns: None,
+        provider_limit: None,
+        started_head: None,
         schema_version: 1,
         operation_id: Uuid::new_v4(),
         report_id: Uuid::new_v4(),
@@ -1533,6 +1535,8 @@ async fn exercise_ended_readoption(
     );
     let report = aq_admission::transport::ResultReport {
         agent_turns: None,
+        provider_limit: None,
+        started_head: None,
         schema_version: 1,
         operation_id: Uuid::new_v4(),
         report_id: Uuid::new_v4(),

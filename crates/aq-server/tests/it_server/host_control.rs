@@ -107,6 +107,7 @@ enabled=true
 spool_dir={:?}
 repository={:?}
 fetch=false
+worker_rollout_enabled=true
 "#,
         spool.path().display().to_string(),
         checkout.path().display().to_string()
@@ -147,6 +148,70 @@ fetch=false
         main,
         side,
     }
+}
+
+#[tokio::test]
+async fn worker_rollout_requires_a_receiver_for_every_machine_that_needs_the_revision() {
+    let f = started().await;
+    f.settings(true, true, 0).await;
+    let old = "a".repeat(40);
+    let new = "b".repeat(40);
+    let canary = Uuid::new_v4();
+    let fleet = Uuid::new_v4();
+    for (id, machine, revision) in [
+        (canary, "canary", &old),
+        (fleet, "fleet", &old),
+        (Uuid::new_v4(), "already-current", &new),
+    ] {
+        sqlx::query(
+            "INSERT INTO nodes(id,name,credential_hash,worker_version,protocol_version,enrolled_at,machine_key,slot)
+             VALUES ($1,$2,$3,$4,1,now(),$2,1)",
+        )
+        .bind(id)
+        .bind(machine)
+        .bind(id.to_string())
+        .bind(format!("0.1.0+{revision}"))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    }
+    let register_receiver = |node| {
+        sqlx::query(
+            "INSERT INTO worker_diagnostic_receivers(node_id,seen_at_ms,version,features)
+             VALUES ($1,$2,1,'[\"receiver_update_v1\"]')",
+        )
+        .bind(node)
+        .bind(T0)
+        .execute(&f.pool)
+    };
+    register_receiver(canary).await.unwrap();
+    let operation = Uuid::new_v4();
+    let request = json!({"operation_id":operation,"canary_node_id":canary,"revision":new,"reason":"verified release"});
+    let (status, body) = f
+        .call("POST", "/api/worker-rollouts", Some(request.clone()))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body.to_string()
+            .contains("fleet needs a hosted update receiver")
+    );
+    assert!(f.spool().pending().unwrap().is_empty());
+
+    register_receiver(fleet).await.unwrap();
+    let (status, body) = f.call("POST", "/api/worker-rollouts", Some(request)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let machines: Vec<_> = body["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|target| target["worker"]["machine"].as_str().unwrap())
+        .collect();
+    assert_eq!(machines, ["canary", "fleet"]);
+    assert_eq!(body["state"], "canary");
+    assert_eq!(
+        f.restart(Uuid::new_v4(), "open rollout").await.0,
+        StatusCode::CONFLICT
+    );
 }
 
 impl Fixture {
@@ -388,6 +453,62 @@ async fn the_cool_down_counts_from_the_last_request_whatever_its_outcome() {
         f.restart(Uuid::new_v4(), "later").await.0,
         StatusCode::ACCEPTED
     );
+}
+
+/// R5: with the fix task of a repeated deploy failure open, the next deploy
+/// is refused with the task's ID. A restart is another operation and still
+/// runs; the deploy runs again once the fix has merged.
+#[tokio::test]
+async fn a_deploy_that_keeps_failing_the_same_way_is_refused_with_its_fix_task() {
+    let f = started().await;
+    f.settings(true, true, 0).await;
+    let (mut limits, revision) = settings::supervisor_limits(&f.pool).await.unwrap();
+    limits.repair_project = Some(Uuid::new_v4());
+    settings::save_supervisor_limits(
+        settings::Writer::new(&f.pool, f.owner, T0).edit(revision, Uuid::new_v4()),
+        &limits,
+    )
+    .await
+    .unwrap();
+    let task = Uuid::new_v4();
+    sqlx::query(
+        "WITH repair AS (
+           INSERT INTO recovery_repairs(signature,task_id,project_id,workspace_id,graph_body,created_at_ms)
+           VALUES('deploy build_failed: host',$1,$1,$1,'{}',$2) RETURNING task_id,signature)
+         INSERT INTO recovery_failure_evidence(episode,signature,code,cause,first_seen_ms,last_seen_ms,repair_task_id)
+         SELECT 'operation:'||n,signature,'deploy_failed','host',$2,$2,task_id
+         FROM repair, generate_series(1,2) n",
+    )
+    .bind(task)
+    .bind(T0)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let refused = Uuid::new_v4();
+    let (status, body) = f.deploy(refused, &f.main).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "repeated_failure");
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains(&task.to_string()), "{message}");
+    assert_eq!(f.row(refused).await["state"], "refused");
+    assert!(f.spool().pending().unwrap().is_empty());
+    let restart = Uuid::new_v4();
+    assert_eq!(f.restart(restart, "other").await.0, StatusCode::ACCEPTED);
+    f.host_answers(restart, Outcome::Succeeded, None, None, &restarted())
+        .await;
+
+    sqlx::query(
+        "INSERT INTO delivery_merge_evidence(operation_id,project_id,task_id,pull_request,target,
+            target_ref,expected_head_sha,merge_sha,observed_at_ms)
+         VALUES($1,$1,$1,7,'{}','refs/heads/main',repeat('a',40),repeat('f',40),1)",
+    )
+    .bind(task)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let (status, body) = f.deploy(Uuid::new_v4(), &f.main).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
 }
 
 #[tokio::test]
@@ -992,6 +1113,35 @@ async fn an_operation_the_host_never_answers_times_out_and_is_withdrawn() {
 }
 
 #[tokio::test]
+async fn a_claimed_deploy_keeps_its_restart_guard_after_the_request_deadline() {
+    let f = started().await;
+    f.settings(true, true, 0).await;
+    let operation = Uuid::new_v4();
+    assert_eq!(f.deploy(operation, &f.main).await.0, StatusCode::ACCEPTED);
+    let request = f.request_of(operation);
+    assert!(f.spool().claim(operation).unwrap());
+    f.now.store(T0 + 1_800_001, Ordering::SeqCst);
+    let boot = restarted();
+    assert_eq!(
+        server_control::settle_open(&f.state, &boot).await.unwrap(),
+        None
+    );
+    let (status, refusal) = f.restart(Uuid::new_v4(), "independent restart").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
+    assert_eq!(refusal["error"], "in_progress");
+    let receipt = Receipt::new(&request, Outcome::Failed, Some(ErrorCode::BuildFailed));
+    f.spool().write_receipt(&receipt).unwrap();
+    assert_eq!(
+        server_control::settle_open(&f.state, &boot).await.unwrap(),
+        Some(operation)
+    );
+    assert_eq!(
+        f.restart(Uuid::new_v4(), "deploy settled").await.0,
+        StatusCode::ACCEPTED
+    );
+}
+
+#[tokio::test]
 async fn every_outcome_is_told_to_the_global_supervisor_for_the_owner() {
     let f = started().await;
     f.settings(true, false, 0).await;
@@ -1050,6 +1200,38 @@ async fn release_checks_need_a_full_commit_and_their_configuration() {
     assert_eq!(body["error"], "not_configured");
     // Nothing was requested of the host.
     assert!(f.spool().pending().unwrap().is_empty());
+    let (_, all) = f.call("GET", "/api/server/operations", None).await;
+    assert!(all["operations"].as_array().unwrap().is_empty());
+}
+
+/// `server.logs` through the real host side: a bounded tail with a credential
+/// removed, the list of sources, and no operation recorded for either.
+#[tokio::test]
+async fn a_host_log_is_read_bounded_and_redacted_through_the_command() {
+    use aq_host_control::logs;
+    let f = started().await;
+    let log = f.forge.path().join("worker.log");
+    let secret = ["ghs", "_", "A1b2C3d4E5f6G7h8I9j0"].concat();
+    let text = format!("older\nguardian exited\nfetch with {secret}\n");
+    std::fs::write(&log, text).unwrap();
+    let config: logs::Config = toml::from_str(&format!(
+        "max_lines=2\n[sources]\nworker=['tail','-n','{{lines}}',{log:?}]"
+    ))
+    .unwrap();
+    let read = async {
+        let one = f
+            .call("GET", "/api/server/logs?source=worker&lines=50", None)
+            .await;
+        (one, f.call("GET", "/api/server/logs", None).await)
+    };
+    let ((status, body), (_, list)) = tokio::select! {
+        read = read => read,
+        () = logs::serve(f.spool(), config, Vec::new()) => unreachable!(),
+    };
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["available"], true, "{body}");
+    assert_eq!(body["text"], "guardian exited\nfetch with [redacted]");
+    assert_eq!(list["sources"], json!(["worker"]));
     let (_, all) = f.call("GET", "/api/server/operations", None).await;
     assert!(all["operations"].as_array().unwrap().is_empty());
 }

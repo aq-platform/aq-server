@@ -36,6 +36,7 @@ from pathlib import Path
 import re
 import resource
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -135,6 +136,19 @@ def decision(gate_doc, stage):
 
 
 # Fixture sources (real Git, file:// only) -----------------------------------
+
+def directory_bytes(path):
+    """Apparent regular-file bytes; Git maintenance can remove files during a scan."""
+    total = 0
+    for item in Path(path).rglob("*"):
+        try:
+            entry = item.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(entry.st_mode):
+            total += entry.st_size
+    return total
+
 
 def git_bytes(cwd, *args):
     """Raw stdout of one Git command (hs.git decodes and strips)."""
@@ -425,7 +439,7 @@ class Plane:
             self.state["metrics"]["cache_misses"] += 1
             hs.git(self.root, "clone", "--quiet", "--bare", "--no-local", central, str(path))
             hs.git(path, "fetch", "--quiet", "--force", central, "+refs/*:refs/*")
-            self.state["metrics"]["transfer_bytes"] += hs.directory_bytes(path / "objects")
+            self.state["metrics"]["transfer_bytes"] += directory_bytes(path / "objects")
         return path
 
     def materialize(self, worker, source, label, handle=None):
@@ -660,8 +674,8 @@ class Plane:
 
     def measurements(self):
         metrics = self.state["metrics"]
-        return {"storage_bytes": {"central": hs.directory_bytes(self.central),
-                                  "workers": hs.directory_bytes(self.root / "workers")},
+        return {"storage_bytes": {"central": directory_bytes(self.central),
+                                  "workers": directory_bytes(self.root / "workers")},
                 "cache_reuse": {"hits": metrics["cache_hits"], "misses": metrics["cache_misses"]},
                 "transfer_bytes": metrics["transfer_bytes"],
                 "peak_rss_kib": resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss,

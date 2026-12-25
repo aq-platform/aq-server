@@ -2124,6 +2124,13 @@
                         "null"
                       ]
                     },
+                    "why": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "The dependency's purpose. Legacy edges with no description show unspecified. Null when the aggregate named a blocker whose edge was unavailable."
+                    },
                     "project_id": {
                       "type": [
                         "string",
@@ -2430,6 +2437,24 @@
             ],
             "additionalProperties": false
           },
+          "recovery_evidence": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "node_id": { "type": ["string", "null"], "format": "uuid" },
+                "slot": { "type": ["integer", "null"], "minimum": 1 },
+                "attempt_id": { "type": ["string", "null"], "format": "uuid" },
+                "archive_id": { "type": ["string", "null"], "format": "uuid" },
+                "task_id": { "type": ["string", "null"], "format": "uuid" },
+                "hold_code": { "type": "string" },
+                "journal_cause": { "type": "string" },
+                "first_seen_ms": { "type": "integer" }
+              },
+              "required": ["node_id", "slot", "attempt_id", "archive_id", "task_id", "hold_code", "journal_cause", "first_seen_ms"],
+              "additionalProperties": false
+            }
+          },
           "hold_observation": {
             "$ref": "#/components/schemas/HumanHoldObservation"
           },
@@ -2459,13 +2484,13 @@
             "items": { "$ref": "#/components/schemas/HumanDeliveryHold" }
           },
           "last_closure": {
-            "description": "The latest of the task's attempts that ended before its agent's first turn, and how: a no-grant closure (offer_expired, preparation_expired, cancelled, or worker_declined with the worker's stage and error as detail) or launch_failed (it stopped with no agent turn and no change; the worker's stop text is the detail). Neither is charged to the retry budget.",
+            "description": "The latest of the task's attempts that ended before its agent's first turn, and how: a no-grant closure (offer_expired, preparation_expired, cancelled, or worker_declined with the worker's stage and error as detail) launch_failed (it stopped with no agent turn and no change; the worker's stop text is the detail), provider_limited (a provider rate or quota limit ended it; its account is not offered until the reset) or launch_closed (the worker closed the granted launch before the agent started; its error is the detail). An expired window's detail is what the worker last reported. None is charged to the retry budget.",
             "type": "object",
             "additionalProperties": false,
             "required": ["attempt_id", "reason", "detail", "at_ms"],
             "properties": {
               "attempt_id": { "type": "string", "format": "uuid" },
-              "reason": { "enum": ["offer_expired", "preparation_expired", "cancelled", "worker_declined", "launch_failed"] },
+              "reason": { "enum": ["offer_expired", "preparation_expired", "cancelled", "worker_declined", "launch_failed", "provider_limited", "launch_closed"] },
               "detail": { "type": ["string", "null"] },
               "at_ms": { "type": "integer" }
             }
@@ -2972,14 +2997,22 @@
             "maxLength": 96
           },
           "blocker_owner": {
-            "const": "project_owner"
+            "enum": [
+              "project_owner",
+              "repository_maintainer"
+            ]
           },
           "result_id": {
             "type": "string",
             "format": "uuid"
           },
           "wake_condition": {
-            "const": "owner_retry_authorized"
+            "enum": [
+              "owner_retry_authorized",
+              "owner_publication_redispatch",
+              "pull_request_ready_for_review",
+              "forge_branch_matches_result_or_publish_lease"
+            ]
           },
           "attempt_id": {
             "type": [
@@ -3542,6 +3575,7 @@
               "closure_does_not_prove_nonstart",
               "closed_launch_settlement_pending",
               "stopped_result_recovery_pending",
+              "stopped_source_not_found",
               "launch_overdue"
             ]
           },
@@ -3557,7 +3591,8 @@
             "enum": [
               "aq_operator",
               "aq_scheduler",
-              "aq_worker"
+              "aq_worker",
+              "project_supervisor"
             ]
           },
           "wake_condition": {
@@ -3565,6 +3600,7 @@
               "original_launch_evidence_reconciled",
               "closed_launch_settlement",
               "stopped_result_reconciled",
+              "owner_lineage_decision",
               "launch_overdue_settlement"
             ]
           },
@@ -3698,7 +3734,18 @@
           "operation_id": { "type": "string", "format": "uuid" },
           "hold_id": { "type": "string", "format": "uuid" },
           "reason": { "type": "string", "minLength": 1, "maxLength": 2048 },
-          "actor": { "$ref": "#/components/schemas/HumanDeliveryHoldActor" },
+          "actor": {
+            "description": "Who withdrew the hold. AQ itself (kind aq) when the merge, deploy or task the hold's ends_on names has happened.",
+            "anyOf": [
+              { "$ref": "#/components/schemas/HumanDeliveryHoldActor" },
+              {
+                "type": "object",
+                "properties": { "kind": { "const": "aq" } },
+                "required": ["kind"],
+                "additionalProperties": false
+              }
+            ]
+          },
           "recorded_at_ms": { "type": "integer", "minimum": 1 }
         },
         "required": ["operation_id", "hold_id", "reason", "actor", "recorded_at_ms"],
@@ -3713,9 +3760,14 @@
           "mode": { "enum": ["publish", "queue"] },
           "reason": { "type": "string", "minLength": 1, "maxLength": 2048 },
           "release_condition": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "partial_result_id": { "type": ["string", "null"], "format": "uuid" },
           "owner": { "$ref": "#/components/schemas/HumanDeliveryHoldActor" },
           "activation": { "$ref": "#/components/schemas/HumanDeliveryHoldRevision" },
           "recorded_at_ms": { "type": "integer", "minimum": 1 },
+          "ends_on": {
+            "type": ["object", "null"],
+            "description": "The merge, deploy or task the hold waits for (task.delivery.hold until). AQ withdraws the hold when it has happened. Null when the hold ends only on a command."
+          },
           "active": { "type": "boolean" },
           "current_revision": { "$ref": "#/components/schemas/HumanDeliveryHoldRevision" },
           "withdrawal": {
@@ -4017,6 +4069,19 @@
         ],
         "additionalProperties": false
       },
+      "HumanRetainedSource": {
+        "description": "The retained source a replacement or handoff successor selected and could not read (task b56041f3): the predecessor attempt, its exact base `commit`, the `retention_handle` that should hold it, the `recovery_handle` AQ retains that commit again under once the original handle is released, and the predecessor's `task_ref`. Server records only.",
+        "type": "object",
+        "properties": {
+          "predecessor": { "type": "string", "format": "uuid" },
+          "commit": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" },
+          "retention_handle": { "type": "string", "format": "uuid" },
+          "recovery_handle": { "type": "string", "format": "uuid" },
+          "task_ref": { "type": "string", "minLength": 12, "maxLength": 255 }
+        },
+        "required": ["predecessor", "commit", "retention_handle"],
+        "additionalProperties": false
+      },
       "HumanGitRefusal": {
         "description": "The bounded part of an aq-git refusal of the Git operation named next to it: the aq-git error code (only `[a-z0-9_]{1,64}`; absent when Git sent none or another form) and the operation state the response carried (absent when the response omitted it, as aq-git does for a request it refused before journaling it). `retry_after_ms` is when AQ next asks Git for a followed branch it parked after a spent busy budget. Adapter messages and details are never kept.",
         "type": "object",
@@ -4060,7 +4125,8 @@
           "export_unavailable",
           "retention_inspection_unavailable",
           "export_capacity_busy",
-          "export_mismatch"
+          "export_mismatch",
+          "retained_source_unrecoverable"
         ]
       },
       "HumanOfferRefusalReason": {
@@ -4380,6 +4446,9 @@
               "git_refusal": {
                 "$ref": "#/components/schemas/HumanGitRefusal"
               },
+              "retained_source": {
+                "$ref": "#/components/schemas/HumanRetainedSource"
+              },
               "message": {
                 "type": "string",
                 "maxLength": 512
@@ -4561,7 +4630,7 @@
           },
           {
             "type": "object",
-            "description": "Node `node_id` has not passed the project's `sandbox_check` Setting for `harness` at its current boot and worker build. Without `output_tail` its qualification job is queued or running; with it the commands failed there and `output_tail` is the last 4 KiB of their output. Kept until an offer of the task is published.",
+            "description": "Node `node_id` has not passed the project's `node_check` Setting for `harness` in the attempt's sandbox setup. Without `output_tail` its first qualification job is queued or running; with it the commands failed there, or could not run, and `output_tail` is the last 4 KiB of their output. Kept until an offer of the task is published.",
             "properties": {
               "code": {
                 "const": "node_not_qualified"

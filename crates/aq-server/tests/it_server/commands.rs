@@ -149,6 +149,10 @@ fn route_constants() -> BTreeMap<(&'static str, &'static str), String> {
             "/v1/worker/profiled/material/refresh".to_string(),
         ),
         (
+            ("dependency_findings.rs", "PATH"),
+            registry_agent_path("task.dependency.report"),
+        ),
+        (
             ("terminal_retention.rs", "contract::ROUTE"),
             aq_profiled_state::terminal_retention::ROUTE.to_string(),
         ),
@@ -365,8 +369,9 @@ mod tests {
 /// Node routes reviewed here rather than in the published `routes.json`,
 /// which documents the default build: spec 0017's builder and environment
 /// routes under the node credential (`worker_api::authenticate_context`;
-/// claim and complete only for the `template-build` worker group; qualify
-/// and its completion for the node's own sandbox_check jobs), mounted
+/// claim and complete only for the nodes the Setting
+/// `global.environments.builders` lists; qualify
+/// and its completion for the node's own node_check jobs), mounted
 /// only with `project_environments`. They join `routes.json` when the
 /// feature is removed.
 fn reviewed_node_route(path: &str) -> bool {
@@ -670,7 +675,6 @@ fn retired_settings_commands_keep_the_dashboard_routes() {
     for path in [
         "/api/manual-agents/workers/{node}/projects/{project}/slots",
         "/api/settings/authoring-limits",
-        "/api/settings/delivery-document",
         "/api/settings/delivery-limits",
         "/api/settings/global-supervisor-document",
         "/api/settings/intelligence-profiles",
@@ -681,7 +685,6 @@ fn retired_settings_commands_keep_the_dashboard_routes() {
         "/api/settings/performance/delivery/{id}",
         "/api/settings/profiles/limits",
         "/api/settings/routing",
-        "/api/settings/routing-document",
         "/api/settings/selection-defaults",
         "/api/settings/source-retention-limits",
         "/api/settings/supervisor-document",

@@ -72,6 +72,7 @@ A command is refused (HTTP status, `error` in the body) when:
 | `not_configured` | 503 | no `[host_control]` section (a deploy also needs `repository`) |
 | `in_progress` | 409 | another restart or deploy has no outcome yet (one at a time, enforced by a unique index) |
 | `cooling_down` | 409 | inside the cool-down; `retry_after_ms` says how long |
+| `repeated_failure` | 409 | the command failed the same way `repair_failure_count` times and its fix task has not landed; the message names the task |
 | `invalid_commit` | 400 | not a full 40-digit lowercase commit |
 | `not_on_main` | 403 | the commit is outside the history of the freshly fetched branch (default `origin/main`) |
 | `fetch_failed` | 503 | Git could not refresh the deploy branch from `origin` |
@@ -106,9 +107,7 @@ makes activation succeed, including re-entry that hits the adapter's old-image
 guard. A recorded supervisor rollout failure still fails activation even when
 the server is healthy. After rollback, readiness is checked even if the
 rollback command exits unsuccessfully; command exit status alone does not
-establish which release is healthy. The server settles from this host receipt,
-so install the updated `aq-host-control` binary and restart its host service
-to use these checks. The host-local `release.py` adapter is maintained separately.
+establish which release is healthy. The server settles from this host receipt.
 
 The receipt says what host-control's own steps did. If the requested commit
 still boots live after a `failed`, `rolled_back` or `timed_out` outcome, the
@@ -152,6 +151,7 @@ are active on the host. Disable the timer where host-control deploys.
    | `activate` | make `AQ_HOST_COMMIT` the build the service runs and restart the service; return only after the old process stopped |
    | `restart` | restart the service on the build it runs; return only after the old process stopped |
    | `rollback` | make `AQ_HOST_PREVIOUS_COMMIT` (or the build before the last activation) the running build and restart |
+   | `refresh` | optional, with `scripts_dir`; after a healthy deploy, put that release's scripts at `scripts_dir/<AQ_HOST_COMMIT>` (see [Release scripts](#release-scripts)) |
    | `logs` | optional; print what the host knows about the failed `AQ_HOST_STEP`: for `activate`, the result of any probe the step ran and the tail of the log it keeps; for `health`, the tail of the server's own log. It runs after a step fails and after a failed health check, before the rollback |
 
    When a command fails or runs past `command_timeout_secs`, the receipt's
@@ -186,20 +186,7 @@ are active on the host. Disable the timer where host-control deploys.
    bytes before inclusion under `host logs`; the whole receipt detail still
    fits in 2048 bytes, so fewer lines may fit. Keep step names and the final
    error at the end of the adapter's log. The running release is untouched.
-   Install and restart the updated host daemon before adding this key; older
-   daemons reject unknown configuration keys. A server image update alone
-   does not install it. No server receipt schema update is required.
-
-   The local regression
-   `cargo test -p aq-host-control --locked --lib host::tests::a_private_release_build_log_reaches_the_failed_receipt_and_settlement`
-   exercises a preparation wrapper that redirects output and prints only the
-   private path. It proves receipt diagnostics and redaction, not the cause
-   of operation `56357a18-2140-416b-8eec-112595f0b502`. Reproducing that build
-   requires the installed host-owned `release.py`, its service environment
-   and retained log, which are not repository inputs. Inspect those before
-   changing release gates or claiming the build defect repaired. After the
-   host repair, a separately approved deploy must confirm
-   `server.status.deployed_commit` equals the qualified target commit.
+   No server receipt schema update is required.
 
    **A rollout script must put its failing probe and log tail in the
    receipt.** A step that sends a sub-command's output to a file (a supervisor
@@ -217,7 +204,9 @@ are active on the host. Disable the timer where host-control deploys.
 
    **Supervisor rollout failures.** When `activate` also rolls the
    supervisor fleet, set `supervisor_rollout_log` in the host file to the log
-   that rollout writes (for example the roll-supervisors log). When a step
+   that rollout writes, with `{operation_id}` where the path has the request
+   UUID (`/var/lib/aq/host-control/operations/{operation_id}/activation.log`
+   for the repository's scripts). When a step
    fails and that file was written while the step ran, `aq-host-control`
    keeps, in the receipt's `rollout` member:
 
@@ -254,13 +243,7 @@ are active on the host. Disable the timer where host-control deploys.
    FAIL canary=codex-canary` or `prove_delivery probe=cursor_advanced failed
    (scope=global)`.
 
-   **Operator step.** The host's rollout tooling (`roll.py` /
-   `fleet_roll`) is not in this repository. To get the probe reliably,
-   update it to print the `aq-rollout-failure:` line above when a
-   `prove_delivery` probe fails, set `supervisor_rollout_log` in the host
-   file, and install and restart `aq-host-control` from this release. Deploy
-   the server release first: an older server cannot read a receipt with a
-   `rollout` member and settles that operation as `host_timeout`.
+   `scripts/roll.py` prints this line.
 
    `health_url` is the server's loopback `/readyz` as the host reaches it. The
    host waits for `database: ok` and, for a deploy, `source_revision` equal to
@@ -271,145 +254,197 @@ are active on the host. Disable the timer where host-control deploys.
 3. **Run it** as a service next to the server (systemd example:
    `deploy/systemd/aq-host-control.service`): `aq-host-control --config
    /etc/aq/host-control.toml`. `--once` handles the waiting requests and exits.
-   Build it with `cargo build --release -p aq-host-control`. Install the binary
-   and restart the host-control service separately to pick up command-output
-   capture changes. A build failure that shows only `exit status` can come
-   from an older installed host-control binary.
+   `--check` reads the host file and exits. Build it with
+   `cargo build --release -p aq-host-control`, or take it from the server image
+   ([Release scripts](#release-scripts)).
 
 If the host stops between claiming a request and writing its receipt, the next
 start writes a failed receipt for it rather than running it again.
 
-### Diagnosing `build: exit status: 1: ` with an empty tail
+## Release scripts
 
-The four reported operations `be2c7732`, `31c3e61e`, `5b0e9a1c` and
-`cb90de48` used this older diagnostic format. The current `CommandHost::run`
-in `crates/aq-host-control/src/host.rs` uses `output::failure`, which names
-the argv and exit code and explicitly explains silent output. `execute`
-copies that error into the receipt; `settle::from_receipt` preserves it as
-the deploy operation detail. Updating the server image alone does not update
-the separately installed host daemon. The observed format is evidence of
-an older daemon or a different host-side adapter, not evidence that the
-current settlement path dropped the output.
+`scripts/release.py` is the host's side of a deploy for a Compose server with
+a supervisor fleet. It runs `scripts/roll.py` for the fleet. Every path and
+name comes from one file, `deploy/release.example.toml`. The server image
+carries the scripts, their siblings, `scripts/worker-rollout.py` (the
+`worker_update` command, [below](#published-image-deployment-and-worker-rollouts))
+and `aq-host-control` in `/usr/share/agent-q/host-control`.
 
-`aq-host-build` is an operator-installed command, not a script shipped in
-this repository. The empty historical detail cannot establish which build
-stage failed. `AQ_HOST_COMMIT` is passed explicitly by the current daemon;
-the command environment test exercises it. Server `/readyz` checks the
-running server and database, and the combined database/driver check does not
-execute the host build wrapper. Passing those checks or protected release
-checks does not establish that the host can prepare a release.
+| Step | What `release.py` does |
+| --- | --- |
+| `build` | Checks that the commit is on main with successful `ci` and `server-image` push runs. Pulls the server image, verifies the published pair, composes the fleet image from the published base and the installed fleet's native tools, and writes the fleet manager's next configuration. The live release is untouched |
+| `activate` | Dumps the database, recreates the central aq-git when the release pins another build of it (below), recreates the server, then upgrades the supervisors one at a time behind a canary. The fleet manager's configuration, its recorded server image included, is replaced after the canary passes |
+| `rollback` | Restores the previous server, the previous aq-git image if `activate` replaced it, and the fleet. If a migration ran, it also restores the dump, unless attempts were recorded since |
+| `restart` | Recreates the server on the image it runs |
+| `refresh` | Copies the live release's scripts and daemon to `scripts_dir/<commit>` and runs that copy's `check` |
 
-The host operator must install the updated `aq-host-control` binary and
-restart its service separately. Inspect the service's actual executable and
-configured build argv, then inspect the retained build logs for these
-operations. Make the build wrapper emit stage diagnostics and mirror any
-private log to stdout/stderr with credentials omitted. Check its prerequisites
-under the service's user and environment: the requested commit, release
-access, build directory permissions and required tools. Any host-managed
-combined readiness command must include that wrapper's non-mutating
-prerequisite checks and fail when they fail. No such wrapper or combined
-probe is available here to modify or verify. Do not infer the original
-build failure's cause from a silent exit, or retry a deploy as a diagnostic;
-the global supervisor owns deployment after merge.
+The expected feature set is the server image's `io.agent-q.supervisor-features`
+label. The release receipt, the supervisor base and the fleet image must carry
+the same one. No script names a feature.
 
-## Install the repository build-log wrapper on the host
+The canary must be `running` before its upgrade and prove itself after it.
+Another supervisor that is not `running` (`crashlooping`, say) is upgraded all
+the same and not verified, so that it cannot block the deploy that may repair
+it. The activation log says so in an `aq-rollout-note:` line and the
+installation's supervisors get the same text as a message.
 
-`scripts/log-build.py` runs a build argv without a shell, stores its combined
-stdout/stderr in a private mode-0600 log, and on failure prints the last 40
-nonempty lines (at most 8192 bytes) to stderr. The final lines name the stage,
-command and exit code. Environment credential values, credential assignments,
-provider keys, URL passwords, bearer tokens, JWTs, private key blocks and paths
-under `HOME` are redacted from that summary. The private log is unredacted;
-keep its directory private. Lines longer than 64 KiB are omitted from the
-summary to avoid exposing fragments of credentials. Success is silent and
-preserves the private log; nonzero child status is propagated.
+A fleet manager whose recorded server differs from the live one does not
+refuse a deploy. The deploy rolls both, so they agree again. A deploy of the
+commit that already runs does the same.
 
-The existing daemon captures this stderr in the deploy receipt. Its 2048-byte
-detail limit means fewer than 40 lines can fit. Stage and command are printed
-last so they survive suffix truncation. This does not change receipt schemas,
-release qualification, activation or rollback.
+**Which copy runs.** `scripts_dir` holds one directory per release and two
+links. The host file's commands and the service's `ExecStart` go through
+`current`. No link moves while an operation is open, so a deploy and its
+rollback run with the copy that was live before it. When the receipt is on
+disk:
 
-The reported installation invokes a separate
-`aq-latest-20261205/host-control-457/log-build.py` around
-`deploy/host-control/release.py build`. Neither installed file is shipped in
-this repository or updated by a server image deployment. The owner must:
+- after a success, the copy that carried the deploy out becomes `fallback`,
+  and the new release's copy becomes `current`;
+- after a failure, the two change places. A copy with broken scripts costs
+  one deploy, and the fix ships with the other copy.
 
-1. Inspect the host service's `ExecStart` and configuration file (use
-   `systemctl --user cat aq-host-control.service`, or `systemctl cat` for a
-   system service). Preserve the existing service user, environment, release
-   adapter and all other step commands. Back up the current configuration and
-   wrapper. Use the qualified main checkout containing this change.
-2. Install the wrapper beside the existing adapter, outside the numbered
-   `host-control-457` directory. Use the adapter directory documented in
-   [the release cache runbook](supervisor-release-cache.md) and
-   [the supervisor base install instructions](supervisor-base.md#install-the-host-adapter-update):
+A `rollback` command that fails is run once more through `fallback`, the copy
+that last carried a deploy out, when there is one.
+
+A copy becomes `current` only if its `aq-host-control --check` passes with this
+host's file. The daemon then replaces itself with the current copy's, keeping
+its process ID. A copy that cannot be fetched leaves the links as they are, and
+the operation's `detail` says why.
+
+**The central aq-git.** The Compose service `aq-git` of the server's project
+runs the server image, which carries the aq-git build that
+`vendor/git-candidate.json` pins (`/usr/share/agent-q/git-candidate.json` in
+the image). `activate` compares that file in the release's image with the one
+in the image aq-git runs. When they are equal aq-git is left alone. When they
+differ, or the running image has none, it writes the release's image into the
+`aq-git` service's `image:` line of `compose_override`, which must have one,
+and recreates only that service, before the server. It then requires that the
+container's `/usr/local/bin/aq-git` is the build the image attests
+(`aq-git-build.json`): a host mount that replaces the binary fails the deploy
+instead of passing as refreshed. The refreshed aq-git must also still list the
+credential profiles that the old one listed, or it could not reach a remote. An
+installation that keeps them in a mounted file names it in
+`AQ_GIT_CREDENTIAL_PROFILES` (`scripts/dev-git-supervisor.sh`), not in a wrapper
+mounted over the binary. `rollback` puts the line and the container
+back, after the server. While aq-git restarts, an agent's fetch or push is
+refused with 503. The same clone and grant work again once it serves
+(`native_offers::git_grant::a_node_fetches_and_pushes_again_after_aq_git_restarts`).
+A restarted aq-git is on its default admission limits until the server hands
+it `global.git_admission_limits` again, within a minute.
+
+**Logs.** `operations/<operation>/release-build.log` holds the build.
+`scripts/log-build.py` prints its redacted end for the receipt.
+`operations/<operation>/activation.log` holds the server switch, the fleet
+rollout and the rollback. `supervisor_rollout_log` keeps its end in
+`server_operations.rollout`.
+
+**Host file.** With the scripts, `host.toml` is (TOML expands no variables, so
+write absolute paths):
+
+```toml
+scripts_dir = "/var/lib/aq/host-control/scripts"
+supervisor_rollout_log = "/var/lib/aq/host-control/operations/{operation_id}/activation.log"
+build    = ["/usr/bin/python3", "/var/lib/aq/host-control/scripts/current/log-build.py", "--log-dir", "/var/lib/aq/host-control/operations", "--", "/usr/bin/python3", "/var/lib/aq/host-control/scripts/current/release.py", "--config", "/etc/aq/release.toml", "build"]
+activate = ["/usr/bin/python3", "/var/lib/aq/host-control/scripts/current/release.py", "--config", "/etc/aq/release.toml", "activate"]
+restart  = ["/usr/bin/python3", "/var/lib/aq/host-control/scripts/current/release.py", "--config", "/etc/aq/release.toml", "restart"]
+rollback = ["/usr/bin/python3", "/var/lib/aq/host-control/scripts/current/release.py", "--config", "/etc/aq/release.toml", "rollback"]
+refresh  = ["/usr/bin/python3", "/var/lib/aq/host-control/scripts/current/release.py", "--config", "/etc/aq/release.toml", "refresh"]
+worker_update = ["/usr/bin/python3", "-I", "/var/lib/aq/host-control/scripts/current/worker-rollout.py", "--deployer", "/srv/aq/ms1-worker-deploy.py"]
+```
+
+`worker_update` is needed only for [worker rollouts](#published-image-deployment-and-worker-rollouts).
+A `logs` command (the server's `docker logs --tail 40`, say) is optional. It
+runs after every failed step, a failed build included, and its output shares
+the receipt's 2048 bytes with the step's own.
+
+### First installation
+
+Do this with no server operation open and with a server image that carries the
+scripts already live. Later releases install themselves.
+
+1. Write `release.toml` from the example.
+2. Copy the release's scripts out of the live image:
 
    ```sh
-   HC="$HOME/.local/share/aq/deploy/host-control"
-   install -m 0644 scripts/log-build.py "$HC/log-build.py"
+   SCRIPTS=/var/lib/aq/host-control/scripts
+   REV=$(docker inspect aq-server-1 --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')
+   install -d -m 0700 "$SCRIPTS"
+   c=$(docker create --network none "$(docker inspect aq-server-1 --format '{{.Image}}')")
+   docker cp "$c:/usr/share/agent-q/host-control" "$SCRIPTS/$REV"
+   docker rm "$c"
+   ln -s "$REV" "$SCRIPTS/current"
+   python3 "$SCRIPTS/current/release.py" --config /etc/aq/release.toml check
    ```
 
-3. In the host service's TOML, replace only `build` with this argv, expanding
-   the placeholder below to the **absolute** existing host path. TOML does
-   not expand `$HOME` or `~`. Keep the actual existing operations directory
-   if it differs from this example:
+3. Write the new host file beside the old one and check it with
+   `"$SCRIPTS/current/aq-host-control" --config <new file> --check`. Then keep a
+   copy of the old file and put the new one in its place.
+4. Point the service's `ExecStart` at `$SCRIPTS/current/aq-host-control`, reload
+   the service manager and restart the service.
 
-   ```toml
-   build = ["/usr/bin/python3", "/ABSOLUTE-HOME/.local/share/aq/deploy/host-control/log-build.py", "--log-dir", "/ABSOLUTE-HOME/.local/share/aq/deploy/host-control/operations", "--", "/usr/bin/python3", "/ABSOLUTE-HOME/.local/share/aq/deploy/host-control/release.py", "build"]
-   ```
+To go back, restore the old host file and `ExecStart` and restart the service.
 
-   `--log-dir` uses the daemon's `AQ_HOST_OPERATION_ID` UUID to create
-   `operations/<operation>/release-build.log`. Omit `build_log` when using
-   this wrapper: stderr already includes the summary. This avoids splitting
-   the receipt budget between duplicate tails. Retain other logging settings.
-4. In the separately maintained `release.py`, before **each** nested step
-   print `stage: <name>` and `command: <argv>` to the wrapper's captured
-   stdout/stderr, with flushing enabled. Mirror the nested command's output
-   to that stream, or print its final error lines there before propagating
-   failure. For example:
+Tests: `python3 scripts/test-release.py`, `python3 scripts/test-log-build.py`
+and `cargo test -p aq-host-control`.
 
-   ```python
-   print('stage: native overlay', flush=True)
-   print('command: ' + shlex.join(argv), flush=True)
-   subprocess.run(argv, check=True)  # inherits the wrapper's captured streams
-   ```
+## Logs (`server.logs`)
 
-   Import `shlex` in that adapter. Apply this to pull, image verification,
-   native composition, state-format checks and tagging as applicable. If a
-   nested command remains redirected to another private file, this wrapper
-   cannot discover its errors or failing command. Without stage markers it
-   reports `release build` and the top-level adapter argv; a new stage without
-   a command explicitly reports `(not reported by adapter)`.
-5. Restart the actual host-control service to reload the configured argv
-   (`systemctl --user restart aq-host-control.service`, or its configured
-   system equivalent). An older daemon with bare exit-status diagnostics
-   also needs `cargo build --release --locked -p aq-host-control`, installation
-   of that binary at its existing `ExecStart` path, and a service restart.
-   No server deploy installs either the wrapper or daemon.
+`server.logs` (`GET /api/server/logs?source=<name>&lines=<n>`) returns the last
+lines of one log on the host. The owner and the global supervisor may call it.
+Project supervisors may not, because a host log shows every project's work.
+It changes nothing and has no Setting. Without `source` it lists the names.
 
-Before requesting any deploy, run the local wrapper and receipt regression
-tests listed below, then under the host service user/environment exercise a
-deliberately failing **fixture**, verifying that its stage and redacted errors
-reach stderr. Do not run the real adapter as a fixture: it prepares releases.
-A separately authorized deployment can verify real receipt diagnostics after
-the host adapter instrumentation is installed. Do not redeploy merely to
-discover the original failure.
-
-For task `f1c3e5a7-9b2d-4f6e-8a0c-5d7b3e1f9a24`, current supplied main
-`1c2999fd853adab165074bc8fee235b35c864dc2` contains no `release.py` build
-adapter. The sandbox attempt
-`python3 /aq/main/deploy/host-control/release.py build` exits 2 with
-`No such file or directory`; Docker and `gh` are also absent. This is a missing
-host input, not a reproduction of the production exit 1. Green protected
-builds do not establish the host build failure's root cause. The installed
-adapter and original private log are still needed to determine it; the
-installation above repairs diagnostic visibility, not the unknown build
-defect. The repository checks are:
+`[server_logs.sources]` in the host file names the logs and the command that
+reads each one ([example](../../deploy/host-control.example.toml)). Callers send
+a name and a line count, never a command. `max_lines` and `max_bytes` bound a
+read; `0` means the default, 300 lines and 32768 bytes. `aq-host-control`
+redacts credentials before it cuts the text and before the text leaves the host.
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-log-build.py
-cargo test -p aq-host-control --locked --lib host::tests::repository_build_wrapper_keeps_stage_and_errors_in_the_receipt
+aq --json server logs
+aq --json server logs --source worker-main --lines 100
 ```
+
+A source that cannot be read (not configured, a stopped service manager, a
+machine that is asleep) answers `available: false` with the `reason`. The
+command itself fails only with `not_configured` (no `[host_control]`) or
+`host_unavailable` (no answer from `aq-host-control` in 30 s). Logs are read
+beside the operations, so they answer while a deploy runs.
+
+Add `[server_logs]` only once both the `current` and `fallback` release copies
+know it: an older `aq-host-control` refuses a host file with an unknown section.
+
+## Watchdog
+
+Every other repair runs through the server and the database.
+`scripts/watchdog.py` needs neither. A systemd timer runs it each minute, and
+each run does the following:
+
+1. It stands aside while a host-control operation is open in the spool or
+   another tool holds `server_lock`.
+2. If free space is under `min_free_gib`, it removes the oldest deploy dumps
+   beyond the newest `keep_dumps`, then runs `free_commands`, until there is room.
+3. It checks PostgreSQL, then `/readyz`, then the age of the oldest unprocessed
+   event. The first that fails `failures_before_restart` times in a row is
+   restarted, at most `max_restarts` times in `restart_window_secs`. A database
+   that is still recovering is not interrupted. Stalled events restart the
+   server once; if that does not help, the owner is told.
+
+Every action and its reason goes to the journal. The owner is told of each
+restart, clean-up, recovery and bound reached through the Discord webhook in
+`webhook_file`; a notice that cannot be sent is tried again on the next run.
+The [example](../../deploy/watchdog.example.toml) documents each value. `0`
+switches a policy line off.
+
+It ships with the release scripts. To install it, write `/etc/aq/watchdog.toml`,
+copy `aq-watchdog.service` and `aq-watchdog.timer` from `deploy/systemd` to
+`~/.config/systemd/user`, correct the paths in the service, run
+`watchdog.py --config /etc/aq/watchdog.toml --check`, then
+`systemctl --user enable --now aq-watchdog.timer`. Stop the timer before you
+stop the stack on purpose. An installation on `scripts/deploy.py` has another
+deploy lock: the spool is then the only sign of an open deploy.
+
+Tests: `python3 scripts/test-watchdog.py`.
 
 ## Release checks before a deploy (`server.release_checks`)
 
@@ -438,12 +473,10 @@ The answer has:
 | `rollout` | `deployed_commit`, `deploy_enabled`, `open_operation` and `last_operation`, as `server.status` shows them |
 | `ready_to_deploy`, `not_ready[]` | `true` only when `state` is `qualified` and nothing blocks. Otherwise `not_ready` names the blockers: `checks_<state>`, `operation_in_progress`, `already_deployed`, `last_deploy_of_commit_failed`, `deploy_disabled` |
 | `production_features` | `workflow` (`.github/workflows/server-image.yml`), `commit` and `features`: the candidate's `CARGO_FEATURES`; `deployed_commit` and `deployed_features`: the same for `rollout.deployed_commit`; `changed`: `true` or `false`, or `null` when either string could not be read (then `error` may hold the typed GitHub error). Read with `GET /contents` at each commit |
-| `warnings[]` | advisory, never part of `ready_to_deploy`: `production_features_changed` (the candidate's feature string differs from the deployed one, so the host adapter must be updated first, see [Production feature string](#production-feature-string)), `production_features_unknown` (the comparison could not be made; check by hand) |
+| `warnings[]` | advisory, never part of `ready_to_deploy`: `production_features_changed` (the candidate's feature string differs from the deployed one, see [Production feature string](#production-feature-string)), `production_features_unknown` (the comparison could not be made; check by hand) |
 
-When `warnings` has `production_features_changed`, the global supervisor tells
-the owner before requesting `server.deploy`: without the adapter update the
-deploy fails `build_failed` in `prepare` and production stays on the previous
-release.
+`production_features_changed` needs a host step first only on a host that still
+runs its own release adapter instead of the [release scripts](#release-scripts).
 
 Refusals: `invalid_commit` (400), `not_configured` (503, no
 `[host_control.release_checks]` or no `[delivery.github]`),
@@ -503,149 +536,17 @@ env entry in `.github/workflows/server-image.yml`. It is currently:
 project_environments,supervisor_full_access,provider_records,scoped_playbooks
 ```
 
-`supervisor_full_access` in it gates no code. It stays only because the
-installed adapter still expects it; see
-[Compatibility feature label](automated-deploy.md#compatibility-feature-label).
-
 The release receipt and both image labels (`io.agent-q.supervisor-features`)
-carry it, and `release-pair.py pull` refuses a receipt with another string.
-The host `release.py` adapter is not in this repository. It **pins** the
-string it expects and passes it to `release-pair.py pull` and to
-`supervisor-release-cache.py --features`. In `prepare_fleet` it also refuses a
-supervisor image whose feature label differs ("Unexpected supervisor feature
-set"). So a commit that changes `CARGO_FEATURES` cannot deploy until the
-owner updates the adapter. This happened with main `c7dd3944` (operation
-`c79cf38b`, `build_failed`). That commit retired `supervisor_full_access`,
-and production stayed on `a09fb704`.
+carry it, and `release.py` reads it from the image, so a changed string needs
+no host step. `supervisor_full_access` gates no code. It can go once every host
+runs the repository's scripts; see
+[Compatibility feature label](automated-deploy.md#compatibility-feature-label).
 
 The repository keeps the same string as `PRODUCTION_FEATURES` in
 `scripts/release-pair.py`. The CI lint job runs
 `python3 -I scripts/release-pair.py check-workflow`, which fails while the
-workflow and the constant differ. A pull request that changes the production
-feature string therefore changes both, and the change is visible in review.
-`server.release_checks` reports `production_features_changed` for such a
-candidate (see above).
-
-### Owner steps when `CARGO_FEATURES` changes
-
-Do this after the change merges and before the first `server.deploy` of a
-commit that contains it. `$REV` is that qualified main commit.
-
-1. Read the new string from the commit itself:
-
-   ```sh
-   git -C "$AQ_SERVER" fetch origin
-   git -C "$AQ_SERVER" show "$REV:scripts/release-pair.py" > /tmp/release-pair.py
-   NEW=$(python3 -I /tmp/release-pair.py features)
-   echo "$NEW"
-   ```
-
-   It must equal `production_features.features` from
-   `server.release_checks` for `$REV`.
-2. Back up the adapter, then find every place it pins the old string. That
-   includes the expected feature set in `prepare_fleet`, the `features`
-   passed to `release-pair.py pull` and the `--features` passed to
-   `supervisor-release-cache.py`:
-
-   ```sh
-   HC=~/.local/share/aq/deploy/host-control   # use the installation's own host-control path
-   cp -p "$HC/release.py" "$HC/release.py.bak-$(date -u +%Y%m%dT%H%M%SZ)"
-   grep -n "$OLD" "$HC/release.py"            # OLD: the deployed string, production_features.deployed_features
-   ```
-
-3. Replace each occurrence with `$NEW` (keep the order of the flags exactly
-   as in the workflow). Then
-   `python3 -m py_compile "$HC/release.py"`.
-4. Leave the host service running. The adapter is read again for each
-   operation. Request `server.deploy` for `$REV`. A rollback to a release
-   built with the old string uses that release's prepared pair, so it does
-   not depend on the pin.
-
-Rollback of the adapter edit: copy the `release.py.bak-*` back. Until a
-release with the new string is deployed, the old pin stays correct for
-redeploying the previous release.
-
-## AQ immutable image preparation
-
-The protected `server-image.yml` push run builds the server image and the
-supervisor base on parallel runners. After both image checks succeed, it
-uploads `release-<full SHA>-<run attempt>` with both OCI digests, the
-revision, the production feature string and the workflow run identity. The
-supervisor base contains `aq-supervisor-host` and the vendored `aq-playbooks`
-CLI. The AQ fleet composition supplies the installed native executables and
-their helper files. The `sha-<full SHA>` tags are for discovery and the older
-server-only timer uses `:main`.
-
-The AQ `release.py` adapter lives on the deployment host. To install the
-preparation change, use a qualified main checkout and the **host service's**
-existing GitHub and GHCR read identities. The GitHub identity needs Actions
-read access to `aq-platform/aq-server`. The host needs Python 3, `gh` and Docker.
-Back up the existing adapter before editing it.
-
-```sh
-HC=~/.local/share/aq/deploy/host-control
-cp -p "$HC/release.py" "$HC/release.py.before-immutable-images"
-install -m 0644 scripts/release-pair.py "$HC/release-pair.py"
-```
-
-In the adapter's `prepare` step, retain the main-ancestry check, release
-lock and state-format checks. Replace server tag resolution and the
-`Dockerfile.supervisor-host` build with this call, using the requested full
-`AQ_HOST_COMMIT` and the adapter's expected production feature string
-([Production feature string](#production-feature-string)).
-
-```python
-helper = Path(__file__).with_name('release-pair.py')
-pair = json.loads(subprocess.check_output([
-    'python3', '-I', str(helper), 'pull', commit, features,
-]))
-```
-
-Use `pair['server_ref']` for the server and `pair['supervisor_base_ref']` as
-`SUPERVISOR_BASE_IMAGE` in the existing native-tools composition. The base
-reference includes the OCI digest. Use the same approved files, permissions
-and Docker paths from the installed fleet. Keep the build context limited to
-those native files. The no-network native overlay can still use Docker build.
-
-Before marking the staged pair ready, inspect the composed image for its
-Docker image ID and verify it against the pulled base. `native_manifest` is
-the path to a host-maintained JSON object mapping each approved executable's
-absolute container path to its lowercase SHA-256 checksum. For Codex include
-the CLI, `codex-code-mode-host`, `codex-path/rg` and `codex-resources/bwrap`.
-For Claude include `/opt/claude/claude`. Take the paths and checksums from the
-installed fleet's approved closure.
-
-```python
-subprocess.run([
-    'python3', '-I', str(helper), 'verify-fleet',
-    pair['supervisor_base_id'], fleet_id, str(native_manifest),
-], check=True)
-```
-
-The verification compares executable bytes, the supervisor MCP handshake and
-tool list, and the playbooks CLI help against the pulled base. It checks the
-native closure using the fleet's native UID. Propagate any helper failure as
-a failed prepare. Write the staged pair atomically after verification and
-the existing prepare checks succeed, with the receipt and both local image
-IDs in the release metadata. Keep the existing preflight in its current
-phase. Require those prepared values in the normal activation path and
-discard any stale ready marker for the target before preparing.
-A missing or expired receipt, an unsuccessful workflow, and revision,
-feature or digest mismatches must fail preparation. Keep the previous approved
-pair for the existing rollback path, including releases prepared before
-immutable images were available. If the activation command uses
-`docker compose up`, pass `--no-build` so it starts the prepared images.
-
-For qualification, select a real main push that `server.release_checks`
-reports as qualified and capture its run URL, receipt and both image digests.
-Request that commit with `server.deploy` through the global supervisor and
-retain the operation ID and host logs. Record `pair['pull_seconds']`, time the
-native Docker composition separately and record activation wall time through
-the readiness and fleet checks. Confirm the live server `source_revision`,
-the live supervisor image revision label and fleet health. Keep the full
-prepare log and plain BuildKit output for that operation so the pull and
-native-only composition are visible. Rehearse the existing preflight and
-rollback against the retained previous pair before promoting the change.
+workflow and the constant differ. `server.release_checks` reports
+`production_features_changed` for a candidate with another string.
 
 ## Related
 
@@ -655,3 +556,109 @@ owner-enabled shell service and its kill switch.
 `docs/operations/automated-deploy.md` describes the aq timer that
 deploys `:main` images; use `aq-host-control` instead of, not alongside, such a
 timer, or the two will fight over which build runs.
+
+## Published image deployment and worker rollouts
+
+For a Compose installation that deploys with `scripts/deploy.py`, configure the
+host daemon's `image_deploy` command as shown in
+[the host configuration](../../deploy/host-control.example.toml). It takes the
+place of `build`, `migrate`, `activate`, `rollback` and `restart`, so a host on
+the [release scripts](#release-scripts) leaves it out.
+It runs the installed `deploy.py apply --host-request` when `server.deploy`
+receives a commit on main. The script selects `sha-<commit>` in the configured
+server image repository, checks the source revision label, and pins the pulled
+digest before changing the stack. It records and verifies a database backup,
+checks the running release and its worker listener, and restores the preceding
+server image and database state on failed verification. The AQ operation stays
+open until the host reports an outcome. A separate `server.restart` request is
+refused while a deployment is open. After an interruption, the restart path
+takes the same host lock and refuses to restart while the deployment journal
+still records an unfinished switch. A new `server.deploy` request reconciles
+that journal before it can start another deployment.
+
+`worker-rollout.py` ships with each release like the
+[release scripts](#release-scripts): point `worker_update` at
+`scripts_dir/current/worker-rollout.py`. A host without `scripts_dir` copies it
+from the server image's `/usr/share/agent-q/host-control`. Install the existing
+`ms1-worker-deploy.py` on the host; it comes from the worker's repository.
+Set the host daemon's `worker_update` command and the server's
+`host_control.worker_rollout_enabled = true`. Both deployment commands use
+the owner-controlled `server_deploy_enabled` Setting. Disable the automatic
+server and worker image timers on this installation so they cannot advance
+a release before the AQ rollout verifies it.
+
+The owner or global supervisor starts the worker rollout with
+`worker.rollout.start` and supplies the full published worker revision,
+`canary_node_id`, `operation_id` and a reason. Reuse the operation ID on a
+retry. The node must be on a registered machine accepting work and equipped
+with a hosted update receiver. The playbook takes a fleet snapshot of
+registered, non-stopped machines and requires an update receiver on each
+machine still running an older revision. A worker
+release must have a published image for both the target and the currently
+installed revision. The host extracts the worker binary from the image and
+checks its reported version before staging the receiver installer.
+
+The playbook runs the canary first. The canary receives runnable work through
+its usual scheduling route during verification. AQ checks the canary
+node's registered revision, a fresh authenticated start receipt for an
+attempt offered on that revision, and that attempt's recorded successful result.
+`worker.rollout.show` takes the same operation ID and returns the canary proof
+with the result and attempt IDs and timestamps. The playbook then updates the
+remaining machines one at a time. Each host step and the proof window use
+`server_control_timeout_ms`; failed or missing verification triggers a
+compensating receiver update to each affected machine's own prior revision.
+An idle canary with no new result before the deadline also rolls back.
+Inspect `worker.rollout.show` for the outcome of every update and rollback.
+
+A new build that holds slots is rolled back before it reaches the next
+machine. AQ records each node's count of held slots (the worker's slot
+availability report, without slots that are finishing an attempt, which every
+healthy build reports) before its machine is updated. After the update, a node
+that reports more held slots than the supervisor Setting
+`worker_rollout_held_slots` (default 1), and more than it had before, ends the
+rollout with `error` `new_build_held_slots` and the compensating updates. The
+rollback is a host request to the update receiver, so it needs no free slot.
+Set the Setting to 0 to switch the check off; it is read on every tick, so a
+change applies to an open rollout. The last machine is judged only until its
+update is confirmed.
+
+While a rollout is open, one node of the last machine still to be updated
+keeps `worker_rollout_repair_slots` idle slots (default 1) for recovery repair
+tasks, so the fix for a bad build has a slot on the previous build. Other
+tasks are not offered those slots, and the poll records
+`worker_rollout_repair_reserve`. The reserve ends when the last machine's
+update begins or the rollout finishes. A fleet of one machine has no node on
+the previous build and no reserve. 0 keeps no slot.
+
+### Recovery repair tasks
+
+Set `supervisor.repair_project` to the AQ project that should own recovery
+repairs. Set `supervisor.repair_workspace_projects` to the AQ sibling projects
+the repair agent needs to write. Each source workspace must have a
+preauthorized write policy for the repair project. AQ reserves one open
+repair task per signature and attaches later observations to it. The failure
+count, lookback, and no-progress threshold come from `repair_failure_count`,
+`repair_failure_window_ms`, and `repair_no_progress_ms` in supervisor Settings.
+`repair_failure_count` 0 switches repeated-failure repairs and their stops off.
+
+The sources are slot recovery incidents, task holds that make no progress,
+launches that fail before the agent's first turn, and failed `server.deploy`
+and `server.restart` operations. A launch failure's signature is the worker's
+error. A failed server operation has a machine-readable signature only when a
+rollout probe failed; otherwise AQ derives one from the first error line of
+the stored rollout log tail, or of the build log tail in the operation's
+detail (the last line when no line says "error"), with IDs and digits removed.
+Server operation failures count since the operation last succeeded, however
+far apart; the other sources count inside the lookback.
+
+While the repair of a server operation is open, the next request for that
+operation is refused with `repeated_failure` and the fix task's ID. The stop
+ends when the fix lands (its change merges or its completion is confirmed) or
+the operation succeeds. After that the same failure counts from zero and can
+be filed again. The owner overrides a stop by setting `repair_failure_count`
+to 0, which records a reason as every Settings write does.
+
+After the fixed revision rolls out, `worker.slot.recover` queues a retained
+reconciliation archive on its original node and slot. Pass the node ID, slot,
+and archive ID from the repair evidence. The worker picks up the archive when
+the slot is idle.

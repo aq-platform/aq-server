@@ -9,7 +9,7 @@ pub(crate) struct Env {
     pub(crate) token: String,
     pub(crate) binding: Value,
     pub(crate) time: Arc<std::sync::atomic::AtomicI64>,
-    pub(super) node_token: String,
+    pub(crate) node_token: String,
     /// The state `app` and `admin` serve, for a test that rebuilds them.
     #[cfg_attr(not(feature = "project_environments"), allow(dead_code))]
     pub(crate) state: aq_server::AppState,

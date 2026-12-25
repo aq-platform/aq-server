@@ -21,7 +21,7 @@ async fn postgres_assignments_states_and_project_facts() {
         SET search_path TO pg_temp;
         CREATE TEMP TABLE project_execution_bindings(project_id UUID PRIMARY KEY,binding JSONB NOT NULL);
         CREATE TEMP TABLE repository_onboardings(project_id UUID,repository_id UUID,step TEXT,state JSONB);
-        CREATE TEMP TABLE role_settings(singleton BOOLEAN,limits JSONB);
+        CREATE TEMP TABLE role_settings(singleton BOOLEAN,limits JSONB,delivery_limits JSONB);
         INSERT INTO role_settings VALUES(true,'{}');").execute(&mut *conn).await.unwrap();
     sqlx::raw_sql(include_str!(
         "../../migrations/0277_scoped_playbook_settings.sql"
@@ -46,6 +46,16 @@ async fn postgres_assignments_states_and_project_facts() {
         (&facts["max_returns"], &facts["max_check_runs"]),
         (&json!(3), &json!(5))
     );
+    // The check wait is the global delivery limit: its default until saved.
+    assert_eq!(facts["longest_check_wait_ms"], json!(3_600_000));
+    sqlx::query("UPDATE role_settings SET delivery_limits='{\"longest_check_wait_ms\":7200000}'")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    for project in [a, b] {
+        let facts = project_facts(&mut conn, project).await.unwrap();
+        assert_eq!(facts["longest_check_wait_ms"], json!(7_200_000));
+    }
     for (limit, value) in [("max_returns", json!(0)), ("max_check_runs", json!(2))] {
         sqlx::query("INSERT INTO scoped_playbook_settings VALUES($1,$2,1)")
             .bind(format!("project.{a}.delivery.{limit}"))

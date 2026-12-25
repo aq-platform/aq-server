@@ -39,14 +39,26 @@ pub async fn retained_checkout(
         return Ok(None);
     }
     let reference = task_branch(task);
-    let rows = sqlx::query_as::<_, (String, String, Uuid)>(include_str!("prepared.sql"))
+    let refs_only = |launch: &str| {
+        crate::binding_refs::refs_only_sql(
+            "g.repository_id",
+            &format!(
+                "({launch}.execution_spec#>>'{{source,repository_binding_generation}}')::bigint"
+            ),
+            "$7::bigint",
+        )
+    };
+    let sql = include_str!("prepared.sql")
+        .replace("{same_launch}", &refs_only("l"))
+        .replace("{same_prior}", &refs_only("pl"));
+    let rows = sqlx::query_as::<_, (String, String, Uuid)>(&sql)
         .bind(report.binding.attempt_id)
         .bind(task)
         .bind(report.report_id)
         .bind(main.repository_id)
         .bind(&reference)
         .bind(main.project_id.to_string())
-        .bind(main.binding_generation.to_string())
+        .bind(i64::try_from(main.binding_generation).unwrap_or(-1))
         .bind(done)
         .fetch_all(db)
         .await?;

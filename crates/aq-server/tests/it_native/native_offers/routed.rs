@@ -417,6 +417,108 @@ async fn a_task_retried_after_routing_is_routed_again() {
 }
 
 #[tokio::test]
+async fn partial_result_raises_the_next_attempt_one_route_step() {
+    use crate::common::native_offer::fail;
+    use axum::{body::Body, http::Request};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let mut c = setup().await;
+    on_the_router(&mut c).await;
+    super::holds::owner_actions(&mut c).await;
+    routing(&c, true).await;
+    route(&c, "standard-medium", &[]);
+    let (status, body) = poll_offered(&c).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(offered(&body), [DEFAULT]);
+    let ControlReply::Poll(mut page) = decode_reply(&serde_json::to_vec(&body).unwrap()).unwrap()
+    else {
+        panic!("{body}");
+    };
+    let prior = page.offers.remove(0).offered.offer.binding.attempt_id;
+    let pool = &c.env.env.pool;
+    let result = Uuid::new_v4();
+    fail(&c, prior).await;
+    let mut tx = pool.begin().await.unwrap();
+    // Seed the same stopped/result owner facts as the neighboring replacement
+    // fixtures. The hold, routing write, selection and offer run normally.
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO profiled_result_reports(report_id,attempt_id,node_id,operation_id,report_bytes,
+           report_digest,receipt_bytes,outcome_artifact_id)
+         VALUES($1,$2,$3,$4,$5,encode(sha256($5),'hex'),'{}'::bytea,$4)",
+    )
+    .bind(result)
+    .bind(prior)
+    .bind(c.env.env.node)
+    .bind(Uuid::new_v4())
+    .bind(br#"{"outcome":"success"}"#.as_slice())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO profiled_result_heads VALUES($1,$2)")
+        .bind(prior)
+        .bind(result)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let operation = Uuid::new_v4();
+    let (project, task) = (c.env.lineage.project_id, c.env.lineage.task_id);
+    let request = json!({"params": {
+        "project_id": project, "task_id": task, "operation_id": operation,
+        "mode": "publish", "reason": "Acceptance criterion two is incomplete.",
+        "release_condition": "Include evidence for criterion two.",
+        "partial_result_id": result
+    }});
+    let reply = aq_server::build_admin_router(c.env.env.state.clone())
+        .oneshot(
+            Request::post("/api/v1/commands/task.delivery.hold")
+                .header("x-aq-dev-email", "owner@localhost")
+                .header("x-aq-request", "1")
+                .header("content-type", "application/json")
+                .body(Body::from(request.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = reply.status();
+    let body = reply.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let review: (String, Uuid) =
+        sqlx::query_as("SELECT verdict,evidence_id FROM routing_result_reviews WHERE report_id=$1")
+            .bind(result)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(review, ("partial_result".to_owned(), operation));
+
+    // Delivery reworks the result and the scheduler releases the old claim.
+    super::holds::record_delivery_return_settlement(pool, prior, result).await;
+    sqlx::query(
+        "INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms,update_from_main)
+         VALUES($1,$2,'returned','checks_failed',1000,false)",
+    )
+    .bind(result)
+    .bind(task)
+    .execute(pool)
+    .await
+    .unwrap();
+    fail_and_release(&c, prior).await;
+    assert_eq!(offered_on(&c).await, LEVEL);
+    let routes = history(&c).await;
+    let written = routes[0].as_ref().unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(written.ended_attempts, 1);
+    assert_eq!(written.reasons[0].code, "retry_after_result_review");
+    assert!(written.reasons[0].detail.contains(&result.to_string()));
+}
+
+#[tokio::test]
 async fn an_unreadable_route_is_cleared_and_a_class_with_no_level_document_holds_the_task() {
     let mut c = setup().await;
     on_the_router(&mut c).await;
@@ -817,6 +919,51 @@ async fn provider_capacity_wait_ignores_an_excluded_opencode_refusal() {
     c.request.operation_id = Uuid::new_v4();
     provider_offer(&c, "fixture-a", "model-a").await;
     assert!(refusals::shown(&c.env.env.pool, task).await.is_none());
+}
+
+/// Self-repair R11: a provider limit takes its account out of selection until the reset.
+/// The next offer goes to the other account; past the reset the account is offered again
+/// by itself.
+#[tokio::test]
+async fn a_provider_limit_sends_the_next_offer_to_another_account_until_its_reset() {
+    use crate::common::native_offer::post;
+    let c = two_provider_capacity_case().await;
+    limits(&c, 2, 2).await;
+    let pool = &c.env.env.pool;
+    let free = |attempt: Uuid| {
+        let c = &c;
+        async move {
+            // The node gives the offer back, so the task is ready for the next poll.
+            let body =
+                json!({"attempt_id": attempt, "stage": "preparation", "error": "gave it back"});
+            let (state, credential) = (&c.env.env.state, &c.env.env.credential);
+            let body = serde_json::to_vec(&body).unwrap();
+            let r = post(state, credential, "/v2/worker/launch-failure", body).await;
+            assert_eq!(r.status(), 200);
+        }
+    };
+    let first = provider_offer(&c, "fixture-a", "model-a").await;
+    let first = first.offered.offer.binding.attempt_id;
+    let now = (c.env.env.state.clock)().timestamp_millis();
+    let mut conn = pool.acquire().await.unwrap();
+    let limited =
+        aq_machine_control::provider_limit::record(&mut conn, first, (now + 60_000, true), now)
+            .await
+            .unwrap()
+            .expect("the attempt has a sealed selection");
+    drop(conn);
+    assert_eq!(limited.provider, "fixture-a");
+    assert!(limited.newly && limited.text(first).contains(&limited.account));
+    free(first).await;
+    let second = provider_offer(&c, "anthropic", "model-b").await;
+    // The reset passes: nothing else has to happen for the account to be offered again.
+    sqlx::query("UPDATE provider_account_limits SET unavailable_until_ms=$1")
+        .bind(now)
+        .execute(pool)
+        .await
+        .unwrap();
+    free(second.offered.offer.binding.attempt_id).await;
+    provider_offer(&c, "fixture-a", "model-a").await;
 }
 
 #[tokio::test]

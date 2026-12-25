@@ -392,15 +392,18 @@ async fn central_locked(
     let (Some(grant), Some(retention)) = (grant, &state.source_retention) else {
         return Ok(Central::Unverified);
     };
-    let Some(binding_generation) = grant
+    let Some(launched) = grant
         .get::<Option<i64>, _>("generation")
         .and_then(|n| u64::try_from(n).ok())
     else {
         return Ok(Central::Unverified);
     };
+    let repository_id = grant.get("repository_id");
     let target = aq_delivery::commands::GitTarget {
-        repository_id: grant.get("repository_id"),
-        binding_generation,
+        repository_id,
+        binding_generation: aq_delivery::binding_refs::current(&mut **tx, repository_id, launched)
+            .await
+            .map_err(db)?,
     };
     let git = aq_delivery::commands::SocketGit::new(&retention.config.git_socket);
     let task_ref: String = grant.get("task_ref");
@@ -412,7 +415,13 @@ async fn central_locked(
     if let Some(repository_id) = grant.get::<Option<Uuid>, _>("try_repository") {
         let target = aq_delivery::commands::GitTarget {
             repository_id,
-            binding_generation: grant.get::<i64, _>("try_generation") as u64,
+            binding_generation: aq_delivery::binding_refs::current(
+                &mut **tx,
+                repository_id,
+                grant.get::<i64, _>("try_generation") as u64,
+            )
+            .await
+            .map_err(db)?,
         };
         let try_ref = format!("{}{attempt}", aq_delivery::git_grant::TRY_PREFIX);
         return Ok(match git.show_ref(&target, &try_ref).await {

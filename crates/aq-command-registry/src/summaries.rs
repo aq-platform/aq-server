@@ -90,7 +90,7 @@ fn task_and_worker_summary(kind: &str) -> Option<&'static str> {
         }
         "task.reprioritize" => "Set a task's priority (higher runs first)",
         "task.pause" => {
-            "Pause a task, with a reason: no attempt of it starts until task.resume; a running attempt continues"
+            "Pause a task, with a reason: no attempt of it starts until task.resume; a running attempt continues. Name what the pause waits for in until (a merge, a deploy or a task) whenever it waits for one: AQ then ends the pause by itself when that has happened"
         }
         "task.resume" => "End a task's pause, with a reason, so AQ offers it again",
         "task.retry" => {

@@ -304,7 +304,12 @@ mod commands {
             .unwrap();
         let runtime = service.adopt_runtime(Uuid::new_v4(), 0).await.unwrap();
         if with_base {
-            assert!(environments::record_base(&pool, &base('1')).await.unwrap());
+            let mut db = pool.acquire().await.unwrap();
+            assert!(
+                environments::record_base(&mut db, &base('1'))
+                    .await
+                    .unwrap()
+            );
         }
         H {
             f,
@@ -328,6 +333,11 @@ mod commands {
     }
 
     impl H {
+        /// Records `base` as the Setting `global.environments.base` does.
+        async fn record_base(&self, base: &environments::Base) -> sqlx::Result<bool> {
+            let mut db = self.pool.acquire().await?;
+            environments::record_base(&mut db, base).await
+        }
         fn clock(&self) -> i64 {
             (self.f.state.clock)().timestamp_millis()
         }
@@ -607,17 +617,12 @@ mod commands {
         assert_eq!(h.pass().await, 0, "a completed operation is not run again");
     }
 
-    /// Spec 0017 §6.4: a server started without `[environment_base]` has no
-    /// base, so a build fails at its `base` step without a job; started with
-    /// the deploy example block, the build queues on that base.
+    /// Spec 0017 §6.4: without a recorded base a build fails at its `base`
+    /// step without a job; once the deploy example base is recorded (the
+    /// Setting `global.environments.base` does that), the build queues on it.
     #[tokio::test]
-    async fn build_builds_on_the_base_the_boot_config_names() {
-        let mut h = harness_with(false, false).await;
-        assert!(
-            common::start_with_environment_base(&mut h.f.state, None)
-                .await
-                .is_none()
-        );
+    async fn build_builds_on_the_recorded_base() {
+        let h = harness_with(false, false).await;
         let task = h.task('c');
         h.tree(&oid('c'), &[("web", 'e')]);
         let handle = h
@@ -631,10 +636,10 @@ mod commands {
         );
         assert!(h.jobs().await.is_empty(), "no builder job without a base");
 
-        let example = Some(common::ENVIRONMENT_BASE_EXAMPLE);
-        let base = common::start_with_environment_base(&mut h.f.state, example)
-            .await
-            .expect("the example block loads as [environment_base]");
+        let base: environments::Base =
+            serde_json::from_str(common::ENVIRONMENT_BASE_EXAMPLE).unwrap();
+        base.validate().unwrap();
+        assert!(h.record_base(&base).await.unwrap());
         let again = h.task('d');
         h.tree(&oid('d'), &[("web", 'e')]);
         h.accepted("environment.build", json!({"subject": H::subject(again)}))
@@ -851,17 +856,9 @@ mod commands {
             h.service.collect_base_changes(&h.runtime, 8).await.unwrap(),
             0
         );
-        // The boot config names a new base: it is recorded once.
-        assert!(
-            environments::record_base(&h.pool, &base('2'))
-                .await
-                .unwrap()
-        );
-        assert!(
-            !environments::record_base(&h.pool, &base('2'))
-                .await
-                .unwrap()
-        );
+        // The Setting names a new base: it is recorded once.
+        assert!(h.record_base(&base('2')).await.unwrap());
+        assert!(!h.record_base(&base('2')).await.unwrap());
         assert_eq!(
             h.service.collect_base_changes(&h.runtime, 8).await.unwrap(),
             2
@@ -890,11 +887,7 @@ mod commands {
         let h = harness(false).await;
         h.version("web", "1", 'w', 'b', '1').await;
         h.version("api", "1", 'x', 'c', '1').await;
-        assert!(
-            environments::record_base(&h.pool, &base('2'))
-                .await
-                .unwrap()
-        );
+        assert!(h.record_base(&base('2')).await.unwrap());
         // Main's head is not known: the rebuild fails at once, with no job.
         let project = json!({"project": h.project.to_string()});
         let handle = h.accepted("environment.build", project.clone()).await;

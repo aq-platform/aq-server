@@ -3147,6 +3147,10 @@ mod delivery {
             );
             assert_eq!(result.output["project_facts"]["max_returns"], json!(3));
             assert_eq!(result.output["project_facts"]["max_check_runs"], json!(5));
+            assert_eq!(
+                result.output["project_facts"]["longest_check_wait_ms"],
+                json!(3_600_000)
+            );
             // The same namespace/grant serves both projects; a historical
             // read still returns exactly its original output shape.
             assert!(h.read(task).await.output.get("project_facts").is_none());
@@ -3508,6 +3512,8 @@ mod delivery {
         /// Both the central git and the forge, scripted.
         struct Fake {
             disabled: Mutex<bool>,
+            /// The task input the server reads.
+            input: Mutex<Option<String>>,
             log: Mutex<Vec<String>>,
             checks: Mutex<(ChecksState, Vec<String>)>,
             pr_state: Mutex<PullRequestState>,
@@ -3954,6 +3960,14 @@ mod delivery {
             async fn pull_request_text(&self, _: Uuid, _: Uuid) -> Result<(String, String)> {
                 Ok(("Task title".into(), "The report".into()))
             }
+            async fn task_input(
+                &self,
+                _: &mut sqlx::PgConnection,
+                _: Uuid,
+                _: Uuid,
+            ) -> Result<Option<String>> {
+                Ok(self.0.input.lock().unwrap().clone())
+            }
             async fn merge_readiness(
                 &self,
                 _: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -4001,6 +4015,7 @@ mod delivery {
             let mut h = delivery(false).await;
             let fake = Arc::new(Fake {
                 disabled: Mutex::default(),
+                input: Mutex::new(Some("input".into())),
                 log: Mutex::default(),
                 checks: Mutex::new((ChecksState::Pending, vec![])),
                 pr_state: Mutex::new(PullRequestState::Open),

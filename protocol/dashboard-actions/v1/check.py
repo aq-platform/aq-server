@@ -55,7 +55,7 @@ def validate_comment(value):
     assert UUID(payload['project_id']).int and UUID(subject['id']).int
     if kind == 'task.comment.add':
         assert subject == {'type':'task', 'id':subject['id']} and value['expected_versions'] == {}
-        assert 'expected_revision' not in payload
+        assert 'expected_revision' not in payload and isinstance(payload.get('input', True), bool)
     else:
         revision = payload['expected_revision']
         assert subject == {'type':'task_comment', 'id':subject['id'], 'revision':revision}

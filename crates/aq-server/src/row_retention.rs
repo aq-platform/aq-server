@@ -4,11 +4,11 @@
 pub use aq_row_retention::*;
 
 pub async fn run(state: crate::AppState, mut stop: tokio::sync::watch::Receiver<bool>) {
+    let mut dependency_waits = crate::agent_access::dependency_waits::Scan::default();
     let mut notices = tokio::time::interval(std::time::Duration::from_secs(60));
     notices.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut interval = tokio::time::interval(INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let telemetry_grace_ms = crate::stall::policy::ExecutionPolicy::v1().grace_ms;
     loop {
         if *stop.borrow() {
             break;
@@ -20,13 +20,18 @@ pub async fn run(state: crate::AppState, mut stop: tokio::sync::watch::Receiver<
                 if let Err(error) = aq_manual_sessions::worker_checks::sweep(&state.store.pool, at).await {
                     tracing::warn!(%error, job = "worker_check_expiry", "worker check expiry deferred");
                 }
+                let repairs = crate::recovery_repairs::tick(&state);
                 let start = std::time::Instant::now();
+                let telemetry_grace_ms = crate::stall::settings::windows(&state).await.grace_ms;
+                let now = (state.clock)().timestamp_millis();
+                let pool = &state.store.report_pool;
+                let findings = crate::agent_access::dependency_findings::deliver(pool, now);
                 let degraded = state.store.admission.telemetry_degraded(telemetry_grace_ms);
                 #[cfg(feature = "project_environments")]
                 let boot = crate::profiled_execution::definitions::boot_environments(&state);
                 let digest = aq_playbook_domain::supervisor_digest::store::tick(
-                    &state.store.report_pool,
-                    (state.clock)().timestamp_millis(),
+                    pool,
+                    now,
                     aq_playbook_domain::supervisor_digest::WorkerScope {
                         #[cfg(feature = "project_environments")]
                         boot: Some(&boot),
@@ -35,12 +40,40 @@ pub async fn run(state: crate::AppState, mut stop: tokio::sync::watch::Receiver<
                     },
                     degraded,
                     state.store.admission.quota_refused_nodes(telemetry_grace_ms),
+                    async |threshold| {
+                        match tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            dependency_waits.observe(&state, pool, now, threshold),
+                        ).await {
+                            Ok(Ok(waits)) => waits,
+                            error => {
+                                tracing::debug!(?error, "dependency wait scan deferred");
+                                Vec::new()
+                            }
+                        }
+                    },
                     crate::agent_access::supervisor_conversation::digest_in,
                 );
-                let result = tokio::time::timeout(std::time::Duration::from_secs(15), digest).await;
+                let (result, repairs, findings) = tokio::join!(
+                    tokio::time::timeout(std::time::Duration::from_secs(15), digest),
+                    repairs,
+                    findings,
+                );
+                if let Err(error) = findings {
+                    tracing::debug!(?error, "dependency finding delivery deferred");
+                }
+                if let Err(error) = repairs {
+                    tracing::warn!(?error, "recovery repair tick deferred");
+                }
                 if !matches!(&result, Ok(Ok(_))) || start.elapsed().as_secs() >= 2 {
                     tracing::warn!(?result, telemetry_degraded = degraded, elapsed_ms = start.elapsed().as_millis(),
                         job = "supervisor_digest", "supervisor digest slow or deferred");
+                }
+                // R10: a pause or delivery hold ends when the merge, deploy or task it
+                // names has happened, and a question closes with its task.
+                let ends = crate::hold_ends::sweep(&state);
+                if tokio::time::timeout(std::time::Duration::from_secs(15), ends).await.is_err() {
+                    tracing::warn!(job = "hold_ends", "hold end sweep deferred");
                 }
             },
             changed = stop.changed() => {

@@ -37,9 +37,8 @@ enum Lock {
     Update,
 }
 async fn read_settings(conn: &mut PgConnection, lock: Lock) -> Result<Settings> {
-    const COLUMNS: &str = "revision,active_digest,selection_defaults,selection_defaults_revision,limits,limits_revision,routing_markdown,routing_revision";
-    const DELIVERY: &str =
-        ",delivery_markdown,delivery_revision,delivery_limits,delivery_limits_revision";
+    const COLUMNS: &str = "revision,active_digest,selection_defaults,selection_defaults_revision,limits,limits_revision";
+    const DELIVERY: &str = ",delivery_limits,delivery_limits_revision";
     let suffix = match lock {
         Lock::None => "",
         Lock::Share => " FOR SHARE",
@@ -68,14 +67,6 @@ async fn read_settings(conn: &mut PgConnection, lock: Lock) -> Result<Settings> 
         selection_defaults_revision: row.get("selection_defaults_revision"),
         limits: stored(row.get("limits"))?,
         limits_revision: row.get("limits_revision"),
-        routing_markdown: row
-            .get::<Option<String>, _>("routing_markdown")
-            .unwrap_or_default(),
-        routing_revision: row.get("routing_revision"),
-        delivery_markdown: row
-            .get::<Option<String>, _>("delivery_markdown")
-            .unwrap_or_default(),
-        delivery_revision: row.get("delivery_revision"),
         delivery_limits: stored(row.get("delivery_limits"))?,
         delivery_limits_revision: row.get("delivery_limits_revision"),
 
@@ -278,7 +269,7 @@ async fn activate(
 mod mutation;
 pub mod settings_backend;
 mod values;
-pub use mutation::{apply, apply_referenced, save_delivery_document_in};
+pub use mutation::{apply, apply_referenced};
 
 /// Create or replace one document. `expected_revision` is the document's
 /// revision as last read, 0 when it does not exist yet.
@@ -306,25 +297,14 @@ pub async fn save_selection_defaults(
     edit.apply(Change::SelectionDefaults(defaults.clone()))
         .await
 }
-/// Replace the routing document (spec 0014 §5.2: it has its own place in
-/// Settings). `expected_revision` is its revision as last read, 0 before the
-/// first save.
-pub async fn save_routing_document(edit: Edit<'_>, markdown: &str) -> Result<Receipt> {
-    edit.apply(Change::RoutingDocument(markdown.into())).await
-}
-/// The routing document and its revision; empty at revision 0 until saved.
-pub async fn routing_document(pool: &PgPool) -> Result<(String, i64)> {
-    let settings = settings(pool).await?;
-    Ok((settings.routing_markdown, settings.routing_revision))
-}
-/// Replace the project supervisor document (its role text). `expected_revision`
+/// Replace the additions to the project supervisor's role text. `expected_revision`
 /// is its revision as last read, 0 before the first save.
 pub async fn save_supervisor_document(edit: Edit<'_>, markdown: &str) -> Result<Receipt> {
     edit.apply(Change::SupervisorDocument(markdown.into()))
         .await
 }
-/// The project supervisor document and its revision; empty at revision 0
-/// until saved, which means the supervisor's compiled role text. Read apart
+/// The additions to the project supervisor's shipped role text and their
+/// revision; empty at revision 0 until saved. Read apart
 /// from the other Settings values, as the observation limits are.
 pub async fn supervisor_document(conn: &mut PgConnection) -> sqlx::Result<(String, i64)> {
     let (markdown, revision): (Option<String>, i64) = sqlx::query_as(
@@ -333,26 +313,6 @@ pub async fn supervisor_document(conn: &mut PgConnection) -> sqlx::Result<(Strin
     .fetch_one(conn)
     .await?;
     Ok((markdown.unwrap_or_default(), revision))
-}
-/// The Settings document a built-in playbook source is authored from, with its
-/// revision; `None` for a source that has none.
-pub async fn document_of(pool: &PgPool, source: &str) -> Result<Option<(String, i64)>> {
-    match source {
-        "routing" => routing_document(pool).await.map(Some),
-        "delivery" => delivery_document(pool).await.map(Some),
-        _ => Ok(None),
-    }
-}
-/// Replace the delivery document (spec 0016 §8). `expected_revision` is its
-/// revision as last read, 0 before the first save.
-pub async fn save_delivery_document(edit: Edit<'_>, markdown: &str) -> Result<Receipt> {
-    edit.apply(Change::DeliveryDocument(markdown.into())).await
-}
-/// The delivery document and its revision; empty at revision 0 until saved,
-/// which means no delivery policy.
-pub async fn delivery_document(pool: &PgPool) -> Result<(String, i64)> {
-    let settings = settings(pool).await?;
-    Ok((settings.delivery_markdown, settings.delivery_revision))
 }
 /// Replace the delivery limits. They are validated
 /// ([`delivery::DeliveryLimits::validate`]) before anything is stored.
@@ -403,14 +363,14 @@ pub async fn supervisor_limits(pool: &PgPool) -> Result<(supervisor::SupervisorL
     };
     Ok((limits, row.get("supervisor_limits_revision")))
 }
-/// Replace the global supervisor document (its role text). `expected_revision`
-/// is its revision as last read, 0 before the first save.
+/// Replace the additions to the global supervisor's role text. `expected_revision`
+/// is their revision as last read, 0 before the first save.
 pub async fn save_global_supervisor_document(edit: Edit<'_>, markdown: &str) -> Result<Receipt> {
     edit.apply(Change::GlobalSupervisorDocument(markdown.into()))
         .await
 }
-/// The global supervisor document and its revision; empty at revision 0 until
-/// saved, which means the compiled global role text.
+/// The additions to the global supervisor's shipped role text and their
+/// revision; empty at revision 0 until saved.
 pub async fn global_supervisor_document(pool: &PgPool) -> Result<(String, i64)> {
     let settings = settings(pool).await?;
     Ok((
@@ -436,6 +396,13 @@ pub async fn graph_limits(pool: &PgPool) -> Result<crate::graph::GraphLimits> {
 /// The playbook driver's limits, read on their own (the driver reads them at
 /// every quantum): the defaults until the store's limits are first saved.
 pub async fn driver_limits<'a>(db: impl PgExecutor<'a>) -> Result<driver::DriverLimits> {
+    Ok(store_limits(db).await?.driver)
+}
+/// The dashboard's read limits, read at every Overview read.
+pub async fn dashboard_limits<'a>(db: impl PgExecutor<'a>) -> Result<dashboard::DashboardLimits> {
+    Ok(store_limits(db).await?.dashboard)
+}
+async fn store_limits<'a>(db: impl PgExecutor<'a>) -> Result<StoreLimits> {
     let stored: Option<Option<serde_json::Value>> =
         sqlx::query_scalar("SELECT limits FROM role_settings WHERE singleton")
             .fetch_optional(db)
@@ -443,8 +410,7 @@ pub async fn driver_limits<'a>(db: impl PgExecutor<'a>) -> Result<driver::Driver
     let Some(Some(value)) = stored else {
         return Ok(Default::default());
     };
-    let limits: StoreLimits = serde_json::from_value(value).map_err(|_| Error::Internal)?;
-    Ok(limits.driver)
+    serde_json::from_value(value).map_err(|_| Error::Internal)
 }
 /// The node limits and their revision (the defaults at revision 0 until first
 /// saved), read on the caller's connection, apart from the other Settings values.

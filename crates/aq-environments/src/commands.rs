@@ -566,7 +566,8 @@ pub async fn prune(tx: &mut PgConnection, environment: &str, keep: u64) -> sqlx:
     Ok(())
 }
 
-/// The AQ base template the boot config names (spec §6.4).
+/// The AQ base template, the `base` of the Setting `global.environments`
+/// (spec §6.4).
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Base {
@@ -578,15 +579,52 @@ pub struct Base {
     #[serde(default)]
     pub harnesses: Vec<Value>,
 }
-/// At startup: records the boot base as the next base version when its
-/// digest is not the newest base's. Whether it recorded one.
-pub async fn record_base(pool: &PgPool, base: &Base) -> sqlx::Result<bool> {
+impl Base {
+    /// What a builder can pull and a version row can hold: an id of
+    /// `[a-z0-9][a-z0-9-]{0,63}` and an image pinned by a sha256 digest.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let id = self.id.as_bytes();
+        if !(1..=64).contains(&id.len())
+            || id[0] == b'-'
+            || !id
+                .iter()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+        {
+            return Err("id is [a-z0-9][a-z0-9-]{0,63}");
+        }
+        let pinned = self
+            .image
+            .split_once("@sha256:")
+            .is_some_and(|(repo, hex)| {
+                !repo.is_empty()
+                    && !repo.contains(char::is_whitespace)
+                    && hex.len() == 64
+                    && hex
+                        .bytes()
+                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            });
+        if !pinned {
+            return Err("image is repo@sha256:<64 lowercase hex digits>, not a tag");
+        }
+        if !self.harnesses.iter().all(|h| {
+            h["harness"].is_string()
+                && h["version"].is_string()
+                && h.as_object().is_some_and(|o| o.len() == 2)
+        }) {
+            return Err("harnesses is a list of {harness, version}");
+        }
+        Ok(())
+    }
+}
+/// Records `base` as the next base version when its digest is not the newest
+/// base's. Whether it recorded one.
+pub async fn record_base(db: &mut PgConnection, base: &Base) -> sqlx::Result<bool> {
     let digest = base
         .image
         .split_once('@')
         .map(|(_, d)| d)
         .unwrap_or_default();
-    let newest = store::base(pool).await?;
+    let newest = store::base(&mut *db).await?;
     if newest
         .as_deref()
         .and_then(|b| b.split_once('@'))
@@ -604,9 +642,9 @@ pub async fn record_base(pool: &PgPool, base: &Base) -> sqlx::Result<bool> {
     .bind(digest)
     .bind(&base.image)
     .bind(json!(base.harnesses))
-    .execute(pool)
+    .execute(db)
     .await?;
-    tracing::info!(base = %base.image, "AQ base template admitted from the boot config");
+    tracing::info!(base = %base.image, "AQ base template admitted");
     Ok(true)
 }
 /// `(project, base digest)`: each project (`only` one, when given) whose

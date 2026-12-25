@@ -589,6 +589,11 @@ pub(super) async fn work(
     let parent = parent(&raw, w, id)?;
     let mut data = json!({"task_id":id,"task_state":root["task_state"],"version":root["version"],
         "readiness":readiness,"parent":parent,"execution":execution});
+    if let Ok(evidence) = crate::recovery_repairs::evidence(&r.pool, p, id).await
+        && !evidence.is_empty()
+    {
+        data["recovery_evidence"] = json!(evidence);
+    }
     let capture_policy = crate::milestones::policy(&r.pool, p, id).await?;
     data["milestone"] = json!(capture_policy.is_some());
     data["capture_policy"] = json!(capture_policy);

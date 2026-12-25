@@ -392,6 +392,14 @@ async fn assert_supervisors_migrated(pool: &PgPool, attempts: &HistoricalAttempt
     }
 }
 
+/// The routing text and its revision as the roles migration stores them.
+async fn routing_document(pool: &PgPool) -> (String, i64) {
+    sqlx::query_as("SELECT COALESCE(routing_markdown,''),routing_revision FROM role_settings")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn the_roles_migration_removes_the_catalog_and_keeps_bindings_and_attempt_history() {
     let number: u32 = MIGRATION
@@ -429,7 +437,7 @@ async fn the_roles_migration_removes_the_catalog_and_keeps_bindings_and_attempt_
         assert_eq!(rows(&pool, table).await, before, "{table}");
     }
     // The routing document is the role store's first saved routing revision.
-    let (markdown, revision) = aq_role_settings::routing_document(&pool).await.unwrap();
+    let (markdown, revision) = routing_document(&pool).await;
     assert_eq!(markdown, "# Routing\nReviews go to deep-high.\n");
     assert_eq!(revision, 1);
     assert_eq!(aq_role_settings::settings(&pool).await.unwrap().revision, 1);
@@ -462,10 +470,7 @@ async fn the_roles_migration_of_an_empty_store_carries_nothing() {
     tx.commit().await.unwrap();
     // The role store reads the settings row with migration 0142's columns.
     crate::common::roles::add_delivery_settings(&pool).await;
-    assert_eq!(
-        aq_role_settings::routing_document(&pool).await.unwrap(),
-        (String::new(), 0)
-    );
+    assert_eq!(routing_document(&pool).await, (String::new(), 0));
     assert_eq!(aq_role_settings::settings(&pool).await.unwrap().revision, 0);
     let summaries: i64 = sqlx::query_scalar("SELECT count(*) FROM attempt_ran_with")
         .fetch_one(&pool)

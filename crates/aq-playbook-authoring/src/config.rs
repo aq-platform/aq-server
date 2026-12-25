@@ -21,11 +21,9 @@ mod tests {
             config.case_transitions,
             aq_playbooks_simulation::cases::CASES_TRANSITION_BUDGET
         );
-        assert_eq!(limits::DEADLINE_MS, aq_internal_work::AGENT_DEADLINE_MS);
-        assert_eq!(limits::MAX_TURNS, aq_internal_work::AGENT_MAX_TURNS);
         assert_eq!(
-            limits::OUTCOME_BYTES,
-            aq_internal_work::AGENT_MAX_OUTPUT_BYTES
+            limits::MIN_DEADLINE_MS,
+            *aq_internal_work::DEADLINE_MS.start()
         );
     }
 }

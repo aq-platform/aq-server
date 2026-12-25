@@ -54,12 +54,13 @@ fn blockers(view: &Value) -> Vec<String> {
         .collect()
 }
 
+/// The Setting's default.
+const REPORT_OVERDUE_MS: u64 = aq_server::stall::settings::DEFAULT_REPORT_OVERDUE_SECS * 1000;
+
 /// The worker's report is overdue (no fresh slot report frees it sooner).
 fn overdue(f: &Fixture) {
-    f.time.fetch_add(
-        stopped_settlement::REPORT_OVERDUE_MS as i64 + 1,
-        Ordering::SeqCst,
-    );
+    f.time
+        .fetch_add(REPORT_OVERDUE_MS as i64 + 1, Ordering::SeqCst);
 }
 
 #[tokio::test]
@@ -123,7 +124,7 @@ async fn a_stopped_result_with_a_moved_task_branch_is_settled_without_a_worker_r
     // The row is recorded with its new trigger, never before the overdue time.
     let cited = settled["evidence"]["trigger_at_ms"].as_u64().unwrap();
     assert_eq!(
-        json!(cited - stopped_settlement::REPORT_OVERDUE_MS),
+        json!(cited - REPORT_OVERDUE_MS),
         settled["evidence"]["stopped_at_ms"]
     );
     assert!(
@@ -669,5 +670,179 @@ async fn cancelling_a_central_source_read_keeps_effects_reconciled_and_retries()
     assert_eq!(
         settled["stopped_settlement"]["evidence"]["effects"]["graph_operations"],
         0
+    );
+}
+
+/// The attempt's recovery reason as the task read shows it.
+async fn recovery_wait(f: &Fixture, attempt: Uuid) -> Option<Value> {
+    let pool = f.db.pool().await;
+    let state: Value =
+        sqlx::query_scalar("SELECT state FROM profiled_authority_hot WHERE attempt_id=$1")
+            .bind(attempt)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let hold = aq_human_work::Hold::from_authority(attempt, &state);
+    aq_human_work::attempt_recovery_wait(&pool, &hold).await
+}
+
+/// Live 2026-12-25 (after central aq-git was replaced): a stopped attempt's
+/// worker resent its result every 5 s and got 503 `maintenance`, because aq-git
+/// refused `ref.show` for the attempt's binding; the stopped-attempt sweep read
+/// the same branch and recorded `task_branch_unread` on every pass, while the
+/// task waited in `stopped_result_recovery_pending` for the slot the worker
+/// kept. Now the refusal is typed, the sweep records `source_not_found` after
+/// its bound, the late result is refused finally so the worker frees the slot,
+/// and a branch aq-git shows again is still retained.
+#[tokio::test]
+async fn an_unconfirmable_pushed_result_and_its_stopped_settlement_end_within_the_bound() {
+    use aq_delivery::git_grant::{Pushed, PushedRef};
+    let (mut f, _, mut report) = prepare(true, true).await;
+    report.conclusion = aq_admission::Label::new(
+        "Outcome: done; Changes: src/lib.rs; Copied: none; Codex exit 0; Result: completed checks",
+    )
+    .unwrap();
+    let served = task_ref(&mut f, &mut report).await;
+    let attempt = report.binding.attempt_id;
+    let auth = context(&f).await;
+    let pool = f.db.pool().await;
+    let head = "4".repeat(40);
+    let pushed = headers(&Pushed::At(PushedRef {
+        reference: served.task_ref.clone(),
+        head: head.clone(),
+    }));
+    let submit = || results::record_pushed(&f.state, &auth, &report, &pushed);
+    let recorded = || {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM profiled_result_reports WHERE attempt_id=$1",
+            )
+            .bind(attempt)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    // A transient aq-git failure and a definitive refusal are both retryable
+    // 503s, each under its own cause, never `maintenance`.
+    for (error, cause) in [
+        (
+            json!({"code":"state_busy","message":"busy","retry":"safe_same_operation"}),
+            "aq_git_unavailable",
+        ),
+        (
+            json!({"code":"binding_generation_mismatch","message":"stale","retry":"never"}),
+            "aq_git_refused",
+        ),
+    ] {
+        *served.error.lock().unwrap() = Some(error);
+        let refused = submit().await.unwrap_err();
+        assert_eq!(refused.status().as_u16(), 503, "{refused:?}");
+        assert_eq!(refused.to_api_error().error, cause);
+    }
+    assert_eq!(recorded().await, 0);
+    assert_eq!(
+        recovery_wait(&f, attempt).await.unwrap()["code"],
+        "stopped_result_recovery_pending"
+    );
+
+    // The sweep reconciles effects at once and reads the branch once the
+    // report is overdue: aq-git still refuses, so the branch is unread.
+    assert_eq!(
+        stopped_settlement::settle(&f.state, attempt).await.unwrap(),
+        Settlement::Partial
+    );
+    overdue(&f);
+    let unread_at = f.time.load(Ordering::SeqCst) as u64;
+    stopped_settlement::settle(&f.state, attempt).await.unwrap();
+    let unread = show(&f, attempt).await;
+    let settled = &unread["stopped_settlement"];
+    assert_eq!(
+        settled["source_disposition"], "task_branch_unread",
+        "{unread}"
+    );
+    assert_eq!(settled["evidence"]["source"]["reason"], "aq_git_refused");
+    assert_eq!(
+        settled["evidence"]["source"]["unverified_since_ms"],
+        json!(unread_at)
+    );
+    // Within the bound, the same report is still a retryable 503.
+    assert_eq!(submit().await.unwrap_err().status().as_u16(), 503);
+    f.time.fetch_add(
+        stopped_settlement::SOURCE_VERIFY_LIMIT_MS as i64 - 1,
+        Ordering::SeqCst,
+    );
+    stopped_settlement::settle(&f.state, attempt).await.unwrap();
+    assert_eq!(
+        show(&f, attempt).await["stopped_settlement"]["source_disposition"],
+        "task_branch_unread"
+    );
+
+    // At the bound: the typed outcome, owned by the project supervisor;
+    // nothing is retained and no result is fabricated.
+    f.time.fetch_add(1, Ordering::SeqCst);
+    stopped_settlement::settle(&f.state, attempt).await.unwrap();
+    let view = show(&f, attempt).await;
+    let settled = &view["stopped_settlement"];
+    assert_eq!(settled["source_disposition"], "source_not_found", "{view}");
+    assert_eq!(
+        settled["evidence"]["source"]["reason"],
+        "task_branch_unread"
+    );
+    assert_eq!(
+        settled["evidence"]["source"]["read_failure"],
+        "aq_git_refused"
+    );
+    assert_eq!(settled["evidence"]["source"]["owner"], "project_supervisor");
+    assert_eq!(
+        settled["evidence"]["source"]["unverified_since_ms"],
+        json!(unread_at)
+    );
+    assert_eq!(view["effects"]["kind"], "quiescent", "{view}");
+    assert_eq!(view["retention"]["kind"], "pending", "{view}");
+    // Another pass keeps the outcome (its time is not reset).
+    assert_eq!(
+        stopped_settlement::settle(&f.state, attempt).await.unwrap(),
+        Settlement::Unchanged
+    );
+    assert_eq!(show(&f, attempt).await["stopped_settlement"], *settled);
+
+    // The task leaves stopped_result_recovery_pending for the typed outcome.
+    let wait = recovery_wait(&f, attempt).await.unwrap();
+    assert_eq!(wait["code"], "stopped_source_not_found", "{wait}");
+    assert_eq!(wait["blocker_owner"], "project_supervisor");
+
+    // The late result is now refused finally, with the text the worker reads
+    // as final (it archives the attempt and frees its slot); nothing recorded.
+    let refused = submit().await.unwrap_err();
+    assert_eq!(refused.status().as_u16(), 409, "{refused:?}");
+    let body = refused.to_api_error();
+    assert_eq!(body.error, "result_source_not_found");
+    assert!(body.message.starts_with("execution cancelled"), "{body:?}");
+    assert_eq!(recorded().await, 0);
+    claim_untouched(&f, attempt).await;
+
+    // aq-git is still read on each pass: a branch it shows again is retained.
+    *served.error.lock().unwrap() = None;
+    *served.at.lock().unwrap() = Some(head.clone());
+    assert_eq!(
+        stopped_settlement::settle(&f.state, attempt).await.unwrap(),
+        Settlement::Settled
+    );
+    let found = show(&f, attempt).await;
+    assert_eq!(found["retention"]["kind"], "retained", "{found}");
+    assert_eq!(
+        found["stopped_settlement"]["source_disposition"],
+        "task_branch_pushed"
+    );
+    assert_eq!(
+        found["stopped_settlement"]["evidence"]["source"]["head"],
+        head
+    );
+    assert_eq!(
+        recovery_wait(&f, attempt).await.unwrap()["code"],
+        "stopped_result_recovery_pending"
     );
 }

@@ -188,9 +188,12 @@ workspace instead of as one prompt. Its task row has `workspace_kind = 'agent'`.
 - **Workspace.** A fresh directory under `scratch` per candidate, built while
   it is still root's and then handed to 10002 without following links. It holds
   only the request's files (relative paths, segments of at most 255 bytes,
-  paths of at most 4096, at most 256 files and 1 MiB) and the agent's own
-  temporary directory `.tmp` (its `TMPDIR`). It is removed when the candidate
-  ends, however it ends.
+  paths of at most 4096) and the agent's own temporary directory `.tmp` (its
+  `TMPDIR`). It is removed when the candidate ends, however it ends. How many
+  files a request may bring, and their bytes together, are the Settings
+  `global.authoring_limits.workspace_files` (default 2048) and
+  `workspace_bytes` (default 16777216); 0 is no limit. They are read when work
+  is submitted or retried.
 - **Home.** `homes/<run>` stays root's (0711). It holds the agent's own
   `home/` (its `HOME`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, owned by 10002), and,
   root-owned and not writable by the agent, Claude's `settings.json` (0644) and
@@ -214,7 +217,9 @@ workspace instead of as one prompt. Its task row has `workspace_kind = 'agent'`.
   Write Edit Glob Grep --disallowedTools WebFetch WebSearch --max-turns N`, with
   `--output-format stream-json --verbose`. `--max-turns` is accepted but not
   listed in `--help` of Claude Code 2.1.323. Confirm the flags against the
-  mounted binary before deploying.
+  mounted binary before deploying. A request with `max_turns` 0 has no turn
+  limit: the flag is left out. A runner built before that passes
+  `--max-turns 0`, so roll the runner before setting the limit to 0.
 - **Codex:** `--sandbox workspace-write` with
   `sandbox_workspace_write.network_access=false` and
   `sandbox_workspace_write.exclude_slash_tmp=true` (codex-cli 0.167.1 accepts
@@ -234,7 +239,14 @@ workspace instead of as one prompt. Its task row has `workspace_kind = 'agent'`.
   waits. A Codex-first agent task can itself wait up to its deadline while
   blocking tasks that end on Codex keep arriving, without trying its later
   candidate. Prefer a Claude-first profile for `playbook_compilation`.
-- **Time.** Agent deadlines may be up to 1 800 000 ms. A candidate's budget is
+- **Time.** An agent deadline is at least 1 s and has no largest value. The
+  deadline, the turns and the outcome size of an authoring run are the Settings
+  `global.authoring_limits.deadline_ms` (default 1 800 000), `max_turns`
+  (default 200) and `outcome_bytes` (default 4 194 304); 0 is no limit. With no
+  deadline the request carries one of a hundred years, so nothing else in the
+  queue or the runner changes, and the run ends only when its agent does: a
+  runner that died is noticed by the candidate's budget, which then never
+  ends. A candidate's budget is
   what is left less 300 s for each later candidate, at least 300 s. At the stop
   the whole process group is killed, then every process of 10002, a Codex login
   is still copied back, and the attempt says "`<harness>` did not finish within

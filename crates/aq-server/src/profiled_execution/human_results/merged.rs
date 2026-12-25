@@ -109,8 +109,14 @@ async fn record(
         socket,
         git: frozen.target.git.clone(),
     };
+    // Reads at the frozen target, which proved that only refs changed since
+    // the launch; the receipt records `id` itself.
+    let reading = Identity {
+        binding_generation: frozen.target.git.binding_generation,
+        ..id.clone()
+    };
     let claim = Claim {
-        identity: &id,
+        identity: &reading,
         source_base: frozen.base.as_deref(),
         synced_main: frozen.synced_main.as_deref(),
         pull_request: q.pull_request,
@@ -307,12 +313,17 @@ async fn freeze(s: &AppState, id: &Identity, q: &Report) -> Result<Frozen> {
         .await
         .map_err(|_| AppError::Busy)?
         .ok_or_else(|| refused("the project has no onboarded delivery target"))?;
-    if target.git
-        != (GitTarget {
-            repository_id: id.repository_id,
-            binding_generation: id.binding_generation,
-        })
-    {
+    let git = GitTarget {
+        repository_id: id.repository_id,
+        binding_generation: aq_delivery::binding_refs::current(
+            &mut *tx,
+            id.repository_id,
+            id.binding_generation,
+        )
+        .await
+        .map_err(db)?,
+    };
+    if target.git != git {
         return Err(refused("the repository binding changed"));
     }
     let base =
@@ -320,8 +331,8 @@ async fn freeze(s: &AppState, id: &Identity, q: &Report) -> Result<Frozen> {
             .await?;
     let scope = Scope::new(
         id.project_id,
-        id.repository_id,
-        id.binding_generation,
+        git.repository_id,
+        git.binding_generation,
         &format!("refs/heads/{}", target.default_branch),
     );
     let synced_main = main_sync::latest(&mut *tx, &scope)
