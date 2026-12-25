@@ -11,7 +11,7 @@
 //! Admission does not reserve a slot. Each node also reports the slots its
 //! latest polls on that boot advertised, so an admitted node with no idle
 //! slot is visible next to its admission. Whether the node passed the
-//! project's `sandbox_check` is the offer path's own decision
+//! project's `node_check` is the offer path's own decision
 //! (`node_not_qualified`), not a component here.
 use super::{Catalog, PgPool, Uuid, WorkerScope, hosted_template_ready};
 use aq_machine_control::worker_runtime;

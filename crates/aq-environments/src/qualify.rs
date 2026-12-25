@@ -1,17 +1,26 @@
-//! Automatic qualification (self-repair P46). A node takes a project's work
-//! for a harness only after the project's `sandbox_check` commands passed in
-//! that node's sandbox, set up as the attempt's would be, at the node's
-//! current boot and worker build. The offer path asks [`gate`]; a node with
-//! no matching result gets a job, which it claims and completes on the
-//! environment-job transport:
+//! Automatic qualification (self-repair P46, R16). A node takes a project's
+//! work for a harness only after the project's `node_check` commands passed
+//! in that node's sandbox, set up as the attempt's would be, at the node's
+//! current boot and worker build. The commands test the node (toolchain,
+//! PostgreSQL, browser), not the project's main: what agents run before
+//! handing back is the separate `sandbox_check` Setting, which no node is
+//! gated on. The offer path asks [`gate`]; a node with no matching result
+//! gets a job, which it claims and completes on the environment-job
+//! transport:
 //!
 //! - `GET /v1/worker/environments/qualify` lists the node's open jobs
-//!   (`{"jobs": [...]}`), at most one per project and harness. Any enrolled
-//!   node may ask. A job stays open until it is completed or replaced, so a
-//!   node that was stopped while it ran one finds it again.
+//!   (`{"jobs": [...]}`), at most one per project, harness and sandbox
+//!   setup. Any enrolled node may ask. A job stays open until it is completed
+//!   or replaced, so a node that was stopped while it ran one finds it again.
+//!   `limit_secs` is the time the node gives the commands (0: no limit).
 //! - `POST /v1/worker/environments/qualify/complete` takes
 //!   `{job_id, passed, output}`; the last [`OUTPUT_TAIL_BYTES`] of `output`
-//!   are kept.
+//!   are kept. A job the node could not run is a failure with its reason. A
+//!   pass ends the launch failure streak of the node and harness.
+//!
+//! A pass stays valid while the job that replaces it (new boot, worker build
+//! or commands) is open, so a reboot or a worker roll takes no node out of a
+//! project.
 //!
 //! The job fetches its commit with `AQ-Environment-Job` ([`crate::git`]).
 use crate::worker::Host;
@@ -36,16 +45,21 @@ pub struct Want<'a> {
     pub boot: Uuid,
     pub project: Uuid,
     pub harness: &'a str,
-    /// The project's `sandbox_check` Setting.
+    /// The project's `node_check` Setting.
     pub commands: &'a [String],
+    /// The project's `node_check_limit_secs` Setting: the node stops the
+    /// commands after this long and reports a failure. 0 is no limit.
+    pub limit_secs: u64,
     /// How the attempt's sandbox is set up (environment, resources,
-    /// PostgreSQL): the job's sandbox is set up the same way.
+    /// PostgreSQL): the job's sandbox is set up the same way, and each setup
+    /// has its own result.
     pub setup: Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Gate {
-    /// The commands passed here, or there are none.
+    /// The commands passed here (or did before the job now open), or there
+    /// are none.
     Qualified,
     /// The node has a job to run first.
     Pending,
@@ -53,25 +67,31 @@ pub enum Gate {
     Failed(String),
 }
 
-/// The digest a qualification records of its commands.
-pub fn digest(commands: &[String]) -> String {
-    let bytes = serde_json::to_vec(commands).unwrap_or_default();
+/// The digest a qualification records of its commands, and of its setup.
+pub fn digest(value: &impl serde::Serialize) -> String {
+    let bytes = serde_json::to_vec(value).unwrap_or_default();
     format!("{:x}", Sha256::digest(bytes))
 }
 
-/// Whether `want.node` may take the project's work for the harness. A node
-/// without a result for its current boot, worker build and commands gets one
-/// job. A failure is tried again once the project's main head or the
-/// attempt's sandbox setup changes, so a fix clears it without a person.
+/// Whether `want.node` may take the project's work for the harness in this
+/// sandbox setup. A node without a result for its current boot, worker build
+/// and commands gets one job; a pass it had before stays valid while that job
+/// is open. A failure is tried again once the project's main head or the
+/// time limit changes, so a fix clears it without a person.
 pub async fn gate(pool: &PgPool, want: &Want<'_>) -> sqlx::Result<Gate> {
     if want.commands.is_empty() {
         return Ok(Gate::Qualified);
     }
-    let check = digest(want.commands);
-    let job = json!({"commands": want.commands, "setup": want.setup});
+    let check = digest(&want.commands);
+    let setup = digest(&want.setup);
+    let job =
+        json!({"commands": want.commands, "setup": want.setup, "limit_secs": want.limit_secs});
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 46))")
-        .bind(format!("{}/{}/{}", want.node, want.project, want.harness))
+        .bind(format!(
+            "{}/{}/{}/{setup}",
+            want.node, want.project, want.harness
+        ))
         .execute(&mut *tx)
         .await?;
     let build: Option<String> = sqlx::query_scalar("SELECT worker_version FROM nodes WHERE id=$1")
@@ -100,37 +120,49 @@ pub async fn gate(pool: &PgPool, want: &Want<'_>) -> sqlx::Result<Gate> {
         String,
         Option<String>,
         Value,
+        bool,
     );
     let row: Option<Row> = sqlx::query_as(
-        "SELECT boot_id,worker_build,check_digest,passed,output_tail,commit,job \
-         FROM node_project_qualifications WHERE node_id=$1 AND project_id=$2 AND harness=$3",
+        "SELECT boot_id,worker_build,check_digest,passed,output_tail,commit,job,standing \
+         FROM node_project_qualifications \
+         WHERE node_id=$1 AND project_id=$2 AND harness=$3 AND setup_digest=$4",
     )
     .bind(want.node)
     .bind(want.project)
     .bind(want.harness)
+    .bind(&setup)
     .fetch_optional(&mut *tx)
     .await?;
-    if let Some((boot, worker, digest, passed, tail, tried, asked)) = row
+    let waiting = |standing| match standing {
+        true => Gate::Qualified,
+        false => Gate::Pending,
+    };
+    if let Some((boot, worker, digest, passed, tail, tried, asked, standing)) = row
         && (boot, worker.as_str(), digest.as_str()) == (want.boot, build.as_str(), check.as_str())
     {
         match passed {
             Some(true) => return Ok(Gate::Qualified),
-            None => return Ok(Gate::Pending),
+            None => return Ok(waiting(standing)),
             Some(false) if tried == commit && asked == job => return Ok(Gate::Failed(tail)),
             Some(false) => {}
         }
     }
-    sqlx::query(
-        "INSERT INTO node_project_qualifications(node_id,project_id,harness,boot_id,worker_build,\
-         check_digest,job_id,job,repository_id,commit) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) \
-         ON CONFLICT(node_id,project_id,harness) DO UPDATE SET boot_id=EXCLUDED.boot_id,\
+    // The job that replaces a pass, or an open job that replaced one, leaves
+    // that pass standing until the node answers.
+    let standing: bool = sqlx::query_scalar(
+        "INSERT INTO node_project_qualifications AS q(node_id,project_id,harness,setup_digest,boot_id,\
+         worker_build,check_digest,job_id,job,repository_id,commit) \
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) \
+         ON CONFLICT(node_id,project_id,harness,setup_digest) DO UPDATE SET boot_id=EXCLUDED.boot_id,\
          worker_build=EXCLUDED.worker_build,check_digest=EXCLUDED.check_digest,job_id=EXCLUDED.job_id,\
-         job=EXCLUDED.job,repository_id=EXCLUDED.repository_id,commit=EXCLUDED.commit,passed=NULL,\
-         output_tail='',checked_at_ms=NULL,notified=false",
+         job=EXCLUDED.job,repository_id=EXCLUDED.repository_id,commit=EXCLUDED.commit,\
+         standing=COALESCE(q.passed,q.standing),passed=NULL,\
+         output_tail='',checked_at_ms=NULL,notified=false RETURNING standing",
     )
     .bind(want.node)
     .bind(want.project)
     .bind(want.harness)
+    .bind(&setup)
     .bind(want.boot)
     .bind(&build)
     .bind(&check)
@@ -138,29 +170,27 @@ pub async fn gate(pool: &PgPool, want: &Want<'_>) -> sqlx::Result<Gate> {
     .bind(&job)
     .bind(repository)
     .bind(&commit)
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(Gate::Pending)
+    Ok(waiting(standing))
 }
 
-/// The tail of `node`'s failed qualification, once, when no node has passed
-/// the project's current commands: what the project's supervisor is told.
-pub async fn untold_failure(
-    pool: &PgPool,
-    node: Uuid,
-    project: Uuid,
-    harness: &str,
-) -> sqlx::Result<Option<String>> {
+/// The tail of `node`'s failed qualification, once, when no node is
+/// qualified for the project's current commands with this harness and sandbox
+/// setup: what the project's supervisor is told.
+pub async fn untold_failure(pool: &PgPool, want: &Want<'_>) -> sqlx::Result<Option<String>> {
     sqlx::query_scalar(
         "UPDATE node_project_qualifications q SET notified=true \
-         WHERE node_id=$1 AND project_id=$2 AND harness=$3 AND passed=false AND NOT notified \
-         AND NOT EXISTS(SELECT FROM node_project_qualifications p WHERE p.project_id=q.project_id \
-         AND p.check_digest=q.check_digest AND p.passed) RETURNING output_tail",
+         WHERE node_id=$1 AND project_id=$2 AND harness=$3 AND setup_digest=$4 AND passed=false \
+         AND NOT notified AND NOT EXISTS(SELECT FROM node_project_qualifications p \
+         WHERE p.project_id=q.project_id AND p.harness=q.harness AND p.setup_digest=q.setup_digest \
+         AND p.check_digest=q.check_digest AND COALESCE(p.passed,p.standing)) RETURNING output_tail",
     )
-    .bind(node)
-    .bind(project)
-    .bind(harness)
+    .bind(want.node)
+    .bind(want.project)
+    .bind(want.harness)
+    .bind(digest(&want.setup))
     .fetch_optional(pool)
     .await
 }
@@ -201,7 +231,7 @@ async fn open<S: Host<E>, E: IntoResponse>(State(host): State<S>, headers: Heade
         "SELECT q.job_id,q.project_id,q.harness,q.repository_id,q.commit,q.job \
          FROM node_project_qualifications q JOIN execution_nodes e ON e.node_id=q.node_id \
          WHERE q.node_id=$1 AND q.passed IS NULL AND e.state#>>'{identity,boot_id}'=q.boot_id::text \
-         ORDER BY q.project_id,q.harness",
+         ORDER BY q.project_id,q.harness,q.setup_digest",
     )
     .bind(node)
     .fetch_all(host.as_ref())
@@ -216,6 +246,7 @@ async fn open<S: Host<E>, E: IntoResponse>(State(host): State<S>, headers: Heade
                             "job_id": job_id, "project_id": project_id, "harness": harness,
                             "repository_id": repository_id, "commit": commit,
                             "commands": job["commands"], "setup": job["setup"],
+                            "limit_secs": job["limit_secs"],
                             "output_bytes": OUTPUT_TAIL_BYTES,
                         })
                     },
@@ -262,10 +293,14 @@ async fn complete<S: Host<E>, E: IntoResponse>(
     let output = tail(&done.output, OUTPUT_TAIL_BYTES).replace('\0', "");
     // The same answer again is the same answer; a job replaced since (new
     // boot, build or commands) or answered otherwise is a conflict.
+    // A pass ends the launch failure streak of the node and harness: the
+    // check is the probe that brings a failing pair back.
     let recorded: Result<Option<bool>, _> = sqlx::query_scalar(
         "WITH done AS (UPDATE node_project_qualifications SET passed=$3,output_tail=$4,\
          checked_at_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint \
-         WHERE job_id=$1 AND node_id=$2 AND passed IS NULL RETURNING passed) \
+         WHERE job_id=$1 AND node_id=$2 AND passed IS NULL RETURNING passed,harness), \
+         healthy AS (DELETE FROM node_harness_launch_health h USING done \
+         WHERE done.passed AND h.node_id=$2 AND h.harness=done.harness) \
          SELECT passed FROM done UNION ALL SELECT passed FROM node_project_qualifications \
          WHERE job_id=$1 AND node_id=$2 AND passed=$3 AND output_tail=$4 LIMIT 1",
     )
@@ -284,8 +319,6 @@ async fn complete<S: Host<E>, E: IntoResponse>(
         ),
         Ok(Some(passed)) => {
             tracing::info!(%node, job_id = %done.job_id, passed, "qualification recorded");
-            // P5 hook (unit S5): a pass resets the pair's launch streak in
-            // `node_harness_launch_health` here once that table exists.
             Json(json!({"job_id": done.job_id, "recorded": true})).into_response()
         }
     }
@@ -305,9 +338,9 @@ mod tests {
 
     #[test]
     fn the_digest_names_the_command_list() {
-        let one = digest(&["cargo check".into()]);
+        let one = digest(&["cargo check"]);
         assert_eq!(one.len(), 64);
-        assert_ne!(one, digest(&["cargo test".into()]));
-        assert_ne!(digest(&["a b".into()]), digest(&["a".into(), "b".into()]));
+        assert_ne!(one, digest(&["cargo test"]));
+        assert_ne!(digest(&["a b"]), digest(&["a", "b"]));
     }
 }

@@ -18,6 +18,8 @@ fn catalog_defaults_and_scope_access() {
         json!(3),
         json!(5),
         json!([]),
+        json!([]),
+        json!(600),
         json!(32),
         json!(4096),
     ];
@@ -78,15 +80,35 @@ fn required_checks_states_and_validation() {
 }
 
 #[test]
-fn sandbox_check_is_a_command_list_held_to_the_two_settings() {
-    let pattern = &PATTERNS[10];
-    assert_eq!(pattern.key, "project.<id>.sandbox_check");
-    assert!(PATTERNS[11].key.ends_with("sandbox_check_max_commands"));
+fn sandbox_check_and_node_check_are_command_lists_held_to_the_two_settings() {
+    // Two Settings: what agents run before handing back, and what gates a node.
+    assert_eq!(PATTERNS[10].key, "project.<id>.sandbox_check");
+    assert_eq!(PATTERNS[11].key, "project.<id>.node_check");
+    for pattern in &PATTERNS[10..12] {
+        assert_eq!(default_value(pattern), json!([]));
+        bounded_command_list(pattern);
+    }
+    // The time a node gives the node check is a Setting; 0 switches it off.
+    let limit = &PATTERNS[12];
+    assert_eq!(limit.key, "project.<id>.node_check_limit_secs");
+    for (value, good) in [
+        (json!(0), true),
+        (json!(30), true),
+        (json!(-1), false),
+        (json!("30"), false),
+    ] {
+        assert_eq!(validate_value(limit, &value, (0, 0)), good, "{value}");
+    }
+    // `sandbox_check_limits` reads commands first, then bytes.
+    assert!(PATTERNS[13].key.ends_with("sandbox_check_max_commands"));
     assert!(
-        PATTERNS[12]
+        PATTERNS[14]
             .key
             .ends_with("sandbox_check_max_command_bytes")
     );
+}
+
+fn bounded_command_list(pattern: &Pattern) {
     const LIMITS: (u64, u64) = (32, 4096);
     let long = "x".repeat(4096);
     for good in [

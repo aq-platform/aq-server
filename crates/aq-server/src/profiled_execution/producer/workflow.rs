@@ -1792,6 +1792,26 @@ async fn offers(
             .iter()
             .find(|p| p.launch.digest == selected.choice.launch_digest)
             .ok_or_else(|| refused("selected launch missing"))?;
+        // Self-repair P46, R16: the node must have passed the project's node_check
+        // for the selected harness, in a sandbox set up as this attempt's. Asked
+        // before launch health, so a failing pair still gets its check: a pass
+        // ends its streak.
+        #[cfg(feature = "project_environments")]
+        if let Some(refusal) = super::qualification::refusal(
+            state,
+            (auth.id(), request.identity.boot_id),
+            policy.project_id,
+            &selected.choice,
+            workspace.hosted_postgres,
+        )
+        .await?
+        {
+            crate::role_settings::offer_refused(state, task.task_id, policy.project_id, &refusal)
+                .await;
+            diagnostics.record(Some(task.task_id), refusal.code());
+            skipped.insert(task.task_id);
+            continue;
+        }
         // P5: a node and harness past its launch failure streak gets one offer at a time,
         // spaced by the backoff; the task stays free for every other pair.
         let pair = (
@@ -1808,24 +1828,6 @@ async fn offers(
                 Some(task.task_id),
                 aq_machine_control::launch_health::FAILING,
             );
-            skipped.insert(task.task_id);
-            continue;
-        }
-        // Self-repair P46: the node must have passed the project's sandbox_check
-        // for the selected harness, in a sandbox set up as this attempt's.
-        #[cfg(feature = "project_environments")]
-        if let Some(refusal) = super::qualification::refusal(
-            state,
-            (auth.id(), request.identity.boot_id),
-            policy.project_id,
-            &selected.choice,
-            workspace.hosted_postgres,
-        )
-        .await?
-        {
-            crate::role_settings::offer_refused(state, task.task_id, policy.project_id, &refusal)
-                .await;
-            diagnostics.record(Some(task.task_id), refusal.code());
             skipped.insert(task.task_id);
             continue;
         }

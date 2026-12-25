@@ -40,6 +40,9 @@ mod launches;
 mod lost;
 #[path = "native_offers/migration_conflict_retry.rs"]
 mod migration_conflict_retry;
+#[cfg(feature = "project_environments")]
+#[path = "native_offers/node_check.rs"]
+mod node_check;
 #[path = "native_offers/placement.rs"]
 mod placement;
 #[cfg(feature = "research_loops")]

@@ -370,7 +370,7 @@ mod tests {
 /// which documents the default build: spec 0017's builder and environment
 /// routes under the node credential (`worker_api::authenticate_context`;
 /// claim and complete only for the `template-build` worker group; qualify
-/// and its completion for the node's own sandbox_check jobs), mounted
+/// and its completion for the node's own node_check jobs), mounted
 /// only with `project_environments`. They join `routes.json` when the
 /// feature is removed.
 fn reviewed_node_route(path: &str) -> bool {

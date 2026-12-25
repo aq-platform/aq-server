@@ -666,7 +666,17 @@ async fn scoped_playbook_dashboard_settings_use_one_revision_per_key() {
         (
             format!("{prefix}.sandbox_check"),
             json!([]),
+            Some(json!(["cargo test"])),
+        ),
+        (
+            format!("{prefix}.node_check"),
+            json!([]),
             Some(json!(["pg_isready"])),
+        ),
+        (
+            format!("{prefix}.node_check_limit_secs"),
+            json!(600),
+            Some(json!(0)),
         ),
     ] {
         let read = format!("{path}?key={key}");

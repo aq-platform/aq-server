@@ -142,14 +142,23 @@ session and wait. Requests for data go to the supervisor chain, not the owner.
 - The role texts tell the agent to ask with `aq question ask`, wait with `aq
   question wait`, and send data requests to its supervisor with `aq message
   send --to supervisor`.
-- `project.<id>.sandbox_check` lists the project's own check commands (its
-  size is held to `global.playbooks.sandbox_check_max_commands` and
-  `sandbox_check_max_command_bytes`). The startup text says "Before handing
-  back, run: …". A node gets the project's tasks only after the commands pass
-  in a sandbox there: a row in `node_project_qualifications` for the node,
-  project and harness on its current boot and worker build. Until then the
-  task records `node_not_qualified` with the output. An empty list qualifies
-  every node.
+- `project.<id>.sandbox_check` lists the project's own check commands. The
+  startup text says "Before handing back, run: …". No node is gated on it.
+- `project.<id>.node_check` lists commands that test the node only
+  (toolchain, PostgreSQL, browser); it must not build or test main. A node
+  gets the project's tasks only after it passes them in a sandbox: a row in
+  `node_project_qualifications` for the node, project, harness and sandbox
+  setup. A new boot, worker build or command list runs the check again, and
+  the earlier pass stays valid until the node answers. A node with no pass
+  records `node_not_qualified`, with the output once the check failed. A job
+  the node cannot run, or one still running after
+  `project.<id>.node_check_limit_secs` (default 600, 0 is no limit), is a
+  failure with its reason. A failure runs again when main moves, the node
+  reboots or updates, or either Setting changes. A pass ends the launch
+  failure streak of the node and harness. An empty list qualifies every node.
+- The size of both lists is held to
+  `global.playbooks.sandbox_check_max_commands` and
+  `sandbox_check_max_command_bytes`.
 - Everything the harness starts has the highest OOM score, so the kernel kills
   a heavy build and the agent reads the failure.
 - Fetching, the `checks` playbook and failed-check excerpts are under rule 2.

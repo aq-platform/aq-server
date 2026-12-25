@@ -4610,7 +4610,7 @@
           },
           {
             "type": "object",
-            "description": "Node `node_id` has not passed the project's `sandbox_check` Setting for `harness` at its current boot and worker build. Without `output_tail` its qualification job is queued or running; with it the commands failed there and `output_tail` is the last 4 KiB of their output. Kept until an offer of the task is published.",
+            "description": "Node `node_id` has not passed the project's `node_check` Setting for `harness` in the attempt's sandbox setup. Without `output_tail` its first qualification job is queued or running; with it the commands failed there, or could not run, and `output_tail` is the last 4 KiB of their output. Kept until an offer of the task is published.",
             "properties": {
               "code": {
                 "const": "node_not_qualified"
