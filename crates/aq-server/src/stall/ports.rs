@@ -263,7 +263,9 @@ impl Ports for DbPorts {
             .is_some_and(|k| k["kind"] == "provider_error" && k["retryable"] == json!(true))
         {
             Some(Explanation::ProviderBackoff)
-        } else if ms("open_tool").is_some_and(|t| now.saturating_sub(t) < policy.long_check_ms) {
+        } else if ms("open_tool").is_some_and(|t| {
+            policy.long_check_ms == 0 || now.saturating_sub(t) < policy.long_check_ms
+        }) {
             Some(Explanation::KnownLongCheck)
         } else {
             None
@@ -325,10 +327,10 @@ impl Ports for DbPorts {
                     .await?;
                 Ok(Outcome::Done)
             }
-            Intent::SilenceStop { .. } => {
-                let held =
-                    cancellation::cancel_silent(state, target, action_id, tick.policy).await?;
-                Ok(if held {
+            Intent::SilenceStop { hold, .. } => {
+                let limits = (tick.policy, *hold);
+                let stopped = cancellation::cancel_silent(state, target, action_id, limits).await?;
+                Ok(if stopped {
                     Outcome::Done
                 } else {
                     Outcome::SilenceCleared

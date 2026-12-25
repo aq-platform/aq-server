@@ -9,7 +9,6 @@ pub async fn run(state: crate::AppState, mut stop: tokio::sync::watch::Receiver<
     notices.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut interval = tokio::time::interval(INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let telemetry_grace_ms = crate::stall::policy::ExecutionPolicy::v1().grace_ms;
     loop {
         if *stop.borrow() {
             break;
@@ -23,6 +22,7 @@ pub async fn run(state: crate::AppState, mut stop: tokio::sync::watch::Receiver<
                 }
                 let repairs = crate::recovery_repairs::tick(&state);
                 let start = std::time::Instant::now();
+                let telemetry_grace_ms = crate::stall::settings::windows(&state).await.grace_ms;
                 let now = (state.clock)().timestamp_millis();
                 let pool = &state.store.report_pool;
                 let findings = crate::agent_access::dependency_findings::deliver(pool, now);
@@ -68,6 +68,12 @@ pub async fn run(state: crate::AppState, mut stop: tokio::sync::watch::Receiver<
                 if !matches!(&result, Ok(Ok(_))) || start.elapsed().as_secs() >= 2 {
                     tracing::warn!(?result, telemetry_degraded = degraded, elapsed_ms = start.elapsed().as_millis(),
                         job = "supervisor_digest", "supervisor digest slow or deferred");
+                }
+                // R10: a pause or delivery hold ends when the merge, deploy or task it
+                // names has happened, and a question closes with its task.
+                let ends = crate::hold_ends::sweep(&state);
+                if tokio::time::timeout(std::time::Duration::from_secs(15), ends).await.is_err() {
+                    tracing::warn!(job = "hold_ends", "hold end sweep deferred");
                 }
             },
             changed = stop.changed() => {

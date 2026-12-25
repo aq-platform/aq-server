@@ -502,6 +502,8 @@ fn published_self_healing_commands_match_the_registry() {
         "server.deploy",
         "server.logs",
         "task.dependency.report",
+        "task.workspace.delivery.attest",
+        "task.workspace.delivery.show",
         "worker.rollout.show",
         "worker.rollout.start",
         "worker.slot.recover",

@@ -4434,7 +4434,7 @@
           }
         }
       },
-      "summary": "Platform diagnostics: recent server warnings and errors, Postgres lock waits and long statements, owner-loop lag and the event rate (global supervisor and owner; read-only; bounded by the supervisor Settings)",
+      "summary": "Platform diagnostics: the standing health check (health: builds behind main, held slots, runs that lost work or ended with no result report, low disk and the last reclaim, questions pending on a closed task; each finding names the command that clears it), recent server warnings and errors, Postgres lock waits and long statements, owner-loop lag and the event rate (global supervisor and owner; read-only; bounded by the supervisor Settings)",
       "target": {
         "rule": "own"
       }
@@ -16732,7 +16732,7 @@
       "principals": {
         "owner": {
           "body": "params",
-          "params_digest": "sha256:d0b2464069f0f679b0e36e0fb412391c07eefdd1b9ec51f445224ff9f3d93f61",
+          "params_digest": "sha256:72b89638c2624ce7b3549daaf209005453959381d8142b552ee61af08d2aa3ee",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -16768,6 +16768,41 @@
               "task_id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "until": {
+                "additionalProperties": false,
+                "description": "The merge, deploy or task the hold waits for; AQ withdraws the hold when it has happened. Name exactly one of task_id, pull_request and commit",
+                "properties": {
+                  "commit": {
+                    "pattern": "^[0-9a-f]{40}$",
+                    "type": "string"
+                  },
+                  "on": {
+                    "enum": [
+                      "merge",
+                      "deploy",
+                      "task"
+                    ]
+                  },
+                  "project_id": {
+                    "description": "The project of the task or pull request; default: this task's project",
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "pull_request": {
+                    "maximum": 1000000000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "task_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
               }
             },
             "required": [
@@ -16787,7 +16822,7 @@
         },
         "supervisor": {
           "body": "params",
-          "params_digest": "sha256:d0b2464069f0f679b0e36e0fb412391c07eefdd1b9ec51f445224ff9f3d93f61",
+          "params_digest": "sha256:72b89638c2624ce7b3549daaf209005453959381d8142b552ee61af08d2aa3ee",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -16823,6 +16858,41 @@
               "task_id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "until": {
+                "additionalProperties": false,
+                "description": "The merge, deploy or task the hold waits for; AQ withdraws the hold when it has happened. Name exactly one of task_id, pull_request and commit",
+                "properties": {
+                  "commit": {
+                    "pattern": "^[0-9a-f]{40}$",
+                    "type": "string"
+                  },
+                  "on": {
+                    "enum": [
+                      "merge",
+                      "deploy",
+                      "task"
+                    ]
+                  },
+                  "project_id": {
+                    "description": "The project of the task or pull request; default: this task's project",
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "pull_request": {
+                    "maximum": 1000000000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "task_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
               }
             },
             "required": [
@@ -16841,7 +16911,7 @@
           }
         }
       },
-      "summary": "Hold a task before delivery. Publish mode retains the result without publishing it. Queue mode permits a reviewable pull request and requires separate approval before enqueue. Set partial_result_id to the exact current result when the hold is for unfinished work.",
+      "summary": "Hold a task before delivery. Publish mode retains the result without publishing it. Queue mode permits a reviewable pull request and requires separate approval before enqueue. Set partial_result_id to the exact current result when the hold is for unfinished work. Name what the hold waits for in until (a merge, a deploy or a task) whenever it waits for one: AQ then withdraws the hold by itself when that has happened.",
       "target": {
         "rule": "own"
       }
@@ -18464,7 +18534,7 @@
       "principals": {
         "owner": {
           "body": "action_request",
-          "params_digest": "sha256:55723a165d16dea35f9d25531eee4f0a92a7378923f60428a7ee2d15ca7cadfa",
+          "params_digest": "sha256:4de71d2a95c210b3029467bfcdceff5fb8b164ba59cde640724ad1bb82b799b1",
           "params_schema": {
             "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.pause"
           },
@@ -18485,7 +18555,7 @@
         },
         "supervisor": {
           "body": "action_request",
-          "params_digest": "sha256:55723a165d16dea35f9d25531eee4f0a92a7378923f60428a7ee2d15ca7cadfa",
+          "params_digest": "sha256:4de71d2a95c210b3029467bfcdceff5fb8b164ba59cde640724ad1bb82b799b1",
           "params_schema": {
             "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.pause"
           },
@@ -18505,7 +18575,7 @@
           }
         }
       },
-      "summary": "Pause a task, with a reason: no attempt of it starts until task.resume; a running attempt continues",
+      "summary": "Pause a task, with a reason: no attempt of it starts until task.resume; a running attempt continues. Name what the pause waits for in until (a merge, a deploy or a task) whenever it waits for one: AQ then ends the pause by itself when that has happened",
       "target": {
         "rule": "subject"
       }
@@ -19297,6 +19367,382 @@
       "target": {
         "param": "task_id",
         "rule": "task"
+      }
+    },
+    {
+      "cli": [
+        "task",
+        "workspace",
+        "delivery",
+        "attest"
+      ],
+      "grant": "project.admin",
+      "kind": "mutation",
+      "name": "task.workspace.delivery.attest",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:fa61bce8dda738eeda8abfbdf50513349b61a3b63dde1bb1aa77b20c548ed050",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "evidence": {
+                        "description": "Where the run of each head can be read, for example the check run URLs",
+                        "maxLength": 2048,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "heads": {
+                        "additionalProperties": {
+                          "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$",
+                          "type": "string"
+                        },
+                        "description": "Every project of the plan mapped to its exact head, as task.workspace.delivery.show lists them",
+                        "type": "object"
+                      },
+                      "kind": {
+                        "const": "integrated_checks"
+                      },
+                      "verdict": {
+                        "enum": [
+                          "passed",
+                          "failed"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "heads",
+                      "verdict",
+                      "evidence"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "evidence": {
+                        "description": "The merged pull request that delivered this head",
+                        "maxLength": 2048,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "head": {
+                        "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$",
+                        "type": "string"
+                      },
+                      "kind": {
+                        "const": "external_delivery"
+                      },
+                      "target_project_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "target_project_id",
+                      "head",
+                      "evidence"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "head": {
+                        "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$",
+                        "type": "string"
+                      },
+                      "kind": {
+                        "const": "verify_merge"
+                      },
+                      "pull_request": {
+                        "maximum": 1000000000,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "target_project_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "target_project_id",
+                      "head",
+                      "pull_request"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              },
+              "home_project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "description": "Your ID for this record; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "result_id": {
+                "description": "The task's current retained result",
+                "format": "uuid",
+                "type": "string"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "home_project_id",
+              "task_id",
+              "result_id",
+              "operation_id",
+              "action"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/projects/{project}/tasks/{task}/results/{report}/workspace-delivery"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:fa61bce8dda738eeda8abfbdf50513349b61a3b63dde1bb1aa77b20c548ed050",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "evidence": {
+                        "description": "Where the run of each head can be read, for example the check run URLs",
+                        "maxLength": 2048,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "heads": {
+                        "additionalProperties": {
+                          "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$",
+                          "type": "string"
+                        },
+                        "description": "Every project of the plan mapped to its exact head, as task.workspace.delivery.show lists them",
+                        "type": "object"
+                      },
+                      "kind": {
+                        "const": "integrated_checks"
+                      },
+                      "verdict": {
+                        "enum": [
+                          "passed",
+                          "failed"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "heads",
+                      "verdict",
+                      "evidence"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "evidence": {
+                        "description": "The merged pull request that delivered this head",
+                        "maxLength": 2048,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "head": {
+                        "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$",
+                        "type": "string"
+                      },
+                      "kind": {
+                        "const": "external_delivery"
+                      },
+                      "target_project_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "target_project_id",
+                      "head",
+                      "evidence"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "head": {
+                        "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$",
+                        "type": "string"
+                      },
+                      "kind": {
+                        "const": "verify_merge"
+                      },
+                      "pull_request": {
+                        "maximum": 1000000000,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "target_project_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "target_project_id",
+                      "head",
+                      "pull_request"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              },
+              "home_project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "description": "Your ID for this record; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "result_id": {
+                "description": "The task's current retained result",
+                "format": "uuid",
+                "type": "string"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "home_project_id",
+              "task_id",
+              "result_id",
+              "operation_id",
+              "action"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/projects/{project}/tasks/{task}/results/{report}/workspace-delivery"
+          }
+        }
+      },
+      "summary": "Record delivery evidence for a result whose task changed a sibling workspace (global supervisor and owner). integrated_checks: you ran, or read, the required checks of every repository at exactly the heads you name; name every head of the plan, and the record is void once any head changes. external_delivery: a sibling's change was merged outside AQ; give the merged pull request. verify_merge: AQ reads the forge and records the merged pull request at the exact head",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "task",
+        "workspace",
+        "delivery",
+        "show"
+      ],
+      "grant": "project.admin",
+      "kind": "read",
+      "name": "task.workspace.delivery.show",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:5982b1231aeb51ba752c752ff299048d9f06a7c1fb874f63a11ea083e876d35f",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "home_project_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "result_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "task_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "home_project_id",
+              "task_id",
+              "result_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/projects/{project}/tasks/{task}/results/{report}/workspace-delivery"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:5982b1231aeb51ba752c752ff299048d9f06a7c1fb874f63a11ea083e876d35f",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "home_project_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "result_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "task_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "home_project_id",
+              "task_id",
+              "result_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/projects/{project}/tasks/{task}/results/{report}/workspace-delivery"
+          }
+        }
+      },
+      "summary": "Read the delivery evidence of a result whose task used sibling workspaces: each checkout's exact head, missing inputs, target acceptance and whether integrated checks are satisfied (global supervisor and owner)",
+      "target": {
+        "rule": "own"
       }
     },
     {
@@ -21620,7 +22066,7 @@
       "principals": {
         "owner": {
           "body": "params",
-          "params_digest": "sha256:ed99f2abdbddb056ea8dedf6abe8b3a163b7a6182ee8395ac3888e14dded4f94",
+          "params_digest": "sha256:5ea880453c7cd5583d502638b64704d45cd6e5fc68e130566b4c6840cf1a34b0",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -21656,8 +22102,6 @@
               }
             },
             "required": [
-              "decision_id",
-              "decision_revision",
               "home_project_id",
               "task_id",
               "workspace_id",
@@ -21673,7 +22117,7 @@
         },
         "supervisor": {
           "body": "params",
-          "params_digest": "sha256:ed99f2abdbddb056ea8dedf6abe8b3a163b7a6182ee8395ac3888e14dded4f94",
+          "params_digest": "sha256:5ea880453c7cd5583d502638b64704d45cd6e5fc68e130566b4c6840cf1a34b0",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -21709,8 +22153,6 @@
               }
             },
             "required": [
-              "decision_id",
-              "decision_revision",
               "home_project_id",
               "task_id",
               "workspace_id",
@@ -21725,7 +22167,7 @@
           }
         }
       },
-      "summary": "Refresh an approved read share to the target's current revision and configured head (re-pins and retains the new commit; repository, generation and access never change), or approve the exact pending source request it names, using an answered owner decision; use an owner-selected question.ask workspace_approval choice at its answered revision, or answer JSON naming action workspace.binding.reapprove and the exact home_project_id, task_id, workspace_id, target_project_id and access",
+      "summary": "Refresh an approved read share to the target's current revision and configured head (re-pins and retains the new commit; repository, generation and access never change), or approve the exact pending source request it names, using an answered owner decision; use an owner-selected question.ask workspace_approval choice at its answered revision, or answer JSON naming action workspace.binding.reapprove and the exact home_project_id, task_id, workspace_id, target_project_id and access. With Setting global.supervisor_limits.read_grants_enabled, leave out decision_id and decision_revision to grant read access yourself, without asking the owner",
       "target": {
         "rule": "own"
       }

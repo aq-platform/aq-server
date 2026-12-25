@@ -68,15 +68,17 @@ impl OverviewRead<'_> {
         let ids = &self.ids;
         let truncated = self.truncated;
         let mut transaction = tx(runtime).await?;
-        let rows = sqlx::query("SELECT attempt_id,node_id FROM execution_attempts WHERE (CASE WHEN kind='profiled_v1' THEN state#>>'{offer,manifest,bindings,project_id}' ELSE state#>>'{offer,spec,project_id}' END)=ANY($1) ORDER BY attempt_id LIMIT 101")
+        // Only an attempt that holds its task can be running or recovering; all
+        // history here would fill the bounded sample with finished attempts.
+        let rows = sqlx::query("SELECT attempt_id,node_id FROM execution_attempts WHERE holds_task AND (CASE WHEN kind='profiled_v1' THEN state#>>'{offer,manifest,bindings,project_id}' ELSE state#>>'{offer,spec,project_id}' END)=ANY($1) ORDER BY attempt_id LIMIT 101")
         .bind(ids.iter().map(ToString::to_string).collect::<Vec<_>>()).fetch_all(&mut *transaction).await?;
-        transaction.commit().await?;
         let more = truncated || rows.len() > MEMBERS;
         let mut c = Contribution::default();
         let mut activity = Activity::default();
         for row in rows.iter().take(MEMBERS) {
-            activity.observe(self, row).await?;
+            activity.observe(self, &mut transaction, row).await?;
         }
+        transaction.commit().await?;
         c.sources.push(source(
             "attempts",
             None,
@@ -136,22 +138,19 @@ impl Activity {
     async fn observe(
         &mut self,
         read: &OverviewRead<'_>,
+        transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         row: &sqlx::postgres::PgRow,
     ) -> Result<()> {
         let state = &read.request.state;
-        let mut transaction = tx(&read.request.runtime).await?;
         let node = row.get("node_id");
         let attempt = row.get("attempt_id");
-        let v =
-            authority::read_attempt(state, &mut transaction, node, attempt, Policy::IdentityOnly)
-                .await
-                .map_err(|_| Error::Unavailable)?;
+        let v = authority::read_attempt(state, transaction, node, attempt, Policy::IdentityOnly)
+            .await
+            .map_err(|_| Error::Unavailable)?;
         if !read.ids.contains(&v.project_id) {
             return Err(Error::Unavailable);
         }
-        self.count(state, &v)?;
-        transaction.commit().await?;
-        Ok(())
+        self.count(state, &v)
     }
     async fn worker_inventory(&mut self, request: &DashboardRequest) -> Result<bool> {
         let (state, runtime, _) = request.parts();

@@ -57,7 +57,8 @@ pub fn gate_code(code: &str) -> Option<&'static str> {
 }
 const STALL: &str = "stall_quarantined";
 const NEVER_GRANTED: &str = "never_granted_retry_bound_exhausted";
-/// The hold `task.pause` records; only `task.resume` ends it.
+/// The hold `task.pause` records. `task.resume` ends it, and so does the event its `until`
+/// names ([`pause_ended`]).
 pub const PAUSED: &str = "paused";
 /// A stopped attempt reported changes, but its task branch in aq-git is still at the grant's
 /// lease. It ends when the branch moves ([`push_arrived`]).
@@ -98,7 +99,9 @@ pub fn phrase(code: &str) -> String {
         "replacement_policy_time_budget_exhausted" => {
             "the catalog retry policy's lineage time limit is reached"
         }
-        "never_granted_retry_bound_exhausted" => "too many of its offers were never granted",
+        "never_granted_retry_bound_exhausted" => {
+            "too many of its offers were never granted or failed to launch"
+        }
         "independent_delivery_pending" => {
             "an independent delivery decision is completing it through its stopped attempt's claim"
         }
@@ -333,6 +336,13 @@ async fn release(
     .bind(cleared_by)
     .execute(&mut *tx)
     .await?;
+    // A released quarantine gives the lineage its stall replacements again.
+    if o.hold_code == STALL {
+        sqlx::query("DELETE FROM stall_lineage_budgets WHERE lineage_id=$1")
+            .bind(task)
+            .execute(&mut *tx)
+            .await?;
+    }
     // A source-conflict integration keeps the delivery return count (task 50bf8165).
     sqlx::query("UPDATE delivery_tasks SET returns=0 WHERE task_id=$1 AND NOT $2")
         .bind(task)
@@ -537,10 +547,14 @@ pub fn ends_on_words(ends_on: &Value) -> String {
             ends_on["from"].as_str().unwrap_or("absent")
         ),
         Some("command") => {
-            return format!(
-                "Ends only on {}.",
-                ends_on["command"].as_str().unwrap_or("its command")
-            );
+            let command = ends_on["command"].as_str().unwrap_or("its command");
+            return match ends_on.get("until") {
+                Some(until) => format!(
+                    "Ends by itself when {}, or on {command}.",
+                    until_words(until)
+                ),
+                None => format!("Ends only on {command}."),
+            };
         }
         _ => return "Ends when the task gets a new attempt or its claim is released.".into(),
     };
@@ -550,6 +564,28 @@ pub fn ends_on_words(ends_on: &Value) -> String {
         event
     };
     format!("Ends by itself when {event}, or on an owner retry with a reason.")
+}
+
+/// The merge, deploy or task a pause or a delivery hold waits for (`until`, self-repair R10),
+/// in words that finish "when ...".
+pub fn until_words(until: &Value) -> String {
+    let subject = match (
+        until["task_id"].as_str(),
+        until["pull_request"].as_i64(),
+        until["commit"].as_str(),
+    ) {
+        (Some(task), _, _) => format!("task {task}"),
+        (_, Some(number), _) => format!("pull request #{number}"),
+        (_, _, Some(commit)) => format!("commit {commit}"),
+        _ => "what it names".into(),
+    };
+    match (until["on"].as_str(), until["task_id"].is_string()) {
+        (Some("task"), _) => format!("{subject} is closed"),
+        (Some("merge"), true) => format!("the pull request of {subject} is merged"),
+        (Some("merge"), false) => format!("{subject} is merged"),
+        (_, true) => format!("the merge of {subject} runs in the deployed server"),
+        _ => format!("{subject} runs in the deployed server"),
+    }
 }
 
 /// The stored value of Selection Setting `key` (null when the default applies).
@@ -746,12 +782,20 @@ async fn clear_ended(
 }
 
 /// Holds `task` with [`SOURCE_PUSH_OWED`] for its stopped `attempt` and names it in its system
-/// comment, in the caller's transaction. Like [`note`], nothing when a hold is already current.
+/// comment, in the caller's transaction. Like [`note`], no hold when one is already current.
+/// The owed push itself is recorded on the attempt's git grant, which accepts the push from
+/// then on whichever hold is current, until the push arrives, is given up or is settled.
 pub async fn push_owed(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     (project, task, attempt): (Uuid, Uuid, Uuid),
     now: DateTime<Utc>,
 ) -> Result<bool, Error> {
+    sqlx::query(
+        "UPDATE delivery_git_grants SET push_owed=TRUE WHERE attempt_id=$1 AND NOT push_owed",
+    )
+    .bind(attempt)
+    .execute(&mut **tx)
+    .await?;
     let seen = attempts_in(tx, task).await?;
     let d = Decision {
         project,
@@ -812,6 +856,14 @@ async fn end_push_owed(
     now: DateTime<Utc>,
     because: &str,
 ) -> Result<bool, Error> {
+    // No push is awaited any more, whether or not the hold was the current one.
+    sqlx::query(
+        "UPDATE delivery_git_grants g SET push_owed=FALSE FROM execution_attempts a \
+         WHERE a.attempt_id=g.attempt_id AND a.task_id=$1 AND g.push_owed",
+    )
+    .bind(task)
+    .execute(&mut **tx)
+    .await?;
     let ended: Option<Uuid> = sqlx::query_scalar(
         "UPDATE task_holds SET cleared_at=$3,cleared_by='ended' \
          WHERE task_id=$1 AND reason=$2 AND cleared_at IS NULL RETURNING comment_id",
@@ -854,15 +906,17 @@ async fn comment_in(
     }
 }
 
-/// Records `task.pause`: hold `paused`, which only `task.resume` ends, superseding any current
-/// hold (the next assessment after the resume records a still-valid one again). A running
-/// attempt continues; the gate keeps any new one from starting. None when the task is already
-/// paused or `operation` was recorded.
+/// Records `task.pause`: hold `paused`, which `task.resume` ends, superseding any current
+/// hold (the next assessment after the resume records a still-valid one again). With `until`
+/// (the stored form of the merge, deploy or task it waits for) it also ends by itself once that
+/// has happened ([`pause_ended`]). A running attempt continues; the gate keeps any new one from
+/// starting. None when the task is already paused or `operation` was recorded.
 pub async fn pause(
     conn: &mut PgConnection,
     (project, task): (Uuid, Uuid),
     operation: Uuid,
     (actor, reason): (&str, &str),
+    until: Option<&Value>,
     now: DateTime<Utc>,
 ) -> Result<Option<Noted>, Error> {
     if !valid_owner_reason(reason) {
@@ -885,8 +939,16 @@ pub async fn pause(
         .execute(&mut *tx)
         .await?;
     let attempt = latest_attempt(&mut tx, task).await?;
+    let mut ends = ends_on(&mut tx, task, PAUSED).await?;
+    let ended_by = match until {
+        Some(until) => {
+            ends["until"] = until.clone();
+            format!("{} or task.resume", until_words(until))
+        }
+        None => "task.resume".into(),
+    };
     let body = format!(
-        "AQ: {actor} paused this task: {reason}. It is not offered, and no result of it starts an attempt, until task.resume."
+        "AQ: {actor} paused this task: {reason}. It is not offered, and no result of it starts an attempt, until {ended_by}."
     );
     let body: String = body.chars().take(2048).collect();
     let inserted = sqlx::query(
@@ -900,7 +962,7 @@ pub async fn pause(
     .bind(attempt)
     .bind(&body)
     .bind(now)
-    .bind(ends_on(&mut tx, task, PAUSED).await?)
+    .bind(ends)
     .fetch_optional(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -926,19 +988,77 @@ pub async fn paused(pool: &PgPool, task: Uuid) -> bool {
 }
 
 /// Records `task.resume`: ends the task's pause. Whether one was current.
+/// A return refused during the pause left the result held for policy; its
+/// cleared digest makes delivery announce it again, as `task.retry` does.
 pub async fn resume(
     conn: &mut PgConnection,
     task: Uuid,
     now: DateTime<Utc>,
 ) -> Result<bool, Error> {
-    let ended = sqlx::query(
-        "UPDATE task_holds SET cleared_at=$2,cleared_by='ended' WHERE task_id=$1 AND cleared_at IS NULL AND reason='paused'",
+    Ok(sqlx::query_scalar(
+        "WITH ended AS (
+           UPDATE task_holds SET cleared_at=$2,cleared_by='ended'
+           WHERE task_id=$1 AND cleared_at IS NULL AND reason='paused' RETURNING task_id),
+         announce AS (
+           UPDATE delivery_decisions d SET facts_digest='' FROM ended
+           WHERE d.task_id=ended.task_id AND d.decision='held' AND d.reason='policy'
+           AND d.facts_digest IS NOT NULL)
+         SELECT EXISTS(SELECT 1 FROM ended)",
     )
     .bind(task)
     .bind(now)
-    .execute(conn)
+    .fetch_one(conn)
+    .await?)
+}
+
+/// Current pauses that wait for an event: `(project, task, until)`.
+pub async fn waiting_pauses(pool: &PgPool) -> Result<Vec<(Uuid, Uuid, Value)>, Error> {
+    Ok(sqlx::query_as(
+        "SELECT project_id,task_id,ends_on->'until' FROM task_holds \
+         WHERE cleared_at IS NULL AND reason='paused' AND ends_on ? 'until' ORDER BY held_at",
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Ends `task`'s pause because the event its `until` names has happened, and says so in a
+/// system comment. Whether a pause that waits for `until` was still current: a newer pause that
+/// waits for something else stays.
+pub async fn pause_ended(
+    pool: &PgPool,
+    (project, task): (Uuid, Uuid),
+    until: &Value,
+    happened: &str,
+    now: DateTime<Utc>,
+) -> Result<bool, Error> {
+    let mut tx = pool.begin().await?;
+    let ended: Option<Uuid> = sqlx::query_scalar(
+        "UPDATE task_holds SET cleared_at=$2,cleared_by='ended' \
+         WHERE task_id=$1 AND cleared_at IS NULL AND reason='paused' AND ends_on->'until'=$3 \
+         RETURNING comment_id",
+    )
+    .bind(task)
+    .bind(now)
+    .bind(until)
+    .fetch_optional(&mut *tx)
     .await?;
-    Ok(ended.rows_affected() > 0)
+    let Some(comment) = ended else {
+        return Ok(false);
+    };
+    // As `resume` does: a return refused during the pause is announced again.
+    sqlx::query(
+        "UPDATE delivery_decisions SET facts_digest='' \
+         WHERE task_id=$1 AND decision='held' AND reason='policy' AND facts_digest IS NOT NULL",
+    )
+    .bind(task)
+    .execute(&mut *tx)
+    .await?;
+    let body = format!("AQ: this task's pause ended by itself: {happened}.");
+    let id = Uuid::new_v5(&task, format!("aq.hold-ended/{comment}").as_bytes());
+    comment_in(&mut tx, (project, task), id, &body, now).await?;
+    tx.commit().await?;
+    tracing::info!(%task, happened, "task pause ended by itself");
+    Ok(true)
 }
 
 async fn has_holds(conn: &mut PgConnection) -> Result<bool, Error> {
@@ -1125,10 +1245,22 @@ async fn default_comment(
         .fetch_one(&mut *conn)
         .await?;
     let name = format!("aq.task-hold/{}/{earlier}", d.seen);
-    Ok((
-        Uuid::new_v5(&d.task, name.as_bytes()),
-        comment_body(d.reason),
-    ))
+    let mut body = comment_body(d.reason);
+    if d.reason == NEVER_GRANTED {
+        // What failed, so the reader need not open each attempt.
+        let errors = crate::attempts::launch_errors(conn, d.task, 5).await?;
+        if !errors.is_empty() {
+            body.push_str(" Distinct launch errors, newest first: ");
+            body.push_str(&numbered(&errors));
+        }
+    }
+    Ok((Uuid::new_v5(&d.task, name.as_bytes()), body))
+}
+
+fn numbered(errors: &[String]) -> String {
+    let listed = errors.iter().enumerate();
+    let listed: Vec<String> = listed.map(|(i, e)| format!("({}) {e}", i + 1)).collect();
+    listed.join("; ")
 }
 
 /// Posts a hold's stored comment (idempotent by its id) and marks it on record. A comment
@@ -1700,6 +1832,19 @@ mod tests {
         assert_eq!(
             words(json!({"on":"command","command":"task.resume"})),
             "Ends only on task.resume."
+        );
+        let until = |v: Value| words(json!({"on":"command","command":"task.resume","until":v}));
+        assert_eq!(
+            until(json!({"on":"deploy","pull_request":1103})),
+            "Ends by itself when pull request #1103 runs in the deployed server, or on task.resume."
+        );
+        assert_eq!(
+            until(json!({"on":"merge","task_id":"t"})),
+            "Ends by itself when the pull request of task t is merged, or on task.resume."
+        );
+        assert_eq!(
+            until(json!({"on":"task","task_id":"t"})),
+            "Ends by itself when task t is closed, or on task.resume."
         );
         assert!(words(json!({"on":"new_attempt"})).contains("new attempt"));
         assert_eq!(

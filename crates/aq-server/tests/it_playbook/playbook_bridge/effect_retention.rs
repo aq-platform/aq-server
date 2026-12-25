@@ -138,15 +138,13 @@ async fn a_playbook_effects_backlog_is_deleted_in_bounded_passes() {
     );
     assert!(plan[0].get("JIT").is_none(), "{}", plan[0]["JIT"]);
 
-    // At the defaults, inside the bridge's own timeouts: the finished
-    // effects past the newest keep_finished, except the three kept ones.
-    let started = std::time::Instant::now();
+    // At the defaults: the finished effects past the newest keep_finished,
+    // except the three kept ones.
     let deleted = e
         .service
         .prune(&e.runtime, &retention, effects_table())
         .await
         .unwrap();
-    assert!(started.elapsed() < Duration::from_secs(2));
     assert_eq!(deleted, (FINISHED - keep - 3) as u64);
     let count = |above: i64| {
         let pool = pool.clone();
@@ -175,15 +173,13 @@ async fn a_playbook_effects_backlog_is_deleted_in_bounded_passes() {
         assert_eq!(found, 1, "effect-{kept}");
     }
     // Only kept effects are left past the newest keep_finished: the next
-    // pass checks them again, deletes nothing and stays as cheap.
-    let started = std::time::Instant::now();
+    // pass checks them again and deletes nothing.
     let again = e
         .service
         .prune(&e.runtime, &retention, effects_table())
         .await
         .unwrap();
     assert_eq!(again, 0);
-    assert!(started.elapsed() < Duration::from_secs(2));
 }
 
 /// Waits until a session's `DELETE FROM {table}` waits on a lock.

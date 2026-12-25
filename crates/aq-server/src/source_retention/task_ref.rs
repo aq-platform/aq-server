@@ -31,12 +31,11 @@ enum Read {
     Unavailable,
 }
 
-async fn read(rt: &Runtime, t: &Transfer, operation: &str, params: Value) -> Read {
-    let b = &t.manifest.source;
+async fn read(rt: &Runtime, target: &GitTarget, operation: &str, params: Value) -> Read {
     let request_id = json!(Uuid::new_v4());
     let request = json!({
         "protocol_version":1,"request_id":request_id,"operation":operation,
-        "repository_id":b.repository_id,"expected_binding_generation":b.binding_generation,
+        "repository_id":target.repository_id,"expected_binding_generation":target.binding_generation,
         "params":params,"deadline_ms":5000,
     });
     let reply = tokio::time::timeout(Duration::from_secs(10), git_reply(rt, &request)).await;
@@ -99,6 +98,13 @@ async fn recorded(
         return Ok(None);
     };
     let m = &t.manifest;
+    let generation = aq_delivery::binding_refs::current(
+        &state.store.pool,
+        m.source.repository_id,
+        m.source.binding_generation,
+    )
+    .await
+    .map_err(internal)?;
     let exact = t.state == "retained"
         && m.validate().is_ok()
         && receipt.validate().is_ok()
@@ -109,7 +115,7 @@ async fn recorded(
         && receipt.source == m.checkpoint
         && (receipt.repository_id, receipt.binding_generation)
             == (m.source.repository_id, m.source.binding_generation)
-        && (m.source.repository_id, m.source.binding_generation)
+        && (m.source.repository_id, generation)
             == (target.repository_id, target.binding_generation)
         && matches_import_receipt(&acknowledgement, &receipt).unwrap_or(false)
         && receiver_id(&acknowledgement).is_some_and(|id| !id.is_nil());
@@ -120,10 +126,18 @@ async fn recorded(
 /// transfer still holds exactly the checkpoint commit, unreleased. `None`: no answer now.
 async fn retained_centrally(
     rt: &Runtime,
+    target: &GitTarget,
     t: &Transfer,
     receipt: &CentralRetentionReceipt,
 ) -> Option<bool> {
-    let journal = match read(rt, t, "operation.show", json!({"target_operation_id":t.op})).await {
+    let journal = match read(
+        rt,
+        target,
+        "operation.show",
+        json!({"target_operation_id":t.op}),
+    )
+    .await
+    {
         Read::Found(journal) => journal,
         Read::Missing => return Some(false),
         Read::Unavailable => return None,
@@ -133,7 +147,7 @@ async fn retained_centrally(
     }
     let retention = match read(
         rt,
-        t,
+        target,
         "retention.inspect",
         json!({"handle_id":t.manifest.artifact_id,"limit":1}),
     )
@@ -181,7 +195,7 @@ pub(crate) async fn recover(
     let Some((t, receipt)) = recorded(state, row, target).await? else {
         return Ok(TaskRef::Unrecoverable { transfer });
     };
-    match retained_centrally(rt, &t, &receipt).await {
+    match retained_centrally(rt, target, &t, &receipt).await {
         Some(true) => {}
         Some(false) => return Ok(TaskRef::Unrecoverable { transfer }),
         None => return Ok(unverified(transfer)),

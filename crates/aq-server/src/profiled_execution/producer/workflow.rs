@@ -1053,6 +1053,14 @@ async fn offers(
         diagnostics.record(None, "slot_occupied");
         return Ok(page);
     }
+    // R33: during a worker rollout one node still on the previous build keeps
+    // its last idle slots for repair tasks. The reserve ends with the rollout.
+    let repair_reserve = crate::recovery_repairs::supported(state)
+        && crate::server_control::repair_reserve(state, auth.id()).await?;
+    if repair_reserve && !crate::recovery_repairs::open_repair(&state.store.pool, None).await? {
+        diagnostics.record(None, "worker_rollout_repair_reserve");
+        return Ok(page);
+    }
     // Node/server holds end the poll; a project hold skips that project.
     let mut conn = state
         .store
@@ -1466,6 +1474,13 @@ async fn offers(
                 continue;
             }
         }
+        if repair_reserve
+            && !crate::recovery_repairs::open_repair(&state.store.pool, Some(task.task_id)).await?
+        {
+            diagnostics.record(Some(task.task_id), "worker_rollout_repair_reserve");
+            skipped.insert(task.task_id);
+            continue;
+        }
         // A sibling slot is assembling this task: this slot takes the next one.
         let refused_task = RefusedTask {
             task: task.task_id,
@@ -1792,6 +1807,26 @@ async fn offers(
             .iter()
             .find(|p| p.launch.digest == selected.choice.launch_digest)
             .ok_or_else(|| refused("selected launch missing"))?;
+        // Self-repair P46, R16: the node must have passed the project's node_check
+        // for the selected harness, in a sandbox set up as this attempt's. Asked
+        // before launch health, so a failing pair still gets its check: a pass
+        // ends its streak.
+        #[cfg(feature = "project_environments")]
+        if let Some(refusal) = super::qualification::refusal(
+            state,
+            (auth.id(), request.identity.boot_id),
+            policy.project_id,
+            &selected.choice,
+            workspace.hosted_postgres,
+        )
+        .await?
+        {
+            crate::role_settings::offer_refused(state, task.task_id, policy.project_id, &refusal)
+                .await;
+            diagnostics.record(Some(task.task_id), refusal.code());
+            skipped.insert(task.task_id);
+            continue;
+        }
         // P5: a node and harness past its launch failure streak gets one offer at a time,
         // spaced by the backoff; the task stays free for every other pair.
         let pair = (
@@ -1808,24 +1843,6 @@ async fn offers(
                 Some(task.task_id),
                 aq_machine_control::launch_health::FAILING,
             );
-            skipped.insert(task.task_id);
-            continue;
-        }
-        // Self-repair P46: the node must have passed the project's sandbox_check
-        // for the selected harness, in a sandbox set up as this attempt's.
-        #[cfg(feature = "project_environments")]
-        if let Some(refusal) = super::qualification::refusal(
-            state,
-            (auth.id(), request.identity.boot_id),
-            policy.project_id,
-            &selected.choice,
-            workspace.hosted_postgres,
-        )
-        .await?
-        {
-            crate::role_settings::offer_refused(state, task.task_id, policy.project_id, &refusal)
-                .await;
-            diagnostics.record(Some(task.task_id), refusal.code());
             skipped.insert(task.task_id);
             continue;
         }
@@ -2696,6 +2713,7 @@ mod tests {
                 history: 1,
                 never_granted: 0,
                 admission_races: 0,
+                launch_failures: 0,
                 max_never_granted: 8,
             },
             AttemptCounts {
@@ -2703,6 +2721,7 @@ mod tests {
                 history: 8,
                 never_granted: 8,
                 admission_races: 0,
+                launch_failures: 0,
                 max_never_granted: 8,
             },
             // An owner-verified never-granted closure may retry below the cap.
@@ -2711,6 +2730,7 @@ mod tests {
                 history: 1,
                 never_granted: 1,
                 admission_races: 0,
+                launch_failures: 0,
                 max_never_granted: 8,
             },
         ];
@@ -2970,6 +2990,7 @@ mod tests {
             history: 1,
             never_granted: 0,
             admission_races: 0,
+            launch_failures: 0,
             max_never_granted: 8,
         };
         assert!(replacement::precheck(&held).is_none());

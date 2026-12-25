@@ -67,6 +67,7 @@ pub mod no_grant;
 pub mod placement;
 pub mod policies;
 pub(crate) mod project_execution;
+pub(crate) mod provider_limit;
 pub mod readoption;
 pub mod replacement;
 

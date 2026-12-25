@@ -2,7 +2,9 @@
 //! that carries it (spec 0013 §4.2). Everything here is the server's own
 //! copy; nothing is read back from the agent's directory except its outcome.
 use crate::{Config, Error, Result, SourceRecord};
-use aq_internal_work::{Affected, AgentWork, AnswerShape, Purpose, Request};
+use aq_internal_work::{
+    Affected, AgentWork, AnswerShape, NO_DEADLINE_MS, NO_OUTPUT_LIMIT, Purpose, Request, limit_or,
+};
 use aq_playbooks_compiler::{docs, draft};
 use aq_playbooks_model::{Artifact, Registry};
 use serde_json::{Value, json};
@@ -338,7 +340,7 @@ fn render_notes(record: &SourceRecord, catalog: &Registry, notes: &str) -> Resul
             let observed = &mut text["commands"]["work.read"]["outcomes"]["observed"];
             let prior = observed.as_str().ok_or(Error::Corrupt)?;
             *observed = json!(format!(
-                "{prior} `project_facts` reports the task's project ID, repository, `renumber_migrations`, `required_checks`, and the limits `max_returns` (times delivery may send a result back to its task) and `max_check_runs` (check runs a task may start); a limit of 0 is no limit. The check list is absent when unconfigured or outside the host limits. An empty list explicitly requires no checks. A configured list has up to 64 names of at most 256 bytes each."
+                "{prior} `project_facts` reports the task's project ID, repository, `renumber_migrations`, `required_checks`, and the limits `max_returns` (times delivery may send a result back to its task) and `max_check_runs` (check runs a task may start); a limit of 0 is no limit. `longest_check_wait_ms` is the Setting that bounds every check wait, in the range of `deadline_ms` of `pull_request.await_checks`: the host ends that wait at this limit whatever longer `deadline_ms` it is given. The check list is absent when unconfigured or outside the host limits. An empty list explicitly requires no checks. A configured list has up to 64 names of at most 256 bytes each."
             ));
         }
         if let Some(prepare) = text["commands"].get_mut("branch.renumber_migrations") {
@@ -488,8 +490,9 @@ pub fn request(record: &SourceRecord, files: BTreeMap<String, String>, config: &
             id: record.id.clone(),
             project_id: None,
         },
-        deadline_ms: config.deadline_ms,
-        max_output_bytes: config.outcome_bytes,
+        // 0 in `global.authoring_limits` is no limit.
+        deadline_ms: limit_or(config.deadline_ms, NO_DEADLINE_MS),
+        max_output_bytes: limit_or(config.outcome_bytes, NO_OUTPUT_LIMIT),
         escalate: true,
         profile_override: None,
         agent: Some(AgentWork {
@@ -630,6 +633,20 @@ mod tests {
         assert_eq!(request.affected.id, "notify-when-ready");
         assert_eq!(request.agent.unwrap().max_turns, 200);
         assert_eq!(Config::default().validate(), Ok(()));
+        // Limits switched off in Settings are still a request internal work
+        // accepts, with no deadline, turn limit or outcome size.
+        let unlimited = Config {
+            deadline_ms: 0,
+            max_turns: 0,
+            outcome_bytes: 0,
+            ..Config::default()
+        };
+        assert_eq!(unlimited.validate(), Ok(()));
+        let request = super::request(&notify(), files(None), &unlimited);
+        request.validate().unwrap();
+        assert_eq!(request.deadline_ms, NO_DEADLINE_MS);
+        assert_eq!(request.max_output_bytes, NO_OUTPUT_LIMIT);
+        assert_eq!(request.agent.unwrap().max_turns, 0);
     }
 }
 

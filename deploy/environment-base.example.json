@@ -1,0 +1,11 @@
+{
+  "harnesses": [
+    {"harness": "codex", "version": "0.177.3"},
+    {"harness": "claude", "version": "2.1.318"},
+    {"harness": "opencode", "version": "1.18.35"},
+    {"harness": "antigravity", "version": "1.5.25"},
+    {"harness": "gemini", "version": "0.67.0"}
+  ],
+  "id": "aq-base",
+  "image": "ghcr.io/aq-platform/aq-base@sha256:0000000000000000000000000000000000000000000000000000000000000017"
+}
