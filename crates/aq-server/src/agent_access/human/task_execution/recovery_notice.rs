@@ -210,10 +210,8 @@ pub(crate) async fn deliver(state: &AppState) -> Result<(), AppError> {
         && row.get::<Option<String>, _>("source_receipt").is_none()
         && row
             .get::<Option<i64>, _>("report_recorded_at_ms")
-            .is_some_and(|at| {
-                now_ms.saturating_sub(at)
-                    >= crate::profiled_execution::disposition::SOURCE_RECONCILE_MS
-            });
+            .zip(crate::profiled_execution::disposition::reconcile_window_ms(state).await?)
+            .is_some_and(|(at, window)| now_ms.saturating_sub(at) >= window);
     let source_expired = source_overdue && row.get::<bool, _>("source_interrupted");
     let revision = row.get::<Option<String>, _>("report_revision");
     let evidence = json!({

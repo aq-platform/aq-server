@@ -36,7 +36,7 @@ still applies. Tasks without an attempt can be resolved in project supervisor
 mail; global mail resolves the project from a recorded attempt.
 
 `global.supervisor_limits.document_max_bytes` bounds the supervisor document (default
-16,384 bytes). The general document size limit also applies.
+16,384 bytes; 0 is no limit). The general document size limit also applies.
 
 The global supervisor can also restart the AQ server itself (`server.restart`,
 to reload credentials read at startup) and deploy a merged commit

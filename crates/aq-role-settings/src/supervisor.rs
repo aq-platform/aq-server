@@ -116,8 +116,9 @@ limits! {
     heartbeat_stale_ms: 120_000, SECOND_MS, DAY_MS;
     /// The most serialized bytes of task facts added to one supervisor wake.
     wake_task_context_max_bytes: 1536, 256, 2048;
-    /// The most bytes of the supervisor document installed in each turn.
-    document_max_bytes: 16_384, 1, 65_536;
+    /// The most bytes of the supervisor document installed in each turn; 0 is
+    /// no limit.
+    document_max_bytes: 16_384, 0, u64::MAX;
     /// The most bytes of a supervisor's notes.
     notes_max_bytes: 65_536, 1, 16 * 1024 * 1024;
     /// The most actions one inspect read returns.
@@ -152,7 +153,8 @@ limits! {
 impl SupervisorLimits {
     /// Check the document that is installed in each supervisor turn.
     pub fn validate_document(&self, markdown: &str) -> Result<(), String> {
-        if markdown.len() as u64 > self.document_max_bytes {
+        let limit = self.document_max_bytes;
+        if limit != 0 && markdown.len() as u64 > limit {
             return Err(format!(
                 "The supervisor document is {} bytes, over the limit of {} bytes",
                 markdown.len(),
@@ -230,6 +232,12 @@ mod tests {
                 .unwrap_err()
                 .contains("limit of 4 bytes")
         );
+        let off = SupervisorLimits {
+            document_max_bytes: 0,
+            ..custom.clone()
+        };
+        assert_eq!(off.validate(), Ok(()));
+        assert!(off.validate_document(&"a".repeat(1_000_000)).is_ok());
         let change = SupervisorLimitsChange::from_request(serde_json::json!({
             "document_max_bytes": 32_768, "wake_task_context_max_bytes": 1024
         }))
@@ -323,6 +331,7 @@ mod tests {
             "inputs_per_hour",
             "crashloop_restarts",
             "context_renew_tokens",
+            "document_max_bytes",
             "server_restart_enabled",
             "server_deploy_enabled",
             "host_exec_enabled",
@@ -344,6 +353,10 @@ mod tests {
                     assert!(!off.contains(&field.as_str()), "{field} is off at 0");
                     assert!(message.starts_with(field.as_str()), "{message}");
                 }
+            }
+            // The supervisor document has no largest limit.
+            if field == "document_max_bytes" {
+                continue;
             }
             let mut huge = whole.clone();
             huge[field] = u64::MAX.into();
