@@ -57,6 +57,7 @@ struct Hold {
     mode: Mode,
     reason: String,
     release_condition: String,
+    partial_result_id: Option<Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -362,6 +363,7 @@ async fn record(
             && saved["mode"] == input.mode.as_str()
             && saved["reason"] == input.reason
             && saved["release_condition"] == input.release_condition
+            && saved["partial_result_id"] == json!(input.partial_result_id)
             && saved["owner"] == owner
         {
             return Ok(Json(saved));
@@ -369,6 +371,11 @@ async fn record(
         return Err(conflict("operation ID reused with changed hold"));
     }
     let revision = task.revision(&mut tx).await.map_err(db)?;
+    if let Some(partial) = input.partial_result_id
+        && revision.result_id != Some(partial)
+    {
+        return Err(conflict("partial result is no longer the current result"));
+    }
     if let Some(result) = revision.result_id {
         let started: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM playbook_host_operations o
@@ -393,8 +400,8 @@ async fn record(
     }
     let saved: Value = sqlx::query_scalar(
         "INSERT INTO delivery_admission_holds AS h
-         (ends_on,hold_id,project_id,task_id,mode,reason,release_condition,owner,activation,recorded_at_ms)
-         VALUES($10,$1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING to_jsonb(h)",
+         (hold_id,project_id,task_id,mode,reason,release_condition,owner,activation,recorded_at_ms,partial_result_id,ends_on)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING to_jsonb(h)",
     )
     .bind(input.operation_id)
     .bind(task.project)
@@ -405,10 +412,17 @@ async fn record(
     .bind(owner)
     .bind(sqlx::types::Json(revision))
     .bind(now)
+    .bind(input.partial_result_id)
     .bind(ends_on)
     .fetch_one(&mut *tx)
     .await
     .map_err(db)?;
+    if let Some(result) = input.partial_result_id {
+        use crate::routing::result_reviews::{PARTIAL, record};
+        record(&mut tx, result, PARTIAL, input.operation_id, now)
+            .await
+            .map_err(db)?;
+    }
     tx.commit().await.map_err(db)?;
     Ok(Json(saved))
 }

@@ -60,6 +60,11 @@ pub struct HostConfig {
     pub command_timeout_secs: u64,
     /// Builds or fetches `AQ_HOST_COMMIT`; the running build is untouched.
     pub build: Option<Vec<String>>,
+    /// Argument prefix for deploy.py. The host appends either
+    /// `apply --host-request` or `restart`, which share the deployment lock.
+    pub image_deploy: Option<Vec<String>>,
+    /// Runs the published worker image installer via an enrolled receiver.
+    pub worker_update: Option<Vec<String>>,
     /// Optional private build log. `{operation_id}` is replaced by the request
     /// UUID. Only a failed build's fresh log is read, redacted and bounded.
     pub build_log: Option<PathBuf>,
@@ -99,6 +104,8 @@ impl HostConfig {
         let config: Self = toml::from_str(text).map_err(|e| e.to_string())?;
         for (name, command) in [
             ("build", &config.build),
+            ("image_deploy", &config.image_deploy),
+            ("worker_update", &config.worker_update),
             ("migrate", &config.migrate),
             ("activate", &config.activate),
             ("restart", &config.restart),
@@ -172,6 +179,15 @@ impl CommandHost {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        if let Some(worker) = &request.worker {
+            child
+                .env("AQ_HOST_WORKER_MACHINE", &worker.machine)
+                .env("AQ_HOST_WORKER_NODE", worker.receiver_node_id.to_string())
+                .env(
+                    "AQ_HOST_OPERATION_EXPIRES_AT_MS",
+                    request.expires_at_ms.to_string(),
+                );
+        }
         #[cfg(unix)]
         child.process_group(0);
         let mut child = child
@@ -294,6 +310,37 @@ impl CommandHost {
 
 #[async_trait]
 impl Steps for CommandHost {
+    async fn deploy_image(&self, request: &Request) -> Option<Result<(), String>> {
+        let mut command = self.config.image_deploy.clone()?;
+        command.extend(["apply".into(), "--host-request".into()]);
+        let progress = Mark {
+            phase: protocol::Phase::Activate,
+            at_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_millis() as i64),
+        };
+        self.progress(request, &[progress]);
+        Some(
+            self.run(
+                "image_deploy",
+                &Some(command),
+                request,
+                request.commit.as_deref(),
+            )
+            .await,
+        )
+    }
+
+    async fn update_worker(&self, request: &Request, commit: &str) -> Result<(), String> {
+        self.run(
+            "worker_update",
+            &self.config.worker_update,
+            request,
+            Some(commit),
+        )
+        .await
+    }
+
     async fn build(&self, request: &Request, commit: &str) -> Result<(), String> {
         self.run("build", &self.config.build, request, Some(commit))
             .await
@@ -325,6 +372,10 @@ impl Steps for CommandHost {
         result
     }
     async fn restart(&self, request: &Request) -> Result<(), String> {
+        if let Some(mut command) = self.config.image_deploy.clone() {
+            command.push("restart".into());
+            return self.run("restart", &Some(command), request, None).await;
+        }
         self.run("restart", &self.config.restart, request, None)
             .await
     }
@@ -401,6 +452,7 @@ mod tests {
             requested_at_ms: 0,
             expires_at_ms: 1,
             reason: String::new(),
+            worker: None,
         }
     }
     /// A host whose spool cannot be created: progress is not written.

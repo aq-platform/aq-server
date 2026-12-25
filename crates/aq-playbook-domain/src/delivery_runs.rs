@@ -17,7 +17,7 @@ use uuid::Uuid;
 mod held_merge;
 use held_merge::HeldMerge;
 
-const RESULT_READY: &str = "aq.work.result_ready";
+pub const RESULT_READY: &str = "aq.work.result_ready";
 const BRIDGE: &str = "aq.host.bridge@1";
 
 /// Bind the engine's actual fan-out run IDs to the original sealed result event.
@@ -156,6 +156,11 @@ pub trait DeliveryOps: Send + Sync {
         _workspace: Uuid,
         _task: Uuid,
     ) -> Result<Option<String>> {
+        Ok(None)
+    }
+    /// The Setting `project.<id>.delivery.max_returns` (0 is no limit), `None`
+    /// where it cannot be read.
+    async fn max_returns(&self, _db: &mut PgConnection, _project: Uuid) -> Result<Option<u64>> {
         Ok(None)
     }
 }

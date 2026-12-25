@@ -5,6 +5,7 @@
 pub mod admission_holds;
 pub mod alternate_integration;
 pub mod artifact_files;
+pub mod binding_refs;
 pub mod commands;
 pub mod delivered_ancestry;
 

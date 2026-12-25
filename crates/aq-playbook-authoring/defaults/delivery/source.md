@@ -11,10 +11,10 @@ names the checks that must pass.
 
 Complete a verified review. A result whose agent said it is blocked needs
 input. Ask Judge about a successful result without a change, with or without
-a head; one not judged met needs input. Resume a failed result whose agent
-took turns once; after that it needs input. A change needs a successful
-result, a branch and a head. Hold anything else for policy: it has no task
-branch head to deliver.
+a head; one not judged met needs input. Resume a failed result once, whether
+or not its agent took turns; after that it needs input. A change needs a
+successful result, a branch and a head. Hold anything else for policy: it has
+no task branch head to deliver.
 
 A result needs input. When the task changed since its attempt started (its
 text, dependencies, grants, an owner or supervisor comment or an answered
@@ -28,8 +28,9 @@ renumber_migrations is true. When landing reports failed checks or a conflict
 Renumber again when renumber_migrations is true and land a new head. With the
 head unchanged, rerun the failed checks once and land again; both answers go
 on. Send it back only when that landing fails too. Complete only after merge.
-Keep a pending operation pending. Hold closed, refused, conflicting
-publication and timed out results for attention.
+Keep a pending operation pending. Hold closed, refused and conflicting
+publication results for attention. A check timeout ends the run without a
+hold or a return: the next announcement checks the same work again.
 
 ## Judge
 

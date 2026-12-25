@@ -154,3 +154,47 @@ async fn f7c06f8f_a_role_edit_keeps_the_version_conflict_hold() {
     assert!(c.env.holds_task().await);
     assert_eq!(c.env.writes.load(Ordering::SeqCst), 1);
 }
+
+/// Plan R9 (live 2026-12-23, task 0dcba25b): pull request #1084 merged, the
+/// owner had added a criterion since the attempt started, and the task stayed
+/// held `not_mergeable` without a word about the merge. The hold says so and
+/// names the choice left; nothing completes the task by itself.
+#[tokio::test]
+async fn a_not_mergeable_hold_on_a_merged_pull_request_names_the_choice_left() {
+    let c = held_on_version_conflict(narrow).await;
+    let evidence = || async {
+        let mut db = c.pool.acquire().await.unwrap();
+        aq_playbook_domain::delivery_store::held_pr_evidence(&mut db, c.id.report_id)
+            .await
+            .unwrap()
+    };
+    // Only a hold that says the merge is impossible needs correcting.
+    let before = evidence().await.unwrap_or_default();
+    assert!(!before.contains("already merged"), "{before}");
+    sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'held','not_mergeable',$3)")
+        .bind(c.id.report_id).bind(c.id.task_id).bind(NOW as i64)
+        .execute(&c.pool).await.unwrap();
+    let said = evidence().await.unwrap();
+    for part in [
+        "Pull request #1 has already merged",
+        MERGE_SHA,
+        "graph_version_conflict",
+        "attempt.settle_external",
+        "what is still owed",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    let port = aq_server::playbooks::host_adapters::ServerSettlement(c.env.f.state.clone());
+    let decided = aq_playbook_domain::delivery_decisions::settle_recorded_merge(
+        &port,
+        &c.pool,
+        NOW as i64,
+        (c.id.task_id, c.id.report_id),
+    );
+    assert_eq!(decided.await.unwrap().as_deref(), Some("held"));
+    assert!(
+        c.env.holds_task().await,
+        "the merge alone completes nothing"
+    );
+    assert_eq!(c.env.writes.load(Ordering::SeqCst), 1);
+}

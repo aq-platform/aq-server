@@ -282,7 +282,8 @@ async fn map_operations(
                 if kind == "remove_relationship" {
                     operations.push(json!({"op":"remove_edge","id":c["id"],"expected_version":version(&c["expected_version"])?}));
                 } else {
-                    operations.push(json!({"op":"add_edge","id":c["id"],"source":c["source"],"target":c["target"],"edge_type":edge_type,"description":c["description"],"source_revision":if c["source_revision"].is_null(){None}else{Some(version(&c["source_revision"])? )},"target_revision":if c["target_revision"].is_null(){None}else{Some(version(&c["target_revision"])? )}}));
+                    let description = dependency_description(&edge_type, &c["description"])?;
+                    operations.push(json!({"op":"add_edge","id":c["id"],"source":c["source"],"target":c["target"],"edge_type":edge_type,"description":description,"source_revision":if c["source_revision"].is_null(){None}else{Some(version(&c["source_revision"])? )},"target_revision":if c["target_revision"].is_null(){None}else{Some(version(&c["target_revision"])? )}}));
                 }
             }
             "propose_decomposition" => {
@@ -358,9 +359,23 @@ fn append_proposal(
         }
         let mut op = e.clone();
         op["op"] = json!("add_edge");
+        if e["edge_type"] == "blocks" {
+            op["description"] = dependency_description(&e["edge_type"], &e["description"])?;
+        }
         operations.push(op);
     }
     Ok(())
+}
+
+fn dependency_description(edge_type: &Value, description: &Value) -> Result<Value> {
+    if edge_type != "blocks" {
+        return Ok(description.clone());
+    }
+    let why = description.as_str();
+    if !aq_human_work::dependency::valid(why) {
+        return Err(Error("invalid_request"));
+    }
+    Ok(json!(aq_human_work::dependency::stated(why)))
 }
 
 pub(super) async fn prepare(

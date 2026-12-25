@@ -1348,7 +1348,8 @@ async fn offers(
                         // Every hold names what ends it: end one whose event has happened.
                         let version = versions.get(&task).copied();
                         if let Some(version) = version {
-                            holds::recheck(pool, task, version, at).await;
+                            let under = replacement::under_retry_limit(pool, task).await?;
+                            holds::recheck(pool, task, version, under, at).await;
                         }
                         if holds::paused(pool, task).await {
                             return Ok(Assessment::Blocked(holds::PAUSED));
@@ -1855,7 +1856,7 @@ async fn offers(
             }
             // This poll or another may have released the predecessor since placement.
             // Let routing refresh the task before publishing an offer pinned to its revision.
-            if route.is_some_and(|r| r.can_refresh()) {
+            if route.is_some_and(|r| r.s == aq_routing::Source::Router) {
                 let placement = on_heap(|| {
                     crate::routing::placements(state, &record, std::slice::from_ref(item))
                 })

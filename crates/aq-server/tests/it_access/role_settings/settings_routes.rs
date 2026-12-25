@@ -1,73 +1,10 @@
 use super::*;
 
 #[tokio::test]
-async fn the_routing_document_is_saved_replayed_and_fenced_over_http() {
-    const PATH: &str = "/api/settings/routing-document";
-    let f = started().await;
-    let (status, body) = f.owner().get(PATH).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body, json!({"markdown": "", "revision": "0"}));
-    let (status, _) = f.viewer_read().get(PATH).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "a viewer does not read it");
-
-    let put = json!({"markdown": "Route a one-line fix to simple-low.",
-        "expected_revision": "0", "operation_id": Uuid::new_v4()});
-    let (status, body) = f.viewer().put(PATH, put.clone()).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    let (status, body) = f.owner().put(PATH, put.clone()).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["error"], "csrf_rejected");
-    let before = f.active().await;
-    let (status, saved) = f.owner_write().put(PATH, put.clone()).await;
-    assert_eq!(status, StatusCode::OK, "{saved}");
-    // Saving it compiles nothing: the same snapshot stays active, and the digest
-    // names the stored text, not that snapshot.
-    assert_ne!(saved["digest"], json!(before.1));
-    assert_eq!(f.active().await.1, before.1);
-    let (_, read) = f.owner().get(PATH).await;
-    assert_eq!(
-        read,
-        json!({"markdown": "Route a one-line fix to simple-low.", "revision": saved["revision"]})
-    );
-
-    // The same operation again answers as the first time and saves nothing.
-    let (status, again) = f.owner_write().put(PATH, put.clone()).await;
-    assert_eq!((status, &again), (StatusCode::OK, &saved));
-    // The operation id with another text is a conflict.
-    let mut other = put.clone();
-    other["markdown"] = json!("Something else.");
-    let (status, body) = f.owner_write().put(PATH, other).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    // A save from a stale read is a conflict and changes nothing.
-    let stale =
-        json!({"markdown": "Late.", "expected_revision": "0", "operation_id": Uuid::new_v4()});
-    let (status, body) = f.owner_write().put(PATH, stale).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(f.owner().get(PATH).await.1, read);
-    // A next save names the revision it read.
-    let next = json!({"markdown": "", "expected_revision": saved["revision"],
-        "operation_id": Uuid::new_v4()});
-    let (status, body) = f.owner_write().put(PATH, next).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    // The store reads what the route saved (the authoring host reads this).
-    let (markdown, revision) = settings::routing_document(&f.pool).await.unwrap();
-    assert_eq!(
-        (markdown.as_str(), revision.to_string()),
-        ("", body["revision"].as_str().unwrap().to_owned())
-    );
-    // A document over the store's document limit is refused.
-    let limit = StoreLimits::default().documents.max_document_bytes;
-    let big = json!({"markdown": "x".repeat(limit + 1), "expected_revision": body["revision"],
-        "operation_id": Uuid::new_v4()});
-    let (status, body) = f.owner_write().put(PATH, big).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-}
-
-#[tokio::test]
 async fn the_supervisor_document_is_saved_replayed_and_fenced_over_http() {
     const PATH: &str = "/api/settings/supervisor-document";
     let f = started().await;
-    // Empty by default: project supervisors use the compiled role text.
+    // Empty by default: nothing is added to the shipped role text.
     let (status, body) = f.owner().get(PATH).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body, json!({"markdown": "", "revision": "0"}));
@@ -90,8 +27,11 @@ async fn the_supervisor_document_is_saved_replayed_and_fenced_over_http() {
         read,
         json!({"markdown": "Keep {label} moving.", "revision": saved["revision"]})
     );
-    let (_, routing) = f.owner().get("/api/settings/routing-document").await;
-    assert_eq!(routing, json!({"markdown": "", "revision": "0"}));
+    let (_, global) = f
+        .owner()
+        .get("/api/settings/global-supervisor-document")
+        .await;
+    assert_eq!(global, json!({"markdown": "", "revision": "0"}));
     // The same operation again answers as the first time; its id with another
     // text, or a save from a stale read, is a conflict and changes nothing.
     let (status, again) = f.owner_write().put(PATH, put.clone()).await;
@@ -129,76 +69,6 @@ async fn the_supervisor_document_is_saved_replayed_and_fenced_over_http() {
     let (status, body) = f.owner_write().put(PATH, next).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(f.owner().get(PATH).await.1["markdown"], "");
-}
-
-#[tokio::test]
-async fn the_delivery_document_is_saved_replayed_and_fenced_over_http() {
-    const PATH: &str = "/api/settings/delivery-document";
-    let f = started().await;
-    // Empty by default: no delivery policy.
-    let (status, body) = f.owner().get(PATH).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body, json!({"markdown": "", "revision": "0"}));
-    let (status, _) = f.viewer_read().get(PATH).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "a viewer does not read it");
-
-    let put = json!({"markdown": "Merge when the checks pass.",
-        "expected_revision": "0", "operation_id": Uuid::new_v4()});
-    let (status, body) = f.viewer().put(PATH, put.clone()).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    let (status, body) = f.owner().put(PATH, put.clone()).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["error"], "csrf_rejected");
-    let before = f.active().await;
-    let (status, saved) = f.owner_write().put(PATH, put.clone()).await;
-    assert_eq!(status, StatusCode::OK, "{saved}");
-    // Saving it compiles nothing: the same snapshot stays active, and the digest
-    // names the stored text, not that snapshot.
-    assert_ne!(saved["digest"], json!(before.1));
-    assert_eq!(f.active().await.1, before.1);
-    let (_, read) = f.owner().get(PATH).await;
-    assert_eq!(
-        read,
-        json!({"markdown": "Merge when the checks pass.", "revision": saved["revision"]})
-    );
-    // The routing document is a separate place and is unchanged.
-    let (_, routing) = f.owner().get("/api/settings/routing-document").await;
-    assert_eq!(routing, json!({"markdown": "", "revision": "0"}));
-
-    // The same operation again answers as the first time and saves nothing.
-    let (status, again) = f.owner_write().put(PATH, put.clone()).await;
-    assert_eq!((status, &again), (StatusCode::OK, &saved));
-    // The operation id with another text is a conflict.
-    let mut other = put.clone();
-    other["markdown"] = json!("Something else.");
-    let (status, body) = f.owner_write().put(PATH, other).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    // A save from a stale read is a conflict and changes nothing.
-    let stale =
-        json!({"markdown": "Late.", "expected_revision": "0", "operation_id": Uuid::new_v4()});
-    let (status, body) = f.owner_write().put(PATH, stale).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(f.owner().get(PATH).await.1, read);
-    // A next save names the revision it read.
-    let next = json!({"markdown": "", "expected_revision": saved["revision"],
-        "operation_id": Uuid::new_v4()});
-    let (status, body) = f.owner_write().put(PATH, next).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let (markdown, revision) = settings::delivery_document(&f.pool).await.unwrap();
-    assert_eq!(
-        (markdown.as_str(), revision.to_string()),
-        ("", body["revision"].as_str().unwrap().to_owned())
-    );
-    // A document over the store's document limit is refused.
-    let limit = StoreLimits::default().documents.max_document_bytes;
-    let big = json!({"markdown": "x".repeat(limit + 1), "expected_revision": body["revision"],
-        "operation_id": Uuid::new_v4()});
-    let (status, body) = f.owner_write().put(PATH, big).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    // The body must be a markdown text and nothing else.
-    let wrong = json!({"limits": {}, "expected_revision": "0", "operation_id": Uuid::new_v4()});
-    let (status, _) = f.owner_write().put(PATH, wrong).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -370,6 +240,10 @@ async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
         "mail_retained_messages": 5000, "server_restart_enabled": 0,
         "server_deploy_enabled": 0, "host_exec_enabled": 0, "server_control_cooldown_ms": 300000,
         "server_control_health_timeout_ms": 120000, "server_control_timeout_ms": 1800000,
+        "digest_dependency_wait_ms": 1800000, "repair_project": null,
+        "repair_workspace_projects": [], "repair_failure_count": 2,
+        "repair_failure_window_ms": 1800000, "repair_no_progress_ms": 1800000,
+        "repair_tasks_per_tick": 8, "repair_evidence_rows": 12,
         "github_profile": null, "github_projects_enabled": false});
     let (status, body) = f.owner().get(PATH).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -823,7 +697,7 @@ async fn a_setting_refuses_a_misplaced_field_by_name_and_says_what_is_missing() 
     let (status, answer) = f
         .owner_write()
         .put(
-            "/api/settings/routing-document",
+            "/api/settings/supervisor-document",
             json!({"markdown": 1, "expected_revision": "0", "operation_id": operation}),
         )
         .await;

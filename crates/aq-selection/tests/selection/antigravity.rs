@@ -395,6 +395,7 @@ fn claude_on_antigravity_balances_and_limits_on_its_own_pool() {
             measured("google", 99.0, Some(0)),
             measured("google-claude", 10.0, None),
         ],
+        ..Default::default()
     });
     let outcome = select(&fx, &input).unwrap();
     assert_eq!(outcome.resolved.unwrap().choice.provider, "google");

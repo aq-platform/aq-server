@@ -1661,48 +1661,64 @@ async fn abandoned_attempt_leaves_result_ready_dispatch() {
     }
 }
 
+/// The server's operations with a fixed Graph node: the task's input is
+/// what the server records of it. With the project's return limit.
+struct Inputs(
+    aq_server::playbooks::host_adapters::ServerDelivery,
+    std::sync::atomic::AtomicU64,
+);
+#[async_trait::async_trait]
+impl aq_playbook_domain::delivery_runs::DeliveryOps for Inputs {
+    async fn target(&self, p: Uuid) -> aq_playbook_domain::Result<Option<DeliveryTarget>> {
+        self.0.target(p).await
+    }
+    async fn commands(&self) -> Option<Delivery> {
+        self.0.commands().await
+    }
+    async fn pull_request_text(
+        &self,
+        w: Uuid,
+        t: Uuid,
+    ) -> aq_playbook_domain::Result<(String, String)> {
+        self.0.pull_request_text(w, t).await
+    }
+    async fn task_input(
+        &self,
+        db: &mut sqlx::PgConnection,
+        _: Uuid,
+        task: Uuid,
+    ) -> aq_playbook_domain::Result<Option<String>> {
+        let node = json!({"title": "T", "body": "B"});
+        aq_playbook_domain::delivery_input::revision(db, task, &node, &[])
+            .await
+            .map(Some)
+    }
+    async fn max_returns(
+        &self,
+        _: &mut sqlx::PgConnection,
+        _: Uuid,
+    ) -> aq_playbook_domain::Result<Option<u64>> {
+        Ok(Some(self.1.load(std::sync::atomic::Ordering::SeqCst)))
+    }
+}
+
 /// Catalog 2.13.0: a held result is announced again when what it is held
 /// under moves (here an owner comment on its task), once, and not again until
-/// it moves once more. An agent's own comment is not new input; there is no
-/// timer.
+/// it moves once more. An agent's own comment or a status note is not new
+/// input; there is no timer.
 #[tokio::test]
 async fn a_held_result_is_announced_again_when_its_input_changes() {
-    use aq_playbook_domain::{
-        delivery_decisions, delivery_input, delivery_runs::DeliveryOps, delivery_store,
-        host10::DELIVERY_BINDING,
-    };
+    held_result_is_announced_again("needs_input").await;
+}
+/// R8: a result held because its returns are used up is announced again on new
+/// input, and once when its count is under the current limit.
+#[tokio::test]
+async fn a_returns_exhausted_result_is_announced_again_on_input_or_room_under_the_limit() {
+    held_result_is_announced_again("returns_exhausted").await;
+}
+async fn held_result_is_announced_again(reason: &str) {
+    use aq_playbook_domain::{delivery_decisions, delivery_store, host10::DELIVERY_BINDING};
     use aq_server::playbooks::host_adapters::ServerDelivery;
-
-    /// The server's operations with a fixed Graph node: the task's input is
-    /// what the server records of it.
-    struct Inputs(ServerDelivery);
-    #[async_trait::async_trait]
-    impl DeliveryOps for Inputs {
-        async fn target(&self, p: Uuid) -> aq_playbook_domain::Result<Option<DeliveryTarget>> {
-            self.0.target(p).await
-        }
-        async fn commands(&self) -> Option<Delivery> {
-            self.0.commands().await
-        }
-        async fn pull_request_text(
-            &self,
-            w: Uuid,
-            t: Uuid,
-        ) -> aq_playbook_domain::Result<(String, String)> {
-            self.0.pull_request_text(w, t).await
-        }
-        async fn task_input(
-            &self,
-            db: &mut sqlx::PgConnection,
-            _: Uuid,
-            task: Uuid,
-        ) -> aq_playbook_domain::Result<Option<String>> {
-            let node = json!({"title": "T", "body": "B"});
-            delivery_input::revision(db, task, &node, &[])
-                .await
-                .map(Some)
-        }
-    }
 
     let c = Box::pin(Case::new()).await;
     sqlx::query("INSERT INTO playbook_engine_bindings VALUES($1,1,$2,'fixture',$3)")
@@ -1713,7 +1729,7 @@ async fn a_held_result_is_announced_again_when_its_input_changes() {
         .await
         .unwrap();
     let port = delivery_store::PgDelivery(c.pool.clone());
-    let operations = Inputs(ServerDelivery::new(c.env.f.state.clone()));
+    let operations = Inputs(ServerDelivery::new(c.env.f.state.clone()), 3.into());
     let limits = aq_role_settings::delivery::DeliveryLimits::default();
     let repeat = limits.decision_repeat_ms as i64;
     let plan = async |db: &mut sqlx::PgConnection, now| {
@@ -1738,14 +1754,20 @@ async fn a_held_result_is_announced_again_when_its_input_changes() {
         .await
         .unwrap();
     let (workspace, project, task) = (first.pending.workspace_id, c.id.project_id, c.id.task_id);
-    let facts = delivery_store::hold_digest(&mut db, &operations, (workspace, project, task))
+    sqlx::query("UPDATE delivery_tasks SET returns=3 WHERE task_id=$1")
+        .bind(task)
+        .execute(&c.pool)
         .await
         .unwrap();
+    let facts =
+        delivery_store::hold_digest(&mut db, &operations, (workspace, project, task), reason)
+            .await
+            .unwrap();
     assert!(!facts.is_empty());
     delivery_decisions::hold(
         &mut db,
         (task, c.id.report_id),
-        (&json!({"reason": "needs_input"}), &facts),
+        (&json!({"reason": reason}), &facts),
         Some("blocked"),
         NOW as i64,
     )
@@ -1783,10 +1805,24 @@ async fn a_held_result_is_announced_again_when_its_input_changes() {
         plan(&mut db, now).await.is_empty(),
         "an agent comment is not input"
     );
-    comment(aq_task_comments::Author::Owner {
+    let owner = aq_task_comments::Author::Owner {
         user_id: c.env.f.actor,
-    })
-    .await;
+    };
+    let note = aq_task_comments::AddComment {
+        operation_id: Uuid::new_v4(),
+        project_id: project,
+        body: "Hold kept, no change.".into(),
+        input: Some(false),
+    };
+    aq_task_comments::apply(&c.pool, &note, task, &owner, true, chrono::Utc::now())
+        .await
+        .unwrap();
+    now += repeat;
+    assert!(
+        plan(&mut db, now).await.is_empty(),
+        "a status note is not input"
+    );
+    comment(owner).await;
     now += repeat;
     let again = plan(&mut db, now).await.pop().unwrap();
     assert_eq!(again.pending, first.pending);
@@ -1805,6 +1841,92 @@ async fn a_held_result_is_announced_again_when_its_input_changes() {
     assert_eq!(stored, Some(moved));
     now += 10 * repeat;
     assert!(plan(&mut db, now).await.is_empty(), "announced once");
+
+    // The return limit, raised and restored between two looks, moves nothing.
+    let limit = |n| operations.1.store(n, std::sync::atomic::Ordering::SeqCst);
+    limit(9);
+    limit(3);
+    now += repeat;
+    assert!(plan(&mut db, now).await.is_empty());
+    limit(4);
+    now += repeat;
+    let room = plan(&mut db, now).await.pop();
+    assert_eq!(room.is_some(), reason == "returns_exhausted");
+    if let Some(room) = room {
+        delivery_store::sent(&mut db, &room, now, Uuid::new_v4())
+            .await
+            .unwrap();
+    }
+    now += 10 * repeat;
+    assert!(plan(&mut db, now).await.is_empty(), "announced once");
+
+    // Input newer than the result's attempt starts the count again; the same input does not.
+    let latest = delivery_store::DeliveryPort::latest(&port, task)
+        .await
+        .unwrap()
+        .unwrap();
+    let node = json!({"version": 1, "title": "T", "body": "B"});
+    // A launch is immutable: write the fixture's revision past its trigger.
+    let mut tx = c.pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE profiled_launches SET input_revision='before' WHERE attempt_id=$1")
+        .bind(c.id.attempt_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    for (input, returns) in [("before", 3), ("after", 0), ("", 3)] {
+        let read = delivery_store::observed(
+            &mut db,
+            task,
+            (workspace, project),
+            Some(&latest),
+            &node,
+            ((false, 0, 1), input),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read["facts"]["returns"], returns, "{input}");
+    }
+}
+
+/// R7: every workspace grant is part of a task's input: a source and the commit
+/// it is pinned at, a service and what the task was created with.
+#[tokio::test]
+async fn workspace_grants_are_task_input() {
+    let c = Box::pin(Case::new()).await;
+    let (task, project) = (c.id.task_id, c.id.project_id);
+    let mut tx = c.pool.begin().await.unwrap();
+    // Synthetic grants, without the projects and operations they name.
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let node = json!({"title": "T", "body": "B"});
+    let mut seen = Vec::new();
+    for grant in [
+        "SELECT $1::uuid,$2::uuid",
+        "INSERT INTO task_workspace_services(home_project_id,task_id,service) VALUES($1,$2,'postgres')",
+        "INSERT INTO task_workspace_creations(home_project_id,task_id,requirements) VALUES($1,$2,'[{}]')",
+        "INSERT INTO task_workspace_sources(home_project_id,task_id,target_project_id,project_revision,repository_id,binding_generation,commit_oid,access,state)
+         VALUES($1,$2,gen_random_uuid(),1,gen_random_uuid(),1,repeat('a',40),'read','approved')",
+        "UPDATE task_workspace_sources SET commit_oid=repeat('b',40) WHERE home_project_id=$1 AND task_id=$2",
+    ] {
+        sqlx::query(grant)
+            .bind(project)
+            .bind(task)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let revision = aq_playbook_domain::delivery_input::revision(&mut tx, task, &node, &[])
+            .await
+            .unwrap();
+        assert!(!seen.contains(&revision), "{grant}");
+        seen.push(revision);
+    }
 }
 
 #[tokio::test]
@@ -1956,3 +2078,6 @@ mod admission_holds;
 
 #[path = "publication_recovery/fresh_pr.rs"]
 mod fresh_pr;
+
+#[path = "publication_recovery/binding_refs.rs"]
+mod binding_refs;

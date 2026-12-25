@@ -66,6 +66,10 @@ estimate written in the description alone leaves the numeric field unset.
 
 On versions that accept estimates at creation, include `"story_points": 5`
 in the create payload, or on each estimated task in `task.graph.create`.
+
+When converting a specification to tasks, fill in each dependency's `why`.
+Name the file, API, commit or decision that the blocked task needs. Use
+`ordering only` for a dependency that exists solely to control sequence.
 For the owner CLI example above, if `aq tasks create --help` has no story
 points flag, create the draft, read its task `version`, and set the estimate
 with `task edit`. Use the same edit to revise an existing estimate.

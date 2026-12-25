@@ -565,15 +565,29 @@ async fn project_supervisor_activates_and_comments_in_its_own_project() {
     let (status, out) = o.command("task.activate", request).await;
     assert_eq!(status, StatusCode::OK, "{out}");
     assert_eq!(o.graph.nodes.lock().unwrap()[&id]["task_state"], "active");
-    let op = Uuid::new_v4();
-    let params = json!({"task_id":id,"project_id":o.project,"operation_id":op,"body":"Own"});
-    let (status, out) = o
-        .command(
-            "task.comment.add",
-            json!({"operation_id":op,"params":params}),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{out}");
+    // A supervisor's comment is a status note unless it says it is input.
+    for (flag, input) in [(None, false), (Some(true), true)] {
+        let op = Uuid::new_v4();
+        let mut params =
+            json!({"task_id":id,"project_id":o.project,"operation_id":op,"body":"Own"});
+        if let Some(flag) = flag {
+            params["input"] = json!(flag);
+        }
+        let (status, out) = o
+            .command(
+                "task.comment.add",
+                json!({"operation_id":op,"params":params}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+        let stored: bool =
+            sqlx::query_scalar("SELECT input FROM task_comments WHERE comment_id=$1")
+                .bind(op)
+                .fetch_one(&o.f.pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, input);
+    }
     let params = json!({"project_id":o.project});
     let (status, out) = o.command("task.list", json!({"params":params})).await;
     assert_eq!(status, StatusCode::OK, "{out}");

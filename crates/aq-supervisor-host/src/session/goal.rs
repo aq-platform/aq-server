@@ -18,27 +18,43 @@ pub(super) async fn instructions(pool: &PgPool, control: &Control) -> Result<Str
     let role = if let Some(project) = control.project {
         let mut conn = pool.acquire().await?;
         let (saved, _) = aq_role_settings::supervisor_document(&mut conn).await?;
-        let default = include_str!("project_role.txt");
-        let text = if saved.trim().is_empty() {
-            default
-        } else {
-            &saved
-        };
-        text.replace("{project}", &project.to_string())
+        role_text(include_str!("project_role.txt"), &saved)
+            .replace("{project}", &project.to_string())
             .replace("{label}", &control.label)
             .replace("{conversation}", &control.conversation.to_string())
     } else {
         let (saved, _) = aq_role_settings::global_supervisor_document(pool).await?;
-        if saved.trim().is_empty() {
-            include_str!("global_role.txt").into()
-        } else {
-            saved
-        }
+        role_text(include_str!("global_role.txt"), &saved)
     };
     Ok(standing_context(
         &role,
         control.profile["harness"] == "claude",
     ))
+}
+
+/// The shipped role followed by the Setting, which holds only what this
+/// installation adds: a rule shipped later still reaches a supervisor here.
+fn role_text(shipped: &str, additions: &str) -> String {
+    let (shipped, additions) = (shipped.trim_end(), additions.trim());
+    if additions.is_empty() {
+        return shipped.to_owned();
+    }
+    format!(
+        "{shipped}\n\n## Additions for this installation\n\nWhere these differ from the text above, follow these.\n\n{additions}"
+    )
+}
+
+#[test]
+fn a_shipped_rule_reaches_a_supervisor_whose_setting_is_set() {
+    for shipped in [
+        include_str!("global_role.txt"),
+        include_str!("project_role.txt"),
+    ] {
+        assert_eq!(role_text(shipped, " \n"), shipped.trim_end());
+        let role = role_text(shipped, "Deploy on Fridays.\n");
+        assert!(role.starts_with(shipped.trim_end()));
+        assert!(role.ends_with("Deploy on Fridays."));
+    }
 }
 
 // Keep recovery guidance independent of saved role documents and tool transport.

@@ -109,11 +109,11 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "task.delivery.hold",
         "project.admin",
-        "Hold a task before delivery. Publish mode retains the result without publishing it. Queue mode permits a reviewable pull request and requires separate approval before enqueue. Name what the hold waits for in until (a merge, a deploy or a task) whenever it waits for one: AQ then withdraws the hold by itself when that has happened.",
+        "Hold a task before delivery. Publish mode retains the result without publishing it. Queue mode permits a reviewable pull request and requires separate approval before enqueue. Set partial_result_id to the exact current result when the hold is for unfinished work. Name what the hold waits for in until (a merge, a deploy or a task) whenever it waits for one: AQ then withdraws the hold by itself when that has happened.",
         post_route(
             "/api/projects/{project_id}/tasks/{task_id}/delivery-holds",
             &[],
-            r#"{"type":"object","additionalProperties":false,"required":["project_id","task_id","operation_id","mode","reason","release_condition"],"properties":{"project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"mode":{"enum":["publish","queue"]},"reason":{"type":"string","minLength":1,"maxLength":2048},"release_condition":{"type":"string","minLength":1,"maxLength":512},"until":{"type":"object","additionalProperties":false,"required":["on"],"description":"The merge, deploy or task the hold waits for; AQ withdraws the hold when it has happened. Name exactly one of task_id, pull_request and commit","properties":{"on":{"enum":["merge","deploy","task"]},"project_id":{"type":"string","format":"uuid","description":"The project of the task or pull request; default: this task's project"},"task_id":{"type":"string","format":"uuid"},"pull_request":{"type":"integer","minimum":1,"maximum":1000000000},"commit":{"type":"string","pattern":"^[0-9a-f]{40}$"}}}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","task_id","operation_id","mode","reason","release_condition"],"properties":{"project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"mode":{"enum":["publish","queue"]},"reason":{"type":"string","minLength":1,"maxLength":2048},"release_condition":{"type":"string","minLength":1,"maxLength":512},"partial_result_id":{"type":"string","format":"uuid","description":"Exact current result held because its work is incomplete; raises the next automatic route by one level."},"until":{"type":"object","additionalProperties":false,"required":["on"],"description":"The merge, deploy or task the hold waits for; AQ withdraws the hold when it has happened. Name exactly one of task_id, pull_request and commit","properties":{"on":{"enum":["merge","deploy","task"]},"project_id":{"type":"string","format":"uuid","description":"The project of the task or pull request; default: this task's project"},"task_id":{"type":"string","format":"uuid"},"pull_request":{"type":"integer","minimum":1,"maximum":1000000000},"commit":{"type":"string","pattern":"^[0-9a-f]{40}$"}}}}}"#,
         ),
     ),
     owner_write(
@@ -316,13 +316,33 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "server.deploy",
         "server.admin",
-        "Deploy a commit of main and restart the server through the host (global supervisor and owner). Off until the owner turns it on in Settings (supervisor.server_deploy_enabled). The commit must be an ancestor of origin/main; the host builds it, migrates, restarts and rolls back to the previous build if the server is not healthy in time (typed error health_check_failed). server.status shows the deployed commit",
+        "Deploy a commit of main through the host (global supervisor and owner). Off until the owner turns it on in Settings (supervisor.server_deploy_enabled). The commit must be an ancestor of origin/main. A host configured for published images deploys the exact release image with database backup, readiness verification and automatic rollback. server.status shows the deployed commit",
         post_route(
             "/api/server/deploy",
             &[],
             r#"{"type":"object","additionalProperties":false,"required":["operation_id","commit","reason"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"commit":{"type":"string","pattern":"^[0-9a-f]{40}$","description":"A full commit id on main"},"reason":{"type":"string","minLength":1,"maxLength":1024,"description":"Why; recorded in the audit log and told to the owner"}}}"#,
         ),
     ),
+    owner_write(
+        "worker.rollout.start",
+        "server.admin",
+        "Start a worker revision rollout through the host (global supervisor and owner). The named canary node must start and record a successful result with that exact revision before the rollout advances to the other hosted machines. Failed verification restores the preceding revision automatically. Read the retained proof and per-machine outcomes with worker.rollout.show",
+        post_route(
+            "/api/worker-rollouts",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["operation_id","canary_node_id","revision","reason"],"properties":{"operation_id":{"type":"string","format":"uuid"},"canary_node_id":{"type":"string","format":"uuid"},"revision":{"type":"string","pattern":"^[0-9a-f]{40}$"},"reason":{"type":"string","minLength":1,"maxLength":1024}}}"#,
+        ),
+    ),
+    read(
+        "worker.rollout.show",
+        "server.admin",
+        TargetRule::Own,
+        "Read a worker rollout's retained state, canary attempt and result proof, and per-machine updates and rollbacks (global supervisor and owner)",
+    )
+    .with_owner(Some(Route::get(
+        "/api/worker-rollouts/{operation}",
+        &[("operation", "operation_id")],
+    ))),
     owner_write(
         "notification.retry",
         "notification.admin",
@@ -417,6 +437,16 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             "/api/worker-checks/{check}/cancel",
             &[("check", "operation_id")],
             r#"{"type":"object","additionalProperties":false,"required":["operation_id","reason"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"The check's operation ID, as worker.check.list shows it"},"reason":{"type":"string","minLength":1,"maxLength":2048,"description":"Why; recorded in the cancel receipt"}}}"#,
+        ),
+    ),
+    owner_write(
+        "worker.slot.recover",
+        "worker.admin",
+        "Queue recovery of a retained reconciliation archive when its original slot is idle",
+        post_route(
+            "/api/worker-diagnostics/{node}",
+            &[( "node", "node_id")],
+            r#"{"type":"object","additionalProperties":false,"required":["node_id","operation_id","kind","slot","archive_id"],"properties":{"node_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"kind":{"const":"slot_recover_archive_v1"},"slot":{"type":"integer","minimum":1,"maximum":1024},"archive_id":{"type":"string","format":"uuid"}}}"#,
         ),
     ),
     owner_write(
