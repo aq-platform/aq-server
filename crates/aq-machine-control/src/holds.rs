@@ -147,7 +147,7 @@ pub fn phrase(code: &str) -> String {
             "its handoff successor was refused on every poll for 10 minutes (AQ keeps trying it)"
         }
         "replacement_successor_stuck" => {
-            "its replacement was refused on every poll for 10 minutes (AQ keeps trying it; a lost retained base needs task.retry fresh=true)"
+            "its replacement was refused on every poll for 10 minutes (AQ keeps trying it; its source refusal names the missing commit)"
         }
         crate::fresh::SOURCE_HOLD => {
             "its replacement's retained base commit is gone from central aq-git and the remote (retry with fresh=true to start from the project's current source)"
@@ -1165,7 +1165,7 @@ pub async fn post(
 /// and named in one system comment. Never fails the poll; a refusal that is not a hold
 /// ([`is_hold`]), or a decision without its attempt count, records nothing.
 pub async fn hold(pool: &PgPool, d: Option<Decision<'_>>, now: DateTime<Utc>) {
-    record_hold(pool, d, None, now).await;
+    record_hold(pool, d, None, None, now).await;
 }
 
 pub struct SelectionRefusal<'a> {
@@ -1193,14 +1193,16 @@ pub async fn selection_hold(
             seen: h.attempts,
             attempt: None,
         };
-        record_hold(pool, Some(d), Some(h.overrides), now).await;
+        record_hold(pool, Some(d), Some(h.overrides), None, now).await;
     }
 }
 
+/// `detail`, when given, is appended to the hold's system comment (server text only).
 async fn record_hold(
     pool: &PgPool,
     d: Option<Decision<'_>>,
     overrides: Option<i64>,
+    detail: Option<&str>,
     now: DateTime<Utc>,
 ) {
     let Some(d) = d.filter(|d| is_hold(d.reason)) else {
@@ -1222,7 +1224,14 @@ async fn record_hold(
                 }
             }
         }
-        let noted = note(&mut tx, &d, None, now).await?;
+        let comment = match detail.filter(|detail| !detail.trim().is_empty()) {
+            Some(detail) => {
+                let (id, body) = default_comment(&mut tx, &d).await?;
+                Some((id, format!("{body} {detail}")))
+            }
+            None => None,
+        };
+        let noted = note(&mut tx, &d, comment, now).await?;
         tx.commit().await?;
         Ok(noted)
     };
@@ -1460,7 +1469,10 @@ pub async fn selection_refused(
     now: DateTime<Utc>,
 ) {
     match reasons.iter().find(|c| is_hold(c)) {
-        Some(code) => record_hold(pool, s.decision(code), s.seen.map(|h| h.overrides), now).await,
+        Some(code) => {
+            let seen = s.seen.map(|h| h.overrides);
+            record_hold(pool, s.decision(code), seen, None, now).await
+        }
         None => skipped(pool, s, &format!("selection refused: {reasons:?}"), now).await,
     }
 }
@@ -1469,6 +1481,17 @@ pub async fn selection_refused(
 /// hundredth (debug otherwise); a stuck successor ([`skip`]) holds the task. Never fails the
 /// poll.
 pub async fn skipped(pool: &PgPool, s: Successor, why: &str, now: DateTime<Utc>) {
+    skipped_naming(pool, s, why, None, now).await;
+}
+/// [`skipped`], whose stuck hold's system comment also carries `detail`: the exact retained
+/// source the successor lacks and the recovery AQ supports (task b56041f3).
+pub async fn skipped_naming(
+    pool: &PgPool,
+    s: Successor,
+    why: &str,
+    detail: Option<&str>,
+    now: DateTime<Utc>,
+) {
     let (task, predecessor) = (s.task, s.predecessor);
     let counted = async {
         let mut conn = pool.acquire().await?;
@@ -1490,7 +1513,7 @@ pub async fn skipped(pool: &PgPool, s: Successor, why: &str, now: DateTime<Utc>)
         }
     }
     if let Some(code) = stuck {
-        hold(pool, s.decision(code), now).await;
+        record_hold(pool, s.decision(code), None, detail, now).await;
     }
 }
 /// The per-poll skip line is a warn on the first skip and every hundredth, else debug.
