@@ -154,7 +154,7 @@ async fn the_other_ladder_limits_are_fields_with_zero_for_off() {
         json!({"harness_silence_secs": 3600, "replacement_ceiling": 1,
             "evidence_window_secs": 900, "grace_secs": 300, "nudge_limit": 2,
             "nudge_backoff_secs": 300, "max_deferrals": 3, "notify_grace_secs": 600,
-            "stop_confirm_secs": 300, "long_check_secs": 3600})
+            "stop_confirm_secs": 300, "long_check_secs": 3600, "report_overdue_secs": 1800})
     );
     assert_eq!(unit["default"], unit["value"]);
     let mut revision = unit["revision"].clone();

@@ -1126,20 +1126,27 @@ async fn a_task_started_run_acts_only_on_its_own_task_without_a_result() {
         }
     };
     let wait = json!({"task": f.task, "required": ["tests"], "deadline_ms": 60_000});
-    // Another task, and a command a check run does not need, are refused.
+    // Another task, and a command a check run does not need, are refused. No
+    // catalog gives a check wait a refusal, so it answers `closed`.
     let other = json!({"task": Uuid::new_v4(), "required": ["tests"], "deadline_ms": 60_000});
-    for refused in [
-        prepare(intent("pull_request.await_checks", other)).await,
-        prepare(intent(
-            "pull_request.merge",
-            json!({"task": f.task, "method": "merge", "expected_head_sha": "a".repeat(40)}),
-        ))
-        .await,
+    for (refused, answer) in [
+        (
+            prepare(intent("pull_request.await_checks", other)).await,
+            ("closed", None),
+        ),
+        (
+            prepare(intent(
+                "pull_request.merge",
+                json!({"task": f.task, "method": "merge", "expected_head_sha": "a".repeat(40)}),
+            ))
+            .await,
+            ("refused", Some("unknown_task")),
+        ),
     ] {
         let refused = refused.err().unwrap();
         assert_eq!(
             (refused.outcome.as_str(), refused.output["reason"].as_str()),
-            ("refused", Some("unknown_task"))
+            answer
         );
     }
     let prepared = prepare(intent("pull_request.await_checks", wait.clone()))
