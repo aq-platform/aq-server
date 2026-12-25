@@ -169,12 +169,14 @@ async fn missing_retained_checkpoint_objects_or_handle_request_reupload_before_d
     }
 }
 
+/// The repository binding half, `Identity::matches_target`, reads the
+/// refs-only generation record and is covered with a database in
+/// `it_profiled`'s `publication_recovery::binding_refs` (task d4894acd).
 #[test]
-fn exact_identity_and_repository_binding_cannot_be_substituted() {
+fn exact_identity_cannot_be_substituted() {
     let id = identity();
     let original = request(&id);
     assert!(id.matches(&original, &TASK.to_string()));
-    assert!(id.matches_target(&original, &target()));
     for field in ["project_id", "task_id", "attempt_id", "result_id"] {
         let mut changed = original.clone();
         changed["result_ready"][field] = json!(Uuid::new_v4());
@@ -186,15 +188,6 @@ fn exact_identity_and_repository_binding_cannot_be_substituted() {
         assert!(!id.matches(&changed, &TASK.to_string()), "{field}");
     }
     assert!(!id.matches(&original, &Uuid::new_v4().to_string()));
-    let mut changed = target();
-    changed.git.repository_id = Uuid::new_v4();
-    assert!(!id.matches_target(&original, &changed));
-    changed = target();
-    changed.git.binding_generation += 1;
-    assert!(!id.matches_target(&original, &changed));
-    changed = target();
-    changed.github.name = "another".into();
-    assert!(!id.matches_target(&original, &changed));
 }
 #[tokio::test]
 async fn uncertain_success_reconciles_the_original_generation_without_any_push() {

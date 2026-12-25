@@ -845,8 +845,22 @@ async fn recover_held_delivery(
         let Some(target) = operations.target(project).await? else {
             return Ok(false);
         };
+        // A later generation that only changed Home source approvals keeps the
+        // result's target (task d4894acd).
+        let launched = generation.and_then(|g| g.parse::<u64>().ok());
         if target.git.repository_id != repository
-            || generation != Some(target.git.binding_generation.to_string().as_str())
+            || !match launched {
+                Some(launched) => {
+                    aq_delivery::binding_refs::refs_only(
+                        &mut *db,
+                        repository,
+                        launched,
+                        target.git.binding_generation,
+                    )
+                    .await?
+                }
+                None => false,
+            }
         {
             return Ok(false);
         }
