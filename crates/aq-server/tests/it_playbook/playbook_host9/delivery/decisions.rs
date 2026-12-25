@@ -846,6 +846,47 @@ async fn work_return_sends_the_task_back_and_counts_each_result_once() {
 }
 
 #[tokio::test]
+async fn a_paused_tasks_return_is_refused_and_asked_again_on_resume() {
+    use aq_machine_control::holds;
+    let h = delivery(false).await;
+    let (task, p) = h.stopped(h.scope.project_id, "success");
+    let (mut db, now) = (h.pool().await.acquire().await.unwrap(), (h.f.state.clock)());
+    let paused = holds::pause(
+        &mut db,
+        (h.scope.project_id, task),
+        Uuid::new_v4(),
+        ("owner", "rework the plan"),
+        now,
+    );
+    assert!(paused.await.unwrap().is_some());
+    let input = back(task, p.result_id, "policy");
+    let answer = h.run("paused", "work.return", input.clone()).await;
+    assert_eq!(answer, refused("stale_result"));
+    assert!(
+        h.settled().is_empty(),
+        "nothing is sent back during a pause"
+    );
+    assert_eq!(h.decision(p.result_id).await, Some(held_for("policy")));
+    let marked = "SELECT facts_digest='' FROM delivery_decisions WHERE result_id=$1";
+    // A digest of the facts: held until they move, or until the resume.
+    sqlx::query("UPDATE delivery_decisions SET facts_digest='held-under' WHERE result_id=$1")
+        .bind(p.result_id)
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    assert!(holds::resume(&mut db, task, now).await.unwrap());
+    let marked: bool = sqlx::query_scalar(marked)
+        .bind(p.result_id)
+        .fetch_one(&mut *db)
+        .await
+        .unwrap();
+    assert!(marked, "the resume announces the held result again");
+    h.answers(Settled::Returned);
+    let sent = h.run("resumed", "work.return", input).await;
+    assert_eq!(sent, empty("returned"));
+}
+
+#[tokio::test]
 async fn work_hold_holds_a_result_until_a_later_decision() {
     let h = delivery(false).await;
     h.activated().await;

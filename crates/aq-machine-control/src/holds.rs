@@ -913,19 +913,27 @@ pub async fn paused(pool: &PgPool, task: Uuid) -> bool {
 }
 
 /// Records `task.resume`: ends the task's pause. Whether one was current.
+/// A return refused during the pause left the result held for policy; its
+/// cleared digest makes delivery announce it again, as `task.retry` does.
 pub async fn resume(
     conn: &mut PgConnection,
     task: Uuid,
     now: DateTime<Utc>,
 ) -> Result<bool, Error> {
-    let ended = sqlx::query(
-        "UPDATE task_holds SET cleared_at=$2,cleared_by='ended' WHERE task_id=$1 AND cleared_at IS NULL AND reason='paused'",
+    Ok(sqlx::query_scalar(
+        "WITH ended AS (
+           UPDATE task_holds SET cleared_at=$2,cleared_by='ended'
+           WHERE task_id=$1 AND cleared_at IS NULL AND reason='paused' RETURNING task_id),
+         announce AS (
+           UPDATE delivery_decisions d SET facts_digest='' FROM ended
+           WHERE d.task_id=ended.task_id AND d.decision='held' AND d.reason='policy'
+           AND d.facts_digest IS NOT NULL)
+         SELECT EXISTS(SELECT 1 FROM ended)",
     )
     .bind(task)
     .bind(now)
-    .execute(conn)
-    .await?;
-    Ok(ended.rows_affected() > 0)
+    .fetch_one(conn)
+    .await?)
 }
 
 async fn has_holds(conn: &mut PgConnection) -> Result<bool, Error> {

@@ -323,11 +323,11 @@ impl DeliveryRuns<'_> {
             return self
                 .prepare_check_run(db, intent, task, now()?)
                 .await
-                .map(|prepared| prepared.map_err(delivery_decisions::refused));
+                .map(|prepared| prepared.map_err(|reason| refusal(name, reason)));
         }
         let subject = match self.resolve(name, input).await? {
             Ok(subject) => subject,
-            Err(reason) => return Ok(Err(delivery_decisions::refused(reason))),
+            Err(reason) => return Ok(Err(refusal(name, reason))),
         };
         if intent.authority.scope != "project"
             && (subject.project != self.namespace.project_id
@@ -448,7 +448,7 @@ impl DeliveryRuns<'_> {
             .map_err(delivery_error)?
         {
             Ok(request) => request,
-            Err(reason) => return Ok(Err(delivery_decisions::refused(reason))),
+            Err(reason) => return Ok(Err(refusal(name, reason))),
         };
         if let Some(ready) = current {
             request["result_ready"] = json!(ready);
@@ -1094,6 +1094,18 @@ pub async fn started_by_task(
     .flatten())
 }
 
+/// The answer to a command that cannot start. Waiting for checks and closing
+/// have no refusal in any catalog: there is nothing to wait for or close.
+fn refusal(command: &str, reason: &str) -> HostResult {
+    match command {
+        "pull_request.await_checks" | "pull_request.close" => HostResult {
+            outcome: "closed".into(),
+            output: json!({}),
+        },
+        _ => delivery_decisions::refused(reason),
+    }
+}
+
 fn stale_completion(command: &str) -> Completion {
     match command {
         "pull_request.await_checks" => Completion::new("timeout", json!({})),
@@ -1108,5 +1120,99 @@ fn delivery_error(error: aq_delivery::DeliveryError) -> Error {
     match error {
         aq_delivery::DeliveryError::InvalidInput(_) => Error::Invalid,
         _ => Error::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aq_playbook_host::{ASYNC_DELIVERY_COMMANDS, model::Registry};
+
+    /// An answer outside its command's contract becomes an unknown outcome,
+    /// and the run waits on it. Reads the refusal reasons out of the delivery
+    /// adapters' source, so a new one is checked without being listed here.
+    #[test]
+    fn every_delivery_refusal_is_in_every_vendored_catalog() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let catalogs: Vec<Registry> = std::fs::read_dir(format!("{root}/vendor"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                let name = path.file_name().unwrap().to_string_lossy();
+                name.starts_with("aq-host-catalog-") && path.is_dir()
+            })
+            .map(|path| std::fs::read(path.join("registry.json")).unwrap())
+            .map(|bytes| serde_json::from_slice(&bytes).unwrap())
+            .collect();
+        let fits = |command: &str, outcome: &str, output: &Value| {
+            let mut contracts = (catalogs.iter())
+                .filter_map(|catalog| catalog.commands.get(command))
+                .peekable();
+            assert!(contracts.peek().is_some(), "{command} is in no catalog");
+            contracts.all(|contract| {
+                (contract.outcomes.get(outcome)).is_some_and(|o| o.validate(output).is_ok())
+            })
+        };
+
+        for command in ASYNC_DELIVERY_COMMANDS {
+            let reason = match command {
+                "main.sync" => "unknown_project",
+                _ => "unknown_task",
+            };
+            let early = refusal(command, reason);
+            assert!(fits(command, &early.outcome, &early.output), "{command}");
+            let mut answers = vec![delivery::without_target(command)];
+            answers.extend(delivery::without_delivery(command));
+            if command != "main.sync" {
+                answers.push(delivery::Step::Done(stale_completion(command)));
+            }
+            for answer in answers {
+                if let delivery::Step::Done(c) = answer {
+                    assert!(fits(command, c.outcome, &c.output), "{command}: {c:?}");
+                }
+            }
+        }
+
+        let decisions = ["work.complete", "work.return"].as_slice();
+        let forge = [&ASYNC_DELIVERY_COMMANDS[..], &["pull_request.rerun_checks"]].concat();
+        let adapters = "aq-server/src/playbooks/host_adapters";
+        for (file, commands) in [
+            ("aq-playbook-domain/src/delivery_decisions.rs", decisions),
+            (&format!("{adapters}/delivery_decisions.rs"), decisions),
+            (&format!("{adapters}/routing.rs"), &["work.read"]),
+            (&format!("{adapters}/delivery_commands.rs"), &forge),
+            (&format!("{adapters}/delivery_repairs.rs"), &forge),
+            ("aq-playbook-domain/src/delivery_runs.rs", &forge),
+            ("aq-delivery/src/commands.rs", &forge),
+            ("aq-delivery/src/commands/host.rs", &forge),
+            ("aq-delivery/src/commands/renumber.rs", &forge),
+            ("aq-delivery/src/commands/requeue.rs", &forge),
+            ("aq-delivery/src/commands/run.rs", &forge),
+            ("aq-delivery/src/pull_request_interventions.rs", &forge),
+            ("aq-delivery/src/result_guard.rs", &forge),
+            ("aq-delivery/src/retained_publication.rs", &forge),
+        ] {
+            let source = std::fs::read_to_string(format!("{root}/crates/{file}")).unwrap();
+            let reasons: Vec<&str> = ["efused(", "Err("]
+                .iter()
+                .flat_map(|call| source.split(call).skip(1))
+                .filter_map(|rest| rest.trim_start().strip_prefix('"')?.split('"').next())
+                .filter(|r| r.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+                .collect();
+            assert!(
+                !reasons.is_empty(),
+                "{file} has no refusal: update this list"
+            );
+            for reason in reasons {
+                let output = &json!({"reason": reason, "reference": "t",
+                    "subject": {"id": "t", "revision": 1}});
+                let bare = &json!({"reason": reason});
+                assert!(
+                    (commands.iter())
+                        .any(|c| fits(c, "refused", bare) || fits(c, "refused", output)),
+                    "{file}: no catalog contract of {commands:?} allows {reason:?}"
+                );
+            }
+        }
     }
 }
