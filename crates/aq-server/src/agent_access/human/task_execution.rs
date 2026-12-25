@@ -494,7 +494,8 @@ async fn fresh_start(
         (state.clock)(),
     )
     .await;
-    Ok(released(r.predecessor, created))
+    let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
+    released_by(&mut conn, p.operation_id, r.predecessor, created).await
 }
 
 /// The receipt of a fresh retry accepted as an unrecoverable handoff: the exhausted retained
@@ -625,7 +626,8 @@ fn released(predecessor: Uuid, created: bool) -> Outcome {
 }
 
 /// [`released`], also naming the never-started handoff predecessor that
-/// `operation` settled, if it did.
+/// `operation` settled, if it did, and the predecessor whose retained base was unrecoverable
+/// when `operation` started the task fresh for it (task be0615fc).
 async fn released_by(
     conn: &mut sqlx::PgConnection,
     operation: Uuid,
@@ -638,7 +640,39 @@ async fn released_by(
         let settlement = existing::entity(handoff::NONSTART_SETTLEMENT, predecessor, None);
         outcome.receipt_refs.push(settlement);
     }
+    if unrecoverable_source_started(conn, operation, predecessor).await? {
+        let receipt = replacement::UNRECOVERABLE_SOURCE_RECEIPT;
+        outcome
+            .receipt_refs
+            .push(existing::entity(receipt, predecessor, None));
+    }
     Ok(outcome)
+}
+
+/// Whether `operation` recorded a fresh start of `predecessor`'s task because its retained base
+/// was unrecoverable ([`aq_machine_control::fresh::SOURCE_HOLD`]).
+async fn unrecoverable_source_started(
+    conn: &mut sqlx::PgConnection,
+    operation: Uuid,
+    predecessor: Uuid,
+) -> Result<bool> {
+    use aq_machine_control::fresh;
+    if !fresh::has_fresh_starts(conn)
+        .await
+        .map_err(|_| AppError::Internal)?
+    {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM task_fresh_starts
+           WHERE operation_id=$1 AND released_attempt_id=$2 AND hold_code=$3)",
+    )
+    .bind(operation)
+    .bind(predecessor)
+    .bind(fresh::SOURCE_HOLD)
+    .fetch_one(conn)
+    .await
+    .map_err(crate::error::db)
 }
 
 /// The receipt of a retry whose released predecessor's next attempt waits on admission: its
