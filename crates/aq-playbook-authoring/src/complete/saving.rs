@@ -8,8 +8,6 @@ use aq_playbooks_simulation::{SavedChild, cases::Case};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::time::Duration;
-#[cfg(feature = "delivery_enrollment")]
-pub mod enrollment;
 
 #[cfg_attr(
     feature = "scoped_playbooks",
@@ -356,7 +354,7 @@ async fn previous_cases(pool: &PgPool, in_effect: Option<&ActiveRun>) -> Result<
     }))
 }
 
-#[cfg(any(test, feature = "delivery_enrollment"))]
+#[cfg(test)]
 fn check_set(
     config: &Config,
     claim: Claim,

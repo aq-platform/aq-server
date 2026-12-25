@@ -507,9 +507,10 @@ How a join works
 Behind the compile-time flag `scoped_playbooks` in aq-server and aq-dashboard
 until the owner confirms the epic. Migrations cannot be flagged, so they only
 add: new columns and the Markdown copied onto the two records. With the flag off
-the server keeps reading `global.documents.*` and the built-in records. Those
-Settings keys and the `builtin` kind are deleted in the change that removes the
-flag. Only `delivery` and `routing` exist on the live server, so no other
+the server keeps the built-in records. The `global.documents.delivery` and
+`global.documents.routing` Settings keys and their columns are gone in both
+builds since 2026-12-24 (one copy of each text, on the record); the `builtin`
+kind is deleted in the change that removes the flag. Only `delivery` and `routing` exist on the live server, so no other
 event-driven playbook is affected. Order:
 
 1. aq-playbooks: event and activation scope may name a project.

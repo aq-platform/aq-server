@@ -58,7 +58,7 @@ impl values::Spec {
             group if group.document() => (
                 "markdown_document",
                 false,
-                "Markdown text; the empty text means the built-in default",
+                "Markdown text, appended to the shipped role text; the empty text adds nothing",
             ),
             Group::Snapshot => ("object", true, "Read-only; changes with every profile set"),
             group if group.partial() => (
@@ -123,14 +123,6 @@ fn kind(pattern: &Pattern) -> Kind {
         Target::Documents(kind) => kind,
         Target::Value(_) => unreachable!("a value unit is not a document collection"),
     }
-}
-
-/// The owner route whose saves author a playbook, for the unit `key`.
-pub fn owner_path(key: &str) -> Option<&'static str> {
-    GROUPS
-        .iter()
-        .find(|spec| spec.key == key)
-        .and_then(|spec| spec.path)
 }
 
 pub struct RoleStore<'a> {
@@ -466,7 +458,7 @@ mod tests {
             .filter_map(|route| route.trim_start().strip_prefix('"')?.split_once('"'))
             .map(|(path, _)| path)
             .collect();
-        assert!(paths.len() >= 18, "{paths:?}");
+        assert!(paths.len() >= 17, "{paths:?}");
         for path in paths {
             let segment = path.trim_start_matches("/api/settings/").split('/').next();
             let document = crate::http::KINDS
@@ -578,7 +570,7 @@ mod tests {
             None
         );
         assert!(values::guarded(&Change::GlobalSupervisorDocument(String::new())).is_some());
-        assert!(values::guarded(&Change::RoutingDocument(String::new())).is_none());
+        assert!(values::guarded(&Change::SupervisorDocument(String::new())).is_none());
     }
 
     #[test]

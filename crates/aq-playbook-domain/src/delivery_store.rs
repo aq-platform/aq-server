@@ -652,14 +652,47 @@ pub async fn hold_digest(
     Ok(facts.hold_digest())
 }
 
+/// Marks every held result of each project whose delivery artifact changes to
+/// be announced once: the new document decides holds placed under the old one.
+/// `artifacts` are the (project, binding, digest) about to be projected, so
+/// call it in that transaction, before the projection is replaced. `''` equals
+/// no hold digest; NULL is looked at only on an owner draft hold
+/// ([`moved_holds`]).
+pub async fn reannounce_holds(
+    db: &mut PgConnection,
+    namespace: (Uuid, i64),
+    artifacts: &[(Uuid, String, String)],
+) -> Result<u64> {
+    let projects: Vec<Uuid> = artifacts.iter().map(|a| a.0).collect();
+    let bindings: Vec<&str> = artifacts.iter().map(|a| a.1.as_str()).collect();
+    let digests: Vec<&str> = artifacts.iter().map(|a| a.2.as_str()).collect();
+    let marked = sqlx::query(
+        "UPDATE delivery_decisions d SET facts_digest=''
+         FROM profiled_result_reports r JOIN profiled_launches l USING(attempt_id)
+         WHERE d.decision='held' AND r.report_id=d.result_id
+         AND (l.execution_spec#>>'{lifecycle,project_id}')::uuid IN (
+             SELECT n.project FROM unnest($3::uuid[],$4::text[],$5::text[]) AS n(project,binding,digest)
+             WHERE NOT EXISTS(SELECT 1 FROM playbook_engine_bindings b WHERE b.namespace_id=$1
+                 AND b.generation=$2 AND b.binding=n.binding AND b.artifact=n.digest))",
+    )
+    .bind(namespace.0)
+    .bind(namespace.1)
+    .bind(projects)
+    .bind(bindings)
+    .bind(digests)
+    .execute(db)
+    .await?;
+    Ok(marked.rows_affected())
+}
+
 /// Held results whose pull request, checks, task input or pending question
 /// changed since their hold was placed or last announced (catalog 2.13.0):
 /// delivery announces them again and its document decides from the new
 /// facts. An owner draft hold, which the server places without a digest, is
 /// asked of the forge too, and ends when the draft is gone: the result is then
-/// undecided and announced as such. Any other hold without a digest is not
-/// looked at here. Each is looked at once every `repeat_ms` at most, oldest
-/// first.
+/// undecided and announced as such. Any other hold the server placed (no
+/// digest) is looked at only once [`reannounce_holds`] or a retry has marked
+/// it. Each is looked at once every `repeat_ms` at most, oldest first.
 async fn moved_holds(
     db: &mut PgConnection,
     operations: &dyn DeliveryOps,

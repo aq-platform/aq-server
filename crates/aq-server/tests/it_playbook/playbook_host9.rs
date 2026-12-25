@@ -3508,6 +3508,8 @@ mod delivery {
         /// Both the central git and the forge, scripted.
         struct Fake {
             disabled: Mutex<bool>,
+            /// The task input the server reads.
+            input: Mutex<Option<String>>,
             log: Mutex<Vec<String>>,
             checks: Mutex<(ChecksState, Vec<String>)>,
             pr_state: Mutex<PullRequestState>,
@@ -3960,7 +3962,7 @@ mod delivery {
                 _: Uuid,
                 _: Uuid,
             ) -> Result<Option<String>> {
-                Ok(Some("input".into()))
+                Ok(self.0.input.lock().unwrap().clone())
             }
             async fn merge_readiness(
                 &self,
@@ -4009,6 +4011,7 @@ mod delivery {
             let mut h = delivery(false).await;
             let fake = Arc::new(Fake {
                 disabled: Mutex::default(),
+                input: Mutex::new(Some("input".into())),
                 log: Mutex::default(),
                 checks: Mutex::new((ChecksState::Pending, vec![])),
                 pr_state: Mutex::new(PullRequestState::Open),
