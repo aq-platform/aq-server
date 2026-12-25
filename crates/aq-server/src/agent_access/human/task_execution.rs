@@ -249,37 +249,54 @@ async fn held_conflict_needs_worker(state: &AppState, task: Uuid) -> Result<bool
         .map_err(crate::error::db)
 }
 
-/// The migration-number conflict of `task`'s held result that this retry verified against the
-/// latest synced main (`Ok(None)`: none, or none checked), or the refusal of a retry whose
-/// payload asserted a source conflict (`source_conflict`) that the comparison could not
-/// verify or disproved. Only an asserted conflict or an owner reason starts the comparison:
-/// a rerunnable hold without either keeps its delivery rerun.
+/// The source conflict of `task`'s held result that this retry verified: a pull request
+/// conflict delivery recorded on its retained head whatever it held the result for
+/// ([`Found::Recorded`]), or a migration number the latest synced main already took
+/// (`Ok(None)`: none, or none checked). Or the refusal of a retry whose payload asserted a
+/// source conflict (`source_conflict`) that the comparison could not verify or disproved; an
+/// unverifiable one names each missing piece of evidence as a blocking reference. Only an
+/// asserted conflict or an owner reason starts the comparison: a rerunnable hold without
+/// either keeps its delivery rerun.
 async fn held_source_conflict(
     state: &AppState,
     request: &ActionRequest,
     p: &Retry,
     task: Uuid,
-) -> Result<std::result::Result<Option<source_conflict::Conflict>, Outcome>> {
+) -> Result<std::result::Result<Option<Found>, Outcome>> {
     if !p.source_conflict && !explicit_reason(request) {
         return Ok(Ok(None));
     }
-    let refusal = |code: &'static str, why: &str| {
-        tracing::info!(%task, code, why, "task.retry refused an asserted source conflict");
-        Err(Outcome::refused(code))
-    };
     Ok(
         match source_conflict::verify(state, p.project_id, task).await? {
-            source_conflict::Verified::Conflict(conflict) => Ok(Some(conflict)),
-            source_conflict::Verified::Absent if p.source_conflict => refusal(
-                source_conflict::NOT_FOUND,
-                "no conflict on the latest synced main",
-            ),
-            source_conflict::Verified::Unverifiable(why) if p.source_conflict => {
-                refusal(source_conflict::UNVERIFIABLE, why)
+            source_conflict::Verified::Recorded(recorded) => Ok(Some(Found::Recorded(recorded))),
+            source_conflict::Verified::Conflict(conflict) => Ok(Some(Found::Migration(conflict))),
+            source_conflict::Verified::Absent if p.source_conflict => {
+                let code = source_conflict::NOT_FOUND;
+                tracing::info!(%task, code, why = "no conflict on the latest synced main",
+                    "task.retry refused an asserted source conflict");
+                Err(Outcome::refused(code))
+            }
+            source_conflict::Verified::Unverifiable(missing, why) if p.source_conflict => {
+                let code = source_conflict::UNVERIFIABLE;
+                let named: Vec<&str> = missing.iter().map(|m| m.code()).collect();
+                tracing::info!(%task, code, why, missing = ?named,
+                    "task.retry refused an asserted source conflict");
+                let refs = (named.iter())
+                    .map(|id| existing::entity(source_conflict::MISSING_EVIDENCE, id, None))
+                    .collect();
+                Err(Outcome::refused(code).blocked_by(refs, None))
             }
             _ => Ok(None),
         },
     )
+}
+
+/// A source conflict `task.retry` found for the held result.
+enum Found {
+    /// Delivery recorded a pull request conflict on the retained head.
+    Recorded(source_conflict::Recorded),
+    /// A migration number the latest synced main already took.
+    Migration(source_conflict::Conflict),
 }
 
 /// The owner's reason with the verified conflict appended, within the recorded bound.
@@ -315,6 +332,25 @@ fn conflict_receipts(c: &source_conflict::Conflict) -> Vec<actions::EntityRef> {
         ));
     }
     receipts
+}
+
+/// The receipt id of [`SOURCE_CONFLICT_RECEIPT`] for a pull request conflict delivery recorded.
+const RECORDED_PULL_REQUEST_CONFLICT: &str = "pull_request_conflict";
+/// The receipt naming the delivery operation that recorded the pull request conflict.
+const SOURCE_CONFLICT_OPERATION_RECEIPT: &str = "source_conflict_operation";
+/// The held result, its retained head, the recorded pull request conflict and the delivery
+/// operation that recorded it (task a0e401db).
+fn recorded_receipts(r: &source_conflict::Recorded) -> Vec<actions::EntityRef> {
+    vec![
+        existing::entity("held_result", r.result, None),
+        existing::entity("retained_head", &r.head, None),
+        existing::entity(
+            SOURCE_CONFLICT_RECEIPT,
+            RECORDED_PULL_REQUEST_CONFLICT,
+            None,
+        ),
+        existing::entity(SOURCE_CONFLICT_OPERATION_RECEIPT, r.operation, None),
+    ]
 }
 
 /// A disposition ends the lineage. The boolean identifies an expired result
@@ -1100,15 +1136,19 @@ async fn execute(
             .await;
         }
         let recorded_conflict = held_conflict_needs_worker(state, task).await?;
-        let conflict = if p.fresh || recorded_conflict {
+        let found = if p.fresh || recorded_conflict {
             None
         } else {
             match held_source_conflict(state, request, &p, task).await? {
-                Ok(conflict) => conflict,
+                Ok(found) => found,
                 Err(refusal) => return Ok(refusal),
             }
         };
-        let source_conflict = recorded_conflict || conflict.is_some();
+        let source_conflict = recorded_conflict || found.is_some();
+        let conflict = match &found {
+            Some(Found::Migration(conflict)) => Some(conflict),
+            _ => None,
+        };
         let worker_repair = source_conflict || exhausted || retained;
         // A held result whose attempt sits on a node with no fresh slot report: no worker
         // reports or settles it again, so a delivery rerun alone would only hold it again.
@@ -1337,8 +1377,14 @@ async fn execute(
         let created = replacement::release_counted(state, task, r, None, owner_operation).await?;
         let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
         let mut outcome = released_by(&mut conn, p.operation_id, r.predecessor, created).await?;
-        if let Some(conflict) = conflict.as_ref().filter(|_| created) {
-            outcome.receipt_refs.extend(conflict_receipts(conflict));
+        match found.as_ref().filter(|_| created) {
+            Some(Found::Migration(conflict)) => {
+                outcome.receipt_refs.extend(conflict_receipts(conflict));
+            }
+            Some(Found::Recorded(recorded)) => {
+                outcome.receipt_refs.extend(recorded_receipts(recorded));
+            }
+            None => {}
         }
         with_admission_wait(&mut conn, task, (state.clock)(), outcome).await
     };
