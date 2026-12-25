@@ -98,6 +98,11 @@ async fn main() -> std::process::ExitCode {
     }
     let (spool, poll) = (Spool::new(&config.spool_dir), config.poll_secs);
     let owner = config.private_repository_owner.clone();
+    #[cfg(unix)]
+    let (reclaim, command_timeout) = (
+        config.reclaim.clone(),
+        Duration::from_secs(config.command_timeout_secs),
+    );
     let host = match CommandHost::new(config) {
         Ok(host) => host,
         Err(error) => {
@@ -112,6 +117,13 @@ async fn main() -> std::process::ExitCode {
             && let Err(error) = aq_host_control::repositories::create_waiting(&spool, owner).await
         {
             tracing::error!(%error, "private repository request failed");
+        }
+        #[cfg(unix)]
+        if let Err(error) =
+            aq_host_control::reclaim::reclaim_waiting(&spool, reclaim.as_ref(), command_timeout)
+                .await
+        {
+            tracing::error!(%error, "disk reclaim order failed");
         }
         if args.once {
             return std::process::ExitCode::SUCCESS;

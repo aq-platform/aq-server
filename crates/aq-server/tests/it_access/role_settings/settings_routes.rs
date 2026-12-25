@@ -369,6 +369,9 @@ async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
         "mail_retained_messages": 5000, "server_restart_enabled": 0,
         "server_deploy_enabled": 0, "host_exec_enabled": 0, "server_control_cooldown_ms": 300000,
         "server_control_health_timeout_ms": 120000, "server_control_timeout_ms": 1800000,
+        "health_build_behind_ms": 86400000, "health_slot_held_ms": 3600000,
+        "health_lost_work_ms": 86400000, "health_disk_free_bytes": 68719476736u64,
+        "reclaim_interval_ms": 600000, "reclaim_dumps_kept": 3, "reclaim_old_ms": 86400000,
         "github_profile": null, "github_projects_enabled": false});
     let (status, body) = f.owner().get(PATH).await;
     assert_eq!(status, StatusCode::OK, "{body}");

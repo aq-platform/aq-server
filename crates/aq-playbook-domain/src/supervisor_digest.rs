@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 #[cfg(feature = "project_environments")]
 pub mod environment_capacity;
+pub mod health;
 pub mod store;
 
 #[derive(Clone, Copy)]
@@ -245,6 +246,8 @@ pub struct Sources {
     pub supervisors: Vec<SupervisorState>,
     pub retries: Vec<SupervisorRetries>,
     pub credentials: Vec<CredentialNeedsReload>,
+    /// The standing health check's rows.
+    pub health: health::Health,
 }
 
 /// The signals of design §7.2, in the order a digest lists them.
@@ -254,6 +257,7 @@ pub enum Signal {
     DefaultBranchRed,
     Supervisor,
     Credential,
+    Health,
     RepeatedFailure,
     OperationRunning,
     Hold,
@@ -275,6 +279,7 @@ impl Signal {
             Self::DefaultBranchRed => "Default branch red",
             Self::Supervisor => "Supervisors failed or silent",
             Self::Credential => "Provider logins needing a reload",
+            Self::Health => "Standing health checks",
             Self::RepeatedFailure => "Steps failing repeatedly",
             Self::OperationRunning => "Operations stuck running",
             Self::Hold => "Holds",
@@ -299,6 +304,8 @@ impl Signal {
             Self::Supervisor => "supervisors failed or silent",
             Self::Credential if one => "provider login needing a reload",
             Self::Credential => "provider logins needing a reload",
+            Self::Health if one => "standing health check failing",
+            Self::Health => "standing health checks failing",
             Self::RepeatedFailure if one => "step failing repeatedly",
             Self::RepeatedFailure => "steps failing repeatedly",
             Self::OperationRunning if one => "operation stuck running",
@@ -653,6 +660,7 @@ fn project_findings(
     for c in sources.completions.iter().filter(|c| mine(c.project)) {
         throughput(out, Some(c.project), (c.recent, c.baseline), limits);
     }
+    health::project_findings(out, now, &sources.health, mine);
 }
 
 fn observation_quota_finding(out: &mut Vec<Finding>, a: &ActiveAttempt, sources: &Sources) -> bool {
@@ -805,6 +813,7 @@ fn fleet_findings(out: &mut Vec<Finding>, now: i64, settings: &Settings, sources
             format!("node {node}: {detail}"),
         ));
     }
+    health::fleet_findings(out, now, &settings.limits, &sources.health);
     for c in &sources.credentials {
         let (provider, account) = (clean(&c.provider), clean(&c.account_reference));
         out.push(finding(

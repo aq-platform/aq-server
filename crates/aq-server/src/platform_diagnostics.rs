@@ -17,6 +17,9 @@
 //! `delivery_dispatch` holds the delivery dispatcher's own lines
 //! ([`DISPATCH_TARGET`]): one per pass (tick, kept apart so passes do not
 //! push out the rest), and one per claimed result or operation and per failure.
+//!
+//! `health` holds the standing health check's findings, the ones every
+//! supervisor digest checks (`aq_playbook_domain::supervisor_digest::health`).
 use crate::{AppState, authz::RequireOwner, error::AppError};
 use aq_role_settings::supervisor::SupervisorLimits;
 use axum::{Json, Router, extract::State, routing::get};
@@ -383,6 +386,21 @@ async fn read(
     diagnostics["upload_refusals"] = state.store.admission.upload_refusals().diagnostics();
     diagnostics["aq_git_bundles"] =
         crate::profiled_execution::source_exports::deletions::diagnostics(&state).await?;
+    let now_ms = (state.clock)().timestamp_millis();
+    let offline_ms = state.config.workers.offline_after_secs.saturating_mul(1000);
+    let mut conn = pool.acquire().await.map_err(crate::error::db)?;
+    let health = aq_playbook_domain::supervisor_digest::health::read(
+        &mut conn,
+        now_ms,
+        &limits,
+        now_ms.saturating_sub(i64::try_from(offline_ms).unwrap_or(i64::MAX)),
+    )
+    .await
+    .map_err(|error| {
+        tracing::warn!(%error, "standing health check unavailable");
+        AppError::Internal
+    })?;
+    diagnostics["health"] = json!(health);
     Ok(Json(diagnostics))
 }
 

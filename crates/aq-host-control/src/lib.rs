@@ -18,6 +18,7 @@
 //! - [`host`]: the executor's steps as configured commands and an HTTP health check.
 //! - [`output`]: a failed command's receipt detail: command, exit, redacted output tail.
 //! - [`rollout`]: a failed supervisor rollout's probe and redacted log tail.
+//! - [`reclaim`]: a disk reclaim order: what the host may delete, and its answer.
 pub mod ancestry;
 pub mod config;
 pub mod exec;
@@ -26,6 +27,8 @@ pub mod guard;
 pub mod host;
 pub mod output;
 pub mod protocol;
+#[cfg(unix)]
+pub mod reclaim;
 pub mod repositories;
 pub mod rollout;
 pub mod settle;

@@ -86,6 +86,10 @@ pub struct HostConfig {
     pub private_repository_owner: Option<String>,
     /// Optional local socket for the separately isolated host shell.
     pub exec: Option<crate::exec::Config>,
+    /// Opt in to disk reclaim orders: what this host may delete (see
+    /// [`crate::reclaim`]). Absent: an order is answered `not_configured`.
+    #[cfg(unix)]
+    pub reclaim: Option<crate::reclaim::Config>,
 }
 fn five() -> u64 {
     5
@@ -117,6 +121,10 @@ impl HostConfig {
         }
         if config.build_log.as_ref().is_some_and(|p| !p.is_absolute()) {
             return Err("build_log must be an absolute path".into());
+        }
+        #[cfg(unix)]
+        if let Some(reclaim) = &config.reclaim {
+            reclaim.validate()?;
         }
         Ok(config)
     }

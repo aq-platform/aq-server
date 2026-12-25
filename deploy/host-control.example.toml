@@ -37,3 +37,13 @@ rollback = ["/usr/local/bin/aq-host-rollback"]   # same, with $AQ_HOST_PREVIOUS_
 # credential_paths = ["/etc/aq/credentials", "/etc/aq/credentials/codex-auth.json"]
 # timeout_secs = 30
 # allow_sudo = false
+
+# Optional: what a disk reclaim order may delete on this host. The policy (how
+# many dumps stay, how old is old) comes with the order from the supervisor
+# Settings. See docs/operations/health-and-disk-reclaim.md.
+# [reclaim]
+# volume = "/srv/aq"
+# worktree_roots = ["/srv/aq/worktrees"]
+# dump_dirs = ["/srv/aq/deploy-backups"]
+# live_paths = ["/usr/local/bin/aq-host-live-paths"]
+# images = ["docker", "image", "prune", "--all", "--force", "--filter", "until={old_hours}h"]

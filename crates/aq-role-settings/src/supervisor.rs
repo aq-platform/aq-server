@@ -10,6 +10,7 @@ const SECOND_MS: u64 = 1000;
 const HOUR_MS: u64 = 60 * 60 * SECOND_MS;
 const DAY_MS: u64 = 24 * HOUR_MS;
 const WEEK_MS: u64 = 7 * DAY_MS;
+const GIB: u64 = 1024 * 1024 * 1024;
 
 macro_rules! limits {
     ($($(#[$doc:meta])* $name:ident: $default:expr, $least:expr, $most:expr;)*) => {
@@ -123,6 +124,26 @@ limits! {
     /// How long the host has for a whole operation (a deploy builds first)
     /// before the operation ends as `host_timeout`.
     server_control_timeout_ms: 1_800_000, 60 * SECOND_MS, DAY_MS;
+    /// How long a running program (the server, a worker) may be behind its
+    /// main branch before the health check lists it; 0 is off.
+    health_build_behind_ms: DAY_MS, 0, 4 * WEEK_MS;
+    /// How long a worker may hold a slot before the health check lists it; 0 is off.
+    health_slot_held_ms: HOUR_MS, 0, WEEK_MS;
+    /// How long the health check lists a run that lost unpushed work or ended
+    /// with no result report; 0 is off.
+    health_lost_work_ms: DAY_MS, 0, 4 * WEEK_MS;
+    /// Free disk bytes below which the health check lists a host and AQ orders
+    /// a reclaim; 0 is off. Keep it well above the node limit
+    /// `sandbox_headroom_bytes`, below which no agent starts.
+    health_disk_free_bytes: 64 * GIB, 0, i64::MAX as u64;
+    /// The least time from one disk reclaim order to the next; 0 orders none.
+    reclaim_interval_ms: 600_000, 0, WEEK_MS;
+    /// Pre-deploy database dumps a reclaim keeps in each dump folder, newest
+    /// first; 0 deletes none.
+    reclaim_dumps_kept: 3, 0, 1000;
+    /// How long a build folder must be idle, and how old an image must be,
+    /// before a reclaim deletes it; 0 deletes neither.
+    reclaim_old_ms: DAY_MS, 0, 4 * WEEK_MS;
 }
 
 impl SupervisorLimits {
@@ -303,6 +324,13 @@ mod tests {
             "server_deploy_enabled",
             "host_exec_enabled",
             "server_control_cooldown_ms",
+            "health_build_behind_ms",
+            "health_slot_held_ms",
+            "health_lost_work_ms",
+            "health_disk_free_bytes",
+            "reclaim_interval_ms",
+            "reclaim_dumps_kept",
+            "reclaim_old_ms",
         ];
         let whole = serde_json::to_value(SupervisorLimits::default()).unwrap();
         for field in whole
