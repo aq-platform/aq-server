@@ -57,6 +57,8 @@ jobs:
           fi
       - name: Verify Cargo discovers integration test entry points
         run: python3 scripts/check-test-targets.py
+      - name: Refuse assertions on how long something took
+        run: python3 scripts/test-timing-assertions.py
       - name: Verify migration numbering and parallel additions
         run: |
           python3 scripts/test-migration-catalog.py

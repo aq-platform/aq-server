@@ -81,6 +81,11 @@ again. Follow them in interactive sessions and in AQ task sessions.
   migrations are also serialized across processes by an advisory lock
   (`test_support::migration_slot`), because concurrent fresh migrations
   overflow PostgreSQL's shared lock table (error 53200).
+- **No test asserts how long something took.** `assert!(started.elapsed() <
+  limit)` fails on a busy machine, not on wrong code. Wait on a condition, or
+  pause the clock (`#[tokio::test(start_paused = true)]`) and `assert_eq!` the
+  exact time. `python3 scripts/check-timing-assertions.py` refuses such an
+  assert in CI; a wait loop (`if started.elapsed() < RUN_TIMEOUT`) passes.
 - **Doctests** are not run by nextest. CI runs `cargo test --workspace --doc`.
 - **Process-wide state is shared by a whole group under `cargo test`.** The
   modules of one binary run as threads of one process, so a `static`, an
