@@ -32,15 +32,8 @@ pub async fn limits(conn: &mut sqlx::PgConnection, priors: &[Prior]) -> Result<L
 /// refuse the task again on every poll.
 pub async fn under_retry_limit(pool: &sqlx::PgPool, task: Uuid) -> Result<bool, AppError> {
     let mut conn = pool.acquire().await.map_err(internal)?;
-    let held_at: Option<Option<i64>> = sqlx::query_scalar(
-        "SELECT (ends_on->>'value')::bigint FROM task_holds_current WHERE task_id=$1 AND ends_on->>'on'=$2",
-    )
-    .bind(task)
-    .bind(aq_machine_control::holds::LIMIT_OR_INPUT)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(internal)?;
-    let Some(held_at) = held_at else {
+    let held_at = aq_machine_control::holds::retry_limit_held_at(&mut conn, task).await;
+    let Some(held_at) = held_at.map_err(internal)? else {
         return Ok(false);
     };
     let counts = super::no_grant::attempt_counts_locked(&mut conn, task).await?;

@@ -457,7 +457,7 @@ const INPUT_WORDS: &str = "the task's input changes: an edit of its text, criter
 /// once the task's count is under it, never on a change of its value alone.
 const RETRY_SETTING: &str = "max_attempts";
 /// The `ends_on` kind of a retry-budget hold.
-pub const LIMIT_OR_INPUT: &str = "limit_or_input";
+const LIMIT_OR_INPUT: &str = "limit_or_input";
 
 /// The Selection Setting a limit hold is under.
 fn setting_of(code: &str) -> Option<&'static str> {
@@ -697,6 +697,24 @@ pub async fn recheck(
         .inspect_err(|e| tracing::warn!(%task, error = ?e, "task hold not rechecked"))
         .ok()
         .flatten()
+}
+
+/// The value of [`RETRY_SETTING`] that `task`'s current [`LIMIT_OR_INPUT`] hold was recorded at
+/// (inner None: the Setting's default). None without such a hold.
+pub async fn retry_limit_held_at(
+    conn: &mut PgConnection,
+    task: Uuid,
+) -> Result<Option<Option<i64>>, Error> {
+    if format(conn).await? < SELF_CLEARING_FORMAT {
+        return Ok(None);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT (ends_on->>'value')::bigint FROM task_holds_current WHERE task_id=$1 AND ends_on->>'on'=$2",
+    )
+    .bind(task)
+    .bind(LIMIT_OR_INPUT)
+    .fetch_optional(conn)
+    .await?)
 }
 
 async fn clear_ended(
