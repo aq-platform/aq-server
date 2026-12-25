@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 mod deliverable;
 mod recorded_merge;
-pub use aq_delivery::result_guard::{ACTORLESS_LINEAGE, OWNER_DRAFT};
+pub use aq_delivery::result_guard::{ACTORLESS_LINEAGE, OWNER_DRAFT, PR_IN_MERGE_QUEUE};
 pub use deliverable::*;
 pub use recorded_merge::*;
 

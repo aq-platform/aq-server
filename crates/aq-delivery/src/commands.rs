@@ -151,6 +151,9 @@ pub struct Completion {
     pub lfs_failure: Option<&'static str>,
     /// Ancestry of the pull request head whose required checks passed.
     pub head_evidence: Option<Box<HeadEvidence>>,
+    /// Why the remote refused a push, bounded and redacted
+    /// ([`rejection_class`]), kept with the operation as `rejection_class`.
+    pub rejection_class: Option<&'static str>,
 }
 impl Completion {
     pub fn new(outcome: &'static str, output: Value) -> Self {
@@ -162,6 +165,7 @@ impl Completion {
             detail: None,
             lfs_failure: None,
             head_evidence: None,
+            rejection_class: None,
         }
     }
     fn behind_base() -> Self {
@@ -328,6 +332,34 @@ fn failure_diagnostic(failure: &git::GitFailure) -> &'static str {
         ("protocol", _) => "git_protocol",
         _ => "git_error",
     }
+}
+
+/// The bounded classes a refused push is recorded under. aq-git's own
+/// classification (`publication_rejection_classification_v1`) is kept when it
+/// names one of them; any other value it reports is `unknown`. Delivery adds
+/// [`crate::queue_lock::MERGE_QUEUE_LOCKED`] from the forge, and
+/// `unclassified` when neither says more. Never raw remote text.
+pub fn rejection_class(class: &str) -> &'static str {
+    [
+        "non_fast_forward",
+        "stale_lease",
+        "hook_declined",
+        "protected_branch",
+        "permission",
+        crate::queue_lock::MERGE_QUEUE_LOCKED,
+        "unclassified",
+    ]
+    .into_iter()
+    .find(|known| *known == class)
+    .unwrap_or("unknown")
+}
+
+/// aq-git's class of a push the remote refused, when its answer carried one.
+fn failure_rejection_class(failure: &git::GitFailure) -> Option<&'static str> {
+    (failure.code == "rejected")
+        .then(|| failure.details["rejection_class"].as_str())
+        .flatten()
+        .map(rejection_class)
 }
 
 fn lfs_failure(failure: &git::GitFailure) -> Option<&'static str> {
@@ -588,6 +620,7 @@ impl Delivery {
             Err(e) => Completion {
                 diagnostic: Some(failure_diagnostic(&e)),
                 lfs_failure: lfs_failure(&e),
+                rejection_class: failure_rejection_class(&e),
                 ..Completion::refused("unreachable")
             },
         };

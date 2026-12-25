@@ -559,6 +559,45 @@ finished pull request as above. `result.publication.redispatch` takes no
 branch name: delivery always publishes to the task branch `aq/<task>` and opens
 a new pull request for it, so a fresh branch name is not needed.
 
+## A new result while the pull request is in the merge queue
+
+Task 36719f1d (live 2026-12-25, task ab649eb5, PR #1142): the merge queue held
+the pull request at head 618ed1b8 when the task's next result (c75c398d) was
+ready. GitHub refuses every push to a queued pull request's branch, so five
+publications under lease 618ed1b8 were refused as `remote_rejected` /
+`unreachable`, and the queue kept testing the stale head until the global
+supervisor ran `pull_request.dequeue`.
+
+Before it dispatches `branch.publish` for a result whose task has a pull
+request, the host reads that pull request and its merge queue entry:
+
+- **Queued at the head AQ last published for the task** (the lease), or the
+  owner or a supervisor requested this publication with
+  `result.publication.redispatch`: the new result supersedes the queued head.
+  Delivery dequeues it, records the withdrawal (`delivery_queue_withdrawals`,
+  reason `superseded_by_new_result`, a task comment and the
+  `aq_merge_gate_withdrawal` readiness reason) and publishes on its next pass.
+  The new head goes through the normal checks and merge, which enqueue it
+  again. An AQ withdrawal is not an owner or supervisor dequeue: it fences no
+  head and needs no `task.retry` with enqueue.
+- **Queued at any other head**, or GitHub refused AQ's dequeue: no push is
+  sent. The result is held `pr_branch_in_merge_queue`. The hold's detail names
+  the pull request, the queued head and the new head. The hold reaches the
+  project supervisor and then the global supervisor. AQ asks GitHub again on its
+  delivery interval and publishes by itself once the pull request leaves the
+  queue. A supervisor can run `pull_request.dequeue` for the pull request, or
+  `result.publication.redispatch` for the result, which lets delivery dequeue
+  the stale head and publish.
+
+If the forge cannot be read, the push is sent as before. A push the remote
+refuses keeps its `remote_rejected` answer note and records a bounded
+`rejection_class` on the operation, which `result.publication.show` returns:
+aq-git's class when it reports one (`non_fast_forward`, `stale_lease`,
+`hook_declined`, `protected_branch`, `permission`), `merge_queue_locked` when
+the forge shows the pull request queued at another head (the result is then
+held `pr_branch_in_merge_queue` as above), otherwise `unclassified`. Any other
+value is `unknown`. Raw remote text is never recorded.
+
 ## Open a fresh PR for an already published result
 
 The owner, global supervisor, or supervisor of the named project can run

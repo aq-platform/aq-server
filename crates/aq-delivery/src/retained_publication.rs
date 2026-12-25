@@ -53,6 +53,24 @@ pub struct Identity {
     pub pin_candidate: Option<Uuid>,
 }
 impl Identity {
+    /// This result's publication `operation`, for the merge queue check.
+    pub(crate) fn queue_publication<'a>(
+        &'a self,
+        operation: Uuid,
+        request: &'a Value,
+        explicit: bool,
+    ) -> crate::queue_lock::Publication<'a> {
+        crate::queue_lock::Publication {
+            operation,
+            request,
+            project: self.project_id,
+            task: self.task_id,
+            attempt: self.attempt_id,
+            report: self.report_id,
+            head: &self.head,
+            explicit,
+        }
+    }
     pub(crate) fn candidate(&self) -> Option<CheckpointCandidate<'_>> {
         if let Some(id) = self.pin_candidate {
             return Some(CheckpointCandidate {
@@ -255,6 +273,11 @@ pub fn pre_dispatch_issue(note: &str) -> Option<(&'static str, &'static str, &'s
             "The result's attempt lineage lacks a recorded owner or supervisor action",
             review,
         ),
+        crate::queue_lock::PR_IN_MERGE_QUEUE => (
+            crate::queue_lock::PR_IN_MERGE_QUEUE,
+            "The task's pull request is in the merge queue at another head, and GitHub refuses pushes to a queued pull request's branch; the delivery hold's detail names the pull request and both heads",
+            "AQ publishes by itself once the pull request leaves the merge queue. A supervisor can run pull_request.dequeue for it, or result.publication.redispatch for this result to let delivery dequeue the stale head and publish.",
+        ),
         _ => return None,
     })
 }
@@ -297,9 +320,15 @@ fn summary(id: Uuid, status: &str, request: &Value, output: &Value) -> Value {
     let reason = output["reason"]
         .as_str()
         .filter(|s| matches!(*s, "no_branch" | "no_access" | "unreachable"));
+    // Task 36719f1d: the bounded class delivery recorded for a refused push.
+    let rejection_class = request["rejection_class"]
+        .as_str()
+        .filter(|_| status == Some("refused"))
+        .map(crate::commands::rejection_class);
     let mut summary = json!({"operation_id":id,"status":status,"expected_old":oid(&request["expected_old"]),
         "head":oid(&request["result_head"]),"diagnostic":diagnostic,
-        "reason":reason,"rejection_detail":"Raw remote rejection text is not exposed by this host; do not infer a permission change from this diagnostic."});
+        "reason":reason,"rejection_class":rejection_class,
+        "rejection_detail":"Raw remote rejection text is not exposed by this host; do not infer a permission change from this diagnostic."});
     if let Some((code, cause, action)) = pre_dispatch {
         summary["blocking_reason"] = json!(code);
         summary["cause"] = json!(cause);
@@ -1311,6 +1340,16 @@ async fn redispatch(
         .await?;
         return Ok(Some(completion(OWNER_DRAFT)));
     }
+    // Task 36719f1d: an automatic redispatch onto a pull request queued at
+    // another head is refused by the forge as well; dequeue or hold first.
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let publication =
+        identity.queue_publication(frozen.operation, frozen.request, authorized.is_some());
+    if let Some(Step::Done(held)) =
+        crate::queue_lock::before_dispatch(db, (delivery, target), &publication, now_ms).await?
+    {
+        return Ok(Some(held));
+    }
     // Committed before Git is called, under the same lock as the first dispatch.
     let mut tx = pool.begin().await?;
     lock_publication(&mut tx, identity.report_id).await?;
@@ -1334,7 +1373,7 @@ async fn redispatch(
     if !inserted {
         return Ok(None);
     }
-    let step = delivery
+    let mut step = delivery
         .branch_publish_from(
             TaskOperation::new(frozen.operation, target, identity.task_id),
             lease,
@@ -1342,6 +1381,16 @@ async fn redispatch(
             identity.candidate(),
         )
         .await;
+    if let Step::Done(completion) = &mut step {
+        crate::queue_lock::classify_refusal(
+            db,
+            (delivery, target),
+            &publication,
+            completion,
+            now_ms,
+        )
+        .await?;
+    }
     Ok(Some(match step {
         Step::Done(completion) => completion,
         Step::Retry(_) => Completion {
@@ -1565,7 +1614,7 @@ pub async fn authorize_redispatch_for(
     // Only an explicit publication request can clear a protected result hold.
     let cleared = sqlx::query(
         "DELETE FROM delivery_decisions WHERE result_id=$1 AND task_id=$2 AND decision='held'
-         AND (reason IN ($3,$4) OR ($5 AND reason IN ($6,$7,$8))
+         AND (reason IN ($3,$4) OR ($5 AND reason IN ($6,$7,$8,$10))
              OR ($9 AND reason='policy'))",
     )
     .bind(identity.report_id)
@@ -1577,6 +1626,7 @@ pub async fn authorize_redispatch_for(
     .bind(crate::result_guard::ACTORLESS_LINEAGE)
     .bind(HOST_REFUSAL_HOLD)
     .bind(repaired)
+    .bind(crate::queue_lock::PR_IN_MERGE_QUEUE)
     .execute(&mut *tx)
     .await?
     .rows_affected()
@@ -1686,6 +1736,23 @@ mod tests {
         assert_eq!(evidence["head"], request["result_head"]);
         assert_eq!(evidence["diagnostic"], "remote_rejected");
         assert_eq!(evidence["reason"], "unreachable");
+        assert!(evidence["rejection_class"].is_null());
+        // Task 36719f1d: the recorded class, bounded; never other text.
+        for (recorded, shown) in [
+            ("merge_queue_locked", "merge_queue_locked"),
+            ("remote: private hook text", "unknown"),
+        ] {
+            let mut classified = request.clone();
+            classified["rejection_class"] = json!(recorded);
+            let evidence = summary(
+                Uuid::new_v4(),
+                "refused",
+                &classified,
+                &json!({"reason":"unreachable"}),
+            );
+            assert_eq!(evidence["rejection_class"], shown);
+            assert_eq!(evidence["diagnostic"], "remote_rejected");
+        }
         let mut held = request;
         held["answer_note"] = json!("publication_indeterminate");
         assert_eq!(
@@ -1705,6 +1772,7 @@ mod tests {
                 crate::result_guard::OWNER_DRAFT,
                 "result.publication.redispatch",
             ),
+            (crate::queue_lock::PR_IN_MERGE_QUEUE, "pull_request.dequeue"),
         ] {
             let request = json!({"answer_note":format!("publication_not_dispatched: {detail}")});
             let evidence = summary(operation, "refused", &request, &output);

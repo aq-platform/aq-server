@@ -849,6 +849,17 @@ pub async fn run_step(
                     Step::Done(retained_publication::pre_dispatch_refusal(
                         result_guard::OWNER_DRAFT,
                     ))
+                } else if let Some(step) = crate::queue_lock::before_dispatch(
+                    db,
+                    (delivery, target),
+                    &identity.queue_publication(operation, request, explicit),
+                    now_ms,
+                )
+                .await?
+                {
+                    // Task 36719f1d: GitHub refuses pushes to a queued pull
+                    // request's branch. Dequeue a superseded head or hold.
+                    step
                 } else if !crate::retained_publication::reserve(pool, frozen, target).await? {
                     Step::Done(
                         crate::retained_publication::recover_step(
@@ -857,14 +868,25 @@ pub async fn run_step(
                         .await?,
                     )
                 } else {
-                    delivery
+                    let mut step = delivery
                         .branch_publish_from(
                             TaskOperation::new(operation, target, identity.task_id),
                             request["expected_old"].as_str(),
                             request["result_head"].as_str(),
                             identity.candidate(),
                         )
-                        .await
+                        .await;
+                    if let Step::Done(completion) = &mut step {
+                        crate::queue_lock::classify_refusal(
+                            db,
+                            (delivery, target),
+                            &identity.queue_publication(operation, request, explicit),
+                            completion,
+                            now_ms,
+                        )
+                        .await?;
+                    }
+                    step
                 };
                 Run {
                     step: Some(step),
@@ -925,6 +947,15 @@ pub async fn run_step(
     let Step::Done(mut completion) = step else {
         return Ok(None);
     };
+    if let Some(class) = completion.rejection_class {
+        // Task 36719f1d: the bounded class of a refused push stays with the
+        // publication record; the answer note keeps its exact diagnostic.
+        sqlx::query("UPDATE playbook_host_operations SET request=request||jsonb_build_object('rejection_class',$2::text) WHERE operation_id=$1 AND status='running'")
+            .bind(operation)
+            .bind(class)
+            .execute(&mut *db)
+            .await?;
+    }
     if command == "pull_request.await_checks" {
         let evidence = match &completion.head_evidence {
             Some(evidence) => json!({"head_evidence":evidence}),

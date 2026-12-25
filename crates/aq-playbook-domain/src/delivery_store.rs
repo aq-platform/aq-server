@@ -18,7 +18,7 @@ use crate::{
     },
     stable_id,
 };
-use aq_delivery::result_guard::{OWNER_DRAFT, end_owner_draft};
+use aq_delivery::result_guard::{OWNER_DRAFT, PR_IN_MERGE_QUEUE, end_owner_draft};
 use aq_playbook_host::model::{EventContract, EventEnvelope};
 use serde_json::Value;
 use sqlx::{Connection, PgConnection, PgPool, Row};
@@ -717,14 +717,14 @@ async fn moved_holds(
     let rows = sqlx::query(
         "SELECT d.task_id,(l.execution_spec#>>'{task,workspace_id}')::uuid AS workspace_id,
          (l.execution_spec#>>'{lifecycle,project_id}')::uuid AS project_id,a.attempt_id,d.result_id,COALESCE(d.reason,'') AS reason,
-         COALESCE(d.facts_digest,'') AS facts_digest,d.reason IS NOT DISTINCT FROM $4 AS owner_draft
+         COALESCE(d.facts_digest,'') AS facts_digest,COALESCE(d.reason=ANY($4),false) AS forge_hold
          FROM delivery_decisions d JOIN profiled_result_heads h ON h.report_id=d.result_id
          JOIN execution_attempts a ON a.attempt_id=h.attempt_id AND a.task_id=d.task_id
          JOIN nodes n ON n.id=a.node_id
          JOIN profiled_launches l ON l.attempt_id=a.attempt_id
          JOIN profiled_authority_hot ah ON ah.attempt_id=a.attempt_id
          LEFT JOIN delivery_tasks t ON t.task_id=d.task_id
-         WHERE d.decision='held' AND (d.facts_digest IS NOT NULL OR d.reason=$4) AND a.holds_task AND n.revoked_at IS NULL
+         WHERE d.decision='held' AND (d.facts_digest IS NOT NULL OR d.reason=ANY($4)) AND a.holds_task AND n.revoked_at IS NULL
          AND ah.state#>>'{stop,kind}'='stopped' AND ah.state->'revoked'='false'::jsonb
          AND ah.state->>'cancellation_id' IS NULL
          AND NOT EXISTS(SELECT 1 FROM profiled_stopped_dispositions x WHERE x.attempt_id=a.attempt_id)
@@ -736,7 +736,7 @@ async fn moved_holds(
     .bind(projects)
     .bind(now_ms.saturating_sub(repeat_ms))
     .bind(i64::from(limit))
-    .bind(OWNER_DRAFT)
+    .bind([OWNER_DRAFT, PR_IN_MERGE_QUEUE])
     .fetch_all(&mut *db)
     .await?;
     let mut moved = Moved::new();
@@ -751,7 +751,9 @@ async fn moved_holds(
         let at = (pending.workspace_id, pending.project_id, pending.task_id);
         let digest = hold_digest(db, operations, at, row.get("reason")).await?;
         checked(db, pending.task_id, now_ms).await?;
-        if row.get("owner_draft") && owner_draft_ended(db, operations, &pending).await {
+        if row.get("forge_hold")
+            && forge_hold_ended(db, operations, &pending, row.get("reason")).await
+        {
             continue;
         }
         if !digest.is_empty() && row.get::<&str, _>("facts_digest") != digest {
@@ -761,19 +763,28 @@ async fn moved_holds(
     Ok(moved)
 }
 
-/// Whether the forge shows the owner draft that holds `pending` gone, which
-/// ends the hold ([`end_owner_draft`]). A forge that does not answer in time
-/// leaves it for the next look.
-async fn owner_draft_ended(
+/// Whether the forge shows the owner draft that holds `pending` gone
+/// ([`end_owner_draft`]), or its pull request out of the merge queue
+/// ([`aq_delivery::queue_lock::end_hold`], task 36719f1d), which ends the hold.
+/// A forge that does not answer in time leaves it for the next look.
+async fn forge_hold_ended(
     db: &mut PgConnection,
     operations: &dyn DeliveryOps,
     pending: &Pending,
+    reason: &str,
 ) -> bool {
+    let queue = reason == PR_IN_MERGE_QUEUE;
     let ended = tokio::time::timeout(Duration::from_secs(2), async {
         let target = operations.target(pending.project_id).await.ok()??;
         let delivery = operations.commands().await?;
         let held = (pending.task_id, pending.result_id);
-        end_owner_draft(db, held, (&delivery, &target)).await.ok()
+        if queue {
+            aq_delivery::queue_lock::end_hold(db, held, (&delivery, &target))
+                .await
+                .ok()
+        } else {
+            end_owner_draft(db, held, (&delivery, &target)).await.ok()
+        }
     });
     matches!(ended.await, Ok(Some(true)))
 }
@@ -1228,6 +1239,19 @@ fn publication_refusal_text(r: &Refusal<'_>) -> String {
 /// latest refused operation, the reason, the pull request and the lease it was
 /// frozen with, and how often and over what window, so that a supervisor can
 /// find the delivery operations of this one result.
+/// The detail of `result`'s [`PR_IN_MERGE_QUEUE`] hold: the pull request, the
+/// queued head and the new head (task 36719f1d).
+pub async fn queue_hold_detail(db: &mut PgConnection, result: Uuid) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT detail FROM delivery_decisions WHERE result_id=$1 AND decision='held' AND reason=$2",
+    )
+    .bind(result)
+    .bind(PR_IN_MERGE_QUEUE)
+    .fetch_optional(db)
+    .await?
+    .flatten())
+}
+
 pub async fn preflight_refusal(db: &mut PgConnection, result: Uuid) -> Result<Option<String>> {
     let refusal = sqlx::query(
         "SELECT o.operation_id,o.output->>'reason' AS reason,o.request->>'expected_old' AS lease,
