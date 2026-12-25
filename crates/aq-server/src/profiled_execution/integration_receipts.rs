@@ -24,7 +24,7 @@ use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
 /// The migration that adds `retained_integration_attempt_receipts`.
-const RECEIPTS_FORMAT: i32 = 368;
+const RECEIPTS_FORMAT: i32 = 378;
 /// The evidence kind settlement records for an applied receipt.
 pub const KIND: &str = "integration_attempt_ci_receipt";
 

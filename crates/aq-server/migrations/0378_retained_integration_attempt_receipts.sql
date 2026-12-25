@@ -19,4 +19,4 @@ CREATE INDEX retained_integration_attempt_receipts_integration
 CREATE TRIGGER retained_integration_attempt_receipts_no_change BEFORE UPDATE OR DELETE
  ON retained_integration_attempt_receipts FOR EACH ROW
  EXECUTE FUNCTION retained_local_integration_immutable();
-UPDATE meta SET value='368' WHERE key='state_format_version';
+UPDATE meta SET value='378' WHERE key='state_format_version';
