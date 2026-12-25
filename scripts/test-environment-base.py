@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The AQ base template's inputs, Dockerfile and `[environment_base]` block, offline."""
+"""The AQ base template's inputs, Dockerfile and Setting value, offline."""
 import hashlib
 import importlib.util
 import io
@@ -9,7 +9,6 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
-import tomllib
 import unittest
 
 spec = importlib.util.spec_from_file_location("environment_base", Path(__file__).with_name("environment-base.py"))
@@ -17,7 +16,7 @@ base = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(base)
 
 ROOT = Path(__file__).resolve().parents[1]
-EXAMPLE = ROOT / "deploy/environment-base.example.toml"
+EXAMPLE = ROOT / "deploy/environment-base.example.json"
 IMAGE = "ghcr.io/aq-platform/aq-base@sha256:" + "a" * 64
 OS = "ghcr.io/aq-platform/aq-base/aq-sandbox-os@sha256:" + "b" * 64
 RUNTIME = "ghcr.io/aq-platform/aq-base/aq-sandbox-runtime@sha256:" + "c" * 64
@@ -33,20 +32,16 @@ def sha(data):
 
 
 class BlockTests(unittest.TestCase):
-    def test_the_block_is_the_servers_environment_base_table(self):
+    def test_the_block_is_the_value_of_the_base_setting(self):
         value = base.base(IMAGE, manifest(("codex", "0.177.3"), ("claude", "2.1.318")))
-        text = base.toml_block(value, commit="d" * 40, os_image=OS, runtime_image=RUNTIME)
-        parsed = tomllib.loads(text)
         # Only the keys aq_environments::commands::Base accepts (deny_unknown_fields).
-        self.assertEqual(parsed, {"environment_base": {
+        self.assertEqual(value, {
             "id": "aq-base", "image": IMAGE,
             "harnesses": [{"harness": "codex", "version": "0.177.3"},
-                          {"harness": "claude", "version": "2.1.318"}]}})
-        self.assertIn(OS, text)
-        self.assertIn("d" * 40, text)
+                          {"harness": "claude", "version": "2.1.318"}]})
 
     def test_the_example_has_the_same_shape_and_the_current_harnesses(self):
-        example = tomllib.loads(EXAMPLE.read_text())["environment_base"]
+        example = json.loads(EXAMPLE.read_text())
         self.assertEqual(set(example), {"id", "image", "harnesses"})
         self.assertEqual(example["id"], base.BASE_ID)
         base.pinned(example["image"], "example")

@@ -6,6 +6,8 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tower::ServiceExt;
 
+#[path = "workspace_requests/binding_edit.rs"]
+mod binding_edit;
 #[path = "workspace_requests/refresh.rs"]
 mod refresh;
 
@@ -142,6 +144,9 @@ async fn setup(share: Option<&str>) -> Fixture {
                 continue;
             }
             let result = match request["operation"].as_str().unwrap() {
+                // A binding edit of the sibling verifies its repository again.
+                "repo.show" => json!({"repository_id":repository,"binding_generation":1,
+                    "mode":"central","object_format":"sha1"}),
                 "inspect" => json!({"oid":request["params"]["oid"],
                     "tree":{"algorithm":"sha1","hex":"b".repeat(40)}}),
                 "retention.inspect" => {
