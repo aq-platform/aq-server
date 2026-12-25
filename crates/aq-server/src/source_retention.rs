@@ -193,6 +193,7 @@ mod base;
 mod confirmation;
 mod finalize;
 mod reconciliation;
+pub(crate) mod task_ref;
 use aq_delivery::source_transport::{GitManifest, RetentionRecord, successful_reply};
 mod upload;
 use base::{base_download, base_status, provision_base};

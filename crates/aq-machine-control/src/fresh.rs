@@ -23,9 +23,17 @@ pub const HANDOFF_HOLD: &str = "handoff_saved_work_unavailable";
 /// retention handle no longer holds it and neither central aq-git nor the remote has it. Never
 /// started from another base silently; an owner fresh start is the explicit exit.
 pub const SOURCE_HOLD: &str = "replacement_retained_source_unrecoverable";
+/// A retained integration whose attempt is exhausted and whose task ref central aq-git lost,
+/// with no retained checkpoint left to recreate it: an unrecoverable handoff. The offer path
+/// holds it as `retained_integration_attempt_exhausted`; aq-server's retry names this code
+/// only once it found neither the ref nor the artifact, and an owner fresh start is the exit.
+pub const RETAINED_SOURCE_UNRECOVERABLE: &str = "retained_integration_source_unrecoverable";
 
 pub fn supports(code: &str) -> bool {
-    matches!(code, HOLD | UNPUBLISHED_HOLD | HANDOFF_HOLD | SOURCE_HOLD)
+    matches!(
+        code,
+        HOLD | UNPUBLISHED_HOLD | HANDOFF_HOLD | SOURCE_HOLD | RETAINED_SOURCE_UNRECOVERABLE
+    )
 }
 
 /// An owner's fresh start, as recorded.
@@ -221,6 +229,13 @@ mod tests {
         assert!(text.contains("fresh=true"), "{text}");
         assert!(text.chars().count() <= 256, "{text}");
         assert!(holds::is_hold(SOURCE_HOLD));
+        // An exhausted retained integration is a fresh start only once AQ found its task ref
+        // and retained checkpoint both gone (an unrecoverable handoff).
+        assert_eq!(refusal(true, Some(RETAINED_SOURCE_UNRECOVERABLE)), None);
+        let (code, text) = refusal(true, Some("retained_integration_attempt_exhausted")).unwrap();
+        assert_eq!(code, "retained_integration_attempt_exhausted");
+        assert!(text.contains("unrecoverable handoff"), "{text}");
+        assert!(holds::phrase(RETAINED_SOURCE_UNRECOVERABLE).contains("fresh=true"));
         // Other safety holds still refuse a fresh retry.
         assert_eq!(refusal(true, Some(HOLD)), None);
         let (code, text) = refusal(true, Some("stall_quarantined")).unwrap();
