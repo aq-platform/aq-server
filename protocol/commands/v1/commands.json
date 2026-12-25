@@ -20543,6 +20543,128 @@
     {
       "cli": [
         "worker",
+        "check",
+        "cancel"
+      ],
+      "grant": "worker.admin",
+      "kind": "mutation",
+      "name": "worker.check.cancel",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:6166a7746996863d70d2d25f2c6c9aa8ec0411c123cffa6f14f56aa256f1ae69",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "operation_id": {
+                "description": "The check's operation ID, as worker.check.list shows it",
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "description": "Why; recorded in the cancel receipt",
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/worker-checks/{check}/cancel"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:6166a7746996863d70d2d25f2c6c9aa8ec0411c123cffa6f14f56aa256f1ae69",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "operation_id": {
+                "description": "The check's operation ID, as worker.check.list shows it",
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "description": "Why; recorded in the cancel receipt",
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/worker-checks/{check}/cancel"
+          }
+        }
+      },
+      "summary": "Cancel one owner worker check that blocks its node (worker.check.list), by its operation_id, with a reason kept in the receipt. Refuses a check that is progressing (claimed and its receiver still polling) or that already finished. Repeating it answers the same receipt (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "worker",
+        "check",
+        "list"
+      ],
+      "grant": "worker.admin",
+      "kind": "read",
+      "name": "worker.check.list",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/worker-checks"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/worker-checks"
+          }
+        }
+      },
+      "summary": "Owner worker checks queued or running on each node (sandbox startup, receiver update, service restart, slot release): operation_id, kind, requested_by, node_id, boot_id, slot, state, age_ms, the last progress, when it expires (expires_at_ms, expiry_due) and whether it is progressing, plus the latest expiry and cancel receipts. One active check blocks the node's next check, worker.slot.release included; a check with no progress for no_progress_ms, or whose boot is gone, expires by itself (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "worker",
         "drain"
       ],
       "grant": "worker.control",
@@ -21145,7 +21267,7 @@
           }
         }
       },
-      "summary": "Reapprove a stale retained binding, or approve the exact pending source request it names, using an answered owner decision; use an owner-selected question.ask workspace_approval choice at its answered revision, or answer JSON naming action workspace.binding.reapprove and the exact home_project_id, task_id, workspace_id, target_project_id and access",
+      "summary": "Refresh an approved read share to the target's current revision and configured head (re-pins and retains the new commit; repository, generation and access never change), or approve the exact pending source request it names, using an answered owner decision; use an owner-selected question.ask workspace_approval choice at its answered revision, or answer JSON naming action workspace.binding.reapprove and the exact home_project_id, task_id, workspace_id, target_project_id and access",
       "target": {
         "rule": "own"
       }

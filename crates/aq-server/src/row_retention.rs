@@ -15,6 +15,11 @@ pub async fn run(state: crate::AppState, mut stop: tokio::sync::watch::Receiver<
         }
         tokio::select! {
             _ = notices.tick() => {
+                // Worker checks record this server's wall clock, not the test clock.
+                let at = chrono::Utc::now().timestamp_millis();
+                if let Err(error) = aq_manual_sessions::worker_checks::sweep(&state.store.pool, at).await {
+                    tracing::warn!(%error, job = "worker_check_expiry", "worker check expiry deferred");
+                }
                 let start = std::time::Instant::now();
                 let degraded = state.store.admission.telemetry_degraded(telemetry_grace_ms);
                 #[cfg(feature = "project_environments")]
