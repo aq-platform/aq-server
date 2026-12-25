@@ -1197,6 +1197,14 @@ async fn offers(
                 }
                 continue;
             }
+            // Worker repository seeding: not while this node is still seeding
+            // the repository; briefly yield it to a ready peer.
+            let seeding =
+                on_heap(|| crate::repository_seeds::poll_gate(state, auth.id(), &record.binding));
+            if let Some(reason) = seeding.await? {
+                diagnostics.record(None, reason);
+                continue;
+            }
             // The shared cursor serves the next worker poll. If this poll
             // rejected a candidate during assembly, exhaust the other eligible
             // tasks on its page before moving on.

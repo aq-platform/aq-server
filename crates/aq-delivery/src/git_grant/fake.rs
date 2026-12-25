@@ -77,6 +77,8 @@ impl FakeGitHttp {
         let root = dir.join("git-http-repositories");
         let bare = root.join(repository.to_string());
         git(&bare, &["config", "http.receivepack", "true"]);
+        // aq-git serves partial (`--filter=blob:none`) fetches.
+        git(&bare, &["config", "uploadpack.allowFilter", "true"]);
         let socket = dir.join("git-http.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let seen = Arc::new(Mutex::new(vec![]));
@@ -182,6 +184,9 @@ async fn backend(root: PathBuf, parts: &http::request::Parts, body: Bytes) -> Ve
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    if !header(parts, "git-protocol").is_empty() {
+        command.env("GIT_PROTOCOL", header(parts, "git-protocol"));
+    }
     if !header(parts, "content-encoding").is_empty() {
         command.env("HTTP_CONTENT_ENCODING", header(parts, "content-encoding"));
     }

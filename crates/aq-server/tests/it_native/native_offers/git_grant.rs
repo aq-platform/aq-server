@@ -899,6 +899,8 @@ mod try_ref {
     }
 }
 
+#[path = "git_grant/seeding.rs"]
+mod seeding;
 #[path = "git_grant/source_inventories.rs"]
 mod source_inventories;
 #[path = "git_grant/submodule_mappings.rs"]

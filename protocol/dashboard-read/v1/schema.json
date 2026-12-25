@@ -2581,6 +2581,40 @@
       ],
       "type": "object"
     },
+    "NodeRepository": {
+      "additionalProperties": false,
+      "description": "One repository a node holds or is seeding in the background.",
+      "properties": {
+        "bytes": {
+          "description": "Bytes the repository holds on the node.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "partial": {
+          "description": "A blob-less (partial) clone.",
+          "type": "boolean"
+        },
+        "reported_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "repository_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/RepositoryReadiness"
+        }
+      },
+      "required": [
+        "repository_id",
+        "state",
+        "partial",
+        "bytes",
+        "reported_at"
+      ],
+      "type": "object"
+    },
     "NodeSlots": {
       "additionalProperties": false,
       "description": "A node's slots: `total`/`idle` are null when no backend advertises them.",
@@ -4005,6 +4039,14 @@
         "ready",
         "unavailable",
         "unreported"
+      ],
+      "type": "string"
+    },
+    "RepositoryReadiness": {
+      "description": "`seeding`: not admissible on the node yet; `ready`: preferred by routing.",
+      "enum": [
+        "seeding",
+        "ready"
       ],
       "type": "string"
     },
@@ -5989,6 +6031,13 @@
         "node": {
           "$ref": "#/$defs/EntityRef",
           "description": "Entity type `worker`."
+        },
+        "repositories": {
+          "description": "Repository seeding on the node (`POST /v1/git/seeds`): its current\nreport, one entry per repository. Empty when the node reports none.",
+          "items": {
+            "$ref": "#/$defs/NodeRepository"
+          },
+          "type": "array"
         },
         "sandbox_template_inventory": {
           "$ref": "#/$defs/SandboxTemplateInventory",

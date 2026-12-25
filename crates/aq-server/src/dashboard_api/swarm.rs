@@ -74,6 +74,7 @@ pub(super) async fn swarm(
         state.store.inventory_diagnostics.annotate(&mut data);
         crate::machine_cli::annotate(&mut *state.store.pool.acquire().await?, &mut data, now)
             .await?;
+        repositories(&mut *state.store.pool.acquire().await?, &mut data).await?;
         Ok(data)
     })
     .await?;
@@ -225,4 +226,36 @@ async fn history_snapshot(
         staging = Some((limits.max_staging_bytes, limits.max_bundle_bytes));
     }
     Ok(aq_history_caps::Snapshot::new(now, staging))
+}
+
+/// Each node's current repository seeding report (`POST /v1/git/seeds`).
+async fn repositories(conn: &mut sqlx::PgConnection, data: &mut Swarm) -> Result<()> {
+    use crate::repository_seeds::{SeedState, current};
+    use aq_dashboard_contract::{NodeRepository, RepositoryReadiness};
+    let nodes: Vec<Uuid> = (data.machines.iter())
+        .flat_map(|m| &m.nodes)
+        .map(|n| n.node.id)
+        .collect();
+    if nodes.is_empty() {
+        return Ok(());
+    }
+    let reports = current(conn, &nodes, None).await?;
+    for node in data.machines.iter_mut().flat_map(|m| &mut m.nodes) {
+        node.repositories = (reports.iter())
+            .filter(|r| r.node_id == node.node.id)
+            .map(|r| {
+                Ok(NodeRepository {
+                    repository_id: r.repository_id,
+                    state: match r.state {
+                        SeedState::Seeding => RepositoryReadiness::Seeding,
+                        SeedState::Ready => RepositoryReadiness::Ready,
+                    },
+                    partial: r.partial,
+                    bytes: r.bytes,
+                    reported_at: super::service::timestamp(r.reported_at_ms)?,
+                })
+            })
+            .collect::<Result<_>>()?;
+    }
+    Ok(())
 }
