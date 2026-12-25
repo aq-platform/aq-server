@@ -54,10 +54,12 @@ Report the updated head on success and leave the original head otherwise.
 
 ## Land
 
-For an empty list skip the checks request. Otherwise allow thirty minutes
-for all required checks. Reread before merging and require the same task
-revision and expected head. Use a merge commit. Report failed checks, conflicts,
-closure, timeouts and refused merges separately.
+For an empty list skip the checks request. Otherwise wait
+longest_check_wait_ms (the project's facts, handed in by the parent) for all
+required checks. The host ends that wait itself: allow six hours for its
+answer. Reread before merging and require the same task revision and
+expected head. Use a merge commit. Report failed checks, conflicts, closure,
+timeouts and refused merges separately.
 
 ## Send back
 

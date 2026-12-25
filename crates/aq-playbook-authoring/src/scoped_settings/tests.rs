@@ -197,11 +197,11 @@ fn one_playbook_reads_two_projects_check_names() {
     run_shared_playbook(&[
         (
             Uuid::from_u128(1),
-            json!({"project_id":Uuid::from_u128(1),"required_checks":["correctness"],"renumber_migrations":false,"repository":"org/repo-a","max_returns":3,"max_check_runs":5}),
+            json!({"project_id":Uuid::from_u128(1),"required_checks":["correctness"],"renumber_migrations":false,"repository":"org/repo-a","max_returns":3,"max_check_runs":5,"longest_check_wait_ms":3_600_000}),
         ),
         (
             Uuid::from_u128(2),
-            json!({"project_id":Uuid::from_u128(2),"required_checks":["check","deployment"],"renumber_migrations":true,"repository":"org/repo-b","max_returns":0,"max_check_runs":1}),
+            json!({"project_id":Uuid::from_u128(2),"required_checks":["check","deployment"],"renumber_migrations":true,"repository":"org/repo-b","max_returns":0,"max_check_runs":1,"longest_check_wait_ms":1000}),
         ),
     ]);
 }

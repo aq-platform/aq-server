@@ -760,12 +760,20 @@ async fn clear_ended(
 }
 
 /// Holds `task` with [`SOURCE_PUSH_OWED`] for its stopped `attempt` and names it in its system
-/// comment, in the caller's transaction. Like [`note`], nothing when a hold is already current.
+/// comment, in the caller's transaction. Like [`note`], no hold when one is already current.
+/// The owed push itself is recorded on the attempt's git grant, which accepts the push from
+/// then on whichever hold is current, until the push arrives, is given up or is settled.
 pub async fn push_owed(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     (project, task, attempt): (Uuid, Uuid, Uuid),
     now: DateTime<Utc>,
 ) -> Result<bool, Error> {
+    sqlx::query(
+        "UPDATE delivery_git_grants SET push_owed=TRUE WHERE attempt_id=$1 AND NOT push_owed",
+    )
+    .bind(attempt)
+    .execute(&mut **tx)
+    .await?;
     let seen = attempts_in(tx, task).await?;
     let d = Decision {
         project,
@@ -826,6 +834,14 @@ async fn end_push_owed(
     now: DateTime<Utc>,
     because: &str,
 ) -> Result<bool, Error> {
+    // No push is awaited any more, whether or not the hold was the current one.
+    sqlx::query(
+        "UPDATE delivery_git_grants g SET push_owed=FALSE FROM execution_attempts a \
+         WHERE a.attempt_id=g.attempt_id AND a.task_id=$1 AND g.push_owed",
+    )
+    .bind(task)
+    .execute(&mut **tx)
+    .await?;
     let ended: Option<Uuid> = sqlx::query_scalar(
         "UPDATE task_holds SET cleared_at=$3,cleared_by='ended' \
          WHERE task_id=$1 AND reason=$2 AND cleared_at IS NULL RETURNING comment_id",

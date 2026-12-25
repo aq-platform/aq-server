@@ -386,10 +386,11 @@ impl Service {
         };
         if let Some(seen) = &completion.pull_request {
             // The rerun head's checks are pending again: `failed_checks_head`
-            // and `checks_log` clear until a wait reads the new run.
+            // and `checks_log` clear until a wait reads the new run, and the
+            // next agent wait on this head counts as a new check run.
             sqlx::query(
                 "UPDATE delivery_pull_requests SET checks_state=$3,checks_failed='[]'::jsonb,
-                 checks_head=$4,checks_log_head=NULL,checks_log_tail=NULL
+                 checks_head=$4,checks_log_head=NULL,checks_log_tail=NULL,check_runs_head=NULL
                  WHERE task_id=$1 AND number=$2",
             )
             .bind(task)

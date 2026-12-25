@@ -467,8 +467,9 @@ impl DeliveryRuns<'_> {
     /// task, which has no result yet. `branch.publish` publishes the task
     /// branch's current head, `pull_request.open` opens a draft and
     /// `pull_request.await_checks` waits for the checks of the pull request
-    /// head; each accepted wait counts one check run for the task
-    /// (`work.read` `check_runs`). Nothing else is served to such a run.
+    /// head; an accepted wait counts one check run for the task (`work.read`
+    /// `check_runs`) unless the last counted run waited on the same published
+    /// head. Nothing else is served to such a run.
     async fn prepare_check_run(
         &self,
         db: &mut PgConnection,
@@ -523,10 +524,18 @@ impl DeliveryRuns<'_> {
             Err(reason) => return Ok(Err(reason)),
         };
         if name == "pull_request.await_checks" {
+            // One run per head: a second wait on the head the last counted
+            // run published (a wait that timed out, say) is the same run,
+            // until its failed checks are rerun (`pull_request.rerun_checks`
+            // clears `check_runs_head`). A wait with no publication on record
+            // is counted.
+            let head = delivery::published_head(&mut *db, task).await?;
             sqlx::query(
-                "UPDATE delivery_pull_requests SET check_runs=check_runs+1 WHERE task_id=$1",
+                "UPDATE delivery_pull_requests SET check_runs=check_runs+1,check_runs_head=$2 \
+                 WHERE task_id=$1 AND ($2::text IS NULL OR check_runs_head IS DISTINCT FROM $2)",
             )
             .bind(task)
+            .bind(head)
             .execute(&mut *db)
             .await?;
         }

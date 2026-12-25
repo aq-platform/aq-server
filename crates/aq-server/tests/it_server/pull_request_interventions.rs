@@ -1067,8 +1067,9 @@ async fn enqueue_null_head_and_uncertain_response_recover_one_mutation_and_recei
 }
 
 /// P34: a delivery command from a playbook run the task's own agent started
-/// may name only that task, which needs no result; a check wait counts one
-/// check run and waits for the pull request head as it is.
+/// may name only that task, which needs no result; a check wait waits for the
+/// pull request head as it is and counts one check run per published head
+/// (R20), so a second wait on a head whose first wait timed out is free.
 #[tokio::test]
 async fn a_task_started_run_acts_only_on_its_own_task_without_a_result() {
     use aq_playbook_host::runner::{Intent, IntentStatus};
@@ -1141,7 +1142,7 @@ async fn a_task_started_run_acts_only_on_its_own_task_without_a_result() {
             ("refused", Some("unknown_task"))
         );
     }
-    let prepared = prepare(intent("pull_request.await_checks", wait))
+    let prepared = prepare(intent("pull_request.await_checks", wait.clone()))
         .await
         .ok()
         .unwrap();
@@ -1150,11 +1151,48 @@ async fn a_task_started_run_acts_only_on_its_own_task_without_a_result() {
     assert_eq!(request["pull_request"], json!(BACKING));
     assert!(request["result_head"].is_null());
     assert!(request.get("check_target").is_none());
-    let runs: i32 =
-        sqlx::query_scalar("SELECT check_runs FROM delivery_pull_requests WHERE task_id=$1")
-            .bind(f.task)
-            .fetch_one(&f.pool)
-            .await
-            .unwrap();
-    assert_eq!(runs, 1);
+    let counted = || async {
+        sqlx::query_scalar::<_, i32>(
+            "SELECT check_runs FROM delivery_pull_requests WHERE task_id=$1",
+        )
+        .bind(f.task)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap()
+    };
+    // No publication on record: the head is unknown, so the wait counts.
+    assert_eq!(counted().await, 1);
+    let waited = || async {
+        assert!(
+            prepare(intent("pull_request.await_checks", wait.clone()))
+                .await
+                .is_ok()
+        );
+        counted().await
+    };
+    let published = |head: char, at: i64| {
+        sqlx::query("INSERT INTO playbook_host_operations(operation_id,namespace_id,generation,intent_id,command_name,subject_id,subject_revision,request,status,output,created_at_ms,completed_at_ms) VALUES($1,$2,1,$3,'branch.publish',$4,1,'{}','published',$5,$6,$6)")
+            .bind(Uuid::new_v4())
+            .bind(f.namespace.namespace_id)
+            .bind(format!("publish-{head}"))
+            .bind(f.task.to_string())
+            .bind(json!({"head": head.to_string().repeat(40)}))
+            .bind(at)
+            .execute(&f.pool)
+    };
+    // A published head counts once, however often it is waited on.
+    published('a', NOW).await.unwrap();
+    assert_eq!(waited().await, 2);
+    assert_eq!(waited().await, 2);
+    // A rerun of that head's failed checks starts a new run on it.
+    sqlx::query("UPDATE delivery_pull_requests SET check_runs_head=NULL WHERE task_id=$1")
+        .bind(f.task)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(waited().await, 3);
+    // A new head is a new run.
+    published('b', NOW + 1).await.unwrap();
+    assert_eq!(waited().await, 4);
+    assert_eq!(waited().await, 4);
 }

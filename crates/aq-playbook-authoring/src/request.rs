@@ -327,7 +327,7 @@ fn render_notes(record: &SourceRecord, catalog: &Registry, notes: &str) -> Resul
             let observed = &mut text["commands"]["work.read"]["outcomes"]["observed"];
             let prior = observed.as_str().ok_or(Error::Corrupt)?;
             *observed = json!(format!(
-                "{prior} `project_facts` reports the task's project ID, repository, `renumber_migrations`, `required_checks`, and the limits `max_returns` (times delivery may send a result back to its task) and `max_check_runs` (check runs a task may start); a limit of 0 is no limit. The check list is absent when unconfigured or outside the host limits. An empty list explicitly requires no checks. A configured list has up to 64 names of at most 256 bytes each."
+                "{prior} `project_facts` reports the task's project ID, repository, `renumber_migrations`, `required_checks`, and the limits `max_returns` (times delivery may send a result back to its task) and `max_check_runs` (check runs a task may start); a limit of 0 is no limit. `longest_check_wait_ms` is the Setting that bounds every check wait, in the range of `deadline_ms` of `pull_request.await_checks`: the host ends that wait at this limit whatever longer `deadline_ms` it is given. The check list is absent when unconfigured or outside the host limits. An empty list explicitly requires no checks. A configured list has up to 64 names of at most 256 bytes each."
             ));
         }
         if let Some(prepare) = text["commands"].get_mut("branch.renumber_migrations") {
