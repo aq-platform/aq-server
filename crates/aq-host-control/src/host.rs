@@ -9,6 +9,7 @@ use crate::executor::Steps;
 use crate::output::{self, Tail};
 use crate::protocol::{self, Mark, PROGRESS_SCHEMA, Progress, Request};
 use crate::rollout::{self, RolloutFailure};
+use crate::scripts::Scripts;
 use crate::spool::Spool;
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -414,8 +415,18 @@ impl Steps for CommandHost {
     }
     async fn rollback(&self, request: &Request) -> Result<(), String> {
         let previous = request.previous_commit.as_deref();
-        self.run("rollback", &self.config.rollback, request, previous)
-            .await
+        let rollback = &self.config.rollback;
+        let Err(error) = self.run("rollback", rollback, request, previous).await else {
+            return Ok(());
+        };
+        // The current copy may never have run a rollback; `fallback` last carried a deploy out.
+        let other = (self.config.scripts_dir.as_ref().zip(rollback.as_ref()))
+            .and_then(|(dir, command)| Scripts::new(dir).through_fallback(command));
+        if other.is_none() {
+            return Err(error);
+        }
+        tracing::warn!(operation = %request.operation_id, "rollback failed; once more with the fallback scripts");
+        self.run("rollback", &other, request, previous).await
     }
     async fn healthy(&self, expect: Option<&str>, timeout: Duration) -> Result<(), String> {
         let deadline = tokio::time::Instant::now() + timeout;

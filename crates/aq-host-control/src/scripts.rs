@@ -98,6 +98,17 @@ impl Scripts {
         Ok(())
     }
 
+    /// `command` through the `fallback` copy instead of `current`, when there
+    /// is another copy and the command goes through the link.
+    pub fn through_fallback(&self, command: &[String]) -> Option<Vec<String>> {
+        let current = self.link(CURRENT)?;
+        self.link(FALLBACK).filter(|other| *other != current)?;
+        let link = |name| format!("{}/", self.dir.join(name).display());
+        let (from, to) = (link(CURRENT), link(FALLBACK));
+        let other: Vec<String> = command.iter().map(|a| a.replace(&from, &to)).collect();
+        (other != command).then_some(other)
+    }
+
     /// The current copy's daemon when it is not `running`.
     pub fn other_daemon(&self, running: &Path) -> Option<PathBuf> {
         let daemon = self.dir.join(CURRENT).join(DAEMON).canonicalize().ok()?;
@@ -260,6 +271,27 @@ mod tests {
             !world.path(&format!("scripts/{}", commit('b'))).exists(),
             "a copy no link names is removed"
         );
+    }
+
+    #[tokio::test]
+    async fn a_rollback_the_current_copy_cannot_do_is_done_by_the_fallback_copy() {
+        let world = World::new().await;
+        world.publish('b', "true", true);
+        assert_eq!(world.deploy('b', 'a').await.outcome, Outcome::Succeeded);
+        // b's copy is current and has never rolled anything back: its rollback is broken.
+        let script = world.path(&format!("scripts/{}/release.sh", commit('b')));
+        let text = fs::read_to_string(&script).unwrap();
+        fs::write(&script, text.replace("rollback) ready", "rollback) false")).unwrap();
+        world.publish('c', "true", true);
+        fs::write(world.path("unhealthy"), "").unwrap();
+        let receipt = world.deploy('c', 'b').await;
+        assert_eq!(receipt.outcome, Outcome::RolledBack, "{receipt:?}");
+        let calls = fs::read_to_string(world.path("calls")).unwrap();
+        assert!(
+            calls.ends_with("b activate\nb rollback\na rollback\n"),
+            "{calls}"
+        );
+        assert_eq!(world.links(), (Some(commit('a')), Some(commit('b'))));
     }
 
     #[tokio::test]
