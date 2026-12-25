@@ -19,7 +19,7 @@ What the host provides (mechanism, no policy):
   from the last `Outcome:` line of the agent's conclusion), `agent_turns`
   (`-1` when the worker did not count them), `input_revision` (a digest of the
   task's title, description, acceptance criteria, its blockers and their
-  states, its workspace grants, owner and supervisor comments and answered
+  states, its workspace grants, comments marked as input and answered
   questions), `attempt_input_revision` (the same digest when the result's
   attempt was offered, `""` when not recorded) and `pending_question`.
 - `work.return` 2.13.0 takes the reason `new_input`; `work.hold` 2.13.0 takes
@@ -63,7 +63,7 @@ In place of `### Invalid results`:
 
 The agent said it is blocked, or its result changed nothing and was not judged met, or it failed again after one resume. Compare facts.input_revision with facts.attempt_input_revision:
 
-- They differ: the task has new input since the attempt started (its text, criteria, dependencies, workspace grants, an owner or supervisor comment, or an answered question). Send it back with the new input text under "Sending back".
+- They differ: the task has new input since the attempt started (its text, criteria, dependencies, workspace grants, a comment marked as input, or an answered question). Send it back with the new input text under "Sending back".
 - They are equal: hold it with reason needs_input and the needs-input notification under "Holding". Never send it back for a run with the same input: it would end the same way.
 
 ### Held results announced again

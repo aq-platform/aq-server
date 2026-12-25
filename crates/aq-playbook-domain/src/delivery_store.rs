@@ -482,6 +482,13 @@ pub async fn observed(
             .to_owned();
     }
     facts.input_revision = input_revision.to_owned();
+    // New input since the result's attempt was offered starts the count again, once: the next
+    // attempt is offered with that input.
+    if !(facts.input_revision.is_empty() || facts.attempt_input_revision.is_empty())
+        && facts.input_revision != facts.attempt_input_revision
+    {
+        facts.returns = 0;
+    }
     Ok(host10::read_output(task, version, &work, &facts))
 }
 
@@ -636,20 +643,26 @@ fn moved_pending(moved: &Moved, result: &Uuid) -> Option<Pending> {
     moved.get(result).map(|(pending, _)| *pending)
 }
 
-/// The digest of what a held result of `task` is held under now
+/// The digest of what a result of `task` held for `reason` is held under now
 /// ([`host10::ResultFacts::hold_digest`]): `""`, which no hold digest equals,
 /// when the task's input cannot be read.
 pub async fn hold_digest(
     db: &mut PgConnection,
     operations: &dyn DeliveryOps,
     (workspace, project, task): (Uuid, Uuid, Uuid),
+    reason: &str,
 ) -> Result<String> {
     let Some(input) = operations.task_input(db, workspace, task).await? else {
         return Ok(String::new());
     };
     let mut facts = result_facts(db, task, project, None).await?;
     facts.input_revision = input;
-    Ok(facts.hold_digest())
+    let returns_left = reason == "returns_exhausted"
+        && operations
+            .max_returns(db, project)
+            .await?
+            .is_some_and(|max| max == 0 || u64::from(facts.returns) < max);
+    Ok(facts.hold_digest(returns_left))
 }
 
 /// Marks every held result of each project whose delivery artifact changes to
@@ -685,10 +698,10 @@ pub async fn reannounce_holds(
     Ok(marked.rows_affected())
 }
 
-/// Held results whose pull request, checks, task input or pending question
-/// changed since their hold was placed or last announced (catalog 2.13.0):
-/// delivery announces them again and its document decides from the new
-/// facts. An owner draft hold, which the server places without a digest, is
+/// Held results whose pull request, checks, task input, pending question or
+/// room under the return limit (`returns_exhausted`) changed since their hold
+/// was placed or last announced (catalog 2.13.0): delivery announces them
+/// again and its document decides from the new facts. An owner draft hold, which the server places without a digest, is
 /// asked of the forge too, and ends when the draft is gone: the result is then
 /// undecided and announced as such. Any other hold the server placed (no
 /// digest) is looked at only once [`reannounce_holds`] or a retry has marked
@@ -703,7 +716,7 @@ async fn moved_holds(
 ) -> Result<Moved> {
     let rows = sqlx::query(
         "SELECT d.task_id,(l.execution_spec#>>'{task,workspace_id}')::uuid AS workspace_id,
-         (l.execution_spec#>>'{lifecycle,project_id}')::uuid AS project_id,a.attempt_id,d.result_id,
+         (l.execution_spec#>>'{lifecycle,project_id}')::uuid AS project_id,a.attempt_id,d.result_id,d.reason,
          COALESCE(d.facts_digest,'') AS facts_digest,d.reason IS NOT DISTINCT FROM $4 AS owner_draft
          FROM delivery_decisions d JOIN profiled_result_heads h ON h.report_id=d.result_id
          JOIN execution_attempts a ON a.attempt_id=h.attempt_id AND a.task_id=d.task_id
@@ -736,7 +749,7 @@ async fn moved_holds(
             result_id: row.get("result_id"),
         };
         let at = (pending.workspace_id, pending.project_id, pending.task_id);
-        let digest = hold_digest(db, operations, at).await?;
+        let digest = hold_digest(db, operations, at, row.get("reason")).await?;
         checked(db, pending.task_id, now_ms).await?;
         if row.get("owner_draft") && owner_draft_ended(db, operations, &pending).await {
             continue;

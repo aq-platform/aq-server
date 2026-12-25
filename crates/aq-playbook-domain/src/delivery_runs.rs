@@ -158,6 +158,11 @@ pub trait DeliveryOps: Send + Sync {
     ) -> Result<Option<String>> {
         Ok(None)
     }
+    /// The Setting `project.<id>.delivery.max_returns` (0 is no limit), `None`
+    /// where it cannot be read.
+    async fn max_returns(&self, _db: &mut PgConnection, _project: Uuid) -> Result<Option<u64>> {
+        Ok(None)
+    }
 }
 
 pub struct DeliveryRuns<'a> {

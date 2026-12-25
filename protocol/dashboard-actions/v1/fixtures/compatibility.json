@@ -95,12 +95,12 @@
         {
           "name": "dashboard-read",
           "version": "dashboard-read-1",
-          "digest": "sha256:a327df1de552e3243622a4cdf740951bfcbf1a741131287d914b3fbd9da47c9a"
+          "digest": "sha256:a418c6128f5c77e62dc5df7060f8e0c72a5155f2b6a5b852b9a2e558b9e710c5"
         },
         {
           "name": "dashboard-actions",
           "version": "dashboard-actions-1",
-          "digest": "sha256:e97d3d1a4859e6a27af656df41e4171d52af149141c236ee4cc26f8437235dee"
+          "digest": "sha256:f8f3fbb6e3c599c1e0b6c835d217c4e8a6334a8f444629828cd1db64cd6cf85f"
         }
       ],
       "default_scope": {
