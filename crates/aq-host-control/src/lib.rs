@@ -20,6 +20,7 @@
 //! - [`output`]: a failed command's receipt detail: command, exit, redacted output tail.
 //! - [`rollout`]: a failed supervisor rollout's probe and redacted log tail.
 //! - [`scripts`]: which release's host scripts and daemon the next operation uses.
+//! - [`reclaim`]: a disk reclaim order: what the host may delete, and its answer.
 pub mod ancestry;
 pub mod config;
 pub mod exec;
@@ -29,6 +30,8 @@ pub mod host;
 pub mod logs;
 pub mod output;
 pub mod protocol;
+#[cfg(unix)]
+pub mod reclaim;
 pub mod repositories;
 pub mod rollout;
 pub mod scripts;

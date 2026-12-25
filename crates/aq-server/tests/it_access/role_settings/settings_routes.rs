@@ -229,7 +229,7 @@ fn invalid_delivery_limits(defaults: &Value) -> Vec<Value> {
 async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
     const PATH: &str = "/api/settings/supervisor-limits";
     let f = started().await;
-    let defaults = json!({
+    let mut defaults = json!({
         "digest_interval_ms": 600000, "event_wake_interval_ms": 600000,
         "digest_no_progress_ms": 1800000,
         "digest_repeat_failures": 5, "digest_operation_running_ms": 900000,
@@ -250,6 +250,14 @@ async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
         "repair_failure_window_ms": 1800000, "repair_no_progress_ms": 1800000,
         "repair_tasks_per_tick": 8, "repair_evidence_rows": 12,
         "github_profile": null, "github_projects_enabled": false});
+    // A second literal: one with every limit is past the macro recursion limit.
+    let health = json!({
+        "health_build_behind_ms": 86400000, "health_slot_held_ms": 3600000,
+        "health_lost_work_ms": 86400000, "health_disk_free_bytes": 68719476736u64,
+        "reclaim_interval_ms": 600000, "reclaim_dumps_kept": 3, "reclaim_old_ms": 86400000});
+    for (name, default) in health.as_object().unwrap() {
+        defaults[name] = default.clone();
+    }
     let (status, body) = f.owner().get(PATH).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body, json!({"limits": defaults, "revision": "0"}));

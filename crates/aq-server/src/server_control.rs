@@ -40,7 +40,7 @@ mod worker_rollout;
 const LOCK: i64 = 215_001;
 const SETTLE_EVERY: Duration = Duration::from_secs(5);
 /// Rows kept: the newest operations, including refusals.
-const KEEP: i64 = 1000;
+pub(crate) const KEEP: i64 = 1000;
 
 /// One run of the server process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -745,6 +745,16 @@ pub async fn run(state: AppState, mut stop: tokio::sync::watch::Receiver<bool>) 
         let revision = version_info().source_revision;
         if let Err(error) = reconcile_live(&state, boot(), &revision).await {
             tracing::warn!(%error, "cannot reconcile the last deploy with this boot");
+        }
+        if let Some(host) = &state.config.host_control
+            && let Err(error) = crate::disk_reclaim::tick(
+                &state.store.pool,
+                &host.spool_dir,
+                (state.clock)().timestamp_millis(),
+            )
+            .await
+        {
+            tracing::warn!(%error, "cannot order or settle a disk reclaim");
         }
         if state
             .config
