@@ -73,12 +73,12 @@ const COUNTS_322: &str = counts!(
     crate::current_lineage_sql!(),
     "COALESCE(c.reason='worker_declined' AND starts_with(c.detail,'admission_race: '),FALSE)"
 );
-/// From migration 369: a launch that failed after its grant counts toward the same bound
+/// From migration 368: a launch that failed after its grant counts toward the same bound
 /// as a never-granted offer, from the same instant (by its offer's time). It is a settled
 /// nonstart (`not_started`), or a result that is a launch failure and not a provider limit.
 /// Like a never-granted offer it counts once its task claim is released: the bound stops
 /// the next offer, never the release that frees the failed launch's node.
-const COUNTS_369: &str = counts!(
+const COUNTS_368: &str = counts!(
     "GREATEST(COALESCE((SELECT max(o.recorded_at_ms) FROM task_limit_overrides o WHERE o.task_id=$1),0),COALESCE((SELECT max(f.recorded_at_ms) FROM task_fresh_starts f WHERE f.task_id=$1),0))",
     crate::current_lineage_sql!(),
     "COALESCE(c.reason='worker_declined' AND starts_with(c.detail,'admission_race: '),FALSE)",
@@ -109,7 +109,7 @@ pub async fn counts(
         .parse::<u32>()
         .map_err(|_| Error::Invalid("format"))?;
     let sql = match format {
-        f if f >= crate::provider_limit::FORMAT => COUNTS_369,
+        f if f >= crate::provider_limit::FORMAT => COUNTS_368,
         f if f >= DECLINE_DETAIL_FORMAT => COUNTS_322,
         f if f >= crate::fresh::FORMAT => COUNTS_157,
         f if f >= crate::holds::OVERRIDES_FORMAT => COUNTS_151,
@@ -241,6 +241,6 @@ mod tests {
         for sql in [COUNTS, COUNTS_151, COUNTS_157] {
             assert!(!sql.contains("c.detail"), "{sql}");
         }
-        assert!(COUNTS_369.contains("not_started") && !COUNTS_322.contains("not_started"));
+        assert!(COUNTS_368.contains("not_started") && !COUNTS_322.contains("not_started"));
     }
 }

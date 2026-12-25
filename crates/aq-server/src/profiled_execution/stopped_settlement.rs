@@ -84,7 +84,7 @@ use uuid::Uuid;
 
 /// The slot codes of a worker still at work on the stopped attempt's result or
 /// source. Any other code is a hold: the worker waits for someone else.
-pub(crate) const WORKER_BUSY_CODES: [&str; 2] = ["finishing_attempt", "recovery_retry"];
+const WORKER_BUSY_CODES: [&str; 2] = ["finishing_attempt", "recovery_retry"];
 /// A checkpoint import updated this recently may still be retained.
 const IMPORT_GRACE_MS: i64 = 300_000;
 const PAGE: i64 = 8;

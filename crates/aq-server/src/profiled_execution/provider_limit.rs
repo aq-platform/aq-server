@@ -5,7 +5,7 @@ use crate::{AppState, error::AppError};
 use aq_machine_control::provider_limit;
 use uuid::Uuid;
 
-/// A test fixture frozen at an older schema has none of migration 369's tables.
+/// A test fixture frozen at an older schema has none of migration 368's tables.
 pub(crate) fn supported(_state: &AppState) -> bool {
     #[cfg(feature = "test-support")]
     if (_state.store.fixture_profile).is_some_and(|v| v < provider_limit::FORMAT) {

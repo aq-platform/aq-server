@@ -337,7 +337,7 @@ pub async fn early_closure(
     if format < LAUNCH_FAILURE_FORMAT {
         return Ok(None);
     }
-    // From migration 369 a granted launch the worker closed is shown too, and what the
+    // From migration 368 a granted launch the worker closed is shown too, and what the
     // worker last reported (`profiled_launch_errors`) is the detail of an expired window.
     let sql = match format >= aq_machine_control::provider_limit::FORMAT {
         true => early_closure_sql!(

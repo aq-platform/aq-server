@@ -24,4 +24,4 @@ CREATE TABLE profiled_launch_errors(
  detail TEXT NOT NULL CHECK(octet_length(detail) BETWEEN 1 AND 1100),
  reported_at_ms BIGINT NOT NULL CHECK(reported_at_ms>0));
 
-UPDATE meta SET value='369' WHERE key='state_format_version';
+UPDATE meta SET value='368' WHERE key='state_format_version';

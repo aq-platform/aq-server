@@ -7,4 +7,4 @@ CREATE TABLE task_workspace_supervisor_attestations (
     recorded_at_ms bigint NOT NULL CHECK (recorded_at_ms > 0)
 );
 
-UPDATE meta SET value='370' WHERE key='state_format_version';
+UPDATE meta SET value='369' WHERE key='state_format_version';

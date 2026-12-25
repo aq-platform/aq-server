@@ -612,7 +612,8 @@ Inspect `worker.rollout.show` for the outcome of every update and rollback.
 
 A new build that holds slots is rolled back before it reaches the next
 machine. AQ records each node's count of held slots (the worker's slot
-availability report) before its machine is updated. After the update, a node
+availability report, without slots that are finishing an attempt, which every
+healthy build reports) before its machine is updated. After the update, a node
 that reports more held slots than the supervisor Setting
 `worker_rollout_held_slots` (default 1), and more than it had before, ends the
 rollout with `error` `new_build_held_slots` and the compensating updates. The
