@@ -17,4 +17,4 @@ ALTER TABLE node_project_qualifications
     DROP CONSTRAINT node_project_qualifications_pkey,
     ADD PRIMARY KEY (node_id, project_id, harness, setup_digest);
 
-UPDATE meta SET value='360' WHERE key='state_format_version';
+UPDATE meta SET value='364' WHERE key='state_format_version';
