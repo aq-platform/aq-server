@@ -327,6 +327,18 @@ pub async fn project_facts(conn: &mut PgConnection, project: Uuid) -> Result<Val
         let key = pattern.base(Some(project));
         facts.insert(fact.into(), stored(conn, &key, pattern).await?.0);
     }
+    // Global, and the bound the host puts on every check wait.
+    let wait: Option<i64> = sqlx::query_scalar(
+        "SELECT (delivery_limits->>'longest_check_wait_ms')::bigint FROM role_settings WHERE singleton",
+    )
+    .fetch_optional(&mut *conn)
+    .await?
+    .flatten();
+    let default = aq_role_settings::delivery::DeliveryLimits::default().longest_check_wait_ms;
+    facts.insert(
+        "longest_check_wait_ms".into(),
+        json!(wait.map_or(default, |ms| ms as u64)),
+    );
     let binding: Option<(Uuid,i64)> = sqlx::query_as(
         "SELECT (binding->>'repository_id')::uuid,(binding->>'repository_binding_generation')::bigint FROM project_execution_bindings WHERE project_id=$1",
     ).bind(project).fetch_optional(&mut *conn).await?;
