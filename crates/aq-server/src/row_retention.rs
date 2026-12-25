@@ -8,7 +8,6 @@ pub async fn run(state: crate::AppState, mut stop: tokio::sync::watch::Receiver<
     notices.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut interval = tokio::time::interval(INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let telemetry_grace_ms = crate::stall::policy::ExecutionPolicy::v1().grace_ms;
     loop {
         if *stop.borrow() {
             break;
@@ -21,6 +20,7 @@ pub async fn run(state: crate::AppState, mut stop: tokio::sync::watch::Receiver<
                     tracing::warn!(%error, job = "worker_check_expiry", "worker check expiry deferred");
                 }
                 let start = std::time::Instant::now();
+                let telemetry_grace_ms = crate::stall::settings::windows(&state).await.grace_ms;
                 let degraded = state.store.admission.telemetry_degraded(telemetry_grace_ms);
                 #[cfg(feature = "project_environments")]
                 let boot = crate::profiled_execution::definitions::boot_environments(&state);

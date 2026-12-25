@@ -321,6 +321,13 @@ async fn release(
     .bind(cleared_by)
     .execute(&mut *tx)
     .await?;
+    // A released quarantine gives the lineage its stall replacements again.
+    if o.hold_code == STALL {
+        sqlx::query("DELETE FROM stall_lineage_budgets WHERE lineage_id=$1")
+            .bind(task)
+            .execute(&mut *tx)
+            .await?;
+    }
     // A source-conflict integration keeps the delivery return count (task 50bf8165).
     sqlx::query("UPDATE delivery_tasks SET returns=0 WHERE task_id=$1 AND NOT $2")
         .bind(task)

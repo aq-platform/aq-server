@@ -436,18 +436,29 @@ input task. The sandbox driver has no output-task completion signal in its
 running loop, so it takes a separate lifecycle event to end the attempt.
 
 H3 now checks the silence window from the latest of verified Started,
-terminal output and harness events. Set `harness_silence_secs` under
-`[workers]` to change the default of 3600 seconds. An authenticated
-heartbeat on the current launch boot establishes worker contact. Only new
-output or events reset the timer. AQ rechecks the evidence under the
-cancellation locks and records the stop request and the quarantine together.
+terminal output and harness events. The window is the Setting
+`global.stall_limits.harness_silence_secs` (default 3600 seconds). An
+authenticated heartbeat on the current launch boot establishes worker
+contact. Only new output or events reset the timer. AQ rechecks the evidence
+under the cancellation locks and records the stop request.
 
-Inspect `task.work` at `execution.stall` for the observation source, last
-output and event timestamps, workspace identity, stop and retention evidence.
-A missing retention receipt means custody is still being reconciled. The
-pinned docker-local worker stops the sandbox before acknowledging Stopped.
-Its existing recovery can salvage a preserved stopped sandbox. An explicit
-retry uses the original attempt's stop, retained-source and effect receipts.
+A silence stop restarts the work. The stop spends one of the lineage's stall
+replacements (`global.stall_limits.replacement_ceiling`, default 1, 0 for no
+ceiling) and records no quarantine and no hold. Once the worker's Stopped
+receipt proves the stop and the stopped attempt's source is retained,
+ordinary scheduling offers the task again from its last pushed commit.
+
+When the ceiling is already spent, the stop request, a `harness_silence`
+quarantine and the task hold `stall_quarantined` commit together. The hold
+ends when the task gets new input, such as a supervisor's comment, or on an
+owner retry with a reason. Either gives the lineage its stall replacements
+again. For such a hold, inspect `task.work` at `execution.stall` for the
+observation source, last output and event timestamps, workspace identity,
+stop and retention evidence. A missing retention receipt means custody is
+still being reconciled. The pinned docker-local worker stops the sandbox
+before acknowledging Stopped. Its existing recovery can salvage a preserved
+stopped sandbox. An explicit retry uses the original attempt's stop,
+retained-source and effect receipts.
 The original keeps the task claim until those proofs allow a safe release.
 
 The server regression runs a verified Started attempt with no transcript
