@@ -29,7 +29,8 @@ still refuse changes to that outcome or the fallback host input. A direct live
 engine check proves that the child's 180000 ms join deadline fires while the
 caller waits, and that the unanswered operation remains live.
 
-After deployment, re-author Settings `global.documents.delivery` and verify
-that the saved document has a parent and six children. This sandbox cannot
+After deployment, compile the library playbook `delivery` with
+`playbook.library.compile` and verify that the active run has a parent and six
+children. This sandbox cannot
 perform or verify that live save; the fixture tests the same server-side save
 check without a database.

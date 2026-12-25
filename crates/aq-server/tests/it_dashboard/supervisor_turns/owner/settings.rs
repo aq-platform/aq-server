@@ -10,11 +10,6 @@ fn groups() -> Vec<(&'static str, &'static str)> {
             "/api/settings/selection-defaults",
         ),
         ("global.store_limits", "/api/settings/profiles/limits"),
-        ("global.documents.routing", "/api/settings/routing-document"),
-        (
-            "global.documents.delivery",
-            "/api/settings/delivery-document",
-        ),
         (
             "global.documents.project_supervisor",
             "/api/settings/supervisor-document",

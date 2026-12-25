@@ -314,6 +314,13 @@ pub async fn read_facts(
     Ok(aq_playbook_host::project_facts::for_read(contract, facts))
 }
 
+/// The Setting `project.<id>.delivery.max_returns`; 0 is no limit.
+pub async fn max_returns(conn: &mut PgConnection, project: Uuid) -> Result<Option<u64>, Error> {
+    let pattern = &PATTERNS[8];
+    let (value, _) = stored(conn, &pattern.base(Some(project)), pattern).await?;
+    Ok(value.as_u64())
+}
+
 /// Project facts use the project resolved from the observed task/event, never
 /// the playbook namespace's home project. Repository is the onboarded owner/name.
 pub async fn project_facts(conn: &mut PgConnection, project: Uuid) -> Result<Value, Error> {

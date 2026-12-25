@@ -179,7 +179,7 @@ AQ dependencies. A cross-project gate is written in words and released by hand.
 | --- | --- | --- |
 | M1 | Operator, on the host: build the server and dashboard with the flag on, deploy, check each project's assignment and facts, and watch one real result delivered through a project-scoped activation. Record the run ID and screenshots of the tree, a call step and the Settings dropdowns | draft, released by hand when every ticket above has merged |
 
-Removing the flag, the two `global.documents.*` keys and the built-in records is
+Removing the flag and the built-in records is
 a later ticket, filed when the owner confirms the epic.
 
 ## What runs at once

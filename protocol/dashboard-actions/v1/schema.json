@@ -2121,6 +2121,13 @@
                   "minLength": 1,
                   "type": "string"
                 },
+                "input": {
+                  "description": "Whether the comment is input: something new the task's next attempt can\nact on. It ends the holds that wait for input and lets delivery decide\nagain; a status note does neither. Omitted, a person's comment is input\nand a supervisor's is not.",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
                 "operation_id": {
                   "format": "uuid",
                   "type": "string"

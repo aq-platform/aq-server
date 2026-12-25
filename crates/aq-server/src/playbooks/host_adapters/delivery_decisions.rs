@@ -224,7 +224,7 @@ impl Service {
             Some(l) => {
                 let at = (l.workspace_id, l.project_id, task);
                 let ops = self.ports()?.delivery_ops.as_ref();
-                aq_playbook_domain::delivery_store::hold_digest(db, ops, at).await?
+                aq_playbook_domain::delivery_store::hold_digest(db, ops, at, "policy").await?
             }
             None => String::new(),
         };
@@ -313,7 +313,9 @@ impl Service {
         let detail = detail.or_else(|| intent.input["detail"].as_str());
         let at = (latest.workspace_id, latest.project_id, task);
         let ops = self.ports()?.delivery_ops.as_ref();
-        let facts = aq_playbook_domain::delivery_store::hold_digest(&mut tx, ops, at).await?;
+        let reason = intent.input["reason"].as_str().unwrap_or_default();
+        let facts =
+            aq_playbook_domain::delivery_store::hold_digest(&mut tx, ops, at, reason).await?;
         decisions::hold(
             &mut tx,
             (task, latest.result_id),

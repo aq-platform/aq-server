@@ -295,6 +295,50 @@ async fn acknowledge(pool: &PgPool, conversation: Uuid, sent: i64) {
         .bind(conversation).bind(sent).execute(pool).await.unwrap();
 }
 
+/// A saved text is in force only once it is compiled: the digest names the
+/// source whose active run is of another text, to whoever compiles it.
+#[tokio::test]
+async fn a_source_saved_after_its_active_run_is_named_until_it_is_compiled() {
+    let db = TestDb::create().await;
+    let _store = db.store().await;
+    let pool = db.pool().await;
+    let (project, own) = supervised(&pool).await;
+    let global = enable_supervisor(&pool, None).await;
+    for (id, project, text) in [
+        ("delivery", None, "New policy"),
+        ("checks", None, "Old policy"),
+        ("triage", Some(project), "New policy"),
+    ] {
+        sqlx::query("INSERT INTO playbook_sources(id,kind,binding,scope,purpose,judgment_purpose,commands,events,capabilities,facts,revision,updated_at_ms,project_id,markdown,description_markdown) VALUES($1,'registered','aq.'||$1,'project','Policy','playbook_call','[]','[]','[]','[]',2,$2,$3,$4,$4)")
+            .bind(id).bind(NOW - 5 * MINUTE).bind(project).bind(text).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO playbook_authoring_runs(source_id,source_revision,source_digest,facts_digest,record_digest,status,active,artifact_digest,artifact,created_at_ms) VALUES($1,1,$2,'','','saved',TRUE,'','{}',1)")
+            .bind(id).bind(aq_playbook_authoring::source_digest("Old policy")).execute(&pool).await.unwrap();
+    }
+    assert_eq!(tick(&pool, NOW).await.delivered, 2);
+    let body = |mail: Vec<(serde_json::Value, String)>| mail.last().unwrap().1.clone();
+    let sent = body(inbox(&pool, global).await);
+    let named = "playbook delivery: its text was saved 5m ago and is newer than its active run";
+    assert!(sent.contains(named), "{sent}");
+    assert!(sent.contains("playbook.library.compile"), "{sent}");
+    assert!(!sent.contains("playbook checks"), "{sent}");
+    let sent = body(inbox(&pool, own).await);
+    assert!(sent.contains("playbook triage:"), "{sent}");
+    assert!(!sent.contains("playbook delivery"), "{sent}");
+
+    sqlx::query("UPDATE playbook_authoring_runs SET source_digest=$1")
+        .bind(aq_playbook_authoring::source_digest("New policy"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE playbook_sources SET description_markdown='New policy'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    tick(&pool, NOW + INTERVAL).await;
+    let sent = body(inbox(&pool, own).await);
+    assert!(!sent.contains("playbook triage:"), "{sent}");
+}
+
 #[tokio::test]
 async fn global_follows_up_only_after_escalation_and_receipt() {
     use aq_stall_ladder::followthrough::{Ledger, Observation, Outcome, Policy, holds, step};
