@@ -716,7 +716,7 @@ async fn moved_holds(
 ) -> Result<Moved> {
     let rows = sqlx::query(
         "SELECT d.task_id,(l.execution_spec#>>'{task,workspace_id}')::uuid AS workspace_id,
-         (l.execution_spec#>>'{lifecycle,project_id}')::uuid AS project_id,a.attempt_id,d.result_id,d.reason,
+         (l.execution_spec#>>'{lifecycle,project_id}')::uuid AS project_id,a.attempt_id,d.result_id,COALESCE(d.reason,'') AS reason,
          COALESCE(d.facts_digest,'') AS facts_digest,d.reason IS NOT DISTINCT FROM $4 AS owner_draft
          FROM delivery_decisions d JOIN profiled_result_heads h ON h.report_id=d.result_id
          JOIN execution_attempts a ON a.attempt_id=h.attempt_id AND a.task_id=d.task_id
