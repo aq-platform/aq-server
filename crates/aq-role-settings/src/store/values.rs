@@ -61,7 +61,7 @@ pub(crate) const GROUPS: &[Spec] = &[
     spec(
         Group::StoreLimits,
         "global.store_limits",
-        "Role store limits: documents, snapshots, receipts, journal, playbook driver, startup text, graph",
+        "Role store limits: documents, snapshots, receipts, journal, playbook driver, startup text, graph, dashboard (overview_source_budget_ms: how long the Overview waits for one source, 0 for no limit)",
         Some("settings.profiles.limits.show"),
         Some("/api/settings/profiles/limits"),
     ),
