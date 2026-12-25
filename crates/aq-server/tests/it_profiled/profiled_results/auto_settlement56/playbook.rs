@@ -400,8 +400,8 @@ async fn delivery_return_leaves_a_legacy_actorless_result_and_owner_draft_held()
         .unwrap();
     assert_eq!((held, reason.as_deref()), (report, Some(ACTORLESS_LINEAGE)));
 
-    // A held draft still blocks a return after the PR becomes ready or the
-    // forge is unavailable. Only an owner action can clear its protection.
+    // A held draft still blocks a return while the forge is unavailable. It
+    // ends when the forge shows the draft gone.
     sqlx::query("UPDATE delivery_decisions SET reason=$2 WHERE result_id=$1")
         .bind(report)
         .bind(OWNER_DRAFT)
