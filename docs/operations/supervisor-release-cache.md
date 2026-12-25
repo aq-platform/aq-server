@@ -88,14 +88,18 @@ In `release.py`, replace the three lines quoted at the top with the following
 plan = json.loads(sp.run(
     ['python3', '-I', str(Path(__file__).with_name('supervisor-release-cache.py')),
      '--tree', str(tree), '--tree-id', tree_id,
-     '--features', 'project_environments,supervisor_full_access',
+     '--features', 'project_environments,supervisor_full_access,provider_records,scoped_playbooks',
      '--out', str(STAGE / 'Dockerfile.supervisor-host')],
     check=True, capture_output=True, text=True).stdout)
 print('supervisor target cache:', plan['mode'], plan['cache_id'], plan.get('reason', ''), flush=True)
 ```
 
 Keep the `docker build` call as it is. The features passed to the script must
-be the `CARGO_FEATURES` build argument.
+be the `CARGO_FEATURES` build argument. The string above is the current
+production feature string (`PRODUCTION_FEATURES` in `scripts/release-pair.py`,
+`CARGO_FEATURES` in `server-image.yml`). The adapter pins it, so update it
+here too when it changes; see
+[Production feature string](host-control.md#production-feature-string).
 
 **Rollback:** copy `release.py.bak-*` back. Old `protected-tree-*` caches stay
 in place and are not used again.
@@ -109,7 +113,7 @@ in place and are not used again.
    ```sh
    python3 -I $HC/supervisor-release-cache.py --tree "$Q" \
      --tree-id "$(git -C "$AQ_SERVER" rev-parse "$REV^{tree}")" \
-     --features project_environments,supervisor_full_access --out /tmp/aq-cache-check/Dockerfile.supervisor-host
+     --features "$(python3 -I "$Q/scripts/release-pair.py" features)" --out /tmp/aq-cache-check/Dockerfile.supervisor-host
    diff "$Q/Dockerfile.supervisor-host" /tmp/aq-cache-check/Dockerfile.supervisor-host
    ```
 
@@ -131,8 +135,8 @@ in place and are not used again.
 These are sandbox measurements, not host Docker timings and not CI timings.
 They were taken on 2026-12-06 against aq-server main a024b5a2e069 plus this
 change, on 8 cores (WSL2) with `CARGO_BUILD_JOBS=2` as in the Dockerfile. The
-features were `project_environments,supervisor_full_access`, with the release
-profile. Each run emulated the build stage without Docker: archive, this
+features were the production feature string of that time (it included the
+since-retired `supervisor_full_access` flag), with the release profile. Each run emulated the build stage without Docker: archive, this
 policy, a copy to one fixed build path with the archive's mtimes,
 content-mtimes, then both cargo builds in the cache the policy chose.
 

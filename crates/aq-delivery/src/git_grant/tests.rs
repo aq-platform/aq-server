@@ -365,3 +365,30 @@ async fn serve_read_sends_the_read_grant() {
     assert_eq!(header("aq-max-push-bytes"), "1");
     assert!(Uuid::try_parse(&header("aq-operation")).is_ok());
 }
+
+#[test]
+fn an_inline_changes_none_field_concludes_no_change_in_any_position() {
+    for conclusion in [
+        "Changes: none",
+        "Outcome: done; Changes: none; Final tree matches attempt base",
+        "Outcome: done; Changes: none; Copied: none; Checks: ok",
+        "Checks: cargo test passed; Changes: none",
+        "Outcome: done\nChanges: none; Checks: ok; Limits: none",
+        "Outcome: done\nChecks: ok\n  Changes: none  \nLimits: none",
+        "Outcome: done;Changes:none;Limits: none",
+        "Changes: none (copy-back refused)",
+    ] {
+        assert!(concludes_changes_none(conclusion), "{conclusion:?}");
+    }
+    for conclusion in [
+        "",
+        "Outcome: done; Final tree matches attempt base",
+        "Outcome: done; Changes: added a parser test; Checks: ok",
+        "Outcome: done\nChanges: crates/aq-delivery/src/lib.rs\nLimits: none",
+        "Outcome: done; Changes: none; Changes: edited README",
+        "Outcome: done; Changes: nonetheless edited README",
+        "Outcome: done; No Changes: none here",
+    ] {
+        assert!(!concludes_changes_none(conclusion), "{conclusion:?}");
+    }
+}

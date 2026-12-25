@@ -234,7 +234,7 @@ async fn create(
         .for_user(&state, &user)
         .submit_scoped(request, None)
         .await?;
-    let response = actions::response(&state, op);
+    let response = actions::response(&state, actions::with_delivery(&state, op).await);
     tx.commit().await?;
     Ok((actions::operation_status(&response.data), Json(response)))
 }
@@ -251,7 +251,6 @@ async fn lookup(
         .for_user(&state, &user)
         .lookup_scoped(id)
         .await;
-    #[cfg(feature = "supervisor_full_access")]
     let op = match (
         op,
         aq_supervisor_control::owner::approving_owner(&mut tx, &p).await,
@@ -275,7 +274,7 @@ async fn lookup(
         }
         op => op,
     };
-    let response = actions::response(&state, op?);
+    let response = actions::response(&state, actions::with_delivery(&state, op?).await);
     tx.commit().await?;
     Ok(Json(response))
 }
@@ -347,7 +346,10 @@ async fn delivery_merge(
         recovery,
         current_versions: Default::default(),
         reason: row.try_get("reason")?,
+        blocking_refs: vec![],
+        settle_command: None,
         activation: None,
+        delivery: None,
     }))
 }
 
@@ -449,7 +451,10 @@ fn retain_operation(
         recovery,
         current_versions: Default::default(),
         reason,
+        blocking_refs: vec![],
+        settle_command: None,
         activation: None,
+        delivery: None,
     }))
 }
 

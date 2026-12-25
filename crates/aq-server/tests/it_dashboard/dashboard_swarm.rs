@@ -1,5 +1,6 @@
 //! Swarm read (spec 0007 phase 2): machine grouping, load, agents, states.
 mod slots;
+mod template_inventory;
 use crate::common;
 use aq_server::execution::profiled::{Status, Stop};
 use aq_session_protocol::ProfiledGrant;

@@ -1098,5 +1098,20 @@ async fn graph(
         },
     )
     .ok_or_else(unavailable)?;
+    let mut data = data;
+    // Cross-project prerequisites are not in the workspace Context.
+    let cross = runtime(&s)?
+        .cross_project_blockers((w, p, id), s.clock.as_ref())
+        .await;
+    match cross {
+        Ok(edges) => {
+            let edges: Vec<_> = edges.iter().map(|e| e.edge()).collect();
+            data["cross_project_blockers"] = Value::Array(edges);
+        }
+        Err(e) => {
+            tracing::warn!(task = %id, error = %e, "cross-project blockers unavailable");
+            data["truncated"] = json!(true);
+        }
+    }
     finish(&s, &r, a, data).await
 }

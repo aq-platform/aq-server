@@ -33,6 +33,7 @@ pub mod observations;
 mod owner_gates;
 pub mod panic_guard;
 
+mod capability_refresh;
 mod credential_reload;
 mod delivery_holds;
 pub mod platform_diagnostics;
@@ -55,6 +56,7 @@ pub mod result_media;
 pub mod results_feedback;
 pub mod reviews;
 mod role_settings;
+mod route_refusals;
 pub mod routing;
 pub mod row_retention;
 pub mod server_control;
@@ -354,6 +356,7 @@ pub fn build_admin_router_with_optional_owners(
         .merge(provider_accounts::routes())
         .merge(machine_cli::routes())
         .merge(credential_reload::routes())
+        .merge(capability_refresh::routes())
         .merge(provider_record_routes())
         .merge(pull_request_interventions::routes())
         .merge(delivery_holds::routes())
@@ -443,7 +446,6 @@ pub fn build_worker_router(state: AppState) -> Router {
     build_worker_router_inner(state, None, None)
 }
 /// Machine routes plus the owner bridge, which forwards to `owner_app`.
-#[cfg(feature = "supervisor_full_access")]
 pub fn build_worker_router_with_owner_app(state: AppState, owner_app: Router) -> Router {
     build_worker_router_inner(state, None, Some(owner_app))
 }
@@ -542,7 +544,7 @@ fn build_worker_router_inner(
         .route("/healthz", get(healthz))
         .route("/readyz", get(readiness::readyz))
         .route("/dependency-readyz", get(readiness::dependency_readyz))
-        .fallback(not_found)
+        .fallback(route_refusals::worker_fallback)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(from_fn_with_state(
             state.clone(),
@@ -685,7 +687,6 @@ async fn run_with_listeners_and_dashboard(
         }
         .open_later(state.clone(), failed, build),
     };
-    #[cfg(feature = "supervisor_full_access")]
     let followthrough_task = tokio::spawn(stall::followthrough::run(
         state.clone(),
         admin_app.clone(),
@@ -730,11 +731,8 @@ async fn run_with_listeners_and_dashboard(
     let _ = login_sync_task.await;
     expiry_task.abort();
     let _ = expiry_task.await;
-    #[cfg(feature = "supervisor_full_access")]
-    {
-        followthrough_task.abort();
-        let _ = followthrough_task.await;
-    }
+    followthrough_task.abort();
+    let _ = followthrough_task.await;
     stall_task.abort();
     let _ = stall_task.await;
     internal_work_task.abort();

@@ -9,6 +9,10 @@ use serde_json::json;
 
 #[path = "node_slots/available_diagnosis.rs"]
 mod available_diagnosis;
+#[path = "node_slots/reboot_stop.rs"]
+mod reboot_stop;
+#[path = "node_slots/recovery_drill.rs"]
+mod recovery_drill;
 #[path = "node_slots/stopped_settlement.rs"]
 mod stopped_settlement;
 
@@ -163,6 +167,15 @@ async fn both_ready_tasks_start_after_waiting_for_one_export_slot_on_the_same_ba
 
 #[tokio::test]
 async fn abandoning_without_a_source_receipt_allows_a_fresh_retry_and_grant() {
+    abandon_then_retry(false).await;
+}
+
+#[tokio::test]
+async fn abandon_then_replacement_waits_for_an_unsatisfied_cross_project_prerequisite() {
+    abandon_then_retry(true).await;
+}
+
+async fn abandon_then_retry(cross_project: bool) {
     let mut c = setup().await;
     super::holds::owner_actions(&mut c).await;
     set_max_agents(&c, 2).await;
@@ -209,6 +222,12 @@ async fn abandoning_without_a_source_receipt_allows_a_fresh_retry_and_grant() {
     };
     let (old_export, old_revision, base) = source_of(previous).await.unwrap();
     *c.refused_retention.lock().unwrap() = Some((old_export, 0));
+    if cross_project {
+        c.remote_blockers
+            .lock()
+            .unwrap()
+            .push((Uuid::new_v4(), "active"));
+    }
     let abandonment = aq_server::build_admin_router(c.env.env.state.clone())
         .oneshot(
             axum::http::Request::post(format!("/api/execution/attempts/{previous}/disposition"))
@@ -230,6 +249,20 @@ async fn abandoning_without_a_source_receipt_allows_a_fresh_retry_and_grant() {
     assert_eq!(status, 200, "{retry}");
     assert_eq!(retry["data"]["disposition"], "confirmed", "{retry}");
 
+    if cross_project {
+        // Local Context and ready-list responses contain no remote edge.
+        // Even after abandonment and retry, the aggregate must prevent pickup.
+        super::holds::nothing_offered(&c).await;
+        assert_eq!(super::holds::attempts(&c).await, 1);
+        let readiness = super::holds::work(&c, task).await;
+        assert_eq!(readiness["state"], "waiting", "{readiness}");
+        assert_eq!(
+            readiness["blocker_counts"],
+            json!({"total":"1","satisfied":"0","unsatisfied":"1"})
+        );
+        assert_eq!(readiness["blockers"][0]["satisfied"], false);
+        c.remote_blockers.lock().unwrap()[0].1 = "completed";
+    }
     let next = offered(&c, 2).await;
     let id = next.offered.offer.binding.attempt_id;
     assert_eq!(
@@ -585,7 +618,7 @@ async fn free_slot_report_flags_cancelling_attempt_without_releasing_it() {
     assert!(!slots.free(8));
 }
 
-fn machine_report(
+pub(super) fn machine_report(
     node: Uuid,
     boot: Uuid,
     now: u64,
@@ -608,6 +641,7 @@ fn machine_report(
                 slot,
                 code: "local_recovery".into(),
                 since_ms: now - 1_000,
+                identity: None,
             })
             .collect(),
     });

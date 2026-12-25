@@ -131,6 +131,16 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         ),
     ),
     owner_write(
+        "result.publication.re_lease",
+        "result.publication.re_lease",
+        "Owner, global supervisor or project supervisor: for an exact retained result held on publish_conflict, read the forge task branch head, verify in central aq-git that the retained head descends from it, record that head as the new lease and publish the exact commit as a fast-forward of it; refuses with a typed reason naming both commits otherwise; never forces",
+        post_route(
+            "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication/re-lease",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","report_id","revision","repository_id","operation_id"],"properties":{"project_id":{"type":"string","format":"uuid"},"report_id":{"type":"string","format":"uuid"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"},"repository_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"}}}"#,
+        ),
+    ),
+    owner_write(
         "result.pull_request.open",
         "result.pull_request.open",
         "Owner, global supervisor or project supervisor: open a fresh PR for an exact published retained result whose recorded PR finished at another head; scoped to the named project, clears only pull_request_closed",

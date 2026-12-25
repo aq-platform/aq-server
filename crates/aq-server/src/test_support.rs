@@ -184,10 +184,11 @@ pub async fn lfs_publication_wait(
     socket: &std::path::Path,
     target: &aq_delivery::commands::DeliveryTarget,
     frozen: aq_delivery::commands::FrozenCommand<'_>,
+    failure: Option<&str>,
     now_ms: i64,
 ) -> aq_playbook_domain::Result<bool> {
     crate::playbooks::host_adapters::delivery_lfs::retain_wait(
-        pool, socket, target, frozen, now_ms, 5000,
+        pool, socket, target, frozen, failure, now_ms, 5000,
     )
     .await
 }
@@ -619,6 +620,15 @@ impl ClaimPause {
     }
 }
 
+/// Server start's roles-and-profiles step (`role_settings::install`), which
+/// also records the boot config's `[environment_base]` (spec 0017 §6.4).
+#[cfg(feature = "test-support")]
+pub async fn start_role_settings(state: &crate::AppState) {
+    crate::role_settings::install(state)
+        .await
+        .expect("server start: roles, profiles and the AQ base template");
+}
+
 /// Capture poll decisions synchronously in a fixture, without a timed SQL flush.
 pub fn scheduling_reasons(state: &mut crate::AppState) -> impl FnMut() -> Vec<String> + use<> {
     use crate::scheduling_diagnostics::{Capture, Observation};
@@ -725,6 +735,28 @@ pub async fn checkpoint_child_receipts(
             commit,
         },
         retain,
+    )
+    .await
+}
+
+/// The retention handle a successor's lease of `commit` uses for its LFS custody.
+#[cfg(feature = "test-support")]
+pub async fn lfs_parent_handle(
+    state: &crate::AppState,
+    project: Uuid,
+    task: Uuid,
+    repository: aq_delivery::source_checks::Repository,
+    commit: &str,
+) -> Result<Uuid, crate::error::AppError> {
+    use crate::source_retention::profiled_base::workspace::children::{Parent, parent_handle};
+    parent_handle(
+        state,
+        Parent {
+            project,
+            task,
+            repository,
+            commit,
+        },
     )
     .await
 }

@@ -1,6 +1,6 @@
--- Batch the queue subset of hold_observation.sql for the two list reads.
+-- Batch the queue/checks subset of hold_observation.sql for the two list reads.
 -- Restrict expensive result/approval checks to fresh observations of these attempts.
-SELECT t.task, t.attempt, h.report_id, f.valid_until_ms
+SELECT t.task, t.attempt, h.report_id, f.valid_until_ms, f.code
 FROM jsonb_to_recordset($1) t(task uuid,attempt uuid,project uuid,workspace uuid,
                              repository uuid,generation bigint,version bigint)
 JOIN execution_attempts a ON a.task_id=t.task AND a.attempt_id=t.attempt
@@ -11,7 +11,7 @@ JOIN delivery_pull_requests pr ON pr.task_id=t.task AND pr.number=f.pull_request
 JOIN profiled_authority_hot hot ON hot.attempt_id=t.attempt
 JOIN profiled_result_reports report ON (report.attempt_id,report.report_id)=(t.attempt,h.report_id)
 LEFT JOIN delivery_decisions verdict ON verdict.result_id=h.report_id AND verdict.task_id=t.task
-WHERE f.code='merge_queued' AND NOT f.stale
+WHERE (f.code='merge_queued' OR (f.code='checks_running' AND pr.checks_state='pending')) AND NOT f.stale
   AND f.observed_at_ms>0 AND f.observed_at_ms<=$2 AND f.valid_until_ms>$2
   AND f.repository_id=t.repository AND f.binding_generation=t.generation
   AND a.holds_task AND a.kind='profiled_v1'

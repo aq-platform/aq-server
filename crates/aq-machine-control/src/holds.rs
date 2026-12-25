@@ -88,6 +88,9 @@ pub fn valid_code(code: &str) -> bool {
 pub fn phrase(code: &str) -> String {
     let fixed = match code {
         "lineage_retry_budget_exhausted" => "its retry budget is exhausted",
+        "retained_integration_attempt_exhausted" => {
+            "its retained integration attempt is exhausted (retry with an explicit owner reason to authorize one replacement from the retained task head)"
+        }
         "lineage_cost_budget_exhausted" => "its cost budget is exhausted",
         "replacement_policy_retry_budget_exhausted" => {
             "the catalog retry policy's maximum attempts are used up"
@@ -114,6 +117,15 @@ pub fn phrase(code: &str) -> String {
         "replacement_predecessor_not_failed" => "its last attempt has not failed",
         "task_already_settled_accepted" => "its result is already accepted",
         "stall_quarantined" => "the stall ladder quarantined it",
+        SOURCE_CONFLICT_INTEGRATION => {
+            "its held result's retained head has a verified source conflict with current main, which one integration attempt from the retained task head repairs (its delivery return count is kept)"
+        }
+        "source_conflict_unverifiable" => {
+            "the asserted source conflict of its held result could not be verified against the latest synced main (no held published result, no synced main, or central Git could not compare them)"
+        }
+        "source_conflict_not_found" => {
+            "the latest synced main shows no source conflict with its held result's retained head (no pull request conflict and no migration number taken twice)"
+        }
         SOURCE_PUSH_OWED => {
             "its last attempt reported changes that are not on its task branch in aq-git yet"
         }
@@ -130,6 +142,9 @@ pub fn phrase(code: &str) -> String {
         }
         "route_class_unassigned" => {
             "its route names a class with no assigned profile, so it is routed again"
+        }
+        "retry_holder_node_offline_stop_not_proven" => {
+            "its held attempt's node has no fresh slot report and the attempt's stop is not proven, so neither a delivery rerun nor a replacement can end the hold"
         }
         "returns_exhausted" => "delivery reached its repair-return limit for its result",
         "delivery_policy_held" => "the delivery playbook's policy held its result",
@@ -156,8 +171,8 @@ pub fn retry_refusal(code: &str) -> String {
     if code == "stall_quarantined" {
         return "Retry refused: the stall ladder quarantined it. Retry with an explicit reason to release the quarantine; stop proof and retained source are still required.".into();
     }
-    // Holds requiring a new source name the fresh retry option.
-    if crate::fresh::supports(code) {
+    // These holds carry their specific fresh-start or reasoned retry instruction.
+    if crate::fresh::supports(code) || code == "retained_integration_attempt_exhausted" {
         return format!("Retry refused: {}.", phrase(code));
     }
     format!(
@@ -175,10 +190,21 @@ pub fn retry_refusal(code: &str) -> String {
 pub fn is_budget_hold(code: &str) -> bool {
     budget_code(code).is_some()
 }
+/// The override an owner's `task.retry` records for a delivery-held result whose retained
+/// head has a verified source conflict with current main (a pull request conflict delivery
+/// recorded, or a migration number main already took): it releases one integration
+/// replacement from the retained task branch head. Unlike a budget override it keeps the
+/// task's delivery return count, so the return limit still bounds delivery after it.
+pub const SOURCE_CONFLICT_INTEGRATION: &str = "source_conflict_integration";
+/// Whether `code` is one an owner override records ([`record_override`]).
+pub fn overridable(code: &str) -> bool {
+    is_budget_hold(code) || code == "stall_quarantined" || code == SOURCE_CONFLICT_INTEGRATION
+}
 /// `code` as the fixed code of a limit hold, if it is one.
 pub fn budget_code(code: &str) -> Option<&'static str> {
-    const CODES: [&str; 9] = [
+    const CODES: [&str; 10] = [
         "lineage_retry_budget_exhausted",
+        "retained_integration_attempt_exhausted",
         "lineage_cost_budget_exhausted",
         "never_granted_retry_bound_exhausted",
         "replacement_policy_retry_budget_exhausted",
@@ -223,16 +249,14 @@ pub fn override_comment(code: &str, actor: &str, reason: &str) -> String {
 /// Records the override once per `operation_id` (a replay records nothing) and clears the
 /// task's current hold, including a quarantine explicitly acknowledged by the owner.
 /// Attempts offered up to `now_ms` are no longer charged, and the delivery
-/// return count starts again.
+/// return count starts again, except after a [`SOURCE_CONFLICT_INTEGRATION`].
 pub async fn record_override(
     conn: &mut PgConnection,
     task: Uuid,
     o: &Override,
     now: DateTime<Utc>,
 ) -> Result<(), Error> {
-    if !(is_budget_hold(&o.hold_code) || o.hold_code == "stall_quarantined")
-        || !valid_owner_reason(&o.reason)
-    {
+    if !overridable(&o.hold_code) || !valid_owner_reason(&o.reason) {
         return Err(Error::Invalid("limit override"));
     }
     release(conn, task, o, "owner_override", now)
@@ -297,8 +321,10 @@ async fn release(
     .bind(cleared_by)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE delivery_tasks SET returns=0 WHERE task_id=$1")
+    // A source-conflict integration keeps the delivery return count (task 50bf8165).
+    sqlx::query("UPDATE delivery_tasks SET returns=0 WHERE task_id=$1 AND NOT $2")
         .bind(task)
+        .bind(o.hold_code == SOURCE_CONFLICT_INTEGRATION)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
@@ -382,7 +408,8 @@ pub fn is_hold(code: &str) -> bool {
     code.ends_with("_budget_exhausted")
         || matches!(
             code,
-            "never_granted_retry_bound_exhausted"
+            "retained_integration_attempt_exhausted"
+                | "never_granted_retry_bound_exhausted"
                 | "replacement_project_revision_changed"
                 | "replacement_after_unpublished_delivery_needs_new_source"
                 | crate::fresh::HANDOFF_HOLD

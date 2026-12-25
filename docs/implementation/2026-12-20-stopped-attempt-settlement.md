@@ -134,3 +134,133 @@ housekeeping sweep settles the attempts on its next pass after deploy.
 `410 Gone` and `{"error":"route_retired"}`. It reads neither body nor
 credential and logs only at debug level. It replaces an unmatched-route 404
 and its "API request refused" warning.
+
+## Stopped attempts that the sweep never reached (task 0643291e)
+
+### Case
+
+On 2026-12-21 attempts `9d17fab3` and `18149c9e` finished on worker
+`ce69353e` at about 14:29Z. Each had a native stop receipt, and the worker
+had handed off (`worker.hold_diagnosis`: slot not held). At 15:51Z, after
+their execution deadline (15:47:59Z) had passed, `attempt.show` still had
+effects `unknown`, retention `pending`, blockers
+`[effects_unknown, source_not_retained]`, and no settlement of any kind (no
+auto settlement, no settlement evaluation). That morning PostgreSQL had
+crashed, and `platform.diagnostics` showed slow statements, among them
+`DELETE FROM playbook_effects`. Recovery advice still named
+`reconcile_worker_effects`. Current code no longer writes that action, so
+those recovery rows were written by an older server build (see "Not
+verified" below).
+
+### Cause
+
+`stopped_settlement` never wrote a row for these attempts. A stopped attempt
+is settled only by the housekeeping sweep, and the sweep could fail on every
+pass without leaving a trace:
+
+- It was one step of the serial housekeeping loop, run every 15 ticks after
+  about ten other steps. One `run_sweep` budget of 4 s covered the whole page
+  of up to 8 attempts.
+- For every candidate whose retention was not retained, `settle` read the
+  task branch from aq-git (a remote `ref.show`) **before** it checked under
+  its locks whether the attempt was due. Attempts that were not due yet, or
+  that another owner keeps, cost a remote read on every pass.
+- When the budget ran out, the page was dropped as `Incomplete` and nothing
+  was logged. A refused settlement was logged only at debug level. Under a
+  slow database (lock timeouts, slow statements) or a slow aq-git, the first
+  attempt of a page alone can use the whole budget, so the page timed out on
+  every pass and no `stopped_attempt_settlements` row was ever written.
+- Due-ness also had a gap. Without a fresh slot report of the node's current
+  boot, and without a stop time older than `REPORT_OVERDUE_MS`, the attempt
+  was `slot_still_held`. An expired execution deadline did not count, even
+  though no grant then lets the worker run, push or report.
+
+### Change
+
+- `stopped_settlement::settle` decides due-ness under its locks first. It
+  reads aq-git only for a due attempt and then runs the pass again with the
+  branch. A not-due attempt costs no remote I/O.
+- A new trigger, `execution_deadline_expired`: once the attempt's execution
+  deadline (`execution_deadline_ms` in its hot state) has passed, the attempt
+  is due whatever its slot report says. It is checked after the slot and the
+  `report_overdue` triggers. The settlement row, and its effects and source
+  dispositions, are then recorded as for the other triggers. Retention is
+  retained, or the row names the explicit reason it is not (for example
+  `source_unavailable` or `task_branch_missing`). Migration
+  `stopped_settlement_deadline` adds the value to the row's `trigger` check.
+- The sweep runs on its own 15 s loop next to the checkpoint and offer-wait
+  loops. It no longer waits behind the other housekeeping steps. Each
+  attempt has its own 8 s bound (`SETTLE_TIMEOUT`), so one slow attempt
+  never holds up the rest of the page. A refused or timed-out settlement and
+  a failed page are logged at warn level.
+
+Regression test:
+`native_offers::node_slots::stopped_settlement::an_expired_execution_deadline_settles_a_handed_off_stopped_attempt`.
+
+### Not verified
+
+The production rows of the two attempts could not be read from the task
+sandbox. Which of the failure modes above stopped them, and whether the
+server build running at 14:29Z already contained `stopped_settlement` for
+results (task 7d3c1e52), was not confirmed. The `reconcile_worker_effects`
+recovery rows suggest an older build. After deploy, check `attempt.show`
+for `stopped_settlement` on both attempts, and check the server log for
+`stopped attempt settlement deferred` warnings.
+
+## Cancelled attempts on a rebooted node (task fce6744f)
+
+### Case
+
+On 2026-12-24 attempt `e571b9dc` was cancelled after its node rebooted from
+boot `6d4f4337` to boot `d28219d5`. The global supervisor released slot 2 with
+`worker.slot.release`. The attempt still showed `cancelling`, stop `running`,
+effects `unknown` and retention `pending`. `attempt.abandon` was refused
+because there was no verified stop proof, and the task's recovery repeated
+`verify_stop` for more than three hours. The old boot can never report again,
+so nothing could prove the stop.
+
+### Change
+
+A process cannot outlive its machine's reboot.
+`profiled_execution::reboot_stop` proves the stop on the server when all of
+these hold:
+
+- the node's fresh slot report comes from a boot other than the attempt's
+  boot, and from a machine boot other than the guardian's;
+- that report does not hold the attempt's slot, and the newer boot has not
+  re-adopted the attempt's host;
+- the slot was released, either by a completed `worker.slot.release` bound to
+  the node's current boot or by the worker's verified held-slot stop
+  diagnosis from a newer boot.
+
+The proof is recorded as a lost-attempt release with proof kind
+`reboot_slot_release` (migration 0356), reason `lost_after_reboot`, not
+charged. Its proof names the old boot, the new boot and the release. The hot
+stop then cites `aq.lost-attempt-release/<attempt>`, which the existing stop,
+compute and incarnation guards already accept. The stopped-attempt settlement
+sweep runs this proof first, then settles effects and source from what AQ holds
+(trigger `slot_freed`, `worker_boot_changed`). After that, B4 replaces the
+attempt from its retained source, or `attempt.abandon` is accepted.
+`attempt.abandon` also tries the proof itself before it checks for a stop.
+Migration 0356 also extends the abandonment guard trigger
+(`profiled_stopped_disposition_guard`, 0133) so that it accepts a hot stop
+citing a lost-attempt release with the same receipt digest. Without that
+change the guard refused the insert and abandonment failed with a storage
+conflict.
+
+When the proof is incomplete,
+`aq_machine_control::lost::reboot::evidence` names the missing evidence, who
+supplies it and the command:
+
+| Missing | Owner | Command |
+| --- | --- | --- |
+| `fresh_slot_report_missing` | node operator | `worker.list` |
+| `newer_boot_missing` / `machine_not_rebooted` / `host_readopted` | `aq_worker` | `worker.hold_diagnosis.request` |
+| `slot_reported_held` | global supervisor | `worker.slot.release` |
+| `slot_release_missing` | `aq_worker` | `worker.hold_diagnosis.request` |
+| `slot_reassigned` / `attempt_slot_unknown` | AQ operator | `attempt.show` |
+
+`attempt.show` returns this as `stop_evidence` for a cancelled or expired
+attempt. `task.work` recovery shows it in place of `verify_stop` and changes
+the action to `supply_stop_evidence` or `record_reboot_stop`. The refusal from
+`attempt.abandon` includes it too.

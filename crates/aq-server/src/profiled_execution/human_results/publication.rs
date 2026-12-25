@@ -1,7 +1,8 @@
 //! Owner/project-supervisor publication recovery: observations, redispatch
 //! authorizations and fresh pull requests for retained results.
 //! `redispatch` queues first publication or authorizes another push of the same
-//! exact commit under its lease.
+//! exact commit under its lease. `re_lease` leases a conflicted publication on
+//! the forge branch's current head and publishes it as a fast-forward.
 use super::*;
 use crate::playbooks::host_adapters::{DeliveryOps, ServerDelivery};
 use aq_delivery::retained_publication::{self as publication, Identity};
@@ -39,6 +40,17 @@ pub(super) fn error(e: aq_delivery::DeliveryError) -> AppError {
                 format!("operation kind: {operation_kind}"),
             )
         }
+        aq_delivery::DeliveryError::LeaseRefused {
+            reason,
+            forge_head,
+            result_head,
+        } => AppError::ExternalSettlementRefused(
+            reason,
+            format!(
+                "forge branch head {}, retained result head {result_head}",
+                forge_head.as_deref().unwrap_or("absent")
+            ),
+        ),
         aq_delivery::DeliveryError::IdempotencyConflict => {
             AppError::Conflict("recovery request differs".into())
         }
@@ -81,6 +93,10 @@ pub(super) fn routes() -> Router<AppState> {
             "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication/redispatch",
             post(redispatch),
         )
+        .route(
+            "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication/re-lease",
+            post(re_lease),
+        )
 }
 async fn inspect(
     State(s): State<AppState>,
@@ -94,8 +110,18 @@ async fn inspect(
     let mut evidence = publication::inspect(&s.store.pool, &id, q.after)
         .await
         .map_err(error)?;
-    evidence["delivery_holds"] =
-        serde_json::json!(crate::delivery_holds::inspect(&s, key.0, id.task_id).await?);
+    let mut holds = crate::delivery_holds::inspect(&s, key.0, id.task_id).await?;
+    // Task daa6cfd5: AQ's own merge-gate withdrawals from the merge queue.
+    let mut conn = s.store.pool.acquire().await.map_err(db)?;
+    holds.extend(
+        aq_delivery::queue_withdrawals::open(&mut conn, id.task_id)
+            .await
+            .map_err(db)?
+            .into_iter()
+            .filter(|w| w["result_id"] == serde_json::json!(id.report_id)),
+    );
+    drop(conn);
+    evidence["delivery_holds"] = serde_json::json!(holds);
     if let Some(original) = q.publication_operation_id {
         let operations = ServerDelivery::new(s.clone());
         let target = operations
@@ -166,7 +192,6 @@ async fn redispatch(
         result => result,
     }
     .map_err(error)?;
-    #[cfg(feature = "supervisor_full_access")]
     let expected = crate::stall::followthrough::RECOVERY
         .try_with(|recovery| {
             (recovery.operation == q.operation_id)
@@ -175,14 +200,44 @@ async fn redispatch(
         })
         .ok()
         .flatten();
-    #[cfg(not(feature = "supervisor_full_access"))]
-    let expected = None;
     let receipt = publication::authorize_redispatch_for(
         &s.store.pool,
         &id,
         q.operation_id,
         user.id,
         expected,
+    )
+    .await
+    .map_err(error)?;
+    Ok(Json(receipt))
+}
+
+/// `result.publication.re_lease`: lease a `publish_conflict` hold on the forge
+/// branch's current head, when central aq-git proves the retained head descends
+/// from it, and publish the exact result as a fast-forward of it. Never forces.
+async fn re_lease(
+    State(s): State<AppState>,
+    RequireOwner(user): RequireOwner,
+    Path(key): Path<Key>,
+    Extension(budget): Extension<Arc<Semaphore>>,
+    Json(q): Json<Redispatch>,
+) -> Result<Json<Value>> {
+    let _permit = budget.try_acquire().map_err(|_| AppError::Busy)?;
+    let id = identity(&s, &user, &key, q.repository_id).await?;
+    let operations = ServerDelivery::new(s.clone());
+    let target = operations
+        .target(key.0)
+        .await
+        .map_err(|_| AppError::Busy)?
+        .ok_or(AppError::Busy)?;
+    let delivery = operations.commands().await.ok_or(AppError::Busy)?;
+    let receipt = publication::re_lease::re_lease(
+        &s.store.pool,
+        &delivery,
+        &target,
+        &id,
+        q.operation_id,
+        user.id,
     )
     .await
     .map_err(error)?;

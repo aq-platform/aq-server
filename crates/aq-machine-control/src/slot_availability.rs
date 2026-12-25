@@ -62,6 +62,7 @@ mod tests {
                     slot,
                     code: "local_recovery".into(),
                     since_ms: 1_000,
+                    identity: None,
                 })
                 .collect(),
         }

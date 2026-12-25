@@ -73,6 +73,9 @@ pub enum OfferRefusal {
     /// The selected profile cannot expand the actual grant or provision tools.
     RouteToolUnavailable {
         tool: String,
+        /// An actionable explanation while `tool` remains a capability ID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
     },
     /// Spec 0017 §5.4: `environment` lacks the `missing` labels of the
     /// task's `aq:needs`.
@@ -120,6 +123,15 @@ pub enum OfferRefusal {
     /// reason code and `action` the next action. Nothing is published.
     VerificationResultUnavailable {
         result_id: Uuid,
+        reason: String,
+        action: String,
+    },
+    /// The task is bound to pull request `pull_request` (`git-pr:<number>`),
+    /// and AQ cannot pin that pull request's head from central aq-git for the
+    /// attempt's Git history, so no attempt starts without it. `reason` is
+    /// the server reason code and `action` the next action.
+    PullRequestHeadUnavailable {
+        pull_request: u64,
         reason: String,
         action: String,
     },
@@ -400,6 +412,7 @@ impl OfferRefusal {
             Self::SubmoduleSource { .. } => "submodule_source",
             Self::HandoffCandidateNotReady { .. } => "handoff_candidate_not_ready",
             Self::VerificationResultUnavailable { .. } => "verification_result_unavailable",
+            Self::PullRequestHeadUnavailable { .. } => "pull_request_head_unavailable",
         }
     }
     /// Which of the two limits is the one exceeded.
@@ -459,9 +472,9 @@ impl OfferRefusal {
             Self::SourceObservation { reason, .. } => reason.message().into(),
             Self::WorkspaceSourceUnavailable { detail } => detail.clone(),
             Self::RouteApprovalMissing => "Check that the level allows automatic routing and a candidate is approved for this route's risk and capabilities in Settings.".into(),
-            Self::RouteToolUnavailable { tool } => format!(
+            Self::RouteToolUnavailable { tool, message } => message.clone().unwrap_or_else(|| format!(
                 "This route requires {tool}. Check the task's workspace, execution environment and role permissions."
-            ),
+            )),
             Self::HostedEnvironmentIdentityConflict { environment } => format!("AQ has already used {environment} for a different environment definition. An owner must approve a new, unused version of the admitted PostgreSQL 17 image in the project settings."),
             Self::HostedWorkspaceCapacityUnavailable => "AQ is waiting for a Git Home worktree and a multi-UID rootless DockerLocal worker with workspace bind paths and the admitted PostgreSQL 17 template ready on its current boot.".into(),
             #[cfg(feature = "project_environments")]
@@ -509,6 +522,13 @@ impl OfferRefusal {
                 action,
             } => format!(
                 "AQ holds this task: its verification input, retained result {result_id}, cannot be pinned from central AQ Git ({reason}). AQ does not publish the result to provide it. Next: {action}"
+            ),
+            Self::PullRequestHeadUnavailable {
+                pull_request,
+                reason,
+                action,
+            } => format!(
+                "AQ holds this task: it is bound to pull request #{pull_request}, whose head cannot be pinned from central AQ Git ({reason}), so no attempt starts without it. Next: {action}"
             ),
             Self::NodeNotQualified {
                 node_id,
@@ -711,13 +731,13 @@ pub async fn clear(pool: &PgPool, task: Uuid) {
 /// Composition resolves startup refusals. Keep an ancestry wait until the
 /// current Graph prerequisites and the exact export pass the publication fence,
 /// and keep source, slot, hosted workspace, handoff candidate and verification
-/// result refusals until publication (the handoff hold also clears once its candidate is ready).
+/// result and pull request head refusals until publication (the handoff hold also clears once its candidate is ready).
 pub async fn clear_after_compose(pool: &PgPool, task: Uuid) {
     clear_matching(pool, task, false).await;
 }
 
 async fn clear_matching(pool: &PgPool, task: Uuid, include_ancestry: bool) {
-    let cleared = sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND ($2 OR refusal->>'code' NOT IN ('delivery_ancestry_wait','slot_resources_short','node_not_qualified','source_observation','hosted_workspace_capacity_unavailable','workspace_source_unavailable','submodule_source','handoff_candidate_not_ready','verification_result_unavailable'))")
+    let cleared = sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND ($2 OR refusal->>'code' NOT IN ('delivery_ancestry_wait','slot_resources_short','node_not_qualified','source_observation','hosted_workspace_capacity_unavailable','workspace_source_unavailable','submodule_source','handoff_candidate_not_ready','verification_result_unavailable','pull_request_head_unavailable'))")
         .bind(task)
         .bind(include_ancestry)
         .execute(pool)
@@ -924,6 +944,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn pull_request_head_hold_names_the_pull_request_reason_and_action() {
+        let hold = super::OfferRefusal::PullRequestHeadUnavailable {
+            pull_request: 585,
+            reason: "head_unavailable".into(),
+            action: "Restore the branch.".into(),
+        };
+        let shown = hold.shown(9);
+        assert_eq!(shown["code"], "pull_request_head_unavailable");
+        assert_eq!(shown["pull_request"], 585);
+        assert_eq!(shown["reason"], "head_unavailable");
+        assert_eq!(shown["action"], "Restore the branch.");
+        assert_eq!(shown["recorded_at_ms"], 9);
+        let message = shown["message"].as_str().unwrap();
+        assert!(message.contains("#585"), "{message}");
+        assert!(message.contains("no attempt starts"), "{message}");
+        assert!(super::is_refusal(&hold.refusal()));
+        assert_eq!(
+            serde_json::from_value::<super::OfferRefusal>(serde_json::to_value(&hold).unwrap())
+                .unwrap(),
+            hold
+        );
+    }
+
     use super::{OfferRefusal, SourceBytes};
 
     #[test]
@@ -1049,6 +1093,29 @@ mod tests {
         assert!(
             !message.contains("cpu") && !message.contains("disk"),
             "{message}"
+        );
+    }
+    #[test]
+    fn git_history_refusals_keep_the_capability_separate_from_the_explanation() {
+        let legacy: super::OfferRefusal = serde_json::from_value(serde_json::json!({
+            "code":"route_tool_unavailable","tool":"git_history"
+        }))
+        .unwrap();
+        assert!(legacy.message().contains("This route requires git_history"));
+        let refusal = super::OfferRefusal::RouteToolUnavailable {
+            tool: "git_history".into(),
+            message: Some(
+                "Approve the branch in Home allowed_refs with project.binding.refs.add".into(),
+            ),
+        };
+        let shown = refusal.shown(7);
+        assert_eq!(shown["tool"], "git_history");
+        assert_eq!(shown["message"], refusal.message());
+        assert_eq!(shown["recorded_at_ms"], 7);
+        assert_eq!(
+            serde_json::from_value::<super::OfferRefusal>(serde_json::to_value(&refusal).unwrap())
+                .unwrap(),
+            refusal
         );
     }
 }

@@ -37,6 +37,19 @@ pub struct Task {
     pub task: Uuid,
 }
 
+/// Task aaa2b304: the task's newest result whose attempt no longer holds the
+/// task, for example after `task.retry` released it. A delivery hold can still
+/// name it, but it is not the current revision any more.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Retained {
+    pub result_id: Uuid,
+    pub attempt_id: Uuid,
+    /// The attempt that holds the task now, if any (a newer offer).
+    pub successor_attempt_id: Option<Uuid>,
+    /// A newer attempt of the task has started (was granted).
+    pub superseded: bool,
+}
+
 /// A closed PR can be reviewed against this receipt, never dispatched.
 pub struct ExternalRevision {
     pub receipt: external_merge::Exact,
@@ -88,6 +101,43 @@ impl Task {
             }
         }
         Ok(revision)
+    }
+
+    /// The newest result of the task when its attempt no longer holds the
+    /// task ([`Retained`]). `None` while that attempt still holds it, when a
+    /// newer attempt has a result of its own, or when the task has no result.
+    pub async fn retained(self, db: &mut PgConnection) -> sqlx::Result<Option<Retained>> {
+        let row: Option<(Uuid, Uuid, Option<Uuid>, bool)> = sqlx::query_as(
+            "WITH latest AS (
+               SELECT a.attempt_id,h.report_id,a.holds_task,
+                 COALESCE((a.state#>>'{offer,binding,assignment_generation}')::bigint,
+                   (a.state#>>'{offer,attempt,generation}')::bigint,0) AS generation
+               FROM execution_attempts a JOIN profiled_result_heads h USING(attempt_id)
+               JOIN profiled_launches l USING(attempt_id)
+               WHERE a.task_id=$1 AND l.execution_spec#>>'{lifecycle,project_id}'=$2
+               ORDER BY generation DESC, a.attempt_id DESC LIMIT 1)
+             SELECT x.report_id,x.attempt_id,
+               (SELECT b.attempt_id FROM execution_attempts b WHERE b.task_id=$1 AND b.holds_task),
+               EXISTS(SELECT 1 FROM execution_attempts b LEFT JOIN profiled_authority_hot hot USING(attempt_id)
+                 WHERE b.task_id=$1 AND b.attempt_id<>x.attempt_id
+                   AND COALESCE((b.state#>>'{offer,binding,assignment_generation}')::bigint,
+                     (b.state#>>'{offer,attempt,generation}')::bigint,0)>x.generation
+                   AND NOT (COALESCE(hot.state,b.state)->>'status' IN ('offered','preparing','declined','never_granted')
+                     AND COALESCE(jsonb_typeof(COALESCE(hot.state,b.state)->'grant'),'null')='null'))
+             FROM latest x WHERE NOT x.holds_task",
+        )
+        .bind(self.task)
+        .bind(self.project.to_string())
+        .fetch_optional(db)
+        .await?;
+        Ok(row.map(
+            |(result_id, attempt_id, successor_attempt_id, superseded)| Retained {
+                result_id,
+                attempt_id,
+                successor_attempt_id,
+                superseded,
+            },
+        ))
     }
 
     /// Use the exact external receipt for the held revision. A prior release
@@ -193,8 +243,9 @@ impl Task {
         db: &mut PgConnection,
         result: Uuid,
     ) -> sqlx::Result<Option<(i64, String)>> {
-        // Only an observation or an open operation of this report can attach
-        // the task's PR to it. A correction may reuse the same branch/number.
+        // Publication proves the exact report/head on the deterministic task
+        // branch. Its existing open PR follows that branch even before the
+        // corrected report has an opening or check operation of its own.
         sqlx::query_as(
             "SELECT p.number, COALESCE(r.merged_head, b.head) FROM delivery_pull_requests p
              JOIN LATERAL (
@@ -216,22 +267,7 @@ impl Task {
              LEFT JOIN delivery_branch_refreshes r ON r.task_id=p.task_id AND r.project_id::text=$2
                AND r.result_head=b.head
              WHERE p.task_id=$1 AND p.state='open' AND b.head IS NOT NULL
-               AND NOT EXISTS (SELECT 1 FROM delivery_external_merges WHERE report_id=$3::text::uuid)
-               AND (EXISTS (
-                   SELECT 1 FROM playbook_host_operations o
-                   WHERE o.subject_id=$1::uuid::text AND o.request->>'project'=$2
-                     AND o.request#>>'{result_ready,result_id}'=$3
-                     AND ((o.command_name='pull_request.open' AND o.status='opened'
-                             AND o.output->>'number'=p.number::text)
-                       OR (o.command_name='pull_request.await_checks'
-                             AND o.request->>'pull_request'=p.number::text
-                             AND o.request#>>'{head_evidence,head}'=p.checks_head))
-               ) OR EXISTS (
-                   SELECT 1 FROM retained_pull_request_openings f
-                   WHERE f.task_id=p.task_id AND f.report_id=$3::text::uuid
-                     AND f.response->>'state'='opened' AND f.response->>'number'=p.number::text
-                     AND f.response->>'head'=b.head
-               ))",
+               AND NOT EXISTS (SELECT 1 FROM delivery_external_merges WHERE report_id=$3::text::uuid)",
         )
         .bind(self.task)
         .bind(self.project.to_string())
@@ -255,7 +291,7 @@ impl Task {
                 AND (h.mode='publish' OR (r.pull_request IS NOT DISTINCT FROM $4
                                          AND r.published_head IS NOT DISTINCT FROM $5))
              )), false), COALESCE(bool_or(h.mode='queue'), false)
-             FROM delivery_admission_holds h
+             FROM delivery_admission_active_holds h
              WHERE h.project_id=$1 AND h.task_id=$2 AND ($6 OR h.mode='publish')",
         )
         .bind(self.project)
@@ -275,11 +311,13 @@ impl Task {
     ) -> sqlx::Result<Vec<Value>> {
         sqlx::query_scalar(
             "SELECT to_jsonb(h) || jsonb_build_object(
-                'active', approval.operation_id IS NULL,
+                'active', approval.operation_id IS NULL AND withdrawal.operation_id IS NULL,
+                'withdrawal', to_jsonb(withdrawal),
                 'release', to_jsonb(approval),
                 'current_revision', $6::jsonb
              )
              FROM delivery_admission_holds h
+             LEFT JOIN delivery_admission_withdrawals withdrawal USING(hold_id)
              LEFT JOIN LATERAL (
                  SELECT r.* FROM delivery_admission_releases r
                  WHERE r.hold_id=h.hold_id AND r.result_id=$3

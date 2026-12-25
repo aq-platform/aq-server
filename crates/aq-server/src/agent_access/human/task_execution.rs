@@ -1,5 +1,7 @@
 //! Explicit retry over the B4 replacement owner.
 pub(crate) mod recovery_notice;
+mod retained_revision;
+mod source_conflict;
 use super::graph_actions::{Claim, OwnerRead, current};
 use super::*;
 use crate::dashboard_api::{
@@ -30,6 +32,26 @@ fn explicit_reason(request: &ActionRequest) -> bool {
         let reason = reason.trim();
         !reason.is_empty() && reason.chars().count() <= holds::REASON_MAX
     })
+}
+
+// Publication can refuse an exhausted integration even when no successor
+// started. Classify that fresh scheduling state only for the explicit retry.
+async fn retry_assessment(
+    state: &AppState,
+    task: Uuid,
+    now: u64,
+    revision: u64,
+) -> Result<replacement::Assessment> {
+    let assessment = replacement::assess_task_for_revision(state, task, now, revision).await?;
+    if matches!(assessment, replacement::Assessment::Fresh) {
+        let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
+        if crate::profiled_execution::local_integration::exhausted(&mut conn, task).await? {
+            return Ok(replacement::Assessment::Blocked(
+                "retained_integration_attempt_exhausted",
+            ));
+        }
+    }
+    Ok(assessment)
 }
 
 async fn authorize(
@@ -63,9 +85,7 @@ async fn authorize(
             .parse()
             .map_err(|_| ApiError::invalid())?;
         let revision = crate::project_bindings::current(state, p.project_id).await?;
-        let assessment =
-            replacement::assess_task_for_revision(state, task, now(state)?, revision.revision)
-                .await?;
+        let assessment = retry_assessment(state, task, now(state)?, revision.revision).await?;
         if assessment.blocked() == Some(replacement::OWNER_QUESTION_PENDING) {
             return Err(ApiError::new(
                 axum::http::StatusCode::UNPROCESSABLE_ENTITY,
@@ -75,13 +95,17 @@ async fn authorize(
             .with_message("Answer the pending owner question before retrying this task."));
         }
         let held = assessment.blocked().filter(|code| holds::is_hold(code));
-        if held == Some("stall_quarantined") && !explicit_reason(request) {
+        if matches!(
+            held,
+            Some("stall_quarantined" | "retained_integration_attempt_exhausted")
+        ) && !explicit_reason(request)
+        {
             return Err(ApiError::new(
                 axum::http::StatusCode::UNPROCESSABLE_ENTITY,
-                "stall_quarantined",
+                held.unwrap(),
                 "",
             )
-            .with_message(&holds::retry_refusal("stall_quarantined")));
+            .with_message(&holds::retry_refusal(held.unwrap())));
         }
         let abandoned = if p.fresh && matches!(assessment, replacement::Assessment::Fresh) {
             let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
@@ -103,27 +127,100 @@ async fn authorize(
     })
 }
 
+/// What [`rerun_held_delivery`] marked: the held result, the reason delivery held it for,
+/// and whether delivery already held it again for that same reason after an earlier owner
+/// retry reran it (a loop a supervisor must see).
+struct Rerun {
+    result: Uuid,
+    reason: Option<String>,
+    rehold: bool,
+}
+impl Rerun {
+    fn outcome(self) -> Outcome {
+        let mut receipts = vec![existing::entity("delivery_rerun", self.result, None)];
+        if let Some(reason) = self.reason {
+            if self.rehold {
+                receipts.push(existing::entity(DELIVERY_RERUN_REHOLD, &reason, None));
+            }
+            receipts.push(existing::entity("delivery_hold", reason, None));
+        }
+        Outcome::confirmed(receipts, vec![])
+    }
+}
+/// The receipt of a delivery rerun whose result delivery held again for the same hold code
+/// after an earlier `task.retry` reran it; its id is that hold code.
+const DELIVERY_RERUN_REHOLD: &str = "delivery_rerun_rehold";
+
 /// The result of `task` that delivery holds while its attempt keeps the
 /// task, marked to be announced again: its hold digest is cleared, so the
 /// next delivery pass sees its facts as moved (within `decision_repeat_ms`).
 /// The owner's retry starts the task's repair-return count again.
-async fn rerun_held_delivery(state: &AppState, task: Uuid) -> Result<Option<Uuid>> {
-    sqlx::query_scalar(
-        "WITH held AS (
-           UPDATE delivery_decisions d SET facts_digest='' FROM profiled_result_heads h
-           JOIN execution_attempts a ON a.attempt_id=h.attempt_id
-           WHERE d.task_id=$1 AND d.decision='held' AND h.report_id=d.result_id
-             AND a.task_id=d.task_id AND a.holds_task
-           RETURNING d.result_id
-         ), reset AS (
-           UPDATE delivery_tasks SET returns=0 WHERE task_id=$1 AND EXISTS(SELECT FROM held)
-         )
-         SELECT result_id FROM held",
+async fn rerun_held_delivery(state: &AppState, task: Uuid) -> Result<Option<Rerun>> {
+    let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
+    // Delivery decided again since an earlier retry reran this result (its digest is set
+    // again) and holds it for the reason that retry's receipt named.
+    let held: Option<(Uuid, Option<String>, bool)> = sqlx::query_as(
+        "SELECT d.result_id,d.reason,COALESCE(d.facts_digest,'')<>'' AND EXISTS(
+             SELECT 1 FROM dashboard_operations o WHERE o.kind='task.retry'
+               AND o.disposition='confirmed'
+               AND o.response->'receipt_refs' @> jsonb_build_array(
+                 jsonb_build_object('type','delivery_rerun','id',d.result_id::text),
+                 jsonb_build_object('type','delivery_hold','id',d.reason)))
+         FROM delivery_decisions d JOIN profiled_result_heads h ON h.report_id=d.result_id
+         JOIN execution_attempts a ON a.attempt_id=h.attempt_id
+         WHERE d.task_id=$1 AND d.decision='held' AND a.task_id=d.task_id AND a.holds_task
+         FOR UPDATE OF d",
     )
     .bind(task)
-    .fetch_optional(&state.store.pool)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(crate::error::db)?;
+    let Some((result, reason, rehold)) = held else {
+        return Ok(None);
+    };
+    sqlx::query("UPDATE delivery_decisions SET facts_digest='' WHERE result_id=$1")
+        .bind(result)
+        .execute(&mut *tx)
+        .await
+        .map_err(crate::error::db)?;
+    sqlx::query("UPDATE delivery_tasks SET returns=0 WHERE task_id=$1")
+        .bind(task)
+        .execute(&mut *tx)
+        .await
+        .map_err(crate::error::db)?;
+    tx.commit().await.map_err(crate::error::db)?;
+    Ok(Some(Rerun {
+        result,
+        reason,
+        rehold,
+    }))
+}
+
+/// Whether delivery holds the current result of the attempt that keeps `task`.
+async fn held_delivery(state: &AppState, task: Uuid) -> Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM delivery_decisions d
+         JOIN profiled_result_heads h ON h.report_id=d.result_id
+         JOIN execution_attempts a ON a.attempt_id=h.attempt_id
+         WHERE d.task_id=$1 AND d.decision='held' AND a.task_id=d.task_id AND a.holds_task)",
+    )
+    .bind(task)
+    .fetch_one(&state.store.pool)
     .await
     .map_err(crate::error::db)
+}
+
+/// The refusal of a retry whose held attempt sits on a node with no fresh slot report and
+/// has no verified stop: neither a rerun nor a replacement can end the hold until the node
+/// reports again or the stop is proven. A refusal carries no receipt references, so the
+/// attempt and its node are logged with it.
+const OFFLINE_STOP_NOT_PROVEN: &str = "retry_holder_node_offline_stop_not_proven";
+fn offline_stop_not_proven(
+    holder: &crate::profiled_execution::stopped_settlement::OfflineHolder,
+) -> Outcome {
+    tracing::info!(attempt = %holder.attempt, node = %holder.node, report = ?holder.report_state,
+        "task.retry refused: the held attempt's node is offline and its stop is not proven");
+    Outcome::refused(OFFLINE_STOP_NOT_PROVEN)
 }
 
 /// Only source conflicts verified for the retained report bypass delivery.
@@ -135,22 +232,77 @@ async fn held_conflict_needs_worker(state: &AppState, task: Uuid) -> Result<bool
     else {
         return Ok(false);
     };
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM playbook_host_operations o
-         JOIN delivery_pushed_results p ON p.report_id=$2
-         JOIN profiled_result_heads h ON h.report_id=p.report_id
-         WHERE o.subject_id=$1::uuid::text
-           AND o.request#>>'{result_ready,result_id}'=p.report_id::text
-           AND o.request#>>'{result_ready,attempt_id}'=h.attempt_id::text
-           AND COALESCE(o.request->>'result_head',o.request->>'expected_head_sha')=p.head
-           AND o.command_name IN ('pull_request.await_checks','pull_request.merge')
-           AND o.status='conflict')",
+    aq_delivery::git_grant::source_conflict(&mut *conn, task, result)
+        .await
+        .map_err(crate::error::db)
+}
+
+/// The migration-number conflict of `task`'s held result that this retry verified against the
+/// latest synced main (`Ok(None)`: none, or none checked), or the refusal of a retry whose
+/// payload asserted a source conflict (`source_conflict`) that the comparison could not
+/// verify or disproved. Only an asserted conflict or an owner reason starts the comparison:
+/// a rerunnable hold without either keeps its delivery rerun.
+async fn held_source_conflict(
+    state: &AppState,
+    request: &ActionRequest,
+    p: &Retry,
+    task: Uuid,
+) -> Result<std::result::Result<Option<source_conflict::Conflict>, Outcome>> {
+    if !p.source_conflict && !explicit_reason(request) {
+        return Ok(Ok(None));
+    }
+    let refusal = |code: &'static str, why: &str| {
+        tracing::info!(%task, code, why, "task.retry refused an asserted source conflict");
+        Err(Outcome::refused(code))
+    };
+    Ok(
+        match source_conflict::verify(state, p.project_id, task).await? {
+            source_conflict::Verified::Conflict(conflict) => Ok(Some(conflict)),
+            source_conflict::Verified::Absent if p.source_conflict => refusal(
+                source_conflict::NOT_FOUND,
+                "no conflict on the latest synced main",
+            ),
+            source_conflict::Verified::Unverifiable(why) if p.source_conflict => {
+                refusal(source_conflict::UNVERIFIABLE, why)
+            }
+            _ => Ok(None),
+        },
     )
-    .bind(task)
-    .bind(result)
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(crate::error::db)
+}
+
+/// The owner's reason with the verified conflict appended, within the recorded bound.
+fn conflict_reason(reason: &str, conflict: &str) -> String {
+    let full = format!("{reason} (verified source conflict: {conflict})");
+    full.chars().take(holds::REASON_MAX).collect()
+}
+
+/// The receipt type naming one verified migration-number conflict of the released result: its
+/// id is the migration path on the retained head.
+const SOURCE_CONFLICT_RECEIPT: &str = "source_conflict";
+/// The receipt naming the migration main already holds under that number.
+const SOURCE_CONFLICT_MAIN_RECEIPT: &str = "source_conflict_main";
+/// The held result (`held_result`), its retained head (`retained_head`, the commit) and the
+/// latest synced main it was compared with (`synced_main`, the commit), then each conflict.
+/// Receipt revisions are versions, so commits are ids of their own receipts.
+fn conflict_receipts(c: &source_conflict::Conflict) -> Vec<actions::EntityRef> {
+    let mut receipts = vec![
+        existing::entity("held_result", c.result, None),
+        existing::entity("retained_head", &c.head, None),
+        existing::entity("synced_main", &c.main, None),
+    ];
+    for collision in &c.collisions {
+        receipts.push(existing::entity(
+            SOURCE_CONFLICT_RECEIPT,
+            &collision.head_path,
+            None,
+        ));
+        receipts.push(existing::entity(
+            SOURCE_CONFLICT_MAIN_RECEIPT,
+            &collision.main_path,
+            None,
+        ));
+    }
+    receipts
 }
 
 /// A disposition ends the lineage. The boolean identifies an expired result
@@ -331,6 +483,34 @@ async fn released_by(
     Ok(outcome)
 }
 
+/// The receipt of a retry whose released predecessor's next attempt waits on admission: its
+/// id is the wait's reason code (for example `swarm_concurrency_limit_reached`). The
+/// scheduler starts that attempt by itself when the wait ends; a further retry adds nothing.
+const ADMISSION_WAIT: &str = "admission_wait";
+
+/// `outcome` with the [`ADMISSION_WAIT`] receipt when the scheduler recorded one for `task`,
+/// which no attempt holds.
+async fn with_admission_wait(
+    conn: &mut sqlx::PgConnection,
+    task: Uuid,
+    now: chrono::DateTime<chrono::Utc>,
+    mut outcome: Outcome,
+) -> Result<Outcome> {
+    let now = now.timestamp_millis();
+    let wait = aq_swarm_settings::admission::task_wait(conn, task, now)
+        .await
+        .map_err(crate::error::db)?;
+    if let Some(code) = wait
+        .as_ref()
+        .and_then(|w| w.view()["code"].as_str().map(str::to_owned))
+    {
+        outcome
+            .receipt_refs
+            .push(existing::entity(ADMISSION_WAIT, code, None));
+    }
+    Ok(outcome)
+}
+
 /// Confirm an observation of an existing release in the same transaction as
 /// its intent marker. A released intent whose operation is still unresolved
 /// can then recover the original creator's receipt after a lost confirmation.
@@ -342,6 +522,12 @@ pub(crate) async fn record_retry_release(
     created: bool,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<bool> {
+    // A retained-integration override creates a new bounded release even if
+    // the exhausted predecessor already lost its claim. Keep its operation
+    // unresolved until the Graph revision receipt is recorded too.
+    let retained: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM task_limit_overrides WHERE operation_id=$1 AND hold_code='retained_integration_attempt_exhausted')")
+        .bind(operation).fetch_one(&mut **tx).await.map_err(crate::error::db)?;
+    let created = created || retained;
     let existing = if created {
         None
     } else {
@@ -352,6 +538,7 @@ pub(crate) async fn record_retry_release(
         .map_err(crate::error::db)?;
     if let Some(original) = existing.filter(|_| newly_marked) {
         let outcome = released_by(tx, operation, predecessor, false).await?;
+        let outcome = with_admission_wait(tx, task, now, outcome).await?;
         finish_retry(tx, &original, outcome, now).await?;
         return Ok(false);
     }
@@ -565,14 +752,32 @@ async fn settle(
     .fetch_optional(&state.store.pool)
     .await
     .map_err(crate::error::db)?;
-    Ok(match receipt {
+    let outcome = match receipt {
         None => None,
         Some((true, Some(predecessor), _)) => Some(released(predecessor, true)),
         Some((_, _, true)) => Some(override_confirmed(task)),
         Some(_) => Some(Outcome::conflict(
             [("task".to_string(), live.to_string())].into(),
         )),
-    })
+    };
+    let Some(outcome) = outcome else {
+        return Ok(None);
+    };
+    if !retained_revision::applies(state, op.operation_id).await? {
+        return Ok(Some(outcome));
+    }
+    let request: Value =
+        sqlx::query_scalar("SELECT request FROM owner_task_retry_intents WHERE operation_id=$1")
+            .bind(op.operation_id)
+            .fetch_one(&state.store.pool)
+            .await
+            .map_err(crate::error::db)?;
+    let request: ActionRequest = serde_json::from_value(request).map_err(|_| AppError::Internal)?;
+    let p: Retry =
+        serde_json::from_value(request.payload.clone()).map_err(|_| AppError::Internal)?;
+    Ok(Some(
+        retained_revision::record(state, &request, &p, outcome).await?,
+    ))
 }
 
 /// `task.dependency.add` with `resume_held`: the subject's limit hold is checked before `edge`
@@ -705,26 +910,55 @@ async fn execute(
         }
         // Conflicts need a worker; rerunnable holds stay with delivery.
         let now = now(state)?;
-        let mut assessment =
-            replacement::assess_task_for_revision(state, task, now, revision).await?;
+        let mut assessment = retry_assessment(state, task, now, revision).await?;
         let exhausted = if explicit_reason(request) {
             holds::current(&state.store.pool, p.project_id, task)
                 .await
                 .map_err(|_| AppError::Internal)?
-                .is_some_and(|h| h.reason == "lineage_retry_budget_exhausted")
+                .is_some_and(|h| {
+                    matches!(
+                        h.reason.as_str(),
+                        "lineage_retry_budget_exhausted" | "retained_integration_attempt_exhausted"
+                    )
+                })
                 || assessment.blocked() == Some("lineage_retry_budget_exhausted")
         } else {
             false
         };
-        let worker_repair = held_conflict_needs_worker(state, task).await? || exhausted;
+        let retained = assessment.blocked() == Some("retained_integration_attempt_exhausted");
+        if retained && !explicit_reason(request) {
+            return Ok(Outcome::refused("retained_integration_attempt_exhausted"));
+        }
+        let recorded_conflict = held_conflict_needs_worker(state, task).await?;
+        let conflict = if p.fresh || recorded_conflict {
+            None
+        } else {
+            match held_source_conflict(state, request, &p, task).await? {
+                Ok(conflict) => conflict,
+                Err(refusal) => return Ok(refusal),
+            }
+        };
+        let source_conflict = recorded_conflict || conflict.is_some();
+        let worker_repair = source_conflict || exhausted || retained;
+        // A held result whose attempt sits on a node with no fresh slot report: no worker
+        // reports or settles it again, so a delivery rerun alone would only hold it again.
+        let offline = if !p.fresh && !worker_repair && held_delivery(state, task).await? {
+            crate::profiled_execution::stopped_settlement::offline_holder(state, task).await?
+        } else {
+            None
+        };
+        if let Some(holder) = offline.as_ref().filter(|h| !h.stop_proven) {
+            return Ok(offline_stop_not_proven(holder));
+        }
+        let offline_release = offline
+            .as_ref()
+            .is_some_and(crate::profiled_execution::stopped_settlement::OfflineHolder::releasable);
         if !p.fresh
             && !worker_repair
-            && let Some(result) = rerun_held_delivery(state, task).await?
+            && !offline_release
+            && let Some(rerun) = rerun_held_delivery(state, task).await?
         {
-            return Ok(Outcome::confirmed(
-                vec![existing::entity("delivery_rerun", result, None)],
-                vec![],
-            ));
+            return Ok(rerun.outcome());
         }
         let owner_operation = anchor.as_ref().map(|_| p.operation_id);
         // B4 checks stop, source and effects for the same predecessor as the scheduler.
@@ -769,7 +1003,7 @@ async fn execute(
                 ),
             )
             .await?;
-            assessment = replacement::assess_task_for_revision(state, task, now, revision).await?;
+            assessment = retry_assessment(state, task, now, revision).await?;
         }
         if fresh {
             return fresh_start(
@@ -786,19 +1020,57 @@ async fn execute(
         let at = (p.project_id, task);
         let limit = sql::limit_hold(&state.store.pool, at, &assessment).await;
         let limit = limit.map_err(|_| AppError::Internal)?;
-        let limit = if quarantine {
-            Some("stall_quarantined")
-        } else {
-            limit
+        let limit = match assessment.blocked() {
+            _ if quarantine => Some("stall_quarantined"),
+            // Delivery holds a result of a proven-stopped offline attempt that waits on no
+            // decision only delivery can make: the owner's retry overrides it like a policy hold.
+            Some("delivery_result_held") if offline_release && limit.is_none() => {
+                Some("delivery_policy_held")
+            }
+            // A verified source conflict needs one integration attempt from the retained head,
+            // whatever delivery held the result for. Its override keeps the return count.
+            Some("returns_exhausted" | "delivery_policy_held" | "delivery_result_held")
+                if source_conflict =>
+            {
+                Some(holds::SOURCE_CONFLICT_INTEGRATION)
+            }
+            _ => limit,
         };
         if let Some(code) = limit {
+            if code == "retained_integration_attempt_exhausted" {
+                if !explicit_reason(request) {
+                    return Ok(Outcome::refused(code));
+                }
+                if let Some(code) =
+                    retained_revision::refusal(state, p.project_id, task, &raw).await?
+                {
+                    return Ok(Outcome::refused(code));
+                }
+            }
             let reason = request.reason.as_deref().map(str::trim);
             let reason = reason.filter(|r| !r.is_empty()).unwrap_or(NO_REASON);
+            let reason = match (code, &conflict) {
+                (holds::SOURCE_CONFLICT_INTEGRATION, Some(c)) => {
+                    conflict_reason(reason, &c.summary())
+                }
+                (holds::SOURCE_CONFLICT_INTEGRATION, None) => conflict_reason(
+                    reason,
+                    "delivery recorded a pull request conflict on the retained head",
+                ),
+                _ => reason.to_owned(),
+            };
             let predecessor = anchor.as_ref().and_then(|a| a.predecessor);
-            let o = (p.operation_id, predecessor.unwrap_or_default(), reason, now);
+            let o = (
+                p.operation_id,
+                predecessor.unwrap_or_default(),
+                reason.as_str(),
+                now,
+            );
             let at = (p.project_id, workspace, task, revision);
             assessment = Box::pin(override_limit(state, user, o, at, code)).await?;
         }
+        let retained_override = limit == Some("retained_integration_attempt_exhausted")
+            || (prior_override && retained_revision::applies(state, p.operation_id).await?);
         // Startup text can exceed its limit before the first attempt or after
         // a delivery return adds comments. Override it whenever retry is allowed.
         let startup = matches!(
@@ -825,6 +1097,27 @@ async fn execute(
                         Outcome::refused(code)
                     },
                 );
+            }
+            // Fresh scheduling already proved that no current execution needs
+            // replacement. Record the renewed integration permission itself.
+            replacement::Assessment::Fresh if retained_override => {
+                let Some(predecessor) = predecessor else {
+                    return Ok(Outcome::refused(
+                        "retained_integration_predecessor_unavailable",
+                    ));
+                };
+                let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
+                let created = record_retry_release(
+                    &mut tx,
+                    p.operation_id,
+                    task,
+                    predecessor,
+                    false,
+                    (state.clock)(),
+                )
+                .await?;
+                tx.commit().await.map_err(crate::error::db)?;
+                return Ok(released(predecessor, created));
             }
             replacement::Assessment::Fresh if limit.is_some() || prior_override || startup => {
                 return Ok(override_confirmed(task));
@@ -873,9 +1166,18 @@ async fn execute(
         .await?;
         let created = replacement::release_counted(state, task, r, None, owner_operation).await?;
         let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
-        released_by(&mut conn, p.operation_id, r.predecessor, created).await
+        let mut outcome = released_by(&mut conn, p.operation_id, r.predecessor, created).await?;
+        if let Some(conflict) = conflict.as_ref().filter(|_| created) {
+            outcome.receipt_refs.extend(conflict_receipts(conflict));
+        }
+        with_admission_wait(&mut conn, task, (state.clock)(), outcome).await
     };
-    run.await.unwrap_or_else(|error| {
+    let outcome = async {
+        let outcome = run.await?;
+        retained_revision::record(state, request, &p, outcome).await
+    }
+    .await;
+    outcome.unwrap_or_else(|error| {
         if let AppError::Conflict(reason) = &error
             && reason == replacement::OWNER_QUESTION_PENDING
         {

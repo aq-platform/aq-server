@@ -208,6 +208,11 @@ pub fn init_tracing() {
         )
         .with(ring_layer())
         .init();
+    // sqlx asks `log::log_enabled!(Debug)` after every statement. Through the
+    // `log` bridge a refused question leaves its refusal in tracing-subscriber's
+    // per-layer filter state, and the next event on the thread is dropped from
+    // stderr and the ring. This answers it before the bridge.
+    log::set_max_level(log::LevelFilter::Info);
 }
 
 pub use aq_notification_service::scrub;
@@ -302,6 +307,7 @@ pub async fn collect(
     .bind(rows.min(16))
     .fetch_all(&mut *tx)
     .await?;
+    let worker_checks = aq_manual_sessions::worker_checks::active(&mut tx, now_ms).await?;
     tx.rollback().await?;
 
     let (lines, warnings, errors) = ring.recent(rows as usize);
@@ -315,6 +321,11 @@ pub async fn collect(
                 json!({"supervisor_id":id,"commands":commands,"rest_requests":requests})).collect::<Vec<_>>()},
         },
         "bounds": {"rows": rows, "query_chars": chars},
+        // Owner checks queued or running per node (worker.check.list, worker.check.cancel).
+        "worker_checks": {
+            "no_progress_ms": aq_manual_sessions::worker_checks::NO_PROGRESS_MS,
+            "active": worker_checks,
+        },
         "server_log": {
             "warnings_kept": warnings,
             "errors_kept": errors,
@@ -373,4 +384,20 @@ async fn read(
     diagnostics["aq_git_bundles"] =
         crate::profiled_execution::source_exports::deletions::diagnostics(&state).await?;
     Ok(Json(diagnostics))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// sqlx asks both facades whether statements are logged, after each one.
+    #[test]
+    fn the_event_after_a_statement_is_not_dropped() {
+        init_tracing();
+        let _ = log::log_enabled!(target: "sqlx::query", log::Level::Debug)
+            || tracing::enabled!(target: "sqlx::query", Level::DEBUG);
+        tracing::warn!(target: "aq_refusal", "first event after a statement");
+        let (lines, ..) = LogRing::global().recent(8);
+        assert!(lines.iter().any(|line| line.text.contains("first event")));
+    }
 }

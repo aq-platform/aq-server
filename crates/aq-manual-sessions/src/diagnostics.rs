@@ -6,6 +6,7 @@ use axum::{
     routing::{get, post},
 };
 use sqlx::Row;
+pub mod checks;
 pub mod held_slot;
 mod receiver;
 mod release;
@@ -19,6 +20,7 @@ pub(super) fn human_routes() -> Router<Service> {
     Router::new()
         .route("/api/worker-diagnostics", get(list))
         .route("/api/worker-diagnostics/{node}", post(request))
+        .merge(checks::routes())
         .layer(DefaultBodyLimit::max(4096))
 }
 pub(super) fn worker_routes() -> Router<Service> {
@@ -128,6 +130,8 @@ async fn request(
             "Operation was used for a different worker request",
         ));
     }
+    // A check past its deadline or boot no longer blocks this one.
+    checks::expire(&mut tx, Some(node), now()).await?;
     let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM worker_diagnostic_jobs WHERE node_id=$1 AND status IN ('queued','running'))").bind(node).fetch_one(&mut *tx).await?;
     if active {
         return Err(conflict("A worker check is already queued or running"));
@@ -136,10 +140,13 @@ async fn request(
         (SLOT_RELEASE, Some(slot)) => Some(release::target(&mut tx, node, slot).await?),
         _ => None,
     };
+    let boot = held_slot::identity(&mut tx, node).await?.1;
+    let supervisor = s.supervisor().map(|(id, _)| id);
     sqlx::query(
         "INSERT INTO worker_diagnostic_jobs
-        (id,node_id,actor_id,kind,installer_sha256,slot,status,created_at_ms,updated_at_ms,slot_release_target,archive_id)
-        VALUES($1,$2,$3,$4,$5,$6,'queued',$7,$7,$8,$9)",
+        (id,node_id,actor_id,kind,installer_sha256,slot,status,created_at_ms,updated_at_ms,slot_release_target,
+         archive_id,boot_id,caller_kind,supervisor_id)
+        VALUES($1,$2,$3,$4,$5,$6,'queued',$7,$7,$8,$9,$10,$11,$12)",
     )
     .bind(req.operation_id)
     .bind(node)
@@ -150,6 +157,13 @@ async fn request(
     .bind(now())
     .bind(target)
     .bind(req.archive_id)
+    .bind(boot)
+    .bind(if supervisor.is_some() {
+        "global_supervisor"
+    } else {
+        "owner"
+    })
+    .bind(supervisor)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -232,6 +246,7 @@ async fn poll(
         tx.commit().await?;
         return Ok(Json(json!({"operation_id":null})));
     }
+    checks::expire(&mut tx, Some(node), now()).await?;
     let boot = if supports_hold {
         held_slot::identity(&mut tx, node).await?.1
     } else {

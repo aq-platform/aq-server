@@ -18,12 +18,16 @@ use uuid::Uuid;
 /// The task's work view (`GET /api/human/projects/{p}/tasks/{t}/work`), checked against the
 /// human-graph-1 schema.
 pub(super) async fn work(c: &Case, task: Uuid) -> Value {
+    human_read(c, task, "work").await["data"]["readiness"].clone()
+}
+/// The schema-checked owner read `/api/human/projects/{project}/tasks/{task}/{view}`.
+pub(super) async fn human_read(c: &Case, task: Uuid, view: &str) -> Value {
     let state = &c.env.env.state;
     let project = c.env.lineage.project_id;
     let app = aq_server::agent_access::human::routes(state).with_state(state.clone());
     let res = app
         .oneshot(
-            axum::http::Request::get(format!("/api/human/projects/{project}/tasks/{task}/work"))
+            axum::http::Request::get(format!("/api/human/projects/{project}/tasks/{task}/{view}"))
                 .header("x-aq-dev-email", "owner@localhost")
                 .body(axum::body::Body::empty())
                 .unwrap(),
@@ -42,7 +46,7 @@ pub(super) async fn work(c: &Case, task: Uuid) -> Value {
         aq_agent_api::check(&schema, &schema, &body),
         "schema: {body}"
     );
-    body["data"]["readiness"].clone()
+    body
 }
 /// The `task_held` reason code in a work view's readiness, if any.
 pub(super) fn held_reason(readiness: &Value) -> Option<String> {
@@ -883,7 +887,6 @@ async fn retry_on_a_quarantined_task_requires_a_reason_and_releases_once() {
     );
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn global_supervisor_can_retry_quarantine_with_a_reason() {
     let (mut c, predecessor) = budget_held("lineage_retry_budget_exhausted").await;
@@ -1567,6 +1570,88 @@ async fn resume_held_readiness(cross_project: bool) {
     assert!(holds_claim(&c, predecessor).await);
     // The blocker completed.
     c.mode.store(0, Ordering::SeqCst);
+    for edge in c.cross_edges.lock().unwrap().iter_mut() {
+        edge.2 = "completed";
+    }
+    let successor = super::node_slots::offered(&c, 2).await;
+    assert_eq!(successor.offered.offer.manifest.bindings.task_id, task);
+    assert!(!holds_claim(&c, predecessor).await);
+    assert!(super::node_slots::poll_slot(&c, 1).await.is_empty());
+    native_offer::assembled(&c).await;
+    assert_eq!(attempts(&c).await, 2, "exactly one successor");
+}
+
+/// Live 2026-12-22: a project supervisor's `task.dependency.cross_project.add` with
+/// `resume_held` on a `delivery_policy_held` task started a successor at once, though
+/// the remote prerequisite was open. Graph's readiness aggregate and ready list left
+/// the cross-project edge out, so AQ saw no blocker. Here Graph answers exactly that
+/// way and lists the edge only on its dependency endpoint: the work and graph views
+/// show the edge with its blocker's state, no attempt starts and the stopped attempt
+/// keeps its claim until the prerequisite completes; then the poll replaces it once.
+#[tokio::test]
+async fn cross_project_resume_held_is_gated_when_graph_readiness_omits_the_remote_edge() {
+    let (mut c, predecessor) = budget_held("delivery_policy_held").await;
+    let (task, project) = (c.env.lineage.task_id, c.env.lineage.project_id);
+    owner_actions(&mut c).await;
+    second_slot(&c).await;
+    c.metadata.lock().unwrap()["aq:project_id"] = serde_json::json!(project);
+    let remote = Uuid::new_v4();
+    sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation)
+        SELECT $2,revision,binding || jsonb_build_object('project_id',$2::uuid,'graph_workspace_id',$3::uuid),validated_at_ms,binding_observation
+        FROM project_execution_bindings WHERE project_id=$1")
+        .bind(project).bind(remote).bind(Uuid::new_v4())
+        .execute(&c.env.env.pool).await.unwrap();
+    let (state, pool) = (&c.env.env.state, &c.env.env.pool);
+    let token = crate::common::supervisor::supervisor_token(state, pool, Some(project)).await;
+    let operation = Uuid::new_v4();
+    let request = serde_json::json!({"operation_id":operation,"params":{"project_id":project,
+        "task_id":task,"expected_version":"1","blocker_project_id":remote,
+        "blocker_id":c.second_task,"resume_held":true}});
+    let body = supervisor_command(&c, &token, "task.dependency.cross_project.add", &request).await;
+    assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
+    let edge = c.cross_edges.lock().unwrap()[0].0;
+    // Graph's ready list and aggregate both call the task ready (mode 0).
+    nothing_offered(&c).await;
+    assert_eq!(
+        attempts(&c).await,
+        1,
+        "no attempt while the prerequisite is open"
+    );
+    assert!(holds_claim(&c, predecessor).await, "the claim stays");
+    let readiness = work(&c, task).await;
+    let blockers = readiness["blockers"].as_array().unwrap();
+    let row = blockers
+        .iter()
+        .find(|b| b["edge_id"] == serde_json::json!(edge));
+    let row = row.unwrap_or_else(|| panic!("cross-project blocker listed: {readiness}"));
+    assert_eq!(
+        [&row["id"], &row["task_state"], &row["satisfied"]],
+        [
+            &serde_json::json!(c.second_task),
+            &serde_json::json!("active"),
+            &serde_json::json!(false)
+        ],
+        "{readiness}"
+    );
+    assert_ne!(readiness["state"], "ready", "{readiness}");
+    let graph = human_read(&c, task, "graph").await;
+    assert_eq!(
+        graph["data"]["cross_project_blockers"],
+        serde_json::json!([{"edge_id":edge,"blocker_id":c.second_task,
+            "blocker_project_id":Uuid::new_v5(&task, b"aq.test.remote-project"),
+            "task_state":"active","satisfied":false}]),
+        "{graph}"
+    );
+    // The prerequisite completed.
+    c.cross_edges.lock().unwrap()[0].2 = "completed";
+    let readiness = work(&c, task).await;
+    let blockers = readiness["blockers"].as_array().unwrap();
+    assert!(
+        blockers
+            .iter()
+            .any(|b| b["edge_id"] == serde_json::json!(edge) && b["satisfied"] == true),
+        "{readiness}"
+    );
     let successor = super::node_slots::offered(&c, 2).await;
     assert_eq!(successor.offered.offer.manifest.bindings.task_id, task);
     assert!(!holds_claim(&c, predecessor).await);
@@ -1583,9 +1668,6 @@ pub(super) async fn supervisor_command(
     request: &Value,
 ) -> Value {
     let state = c.env.env.state.clone();
-    #[cfg(not(feature = "supervisor_full_access"))]
-    let machine = aq_server::build_worker_router(state);
-    #[cfg(feature = "supervisor_full_access")]
     let machine = aq_server::build_worker_router_with_owner_app(
         state.clone(),
         aq_server::build_admin_router(state),
@@ -1933,6 +2015,15 @@ async fn held_results_are_never_offered_even_after_a_legacy_claim_release() {
 
 #[tokio::test]
 async fn a_recorded_delivery_return_can_retry_and_history_names_its_policy() {
+    recorded_delivery_return(false).await;
+}
+
+#[tokio::test]
+async fn delivery_return_replacement_waits_on_cross_project_prerequisites() {
+    recorded_delivery_return(true).await;
+}
+
+async fn recorded_delivery_return(cross_project: bool) {
     let (c, _git, predecessor, report) = delivery_retry_case("checks_failed").await;
     let pool = &c.env.env.pool;
     // A completed delivery return has both the exact settlement and its
@@ -1945,6 +2036,23 @@ async fn a_recorded_delivery_return_can_retry_and_history_names_its_policy() {
     .execute(pool)
     .await
     .unwrap();
+    if cross_project {
+        // The local Context is complete but contains no remote edges.
+        c.remote_blockers
+            .lock()
+            .unwrap()
+            .push((Uuid::new_v4(), "active"));
+        nothing_offered(&c).await;
+        assert_eq!(attempts(&c).await, 1);
+        assert!(holds_claim(&c, predecessor).await);
+        let readiness = work(&c, c.env.lineage.task_id).await;
+        assert_eq!(readiness["state"], "held", "{readiness}");
+        assert_eq!(
+            readiness["blocker_counts"],
+            serde_json::json!({"total":"1","satisfied":"0","unsatisfied":"1"})
+        );
+        c.remote_blockers.lock().unwrap()[0].1 = "completed";
+    }
     let offer = super::node_slots::offered(&c, 2).await;
     let successor = offer.offered.lifecycle_binding.attempt_id;
     let starts = aq_human_work::history::starts(pool, &[successor])
@@ -2712,3 +2820,6 @@ async fn grouped_review_only_exposes_the_waiting_tasks_schedule() {
     assert!(recovery["last_checked_at"].is_string());
     assert!(recovery.get("last_progress_at").is_none());
 }
+
+#[path = "holds/dependency_add.rs"]
+mod dependency_add;

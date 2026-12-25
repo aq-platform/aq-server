@@ -24,7 +24,9 @@ pub mod fake;
 pub mod prepared;
 mod unchanged;
 pub(crate) use unchanged::repaired_base;
-pub use unchanged::{changed_nothing, recover_unchanged, reports_no_changes};
+pub use unchanged::{
+    changed_nothing, concludes_changes_none, recover_unchanged, reports_no_changes,
+};
 #[cfg(test)]
 mod tests;
 
@@ -298,6 +300,33 @@ pub async fn held_report<'e>(
         .bind(crate::result_guard::OWNER_DRAFT)
         .bind(crate::result_guard::ACTORLESS_LINEAGE)
         .fetch_optional(db).await
+}
+
+/// Whether delivery recorded a source conflict for `result`, the current result of `task`,
+/// on its exact published head: `pull_request.await_checks` or `pull_request.merge`
+/// answered `conflict`. A held result with this fact is repaired by one integration attempt
+/// from the retained task branch head (`task.retry`), never by rerunning delivery, and its
+/// hold notice says so. Both read this one predicate so that they cannot disagree.
+pub async fn source_conflict<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    task: Uuid,
+    result: Uuid,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM playbook_host_operations o
+         JOIN delivery_pushed_results p ON p.report_id=$2
+         JOIN profiled_result_heads h ON h.report_id=p.report_id
+         WHERE o.subject_id=$1::uuid::text
+           AND o.request#>>'{result_ready,result_id}'=p.report_id::text
+           AND o.request#>>'{result_ready,attempt_id}'=h.attempt_id::text
+           AND COALESCE(o.request->>'result_head',o.request->>'expected_head_sha')=p.head
+           AND o.command_name IN ('pull_request.await_checks','pull_request.merge')
+           AND o.status='conflict')",
+    )
+    .bind(task)
+    .bind(result)
+    .fetch_one(db)
+    .await
 }
 
 /// [`held_gate`]'s wait while the claiming attempt's undecided result has a first publication

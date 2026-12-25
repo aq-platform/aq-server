@@ -250,6 +250,13 @@ pub async fn compile(
         let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
         super::super::local_integration::active(&mut conn, context.revision.task_id).await?
     };
+    let retained_retry = if integration.is_some() {
+        let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
+        super::super::local_integration::owner_retry_ready(&mut conn, context.revision.task_id)
+            .await?
+    } else {
+        false
+    };
     if let Some(plan) = &integration {
         let raw = &context.context;
         let content = aq_profiled_state::task_content::of(
@@ -296,7 +303,10 @@ pub async fn compile(
             ..Default::default()
         };
         if let Some(tool) = tools.missing(requirements) {
-            let reason = refusals::OfferRefusal::RouteToolUnavailable { tool };
+            let reason = refusals::OfferRefusal::RouteToolUnavailable {
+                tool,
+                message: None,
+            };
             return Err(crate::role_settings::offer_refused(
                 state,
                 context.revision.task_id,
@@ -474,7 +484,7 @@ pub async fn compile(
         let admitted_startup_limit = limit.max(startup.rendered.len() as u64);
         let mut startup = if let Some(plan) = &integration {
             let text = plan
-                .startup(limit, startup.rendered.len())
+                .startup_from(limit, startup.rendered.len(), retained_retry)
                 .ok_or_else(|| refused("retained integration input exceeds startup budget"))?;
             startup.with_retry_evidence(|_| Some(text))
         } else {

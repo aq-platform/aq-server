@@ -336,13 +336,12 @@ fn inventory_reason(
     inventory_rejection_reason(state, auth).unwrap_or(otherwise)
 }
 
-/// Whether a truncated Graph Context keeps `task` out of this offer. A bounded
-/// Context cannot show every blocker, so Graph's aggregate decides: a task
-/// whose blockers are all complete is offered (its startup context is marked
-/// partial), another is skipped as blocked. Only when the aggregate read fails
-/// does the truncation itself refuse the offer, and it is recorded for the
-/// task's work read.
-async fn context_withheld(
+/// Graph's aggregate gates every offer, including replacements. Even a complete
+/// local Context can omit cross-project prerequisites, and so can the aggregate
+/// itself, so Graph's cross-project dependency list gates the offer too. A
+/// failed read withholds the offer; a truncated Context also records its
+/// existing refusal.
+async fn readiness_withheld(
     state: &AppState,
     graph: &crate::agent_access::Runtime,
     diagnostics: &PollDiagnostics<'_>,
@@ -350,13 +349,14 @@ async fn context_withheld(
     task: &aq_admission::TaskRevision,
     context: &aq_profiled_state::native_offer::TaskContext,
 ) -> bool {
-    if !context.truncated {
-        return false;
-    }
-    match on_heap(|| graph.scheduling_readiness_current(task, state.clock.as_ref())).await {
+    match on_heap(|| graph.scheduling_readiness_gated(task, project, state.clock.as_ref())).await {
         Ok(summary) if summary.ready => false,
         Ok(_) => {
             diagnostics.record(Some(task.task_id), "blocked");
+            true
+        }
+        Err(_) if !context.truncated => {
+            diagnostics.record(Some(task.task_id), "graph_readiness_unavailable");
             true
         }
         Err(_) => {
@@ -889,8 +889,24 @@ pub(super) async fn poll_slot(
             },
         );
     }
+    // A zero-slot or contended poll never reaches `offers`, which checks the
+    // runtime and records it in full. Renewing the boot's last full poll keeps
+    // a node whose slots are busy or held, or that is answered again after
+    // 503 `database_busy`, from being reported `poll_stale` (task 5753153e).
+    let (workspace, answered_at) = (support.workspace, page.server_time_ms as i64);
+    let renew = || {
+        if auth.id() == request.identity.node_id {
+            aq_machine_control::worker_runtime::renew(
+                auth.id(),
+                request.identity.boot_id,
+                workspace,
+                answered_at,
+            );
+        }
+    };
     // Zero-capacity polls deliver cancellation without depending on inventory.
     if request.available.slots == 0 {
+        renew();
         // A node whose inventory the server last refused advertises nothing to offer
         // against; that is the reason, not the zero it then reports.
         let reason = inventory_rejection_reason(state, auth).unwrap_or("zero_available_slots");
@@ -901,6 +917,7 @@ pub(super) async fn poll_slot(
     }
     // Retain one assembler per node/slot across polls.
     let Some(permit) = aq_machine_control::offer_assembly::enter(auth.id(), slot) else {
+        renew();
         diagnostics.record(None, "offer_assembly_contention");
         return Ok(page);
     };
@@ -1066,7 +1083,6 @@ async fn offers(
     )
     .await
     .map_err(|_| refused("history admission gate"))?;
-    #[cfg(feature = "supervisor_full_access")]
     if gate.admission_held {
         crate::stall::followthrough::wake_for_admission(state, &mut conn, observed_at).await;
     }
@@ -1674,7 +1690,7 @@ async fn offers(
         let context = on_heap(|| graph.scheduling_context_current(&task, 1, 1_048_576, state))
             .await
             .map_err(|_| refused("Graph task context read"))?;
-        if context_withheld(
+        if readiness_withheld(
             state,
             graph,
             &diagnostics,
@@ -2153,7 +2169,7 @@ async fn offers(
             let context = on_heap(|| graph.scheduling_context_current(&task, 1, 1_048_576, state))
                 .await
                 .map_err(|_| refused("Graph context recheck"))?;
-            if context_withheld(
+            if readiness_withheld(
                 state,
                 graph,
                 &diagnostics,
@@ -2656,12 +2672,14 @@ mod tests {
                 started: 1,
                 history: 1,
                 never_granted: 0,
+                admission_races: 0,
                 max_never_granted: 8,
             },
             AttemptCounts {
                 started: 0,
                 history: 8,
                 never_granted: 8,
+                admission_races: 0,
                 max_never_granted: 8,
             },
             // An owner-verified never-granted closure may retry below the cap.
@@ -2669,6 +2687,7 @@ mod tests {
                 started: 0,
                 history: 1,
                 never_granted: 1,
+                admission_races: 0,
                 max_never_granted: 8,
             },
         ];
@@ -2927,6 +2946,7 @@ mod tests {
             started: 1,
             history: 1,
             never_granted: 0,
+            admission_races: 0,
             max_never_granted: 8,
         };
         assert!(replacement::precheck(&held).is_none());

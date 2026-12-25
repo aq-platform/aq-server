@@ -333,7 +333,7 @@ mod tests {
             .as_object()
             .unwrap()
             .keys()
-            .filter(|f| !f.starts_with("github_"))
+            .filter(|f| whole[f.as_str()].is_u64())
         {
             let mut zero = whole.clone();
             zero[field] = 0.into();

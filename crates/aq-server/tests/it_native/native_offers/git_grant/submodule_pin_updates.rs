@@ -307,8 +307,7 @@ async fn verified_squash_delivery_authorizes_one_transition_that_mounts_c() {
 
     // Without the blocks dependency the request waits for it.
     refused_with(&p, "submodule_pin_pending").await;
-    // The real dependency on an open child keeps the parent unavailable
-    // before any source is prepared (the existing ancestry wait).
+    // Graph readiness keeps the parent unavailable while the child is open.
     p.case
         .blockers
         .lock()
@@ -319,10 +318,19 @@ async fn verified_squash_delivery_authorizes_one_transition_that_mounts_c() {
         poll(&p.case, 2).await.is_none(),
         "open child blocks the parent"
     );
-    let (waiting, _) = refusal(&p.case).await.unwrap();
-    assert_eq!(waiting["code"], "delivery_ancestry_wait", "{waiting}");
-    assert_eq!(waiting["wait"]["reason"], "prerequisite_incomplete");
-    assert_eq!(waiting["wait"]["prerequisite"], json!(p.child_task));
+    assert_eq!(super::super::holds::attempts(&p.case).await, 0);
+    let (project, task) = (p.case.env.lineage.project_id, p.case.env.lineage.task_id);
+    let (status, work) = owner(
+        &p.case,
+        "GET",
+        &format!("/api/human/projects/{project}/tasks/{task}/work"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{work}");
+    let hold = &work["data"]["hold_observation"];
+    assert_eq!(hold["code"], "task_dependency", "{work}");
+    assert_eq!(hold["dependency_task_id"], json!(p.child_task), "{work}");
     assert!(stored(&p).await["delivered_oid"].is_null());
 
     // The child completes. Completion alone never authorizes a commit.

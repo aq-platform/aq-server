@@ -81,15 +81,87 @@ pub struct Operation {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[schemars(extend("maxProperties" = 32))]
     pub current_versions: BTreeMap<String, String>,
-    /// Why a `rejected` operation was refused, when its domain owner names a reason (absent
+    /// Why a non-confirmed operation did not confirm, when its domain owner names a reason (absent
     /// otherwise). `busy`: the owner's rows were contended, nothing was changed, and a new
     /// submission may succeed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 64), regex(pattern = "^[a-z][a-z0-9_]*$"))]
     pub reason: Option<String>,
+    /// Non-confirmed only: the subjects that blocked the operation, for example the attempt
+    /// that holds the task or the blocker that is not visible. Absent when nothing names one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 8))]
+    pub blocking_refs: Vec<EntityRef>,
+    /// Non-confirmed only: the command that settles the first blocking subject, when one does
+    /// (for example `attempt.cancel` for a running attempt that holds the task).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        length(min = 1, max = 128),
+        regex(pattern = "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$")
+    )]
+    pub settle_command: Option<String>,
     /// Counts for a confirmed `task.activate.subtree` operation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activation: Option<ActivationCounts>,
+    /// Delivery of the message a confirmed `session.message.send` or `session.nudge`
+    /// queued, observed when the operation is returned. `confirmed` means only that
+    /// the message is queued in the session mailbox; this says whether it reached
+    /// the session. Absent for other kinds. Never part of the retained receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<MessageDelivery>,
+}
+/// Where one session-addressed mailbox message is on its way to the agent.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryState {
+    /// Accepted and waiting for the session's worker to claim it.
+    Queued,
+    /// The worker received it and has not yet handed it to the harness.
+    Claimed,
+    /// The worker handed it to the harness; the agent has not acknowledged it.
+    HandedToHarness,
+    /// The agent recorded a `received` or `read` receipt.
+    Delivered,
+    /// Kept in the inbox and never injected (see `reason`).
+    Held,
+    /// Not claimed within the claim bound. A later claim still moves it on.
+    Expired,
+    /// It will not reach the session automatically (see `reason`).
+    Failed,
+}
+/// Why a message is held, expired or failed.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryReason {
+    /// No worker claimed the message before `claim_deadline`.
+    NotClaimed,
+    /// The recipient attempt ended or its launch binding was revoked first.
+    AttemptEnded,
+    /// The worker reported that the harness may or may not have received it.
+    DeliveryUnknown,
+    /// A nudge stored inbox-only: input was unknown or a human held the pane.
+    InboxOnly,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MessageDelivery {
+    pub message_id: Uuid,
+    pub state: DeliveryState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<DeliveryReason>,
+    /// The agent's receipt (`received` or `read`), when one exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(regex(pattern = "^(received|read)$"))]
+    pub receipt: Option<String>,
+    #[schemars(with = "super::Timestamp")]
+    pub accepted_at: String,
+    /// When a message still unclaimed is reported `expired`.
+    #[schemars(with = "super::Timestamp")]
+    pub claim_deadline: String,
+    /// When the current state was recorded (handoff, receipt or failure).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<super::Timestamp>")]
+    pub updated_at: Option<String>,
 }
 impl Operation {
     /// Apply a bounded, internally consistent domain outcome to the admitted receipt.
@@ -118,7 +190,8 @@ impl Operation {
                         .all(|(k, v)| safe(k, 128) && revision(v))))
             && outcome
                 .reason
-                .is_none_or(|r| outcome.disposition == Disposition::Rejected && valid_reason(r))
+                .is_none_or(|r| outcome.disposition != Disposition::Confirmed && valid_reason(r))
+            && outcome.valid_blockers()
             && outcome.activation.is_none_or(|counts| {
                 outcome.disposition == Disposition::Confirmed
                     && counts.activated as usize == outcome.affected_entities.len()
@@ -129,6 +202,9 @@ impl Operation {
             completed.affected_entities = outcome.affected_entities;
             completed.current_versions = outcome.current_versions;
             completed.reason = outcome.reason.map(str::to_owned);
+            let blockers = outcome.blockers.map(|b| *b).unwrap_or_default();
+            completed.blocking_refs = blockers.refs;
+            completed.settle_command = blockers.settle_command.map(str::to_owned);
             completed.activation = outcome.activation;
         } else {
             completed.disposition = Disposition::Unknown;
@@ -138,6 +214,8 @@ impl Operation {
             && completed.affected_entities == self.affected_entities
             && completed.current_versions == self.current_versions
             && completed.reason == self.reason
+            && completed.blocking_refs == self.blocking_refs
+            && completed.settle_command == self.settle_command
             && completed.activation == self.activation
         {
             return None;
@@ -235,9 +313,20 @@ pub struct Outcome {
     pub affected_entities: Vec<EntityRef>,
     /// Conflict evidence only: the live versions a caller must refresh to.
     pub current_versions: BTreeMap<String, String>,
-    /// Rejection only: the reason code the operation records (see [`Operation::reason`]).
+    /// Reason code for a non-confirmed operation (see [`Operation::reason`]).
     pub reason: Option<&'static str>,
+    /// Non-confirmed only: what blocked the operation and what settles it. Boxed so that
+    /// `Outcome`, often the `Err` of a `Result`, stays small (`clippy::result_large_err`).
+    pub blockers: Option<Box<Blockers>>,
     pub activation: Option<ActivationCounts>,
+}
+/// The subjects that blocked a non-confirmed [`Outcome`] and the command that settles them.
+#[derive(Debug, Default)]
+pub struct Blockers {
+    /// What blocked the operation (see [`Operation::blocking_refs`]).
+    pub refs: Vec<EntityRef>,
+    /// The command that settles the blocker (see [`Operation::settle_command`]).
+    pub settle_command: Option<&'static str>,
 }
 impl Outcome {
     pub fn pending() -> Self {
@@ -253,8 +342,33 @@ impl Outcome {
             affected_entities: vec![],
             current_versions: BTreeMap::new(),
             reason: None,
+            blockers: None,
             activation: None,
         }
+    }
+    /// Name the subjects that blocked a non-confirmed outcome and the command that settles them.
+    pub fn blocked_by(
+        mut self,
+        refs: Vec<EntityRef>,
+        settle_command: Option<&'static str>,
+    ) -> Self {
+        self.blockers = (!refs.is_empty() || settle_command.is_some()).then(|| {
+            Box::new(Blockers {
+                refs,
+                settle_command,
+            })
+        });
+        self
+    }
+    /// Blockers are bounded, well formed and only explain a non-confirmed outcome.
+    pub fn valid_blockers(&self) -> bool {
+        self.blockers.as_deref().is_none_or(|b| {
+            let named = !b.refs.is_empty() || b.settle_command.is_some();
+            (!named || self.disposition != Disposition::Confirmed)
+                && b.refs.len() <= 8
+                && b.refs.iter().all(EntityRef::valid)
+                && b.settle_command.is_none_or(valid_kind)
+        })
     }
     pub fn conflict(current_versions: BTreeMap<String, String>) -> Self {
         Self {

@@ -19,6 +19,12 @@
 use super::*;
 use aq_server::playbooks::domain::delivery_store;
 
+// Task 04507839: released retained results and inspection under a full work queue.
+mod released;
+
+// Task a74ce96e: merging green pull requests without a merge queue.
+mod behind;
+
 /// Reads the task, publishes its branch, opens its pull request, waits for its
 /// checks, merges it and completes the task.
 const OPENS: &str = include_str!("../../../../fixtures/delivery_opens_the_pull_request.draft.json");
@@ -895,5 +901,320 @@ async fn scoped_delivery_completion_settles_only_the_exact_lost_receipt_after_ti
     assert_eq!(r.operations("pull_request.open").await.len(), 1);
     assert!(r.operations("pull_request.merge").await.is_empty());
     assert!(r.settled().is_empty());
+    r.driver.stop().await.unwrap();
+}
+
+/// Task 22a14ccd: the checks of a published, open, non-draft pull request
+/// pass after the run that asked for them stopped waiting (its join timed
+/// out while the operation runner was behind). The wait completes `passed`
+/// with no run waiting on it; delivery must still go on to the merge and
+/// leave no publication operation in flight.
+#[tokio::test]
+async fn checks_passed_after_their_run_stopped_waiting_still_merge() {
+    let r = opening().await;
+    let repeat = aq_role_settings::delivery::DeliveryLimits::default().decision_repeat_ms as i64;
+    for _ in 0..80 {
+        r.driver.quantum().await.unwrap();
+        if r.checking().await.is_some() {
+            break;
+        }
+    }
+    assert!(r.checking().await.is_some(), "{:?}", r.runs().await);
+    let waits = r.operations("pull_request.await_checks").await;
+    assert_eq!(waits.len(), 1, "{waits:?}");
+    assert_eq!(waits[0].1, "running");
+    let first_run = r.runs().await[0].id.clone();
+
+    // The runner falls behind; the run's checks join times out.
+    *r.fake.stalled.lock().unwrap() = true;
+    r.h.later(CHECKS_JOIN_MS + 1);
+    r.until("the first run stops waiting for its checks", |runs| {
+        runs.iter()
+            .any(|run| run.id == first_run && run.step == "failed")
+    })
+    .await;
+
+    // The checks are green; the runner recovers and the wait answers `passed`.
+    *r.fake.checks.lock().unwrap() = (aq_delivery::ChecksState::Passed, vec![]);
+    *r.fake.stalled.lock().unwrap() = false;
+    let poll = aq_role_settings::delivery::DeliveryLimits::default().github_poll_interval_ms;
+    r.h.later(poll as i64);
+    for _ in 0..40 {
+        r.driver.quantum().await.unwrap();
+        if r.operations("pull_request.await_checks").await[0].1 != "running" {
+            break;
+        }
+    }
+    let waits = r.operations("pull_request.await_checks").await;
+    assert_eq!(waits[0].1, "passed", "{waits:?}");
+
+    // Delivery goes on by itself: the result is announced again and merged.
+    r.h.later(repeat);
+    let mut merged = false;
+    for _ in 0..20 {
+        for _ in 0..10 {
+            r.driver.quantum().await.unwrap();
+        }
+        merged = (r.fake.log.lock().unwrap().iter()).any(|l| l.starts_with("merge "));
+        if merged {
+            break;
+        }
+        r.h.later(poll as i64);
+    }
+    let pool = r.h.pool().await;
+    let in_flight = aq_delivery::retained_publication::in_flight_operation(
+        &mut pool.acquire().await.unwrap(),
+        r.original.result_id,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        merged,
+        "no merge: runs {:?}; operations {:?} {:?} {:?}; in flight {in_flight:?}",
+        r.runs().await,
+        r.operations("branch.publish").await,
+        r.operations("pull_request.await_checks").await,
+        r.operations("pull_request.merge").await,
+    );
+    r.driver.stop().await.unwrap();
+}
+
+/// The checks join's deadline in [`OPENS`].
+const CHECKS_JOIN_MS: i64 = 1_860_000;
+
+/// Task 22a14ccd: the checks of a published, open, non-draft pull request
+/// pass only after the wait reached its own deadline (`timeout`). The result
+/// is announced again and the next run's wait passes and merges.
+#[tokio::test]
+async fn checks_passed_after_their_wait_timed_out_still_merge() {
+    let r = opening().await;
+    let repeat = aq_role_settings::delivery::DeliveryLimits::default().decision_repeat_ms as i64;
+    let poll = aq_role_settings::delivery::DeliveryLimits::default().github_poll_interval_ms;
+    for _ in 0..80 {
+        r.driver.quantum().await.unwrap();
+        if r.checking().await.is_some() {
+            break;
+        }
+    }
+    let first_run = r.runs().await[0].id.clone();
+    r.h.later(1_800_000 + poll as i64);
+    r.until("the first run ends", |runs| {
+        runs.iter()
+            .any(|run| run.id == first_run && run.status == "completed")
+    })
+    .await;
+    let waits = r.operations("pull_request.await_checks").await;
+    assert_eq!(waits[0].1, "timeout", "{waits:?}");
+    *r.fake.checks.lock().unwrap() = (aq_delivery::ChecksState::Passed, vec![]);
+    r.h.later(repeat);
+    let mut merged = false;
+    for _ in 0..20 {
+        for _ in 0..10 {
+            r.driver.quantum().await.unwrap();
+        }
+        merged = (r.fake.log.lock().unwrap().iter()).any(|l| l.starts_with("merge "));
+        if merged {
+            break;
+        }
+        r.h.later(poll as i64);
+    }
+    assert!(
+        merged,
+        "no merge: runs {:?}; operations {:?} {:?} {:?}",
+        r.runs().await,
+        r.operations("branch.publish").await,
+        r.operations("pull_request.await_checks").await,
+        r.operations("pull_request.merge").await,
+    );
+    r.driver.stop().await.unwrap();
+}
+
+/// Task 22a14ccd: the task's own agent ran its checks (P34) before it stopped:
+/// its run published the task branch at the result head, opened a draft
+/// pull request and waited for its checks. Delivery of the result must still
+/// mark the pull request ready, wait for the checks and merge it.
+#[tokio::test]
+async fn a_result_after_its_agents_check_run_merges_its_pull_request() {
+    let r = opening().await;
+    let poll = aq_role_settings::delivery::DeliveryLimits::default().github_poll_interval_ms;
+    let pool = r.h.pool().await;
+    let namespace = r.h.service.namespace.namespace_id;
+    for (command, status, output) in [
+        ("branch.publish", "published", json!({"head": oid('a')})),
+        (
+            "pull_request.open",
+            "opened",
+            json!({"number": 7, "url": "https://example.test/pr/7"}),
+        ),
+        ("pull_request.await_checks", "passed", json!({})),
+    ] {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO playbook_host_operations
+             (operation_id,namespace_id,generation,intent_id,command_name,subject_id,
+              subject_revision,request,status,output,created_at_ms,completed_at_ms)
+             VALUES($1,$2,1,$3,$4,$5,0,$6,$7,$8,$9,$9)",
+        )
+        .bind(id)
+        .bind(namespace)
+        .bind(id.to_string())
+        .bind(command)
+        .bind(r.task.to_string())
+        .bind(json!({"command": command, "task": r.task.to_string(),
+            "project": r.original.project_id.to_string(),
+            "started_by_task": r.task.to_string(), "pull_request": 7}))
+        .bind(status)
+        .bind(output)
+        .bind(r.h.clock())
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query("INSERT INTO delivery_pull_requests(task_id,number,url,state,mergeable,checks_state,checks_head,checks_draft,updated_at_ms)
+        VALUES($1,7,'https://example.test/pr/7','open','mergeable','passed',$2,TRUE,$3)")
+        .bind(r.task).bind(oid('a')).bind(r.h.clock())
+        .execute(&pool).await.unwrap();
+    *r.fake.owner_draft.lock().unwrap() = true;
+    *r.fake.checks.lock().unwrap() = (aq_delivery::ChecksState::Passed, vec![]);
+    let mut merged = false;
+    for _ in 0..20 {
+        for _ in 0..10 {
+            r.driver.quantum().await.unwrap();
+        }
+        merged = (r.fake.log.lock().unwrap().iter()).any(|l| l.starts_with("merge "));
+        if merged {
+            break;
+        }
+        r.h.later(poll as i64);
+    }
+    let log = r.fake.log.lock().unwrap().clone();
+    assert!(
+        merged,
+        "no merge: runs {:?}; operations {:?} {:?} {:?} {:?}; log {:?}; wait {}",
+        r.runs().await,
+        r.operations("branch.publish").await,
+        r.operations("pull_request.open").await,
+        r.operations("pull_request.await_checks").await,
+        r.operations("pull_request.merge").await,
+        log,
+        r.task_read().await,
+    );
+    r.driver.stop().await.unwrap();
+}
+
+/// The repository refresh slot of the test target, held by another session,
+/// as by a delivery step of another driver whose transaction still runs.
+async fn hold_refresh_slot(pool: &sqlx::PgPool) -> sqlx::PgConnection {
+    // Detached: a pooled connection keeps its session lock when it is returned.
+    let mut holder = pool.acquire().await.unwrap().detach();
+    let key = format!("aq.delivery.refresh/{}", Uuid::from_u128(1));
+    sqlx::query("SELECT pg_advisory_lock(hashtextextended($1,0))")
+        .bind(&key)
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    holder
+}
+
+/// Task 22a14ccd: production, 2026-12-24 (#1098, #1099, #1100): a published,
+/// open, non-draft pull request with every required check green stayed out
+/// of the merge queue with its check wait running (`publication_in_flight`)
+/// and no delivery decision. A wait that found the repository's refresh slot
+/// taken returned before it looked at the pull request, so a contended slot
+/// kept a green wait running. It must still pass and go on to the merge.
+#[tokio::test]
+async fn green_checks_pass_while_another_step_holds_the_refresh_slot() {
+    let r = opening().await;
+    let poll = aq_role_settings::delivery::DeliveryLimits::default().github_poll_interval_ms;
+    for _ in 0..80 {
+        r.driver.quantum().await.unwrap();
+        if r.checking().await.is_some() {
+            break;
+        }
+    }
+    let waits = r.operations("pull_request.await_checks").await;
+    assert_eq!(waits.len(), 1, "{waits:?}");
+    assert_eq!(waits[0].1, "running");
+
+    *r.fake.checks.lock().unwrap() = (aq_delivery::ChecksState::Passed, vec![]);
+    let pool = r.h.pool().await;
+    let holder = hold_refresh_slot(&pool).await;
+    for _ in 0..5 {
+        r.h.later(poll as i64);
+        for _ in 0..4 {
+            r.driver.quantum().await.unwrap();
+        }
+        if r.operations("pull_request.await_checks").await[0].1 != "running" {
+            break;
+        }
+    }
+    let waits = r.operations("pull_request.await_checks").await;
+    assert_eq!(waits[0].1, "passed", "{waits:?}");
+    let log = r.fake.log.lock().unwrap().clone();
+    assert!(
+        !log.iter().any(|l| l.starts_with("update-branch ")),
+        "{log:?}"
+    );
+    sqlx::Connection::close(holder).await.unwrap();
+
+    let mut merged = false;
+    for _ in 0..20 {
+        for _ in 0..10 {
+            r.driver.quantum().await.unwrap();
+        }
+        merged = (r.fake.log.lock().unwrap().iter()).any(|l| l.starts_with("merge "));
+        if merged {
+            break;
+        }
+        r.h.later(poll as i64);
+    }
+    let in_flight = aq_delivery::retained_publication::in_flight_operation(
+        &mut pool.acquire().await.unwrap(),
+        r.original.result_id,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        merged,
+        "no merge: runs {:?}; operations {:?} {:?}; in flight {in_flight:?}",
+        r.runs().await,
+        r.operations("pull_request.await_checks").await,
+        r.operations("pull_request.merge").await,
+    );
+    assert_eq!(in_flight, None);
+    r.driver.stop().await.unwrap();
+}
+
+/// Task 22a14ccd: a wait whose checks never settle reaches its own deadline
+/// while another step holds the repository's refresh slot. It answers
+/// `timeout` instead of running on for as long as the slot is contended.
+#[tokio::test]
+async fn a_wait_past_its_deadline_times_out_while_the_refresh_slot_is_held() {
+    let r = opening().await;
+    let poll = aq_role_settings::delivery::DeliveryLimits::default().github_poll_interval_ms;
+    for _ in 0..80 {
+        r.driver.quantum().await.unwrap();
+        if r.checking().await.is_some() {
+            break;
+        }
+    }
+    assert_eq!(
+        r.operations("pull_request.await_checks").await[0].1,
+        "running"
+    );
+    let pool = r.h.pool().await;
+    let holder = hold_refresh_slot(&pool).await;
+    r.h.later(1_800_000 + poll as i64);
+    for _ in 0..20 {
+        r.driver.quantum().await.unwrap();
+        if r.operations("pull_request.await_checks").await[0].1 != "running" {
+            break;
+        }
+    }
+    let waits = r.operations("pull_request.await_checks").await;
+    assert_eq!(waits[0].1, "timeout", "{waits:?}");
+    sqlx::Connection::close(holder).await.unwrap();
     r.driver.stop().await.unwrap();
 }

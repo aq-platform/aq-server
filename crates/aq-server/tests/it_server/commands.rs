@@ -149,6 +149,10 @@ fn route_constants() -> BTreeMap<(&'static str, &'static str), String> {
             "/v1/worker/profiled/material/refresh".to_string(),
         ),
         (
+            ("dependency_findings.rs", "PATH"),
+            registry_agent_path("task.dependency.report"),
+        ),
+        (
             ("terminal_retention.rs", "contract::ROUTE"),
             aq_profiled_state::terminal_retention::ROUTE.to_string(),
         ),
@@ -540,13 +544,9 @@ fn the_project_environments_contract_adds_needs() {
     assert_eq!(c.grant, Some(aq_agent_grants::op::TASK_EDIT));
     let owner = c.owner.expect("an owner route");
     assert!(c.agent.is_none());
-    // With full access every owner command also reaches supervisors through
-    // the owner bridge.
+    // Every owner command also reaches supervisors through the owner bridge.
     let bridged = format!("{}{}", aq_command_registry::OWNER_PREFIX, owner.path);
-    assert_eq!(
-        c.supervisor.map(|r| r.path.to_owned()),
-        cfg!(feature = "supervisor_full_access").then_some(bridged)
-    );
+    assert_eq!(c.supervisor.map(|r| r.path.to_owned()), Some(bridged));
     let schema = actions();
     let kinds = schema["$defs"]["ActionRequest"]["oneOf"]
         .as_array()
@@ -577,7 +577,6 @@ fn milestone_commands_are_published_with_their_scoped_routes() {
     let registry = aq_server::commands::registry();
     let policy = registry.get("task.milestone.set").unwrap();
     assert!(policy.owner.is_some());
-    #[cfg(feature = "supervisor_full_access")]
     assert_eq!(
         policy.supervisor.unwrap().path,
         "/v1/supervisor/owner/api/v1/actions"

@@ -269,6 +269,7 @@ dependencies = [
  "aq-dashboard-contract",
  "aq-machine-control",
  "aq-role-settings",
+ "aq-task-comments",
  "aq-worker-protocol",
  "async-trait",
  "axum",
@@ -578,6 +579,7 @@ dependencies = [
 name = "aq-manual-sessions"
 version = "0.1.0"
 dependencies = [
+ "aq-dashboard-contract",
  "aq-human-http",
  "aq-machine-control",
  "aq-profiles",
@@ -1158,6 +1160,7 @@ dependencies = [
  "http-body",
  "http-body-util",
  "jsonwebtoken",
+ "log",
  "nix",
  "png",
  "rand 0.8.8",

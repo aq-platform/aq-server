@@ -238,6 +238,13 @@ fn confirmed(operation_id: Uuid, machine: &str, revision: Option<String>) -> Out
     )
 }
 
+fn recovery_confirmed(operation_id: Uuid, machine: &str) -> Outcome {
+    Outcome::confirmed(
+        vec![existing::entity("dead_node_release", operation_id, None)],
+        vec![existing::entity("machine", machine, None)],
+    )
+}
+
 #[async_trait]
 impl ActionKind for RevokeMachine {
     type Payload = WorkerRevoke;
@@ -252,6 +259,14 @@ impl ActionKind for RevokeMachine {
         p: &WorkerRevoke,
     ) -> Result<Scope, ApiError> {
         existing::owner(state, user).await?;
+        if aq_supervisor_control::read::acting_supervisor().is_some_and(|s| s.project_id.is_some())
+        {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "global_supervisor_required",
+                "Only the owner or global supervisor may revoke a node",
+            ));
+        }
         bound(request, p.operation_id, &p.machine)?;
         // Known to the server, live or already revoked: revoking twice stays idempotent.
         let known: bool = match p.machine.strip_prefix("node:") {
@@ -293,6 +308,21 @@ impl ActionKind for RevokeMachine {
     ) -> Result<(), ApiError> {
         lookup(state, user, scope, op, "machine").await
     }
+    async fn reconcile(
+        &self,
+        state: &AppState,
+        _: &User,
+        op: &Operation,
+    ) -> Result<Option<Outcome>, ApiError> {
+        let machine: Option<String> = sqlx::query_scalar(
+            "SELECT machine FROM dead_node_release_receipts WHERE operation_id=$1",
+        )
+        .bind(op.operation_id)
+        .fetch_optional(&state.store.pool)
+        .await
+        .map_err(unavailable)?;
+        Ok(machine.map(|machine| recovery_confirmed(op.operation_id, &machine)))
+    }
     async fn execute(
         &self,
         state: &AppState,
@@ -303,7 +333,25 @@ impl ActionKind for RevokeMachine {
         let now = (state.clock)();
         let run = async {
             let mut tx = state.store.pool.begin().await?;
-            let revoked = mc::revoke_machine(&mut tx, &p.machine, now).await?;
+            let revoked = if let Some(supervisor) = aq_supervisor_control::read::acting_supervisor()
+            {
+                if supervisor.project_id.is_some() {
+                    return Err(mc::Error::Refused("global_supervisor_required"));
+                }
+                aq_supervisor_control::owner::fence(&mut tx, now.timestamp_millis().max(0) as u64)
+                    .await
+                    .map_err(|_| mc::Error::Refused("supervisor_lease_changed"))?;
+                mc::dead_node::revoke(
+                    &mut tx,
+                    &p.machine,
+                    supervisor.actor_id,
+                    p.operation_id,
+                    now,
+                )
+                .await?
+            } else {
+                mc::revoke_machine(&mut tx, &p.machine, now).await?
+            };
             tx.commit().await.map_err(mc::Error::from)?;
             Ok::<_, mc::Error>(revoked)
         };
@@ -314,8 +362,13 @@ impl ActionKind for RevokeMachine {
                 if let Err(e) = mc::drain_revoked(&state.store.pool, &revoked, now).await {
                     tracing::warn!(machine = %p.machine, "revoke drain: {e}");
                 }
-                confirmed(p.operation_id, &p.machine, None)
+                if aq_supervisor_control::read::acting_supervisor().is_some() {
+                    recovery_confirmed(p.operation_id, &p.machine)
+                } else {
+                    confirmed(p.operation_id, &p.machine, None)
+                }
             }
+            Err(mc::Error::Refused(reason)) => Outcome::refused(reason),
             Err(e) => not_applied(e),
         }
     }
