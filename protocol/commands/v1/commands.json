@@ -19155,6 +19155,382 @@
       "cli": [
         "task",
         "workspace",
+        "delivery",
+        "attest"
+      ],
+      "grant": "project.admin",
+      "kind": "mutation",
+      "name": "task.workspace.delivery.attest",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:fa61bce8dda738eeda8abfbdf50513349b61a3b63dde1bb1aa77b20c548ed050",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "evidence": {
+                        "description": "Where the run of each head can be read, for example the check run URLs",
+                        "maxLength": 2048,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "heads": {
+                        "additionalProperties": {
+                          "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$",
+                          "type": "string"
+                        },
+                        "description": "Every project of the plan mapped to its exact head, as task.workspace.delivery.show lists them",
+                        "type": "object"
+                      },
+                      "kind": {
+                        "const": "integrated_checks"
+                      },
+                      "verdict": {
+                        "enum": [
+                          "passed",
+                          "failed"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "heads",
+                      "verdict",
+                      "evidence"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "evidence": {
+                        "description": "The merged pull request that delivered this head",
+                        "maxLength": 2048,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "head": {
+                        "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$",
+                        "type": "string"
+                      },
+                      "kind": {
+                        "const": "external_delivery"
+                      },
+                      "target_project_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "target_project_id",
+                      "head",
+                      "evidence"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "head": {
+                        "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$",
+                        "type": "string"
+                      },
+                      "kind": {
+                        "const": "verify_merge"
+                      },
+                      "pull_request": {
+                        "maximum": 1000000000,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "target_project_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "target_project_id",
+                      "head",
+                      "pull_request"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              },
+              "home_project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "description": "Your ID for this record; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "result_id": {
+                "description": "The task's current retained result",
+                "format": "uuid",
+                "type": "string"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "home_project_id",
+              "task_id",
+              "result_id",
+              "operation_id",
+              "action"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/projects/{project}/tasks/{task}/results/{report}/workspace-delivery"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:fa61bce8dda738eeda8abfbdf50513349b61a3b63dde1bb1aa77b20c548ed050",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "evidence": {
+                        "description": "Where the run of each head can be read, for example the check run URLs",
+                        "maxLength": 2048,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "heads": {
+                        "additionalProperties": {
+                          "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$",
+                          "type": "string"
+                        },
+                        "description": "Every project of the plan mapped to its exact head, as task.workspace.delivery.show lists them",
+                        "type": "object"
+                      },
+                      "kind": {
+                        "const": "integrated_checks"
+                      },
+                      "verdict": {
+                        "enum": [
+                          "passed",
+                          "failed"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "heads",
+                      "verdict",
+                      "evidence"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "evidence": {
+                        "description": "The merged pull request that delivered this head",
+                        "maxLength": 2048,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "head": {
+                        "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$",
+                        "type": "string"
+                      },
+                      "kind": {
+                        "const": "external_delivery"
+                      },
+                      "target_project_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "target_project_id",
+                      "head",
+                      "evidence"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "head": {
+                        "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$",
+                        "type": "string"
+                      },
+                      "kind": {
+                        "const": "verify_merge"
+                      },
+                      "pull_request": {
+                        "maximum": 1000000000,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "target_project_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "target_project_id",
+                      "head",
+                      "pull_request"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              },
+              "home_project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "description": "Your ID for this record; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "result_id": {
+                "description": "The task's current retained result",
+                "format": "uuid",
+                "type": "string"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "home_project_id",
+              "task_id",
+              "result_id",
+              "operation_id",
+              "action"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/projects/{project}/tasks/{task}/results/{report}/workspace-delivery"
+          }
+        }
+      },
+      "summary": "Record delivery evidence for a result whose task changed a sibling workspace (global supervisor and owner). integrated_checks: you ran, or read, the required checks of every repository at exactly the heads you name; name every head of the plan, and the record is void once any head changes. external_delivery: a sibling's change was merged outside AQ; give the merged pull request. verify_merge: AQ reads the forge and records the merged pull request at the exact head",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "task",
+        "workspace",
+        "delivery",
+        "show"
+      ],
+      "grant": "project.admin",
+      "kind": "read",
+      "name": "task.workspace.delivery.show",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:5982b1231aeb51ba752c752ff299048d9f06a7c1fb874f63a11ea083e876d35f",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "home_project_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "result_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "task_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "home_project_id",
+              "task_id",
+              "result_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/projects/{project}/tasks/{task}/results/{report}/workspace-delivery"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:5982b1231aeb51ba752c752ff299048d9f06a7c1fb874f63a11ea083e876d35f",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "home_project_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "result_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "task_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "home_project_id",
+              "task_id",
+              "result_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/projects/{project}/tasks/{task}/results/{report}/workspace-delivery"
+          }
+        }
+      },
+      "summary": "Read the delivery evidence of a result whose task used sibling workspaces: each checkout's exact head, missing inputs, target acceptance and whether integrated checks are satisfied (global supervisor and owner)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "task",
+        "workspace",
         "request"
       ],
       "grant": "task.workspace.request",

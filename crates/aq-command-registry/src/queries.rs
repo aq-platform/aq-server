@@ -560,6 +560,7 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         | "/api/projects/{id}/admission-capacity"
         | "/api/projects/{id}/revisions/{revision}"
         | "/api/projects/{home}/tasks/{task}/workspace"
+        | "/api/projects/{project}/tasks/{task}/results/{report}/workspace-delivery"
         | "/api/projects/{target}/workspace-requests" => NONE,
         // admin_api.rs::workers, ::status; execution/api.rs::inspect
         "/api/workers" | "/api/status" | "/api/execution/attempts/{id}" => NONE,
