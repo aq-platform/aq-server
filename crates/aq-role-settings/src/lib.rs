@@ -33,15 +33,12 @@ pub mod tasks;
 pub use store::profiled_project_limit;
 pub use store::{
     activate_stored, active_snapshot, apply, apply_referenced, authoring_limits, check_binding,
-    delete, document_of, driver_limits, get, graph_limits, install_defaults, list, node_limits,
-    observation_limits, pin, release_finished_pins, routing_document, save, save_limits,
-    save_routing_document, save_selection_defaults, save_supervisor_document, selection_defaults,
-    settings, snapshot, source_retention_limits, startup, supervisor_document, unpin,
+    delete, driver_limits, get, graph_limits, install_defaults, list, node_limits,
+    observation_limits, pin, release_finished_pins, save, save_limits, save_selection_defaults,
+    save_supervisor_document, selection_defaults, settings, snapshot, source_retention_limits,
+    startup, supervisor_document, unpin,
 };
-pub use store::{
-    delivery_document, delivery_limits, save_delivery_document, save_delivery_document_in,
-    save_delivery_limits,
-};
+pub use store::{delivery_limits, save_delivery_limits};
 #[cfg(feature = "project_environments")]
 pub use store::{environment_limits, save_environment_limits};
 
@@ -176,13 +173,6 @@ pub struct Settings {
     pub selection_defaults_revision: i64,
     pub limits: StoreLimits,
     pub limits_revision: i64,
-    /// The routing document: the text the routing playbook is authored from.
-    pub routing_markdown: String,
-    pub routing_revision: i64,
-    /// The delivery document: the text the delivery playbook is authored
-    /// from (spec 0016 §8). Empty means no delivery policy.
-    pub delivery_markdown: String,
-    pub delivery_revision: i64,
     /// The delivery limits (spec 0016 §4), a Settings value of their own.
     pub delivery_limits: delivery::DeliveryLimits,
     pub delivery_limits_revision: i64,
@@ -190,7 +180,7 @@ pub struct Settings {
     pub supervisor_limits: supervisor::SupervisorLimits,
 
     pub supervisor_limits_revision: i64,
-    /// The global supervisor's role text. Empty means the compiled text.
+    /// This installation's additions to the global supervisor's shipped role text.
     pub global_supervisor_markdown: String,
 
     pub global_supervisor_revision: i64,
@@ -218,8 +208,6 @@ pub enum Change {
     },
     SelectionDefaults(SelectionDefaults),
     Limits(StoreLimits),
-    /// The routing document. It is not part of a snapshot.
-    RoutingDocument(String),
     /// The node observation limits. They are not part of a snapshot.
     ObservationLimits(observation::ObservationLimits),
     /// The node limits. They are not part of a snapshot.
@@ -228,15 +216,13 @@ pub enum Change {
     AuthoringLimits(authoring::AuthoringLimits),
     /// The source-retention byte limits. They are not part of a snapshot.
     SourceRetentionLimits(source_retention::SourceRetentionLimits),
-    /// The project supervisor's role text. It is not part of a snapshot.
+    /// The additions to the project supervisor's role text. It is not part of a snapshot.
     SupervisorDocument(String),
-    /// The delivery document. It is not part of a snapshot.
-    DeliveryDocument(String),
     /// The delivery limits. They are not part of a snapshot.
     DeliveryLimits(delivery::DeliveryLimitsChange),
     /// The `supervisor` limits group. It is not part of a snapshot.
     SupervisorLimits(supervisor::SupervisorLimitsChange),
-    /// The global supervisor's role text. It is not part of a snapshot.
+    /// The additions to the global supervisor's role text. It is not part of a snapshot.
     GlobalSupervisorDocument(String),
     /// The environment limits (spec 0017 §6.7). They are not part of a snapshot.
     #[cfg(feature = "project_environments")]

@@ -26,6 +26,30 @@ pub async fn limits(conn: &mut sqlx::PgConnection, priors: &[Prior]) -> Result<L
     Ok(Limits::of(pinned.as_ref(), &settings))
 }
 
+/// Whether `task`'s current retry-budget hold ends by its limit: its charged attempts are under
+/// the current Setting `max_attempts`. Not when they already were under the value the hold was
+/// recorded at: that hold is by a lower limit (an intelligence profile's own), which would
+/// refuse the task again on every poll.
+pub async fn under_retry_limit(pool: &sqlx::PgPool, task: Uuid) -> Result<bool, AppError> {
+    let mut conn = pool.acquire().await.map_err(internal)?;
+    let held_at = aq_machine_control::holds::retry_limit_held_at(&mut conn, task).await;
+    let Some(held_at) = held_at.map_err(internal)? else {
+        return Ok(false);
+    };
+    let counts = super::no_grant::attempt_counts_locked(&mut conn, task).await?;
+    let priors = load(&mut conn, task, counts.started).await;
+    let Some(priors) = priors.map_err(internal)? else {
+        return Ok(false);
+    };
+    let charged = charged(&priors, &limits(&mut conn, &priors).await?).0;
+    let settings = aq_role_settings::selection_defaults(&mut conn).await;
+    let now = settings.map_err(internal)?.max_attempts;
+    let held_at = held_at.unwrap_or_else(|| {
+        i64::from(aq_profiles::roles::SelectionDefaults::default().max_attempts)
+    });
+    Ok(charged < now && i64::from(charged) >= held_at)
+}
+
 pub async fn assess_task(state: &AppState, task: Uuid, now: u64) -> Result<Assessment, AppError> {
     let mut conn = state
         .store

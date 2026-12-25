@@ -674,7 +674,6 @@ fn retired_settings_commands_keep_the_dashboard_routes() {
     for path in [
         "/api/manual-agents/workers/{node}/projects/{project}/slots",
         "/api/settings/authoring-limits",
-        "/api/settings/delivery-document",
         "/api/settings/delivery-limits",
         "/api/settings/global-supervisor-document",
         "/api/settings/intelligence-profiles",
@@ -685,7 +684,6 @@ fn retired_settings_commands_keep_the_dashboard_routes() {
         "/api/settings/performance/delivery/{id}",
         "/api/settings/profiles/limits",
         "/api/settings/routing",
-        "/api/settings/routing-document",
         "/api/settings/selection-defaults",
         "/api/settings/source-retention-limits",
         "/api/settings/supervisor-document",

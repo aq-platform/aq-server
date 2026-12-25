@@ -82,6 +82,13 @@ impl DeliveryOps for ServerDelivery {
             .map(Some)
     }
 
+    #[cfg(feature = "scoped_playbooks")]
+    async fn max_returns(&self, db: &mut PgConnection, project: Uuid) -> Result<Option<u64>> {
+        aq_playbook_authoring::scoped_settings::max_returns(db, project)
+            .await
+            .map_err(|_| Error::Unknown)
+    }
+
     async fn target(&self, project: Uuid) -> Result<Option<DeliveryTarget>> {
         let binding = match crate::project_bindings::current(&self.state, project).await {
             Ok(record) if record.binding.enabled => record.binding,

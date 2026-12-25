@@ -2236,6 +2236,43 @@ async fn owner_budget_override_after_closed_offers_names_the_released_attempt() 
     assert_eq!(attempts(&c).await, 3);
 }
 
+/// Plan R9: an owner retry grants one start, but delivery's recorded return of
+/// that start's result is an approval of its own and starts the next attempt.
+/// (`return_by_playbook` recording it is covered in `it_profiled`.)
+#[tokio::test]
+async fn delivery_returns_the_result_of_an_owner_retried_attempt_to_a_new_attempt() {
+    let (c, _git, attempt, report) = delivery_retry_case("checks_failed").await;
+    let (pool, task) = (c.env.env.pool.clone(), c.env.lineage.task_id);
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    crate::common::retry::owner_retry_before(&mut tx, c.env.lineage.project_id, task, c.env.actor)
+        .await;
+    tx.commit().await.unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(
+        aq_machine_control::owner_retry::single_start_lineage(&mut conn, task, attempt)
+            .await
+            .unwrap()
+    );
+    drop(conn);
+    nothing_offered(&c).await;
+    record_delivery_return_settlement(&pool, attempt, report).await;
+    sqlx::query(
+        "UPDATE delivery_decisions SET decision='returned',update_from_main=false WHERE result_id=$1",
+    )
+    .bind(report)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let next = super::node_slots::offered(&c, 2).await;
+    assert_eq!(next.offered.lifecycle_binding.task_id, task);
+    assert_ne!(next.offered.lifecycle_binding.attempt_id, attempt);
+    assert_eq!(attempts(&c).await, 2);
+}
+
 /// The removed hold timer left results whose claim an expiry released with a
 /// `hold_expired` disposition and no delivery decision. Nothing would wake such
 /// a hold, so the released result counts as returned: the task is offered again

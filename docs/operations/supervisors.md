@@ -85,14 +85,26 @@ AQ captures runtime metadata and numeric usage from the supervisor controller an
 native transcripts. Coverage starts with the retained observations available to
 the updated controller and can vary by harness.
 
+## Comments and task input
+
+A comment says whether it is input: something the task's next attempt can act
+on, such as an answer, a decision or a corrected fact. `task.comment.add` takes
+`input` (`aq comment add --input true`). Omitted, a person's comment is input
+and a supervisor's is a status note, because most supervisor comments record a
+sweep or a decision to leave a hold. Pass `"input": true` when a comment gives
+the agent something new. Only input ends a stall quarantine, a never-granted
+hold or a retry-budget hold, starts its budget again, or lets delivery return a
+held result; a status note changes nothing. An edited comment keeps its flag.
+
 ## Investigating a delivery hold
 
 Read `task.work` and `task.history` and match the held result. Resolve the
 cause directly when possible. A delivery hold has no timer. Delivery announces
 the result again, and its document decides again, when the pull request or its
-checks change, when the task's text, dependencies, workspace grants, owner or
-supervisor comments or answered questions change, or when an owner question
-is asked or answered. `task.retry` on a held result runs delivery again
+checks change, when the task's text, dependencies, workspace grants, input comments
+or answered questions change, or when an owner question is asked or answered.
+A `returns_exhausted` hold is also announced once its count is under
+`project.<id>.delivery.max_returns`. `task.retry` on a held result runs delivery again
 without starting an agent.
 
 For longer repairs, link a real prerequisite with `task.dependency.add` in the

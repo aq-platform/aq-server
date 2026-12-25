@@ -83,6 +83,9 @@ pub(crate) async fn result_hold(
            WHEN EXISTS(SELECT 1 FROM checkpoint_continuation_requests c
                        WHERE c.predecessor=p.attempt_id) THEN NULL
            WHEN EXISTS(SELECT 1 FROM attempt_handoffs f WHERE f.attempt_id=p.attempt_id) THEN NULL
+           -- Delivery's own return starts the next attempt after an owner retry
+           -- too: its playbook counts returns against the project's max_returns.
+           WHEN s.evidence->>'decision'='work.return' AND {RECORDED_POLICY_RETRY_SQL} THEN NULL
            WHEN $3 THEN 'held'
            WHEN {RECORDED_POLICY_RETRY_SQL} THEN NULL
            WHEN h.report_id IS NULL THEN NULL
