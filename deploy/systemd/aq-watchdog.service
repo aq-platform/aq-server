@@ -1,0 +1,11 @@
+[Unit]
+Description=AQ watchdog: brings PostgreSQL and the AQ server back when AQ cannot
+
+[Service]
+Type=oneshot
+# The copy that ships with the live release (docs/operations/host-control.md).
+ExecStart=/usr/bin/python3 -I /var/lib/aq/host-control/scripts/current/watchdog.py --config /etc/aq/watchdog.toml
+RuntimeDirectory=aq-watchdog
+RuntimeDirectoryPreserve=yes
+UMask=0077
+NoNewPrivileges=yes

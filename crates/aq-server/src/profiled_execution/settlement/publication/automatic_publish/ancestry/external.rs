@@ -259,7 +259,13 @@ async fn admit(
     let admitted = &r.spec.source;
     let git = GitTarget {
         repository_id: admitted.repository_id,
-        binding_generation: admitted.repository_binding_generation,
+        binding_generation: aq_delivery::binding_refs::current(
+            &mut **tx,
+            admitted.repository_id,
+            admitted.repository_binding_generation,
+        )
+        .await
+        .map_err(db)?,
     };
     let (original_head, publication) =
         if crate::profiled_execution::has_delivery_grant(&mut **tx, attempt).await? {
@@ -471,13 +477,18 @@ async fn settle_verified_merge(
         .iter()
         .any(|key| verified[*key] == q.published_head);
     if !exact {
-        let current_main: bool = sqlx::query_scalar(
+        let same_binding = aq_delivery::binding_refs::refs_only_sql(
+            "s.repository_id",
+            "(m.target#>>'{git,binding_generation}')::bigint",
+            "s.binding_generation",
+        );
+        let current_main: bool = sqlx::query_scalar(&format!(
             "SELECT COALESCE($2=(SELECT s.head FROM profiled_main_syncs s
              JOIN delivery_merge_evidence m ON m.project_id=s.project_id AND m.target_ref=s.reference
-               AND m.target#>>'{git,repository_id}'=s.repository_id::text
-               AND m.target#>>'{git,binding_generation}'=s.binding_generation::text
+               AND m.target#>>'{{git,repository_id}}'=s.repository_id::text
+               AND {same_binding}
              WHERE m.result_id=$1 ORDER BY s.synced_at_ms DESC,s.recorded_at_ms DESC LIMIT 1),false)",
-        ).bind(report).bind(&q.published_head).fetch_one(&mut *tx).await.map_err(db)?;
+        )).bind(report).bind(&q.published_head).fetch_one(&mut *tx).await.map_err(db)?;
         if !current_main {
             return Err(refused("published_head_not_verified_merge"));
         }

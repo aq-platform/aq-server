@@ -10,6 +10,7 @@ const SECOND_MS: u64 = 1000;
 const HOUR_MS: u64 = 60 * 60 * SECOND_MS;
 const DAY_MS: u64 = 24 * HOUR_MS;
 const WEEK_MS: u64 = 7 * DAY_MS;
+const GIB: u64 = 1024 * 1024 * 1024;
 
 macro_rules! limits {
     ($($(#[$doc:meta])* $name:ident: $default:expr, $least:expr, $most:expr;)*) => {
@@ -30,10 +31,15 @@ macro_rules! limits {
             pub github_profile: Option<String>,
             /// Permit project supervisors as well as the global supervisor.
             pub github_projects_enabled: bool,
+            /// Home project for automatically filed AQ product repairs.
+            pub repair_project: Option<uuid::Uuid>,
+            /// AQ sibling projects that each repair needs to be able to write.
+            pub repair_workspace_projects: Vec<uuid::Uuid>,
         }
         impl Default for SupervisorLimits {
             fn default() -> Self {
-                Self { $($name: $default,)* github_profile: None, github_projects_enabled: false }
+                Self { $($name: $default,)* github_profile: None, github_projects_enabled: false,
+                    repair_project: None, repair_workspace_projects: Vec::new() }
             }
         }
         impl SupervisorLimits {
@@ -42,6 +48,13 @@ macro_rules! limits {
                 if let Some(name) = &self.github_profile
                     && (name.is_empty() || name.len() > 64 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))) {
                     return Err("github_profile must be a profile name (letters, digits, underscore or dash; 1–64 bytes)".into());
+                }
+                let siblings: std::collections::BTreeSet<_> = self.repair_workspace_projects.iter().collect();
+                if self.repair_project.is_some_and(|id| id.is_nil())
+                    || siblings.len() != self.repair_workspace_projects.len()
+                    || siblings.len() > 16
+                    || siblings.iter().any(|id| id.is_nil() || Some(**id) == self.repair_project) {
+                    return Err("repair projects must be distinct project IDs".into());
                 }
                 let fields: &[(&str, u64, u64, u64)] =
                     &[$((stringify!($name), self.$name, $least, $most),)*];
@@ -65,8 +78,21 @@ limits! {
     event_wake_interval_ms: 600_000, 0, WEEK_MS;
     /// How long a project may show no progress before the digest says so.
     digest_no_progress_ms: 1_800_000, SECOND_MS, WEEK_MS;
+    /// How long a dependency may keep active work waiting while slots are idle.
+    digest_dependency_wait_ms: 1_800_000, SECOND_MS, WEEK_MS;
     /// How many repeated failures of one kind the digest reports.
     digest_repeat_failures: 5, 1, 1000;
+    /// Distinct failures with one signature before AQ files one repair and
+    /// stops repeating the operation; 0 is off.
+    repair_failure_count: 2, 0, 1000;
+    /// The lookback for grouping recovery failures.
+    repair_failure_window_ms: 1_800_000, SECOND_MS, WEEK_MS;
+    /// A continuous recovery hold or task hold escalates after this long.
+    repair_no_progress_ms: 1_800_000, SECOND_MS, WEEK_MS;
+    /// Maximum number of new repair tasks prepared per supervisor tick.
+    repair_tasks_per_tick: 8, 1, 1000;
+    /// Number of recovery observations included in a repair task view.
+    repair_evidence_rows: 12, 1, 12;
     /// How long an operation may run before the digest reports it.
     digest_operation_running_ms: 900_000, SECOND_MS, WEEK_MS;
     /// The window over which the digest compares throughput.
@@ -92,8 +118,9 @@ limits! {
     heartbeat_stale_ms: 120_000, SECOND_MS, DAY_MS;
     /// The most serialized bytes of task facts added to one supervisor wake.
     wake_task_context_max_bytes: 1536, 256, 2048;
-    /// The most bytes of the supervisor document installed in each turn.
-    document_max_bytes: 16_384, 1, 65_536;
+    /// The most bytes of the supervisor document installed in each turn; 0 is
+    /// no limit.
+    document_max_bytes: 16_384, 0, u64::MAX;
     /// The most bytes of a supervisor's notes.
     notes_max_bytes: 65_536, 1, 16 * 1024 * 1024;
     /// The most actions one inspect read returns.
@@ -114,6 +141,10 @@ limits! {
     server_deploy_enabled: 0, 0, 1;
     /// 1 lets the global supervisor run `host.exec`. Turning it off cancels active calls.
     host_exec_enabled: 0, 0, 1;
+    /// 1 lets the global supervisor approve a read-only source request between projects
+    /// itself (`workspace.binding.reapprove` with no owner decision), so it is not asked of
+    /// the owner. Off (0) by default: the owner opts in.
+    read_grants_enabled: 0, 0, 1;
     /// The least time from one `server.restart` or `server.deploy` request to
     /// the next, whatever the first one's outcome; 0 is no cool-down.
     server_control_cooldown_ms: 300_000, 0, DAY_MS;
@@ -123,12 +154,40 @@ limits! {
     /// How long the host has for a whole operation (a deploy builds first)
     /// before the operation ends as `host_timeout`.
     server_control_timeout_ms: 1_800_000, 60 * SECOND_MS, DAY_MS;
+    /// How long a running program (the server, a worker) may be behind its
+    /// main branch before the health check lists it; 0 is off.
+    health_build_behind_ms: DAY_MS, 0, 4 * WEEK_MS;
+    /// How long a worker may hold a slot before the health check lists it; 0 is off.
+    health_slot_held_ms: HOUR_MS, 0, WEEK_MS;
+    /// How long the health check lists a run that lost unpushed work or ended
+    /// with no result report; 0 is off.
+    health_lost_work_ms: DAY_MS, 0, 4 * WEEK_MS;
+    /// Free disk bytes below which the health check lists a host and AQ orders
+    /// a reclaim; 0 is off. Keep it well above the node limit
+    /// `sandbox_headroom_bytes`, below which no agent starts.
+    health_disk_free_bytes: 64 * GIB, 0, i64::MAX as u64;
+    /// The least time from one disk reclaim order to the next; 0 orders none.
+    /// Off (0) by default: AQ deletes nothing on the host until it is switched on.
+    reclaim_interval_ms: 0, 0, WEEK_MS;
+    /// Pre-deploy database dumps a reclaim keeps in each dump folder, newest
+    /// first; 0 deletes none.
+    reclaim_dumps_kept: 3, 0, 1000;
+    /// How long a build folder must be idle, and how old an image must be,
+    /// before a reclaim deletes it; 0 deletes neither.
+    reclaim_old_ms: DAY_MS, 0, 4 * WEEK_MS;
+    /// A worker rollout rolls its build back when an updated node reports
+    /// more held slots than this, and more than before its update; 0 is off.
+    worker_rollout_held_slots: 1, 0, 1024;
+    /// Idle slots that one node still on the previous build keeps for repair
+    /// tasks while a worker rollout is open; 0 keeps none.
+    worker_rollout_repair_slots: 1, 0, 1024;
 }
 
 impl SupervisorLimits {
     /// Check the document that is installed in each supervisor turn.
     pub fn validate_document(&self, markdown: &str) -> Result<(), String> {
-        if markdown.len() as u64 > self.document_max_bytes {
+        let limit = self.document_max_bytes;
+        if limit != 0 && markdown.len() as u64 > limit {
             return Err(format!(
                 "The supervisor document is {} bytes, over the limit of {} bytes",
                 markdown.len(),
@@ -206,6 +265,12 @@ mod tests {
                 .unwrap_err()
                 .contains("limit of 4 bytes")
         );
+        let off = SupervisorLimits {
+            document_max_bytes: 0,
+            ..custom.clone()
+        };
+        assert_eq!(off.validate(), Ok(()));
+        assert!(off.validate_document(&"a".repeat(1_000_000)).is_ok());
         let change = SupervisorLimitsChange::from_request(serde_json::json!({
             "document_max_bytes": 32_768, "wake_task_context_max_bytes": 1024
         }))
@@ -299,17 +364,29 @@ mod tests {
             "inputs_per_hour",
             "crashloop_restarts",
             "context_renew_tokens",
+            "document_max_bytes",
             "server_restart_enabled",
             "server_deploy_enabled",
             "host_exec_enabled",
+            "read_grants_enabled",
             "server_control_cooldown_ms",
+            "health_build_behind_ms",
+            "health_slot_held_ms",
+            "health_lost_work_ms",
+            "health_disk_free_bytes",
+            "reclaim_interval_ms",
+            "reclaim_dumps_kept",
+            "reclaim_old_ms",
+            "repair_failure_count",
+            "worker_rollout_held_slots",
+            "worker_rollout_repair_slots",
         ];
         let whole = serde_json::to_value(SupervisorLimits::default()).unwrap();
         for field in whole
             .as_object()
             .unwrap()
             .keys()
-            .filter(|f| !f.starts_with("github_"))
+            .filter(|f| whole[f.as_str()].is_u64())
         {
             let mut zero = whole.clone();
             zero[field] = 0.into();
@@ -320,6 +397,10 @@ mod tests {
                     assert!(!off.contains(&field.as_str()), "{field} is off at 0");
                     assert!(message.starts_with(field.as_str()), "{message}");
                 }
+            }
+            // The supervisor document has no largest limit.
+            if field == "document_max_bytes" {
+                continue;
             }
             let mut huge = whole.clone();
             huge[field] = u64::MAX.into();

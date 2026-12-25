@@ -84,7 +84,12 @@ pub async fn retained_result(
     report: Uuid,
 ) -> sqlx::Result<Result<Pin, ResultGap>> {
     let generation = i64::try_from(source.repository_binding_generation).unwrap_or(-1);
-    let row = sqlx::query(
+    let same_binding = crate::binding_refs::refs_only_sql(
+        "$3::uuid",
+        "(l.execution_spec#>>'{source,repository_binding_generation}')::bigint",
+        "$4::bigint",
+    );
+    let row = sqlx::query(&format!(
         "SELECT p.head,p.task_ref,p.source_receipt_id,s.artifact_id,s.state
          FROM delivery_pushed_results p
          JOIN profiled_result_reports r ON r.report_id=p.report_id AND r.attempt_id=p.attempt_id
@@ -93,10 +98,10 @@ pub async fn retained_result(
            ON s.import_operation_id=p.source_receipt_id AND s.attempt_id=p.attempt_id
           AND s.repository_id=$3
          WHERE p.report_id=$1 AND p.head IS NOT NULL
-           AND l.execution_spec#>>'{lifecycle,project_id}'=$2::uuid::text
-           AND l.execution_spec#>>'{source,repository_id}'=$3::uuid::text
-           AND l.execution_spec#>>'{source,repository_binding_generation}'=$4::bigint::text",
-    )
+           AND l.execution_spec#>>'{{lifecycle,project_id}}'=$2::uuid::text
+           AND l.execution_spec#>>'{{source,repository_id}}'=$3::uuid::text
+           AND {same_binding}",
+    ))
     .bind(report)
     .bind(source.project_id)
     .bind(source.repository_id)

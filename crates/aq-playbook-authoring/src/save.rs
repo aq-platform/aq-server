@@ -71,7 +71,8 @@ pub struct Inputs {
 pub struct Saved {
     pub artifact: Artifact,
     /// `{change, cases: {kept, changed, dropped}}` against the previous
-    /// artifact; `None` without one.
+    /// artifact, and `cases.retired` when an accepted change retired some;
+    /// `None` without one.
     pub comparison: Option<Value>,
     /// The cases as the owner reads them: `{name, situation, result, passed}`.
     /// The previous artifact's cases the run did not write again come last.
@@ -97,7 +98,7 @@ pub(crate) fn workspace(
         )
     })?;
     let engine_record = {
-        calls.verify_callees(record)?;
+        calls.verify_callees(record, draft)?;
         request::record_for_compiler(record, &inputs.facts_version, calls.callables.clone())
     };
     Ok(draft::Workspace {
@@ -531,15 +532,17 @@ pub(crate) fn case_view(report: &CaseReport) -> Value {
 
 /// Replace only the cases named in an accepted feedback report, using the
 /// server's replay. Other proven situations retain their exact expectations.
+/// A named case that does not finish on the new playbook proves nothing about
+/// it: it is retired from the cases, and its name is returned.
 #[cfg(feature = "scoped_playbooks")]
 pub(crate) fn accept_cases(
     artifact: &Artifact,
     children: &[Artifact],
-    cases: &mut [Case],
+    cases: &mut Vec<Case>,
     inputs: &mut Inputs,
     config: &Config,
     accepted: &[Value],
-) -> Result<(), Refusal> {
+) -> Result<Vec<String>, Refusal> {
     use aq_playbooks_simulation::cases::ExpectedCall;
     let named: Vec<_> = inputs
         .previous_cases
@@ -571,12 +574,14 @@ pub(crate) fn accept_cases(
         })
         .collect();
     let reports = run_dropped(artifact, children, &replay, cases, config, &mut vec![])?;
+    let mut retired = vec![];
     for ((old, observed), report) in named.iter().zip(&replay).zip(reports) {
         let Some(outcome) = report.outcome else {
-            return Err(Refusal::new(
-                DOES_NOT_CHECK,
-                "an accepted case did not finish",
-            ));
+            // Only the old case: one the agent wrote anew is still checked.
+            cases.retain(|case| case != old);
+            inputs.previous_cases.retain(|case| case != old);
+            retired.push(old.name.clone());
+            continue;
         };
         let mut replacement = observed.clone();
         replacement.expect.outcome = outcome;
@@ -594,7 +599,23 @@ pub(crate) fn accept_cases(
             }
         }
     }
-    Ok(())
+    if !retired.is_empty() {
+        tracing::info!(
+            source = %inputs.record.id,
+            count = retired.len(),
+            "retiring accepted cases that cannot run on the new playbook"
+        );
+    }
+    Ok(retired)
+}
+
+/// Lists the cases [`accept_cases`] retired in the comparison, as
+/// `cases.retired`; absent when there are none.
+#[cfg(feature = "scoped_playbooks")]
+pub(crate) fn note_retired(saved: &mut Saved, retired: Vec<String>) {
+    if let Some(comparison) = saved.comparison.as_mut().filter(|_| !retired.is_empty()) {
+        comparison["cases"]["retired"] = json!(retired);
+    }
 }
 
 #[cfg(feature = "scoped_playbooks")]
@@ -747,6 +768,30 @@ pub(crate) mod tests {
         .unwrap_err();
         assert!(refused.code.unwrap().contains("task-gone"));
         assert_eq!(results.last().unwrap().1["passed"], false);
+    }
+
+    /// A library source is offered every active playbook: one that needs a
+    /// command outside this source's catalog refuses only a draft that calls it.
+    #[test]
+    fn only_a_called_callee_must_fit_the_sources_capabilities() {
+        let sealed = check_saved(&draft(), &cases(), &inputs(), &Config::default()).unwrap();
+        let mut callee = draft::callable(&sealed.artifact);
+        callee.capabilities = BTreeSet::from(["pull_request.rerun_checks".to_owned()]);
+        let mut inputs = inputs();
+        inputs.record.callees = vec!["aq.checks".into(), "aq.gone".into()];
+        let mut calls = crate::calls::Context::default();
+        calls.callables.insert("aq.checks".into(), callee);
+        let check =
+            |draft: &Value| check_saved_inner(draft, &cases(), &inputs, &Config::default(), &calls);
+        check(&draft()).unwrap();
+        for (binding, code) in [
+            ("aq.checks", "callee_capabilities"),
+            ("aq.gone", "callee_not_active"),
+        ] {
+            let mut calling = draft();
+            calling["steps"]["read"]["op"] = json!({"kind": "call", "dependency": binding});
+            assert_eq!(check(&calling).unwrap_err().code.as_deref(), Some(code));
+        }
     }
 
     #[test]

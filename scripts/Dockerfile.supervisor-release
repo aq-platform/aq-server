@@ -1,0 +1,13 @@
+# The supervisor fleet image of one release (scripts/release.py): the published,
+# verified supervisor base with the native tools of the fleet installed now.
+ARG NATIVE_IMAGE
+ARG SUPERVISOR_BASE_IMAGE
+FROM ${NATIVE_IMAGE} AS native
+FROM ${SUPERVISOR_BASE_IMAGE}
+RUN apt-get update && apt-get install -y --no-install-recommends jq && rm -rf /var/lib/apt/lists/*
+COPY --from=native /opt/aq /opt/aq
+COPY --from=native /opt/claude /opt/claude
+COPY --from=native /opt/aq-git-runtime /opt/aq-git-runtime
+COPY --from=native /usr/local/bin/aq-git /usr/local/bin/aq-git
+ENV PATH=/opt/aq-git-runtime/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+RUN --network=none /opt/claude/claude --version && /opt/aq/bin/codex --version && jq --version && git --version

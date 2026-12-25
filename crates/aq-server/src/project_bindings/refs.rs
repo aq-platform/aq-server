@@ -1,6 +1,9 @@
 //! Exact Home source approvals. Publication targets are copied unchanged.
 //! A durable intent precedes aq-git I/O, so a lost response can be replayed
 //! against the original generation without adopting another operation's update.
+//! Each generation committed here is recorded in `repository_binding_ref_changes`
+//! ([`aq_delivery::binding_refs`]): it changed only allowed_refs, so a result
+//! admitted under an older generation can still publish and be recovered.
 use super::*;
 use aq_delivery::{
     OperationContext,
@@ -330,6 +333,12 @@ async fn change(
             .ok_or(AppError::Internal)?;
         sqlx::query("UPDATE repository_onboardings SET state=state || jsonb_build_object('binding_generation',$3::bigint),updated_at_ms=$4 WHERE project_id=$1 AND repository_id=$2 AND step='bound'")
             .bind(id).bind(repository).bind(final_generation as i64).bind((state.clock)().timestamp_millis().max(1))
+            .execute(&mut *tx).await.map_err(db)?;
+        // Every generation this operation committed only changed allowed_refs,
+        // so results admitted before it keep their publication target.
+        sqlx::query("INSERT INTO repository_binding_ref_changes(repository_id,generation,project_id,operation_id,recorded_at_ms) SELECT $1,g,$2,$3,$4 FROM generate_series($5::bigint+1,$6::bigint) g")
+            .bind(repository).bind(id).bind(request.operation_id).bind((state.clock)().timestamp_millis().max(1))
+            .bind(generation as i64).bind(final_generation as i64)
             .execute(&mut *tx).await.map_err(db)?;
     }
     let receipt = json!({"operation_id":request.operation_id,"project_id":id,"revision":revision,

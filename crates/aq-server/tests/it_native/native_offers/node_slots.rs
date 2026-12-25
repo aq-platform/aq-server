@@ -631,6 +631,7 @@ pub(super) fn machine_report(
     report.observed_at_ms = now;
     report.sandbox_admission = None;
     report.slot_availability = Some(aq_dashboard_contract::SlotAvailabilityReport {
+        recovery_incidents: Vec::new(),
         node_id: node,
         boot_id: boot,
         observed_at_ms: now,
@@ -638,7 +639,7 @@ pub(super) fn machine_report(
             .into_iter()
             .map(|slot| aq_dashboard_contract::UnavailableSlot {
                 slot,
-                code: "local_recovery".into(),
+                code: "finishing_attempt".into(),
                 since_ms: now - 1_000,
                 identity: None,
             })

@@ -532,6 +532,63 @@ async fn a_node_clones_and_pushes_only_its_attempts_task_ref_through_v1_git() {
     server.abort();
 }
 
+/// A deploy may recreate the central aq-git while agents work (plan task R2).
+/// A fetch or push that meets the outage is refused as unavailable, nothing is
+/// recorded for it, and the same clone fetches and pushes with the same grant
+/// as soon as aq-git serves its state again.
+#[tokio::test]
+async fn a_node_fetches_and_pushes_again_after_aq_git_restarts() {
+    let mut c = setup().await;
+    let repository = c.env.frozen.project.binding.repository_id;
+    let git_root = (c.env.env.state.source_retention.as_ref().unwrap().config)
+        .git_root
+        .clone();
+    let fake = FakeGitHttp::start(&git_root, repository, "refs/heads/main").await;
+    let (offer, grant) = granted_offer(&mut c, &fake).await;
+    let attempt = offer.offered.lifecycle_binding.attempt_id;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let router = aq_server::build_worker_router(c.env.env.state.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let node = NodeGit::new(&c, origin, attempt, &grant);
+    let dir = tempfile::tempdir().unwrap();
+    let pushed = node.clone_and_push(dir.path(), &fake, &grant).await;
+    let work = pushed.directory.as_path();
+
+    // aq-git stops: nothing listens on its socket until it is back.
+    let (socket, base) = (fake.socket.clone(), fake.base.clone());
+    drop(fake);
+    std::fs::remove_file(&socket).unwrap();
+    std::fs::write(work.join("result.txt"), "work done while aq-git was away\n").unwrap();
+    git(work, &["commit", "-q", "-am", "more work"]);
+    let second = git(work, &["rev-parse", "HEAD"]);
+    let target = format!("HEAD:{}", grant.task_ref);
+    let fetch = ["fetch", "-q", &node.url, "refs/heads/main"];
+    let push = ["push", "-q", &node.url, &target];
+    refused(&client(work, &node.node, &fetch).await, "503");
+    refused(&client(work, &node.node, &push).await, "503");
+
+    // The restarted aq-git serves the same state on the same socket.
+    let fake = FakeGitHttp::serve(&git_root, repository, base).await;
+    let out = client(work, &node.node, &fetch).await;
+    assert!(out.status.success(), "fetch after the restart: {out:?}");
+    assert_eq!(git(work, &["rev-parse", "FETCH_HEAD"]), fake.base);
+    let out = client(work, &node.node, &push).await;
+    assert!(out.status.success(), "push after the restart: {out:?}");
+    assert_eq!(
+        git(&fake.repository, &["rev-parse", &grant.task_ref]),
+        second
+    );
+    let recorded: Vec<String> =
+        sqlx::query_scalar("SELECT pushed_heads FROM delivery_git_grants WHERE attempt_id=$1")
+            .bind(attempt)
+            .fetch_one(&c.env.env.pool)
+            .await
+            .unwrap();
+    assert_eq!(recorded, [pushed.head.clone(), second]);
+    server.abort();
+}
+
 #[tokio::test]
 async fn one_task_in_two_projects_gets_delivery_and_all_three_offers_keep_their_mode() {
     let subscriber = tracing_subscriber::fmt()

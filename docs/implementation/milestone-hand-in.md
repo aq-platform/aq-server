@@ -19,11 +19,12 @@ ordinary recorded result, or when a milestone has a nonblank headline and
 summary plus all required retained, available captures. This is a fact only;
 no server settlement operation holds delivery on it.
 
-There is no default delivery document in this repository:
-`aq-role-settings::store::delivery_document` returns an empty document at
-revision zero until the installation saves one. Update the installation's
-Settings delivery document (`global.documents.delivery`) before authoring its
-next delivery playbook with this rule:
+The default delivery text
+(`crates/aq-playbook-authoring/defaults/delivery/source.md`) does not contain
+this rule. An installation that wants it adds the rule to its library playbook
+`delivery` with `playbook.library.edit` and then runs
+`playbook.library.compile`. The rule is in force only when the active run
+contains it:
 
 > On the successful-result path, before publication or completion, if
 > `facts.milestone_handin_complete` is
@@ -63,8 +64,8 @@ numbers current when each ran.
 This sandbox has no Git metadata or `/aq/main`, so this is source integration,
 not a Git rebase. No commit, push or PR/merge-queue operation was performed.
 PostgreSQL integration still needs the merge-group database shards. The
-installation delivery-document rule above still needs applying outside this
-repository. Current-attempt checks are reported in the final result; historical
+installation delivery rule above still needs a library edit and compile
+outside this repository. Current-attempt checks are reported in the final result; historical
 attempts' test results are not evidence for this checkout.
 
 ## Checks in this successor
@@ -132,7 +133,7 @@ check that all other commands and events remain unchanged.
 This checkout has neither Git metadata nor `/aq/main`. PostgreSQL executables,
 `DATABASE_URL`, Cargo nextest and Python `jsonschema` are unavailable. No Git
 publication, queue operation or installation Settings edit was attempted.
-The delivery-document change described above remains an installation action.
+The delivery rule above remains an installation action (library edit and compile).
 
 Checks run for this repair (all Rust commands export
 `CARGO_TARGET_DIR=/tmp/aq-target`):
@@ -185,7 +186,7 @@ the retained implementation already contains those task additions. All 42
 focused Rust cases that do not need a database passed. The PostgreSQL hand-in
 case failed at fixture setup; database feature suites, HTTP authorization,
 Docker/Graph integration, CodeScene and merge-group CI were not verified here.
-The external delivery-document rule still needs applying by the installation.
+The installation still has to add the delivery rule (library edit and compile).
 
 ## Work response contract repair (2026-12-10)
 
@@ -257,4 +258,4 @@ in the existing dashboard test binary and this evidence note changed in this
 repair. The retained Settings and both skill updates remain in place. No
 timing-sensitive test or integration binary was added. No generated Python
 cache or Cargo output remains in the worktree. The installation's external
-delivery-document rule described above is still pending.
+delivery rule described above is still pending.

@@ -8,15 +8,19 @@ pub mod config;
 pub mod dashboard_api;
 pub mod dashboard_assets;
 pub mod delegated_permits;
+pub mod disk_reclaim;
 mod host_exec;
 mod plugin_assets;
 mod scheduling_diagnostics;
 mod task_workspace_resume;
 pub use aq_delivery as delivery;
+#[cfg(feature = "project_environments")]
+mod environment_settings;
 pub mod error;
 pub mod execution;
 pub mod execution_permits;
 pub mod hibernation;
+pub mod hold_ends;
 pub mod identity;
 pub mod intelligence;
 mod internal_work;
@@ -48,6 +52,7 @@ mod pull_request_interventions;
 pub use aq_human_http::read_gate;
 pub mod milestones;
 pub mod readiness;
+mod recovery_repairs;
 pub mod repository_onboarding;
 pub mod repository_seeds;
 #[cfg(feature = "research_loops")]
@@ -478,7 +483,6 @@ fn build_worker_router_inner(
     let closure = closure.merge(profiled_execution::project_execution::machine_routes());
     #[cfg(feature = "project_environments")]
     let closure = closure.merge(aq_environments::worker::routes_with_worker_state(
-        &state.config.projects,
         state.control_view(),
     ));
 
@@ -523,7 +527,11 @@ fn build_worker_router_inner(
         .merge(profiled_execution::artifact_api::routes(state.clone()))
         .merge(profiled_execution::source_api::routes(state.clone()))
         .merge(node_storage::routes(state.clone()))
+<<<<<<< HEAD
         .merge(repository_seeds::routes(state.clone()))
+=======
+        .merge(disk_reclaim::routes(state.clone()))
+>>>>>>> refs/remotes/central/main
         .merge(observations::api::routes(state.clone()))
         .merge(observations::api::transport_routes(state.clone()))
         .merge(intelligence::worker_routes())
@@ -640,6 +648,7 @@ async fn run_with_listeners_and_dashboard(
         tokio::spawn(checkpoint_feedback::run(state.clone(), rx.clone()));
     let expiry_task = tokio::spawn(profiled_execution::expiry::run(state.clone(), rx.clone()));
     let source_gc_task = tokio::spawn(source_retention::gc::run(state.clone(), rx.clone()));
+    tokio::spawn(source_retention::admission::run(state.clone(), rx.clone()));
     let login_sync_task = tokio::spawn(credential_reload::run(state.clone(), rx.clone()));
     tokio::spawn(aq_delivery::repository_onboarding::app::rotate(
         state.store.pool.clone(),

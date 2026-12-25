@@ -122,7 +122,8 @@ impl BlockerSummary {
                 break;
             }
             out.push(
-                json!({"edge_id":null,"id":id,"title":null,"task_state":null,"satisfied":false}),
+                json!({"edge_id":null,"id":id,"title":null,"task_state":null,"satisfied":false,
+                    "why":null}),
             );
         }
         out

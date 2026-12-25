@@ -373,6 +373,13 @@ impl Service {
         let (reply, closed) = match stage {
             Some(Stage::Retained(result)) => (Some(result), false),
             None if self.profile.is_delivery() => {
+                if let Some(answer) = self.decided(&mut tx, intent).await? {
+                    let receipt = EffectReceipt::new(&answer.outcome, &answer.output);
+                    self.record(&mut tx, command.retained(&identity), receipt)
+                        .await?;
+                    tx.commit().await?;
+                    return Ok(Some(answer));
+                }
                 let closed = aq_playbook_domain::host_operations::close_unadmitted_delivery(
                     &mut tx,
                     &self.namespace,

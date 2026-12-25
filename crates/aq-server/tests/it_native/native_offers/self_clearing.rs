@@ -1,6 +1,6 @@
 //! Self-repair WS3 (P24, P6, P26): every task hold names what ends it (`task_holds.ends_on`)
-//! and the poll ends it once that event has happened, without an owner. A limit hold ends when
-//! its Setting changes, a quarantine when the task gets new input, the never-granted hold when a
+//! and the poll ends it once that event has happened, without an owner. A retry-budget hold ends
+//! when its count is under `max_attempts` or the task gets new input, a quarantine when the task gets new input, the never-granted hold when a
 //! node's build changes or the task changes, and a pause only on `task.resume`. An owner retry
 //! still ends any hold but a pause.
 use super::holds::{
@@ -23,8 +23,28 @@ async fn ends_on(c: &Case) -> Value {
 }
 /// The poll's re-check of the case's task at Graph version `version`.
 async fn recheck(c: &Case, version: u64) -> Option<String> {
-    let at = (c.env.env.state.clock)();
-    holds::recheck(&c.env.env.pool, c.env.lineage.task_id, version, at).await
+    let (pool, task) = (&c.env.env.pool, c.env.lineage.task_id);
+    let under = aq_server::profiled_execution::replacement::under_retry_limit(pool, task)
+        .await
+        .unwrap();
+    holds::recheck(pool, task, version, under, (c.env.env.state.clock)()).await
+}
+/// The owner's comment on the case's task, marked as `input` or as a status note.
+async fn comment(c: &Case, input: bool, body: &str) {
+    let (operation_id, project_id) = (Uuid::new_v4(), c.env.lineage.project_id);
+    let add = aq_task_comments::AddComment {
+        operation_id,
+        project_id,
+        body: body.into(),
+        input: Some(input),
+    };
+    let owner = aq_task_comments::Author::Owner {
+        user_id: c.env.actor,
+    };
+    let (pool, at) = (&c.env.env.pool, (c.env.env.state.clock)());
+    aq_task_comments::apply(pool, &add, c.env.lineage.task_id, &owner, !input, at)
+        .await
+        .unwrap();
 }
 async fn current(c: &Case) -> Option<holds::Current> {
     let (project, task) = (c.env.lineage.project_id, c.env.lineage.task_id);
@@ -57,9 +77,10 @@ async fn raising_max_attempts_ends_a_retry_budget_hold_without_an_override() {
         assert_eq!(status, 200, "{body}");
         assert!(offered_tasks(&body).is_empty(), "{body}");
     }
+    let on = ends_on(&c).await;
     assert_eq!(
-        ends_on(&c).await,
-        json!({"on":"setting","setting":"max_attempts","value":1})
+        (&on["on"], &on["setting"], &on["value"]),
+        (&json!("limit_or_input"), &json!("max_attempts"), &json!(1))
     );
     let shown = super::holds::work(&c, task).await;
     let held = (shown["reasons"].as_array().unwrap().iter())
@@ -107,7 +128,7 @@ async fn a_cost_budget_hold_ends_when_its_setting_changes() {
 }
 
 #[tokio::test]
-async fn a_policy_budget_hold_ends_when_max_attempts_changes() {
+async fn a_policy_budget_hold_ends_when_its_count_is_under_max_attempts() {
     let code = "replacement_policy_retry_budget_exhausted";
     let (mut c, _) = budget_held(code).await;
     assert_eq!(ends_on(&c).await["setting"], "max_attempts");
@@ -117,14 +138,83 @@ async fn a_policy_budget_hold_ends_when_max_attempts_changes() {
     assert!(current(&c).await.is_none());
 }
 
+/// Raising `max_attempts` and restoring it between two polls frees nothing (2026-12-22: it was
+/// raised for 16 seconds, which ended four holds).
+#[tokio::test]
+async fn a_retry_budget_hold_ignores_a_setting_change_that_leaves_no_room() {
+    let code = "lineage_retry_budget_exhausted";
+    let (mut c, _) = budget_held(code).await;
+    stays(&c).await;
+    pin_policy(&mut c, |p| p.max_attempts = 5).await;
+    pin_policy(&mut c, |p| p.max_attempts = 1).await;
+    stays(&c).await;
+    // Held although its count was under the Setting: a profile's own lower limit holds it.
+    sqlx::query("UPDATE task_holds SET ends_on=ends_on||'{\"value\":2}' WHERE task_id=$1")
+        .bind(c.env.lineage.task_id)
+        .execute(&c.env.env.pool)
+        .await
+        .unwrap();
+    pin_policy(&mut c, |p| p.max_attempts = 3).await;
+    stays(&c).await;
+}
+
+#[tokio::test]
+async fn a_retry_budget_hold_ends_on_new_input_and_starts_the_budget_again() {
+    let code = "lineage_retry_budget_exhausted";
+    let (c, _) = budget_held(code).await;
+    stays(&c).await;
+    comment(&c, false, "hold kept, no change").await;
+    stays(&c).await;
+    assert!(override_actors(&c).await.is_empty(), "no budget is reset");
+    comment(&c, true, "use the v2 endpoint").await;
+    assert_eq!(recheck(&c, 1).await.as_deref(), Some(code));
+    assert!(current(&c).await.is_none());
+    assert_eq!(override_actors(&c).await, ["aq"], "the budget starts again");
+    // Once per input: held again, the same input ends nothing.
+    let d = holds::Decision {
+        project: c.env.lineage.project_id,
+        task: c.env.lineage.task_id,
+        reason: code,
+        seen: 1,
+        attempt: None,
+    };
+    sqlx::query("DELETE FROM task_holds WHERE task_id=$1")
+        .bind(c.env.lineage.task_id)
+        .execute(&c.env.env.pool)
+        .await
+        .unwrap();
+    holds::hold(&c.env.env.pool, Some(d), (c.env.env.state.clock)()).await;
+    let on = ends_on(&c).await;
+    assert_eq!(on["on"], "limit_or_input");
+    let mut conn = c.env.env.pool.acquire().await.unwrap();
+    let now = holds::input_fingerprint(&mut conn, c.env.lineage.task_id);
+    assert_eq!(on["input"], json!(now.await.unwrap()));
+}
+
 #[tokio::test]
 async fn a_quarantine_ends_when_the_task_gets_new_input_and_stays_otherwise() {
     let (c, predecessor) = budget_held("stall_quarantined").await;
     let (task, pool) = (c.env.lineage.task_id, &c.env.env.pool);
     sqlx::query("INSERT INTO stall_quarantines(attempt_id,lineage_id,reason,escalation,held,action_id,created_at_ms) VALUES($1,$2,'test quarantine','owner','{}',$3,1)")
         .bind(predecessor).bind(task).bind(Uuid::new_v4()).execute(pool).await.unwrap();
+    // The lineage's stall replacements were spent when it was quarantined.
+    sqlx::query(
+        "INSERT INTO stall_lineage_budgets(lineage_id,replacements,updated_at_ms) VALUES($1,1,1)",
+    )
+    .bind(task)
+    .execute(pool)
+    .await
+    .unwrap();
+    let spent = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM stall_lineage_budgets WHERE lineage_id=$1",
+        )
+        .bind(task)
+        .fetch_one(pool)
+    };
     assert_eq!(ends_on(&c).await["on"], "input");
     stays(&c).await;
+    assert_eq!(spent().await.unwrap(), 1);
     // An agent's comment is not new input.
     let thread = aq_task_comments::Thread {
         project_id: c.env.lineage.project_id,
@@ -141,19 +231,10 @@ async fn a_quarantine_ends_when_the_task_gets_new_input_and_stays_otherwise() {
     {
         assert_eq!(recheck(&c, 1).await, None, "an agent comment ends nothing");
     }
-    let owner = aq_task_comments::Author::Owner {
-        user_id: c.env.actor,
-    };
-    aq_task_comments::add(
-        pool,
-        Uuid::new_v4(),
-        thread,
-        &owner,
-        "the probe is fixed",
-        at,
-    )
-    .await
-    .unwrap();
+    comment(&c, false, "hold kept, no change").await;
+    assert_eq!(recheck(&c, 1).await, None, "a status note ends nothing");
+    assert!(override_actors(&c).await.is_empty());
+    comment(&c, true, "the probe is fixed").await;
     assert_eq!(recheck(&c, 1).await.as_deref(), Some("stall_quarantined"));
     assert!(current(&c).await.is_none());
     assert_eq!(override_actors(&c).await, ["aq"]);
@@ -163,6 +244,11 @@ async fn a_quarantine_ends_when_the_task_gets_new_input_and_stays_otherwise() {
             .await
             .unwrap(),
         "the quarantine is released with the hold"
+    );
+    assert_eq!(
+        spent().await.unwrap(),
+        0,
+        "the release gives the lineage its stall replacements again"
     );
 }
 
@@ -406,7 +492,7 @@ async fn command(
 }
 
 /// P27: an owner question the task's attempt asked, pending.
-async fn ask(c: &Case, attempt: Uuid) -> Uuid {
+pub(super) async fn ask(c: &Case, attempt: Uuid) -> Uuid {
     let l = &c.env.lineage;
     let now = (c.env.env.state.clock)().timestamp_millis();
     sqlx::query_scalar(

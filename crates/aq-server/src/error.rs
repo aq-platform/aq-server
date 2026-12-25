@@ -20,6 +20,15 @@ pub(crate) struct RefusalContext {
     pub code: String,
 }
 
+/// Response extension naming the typed cause of an [`AppError::Unavailable`]
+/// refusal, so upload telemetry logs it instead of a generic `unavailable`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RefusalCause(pub &'static str);
+
+/// The text the worker's result transport reads as final: it stops resending
+/// the report and archives the attempt, freeing its slot.
+const FINAL_FOR_WORKER: &str = "execution cancelled";
+
 #[derive(Debug)]
 pub enum AppError {
     Unauthenticated(String),
@@ -55,6 +64,18 @@ pub enum AppError {
     EnrollmentInvalid,
     UpdateInProgress(String),
     Maintenance(String),
+    /// A dependency other than server maintenance refused (503, retryable):
+    /// `cause` is the response code and the logged refusal reason.
+    Unavailable {
+        cause: &'static str,
+        message: String,
+    },
+    /// A result the server will never record (409, final for the worker,
+    /// which archives the attempt and frees its slot); `code` names why.
+    ResultRefusedFinal {
+        code: &'static str,
+        detail: String,
+    },
     ObservationQuota(String),
     UpdatesUnavailable(String),
     PhasePrepareUnavailable {
@@ -88,6 +109,7 @@ impl AppError {
             | AppError::SourceObservation(_)
             | AppError::WorkspaceSource(_)
             | AppError::ExecutionCancelled
+            | AppError::ResultRefusedFinal { .. }
             | AppError::WorkspaceServiceUnavailable
             | AppError::DefinitionIdentityConflict => StatusCode::CONFLICT,
             AppError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
@@ -98,6 +120,7 @@ impl AppError {
             AppError::EnrollmentInvalid => StatusCode::BAD_REQUEST,
             AppError::UpdateInProgress(_) => StatusCode::CONFLICT,
             AppError::Maintenance(_)
+            | AppError::Unavailable { .. }
             | AppError::WorkspaceServicesUnsupported
             | AppError::ObservationQuota(_)
             | AppError::UpdatesUnavailable(_)
@@ -150,7 +173,10 @@ impl AppError {
                 "repository_adoption_unavailable",
                 format!("{source} is unavailable"),
             ),
-            AppError::ExecutionCancelled => (CONFLICT, "execution cancelled".into()),
+            AppError::ExecutionCancelled => (CONFLICT, FINAL_FOR_WORKER.into()),
+            AppError::ResultRefusedFinal { code, detail } => {
+                (*code, format!("{FINAL_FOR_WORKER}: {detail}"))
+            }
             AppError::PayloadTooLarge(m) => (BAD_REQUEST, m.clone()),
             AppError::UnsupportedProtocol(c) => (c.error.as_str(), c.message.clone()),
             AppError::InvalidCredential(m) => (INVALID_CREDENTIAL, m.clone()),
@@ -164,6 +190,7 @@ impl AppError {
             ),
             AppError::UpdateInProgress(m) => (UPDATE_IN_PROGRESS, m.clone()),
             AppError::Maintenance(m) => (MAINTENANCE, m.clone()),
+            AppError::Unavailable { cause, message } => (*cause, message.clone()),
             AppError::ObservationQuota(m) => (
                 "observation_quota_exhausted",
                 format!("{m}; retry the same batch after observation capacity is released or the observation limit is raised"),
@@ -206,6 +233,9 @@ impl IntoResponse for AppError {
             (response.headers_mut()).insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
         }
         response.extensions_mut().insert(context);
+        if let AppError::Unavailable { cause, .. } = &self {
+            response.extensions_mut().insert(RefusalCause(cause));
+        }
         response
     }
 }

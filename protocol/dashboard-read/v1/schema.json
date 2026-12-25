@@ -4023,6 +4023,47 @@
       ],
       "type": "object"
     },
+    "RecoveryIncident": {
+      "additionalProperties": false,
+      "properties": {
+        "archive_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "attempt_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cause": {
+          "maxLength": 512,
+          "type": "string"
+        },
+        "code": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-z0-9_]+$",
+          "type": "string"
+        },
+        "slot": {
+          "format": "uint32",
+          "maximum": 1024,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "slot",
+        "code",
+        "cause"
+      ],
+      "type": "object"
+    },
     "ReferenceRevision": {
       "anyOf": [
         {
@@ -5043,6 +5084,13 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "recovery_incidents": {
+          "items": {
+            "$ref": "#/$defs/RecoveryIncident"
+          },
+          "maxItems": 2048,
+          "type": "array"
         },
         "unavailable": {
           "items": {

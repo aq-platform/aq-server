@@ -62,7 +62,17 @@ pub(super) async fn confirm(
         Ok(()) => Ok(()),
         Err(PushedRefusal::BadRequest(why)) => Err(AppError::BadRequest(why.into())),
         Err(PushedRefusal::Refused(why)) => Err(AppError::Conflict(why.into())),
-        Err(PushedRefusal::Unavailable) => Err(AppError::Maintenance("aq-git unavailable".into())),
+        // Not server maintenance: the typed cause is the response code and the
+        // logged upload refusal reason. The stopped-attempt settlement bounds
+        // the wait (`stopped_settlement::SOURCE_VERIFY_LIMIT_MS`).
+        Err(refusal @ PushedRefusal::Unavailable) => Err(AppError::Unavailable {
+            cause: refusal.cause(),
+            message: "aq-git did not answer for the pushed task ref; resend the same report".into(),
+        }),
+        Err(refusal @ PushedRefusal::GitRefused) => Err(AppError::Unavailable {
+            cause: refusal.cause(),
+            message: "aq-git refused to show the pushed task ref under the attempt's repository binding; resend the same report".into(),
+        }),
     }
 }
 pub fn routes(state: AppState) -> axum::Router<AppState> {

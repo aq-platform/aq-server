@@ -211,6 +211,10 @@ pub struct Dependency {
     pub id: Uuid,
     pub source: Uuid,
     pub target: Uuid,
+    /// What the target consumes from the source. Omitted means ordering only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 4096))]
+    pub why: Option<String>,
 }
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -244,7 +248,8 @@ impl Dependency {
     pub fn operation(&self) -> Value {
         json!({
             "op": "add_edge", "id": self.id, "source": self.source, "target": self.target,
-            "edge_type": "blocks", "description": "", "source_revision": null, "target_revision": null
+            "edge_type": "blocks", "description": crate::dependency::stated(self.why.as_deref()),
+            "source_revision": null, "target_revision": null
         })
     }
 
@@ -253,6 +258,7 @@ impl Dependency {
             && !self.source.is_nil()
             && !self.target.is_nil()
             && self.source != self.target
+            && crate::dependency::valid(self.why.as_deref())
             && (nodes.contains(&self.source) || nodes.contains(&self.target))
     }
 }
