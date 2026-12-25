@@ -206,6 +206,7 @@ mod tests {
                 requested_at_ms: 0,
                 expires_at_ms: 1,
                 reason: String::new(),
+                worker: None,
             };
             let mut receipt = execute(&self.host, &request, &|| 0).await;
             self.host.refresh_scripts(&request, &mut receipt).await;
@@ -296,6 +297,7 @@ mod tests {
             requested_at_ms: 0,
             expires_at_ms: 0,
             reason: String::new(),
+            worker: None,
         };
         let expired = execute(&world.host, &request, &|| 1).await;
         assert_eq!(expired.error, Some(ErrorCode::HostTimeout));

@@ -364,13 +364,15 @@ fn a_task_hold_makes_an_active_task_held_with_its_reason() {
 fn blockers_read_live_incoming_blocks_edges() {
     let (t, b, gone) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
     let ctx = json!({"nodes":[{"id":b,"deleted":false,"title":"First","task_state":"completed"}],
-        "edges":[{"id":Uuid::new_v4(),"edge_type":"blocks","deleted":false,"source":b,"target":t},
+        "edges":[{"id":Uuid::new_v4(),"edge_type":"blocks","deleted":false,"source":b,"target":t,"description":"New API"},
             {"id":Uuid::new_v4(),"edge_type":"blocks","deleted":false,"source":gone,"target":t},
             {"id":Uuid::new_v4(),"edge_type":"blocks","deleted":true,"source":b,"target":t},
             {"id":Uuid::new_v4(),"edge_type":"references","deleted":false,"source":b,"target":t}]});
     let found = blockers(&ctx, t).unwrap();
     let satisfied: Vec<_> = found.iter().map(|e| &e["satisfied"]).collect();
     assert_eq!(satisfied, [&json!(true), &Value::Null]);
+    assert_eq!(found[0]["why"], "New API");
+    assert_eq!(found[1]["why"], "unspecified");
     assert!(blockers(&json!({}), t).is_none());
 }
 
@@ -776,11 +778,24 @@ fn counts_and_edges_use_decimal_wire_forms() {
     let e = json!({"id":"e","source":"s","target":"t","edge_type":"blocks","description":null,
         "version":2,"source_revision":null,"target_revision":3});
     let p = edge(&e).unwrap();
+    assert_eq!(p["description"], "unspecified");
     assert_eq!(
         [&p["version"], &p["source_revision"], &p["target_revision"]],
         [&json!("2"), &Value::Null, &json!("3")]
     );
     assert!(edge(&json!({"version":0})).is_none());
+}
+
+#[test]
+fn graph_creation_records_the_stated_dependency_or_defaults_to_ordering() {
+    let mut dependency: task_graph::Dependency = serde_json::from_value(json!({
+        "id":Uuid::new_v4(),"source":Uuid::new_v4(),"target":Uuid::new_v4()
+    }))
+    .unwrap();
+    assert_eq!(dependency.operation()["description"], "ordering only");
+    dependency.why = Some("Published SDK".into());
+    assert_eq!(dependency.operation()["description"], "Published SDK");
+    assert!(!crate::dependency::valid(Some(" ")));
 }
 
 #[test]

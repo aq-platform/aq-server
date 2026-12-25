@@ -43,7 +43,7 @@ impl Refusal {
 pub fn admit(kind: Kind, limits: Limits, facts: Facts, now_ms: i64) -> Result<(), Refusal> {
     let enabled = match kind {
         Kind::Restart => limits.restart_enabled,
-        Kind::Deploy => limits.deploy_enabled,
+        Kind::Deploy | Kind::WorkerUpdate => limits.deploy_enabled,
     };
     if !enabled {
         return Err(Refusal::new(
