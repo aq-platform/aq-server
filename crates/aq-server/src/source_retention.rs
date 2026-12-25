@@ -59,6 +59,8 @@ pub struct Runtime {
     pub config: SourceRetentionConfig,
     bulk: Semaphore,
     finalize_gate: tokio::sync::Mutex<()>,
+    /// `global.git_admission_limits` was written ([`admission::run`]).
+    admission_changed: tokio::sync::Notify,
 }
 impl Runtime {
     pub fn new(config: SourceRetentionConfig) -> anyhow::Result<Self> {
@@ -88,6 +90,7 @@ impl Runtime {
         Ok(Self {
             bulk: Semaphore::new(config.bulk_concurrency),
             finalize_gate: tokio::sync::Mutex::new(()),
+            admission_changed: tokio::sync::Notify::new(),
             config,
         })
     }
@@ -452,6 +455,7 @@ pub mod profiled_base;
 
 pub mod result_retention;
 
+pub mod admission;
 pub mod gc;
 
 pub(crate) mod lfs;

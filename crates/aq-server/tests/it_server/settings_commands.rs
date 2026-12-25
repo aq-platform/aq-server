@@ -1,6 +1,7 @@
 //! S1: real command and listener routes over the role store and journal.
 mod controls;
 mod credentials;
+mod git_admission;
 mod host_exec;
 mod removal;
 mod stall;
