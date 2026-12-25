@@ -49,7 +49,10 @@ pub(super) fn service(state: &AppState) -> Service {
     .browser_origin(
         config.server.public_origin.clone(),
         matches!(config.auth, crate::config::AuthConfig::Dev { .. }),
-    );
+    )
+    .acting_supervisor(Arc::new(|| {
+        aq_supervisor_control::read::acting_supervisor().map(|s| (s.actor_id, s.project_id))
+    }));
     let state = state.clone();
     service.load_project_sources(Arc::new(move || {
         let state = state.clone();

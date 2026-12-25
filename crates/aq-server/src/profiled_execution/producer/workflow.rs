@@ -1449,6 +1449,23 @@ async fn offers(
             diagnostics.empty();
             return Ok(page);
         };
+        // An unavailable retention read must recover on the exact handle before
+        // assembly may reserve another export. Readiness housekeeping probes it
+        // without charging quota, including after the orphan reaper runs.
+        if crate::role_settings::tables(state) {
+            let held: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM task_offer_refusals WHERE task_id=$1 AND project_id=$2 AND refusal->>'code'='source_observation' AND refusal->>'reason'='retention_inspection_unavailable')",
+            ).bind(task.task_id).bind(policy.project_id)
+                .fetch_one(&state.store.pool).await.map_err(db)?;
+            if held {
+                diagnostics.record(
+                    Some(task.task_id),
+                    SourceFailure::RetentionInspectionUnavailable.code(),
+                );
+                skipped.insert(task.task_id);
+                continue;
+            }
+        }
         // A sibling slot is assembling this task: this slot takes the next one.
         let refused_task = RefusedTask {
             task: task.task_id,
@@ -2401,12 +2418,13 @@ async fn offers(
                 }
                 claim.stage("retained source inspection");
                 claim.waiting_for_git("retention.inspect", source_operation);
-                let inspection = on_heap(|| profiled_base::inspect_retained(state, &token, &fact))
-                    .await
-                    .map_err(|error| {
-                        invalid_export = matches!(error, AppError::Conflict(_));
-                        export_error(error)
-                    })?;
+                let inspection =
+                    on_heap(|| profiled_base::inspect_retained_for_offer(state, &token, &fact))
+                        .await
+                        .map_err(|error| {
+                            invalid_export = matches!(error, AppError::Conflict(_));
+                            export_error(error)
+                        })?;
                 // Publish only while the owner lock still fences orphan cleanup:
                 // PostgreSQL ends an owner idle past `OWNER_IDLE`.
                 if let Some((owner, ..)) = export_owner.as_mut() {
