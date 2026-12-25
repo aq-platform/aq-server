@@ -19,9 +19,9 @@ The server reads harness facts from one vendored copy of aq-worker's
 - Catalog 0.1.1 remains available to the retained admission 0.3.5 source.
   Profile validation and selection still refuse the eleven retired Gemini 3
   Antigravity model IDs.
-- Node protocol: `vendor/aq-protocol-0.1.7-source.json` pins the exact worker
+- Node protocol: `vendor/aq-protocol-0.1.8-source.json` pins the exact worker
   protocol source and model-capability fixture. The official worker source
-  candidate at `21109e21f176d9572238534a095aedee7a842375` contains the same bytes.
+  candidate at `8c8d8876123eee252d4c71de5cf4a73a7f2f8b7a` contains the same bytes.
 
 New launch IDs have no CLI versions and no legacy aliases. See the
 [PR description and rollout window](harness-catalog-pr-description.md).

@@ -175,6 +175,7 @@ async fn control(
         let limits = aq_protocol::NodeLimits {
             sandbox_headroom_bytes: limits.sandbox_headroom_bytes,
             build_cache_keys_kept: u32::try_from(limits.build_cache_keys_kept).unwrap_or(u32::MAX),
+            recovery_pass_limit: limits.recovery_pass_limit,
         };
         let count = mc::slots::count(&mut tx, node.id).await.map_err(mapped)?;
         (Some(count), Some(limits), harnesses)

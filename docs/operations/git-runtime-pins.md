@@ -6,11 +6,14 @@ Every input is selected by an exact protected identity:
 
 | Input | Pin | Where |
 | --- | --- | --- |
-| aq-worker source | `c6dc09e0d0296757ec06e6434a408e6044aeec07` on aq-worker `main`, archive `1cf7f782…` (rebuilt from the AQ checkout without Git, not a byte-exact `git archive`; see `archive_command`) | `vendor/worker-candidate.json`, vendored archive |
-| aq-git source | `71a9f7bd3edf807403d548492361b75c4c70a89e` on aq-git `main`, archive `711d850f…` | `vendor/git-candidate.json`, fetched in the build |
+| aq-worker source | `8c8d8876123eee252d4c71de5cf4a73a7f2f8b7a` on aq-worker `main`, archive `bbad7f2e…` | `vendor/worker-candidate.json`, vendored archive |
+| aq-git source | `1b13a48ca41847a02314bad6d500d61cda753e0d` on aq-git `main`, archive `13ea6cd9…` | `vendor/git-candidate.json`, fetched in the build |
 | aq-git executable | built per image from that source; identity in its attestation | `/usr/share/agent-q/aq-git-build.json` |
 | Git | 2.56.0 source release `26c56c29…` | vendored `vendor/aq-git-0.2.0/git-2.56.0.tar.xz` |
 | Git LFS | official 3.8.1 linux-amd64 release `e72cf723…` | `vendor/git-candidate.json`, fetched in the build |
+
+The worker pin is worker `main` without the harness CLI update, which aq-worker
+#396 took out of `main` until the server can run it.
 
 The worker source pins the same aq-git source, Git and Git LFS in its own
 `packaging/native-runtime/pins.json`. `check-git-candidate.py` compares the two
@@ -20,9 +23,7 @@ pin is current. The worker image carries that file as
 again.
 
 The protected checks behind each pin are listed under `protected_checks` in
-the manifests: aq-git correctness run 50299512293. The aq-worker pin
-`c6dc09e0` lists none yet; its protected aq-worker runs were not available when
-it was vendored. Worker
+the manifests: aq-git correctness run 51736795282 and aq-worker check run 51771023380. Worker
 CI proves the worker's own image. Product qualification still needs the
 product image checks below.
 

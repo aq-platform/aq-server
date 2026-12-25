@@ -4,12 +4,12 @@ set -euo pipefail
 
 scratch=$(mktemp -d /tmp/aq-child-custody.XXXXXX)
 trap 'rm -rf -- "$scratch"' EXIT
-revision=71a9f7bd3edf807403d548492361b75c4c70a89e
+revision=1b13a48ca41847a02314bad6d500d61cda753e0d
 git_executable=$(command -v git)
 git init --quiet --bare "$scratch/git"
 git --git-dir="$scratch/git" fetch --quiet --depth=1 https://github.com/aq-platform/aq-git "$revision"
 git --git-dir="$scratch/git" archive --format=tar.gz --output="$scratch/source.tar.gz" "$revision"
-printf '%s  %s\n' 711d850f9fd1b60f2f65351f369ca15dfeac2b8a27af5e245e28813bfc979225 "$scratch/source.tar.gz" | sha256sum --check
+printf '%s  %s\n' 13ea6cd9707e80462bf831211da9fb2eb3ec4de94ed263905996fe70c5122857 "$scratch/source.tar.gz" | sha256sum --check
 mkdir "$scratch/source" "$scratch/runtime"
 tar --no-same-owner -xzf "$scratch/source.tar.gz" -C "$scratch/source"
 cargo build --locked --release -p aq-git-cli --manifest-path "$scratch/source/Cargo.toml" \

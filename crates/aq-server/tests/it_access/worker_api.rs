@@ -888,9 +888,26 @@ async fn control_sends_node_count_only_to_schema_two_and_counts_are_per_node() {
         assert_eq!(body["slots"], count);
         assert_eq!(
             body["limits"],
-            json!({"sandbox_headroom_bytes": 1024, "build_cache_keys_kept": 3})
+            json!({"sandbox_headroom_bytes": 1024, "build_cache_keys_kept": 3}),
+            "older workers refuse an unknown limit, so an unset one is omitted"
         );
     }
+    sqlx::query(
+        "UPDATE role_settings SET node_limits=node_limits || '{\"recovery_pass_limit\":0}'",
+    )
+    .execute(&h._db.pool().await)
+    .await
+    .unwrap();
+    let (status, body) = send(
+        &h.worker,
+        "POST",
+        "/v1/worker/control",
+        Some(&r.credential),
+        Some(json!({"schema_version":2})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["limits"]["recovery_pass_limit"], 0);
 }
 
 /// Spec 0022: schema 3 retains authenticated bundle inventory for selection and

@@ -96,7 +96,7 @@ pub(crate) const GROUPS: &[Spec] = &[
     spec(
         Group::Node,
         "global.node_limits",
-        "Node limits: sandbox headroom, build-cache keys, deferral attention",
+        "Node limits: sandbox headroom, build-cache keys, deferral attention, harness bundles, recovery passes (recovery_pass_limit: 0 never holds for the count; set it only after every node runs a worker that knows it)",
         Some("settings.node_limits.show"),
         Some("/api/settings/node-limits"),
     ),

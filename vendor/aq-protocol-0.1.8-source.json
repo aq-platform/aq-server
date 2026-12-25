@@ -1,9 +1,9 @@
 {
   "source_repository": "https://github.com/aq-platform/aq-worker",
-  "source_revision": "3f06b424743bb89838a676092e48511c69634862",
+  "source_revision": "8c8d8876123eee252d4c71de5cf4a73a7f2f8b7a",
   "source_path": "crates/aq-protocol",
   "files": {
-    "src/lib.rs": "56f8edf693d53845c9a688df2eac5680432ed30b22bb83d396b4979a78b33cd8",
+    "src/lib.rs": "0a6c33749a8157b6fc348650e97a606890880c05fea3fa5602fea8edc930c6f1",
     "fixtures/machine-v1.json": "24a859c5e1bbf654845d715c284137e9827ef251fc06d96f2b6e615fe8d2e7ad"
   }
 }
