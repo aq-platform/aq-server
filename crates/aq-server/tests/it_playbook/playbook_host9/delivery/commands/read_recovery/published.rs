@@ -25,6 +25,9 @@ mod released;
 // Task a74ce96e: merging green pull requests without a merge queue.
 mod behind;
 
+// Task 36719f1d: a new result while the pull request is in the merge queue.
+mod queue_lock;
+
 /// Reads the task, publishes its branch, opens its pull request, waits for its
 /// checks, merges it and completes the task.
 const OPENS: &str = include_str!("../../../../fixtures/delivery_opens_the_pull_request.draft.json");

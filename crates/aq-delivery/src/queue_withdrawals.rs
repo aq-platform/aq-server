@@ -18,6 +18,14 @@ use uuid::Uuid;
 /// The readiness code of an unresolved withdrawal.
 pub const CODE: &str = "aq_merge_gate_withdrawal";
 
+/// The reason of a withdrawal `branch.publish` made: the pull request was in
+/// the merge queue at the head of an earlier result of the same task, which
+/// the result being published supersedes. GitHub refuses pushes to a queued
+/// pull request's branch, so delivery takes the stale entry out first and the
+/// new head goes through the normal checks and merge, which enqueue it again.
+/// The removed head is not fenced: this is not an owner or supervisor dequeue.
+pub const SUPERSEDED: &str = "superseded_by_new_result";
+
 /// The merge-gate holds that can clear without anyone acting: a prerequisite
 /// task is delivered, or a fix-forward repair finishes. Graph's settlement
 /// conflicts (`graph_version_conflict`, `graph_completion_receipt_conflict`)
@@ -77,15 +85,22 @@ pub async fn record(db: &mut Transaction<'_, Postgres>, w: &Withdrawal<'_>) -> s
     if !recorded {
         return Ok(false);
     }
-    let next = if transient {
-        "AQ re-enqueues the same head once by itself when the hold clears and the head is unchanged."
+    let body = if w.reason == SUPERSEDED {
+        format!(
+            "AQ delivery withdrew pull request #{} at head `{}` from the merge queue: result {} supersedes that head, and GitHub refuses pushes to a queued pull request's branch (publication operation {}). GitHub reports this removal as manual; it was not an owner or supervisor dequeue. AQ publishes the new head, and its normal checks and merge put the pull request back in the merge queue.",
+            w.pull_request, w.head, w.result, w.operation,
+        )
     } else {
-        "This hold does not clear by itself; see required_action in task.work readiness."
+        let next = if transient {
+            "AQ re-enqueues the same head once by itself when the hold clears and the head is unchanged."
+        } else {
+            "This hold does not clear by itself; see required_action in task.work readiness."
+        };
+        format!(
+            "AQ delivery withdrew pull request #{} at head `{}` from the merge queue: merge gate hold `{}` (result {}, merge operation {}). GitHub reports this removal as manual; it was not an owner or supervisor dequeue. {next}",
+            w.pull_request, w.head, w.reason, w.result, w.operation,
+        )
     };
-    let body = format!(
-        "AQ delivery withdrew pull request #{} at head `{}` from the merge queue: merge gate hold `{}` (result {}, merge operation {}). GitHub reports this removal as manual; it was not an owner or supervisor dequeue. {next}",
-        w.pull_request, w.head, w.reason, w.result, w.operation,
-    );
     let at = chrono::DateTime::from_timestamp_millis(w.now_ms)
         .ok_or_else(|| sqlx::Error::Protocol("withdrawal time out of range".into()))?;
     aq_task_comments::add_in_tx(
@@ -170,7 +185,14 @@ fn view(r: &sqlx::postgres::PgRow) -> Value {
     let operation: Uuid = r.get("operation_id");
     let withdrawn: i64 = r.get("withdrawn_at_ms");
     let waits = r.get::<bool, _>("transient") && r.get::<bool, _>("running");
-    let (wake, action) = if waits {
+    let (wake, action) = if reason == SUPERSEDED {
+        (
+            "publication_then_merge",
+            format!(
+                "None: a newer result superseded head {head} of pull request #{pr}. AQ publishes the new head, and its normal checks and merge put the pull request back in the merge queue."
+            ),
+        )
+    } else if waits {
         (
             "merge_gate_hold_clears",
             format!(
@@ -192,9 +214,15 @@ fn view(r: &sqlx::postgres::PgRow) -> Value {
             ),
         )
     };
-    let message = format!(
-        "AQ's merge gate withdrew pull request #{pr} at head {head} from the merge queue at {withdrawn} ms because of {reason} (merge operation {operation}). GitHub reports this removal as manual; it was not an owner or supervisor dequeue."
-    );
+    let message = if reason == SUPERSEDED {
+        format!(
+            "AQ delivery withdrew pull request #{pr} at head {head} from the merge queue at {withdrawn} ms because a newer result superseded it (publication operation {operation}). GitHub reports this removal as manual; it was not an owner or supervisor dequeue."
+        )
+    } else {
+        format!(
+            "AQ's merge gate withdrew pull request #{pr} at head {head} from the merge queue at {withdrawn} ms because of {reason} (merge operation {operation}). GitHub reports this removal as manual; it was not an owner or supervisor dequeue."
+        )
+    };
     json!({
         "code": CODE,
         "blocker_owner": "aq_delivery",
