@@ -124,7 +124,7 @@ pub fn phrase(code: &str) -> String {
             "its held result's retained head has a verified source conflict with current main, which one integration attempt from the retained task head repairs (its delivery return count is kept)"
         }
         "source_conflict_unverifiable" => {
-            "the asserted source conflict of its held result could not be verified against the latest synced main (no held published result, no synced main, or central Git could not compare them)"
+            "the asserted source conflict of its held result could not be verified: delivery recorded no pull request conflict on its retained head and it could not be compared with the latest synced main (the refusal's blocking references name the missing evidence, for example no_recorded_conflict, main_not_synced or migration_catalog_unreadable)"
         }
         "source_conflict_not_found" => {
             "the latest synced main shows no source conflict with its held result's retained head (no pull request conflict and no migration number taken twice)"
