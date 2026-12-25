@@ -846,6 +846,71 @@ async fn work_return_sends_the_task_back_and_counts_each_result_once() {
 }
 
 #[tokio::test]
+async fn a_paused_tasks_return_is_refused_and_asked_again_on_resume() {
+    use aq_machine_control::holds;
+    let h = delivery(false).await;
+    let (task, p) = h.stopped(h.scope.project_id, "success");
+    let (mut db, now) = (h.pool().await.acquire().await.unwrap(), (h.f.state.clock)());
+    let paused = holds::pause(
+        &mut db,
+        (h.scope.project_id, task),
+        Uuid::new_v4(),
+        ("owner", "rework the plan"),
+        None,
+        now,
+    );
+    assert!(paused.await.unwrap().is_some());
+    let input = back(task, p.result_id, "policy");
+    let answer = h.run("paused", "work.return", input.clone()).await;
+    assert_eq!(answer, refused("stale_result"));
+    assert!(
+        h.settled().is_empty(),
+        "nothing is sent back during a pause"
+    );
+    assert_eq!(h.decision(p.result_id).await, Some(held_for("policy")));
+    // A digest of the facts: held until they move, or until the pause ends.
+    let hold = "UPDATE delivery_decisions SET facts_digest='held-under' WHERE result_id=$1";
+    let marked = "SELECT facts_digest='' FROM delivery_decisions WHERE result_id=$1";
+    let until = serde_json::json!({"on":"merge","pull_request":7});
+    for by_itself in [false, true] {
+        sqlx::query(hold)
+            .bind(p.result_id)
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        let ended = if by_itself {
+            let project = h.scope.project_id;
+            let why = ("owner", "wait for #7");
+            holds::pause(
+                &mut db,
+                (project, task),
+                Uuid::new_v4(),
+                why,
+                Some(&until),
+                now,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let pool = h.pool().await;
+            holds::pause_ended(&pool, (project, task), &until, "#7 merged", now).await
+        } else {
+            holds::resume(&mut db, task, now).await
+        };
+        assert!(ended.unwrap());
+        let marked: bool = sqlx::query_scalar(marked)
+            .bind(p.result_id)
+            .fetch_one(&mut *db)
+            .await
+            .unwrap();
+        assert!(marked, "the held result is announced again");
+    }
+    h.answers(Settled::Returned);
+    let sent = h.run("resumed", "work.return", input).await;
+    assert_eq!(sent, empty("returned"));
+}
+
+#[tokio::test]
 async fn work_hold_holds_a_result_until_a_later_decision() {
     let h = delivery(false).await;
     h.activated().await;
