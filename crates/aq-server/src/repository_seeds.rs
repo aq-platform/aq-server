@@ -132,6 +132,16 @@ async fn seeds(
     }))
 }
 
+/// Whether the store has the seeding table: a database at an older state
+/// format (a fixture profile, or a server mid-upgrade) has no reports, so
+/// routing and the swarm page see none and a report is not stored.
+async fn table_present(conn: &mut PgConnection) -> Result<bool, AppError> {
+    sqlx::query_scalar("SELECT to_regclass('node_repository_seeds') IS NOT NULL")
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(db)
+}
+
 /// Replaces the node's stored report with `reported` (the last entry of a
 /// repository named twice wins).
 pub async fn record(
@@ -146,6 +156,9 @@ pub async fn record(
     let bytes: Vec<i64> = (latest.values())
         .map(|r| i64::try_from(r.bytes).unwrap_or(i64::MAX))
         .collect();
+    if !table_present(conn).await? {
+        return Ok(());
+    }
     let mut tx = sqlx::Connection::begin(&mut *conn).await.map_err(db)?;
     sqlx::query("DELETE FROM node_repository_seeds WHERE node_id=$1 AND NOT repository_id=ANY($2)")
         .bind(node)
@@ -189,6 +202,9 @@ pub async fn current(
     nodes: &[Uuid],
     repository: Option<Uuid>,
 ) -> Result<Vec<Readiness>, AppError> {
+    if !table_present(conn).await? {
+        return Ok(Vec::new());
+    }
     let rows: Vec<(Uuid, Uuid, String, bool, i64, i64)> = sqlx::query_as(
         "SELECT node_id,repository_id,state,partial,bytes, \
          (extract(epoch FROM reported_at)*1000)::bigint \
@@ -305,6 +321,9 @@ async fn current_for_repository(
     conn: &mut PgConnection,
     repository: Uuid,
 ) -> Result<Vec<Readiness>, AppError> {
+    if !table_present(conn).await? {
+        return Ok(Vec::new());
+    }
     let nodes: Vec<Uuid> =
         sqlx::query_scalar("SELECT node_id FROM node_repository_seeds WHERE repository_id=$1")
             .bind(repository)
