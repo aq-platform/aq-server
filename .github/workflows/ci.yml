@@ -463,6 +463,22 @@ jobs:
           cargo nextest run --locked --no-fail-fast --profile ci -p aq-server
           --features project_environments,supervisor_full_access,provider_records,scoped_playbooks
           --test it_native -E 'test(/^delegated_permit_runtime::/)'
+      # Pull requests run the static route/command audit (it_server
+      # `commands::`, spec 0006) before merge queue admission. The audit's
+      # mounted-route scan is feature-gated, so it runs with the published
+      # image features (reusing this job's aq-server build) and with default
+      # features. The merge group covers both in the step below and the shards.
+      - name: Route and command audit with published image features (pull request)
+        if: github.event_name == 'pull_request' && needs.postgres-only.outputs.scope != 'docs'
+        run: >-
+          python3 scripts/ci-feature-run.py cargo nextest run --locked --no-fail-fast --profile ci -p aq-server
+          --features project_environments,supervisor_full_access,provider_records,scoped_playbooks
+          --test it_server -E 'test(/^commands::/)'
+      - name: Route and command audit with default features (pull request)
+        if: github.event_name == 'pull_request' && needs.postgres-only.outputs.scope != 'docs'
+        run: >-
+          python3 scripts/ci-feature-run.py cargo nextest run --locked --no-fail-fast --profile ci -p aq-server
+          --test it_server -E 'test(/^commands::/)'
       # Use the same feature combination as server-image.yml and build each
       # affected domain binary once for commands, supervisor turns and cutover.
       - name: Published image features in server commands, supervisor turns and provider cutover
