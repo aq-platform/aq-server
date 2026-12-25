@@ -37,6 +37,15 @@ jobs:
           persist-credentials: false
           # The command contract check compares HEAD with the pull request base.
           fetch-depth: 0
+      # A migration has no final number until it lands: delivery numbers it
+      # after main's newest, and the merge queue and main check that result.
+      # A pull request is checked as it would land, so main taking the same
+      # number in the meantime fails nothing. Its HEAD is the merge of the
+      # base (the first parent) and the branch, so the checkout needs both.
+      - &land-migrations
+        name: Number this branch's migrations after the base's newest
+        if: github.event_name == 'pull_request'
+        run: python3 scripts/renumber-migrations.py --base 'HEAD^1'
       - name: Check integrated workflow YAML for duplicate keys
         run: |
           /usr/bin/python3 -c 'import yaml' || sudo apt-get install -y python3-yaml
@@ -368,6 +377,8 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+          # Both parents of a pull request's merge commit, for land-migrations.
+          fetch-depth: 2
       - &feature-toolchain
         name: Install the pinned Rust toolchain
         run: |
@@ -439,6 +450,7 @@ jobs:
     env: *feature-test-env
     steps:
       - *feature-checkout
+      - *land-migrations
       - *feature-toolchain
       - *feature-cache
       - *feature-nextest
@@ -563,6 +575,8 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+          fetch-depth: 2
+      - *land-migrations
       - name: Read the release worker arguments and verify committed vendor inputs
         id: worker
         run: |
@@ -776,6 +790,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - *land-migrations
       - id: select
         name: Select suites for the combined change
         env:

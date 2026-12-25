@@ -121,6 +121,9 @@ matters.
 Numbers in `crates/aq-server/migrations/` must be unique and gap-free. Use
 a provisional number while developing. Follow the
 [database migration conventions](docs/development.md#database-migrations).
+A pull request's CI jobs number the branch's migrations after the
+base's newest in their own checkout, so main taking your number fails no check;
+delivery assigns the final number when the result lands.
 Tests name a migration by its description, never its number:
 `aq_server::test_support::migration("stall_settings")` returns the number, so
 a renumbered migration needs no test edit.
