@@ -1,12 +1,14 @@
 //! Retire a queue wait whose PR merged outside AQ during a hold.
 //! Nothing here approves the held revision or certifies the changed one.
 use super::*;
-use aq_delivery::{PullRequestState, TaskPullRequest};
+use aq_delivery::{PullRequestState, TaskPullRequest, binding_refs::same_target};
 
 const PROBE_MS: i64 = 5 * 60_000;
 
 pub(super) struct HeldMerge {
     request: Value,
+    /// The project's target when the merge was observed.
+    target: DeliveryTarget,
     detail: String,
     /// The forge merged the exact pinned head, not a changed one.
     exact: bool,
@@ -117,10 +119,13 @@ impl DeliveryRuns<'_> {
         request: &Value,
         target: Option<&DeliveryTarget>,
     ) -> Result<Option<String>> {
-        if waiting(request).is_none()
-            || target.is_none_or(|target| request["merge_target"] != json!(target))
-            || !can_inspect(db).await?
-        {
+        if waiting(request).is_none() || !can_inspect(db).await? {
+            return Ok(None);
+        }
+        let Some(target) = target else {
+            return Ok(None);
+        };
+        if !same_target(&mut *db, &request["merge_target"], target).await? {
             return Ok(None);
         }
         let id = sqlx::query_scalar::<_, Uuid>(include_str!("waiting_child.sql"))
@@ -156,9 +161,11 @@ impl DeliveryRuns<'_> {
         let Some(target) = self.operations.target(origin.project_id).await? else {
             return Ok(None);
         };
-        if request["merge_target"] != json!(target) {
+        let mut conn = self.pool.acquire().await?;
+        if !same_target(&mut conn, &request["merge_target"], &target).await? {
             return Ok(None);
         }
+        drop(conn);
         let claimed: Option<Value> = sqlx::query_scalar(
             "UPDATE playbook_host_operations o
              SET request=request || jsonb_build_object('next_held_merge_probe_ms',$3::bigint)
@@ -194,12 +201,14 @@ impl DeliveryRuns<'_> {
         Ok(match changed {
             Some(detail) => Some(HeldMerge {
                 request,
+                target,
                 detail,
                 exact: false,
             }),
             None => {
                 exact_merge(&pr, &target, origin.task_id, number, head).map(|detail| HeldMerge {
                     request,
+                    target: target.clone(),
                     detail,
                     exact: true,
                 })
@@ -236,7 +245,7 @@ impl DeliveryRuns<'_> {
             || proof.receipt.pull_request as u64 != number
             || proof.receipt.merge_operation_id == operation
             || &proof.target != target
-            || request["merge_target"] != json!(target)
+            || !same_target(&mut *db, &request["merge_target"], target).await?
         {
             return Ok(None);
         }
@@ -272,7 +281,7 @@ impl HeldMerge {
     pub(super) fn matches(&self, revision: &Revision, target: Option<&DeliveryTarget>) -> bool {
         let unpublished =
             self.exact && revision.pull_request.is_none() && revision.published_head.is_none();
-        self.request["merge_target"] == json!(target)
+        target == Some(&self.target)
             && (unpublished
                 || (self.request["pull_request"] == json!(revision.pull_request)
                     && self.request["expected_head_sha"] == json!(revision.published_head)))

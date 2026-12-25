@@ -54,12 +54,13 @@ fn blockers(view: &Value) -> Vec<String> {
         .collect()
 }
 
+/// The Setting's default.
+const REPORT_OVERDUE_MS: u64 = aq_server::stall::settings::DEFAULT_REPORT_OVERDUE_SECS * 1000;
+
 /// The worker's report is overdue (no fresh slot report frees it sooner).
 fn overdue(f: &Fixture) {
-    f.time.fetch_add(
-        stopped_settlement::REPORT_OVERDUE_MS as i64 + 1,
-        Ordering::SeqCst,
-    );
+    f.time
+        .fetch_add(REPORT_OVERDUE_MS as i64 + 1, Ordering::SeqCst);
 }
 
 #[tokio::test]
@@ -123,7 +124,7 @@ async fn a_stopped_result_with_a_moved_task_branch_is_settled_without_a_worker_r
     // The row is recorded with its new trigger, never before the overdue time.
     let cited = settled["evidence"]["trigger_at_ms"].as_u64().unwrap();
     assert_eq!(
-        json!(cited - stopped_settlement::REPORT_OVERDUE_MS),
+        json!(cited - REPORT_OVERDUE_MS),
         settled["evidence"]["stopped_at_ms"]
     );
     assert!(

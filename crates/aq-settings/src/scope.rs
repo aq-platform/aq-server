@@ -49,6 +49,7 @@ pub const OWNER_WRITE_KEYS: &[&str] = &[
     "global.supervisor_limits.server_restart_enabled",
     "global.supervisor_limits.server_deploy_enabled",
     "global.supervisor_limits.host_exec_enabled",
+    "global.supervisor_limits.read_grants_enabled",
     "global.supervisor_limits.server_control_cooldown_ms",
     "global.supervisor_limits.server_control_health_timeout_ms",
     "global.supervisor_limits.server_control_timeout_ms",

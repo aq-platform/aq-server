@@ -29,7 +29,9 @@ In the target project's existing execution binding, add an entry under `ceilings
 | `workspace.share.read` | The home project's tasks can read this repository automatically. |
 | `workspace.share.write` | The home project's tasks can read and propose changes automatically. |
 
-Combine `workspace.share.read` with `workspace.share.request` to allow reads immediately and require approval for edits. AQ resolves the target's configured source and records its repository identity, binding generation, project revision, and commit. Changing the target's binding invalidates the old authority. A task ref and the target's delivery policy govern publication and review.
+Combine `workspace.share.read` with `workspace.share.request` to allow reads immediately and require approval for edits. AQ resolves the target's configured source and records its repository identity, binding generation, project revision, and commit. A task ref and the target's delivery policy govern publication and review.
+
+An edit of the target's binding that keeps its repository and binding generation keeps read access working. In the same write, AQ pins each read source at the new revision and decides it again by the rules above: a source the target shares automatically is approved, a source an owner approved stays approved while either binding still lets the home project ask, and a request still waiting for its owner moves to the new revision, where the owner can decide it. The commit does not move. A read source the bindings no longer allow, a write source, and any source after the repository or generation changed keep the old pin, and the task is held on `workspace_expansion_binding_stale` until a later edit shares the repository again or an owner reapproves it ([owner approval](workspace-binding-owner-approval.md)).
 
 The home project's binding can also allow its tasks to request a named target. Set `scope_reference` to `project:<target-project-uuid>` on the home binding. `workspace.share.read` makes reads requestable, and `workspace.share.request` makes reads and writes requestable. The target owner reviews those requests unless the target binding already preauthorizes the requested access.
 
@@ -194,14 +196,30 @@ requirements cannot be met.
 
 Nodes qualify themselves; no operator list of node boots exists (the
 retired `[projects.hosted_git_postgres_nodes]` section is read and
-ignored). Set the project's `project.<id>.sandbox_check` Setting to the
-commands a node must pass, for example a PostgreSQL check. After a new boot,
-a new worker build or a changed command list, the node runs them in a
-sandbox set up as the attempt's would be. Until they pass, its polls record
-`node_not_qualified` for the project's tasks; a failure shows the last
-4 KiB of output and tells the project's supervisor once when no node is
-qualified. A failure runs again when the project's main head or the
-attempt's sandbox setup changes. An empty list qualifies every node.
+ignored). Set the project's `project.<id>.node_check` Setting to the
+commands a node must pass, for example a toolchain and a PostgreSQL check.
+The commands test the node. They must not build or test the project's main:
+a broken main would then fail on every node. What agents run before handing
+back is the separate `project.<id>.sandbox_check` Setting, which gates no
+node.
+
+After a new boot, a new worker build or a changed command list, the node
+runs the commands in a sandbox set up as the attempt's would be. Each
+sandbox setup (environment, resources, PostgreSQL) has its own result. A
+pass the node already had stays valid while the new check runs, so a reboot
+or a worker roll takes no node out of the project. A node that never passed
+records `node_not_qualified` for the project's tasks until it does.
+
+A failure shows the last 4 KiB of output and tells the project's supervisor
+once when no node is qualified. A job the node cannot run (its commit cannot
+be checked out, its environment is not held, the sandbox cannot be created)
+is a failure with that reason. The node stops a check after
+`project.<id>.node_check_limit_secs` seconds (default 600; 0 is no limit)
+and reports that as a failure too. A failure runs again when the project's
+main head moves, the node reboots or updates, or either Setting changes. To
+run a failed check again at once, set `node_check_limit_secs` to another
+value: passes are kept. A pass also ends the launch failure streak of the
+node and harness. An empty list qualifies every node.
 
 A poll from a node lacking one of these components records a poll decision
 naming it, for example `hosted_workspace_bind_paths_unadvertised` or

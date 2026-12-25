@@ -33,6 +33,35 @@ async fn report_slots(c: &Case, at: u64, held: impl IntoIterator<Item = u32>) {
     report_slots_from(c, c.request.identity.boot_id, at, at, held).await;
 }
 
+/// Slot 1 reported held by `code` at `at`.
+async fn report_code(c: &Case, at: u64, code: &str) {
+    let mut report = machine_report(c.env.env.node, c.request.identity.boot_id, at, [1]);
+    report.slot_availability.as_mut().unwrap().unavailable[0].code = code.into();
+    aq_swarm::machine::record(&c.env.env.pool, c.env.env.node, &report, at)
+        .await
+        .unwrap();
+}
+
+/// The Setting `global.stall_limits.report_overdue_secs`.
+async fn report_overdue_secs(c: &Case, seconds: u64) {
+    sqlx::query(
+        "INSERT INTO stall_settings(singleton,value)
+         VALUES(true,jsonb_build_object('harness_silence_secs',3600,'replacement_ceiling',1,'report_overdue_secs',$1::bigint))
+         ON CONFLICT(singleton) DO UPDATE SET value=EXCLUDED.value",
+    )
+    .bind(seconds as i64)
+    .execute(&c.env.env.pool)
+    .await
+    .unwrap();
+}
+
+fn at(c: &Case, ms: u64) -> aq_server::AppState {
+    let mut state = c.env.env.state.clone();
+    state.clock =
+        std::sync::Arc::new(move || chrono::DateTime::from_timestamp_millis(ms as i64).unwrap());
+    state
+}
+
 /// A machine slot report of `boot`, observed at `at` and received at `received`.
 async fn report_slots_from(
     c: &Case,
@@ -465,7 +494,7 @@ async fn an_expired_execution_deadline_settles_a_handed_off_stopped_attempt() {
     .await
     .unwrap();
     let (deadline, stopped_at) = (deadline as u64, stopped_at as u64);
-    let overdue_at = stopped_at + stopped_settlement::REPORT_OVERDUE_MS;
+    let overdue_at = stopped_at + aq_server::stall::settings::DEFAULT_REPORT_OVERDUE_SECS * 1000;
     assert!(deadline < overdue_at, "{deadline} {overdue_at}");
     // The worker's last report still lists the slot; then it goes quiet.
     report_slots(&c, stopped_at, [1]).await;
@@ -510,6 +539,60 @@ async fn an_expired_execution_deadline_settles_a_handed_off_stopped_attempt() {
         stopped_settlement::settle(&state, attempt).await.unwrap(),
         Settlement::Unchanged
     );
+}
+
+/// A slot reported with a hold code settles its stopped attempt in that pass, without waiting
+/// for the report to be overdue. The codes of a worker still at work, and a report from before
+/// the stop, do not.
+#[tokio::test]
+async fn a_slot_hold_code_settles_the_stopped_attempt_at_once() {
+    let mut c = setup().await;
+    let start = stopped(&mut c).await;
+    let attempt = start.binding.attempt_id;
+    let now = (c.env.env.state.clock)().timestamp_millis() as u64;
+    let trigger = async || show(&c, attempt).await["stopped_settlement"]["trigger"].clone();
+    let state = at(&c, now + 10);
+    report_code(&c, now - 60_000, "result_source_retention_failed").await;
+    stopped_settlement::settle(&state, attempt).await.unwrap();
+    assert_eq!(trigger().await, "stop_recorded", "reported before the stop");
+    for (n, code) in ["finishing_attempt", "recovery_retry"].iter().enumerate() {
+        report_code(&c, now + 1 + n as u64, code).await;
+        stopped_settlement::settle(&state, attempt).await.unwrap();
+        assert_eq!(trigger().await, "stop_recorded", "{code}");
+    }
+
+    report_code(&c, now + 5, "result_source_retention_failed").await;
+    stopped_settlement::settle(&state, attempt).await.unwrap();
+    let view = show(&c, attempt).await;
+    let settled = &view["stopped_settlement"];
+    assert_eq!(settled["trigger"], "slot_held", "{view}");
+    assert_eq!(settled["evidence"]["trigger_at_ms"], now + 5, "{view}");
+    assert_eq!(
+        settled["evidence"]["slot"]["hold_code"], "result_source_retention_failed",
+        "{view}"
+    );
+    assert_eq!(view["retention"]["kind"], "retained", "{view}");
+    assert_eq!(blockers(&view), Vec::<String>::new(), "{view}");
+}
+
+/// The time a stopped attempt's worker has to report is a Setting, and 0 switches it off.
+#[tokio::test]
+async fn the_report_limit_of_a_stopped_attempt_is_a_setting_and_zero_is_never() {
+    let mut c = setup().await;
+    let start = stopped(&mut c).await;
+    let attempt = start.binding.attempt_id;
+    let now = (c.env.env.state.clock)().timestamp_millis() as u64;
+    let trigger = async || show(&c, attempt).await["stopped_settlement"]["trigger"].clone();
+    let state = at(&c, now + 6_000);
+    for (seconds, expected) in [
+        (0, "stop_recorded"),
+        (3600, "stop_recorded"),
+        (5, "report_overdue"),
+    ] {
+        report_overdue_secs(&c, seconds).await;
+        stopped_settlement::settle(&state, attempt).await.unwrap();
+        assert_eq!(trigger().await, expected, "{seconds}");
+    }
 }
 
 /// A terminal custody acknowledgement is independent of the agent channel and

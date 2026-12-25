@@ -43,6 +43,18 @@ fn internal_channels_and_tool_parameters_keep_ids() {
 }
 
 #[test]
+fn a_commit_that_passes_the_release_checks_is_deployed_without_asking() {
+    let global = ROLES[0].1;
+    for rule in [
+        "A commit that reports ready_to_deploy is deployed without asking",
+        "do not ask a question, open a decision or wait for an answer before it",
+        "you then tell the owner what was deployed with supervisor.post: a notice, not a question",
+    ] {
+        assert!(global.contains(rule), "global context missing: {rule}");
+    }
+}
+
+#[test]
 fn supervisors_narrow_and_only_widening_reaches_the_owner() {
     for (name, role) in ROLES {
         for rule in [

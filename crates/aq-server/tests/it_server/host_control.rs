@@ -455,6 +455,62 @@ async fn the_cool_down_counts_from_the_last_request_whatever_its_outcome() {
     );
 }
 
+/// R5: with the fix task of a repeated deploy failure open, the next deploy
+/// is refused with the task's ID. A restart is another operation and still
+/// runs; the deploy runs again once the fix has merged.
+#[tokio::test]
+async fn a_deploy_that_keeps_failing_the_same_way_is_refused_with_its_fix_task() {
+    let f = started().await;
+    f.settings(true, true, 0).await;
+    let (mut limits, revision) = settings::supervisor_limits(&f.pool).await.unwrap();
+    limits.repair_project = Some(Uuid::new_v4());
+    settings::save_supervisor_limits(
+        settings::Writer::new(&f.pool, f.owner, T0).edit(revision, Uuid::new_v4()),
+        &limits,
+    )
+    .await
+    .unwrap();
+    let task = Uuid::new_v4();
+    sqlx::query(
+        "WITH repair AS (
+           INSERT INTO recovery_repairs(signature,task_id,project_id,workspace_id,graph_body,created_at_ms)
+           VALUES('deploy build_failed: host',$1,$1,$1,'{}',$2) RETURNING task_id,signature)
+         INSERT INTO recovery_failure_evidence(episode,signature,code,cause,first_seen_ms,last_seen_ms,repair_task_id)
+         SELECT 'operation:'||n,signature,'deploy_failed','host',$2,$2,task_id
+         FROM repair, generate_series(1,2) n",
+    )
+    .bind(task)
+    .bind(T0)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let refused = Uuid::new_v4();
+    let (status, body) = f.deploy(refused, &f.main).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "repeated_failure");
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains(&task.to_string()), "{message}");
+    assert_eq!(f.row(refused).await["state"], "refused");
+    assert!(f.spool().pending().unwrap().is_empty());
+    let restart = Uuid::new_v4();
+    assert_eq!(f.restart(restart, "other").await.0, StatusCode::ACCEPTED);
+    f.host_answers(restart, Outcome::Succeeded, None, None, &restarted())
+        .await;
+
+    sqlx::query(
+        "INSERT INTO delivery_merge_evidence(operation_id,project_id,task_id,pull_request,target,
+            target_ref,expected_head_sha,merge_sha,observed_at_ms)
+         VALUES($1,$1,$1,7,'{}','refs/heads/main',repeat('a',40),repeat('f',40),1)",
+    )
+    .bind(task)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let (status, body) = f.deploy(Uuid::new_v4(), &f.main).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+}
+
 #[tokio::test]
 async fn only_one_of_two_simultaneous_requests_is_admitted() {
     let f = started().await;
