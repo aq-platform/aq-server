@@ -6,6 +6,7 @@ use aq_protocol::{
 };
 use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::HeaderMap;
+use axum::response::AppendHeaders;
 use axum::routing::post;
 use axum::{Json, Router};
 
@@ -24,6 +25,7 @@ pub fn machine_routes(state: AppState) -> Router<AppState> {
             Router::new()
                 .route("/v1/worker/control", post(control))
                 .route("/v1/worker/handoffs", post(handoffs))
+                .route("/v1/worker/kept-pushes", post(kept_push))
                 .route(
                     "/v1/worker/lost-attempts",
                     post(lost_attempts).get(lost_candidate),
@@ -111,11 +113,27 @@ async fn slots(
     }))
 }
 
+/// Names this server's build on the control reply: a worker starts its held slots' failure
+/// counts again when it changes. A header, since a worker refuses unknown reply fields.
+const SERVER_BUILD_HEADER: &str = "x-aq-server-build";
+
+fn server_build() -> Option<(&'static str, &'static str)> {
+    option_env!("AQ_SOURCE_REVISION")
+        .filter(|build| !build.is_empty() && *build != "unknown")
+        .map(|build| (SERVER_BUILD_HEADER, build))
+}
+
 async fn control(
     State(state): State<AppState>,
     headers: HeaderMap,
     ApiJson(req): ApiJson<ControlRequest>,
-) -> Result<Json<ControlResponse>, AppError> {
+) -> Result<
+    (
+        AppendHeaders<Option<(&'static str, &'static str)>>,
+        Json<ControlResponse>,
+    ),
+    AppError,
+> {
     let auth = authenticate_context(&state, &headers).await?;
     let schemas = [
         1,
@@ -214,7 +232,7 @@ async fn control(
             state.config.provider_records.forget_bundles(bundle_node);
         }
     }
-    Ok(Json(ControlResponse {
+    let reply = Json(ControlResponse {
         schema_version: req.schema_version,
         machine_key: key,
         desired: c.desired,
@@ -224,7 +242,8 @@ async fn control(
         slots,
         limits,
         harnesses,
-    }))
+    });
+    Ok((AppendHeaders(server_build()), reply))
 }
 
 async fn handoffs(
@@ -247,6 +266,96 @@ async fn handoffs(
         .await
         .map_err(mapped)?;
     Ok(Json(req))
+}
+
+/// Work of a finished attempt that never reached its task branch, kept on its node: `commit`
+/// under `reference` in the node's repository, or (both absent) only in the slot's archive.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeptPush {
+    schema_version: u32,
+    attempt_id: uuid::Uuid,
+    reference: Option<String>,
+    commit: Option<String>,
+    reason: String,
+}
+
+/// Shows a kept commit on its task: one system comment per attempt, so a replay adds nothing.
+/// An unknown attempt is a 400, since a worker keeps the report on a 404 (an older server).
+async fn kept_push(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ApiJson(req): ApiJson<KeptPush>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let auth = authenticate_context(&state, &headers).await?;
+    let named = |text: &Option<String>, max: usize| {
+        text.as_ref().is_none_or(|text| {
+            (1..=max).contains(&text.len())
+                && text.bytes().all(|b| b.is_ascii_graphic() && b != b'`')
+        })
+    };
+    if req.schema_version != 1
+        || !named(&req.reference, 255)
+        || !named(&req.commit, 64)
+        || req.reason.len() > 4096
+    {
+        return Err(AppError::BadRequest("kept push".into()));
+    }
+    let task: Option<(uuid::Uuid, uuid::Uuid, String)> = sqlx::query_as(
+        "SELECT o.project_id,a.task_id,n.name
+         FROM execution_attempts a JOIN profiled_launches l USING(attempt_id)
+         JOIN admission_source_observations o ON o.observation_id=l.source_observation_id
+         JOIN nodes n ON n.id=a.node_id WHERE a.attempt_id=$1 AND a.node_id=$2",
+    )
+    .bind(req.attempt_id)
+    .bind(auth.id())
+    .fetch_optional(&state.store.pool)
+    .await
+    .map_err(crate::error::db)?;
+    let Some((project_id, task_id, node)) = task else {
+        return Err(AppError::BadRequest("not an attempt of this node".into()));
+    };
+    let attempt = req.attempt_id;
+    let place = match (&req.commit, &req.reference) {
+        (Some(commit), Some(reference)) => format!(
+            "Commit `{commit}` is kept as `{reference}` in this task's repository on node {node}. Its work is not on the task branch; push that commit from there if it is still needed."
+        ),
+        _ => format!(
+            "No commit could be kept, so its whole workspace is in the slot's archive on node {node}."
+        ),
+    };
+    let reason: String = (req.reason.chars())
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let body = format!(
+        "AQ: attempt {attempt} ended before its last push landed. {place} Reason: {reason}"
+    );
+    let author = aq_task_comments::Author::System {
+        component: "aq.worker".into(),
+    };
+    let thread = aq_task_comments::Thread {
+        project_id,
+        task_id,
+    };
+    let id = uuid::Uuid::new_v5(&attempt, b"aq.kept-push");
+    let pool = &state.store.pool;
+    match aq_task_comments::add(pool, id, thread, &author, &body, (state.clock)()).await {
+        // A second report of the attempt in other words: the first one stands.
+        Ok(_) | Err(aq_task_comments::Error::IdConflict) => {}
+        Err(aq_task_comments::Error::Unavailable) => {
+            return Err(AppError::UpdatesUnavailable(
+                "task comments unavailable".into(),
+            ));
+        }
+        Err(error) => {
+            tracing::error!(%attempt, ?error, "kept push not shown on its task");
+            return Err(AppError::BadRequest("kept push".into()));
+        }
+    }
+    tracing::warn!(%attempt, %task_id, commit = ?req.commit, "a worker kept an unpushed commit");
+    Ok(Json(
+        serde_json::json!({"schema_version": 1, "comment_id": id}),
+    ))
 }
 
 async fn lost_candidate(

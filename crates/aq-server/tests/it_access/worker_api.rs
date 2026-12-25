@@ -849,6 +849,73 @@ async fn machine_control_generation_conflicts_and_idempotent_handoffs() {
     assert_eq!(s, StatusCode::BAD_REQUEST);
 }
 
+/// A commit a node kept instead of pushing is shown on its task, once, with where it is and why;
+/// only the attempt's own node may report it.
+#[tokio::test]
+async fn a_kept_push_is_shown_on_its_task() {
+    let f = crate::common::profiled::fixture().await;
+    let (attempt, pool, _) = crate::machine_store::granted(&f).await;
+    let worker = build_worker_router(f.state.clone());
+    let (_, v) = send(
+        &worker,
+        "POST",
+        "/v1/worker/slots",
+        Some(&f.credential),
+        Some(slots_body("desk", 2)),
+    )
+    .await;
+    let sibling = v["slots"][0]["credential"].as_str().unwrap().to_string();
+    let commit = "86b330a0".repeat(5);
+    let report = |attempt: uuid::Uuid| {
+        json!({"schema_version": 1, "attempt_id": attempt, "commit": commit,
+            "reference": format!("refs/aq-kept/{attempt}"),
+            "reason": "push refused (HTTP 403)\nby aq-git"})
+    };
+    let post = async |credential: &str, body: Value| {
+        send(
+            &worker,
+            "POST",
+            "/v1/worker/kept-pushes",
+            Some(credential),
+            Some(body),
+        )
+        .await
+    };
+    // Refused as 400: a worker keeps its report on a 404, which means a server without the route.
+    assert_eq!(
+        post(&sibling, report(attempt)).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post(&f.credential, report(uuid::Uuid::new_v4())).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    for _ in 0..2 {
+        let (s, v) = post(&f.credential, report(attempt)).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    let comments: Vec<(uuid::Uuid, String, String)> =
+        sqlx::query_as("SELECT task_id,author_kind,body FROM task_comments")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let task: uuid::Uuid =
+        sqlx::query_scalar("SELECT task_id FROM execution_attempts WHERE attempt_id=$1")
+            .bind(attempt)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(comments.len(), 1, "{comments:?}");
+    assert_eq!((comments[0].0, comments[0].1.as_str()), (task, "system"));
+    for part in [
+        commit.as_str(),
+        &format!("refs/aq-kept/{attempt}"),
+        "push refused (HTTP 403) by aq-git",
+    ] {
+        assert!(comments[0].2.contains(part), "{}", comments[0].2);
+    }
+}
+
 #[tokio::test]
 async fn control_sends_node_count_only_to_schema_two_and_counts_are_per_node() {
     let h = harness().await;
