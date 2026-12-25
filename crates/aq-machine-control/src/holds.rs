@@ -992,20 +992,24 @@ pub async fn waiting_pauses(pool: &PgPool) -> Result<Vec<(Uuid, Uuid, Value)>, E
 }
 
 /// Ends `task`'s pause because the event its `until` names has happened, and says so in a
-/// system comment. Whether a pause was current.
+/// system comment. Whether a pause that waits for `until` was still current: a newer pause that
+/// waits for something else stays.
 pub async fn pause_ended(
     pool: &PgPool,
     (project, task): (Uuid, Uuid),
+    until: &Value,
     happened: &str,
     now: DateTime<Utc>,
 ) -> Result<bool, Error> {
     let mut tx = pool.begin().await?;
     let ended: Option<Uuid> = sqlx::query_scalar(
         "UPDATE task_holds SET cleared_at=$2,cleared_by='ended' \
-         WHERE task_id=$1 AND cleared_at IS NULL AND reason='paused' RETURNING comment_id",
+         WHERE task_id=$1 AND cleared_at IS NULL AND reason='paused' AND ends_on->'until'=$3 \
+         RETURNING comment_id",
     )
     .bind(task)
     .bind(now)
+    .bind(until)
     .fetch_optional(&mut *tx)
     .await?;
     let Some(comment) = ended else {

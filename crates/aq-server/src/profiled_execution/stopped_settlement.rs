@@ -429,10 +429,14 @@ async fn settle_pass(
         Some(_) => (Trigger::LaunchRefused, json!(null)),
         None => match slot_freed_locked(&mut tx, attempt, node, &binding, now).await? {
             (true, slot) => (Trigger::SlotFreed, slot),
-            // A report received before the stop says nothing about this attempt.
+            // A report received before the stop, or a stop with no readable time,
+            // says nothing about this attempt.
             (false, slot)
                 if slot["hold_code"].is_string()
-                    && slot["report_received_at_ms"].as_u64() >= stopped_at =>
+                    && slot["report_received_at_ms"]
+                        .as_u64()
+                        .zip(stopped_at)
+                        .is_some_and(|(received, at)| received >= at) =>
             {
                 (Trigger::SlotHeld, slot)
             }

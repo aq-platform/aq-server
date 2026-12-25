@@ -101,7 +101,7 @@ pub async fn sweep(state: &AppState) -> (u64, u64, u64) {
             let Some(happened) = happened(state, &until).await? else {
                 return Ok::<_, AppError>(false);
             };
-            let ended = holds::pause_ended(pool, (project, task), &happened, now).await;
+            let ended = holds::pause_ended(pool, (project, task), &until, &happened, now).await;
             ended.map_err(|_| AppError::Internal)
         };
         match ended.await {

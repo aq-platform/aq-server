@@ -14,4 +14,4 @@ ALTER TABLE question_decisions
   ADD CONSTRAINT question_decisions_state_check CHECK (state IN ('pending','answered','closed')),
   ADD CONSTRAINT question_decisions_unanswered CHECK ((state<>'answered')=(answer IS NULL AND answered_by IS NULL AND answer_operation_id IS NULL AND receipt_digest IS NULL AND answered_at_ms IS NULL AND delivery IS NULL)),
   ADD CONSTRAINT question_decisions_closed CHECK ((state='closed')=(closed_at_ms IS NOT NULL));
-UPDATE meta SET value='371' WHERE key='state_format_version';
+UPDATE meta SET value='374' WHERE key='state_format_version';
