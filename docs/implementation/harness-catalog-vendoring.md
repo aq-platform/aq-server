@@ -21,6 +21,12 @@ The server reads harness facts from one vendored copy of aq-worker's
   Catalog 0.1.3 and admission 0.3.8 remain intact for the preceding release,
   admission 0.3.7 for the one before it, and catalog 0.1.2 and admission 0.3.6
   for the one before that.
+- The worker source candidate (`vendor/worker-candidate.json`) is the
+  `git archive` of the same revision, `e9e0fde7`. The disposable stacks (LFS
+  custody, two-worker recovery, checkpoint runtime) build their worker from it.
+  The server refuses a docker-local result opt-in whose recipe digest differs
+  from its catalog, so the worker pin moves with the catalog. `scripts/profiled.py`
+  declares Claude 2.1.357, the only version that worker's Claude recipe accepts.
 - Catalog 0.1.1 remains available to the retained admission 0.3.5 source.
   Profile validation and selection still refuse the eleven retired Gemini 3
   Antigravity model IDs.

@@ -1,4 +1,4 @@
-3b29a42c27839c5bdee7d34e69c826a618f4b326e67489cea4ed00d5a1d3ad4a  crates/aq-worker/Cargo.toml
+5c798203eefbbcc1e7abfb55b5231fe20dd599b03ddd3ce4d08fa0c2725b7c43  crates/aq-worker/Cargo.toml
 aa77872852b22071f91ad49984955f2a902ad46fbc8a2260e87df793144e7793  crates/aq-worker/src/native/hydration.rs
 c25ee39c78986b980e1bce999d33e1e6907c710e44d513d122fc10d4ad3a79ff  crates/aq-node-git/Cargo.toml
 df982feb70b7748bc275de9090600910007bfba8b7660945d9c970b8db238aeb  crates/aq-node-git/src/lib.rs
