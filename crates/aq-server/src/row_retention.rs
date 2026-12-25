@@ -69,6 +69,12 @@ pub async fn run(state: crate::AppState, mut stop: tokio::sync::watch::Receiver<
                     tracing::warn!(?result, telemetry_degraded = degraded, elapsed_ms = start.elapsed().as_millis(),
                         job = "supervisor_digest", "supervisor digest slow or deferred");
                 }
+                // R10: a pause or delivery hold ends when the merge, deploy or task it
+                // names has happened, and a question closes with its task.
+                let ends = crate::hold_ends::sweep(&state);
+                if tokio::time::timeout(std::time::Duration::from_secs(15), ends).await.is_err() {
+                    tracing::warn!(job = "hold_ends", "hold end sweep deferred");
+                }
             },
             changed = stop.changed() => {
                 if changed.is_err() || *stop.borrow() {

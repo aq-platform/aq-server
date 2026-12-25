@@ -27,6 +27,8 @@ mod handoff;
 mod hibernation;
 #[path = "native_offers/history_caps.rs"]
 mod history_caps;
+#[path = "native_offers/hold_ends.rs"]
+mod hold_ends;
 #[path = "native_offers/holds.rs"]
 mod holds;
 // Self-repair WS3: holds that end by themselves, and task.pause.

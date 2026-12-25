@@ -471,7 +471,7 @@ async fn command(
 }
 
 /// P27: an owner question the task's attempt asked, pending.
-async fn ask(c: &Case, attempt: Uuid) -> Uuid {
+pub(super) async fn ask(c: &Case, attempt: Uuid) -> Uuid {
     let l = &c.env.lineage;
     let now = (c.env.env.state.clock)().timestamp_millis();
     sqlx::query_scalar(

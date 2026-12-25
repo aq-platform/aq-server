@@ -66,6 +66,19 @@ revision or another task's decision cannot authorize this operation. Explicit
 exact approval JSON remains supported for existing callers; a selected
 choice's display label is never parsed as authorization JSON.
 
+## Read access granted by a supervisor
+
+Setting `global.supervisor_limits.read_grants_enabled` (0 or 1, default 0,
+written by the owner) lets read-only access between projects be answered
+without an owner question. With it set to 1, a global supervisor or the owner
+calls `workspace.binding.reapprove` with the same home project, task,
+workspace, target project and `access: "read"`, and no `decision_id` or
+`decision_revision`. AQ approves the pending request, or refreshes the
+approved share, at the target's current revision; the target's sharing policy
+still decides whether the home project may request it. The audit row records
+the caller and a null decision. Write access always needs the answered owner
+decision.
+
 ## Historical Provider records decision
 
 The supplied report describes decision
