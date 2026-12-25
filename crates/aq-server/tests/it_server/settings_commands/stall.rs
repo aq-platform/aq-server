@@ -98,7 +98,7 @@ async fn stall_limit_preserves_toml_and_supports_revisioned_audited_runtime_edit
                 "set",
                 set(
                     UNIT,
-                    json!({"harness_silence_secs":bound,"replacement_ceiling":1}),
+                    json!({"harness_silence_secs":bound,"replacement_ceiling":1,"report_overdue_secs":1800}),
                     &current["revision"],
                     "Boundary",
                 ),

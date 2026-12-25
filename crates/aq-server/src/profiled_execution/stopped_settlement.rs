@@ -31,7 +31,10 @@
 //! branch nor terminal custody confirmation ends that finishing interval.
 //! That fallback is allowed once the worker
 //! no longer holds its slot (a fresh slot report without it, or a newer boot),
-//! once its report is [`REPORT_OVERDUE_MS`] overdue, once its execution
+//! at once when a slot report made after the stop gives a hold code (the worker
+//! gave recovery up; [`WORKER_BUSY_CODES`] are the codes of one still at work),
+//! once its report is overdue (Setting
+//! `global.stall_limits.report_overdue_secs`; 0 for never), once its execution
 //! deadline has passed (no fresh slot report or stop time is needed then), or
 //! at once for a launch refused before its harness started:
 //!
@@ -79,9 +82,9 @@ use serde_json::{Value, json};
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
-/// A stopped attempt whose slot is still reported held (or never reported) has
-/// this long after its Stopped receipt to report a result before it is settled.
-pub const REPORT_OVERDUE_MS: u64 = 1_800_000;
+/// The slot codes of a worker still at work on the stopped attempt's result or
+/// source. Any other code is a hold: the worker waits for someone else.
+const WORKER_BUSY_CODES: [&str; 2] = ["finishing_attempt", "recovery_retry"];
 /// A checkpoint import updated this recently may still be retained.
 const IMPORT_GRACE_MS: i64 = 300_000;
 const PAGE: i64 = 8;
@@ -113,6 +116,8 @@ pub enum Settlement {
 enum Trigger {
     StopRecorded,
     SlotFreed,
+    /// The worker reports the slot held by a code that waits for someone else.
+    SlotHeld,
     ReportOverdue,
     /// The attempt's execution deadline passed: no grant lets its worker run,
     /// push or report a result any more, whatever its slot report says.
@@ -124,6 +129,7 @@ impl Trigger {
         match self {
             Self::StopRecorded => "stop_recorded",
             Self::SlotFreed => "slot_freed",
+            Self::SlotHeld => "slot_held",
             Self::ReportOverdue => "report_overdue",
             Self::DeadlineExpired => "execution_deadline_expired",
             Self::LaunchRefused => "launch_refused",
@@ -404,11 +410,25 @@ async fn settle_pass(
         Some(_) => None,
         None => launch_refused_locked(&mut tx, attempt).await?,
     };
+    // A stopped attempt whose slot is still reported busy (or never reported)
+    // has this long after its Stopped receipt to report a result.
+    let overdue_at = crate::stall::settings::report_overdue_ms(&mut tx)
+        .await
+        .map_err(db)?
+        .zip(stopped_at)
+        .map(|(after, at)| at.saturating_add(after));
     let (trigger, slot) = match refused {
         Some(_) => (Trigger::LaunchRefused, json!(null)),
         None => match slot_freed_locked(&mut tx, attempt, node, &binding, now).await? {
             (true, slot) => (Trigger::SlotFreed, slot),
-            (false, slot) if stopped_at.is_some_and(|at| now >= at + REPORT_OVERDUE_MS) => {
+            // A report received before the stop says nothing about this attempt.
+            (false, slot)
+                if slot["hold_code"].is_string()
+                    && slot["report_received_at_ms"].as_u64() >= stopped_at =>
+            {
+                (Trigger::SlotHeld, slot)
+            }
+            (false, slot) if overdue_at.is_some_and(|at| now >= at) => {
                 (Trigger::ReportOverdue, slot)
             }
             // Without a fresh slot report or a readable stop time the attempt
@@ -451,8 +471,8 @@ async fn settle_pass(
     // `now`, the row's `recorded_at_ms` when the trigger is first recorded.
     let trigger_at = match trigger {
         Trigger::StopRecorded => stopped_at,
-        Trigger::SlotFreed => slot["report_received_at_ms"].as_u64(),
-        Trigger::ReportOverdue => stopped_at.map(|at| at + REPORT_OVERDUE_MS),
+        Trigger::SlotFreed | Trigger::SlotHeld => slot["report_received_at_ms"].as_u64(),
+        Trigger::ReportOverdue => overdue_at,
         Trigger::DeadlineExpired => hot.execution_deadline_ms,
         Trigger::LaunchRefused => refused.as_ref().and_then(|r| r["recorded_at_ms"].as_u64()),
     };
@@ -762,7 +782,8 @@ async fn launch_refused_locked(
 
 /// Whether the attempt's worker no longer holds its slot: a fresh slot report
 /// of the node's current boot that does not list the slot, or a report from a
-/// boot other than the attempt's (the worker process that ran it is gone).
+/// boot other than the attempt's (the worker process that ran it is gone). For a
+/// slot still listed, the evidence's `hold_code` is its code when that is a hold.
 async fn slot_freed_locked(
     tx: &mut Transaction<'_, Postgres>,
     attempt: Uuid,
@@ -770,6 +791,7 @@ async fn slot_freed_locked(
     binding: &LaunchBinding,
     now: u64,
 ) -> Result<(bool, Value), AppError> {
+    use aq_dashboard_contract::HeldSlotIdentity;
     use aq_machine_control::slot_availability::{SlotAvailabilityState, latest};
     let slot: Option<i32> =
         sqlx::query_scalar("SELECT slot FROM execution_attempt_slots WHERE attempt_id=$1")
@@ -785,19 +807,20 @@ async fn slot_freed_locked(
     };
     let fresh = observation.state == SlotAvailabilityState::Fresh;
     let report = observation.report.as_ref().filter(|_| fresh);
+    let listed = report.zip(slot).and_then(|(r, slot)| {
+        (r.unavailable.iter()).find(|u| i64::from(u.slot) == i64::from(slot))
+    });
     let (freed, reason) = match (slot, report) {
         (_, None) => (false, "fresh_slot_report_missing"),
         (_, Some(r)) if r.boot_id != boot_id => (true, "worker_boot_changed"),
         (None, Some(_)) => (false, "slot_unassigned"),
-        (Some(slot), Some(r))
-            if r.unavailable
-                .iter()
-                .any(|u| i64::from(u.slot) == i64::from(slot)) =>
-        {
-            (false, "slot_reported_held")
-        }
+        (Some(_), Some(_)) if listed.is_some() => (false, "slot_reported_held"),
         (Some(_), Some(_)) => (true, "slot_reported_free"),
     };
+    let another = |identity: &Option<HeldSlotIdentity>| matches!(identity, Some(HeldSlotIdentity::Known { attempt_id, .. }) if *attempt_id != attempt);
+    let hold_code = listed
+        .filter(|u| !WORKER_BUSY_CODES.contains(&u.code.as_str()) && !another(&u.identity))
+        .map(|u| &u.code);
     // `observed_at_ms` is the worker's clock; `report_received_at_ms` is the
     // server's and is what a `slot_freed` trigger cites.
     let received = report
@@ -807,7 +830,7 @@ async fn slot_freed_locked(
         freed,
         json!({"slot": slot, "report_state": observation.state, "report_age_ms": observation.age_ms,
             "report_observed_at_ms": report.map(|r| r.observed_at_ms),
-            "report_received_at_ms": received, "reason": reason}),
+            "report_received_at_ms": received, "reason": reason, "hold_code": hold_code}),
     ))
 }
 

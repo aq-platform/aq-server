@@ -638,7 +638,7 @@ pub(super) fn machine_report(
             .into_iter()
             .map(|slot| aq_dashboard_contract::UnavailableSlot {
                 slot,
-                code: "local_recovery".into(),
+                code: "finishing_attempt".into(),
                 since_ms: now - 1_000,
                 identity: None,
             })

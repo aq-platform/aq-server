@@ -13,13 +13,32 @@ pub static PATTERNS: &[Pattern] = &[Pattern {
     fields: true,
     class: Class::Global,
     value_type: "object",
-    summary: "Harness silence limit and replacement ceiling used by each stall sweep",
+    summary: "Harness silence limit, replacement ceiling and stopped-attempt report limit used by each stall sweep",
     grammar: "harness_silence_secs: integer seconds from 1 through 604800 (one week). \
-replacement_ceiling: stall replacements per task lineage, a non-negative integer; 0 means no ceiling.",
-
+replacement_ceiling: stall replacements per task lineage, a non-negative integer; 0 means no ceiling. \
+report_overdue_secs: seconds a stopped attempt's worker has to report before the server settles the attempt itself, \
+from 0 through 604800; 0 means it is never overdue.",
     replaces: None,
 }];
 pub struct Store(pub PgPool);
+
+/// The default of `report_overdue_secs`.
+pub const DEFAULT_REPORT_OVERDUE_SECS: u64 = 1800;
+
+/// `report_overdue_secs` in milliseconds; `None` when it is off.
+pub(crate) async fn report_overdue_ms(
+    conn: &mut sqlx::PgConnection,
+) -> Result<Option<u64>, sqlx::Error> {
+    let seconds: Option<Option<i64>> = sqlx::query_scalar(
+        "SELECT (value->>'report_overdue_secs')::bigint FROM stall_settings WHERE singleton",
+    )
+    .fetch_optional(conn)
+    .await?;
+    let seconds = (seconds.flatten())
+        .and_then(|s| u64::try_from(s).ok())
+        .unwrap_or(DEFAULT_REPORT_OVERDUE_SECS);
+    Ok((seconds > 0).then(|| seconds * 1000))
+}
 
 impl Store {
     /// Seed once from the legacy TOML; later starts never overwrite an operator edit.
@@ -37,6 +56,7 @@ fn defaults(seconds: u64) -> Value {
     json!({
         "harness_silence_secs": seconds,
         "replacement_ceiling": aq_stall_ladder::policy::DEFAULT_REPLACEMENT_CEILING,
+        "report_overdue_secs": DEFAULT_REPORT_OVERDUE_SECS,
     })
 }
 
@@ -59,10 +79,19 @@ fn validate(value: &Value) -> Result<(), Error> {
             "Supply a non-negative integer; 0 means no ceiling.",
         ));
     }
-    if value.as_object().is_none_or(|v| v.len() != 2) {
+    if value["report_overdue_secs"]
+        .as_u64()
+        .is_none_or(|v| v > 604800)
+    {
+        return Err(Error::invalid(
+            "global.stall_limits.report_overdue_secs",
+            "Supply integer seconds from 0 through 604800; 0 means never overdue.",
+        ));
+    }
+    if value.as_object().is_none_or(|v| v.len() != 3) {
         return Err(Error::invalid(
             "global.stall_limits",
-            "Supply harness_silence_secs and replacement_ceiling only.",
+            "Supply harness_silence_secs, replacement_ceiling and report_overdue_secs only.",
         ));
     }
     Ok(())
@@ -174,7 +203,12 @@ mod tests {
         for ceiling in [0, 1, 2, u64::from(u32::MAX)] {
             assert!(validate(&with("replacement_ceiling", json!(ceiling))).is_ok());
         }
+        for seconds in [0, 1800, 604800] {
+            assert!(validate(&with("report_overdue_secs", json!(seconds))).is_ok());
+        }
+        assert!(validate(&with("report_overdue_secs", json!(604801))).is_err());
         for invalid in [json!(-1), json!(1.5), json!("120"), Value::Null] {
+            assert!(validate(&with("report_overdue_secs", invalid.clone())).is_err());
             assert!(validate(&with("harness_silence_secs", invalid.clone())).is_err());
             assert!(validate(&with("replacement_ceiling", invalid)).is_err());
         }
