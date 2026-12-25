@@ -6,4 +6,4 @@ SET value = '{"evidence_window_secs": 900, "grace_secs": 300, "nudge_limit": 2,
   "nudge_backoff_secs": 300, "max_deferrals": 3, "notify_grace_secs": 600,
   "stop_confirm_secs": 300, "long_check_secs": 3600}'::jsonb || value;
 
-UPDATE meta SET value='360' WHERE key='state_format_version';
+UPDATE meta SET value='367' WHERE key='state_format_version';
