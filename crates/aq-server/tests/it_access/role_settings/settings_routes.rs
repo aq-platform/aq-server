@@ -305,9 +305,12 @@ async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
     let expected = saved["revision"].clone();
     let mut cases = Vec::new();
     for field in defaults.as_object().unwrap().keys() {
-        let mut huge = defaults.clone();
-        huge[field] = json!(u64::MAX);
-        cases.push(huge);
+        // The supervisor document has no largest limit.
+        if field != "document_max_bytes" {
+            let mut huge = defaults.clone();
+            huge[field] = json!(u64::MAX);
+            cases.push(huge);
+        }
         let mut negative = defaults.clone();
         negative[field] = json!(-1);
         cases.push(negative);
