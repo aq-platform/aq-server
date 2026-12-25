@@ -12796,6 +12796,78 @@
     {
       "cli": [
         "server",
+        "logs"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "server.logs",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:0850b229405bab5f39d795b362c07f82f3c78569132100e85c5f8c3d07de94f9",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "lines": {
+                "description": "Default and most: the host's max_lines",
+                "maximum": 4294967295,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "source": {
+                "description": "A name from sources; omit it to list them",
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/server/logs"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:0850b229405bab5f39d795b362c07f82f3c78569132100e85c5f8c3d07de94f9",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "lines": {
+                "description": "Default and most: the host's max_lines",
+                "maximum": 4294967295,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "source": {
+                "description": "A name from sources; omit it to list them",
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/server/logs"
+          }
+        }
+      },
+      "summary": "The last lines of one log on the AQ host, such as a worker service, the session host, aq-git, the server, PostgreSQL or host control (owner and global supervisor; read-only). Without source it lists the names the host configures (sources). lines asks for fewer than the host's bound. Credentials are redacted on the host. A source the host cannot read answers available false with the reason",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "server",
         "release-checks"
       ],
       "grant": "dashboard.read",

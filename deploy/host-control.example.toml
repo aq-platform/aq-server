@@ -45,6 +45,23 @@ rollback = ["/usr/local/bin/aq-host-rollback"]   # same, with $AQ_HOST_PREVIOUS_
 # scripts_dir = "/var/lib/aq/host-control/scripts"
 # refresh = ["/usr/bin/python3", "/var/lib/aq/host-control/scripts/current/release.py", "--config", "/etc/aq/release.toml", "refresh"]
 
+# The logs server.logs may read, by name: the global supervisor and the owner
+# choose a name and a line count, never a command. {lines} is required.
+# Credentials are redacted. A command that fails makes its source unavailable,
+# with the reason. 0 means the default (300 lines, 32768 bytes).
+# [server_logs]
+# max_lines = 0
+# max_bytes = 0
+# [server_logs.sources]
+# server = ["docker", "logs", "--timestamps", "--tail", "{lines}", "aq-server-1"]
+# postgres = ["docker", "logs", "--timestamps", "--tail", "{lines}", "aq-postgres-1"]
+# aq-git = ["docker", "logs", "--timestamps", "--tail", "{lines}", "aq-git-1"]
+# host-control = ["journalctl", "--user", "-u", "aq-host-control", "-n", "{lines}", "--no-pager", "-o", "short-iso"]
+# watchdog = ["journalctl", "--user", "-u", "aq-watchdog", "-n", "{lines}", "--no-pager", "-o", "short-iso"]
+# session-host = ["journalctl", "--user", "_COMM=aq-session-host", "-n", "{lines}", "--no-pager", "-o", "short-iso"]
+# worker-main = ["journalctl", "--user", "-u", "aq-node@main", "-n", "{lines}", "--no-pager", "-o", "short-iso"]
+# worker-laptop = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "laptop", "journalctl --user -u aq-node@laptop -n {lines} --no-pager -o short-iso"]
+
 # Optional for the separate aq-host-exec.service. Keep the deploy configuration
 # under its existing service account. See docs/operations/host-exec.md.
 # [exec]

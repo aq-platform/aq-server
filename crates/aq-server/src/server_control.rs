@@ -32,6 +32,7 @@ use sqlx::{PgPool, Row, postgres::PgRow};
 use std::{sync::OnceLock, time::Duration};
 use uuid::Uuid;
 
+mod logs;
 mod release_checks;
 mod worker_rollout;
 
@@ -62,6 +63,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/server/restart", post(restart))
         .route("/api/server/deploy", post(deploy))
         .route("/api/server/operations", get(operations))
+        .route("/api/server/logs", get(logs::read))
         .route(
             "/api/server/release-checks/{commit}",
             get(release_checks::read),

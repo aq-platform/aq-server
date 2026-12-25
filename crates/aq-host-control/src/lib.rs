@@ -16,6 +16,7 @@
 //! - [`ancestry`]: a deploy commit must be an ancestor of `origin/main`.
 //! - [`executor`]: the host's sequence, including rollback on a failed health check.
 //! - [`host`]: the executor's steps as configured commands and an HTTP health check.
+//! - [`logs`]: `server.logs`, a bounded, redacted tail of a log the host file names.
 //! - [`output`]: a failed command's receipt detail: command, exit, redacted output tail.
 //! - [`rollout`]: a failed supervisor rollout's probe and redacted log tail.
 //! - [`scripts`]: which release's host scripts and daemon the next operation uses.
@@ -25,6 +26,7 @@ pub mod exec;
 pub mod executor;
 pub mod guard;
 pub mod host;
+pub mod logs;
 pub mod output;
 pub mod protocol;
 pub mod repositories;

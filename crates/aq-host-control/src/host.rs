@@ -27,7 +27,7 @@ use tokio::{
 // Drain a pipe to EOF so build tools can keep writing, keeping only a bounded
 // suffix. The tail lives outside the future, so a command that times out
 // still reports what it wrote.
-async fn drain(mut stream: impl AsyncRead + Unpin, tail: &Mutex<Tail>) {
+pub(crate) async fn drain(mut stream: impl AsyncRead + Unpin, tail: &Mutex<Tail>) {
     let mut buffer = [0_u8; 4096];
     while let Ok(count) = stream.read(&mut buffer).await {
         if count == 0 {
@@ -40,7 +40,7 @@ async fn drain(mut stream: impl AsyncRead + Unpin, tail: &Mutex<Tail>) {
 }
 
 /// How a command ended: its exit code, or the signal that stopped it.
-fn ended(status: ExitStatus) -> String {
+pub(crate) fn ended(status: ExitStatus) -> String {
     if let Some(code) = status.code() {
         return format!("exit code {code}");
     }
@@ -110,6 +110,9 @@ pub struct HostConfig {
     pub private_repository_owner: Option<String>,
     /// Optional local socket for the separately isolated host shell.
     pub exec: Option<crate::exec::Config>,
+    /// The logs `server.logs` may read, and its bounds (see [`crate::logs`]).
+    #[serde(default)]
+    pub server_logs: crate::logs::Config,
 }
 fn five() -> u64 {
     5
@@ -142,6 +145,7 @@ impl HostConfig {
         if config.poll_secs == 0 || config.command_timeout_secs == 0 {
             return Err("poll_secs and command_timeout_secs must be above 0".into());
         }
+        config.server_logs.validate()?;
         if config.build_log.as_ref().is_some_and(|p| !p.is_absolute()) {
             return Err("build_log must be an absolute path".into());
         }
@@ -173,10 +177,7 @@ impl CommandHost {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .build()?;
-        let vars = std::env::vars_os().filter_map(|(name, value)| {
-            Some((name.into_string().ok()?, value.into_string().ok()?))
-        });
-        let secrets = output::secret_values(vars);
+        let secrets = output::env_secrets();
         Ok(Self {
             config,
             http,

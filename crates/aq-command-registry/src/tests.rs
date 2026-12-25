@@ -500,6 +500,7 @@ fn published_self_healing_commands_match_the_registry() {
     let entries = published["commands"].as_array_mut().unwrap();
     for name in [
         "server.deploy",
+        "server.logs",
         "task.dependency.report",
         "worker.rollout.show",
         "worker.rollout.start",

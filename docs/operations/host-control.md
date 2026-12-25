@@ -386,6 +386,65 @@ To go back, restore the old host file and `ExecStart` and restart the service.
 Tests: `python3 scripts/test-release.py`, `python3 scripts/test-log-build.py`
 and `cargo test -p aq-host-control`.
 
+## Logs (`server.logs`)
+
+`server.logs` (`GET /api/server/logs?source=<name>&lines=<n>`) returns the last
+lines of one log on the host. The owner and the global supervisor may call it.
+Project supervisors may not, because a host log shows every project's work.
+It changes nothing and has no Setting. Without `source` it lists the names.
+
+`[server_logs.sources]` in the host file names the logs and the command that
+reads each one ([example](../../deploy/host-control.example.toml)). Callers send
+a name and a line count, never a command. `max_lines` and `max_bytes` bound a
+read; `0` means the default, 300 lines and 32768 bytes. `aq-host-control`
+redacts credentials before it cuts the text and before the text leaves the host.
+
+```sh
+aq --json server logs
+aq --json server logs --source worker-main --lines 100
+```
+
+A source that cannot be read (not configured, a stopped service manager, a
+machine that is asleep) answers `available: false` with the `reason`. The
+command itself fails only with `not_configured` (no `[host_control]`) or
+`host_unavailable` (no answer from `aq-host-control` in 30 s). Logs are read
+beside the operations, so they answer while a deploy runs.
+
+Add `[server_logs]` only once both the `current` and `fallback` release copies
+know it: an older `aq-host-control` refuses a host file with an unknown section.
+
+## Watchdog
+
+Every other repair runs through the server and the database.
+`scripts/watchdog.py` needs neither. A systemd timer runs it each minute, and
+each run does the following:
+
+1. It stands aside while a host-control operation is open in the spool or
+   another tool holds `server_lock`.
+2. If free space is under `min_free_gib`, it removes the oldest deploy dumps
+   beyond the newest `keep_dumps`, then runs `free_commands`, until there is room.
+3. It checks PostgreSQL, then `/readyz`, then the age of the oldest unprocessed
+   event. The first that fails `failures_before_restart` times in a row is
+   restarted, at most `max_restarts` times in `restart_window_secs`. A database
+   that is still recovering is not interrupted. Stalled events restart the
+   server once; if that does not help, the owner is told.
+
+Every action and its reason goes to the journal. The owner is told of each
+restart, clean-up, recovery and bound reached through the Discord webhook in
+`webhook_file`; a notice that cannot be sent is tried again on the next run.
+The [example](../../deploy/watchdog.example.toml) documents each value. `0`
+switches a policy line off.
+
+It ships with the release scripts. To install it, write `/etc/aq/watchdog.toml`,
+copy `aq-watchdog.service` and `aq-watchdog.timer` from `deploy/systemd` to
+`~/.config/systemd/user`, correct the paths in the service, run
+`watchdog.py --config /etc/aq/watchdog.toml --check`, then
+`systemctl --user enable --now aq-watchdog.timer`. Stop the timer before you
+stop the stack on purpose. An installation on `scripts/deploy.py` has another
+deploy lock: the spool is then the only sign of an open deploy.
+
+Tests: `python3 scripts/test-watchdog.py`.
+
 ## Release checks before a deploy (`server.release_checks`)
 
 `server.deploy` checks only that the commit is on `main`. Before asking for

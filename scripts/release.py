@@ -527,7 +527,7 @@ class Release:
 
 
 def check(cfg):
-    for name in ("roll", "log-build", "release-images", "worker-rollout"):
+    for name in ("roll", "log-build", "release-images", "worker-rollout", "watchdog"):
         sibling(name)
     require((HERE / "Dockerfile.supervisor-release").is_file(), "Dockerfile.supervisor-release is missing")
     require(all(shutil.which(tool) for tool in ("docker", "gh", "git")), "docker, gh and git must be on PATH")

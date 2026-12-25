@@ -302,6 +302,12 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     )
     .with_owner(Some(Route::get("/api/server/release-checks/{commit}", &[]))),
     owner(
+        "server.logs",
+        "dashboard.read",
+        "The last lines of one log on the AQ host, such as a worker service, the session host, aq-git, the server, PostgreSQL or host control (owner and global supervisor; read-only). Without source it lists the names the host configures (sources). lines asks for fewer than the host's bound. Credentials are redacted on the host. A source the host cannot read answers available false with the reason",
+        "/api/server/logs",
+    ),
+    owner(
         "supervisor.list",
         "dashboard.read",
         "Supervisors, with the profiles a supervisor can run on",

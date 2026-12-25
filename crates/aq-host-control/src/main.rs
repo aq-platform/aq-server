@@ -6,6 +6,7 @@ use aq_host_control::{
     ErrorCode, Outcome, Receipt,
     executor::execute,
     host::{CommandHost, HostConfig},
+    logs, output,
     protocol::{RECEIPT_SCHEMA, bounded},
     scripts::Scripts,
     spool::Spool,
@@ -143,6 +144,7 @@ async fn main() -> std::process::ExitCode {
     let (spool, poll) = (Spool::new(&config.spool_dir), config.poll_secs);
     let scripts = config.scripts_dir.as_ref().map(Scripts::new);
     let owner = config.private_repository_owner.clone();
+    let (log_sources, secrets) = (config.server_logs.clone(), output::env_secrets());
     let host = match CommandHost::new(config) {
         Ok(host) => host,
         Err(error) => {
@@ -151,6 +153,14 @@ async fn main() -> std::process::ExitCode {
         }
     };
     settle_abandoned(&spool);
+    // Beside the operations: a deploy's log is wanted while it runs.
+    if args.once {
+        if let Err(error) = logs::answer_waiting(&spool, &log_sources, &secrets).await {
+            tracing::error!(%error, "cannot answer a log request");
+        }
+    } else {
+        tokio::spawn(logs::serve(spool.clone(), log_sources, secrets));
+    }
     loop {
         handle_waiting(&spool, &host, scripts.as_ref(), &args.config).await;
         if let Some(owner) = &owner
