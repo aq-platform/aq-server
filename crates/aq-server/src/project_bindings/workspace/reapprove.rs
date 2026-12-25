@@ -2,6 +2,12 @@
 //! refresh an approved read share, or approve the exact pending expansion
 //! request the answered scope names.
 //!
+//! Self-repair R10: read-only access between the owner's projects is not asked
+//! of the owner. With Setting `global.supervisor_limits.read_grants_enabled`
+//! the global supervisor (or the owner) sends no decision and approves or
+//! refreshes the read request itself; the target's sharing policy still
+//! decides whether the home project may ask at all.
+//!
 //! Refresh (option a, task c6ad6b3c): reapproving an approved share re-resolves
 //! the target's current configured head through the same configured_head /
 //! named_head path a new `task.workspace.request` uses, retains it in
@@ -30,8 +36,11 @@ struct Approval {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Reapprove {
-    decision_id: Uuid,
-    decision_revision: i64,
+    /// The answered owner decision; absent for a read grant the caller makes itself.
+    #[serde(default)]
+    decision_id: Option<Uuid>,
+    #[serde(default)]
+    decision_revision: Option<i64>,
     home_project_id: Uuid,
     task_id: Uuid,
     workspace_id: Uuid,
@@ -59,6 +68,18 @@ pub(super) async fn reapprove(
     aq_project_policy::workspace::request_disposition(&home, &target, body.access).map_err(
         |_| AppError::Forbidden("workspace sharing policy refuses approved scope".into()),
     )?;
+    let own_grant = body.decision_id.is_none() && body.decision_revision.is_none();
+    if own_grant {
+        let (limits, _) = aq_role_settings::supervisor_limits(&s.store.pool)
+            .await
+            .map_err(|_| AppError::Internal)?;
+        if body.access != Access::Read || limits.read_grants_enabled != 1 {
+            return Err(AppError::Forbidden(
+                "a grant without an answered owner decision needs read access and Setting global.supervisor_limits.read_grants_enabled set to 1"
+                    .into(),
+            ));
+        }
+    }
     let mut tx = s.store.pool.begin().await.map_err(db)?;
     store::owner(&mut tx, actor.id).await?;
     if aq_supervisor_control::owner::fence(&mut tx, (s.clock)().timestamp_millis().max(0) as u64)
@@ -123,7 +144,7 @@ pub(super) async fn reapprove(
             .as_ref()
             == Some(&expected)
     });
-    if !approved {
+    if !approved && !own_grant {
         return Err(AppError::Forbidden(
             "matching answered owner decision required; answer must be the exact approval JSON or a scoped owner choice"
                 .into(),

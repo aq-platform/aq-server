@@ -1351,3 +1351,209 @@ fn global_digest_puts_a_complete_pinned_read_in_the_inline_prefix() {
     let project = render(scope, NOW, &compose(scope, NOW, &settings(), &sources));
     assert!(project.find("lineage_retry_budget_exhausted").unwrap() < project.find(&read).unwrap());
 }
+
+mod standing_health {
+    use super::*;
+    use health::{BehindBuild, Disk, Health, HeldSlot, LostRun, StaleQuestion};
+
+    const GIB: i64 = 1 << 30;
+
+    /// Every check at exactly its default Setting.
+    fn unhealthy() -> Health {
+        let l = limits();
+        Health {
+            builds: vec![
+                BehindBuild {
+                    program: "server".into(),
+                    subject: String::new(),
+                    commit: "c09ca518720d78f4d90461c55c818b11579e3de1".into(),
+                    main_head: "4335db4c004e2d7a34a9c3911f8f15b7337f44bb".into(),
+                    since_ms: NOW - ms(l.health_build_behind_ms),
+                },
+                BehindBuild {
+                    program: "worker".into(),
+                    subject: "desktop-pg".into(),
+                    commit: "a14e90613a43fd0da76ed7a18aea721ff64c935c".into(),
+                    main_head: "4f0da771".into(),
+                    since_ms: NOW - ms(l.health_build_behind_ms),
+                },
+            ],
+            slots: vec![HeldSlot {
+                node: id(7),
+                name: "desktop".into(),
+                slot: 1,
+                code: "result_source_retention_failed".into(),
+                attempt: Some(id(8).to_string()),
+                since_ms: NOW - ms(l.health_slot_held_ms),
+                held_ms: ms(l.health_slot_held_ms),
+            }],
+            lost: vec![
+                LostRun {
+                    project: P,
+                    task: id(1),
+                    attempt: id(2),
+                    node: id(7),
+                    unpushed: true,
+                    trigger: "slot_freed".into(),
+                    settled_at_ms: NOW - 5 * MINUTE_MS,
+                },
+                LostRun {
+                    project: R,
+                    task: id(3),
+                    attempt: id(4),
+                    node: id(7),
+                    unpushed: false,
+                    trigger: "report_overdue".into(),
+                    settled_at_ms: NOW - 5 * MINUTE_MS,
+                },
+            ],
+            disks: vec![
+                Disk {
+                    subject: "central".into(),
+                    free_bytes: ms(l.health_disk_free_bytes) - 1,
+                    observed_at_ms: NOW,
+                },
+                Disk {
+                    subject: "machine laptop".into(),
+                    free_bytes: 40 * GIB,
+                    observed_at_ms: NOW,
+                },
+            ],
+            questions: vec![StaleQuestion {
+                decision: id(5),
+                project: P,
+                task: id(6),
+                asked_at_ms: NOW - 3 * HOUR_MS,
+            }],
+            reclaim: Some("the reclaim AQ ordered 4m ago freed 12.0 GiB and the host then had 60.0 GiB free; nothing it may delete is left".into()),
+        }
+    }
+
+    fn found(settings: &Settings, health: Health, scope: Scope) -> Vec<(String, String)> {
+        let s = Sources {
+            health,
+            ..sources()
+        };
+        let all = compose(scope, NOW, settings, &s);
+        of(&all, Signal::Health)
+            .into_iter()
+            .map(|f| (f.cause.clone(), f.detail.clone()))
+            .collect()
+    }
+
+    /// Each item is found at its Setting and names the command that clears it.
+    #[test]
+    fn each_check_is_found_at_its_setting_and_names_what_clears_it() {
+        let mut reclaiming = settings();
+        reclaiming.limits.reclaim_interval_ms = 600_000;
+        let found = found(&reclaiming, unhealthy(), Scope::Global);
+        let detail = |cause: &str, part: &str| {
+            let all: Vec<&String> = found
+                .iter()
+                .filter(|f| f.0 == cause)
+                .map(|f| &f.1)
+                .collect();
+            let hit = all.iter().find(|d| d.contains(part));
+            hit.unwrap_or_else(|| panic!("{cause} with {part:?} not in {found:#?}"))
+                .to_string()
+        };
+        let server = detail("build behind main", "the server runs build c09ca518720d");
+        assert!(
+            server.contains("ahead of it for 1d 0h (now at 4335db4c004e)"),
+            "{server}"
+        );
+        assert!(server.contains("server.release_checks") && server.contains("server.deploy"));
+        detail(
+            "build behind main",
+            "worker desktop-pg runs build a14e90613a43",
+        );
+        detail("build behind main", "worker.rollout.start");
+        let slot = detail("slot held", "node desktop");
+        assert!(
+            slot.contains("slot 1: held as result_source_retention_failed"),
+            "{slot}"
+        );
+        assert!(
+            slot.contains("for 1h 0m") && slot.contains("worker.slot.release"),
+            "{slot}"
+        );
+        let central = detail("disk space low", "central: 64.0 GiB free");
+        assert!(
+            central.contains("freed 12.0 GiB") && central.contains("host.exec"),
+            "{central}"
+        );
+        detail("disk space low", "machine laptop: 40.0 GiB free");
+        // R has no supervisor of its own, so its lost run is the global digest's.
+        let lost = detail(
+            "run ended with no result report",
+            "it stopped with no result report",
+        );
+        assert!(lost.contains(&format!("attempt {}", id(4))) && lost.contains("task.create"));
+        assert!(lost.contains("settled as report_overdue 5m ago"), "{lost}");
+        assert_eq!(found.len(), 6, "P's own findings go to P: {found:#?}");
+    }
+
+    #[test]
+    fn a_project_digest_holds_only_its_lost_runs_and_stale_questions() {
+        let found = found(&settings(), unhealthy(), Scope::Project(P));
+        let causes: Vec<&str> = found.iter().map(|f| f.0.as_str()).collect();
+        assert_eq!(
+            causes,
+            [
+                "unpushed work not retained",
+                "question pending on a closed task"
+            ]
+        );
+        assert!(
+            found[0].1.contains("its unpushed work was given up"),
+            "{}",
+            found[0].1
+        );
+        assert!(found[0].1.contains("attempt.activity"), "{}", found[0].1);
+        assert!(found[1].1.contains("question.answer"), "{}", found[1].1);
+        let text = render(
+            Scope::Project(P),
+            NOW,
+            &compose(
+                Scope::Project(P),
+                NOW,
+                &settings(),
+                &Sources {
+                    health: unhealthy(),
+                    ..sources()
+                },
+            ),
+        );
+        assert!(text.contains("Standing health checks:"), "{text}");
+    }
+
+    #[test]
+    fn nothing_is_found_under_a_setting_and_zero_switches_a_check_off() {
+        let mut healthy = unhealthy();
+        for b in &mut healthy.builds {
+            b.since_ms += 1;
+        }
+        healthy.slots[0].held_ms -= 1;
+        healthy.disks[0].free_bytes += 1;
+        healthy.disks[1].free_bytes = 64 * GIB;
+        let (lost, questions) = (healthy.lost.len(), healthy.questions.len());
+        healthy.lost.clear();
+        healthy.questions.clear();
+        assert_eq!(found(&settings(), healthy, Scope::Global), []);
+        let mut off = settings();
+        off.limits.health_build_behind_ms = 0;
+        off.limits.health_slot_held_ms = 0;
+        off.limits.health_disk_free_bytes = 0;
+        let left = found(&off, unhealthy(), Scope::Global);
+        assert_eq!(left.len(), 1, "only R's lost run is left: {left:#?}");
+        assert_eq!((lost, questions), (2, 1));
+        // No reclaim is ordered by default.
+        let found = found(&settings(), unhealthy(), Scope::Global);
+        let central = found.iter().find(|f| f.1.starts_with("central")).unwrap();
+        assert!(
+            central
+                .1
+                .contains("AQ orders no reclaim while reclaim_interval_ms is 0")
+        );
+    }
+}

@@ -37,7 +37,7 @@ async fn list(
 ) -> Result<Json<Envelope<view::AttentionPage>>> {
     let Query(query) = query.map_err(|_| Error::Invalid)?;
     request
-        .reply(2, || {
+        .reply(aggregation::READ_SECS, || {
             Ok(page(
                 &request,
                 query,

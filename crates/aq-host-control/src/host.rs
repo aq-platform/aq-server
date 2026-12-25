@@ -113,6 +113,10 @@ pub struct HostConfig {
     /// The logs `server.logs` may read, and its bounds (see [`crate::logs`]).
     #[serde(default)]
     pub server_logs: crate::logs::Config,
+    /// Opt in to disk reclaim orders: what this host may delete (see
+    /// [`crate::reclaim`]). Absent: an order is answered `not_configured`.
+    #[cfg(unix)]
+    pub reclaim: Option<crate::reclaim::Config>,
 }
 fn five() -> u64 {
     5
@@ -158,6 +162,10 @@ impl HostConfig {
             .is_some_and(|p| !p.is_absolute())
         {
             return Err("scripts_dir must be an absolute path".into());
+        }
+        #[cfg(unix)]
+        if let Some(reclaim) = &config.reclaim {
+            reclaim.validate()?;
         }
         Ok(config)
     }

@@ -186,6 +186,7 @@ pub async fn read(pool: &PgPool, path: &str) -> Result<Value> {
             defaults["launch_failure_streak_limit"] = json!(d.launch_failure_streak_limit);
             defaults["offer_window_ms"] = json!(d.offer_window_ms);
             defaults["preparation_window_ms"] = json!(d.preparation_window_ms);
+            defaults["provider_limit_recheck_ms"] = json!(d.provider_limit_recheck_ms);
             Ok(json!({
                 "revision": settings.selection_defaults_revision.to_string(),
                 "selection_defaults": defaults,

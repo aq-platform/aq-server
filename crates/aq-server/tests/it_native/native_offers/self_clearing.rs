@@ -197,8 +197,24 @@ async fn a_quarantine_ends_when_the_task_gets_new_input_and_stays_otherwise() {
     let (task, pool) = (c.env.lineage.task_id, &c.env.env.pool);
     sqlx::query("INSERT INTO stall_quarantines(attempt_id,lineage_id,reason,escalation,held,action_id,created_at_ms) VALUES($1,$2,'test quarantine','owner','{}',$3,1)")
         .bind(predecessor).bind(task).bind(Uuid::new_v4()).execute(pool).await.unwrap();
+    // The lineage's stall replacements were spent when it was quarantined.
+    sqlx::query(
+        "INSERT INTO stall_lineage_budgets(lineage_id,replacements,updated_at_ms) VALUES($1,1,1)",
+    )
+    .bind(task)
+    .execute(pool)
+    .await
+    .unwrap();
+    let spent = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM stall_lineage_budgets WHERE lineage_id=$1",
+        )
+        .bind(task)
+        .fetch_one(pool)
+    };
     assert_eq!(ends_on(&c).await["on"], "input");
     stays(&c).await;
+    assert_eq!(spent().await.unwrap(), 1);
     // An agent's comment is not new input.
     let thread = aq_task_comments::Thread {
         project_id: c.env.lineage.project_id,
@@ -228,6 +244,11 @@ async fn a_quarantine_ends_when_the_task_gets_new_input_and_stays_otherwise() {
             .await
             .unwrap(),
         "the quarantine is released with the hold"
+    );
+    assert_eq!(
+        spent().await.unwrap(),
+        0,
+        "the release gives the lineage its stall replacements again"
     );
 }
 
@@ -471,7 +492,7 @@ async fn command(
 }
 
 /// P27: an owner question the task's attempt asked, pending.
-async fn ask(c: &Case, attempt: Uuid) -> Uuid {
+pub(super) async fn ask(c: &Case, attempt: Uuid) -> Uuid {
     let l = &c.env.lineage;
     let now = (c.env.env.state.clock)().timestamp_millis();
     sqlx::query_scalar(

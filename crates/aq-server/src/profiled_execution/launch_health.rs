@@ -60,6 +60,12 @@ async fn record(state: &AppState, attempt: Uuid, error: &str) -> Result<(), AppE
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     let settings = aq_role_settings::selection_defaults(&mut tx).await;
     let settings = settings.map_err(|_| AppError::Internal)?;
+    // R5: the same launch error on several attempts becomes one fix task.
+    if crate::recovery_repairs::supported(state) {
+        crate::recovery_repairs::launch_failed(&mut tx, attempt, error, now)
+            .await
+            .map_err(db)?;
+    }
     let notice = launch_health::failed(&mut tx, attempt, error, now, limits(&settings));
     if let Some(notice) = notice.await.map_err(db)? {
         use crate::agent_access::supervisor_conversation::system_message_in;

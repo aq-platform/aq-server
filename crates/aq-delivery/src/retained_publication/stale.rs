@@ -9,7 +9,7 @@
 //! the requests and the publications stay as they are. Every other marker,
 //! such as a publication still running for a result that is not yet published
 //! or a pull request operation, keeps the fence.
-use super::ACTIVE_MARKERS;
+use super::active_markers;
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
@@ -72,11 +72,12 @@ pub async fn resolve(db: &mut PgConnection, report: Uuid) -> sqlx::Result<Vec<Va
         "SELECT active.operation_id AS marker,o.command_name,o.status,o.request->>'result_head' AS head,
            q.operation_id IS NOT NULL AS request,q.publication_operation_id,
            EXISTS(SELECT 1 FROM retained_publication_dispatches d WHERE d.operation_id=active.operation_id) AS dispatch
-         FROM ({ACTIVE_MARKERS}) active
+         FROM ({}) active
          LEFT JOIN playbook_host_operations o ON o.operation_id=active.operation_id
          LEFT JOIN retained_publication_redispatch_requests q ON q.operation_id=active.operation_id
          WHERE NOT EXISTS(SELECT 1 FROM retained_publication_stale_markers s WHERE s.marker_id=active.operation_id)
-         ORDER BY active.operation_id"
+         ORDER BY active.operation_id",
+        active_markers()
     ))
     .bind(report)
     .bind(None::<Uuid>)

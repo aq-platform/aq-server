@@ -282,3 +282,31 @@ async fn overview_lists_a_pending_question_without_a_task() {
         .unwrap();
     assert_eq!(questions["coverage"]["state"], "complete", "{questions}");
 }
+
+/// Finished attempts do not use up the bounded sample: the running count is
+/// exact however long the history is (2026-12-25: "~0 running" beside two
+/// running agents).
+#[tokio::test]
+async fn overview_counts_held_attempts_past_a_long_history() {
+    let f = common::profiled::fixture().await;
+    let attempt = common::profiled::insert(&f).await;
+    let pool = f.db.pool().await;
+    sqlx::query(
+        "INSERT INTO execution_attempts(attempt_id,task_id,node_id,offer_id,session_id,kind,state,execution_deadline_ms,holds_task)
+         SELECT lpad(to_hex(n),32,'0')::uuid,task_id,node_id,gen_random_uuid(),gen_random_uuid(),kind,state,execution_deadline_ms,FALSE
+         FROM execution_attempts,generate_series(1,101) n WHERE attempt_id=$1",
+    )
+    .bind(attempt)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let app = aq_server::build_admin_router(f.state.clone());
+    let (status, body) = read(&app, "/api/v1/overview").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let sources = body["data"]["sources"].as_array().unwrap();
+    let attempts = sources.iter().find(|s| s["source"] == "attempts");
+    let attempts = attempts.unwrap_or_else(|| panic!("{body}"));
+    assert_eq!(attempts["total"]["value"], 1, "{attempts}");
+    assert_eq!(attempts["total"]["accuracy"], "exact", "{attempts}");
+    assert_eq!(body["data"]["counts"]["running"]["accuracy"], "exact");
+}

@@ -50,6 +50,10 @@ pub(crate) const RESULT_NOT_HELD: &str = "delivery_result_not_held";
 #[serde(deny_unknown_fields)]
 struct Hold {
     operation_id: Uuid,
+    /// The merge, deploy or task the hold waits for; AQ withdraws the hold when it has
+    /// happened ([`ended`]).
+    #[serde(default)]
+    until: Option<aq_human_work::Until>,
     mode: Mode,
     reason: String,
     release_condition: String,
@@ -329,6 +333,14 @@ async fn record(
         input.operation_id,
         &[(&input.reason, 2048), (&input.release_condition, 512)],
     )?;
+    let ends_on = match &input.until {
+        Some(until) => Some(until.stored(key.0, key.1).ok_or_else(|| {
+            AppError::BadRequest(
+                "until must name one merge, deploy or task the hold can wait for".into(),
+            )
+        })?),
+        None => None,
+    };
     let task = authorize(&state, key).await?;
     let mut tx = mutation(&state, task, input.operation_id).await?;
     let now = (state.clock)().timestamp_millis().max(1);
@@ -339,6 +351,12 @@ async fn record(
             .fetch_optional(&mut *tx)
             .await
             .map_err(db)?;
+    if existing
+        .as_ref()
+        .is_some_and(|saved| saved["ends_on"] != json!(ends_on))
+    {
+        return Err(conflict("operation ID reused with changed hold"));
+    }
     if let Some(saved) = existing {
         if saved["project_id"] == json!(task.project)
             && saved["task_id"] == json!(task.task)
@@ -382,8 +400,8 @@ async fn record(
     }
     let saved: Value = sqlx::query_scalar(
         "INSERT INTO delivery_admission_holds AS h
-         (hold_id,project_id,task_id,mode,reason,release_condition,owner,activation,recorded_at_ms,partial_result_id)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING to_jsonb(h)",
+         (hold_id,project_id,task_id,mode,reason,release_condition,owner,activation,recorded_at_ms,partial_result_id,ends_on)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING to_jsonb(h)",
     )
     .bind(input.operation_id)
     .bind(task.project)
@@ -395,6 +413,7 @@ async fn record(
     .bind(sqlx::types::Json(revision))
     .bind(now)
     .bind(input.partial_result_id)
+    .bind(ends_on)
     .fetch_one(&mut *tx)
     .await
     .map_err(db)?;
@@ -864,11 +883,63 @@ async fn withdraw(
     .fetch_one(&mut *tx)
     .await
     .map_err(db)?;
-    sqlx::query("UPDATE playbook_host_operations SET observed_at_ms=NULL WHERE subject_id=$1::uuid::text AND status='running' AND request->>'project'=$2")
-        .bind(task.task).bind(task.project.to_string()).execute(&mut *tx).await.map_err(db)?;
-    sqlx::query("UPDATE profiled_publication_waiters SET next_check_ms=$2 WHERE report_id IN
-        (SELECT r.report_id FROM profiled_result_reports r JOIN execution_attempts a USING(attempt_id) WHERE a.task_id=$1)")
-        .bind(task.task).bind(now).execute(&mut *tx).await.map_err(db)?;
+    look_again(&mut tx, task, now).await?;
     tx.commit().await.map_err(db)?;
     Ok(Json(saved))
+}
+
+/// Delivery looks at the task's result again now that a hold is gone.
+async fn look_again(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    task: Task,
+    now: i64,
+) -> Result<(), AppError> {
+    sqlx::query("UPDATE playbook_host_operations SET observed_at_ms=NULL WHERE subject_id=$1::uuid::text AND status='running' AND request->>'project'=$2")
+        .bind(task.task).bind(task.project.to_string()).execute(&mut **tx).await.map_err(db)?;
+    sqlx::query("UPDATE profiled_publication_waiters SET next_check_ms=$2 WHERE report_id IN
+        (SELECT r.report_id FROM profiled_result_reports r JOIN execution_attempts a USING(attempt_id) WHERE a.task_id=$1)")
+        .bind(task.task).bind(now).execute(&mut **tx).await.map_err(db)?;
+    Ok(())
+}
+
+/// Active holds that wait for an event: `(hold, project, task, ends_on)`.
+pub(crate) async fn waiting(pool: &sqlx::PgPool) -> sqlx::Result<Vec<(Uuid, Uuid, Uuid, Value)>> {
+    sqlx::query_as(
+        "SELECT h.hold_id,h.project_id,h.task_id,h.ends_on FROM delivery_admission_holds h
+         WHERE h.ends_on IS NOT NULL AND NOT EXISTS
+           (SELECT 1 FROM delivery_admission_withdrawals w WHERE w.hold_id=h.hold_id)
+         ORDER BY h.recorded_at_ms,h.hold_id",
+    )
+    .fetch_all(pool)
+    .await
+}
+
+/// Withdraws `hold` because the merge, deploy or task its `ends_on` names has happened
+/// (`happened`, in words), as AQ. Whether this call withdrew it.
+pub(crate) async fn ended(
+    state: &AppState,
+    hold: Uuid,
+    task: Task,
+    happened: &str,
+) -> Result<bool, AppError> {
+    let mut tx = state.store.pool.begin().await.map_err(db)?;
+    task.lock(&mut tx).await.map_err(db)?;
+    let now = (state.clock)().timestamp_millis().max(1);
+    let withdrawn = sqlx::query(
+        "INSERT INTO delivery_admission_withdrawals(operation_id,hold_id,reason,actor,recorded_at_ms)
+         VALUES($1,$2,$3,'{\"kind\":\"aq\"}',$4) ON CONFLICT DO NOTHING",
+    )
+    .bind(Uuid::new_v5(&hold, b"aq.delivery-hold-ended"))
+    .bind(hold)
+    .bind(format!("AQ: the hold ended by itself: {happened}."))
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .map_err(db)?;
+    if withdrawn.rows_affected() == 0 {
+        return Ok(false);
+    }
+    look_again(&mut tx, task, now).await?;
+    tx.commit().await.map_err(db)?;
+    Ok(true)
 }

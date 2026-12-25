@@ -49,6 +49,8 @@ async fn ready_with_stop_reason(
     };
     let report = ResultReport {
         agent_turns: None,
+        provider_limit: None,
+        started_head: None,
         schema_version: 1,
         operation_id: Uuid::new_v4(),
         identity: WorkerIdentity { node_id, boot_id },
