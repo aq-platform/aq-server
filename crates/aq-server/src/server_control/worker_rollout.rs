@@ -500,11 +500,20 @@ async fn held_slots(
         // A stale report, or one from the boot before the update, says nothing
         // about the build that runs now.
         if let (Fresh, Some(report)) = (seen.state, seen.report) {
-            let count = report.unavailable.len() as u32;
-            held.entry(machine).or_default().insert(node, count);
+            held.entry(machine)
+                .or_default()
+                .insert(node, held_count(&report));
         }
     }
     Ok(held)
+}
+
+/// The slots of `report` that refuse work. A slot finishing its attempt
+/// (the worker's `finishing_attempt`) is working: the worker lists it only so
+/// the server does not read it as free, and every healthy build reports it.
+fn held_count(report: &aq_dashboard_contract::SlotAvailabilityReport) -> u32 {
+    let held = report.unavailable.iter();
+    held.filter(|slot| slot.code != "finishing_attempt").count() as u32
 }
 
 /// R33: while a rollout is open, one node of the last machine still to be
@@ -738,6 +747,30 @@ mod tests {
         assert_eq!(rollout.state, "rolled_back");
         assert!(rollout.targets[1].update.is_none());
         assert!(spool.pending().unwrap().is_empty());
+    }
+
+    /// A healthy build lists the slots that are finishing an attempt; they
+    /// are no reason to roll it back.
+    #[test]
+    fn a_slot_finishing_its_attempt_is_not_held() {
+        let slot = |slot, code: &str| aq_dashboard_contract::UnavailableSlot {
+            slot,
+            code: code.into(),
+            since_ms: 1,
+            identity: None,
+        };
+        let report = aq_dashboard_contract::SlotAvailabilityReport {
+            node_id: Uuid::new_v4(),
+            boot_id: Uuid::new_v4(),
+            observed_at_ms: 2,
+            unavailable: vec![
+                slot(1, "finishing_attempt"),
+                slot(2, "recovery_exhausted"),
+                slot(3, "finishing_attempt"),
+            ],
+            recovery_incidents: Vec::new(),
+        };
+        assert_eq!(held_count(&report), 1);
     }
 
     #[tokio::test]
