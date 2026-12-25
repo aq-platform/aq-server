@@ -1444,7 +1444,9 @@ mod standing_health {
     /// Each item is found at its Setting and names the command that clears it.
     #[test]
     fn each_check_is_found_at_its_setting_and_names_what_clears_it() {
-        let found = found(&settings(), unhealthy(), Scope::Global);
+        let mut reclaiming = settings();
+        reclaiming.limits.reclaim_interval_ms = 600_000;
+        let found = found(&reclaiming, unhealthy(), Scope::Global);
         let detail = |cause: &str, part: &str| {
             let all: Vec<&String> = found
                 .iter()
@@ -1545,9 +1547,8 @@ mod standing_health {
         let left = found(&off, unhealthy(), Scope::Global);
         assert_eq!(left.len(), 1, "only R's lost run is left: {left:#?}");
         assert_eq!((lost, questions), (2, 1));
-        let mut no_reclaim = settings();
-        no_reclaim.limits.reclaim_interval_ms = 0;
-        let found = found(&no_reclaim, unhealthy(), Scope::Global);
+        // No reclaim is ordered by default.
+        let found = found(&settings(), unhealthy(), Scope::Global);
         let central = found.iter().find(|f| f.1.starts_with("central")).unwrap();
         assert!(
             central

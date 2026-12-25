@@ -6,7 +6,8 @@
 //!   is under the Setting it writes an order into the host spool
 //!   ([`aq_host_control::reclaim`]) with the policy from the Settings
 //!   (`reclaim_dumps_kept`, `reclaim_old_ms`), at most one every
-//!   `reclaim_interval_ms`, and stores the host's answer in `disk_reclaims`.
+//!   `reclaim_interval_ms` (0, the default, orders none), and stores the
+//!   host's answer in `disk_reclaims`.
 //!   The standing health check prints that answer with the disk finding.
 //! - **A worker machine.** A worker holds the stopped sandbox containers and
 //!   the server knows which attempts still hold their task, so the worker

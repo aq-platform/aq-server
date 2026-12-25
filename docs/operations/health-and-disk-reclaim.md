@@ -2,8 +2,8 @@
 
 Self-repair plan tasks R25 and R34. Several states went unnoticed for days in
 December 2026 because nothing looked for them. The standing health check
-looks for them on every supervisor digest, and at its disk threshold AQ
-deletes what is safe and reports what is left.
+looks for them on every supervisor digest. At its disk threshold AQ can also
+delete what is safe and report what is left; that half is off by default.
 
 ## The health check
 
@@ -41,9 +41,13 @@ Known limits:
 
 ## Disk reclaim on the server's host
 
-Every 5 s the server compares its own disk sample with
-`health_disk_free_bytes`. Under it, and at most once every
-`reclaim_interval_ms` (10 minutes; 0 = no orders), it writes an order into the
+Off by default: `reclaim_interval_ms` is 0 and AQ orders nothing. Before
+switching it on, read the first known limit below: the disk that causes an
+order has to be the disk the reclaim can free.
+
+With `reclaim_interval_ms` above 0 (for example 600000, 10 minutes), the
+server compares its own disk sample with `health_disk_free_bytes` every 5 s.
+Under it, and at most once per interval, it writes an order into the
 host-control spool: `<spool>/requests/<operation_id>.reclaim`. `aq-host-control`
 carries it out and answers in `<spool>/receipts/<operation_id>.reclaim`. The
 server stores the order and the answer in `disk_reclaims` (the newest 1000),

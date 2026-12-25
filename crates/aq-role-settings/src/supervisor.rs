@@ -167,7 +167,8 @@ limits! {
     /// `sandbox_headroom_bytes`, below which no agent starts.
     health_disk_free_bytes: 64 * GIB, 0, i64::MAX as u64;
     /// The least time from one disk reclaim order to the next; 0 orders none.
-    reclaim_interval_ms: 600_000, 0, WEEK_MS;
+    /// Off (0) by default: AQ deletes nothing on the host until it is switched on.
+    reclaim_interval_ms: 0, 0, WEEK_MS;
     /// Pre-deploy database dumps a reclaim keeps in each dump folder, newest
     /// first; 0 deletes none.
     reclaim_dumps_kept: 3, 0, 1000;

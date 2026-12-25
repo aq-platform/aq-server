@@ -887,6 +887,26 @@ async fn the_standing_health_check_reads_each_item_and_names_what_clears_it() {
         .execute(&mut *tx)
         .await
         .unwrap();
+    // Malformed reports of other workers are skipped and hide nothing.
+    for report in [
+        json!({"disk_free_bytes": "low", "slot_availability": {"observed_at_ms": NOW, "unavailable": "none"}}),
+        json!({"disk_free_bytes": null, "slot_availability": {"observed_at_ms": NOW, "unavailable": [
+            {"slot": "one", "code": "held", "since_ms": 1}, {"slot": 1, "since_ms": 1}, 7]}}),
+    ] {
+        let node = Uuid::new_v4();
+        sqlx::query("INSERT INTO nodes(id,name,credential_hash,worker_version,protocol_version,enrolled_at) VALUES($1,$1::text,$1::text,'0.5.1',1,now())")
+            .bind(node)
+            .execute(&mut *tx).await.unwrap();
+        sqlx::query(
+            "INSERT INTO node_machine_reports(node_id,report,received_at_ms) VALUES($1,$2,$3)",
+        )
+        .bind(node)
+        .bind(report)
+        .bind(NOW)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
     sqlx::query("INSERT INTO node_storage_reports(subject,used_bps,report,observed_at_ms) VALUES('central',9000,$1,$2)")
         .bind(json!({"disk_free_bytes": 40 * GIB})).bind(NOW)
         .execute(&mut *tx).await.unwrap();
@@ -982,7 +1002,8 @@ async fn the_standing_health_check_reads_each_item_and_names_what_clears_it() {
         "{found:#?}"
     );
     assert!(
-        detail("disk space low", "central").contains("AQ has not ordered a reclaim yet"),
+        detail("disk space low", "central")
+            .contains("AQ orders no reclaim while reclaim_interval_ms is 0"),
         "{found:#?}"
     );
 

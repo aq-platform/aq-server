@@ -101,13 +101,18 @@ JOIN LATERAL (SELECT x.head FROM default_branch_checks x WHERE x.project_id=c.pr
  ORDER BY x.observed_at_ms DESC,x.head LIMIT 1) m ON m.head<>r.commit
 ORDER BY c.observed_at_ms,r.program,r.subject LIMIT $2";
 
+/// A malformed report is skipped, here and in [`DISKS`]: it must not fail the
+/// whole digest.
 const SLOTS: &str = "
 SELECT n.id,n.name,(u->>'slot')::bigint AS slot,u->>'code' AS code,u#>>'{identity,attempt_id}' AS attempt,
  (u->>'since_ms')::bigint AS since_ms,
  (r.report#>>'{slot_availability,observed_at_ms}')::bigint-(u->>'since_ms')::bigint AS held_ms
 FROM node_machine_reports r JOIN nodes n ON n.id=r.node_id
-CROSS JOIN LATERAL jsonb_array_elements(r.report#>'{slot_availability,unavailable}') u
-WHERE n.revoked_at IS NULL AND r.received_at_ms>=$1
+CROSS JOIN LATERAL jsonb_array_elements(CASE jsonb_typeof(r.report#>'{slot_availability,unavailable}')
+ WHEN 'array' THEN r.report#>'{slot_availability,unavailable}' ELSE '[]' END) u
+WHERE n.revoked_at IS NULL AND r.received_at_ms>=$1 AND u->>'code' IS NOT NULL
+ AND pg_input_is_valid(r.report#>>'{slot_availability,observed_at_ms}','bigint')
+ AND pg_input_is_valid(u->>'slot','bigint') AND pg_input_is_valid(u->>'since_ms','bigint')
 ORDER BY since_ms,n.id,slot LIMIT $2";
 
 /// Settled since `$1`. A stop that states no turn count may have had one;
@@ -139,7 +144,8 @@ SELECT * FROM (SELECT DISTINCT ON (subject) subject,free_bytes,received_at_ms FR
  SELECT 'machine '||COALESCE(r.report#>>'{machine,key}',n.name) AS subject,
   (r.report->>'disk_free_bytes')::bigint AS free_bytes,r.received_at_ms
  FROM node_machine_reports r JOIN nodes n ON n.id=r.node_id
- WHERE n.revoked_at IS NULL AND r.received_at_ms>=$1 AND r.report?'disk_free_bytes') m
+ WHERE n.revoked_at IS NULL AND r.received_at_ms>=$1
+  AND pg_input_is_valid(r.report->>'disk_free_bytes','bigint')) m
  ORDER BY subject,free_bytes) machines
 LIMIT $2";
 

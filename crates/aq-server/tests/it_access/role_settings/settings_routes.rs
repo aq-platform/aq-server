@@ -254,7 +254,7 @@ async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
     let health = json!({
         "health_build_behind_ms": 86400000, "health_slot_held_ms": 3600000,
         "health_lost_work_ms": 86400000, "health_disk_free_bytes": 68719476736u64,
-        "reclaim_interval_ms": 600000, "reclaim_dumps_kept": 3, "reclaim_old_ms": 86400000});
+        "reclaim_interval_ms": 0, "reclaim_dumps_kept": 3, "reclaim_old_ms": 86400000});
     for (name, default) in health.as_object().unwrap() {
         defaults[name] = default.clone();
     }

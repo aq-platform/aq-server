@@ -24,7 +24,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 const GIB: u64 = 1 << 30;
-/// The default `reclaim_interval_ms`.
+/// The `reclaim_interval_ms` this test switches on; the default is 0, off.
 const INTERVAL: i64 = 600_000;
 
 async fn central_free(pool: &PgPool, free: u64, now: i64) {
@@ -50,6 +50,20 @@ async fn orders(pool: &PgPool) -> Vec<(Uuid, Value, Option<Value>)> {
     .unwrap()
 }
 
+async fn set_interval(pool: &PgPool, owner: Uuid, interval_ms: u64, now: i64) {
+    let (limits, revision) = settings::supervisor_limits(pool).await.unwrap();
+    let limits = SupervisorLimits {
+        reclaim_interval_ms: interval_ms,
+        ..limits
+    };
+    settings::save_supervisor_limits(
+        settings::Writer::new(pool, owner, now).edit(revision, Uuid::new_v4()),
+        &limits,
+    )
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn a_low_disk_orders_one_reclaim_per_interval_and_the_health_check_reports_the_answer() {
     let db = TestDb::create().await;
@@ -58,6 +72,21 @@ async fn a_low_disk_orders_one_reclaim_per_interval_and_the_health_check_reports
     let spool = tempfile::tempdir().unwrap();
     // The host half reads the real clock for an order's expiry.
     let now = chrono::Utc::now().timestamp_millis();
+
+    central_free(&pool, 40 * GIB, now).await;
+    disk_reclaim::tick(&pool, spool.path(), now).await.unwrap();
+    assert!(orders(&pool).await.is_empty(), "off by default");
+    let owner = store
+        .bootstrap_owner(
+            "owner@localhost",
+            "dev",
+            "owner@localhost",
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    set_interval(&pool, owner.id, INTERVAL as u64, now).await;
 
     central_free(&pool, 100 * GIB, now).await;
     disk_reclaim::tick(&pool, spool.path(), now).await.unwrap();
@@ -166,27 +195,7 @@ async fn a_low_disk_orders_one_reclaim_per_interval_and_the_health_check_reports
     assert_eq!(ordered[2].2, None);
 
     // 0 switches the orders off.
-    let owner = store
-        .bootstrap_owner(
-            "owner@localhost",
-            "dev",
-            "owner@localhost",
-            chrono::Utc::now(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    let (_, revision) = settings::supervisor_limits(&pool).await.unwrap();
-    let off = SupervisorLimits {
-        reclaim_interval_ms: 0,
-        ..SupervisorLimits::default()
-    };
-    settings::save_supervisor_limits(
-        settings::Writer::new(&pool, owner.id, now).edit(revision, Uuid::new_v4()),
-        &off,
-    )
-    .await
-    .unwrap();
+    set_interval(&pool, owner.id, 0, now).await;
     disk_reclaim::tick(&pool, spool.path(), now + 9 * INTERVAL)
         .await
         .unwrap();
@@ -266,7 +275,7 @@ async fn platform_diagnostics_returns_the_standing_health_findings() {
         health[0]["detail"]
             .as_str()
             .unwrap()
-            .contains("AQ has not ordered a reclaim yet"),
+            .contains("AQ orders no reclaim while reclaim_interval_ms is 0"),
         "{health}"
     );
 }
