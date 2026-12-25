@@ -405,10 +405,18 @@ aq --json server logs --source worker-main --lines 100
 ```
 
 A source that cannot be read (not configured, a stopped service manager, a
-machine that is asleep) answers `available: false` with the `reason`. The
-command itself fails only with `not_configured` (no `[host_control]`) or
-`host_unavailable` (no answer from `aq-host-control` in 30 s). Logs are read
-beside the operations, so they answer while a deploy runs.
+machine that is asleep, a command that runs longer than 8 s) answers
+`available: false` with the `reason`. Each request is answered on its own, at
+most four reads at once, so a source that hangs never holds up a listing or
+another source. A listing also returns `unavailable`: the sources whose last
+read failed, with the reason, or whose read has not ended. The command itself
+fails only with `not_configured` (no `[host_control]`), `host_unavailable` (the
+request cannot be written to the spool) or `host_timeout` (no answer from
+`aq-host-control` in 11 s, within the route's 15 s request deadline). The
+`host_timeout` message names the stage: host control did not take the request
+(it is stopped or an older build) or took it and did not answer, and the
+source. Logs are read beside the operations, so they answer while a deploy
+runs.
 
 Add `[server_logs]` only once both the `current` and `fallback` release copies
 know it: an older `aq-host-control` refuses a host file with an unknown section.

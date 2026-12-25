@@ -27,12 +27,20 @@ pub(super) async fn read(
         let message = "this server has no [host_control] section";
         return unavailable(ErrorCode::NotConfigured, message);
     };
+    // `logs::read` waits less than this route's request deadline, so a host
+    // that does not answer gets this error, which names the stage and the
+    // source, and not the deadline's generic refusal.
     match logs::read(&host.spool_dir, params.source, params.lines).await {
         Ok(answer) => Json(answer).into_response(),
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+            tracing::warn!(%error, "a host log read timed out");
+            let message = format!("timed out: {error}; nothing changed, retry the read");
+            unavailable(ErrorCode::HostTimeout, &message)
+        }
         Err(error) => {
             tracing::warn!(%error, "cannot read a host log");
-            let message = "host control did not answer; it may be stopped or an older build";
-            unavailable(ErrorCode::HostUnavailable, message)
+            let message = format!("cannot hand the log request to host control: {error}");
+            unavailable(ErrorCode::HostUnavailable, &message)
         }
     }
 }
