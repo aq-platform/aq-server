@@ -121,7 +121,66 @@ pub(crate) async fn assess_checkpoint_continuation(
     {
         return Ok(Assessment::Blocked(aq_machine_control::fresh::HANDOFF_HOLD));
     }
+    // Task be0615fc: a replacement whose retained base is in neither central aq-git nor the
+    // remote is an owner hold, never refused on every poll.
+    if let Assessment::Replace(_) = &assessment
+        && retained_source_unrecoverable(conn, task).await?
+    {
+        return Ok(Assessment::Blocked(aq_machine_control::fresh::SOURCE_HOLD));
+    }
     Ok(assessment)
+}
+
+/// The offer path's last refusal of `task`'s replacement said its retained base can never be
+/// recovered (`source_observation` with reason `retained_source_unrecoverable`): the base is not
+/// held by its retention handle and neither central aq-git nor the predecessor's task branch on
+/// the remote has it. The refusal is kept until an offer of the task is published, or an owner
+/// fresh start removes it ([`clear_unrecoverable_source_in`]).
+pub(crate) async fn retained_source_unrecoverable(
+    conn: &mut sqlx::PgConnection,
+    task: Uuid,
+) -> Result<bool, AppError> {
+    // task_offer_refusals arrived with migration 0134.
+    let version: String =
+        sqlx::query_scalar("SELECT value FROM meta WHERE key='state_format_version'")
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(internal)?;
+    if version.parse::<u32>().map_err(internal)? < 134 {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM task_offer_refusals WHERE task_id=$1
+           AND refusal->>'code'='source_observation' AND refusal->>'reason'=$2)",
+    )
+    .bind(task)
+    .bind(UNRECOVERABLE_SOURCE)
+    .fetch_one(conn)
+    .await
+    .map_err(internal)
+}
+/// The serialized [`aq_role_settings::refusals::SourceFailure::RetainedSourceUnrecoverable`].
+const UNRECOVERABLE_SOURCE: &str = "retained_source_unrecoverable";
+/// The receipt type of an owner fresh start that ended an unrecoverable retained source; its id
+/// is the released predecessor.
+pub const UNRECOVERABLE_SOURCE_RECEIPT: &str = "unrecoverable_source";
+
+/// An owner's fresh start ends the unrecoverable source refusal: the next attempt is a first
+/// attempt from the project's current source.
+async fn clear_unrecoverable_source_in(
+    conn: &mut sqlx::PgConnection,
+    task: Uuid,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "DELETE FROM task_offer_refusals WHERE task_id=$1
+           AND refusal->>'code'='source_observation' AND refusal->>'reason'=$2",
+    )
+    .bind(task)
+    .bind(UNRECOVERABLE_SOURCE)
+    .execute(conn)
+    .await
+    .map_err(internal)?;
+    Ok(())
 }
 
 /// The hold of a task whose independent delivery decision has a Graph
@@ -466,6 +525,13 @@ async fn release_in(
     {
         return Err(AppError::Conflict("handoff hold changed".into()));
     }
+    if fresh.is_some_and(|f| f.hold_code == aq_machine_control::fresh::SOURCE_HOLD)
+        && !retained_source_unrecoverable(&mut tx, task).await?
+    {
+        return Err(AppError::Conflict(
+            "unrecoverable retained source hold changed".into(),
+        ));
+    }
     if locked.predecessor != replacement.predecessor
         || (owner_operation.is_some()
             && aq_machine_control::owner_retry::predecessor(&mut tx, task)
@@ -520,6 +586,9 @@ async fn release_in(
         recorded.await.map_err(internal)?;
         if f.hold_code == aq_machine_control::fresh::HANDOFF_HOLD {
             super::handoff::clear_hold_in(&mut tx, task).await?;
+        }
+        if f.hold_code == aq_machine_control::fresh::SOURCE_HOLD {
+            clear_unrecoverable_source_in(&mut tx, task).await?;
         }
     }
     let created = if let Some(operation) = owner_operation {
@@ -653,6 +722,11 @@ pub async fn retained_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_unrecoverable_source_refusal_reads_as_its_serialized_reason() {
+        let reason = aq_role_settings::refusals::SourceFailure::RetainedSourceUnrecoverable;
+        assert_eq!(serde_json::json!(reason), UNRECOVERABLE_SOURCE);
+    }
     #[tokio::test]
     async fn replacement_sql_matches_migrated_schema() {
         let db = crate::test_support::TestDb::create().await;

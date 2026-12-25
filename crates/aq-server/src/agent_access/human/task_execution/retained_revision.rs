@@ -1,6 +1,7 @@
 //! The retained retry's Graph revision uses its durable, immutable retry request
 //! as the replay source. Response loss repeats the same idempotency key and body.
 use super::*;
+use crate::source_retention::task_ref::TaskRef;
 
 pub(super) async fn record(
     state: &AppState,
@@ -95,20 +96,107 @@ pub(super) async fn applies(state: &AppState, operation: Uuid) -> Result<bool> {
     .map_err(crate::error::db)
 }
 
-/// Refuse permanent input gaps before recording any budget or release effect.
+/// The refusal of a retry whose task ref is absent and whose retained checkpoint can recreate
+/// it, but central Git could not be read or updated now: the same retry recreates it.
+pub(super) const TASK_REF_UNAVAILABLE: &str = "retained_integration_task_ref_unavailable";
+/// The refusal of a retry whose task ref is absent and whose retained checkpoint is gone or
+/// does not match: only a fresh retry (`fresh=true`, an unrecoverable handoff) moves the task.
+pub(super) const TASK_REF_UNRECOVERABLE: &str = "retained_integration_task_ref_unrecoverable";
+/// Blocking refs of a missing task ref: the retained source transfer (or the task, when the
+/// attempt has none) and whether its artifact can recreate the ref.
+const SOURCE_RECOVERABLE: &str = "retained_source_recoverable";
+const SOURCE_UNVERIFIED: &str = "retained_source_unverified";
+const SOURCE_UNRECOVERABLE: &str = "retained_source_unrecoverable";
+
+/// The outcome of a retry refused for its missing task ref, naming whether the retained
+/// artifact can recreate it and the command that does (`task.retry`; `fresh=true` when the
+/// artifact is gone).
+fn missing_ref(task: Uuid, recovery: &TaskRef) -> Option<Outcome> {
+    let (code, kind, transfer) = match recovery {
+        TaskRef::Present | TaskRef::Restored { .. } => return None,
+        TaskRef::Pending {
+            transfer,
+            verified: true,
+        } => (TASK_REF_UNAVAILABLE, SOURCE_RECOVERABLE, transfer),
+        TaskRef::Pending { transfer, .. } => (TASK_REF_UNAVAILABLE, SOURCE_UNVERIFIED, transfer),
+        TaskRef::Unrecoverable { transfer } => {
+            (TASK_REF_UNRECOVERABLE, SOURCE_UNRECOVERABLE, transfer)
+        }
+    };
+    let subject = transfer.unwrap_or(task);
+    tracing::info!(%task, code, kind, %subject, "retained integration retry refused: its task ref is missing");
+    Some(Outcome::refused(code).blocked_by(
+        vec![existing::entity(kind, subject, None)],
+        Some("task.retry"),
+    ))
+}
+
+/// The retained integration of `task` in `project`'s current binding and its central task
+/// ref: whether it is there, recreated now (`restore`), or recoverable at all. `None` when the
+/// task has no current retained integration in this binding.
+async fn task_ref(
+    state: &AppState,
+    project: Uuid,
+    task: Uuid,
+    restore: bool,
+) -> Result<Option<TaskRef>> {
+    let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
+    let plan = crate::profiled_execution::local_integration::active(&mut conn, task).await?;
+    let predecessor = owner_retry::predecessor(&mut conn, task)
+        .await
+        .map_err(|_| AppError::Internal)?;
+    let Some(plan) = plan else {
+        return Ok(None);
+    };
+    let generation =
+        aq_delivery::binding_refs::current(&mut *conn, plan.repository, plan.generation)
+            .await
+            .map_err(crate::error::db)?;
+    drop(conn);
+    let binding = crate::project_bindings::current(state, project)
+        .await?
+        .binding;
+    if plan.project != project
+        || plan.repository != binding.repository_id
+        || generation != binding.repository_binding_generation
+    {
+        return Ok(None);
+    }
+    let target = aq_delivery::commands::GitTarget {
+        repository_id: plan.repository,
+        binding_generation: generation,
+    };
+    let recovery = crate::source_retention::task_ref::recover;
+    Ok(Some(
+        recovery(state, (task, predecessor), &target, restore).await?,
+    ))
+}
+
+/// Whether `task`'s retained integration can never resume: its task ref is absent from
+/// central aq-git and no retained checkpoint can recreate it. Writes nothing.
+pub(super) async fn unrecoverable(state: &AppState, project: Uuid, task: Uuid) -> Result<bool> {
+    Ok(matches!(
+        task_ref(state, project, task, false).await?,
+        Some(TaskRef::Unrecoverable { .. })
+    ))
+}
+
+/// Refuse permanent input gaps before recording any budget or release effect. A task ref
+/// central aq-git lost is first recreated from the retained checkpoint it was pushed from.
 pub(super) async fn refusal(
     state: &AppState,
     project: Uuid,
     task: Uuid,
     raw: &Value,
-) -> Result<Option<&'static str>> {
+) -> Result<Option<Outcome>> {
+    let refused = |code| Ok(Some(Outcome::refused(code)));
     let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
     if !crate::profiled_execution::local_integration::retries_available(&mut conn).await? {
-        return Ok(Some("retained_integration_retry_unavailable"));
+        return refused("retained_integration_retry_unavailable");
     }
     let plan = crate::profiled_execution::local_integration::active(&mut conn, task).await?;
     let Some(plan) = plan else {
-        return Ok(Some("retained_integration_input_unavailable"));
+        return refused("retained_integration_input_unavailable");
     };
     let generation =
         aq_delivery::binding_refs::current(&mut *conn, plan.repository, plan.generation)
@@ -123,7 +211,7 @@ pub(super) async fn refusal(
         || generation != binding.repository_binding_generation
         || plan.task.workspace_id != binding.graph_workspace_id
     {
-        return Ok(Some("retained_integration_repository_changed"));
+        return refused("retained_integration_repository_changed");
     }
     let revision = aq_admission::TaskRevision {
         workspace_id: binding.graph_workspace_id,
@@ -135,7 +223,7 @@ pub(super) async fn refusal(
         .scheduling_context_latest(&revision, state)
         .await;
     let Ok(context) = context else {
-        return Ok(Some("retained_integration_context_unavailable"));
+        return refused("retained_integration_context_unavailable");
     };
     let edges = context.context["edges"]
         .as_array()
@@ -144,21 +232,14 @@ pub(super) async fn refusal(
         aq_profiled_state::task_content::of(&task.to_string(), &context.context["node"], edges)
     });
     if content.as_ref() != Some(&plan.original_content) {
-        return Ok(Some("retained_integration_task_changed"));
+        return refused("retained_integration_task_changed");
     }
-    let Some(retention) = &state.source_retention else {
-        return Ok(Some("retained_integration_task_ref_unavailable"));
-    };
-    let target = aq_delivery::commands::GitTarget {
-        repository_id: plan.repository,
-        binding_generation: generation,
-    };
-    let head = aq_delivery::commands::SocketGit::new(&retention.config.git_socket)
-        .show_ref(&target, &aq_delivery::commands::task_branch(task))
-        .await
-        .ok()
-        .flatten();
-    Ok(head
-        .is_none()
-        .then_some("retained_integration_task_ref_unavailable"))
+    if state.source_retention.is_none() {
+        return refused(TASK_REF_UNAVAILABLE);
+    }
+    match task_ref(state, project, task, true).await? {
+        Some(recovery) => Ok(missing_ref(task, &recovery)),
+        // The integration changed after the checks above: nothing was written.
+        None => refused(TASK_REF_UNAVAILABLE),
+    }
 }

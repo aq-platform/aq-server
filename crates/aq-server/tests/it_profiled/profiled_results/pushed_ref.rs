@@ -9,13 +9,15 @@ use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 /// A synthetic aq-git that answers `ref.show` with `head` for `task_ref`
-/// (and nothing for any other ref) and counts its calls.
+/// (and nothing for any other ref), or with the aq-git `error` object while
+/// one is set, and counts its calls.
 fn ref_show_peer(
     socket: std::path::PathBuf,
     task_ref: String,
     head: Arc<Mutex<Option<String>>>,
     retention: Arc<Mutex<Option<Value>>>,
     generation: Arc<Mutex<Option<u64>>>,
+    error: Arc<Mutex<Option<Value>>>,
 ) -> Arc<Mutex<usize>> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let calls = Arc::new(Mutex::new(0));
@@ -30,6 +32,18 @@ fn ref_show_peer(
             let mut line = String::new();
             reader.read_line(&mut line).await.unwrap();
             let request: Value = serde_json::from_str(&line).unwrap();
+            let refused = (request["operation"] == "ref.show")
+                .then(|| error.lock().unwrap().clone())
+                .flatten();
+            if let Some(error) = refused {
+                *counted.lock().unwrap() += 1;
+                let reply = json!({"protocol_version": 1, "request_id": request["request_id"],
+                    "ok": false, "error": error});
+                let mut bytes = serde_json::to_vec(&reply).unwrap();
+                bytes.push(b'\n');
+                reader.get_mut().write_all(&bytes).await.unwrap();
+                continue;
+            }
             let result = if request["operation"] == "retention.inspect" {
                 let result = retention
                     .lock()
@@ -104,6 +118,8 @@ pub(crate) struct TaskRef {
     pub retention: Arc<Mutex<Option<Value>>>,
     /// aq-git's binding generation; it refuses any other (`None`: accepts all).
     pub generation: Arc<Mutex<Option<u64>>>,
+    /// The aq-git error object `ref.show` answers with while set.
+    pub error: Arc<Mutex<Option<Value>>>,
     _directory: tempfile::TempDir,
 }
 impl TaskRef {
@@ -135,12 +151,14 @@ pub(crate) async fn task_ref(f: &mut Fixture, report: &mut ResultReport) -> Task
     let at = Arc::new(Mutex::new(None));
     let retention = Arc::new(Mutex::new(None));
     let generation = Arc::new(Mutex::new(None));
+    let error = Arc::new(Mutex::new(None));
     let calls = ref_show_peer(
         socket.clone(),
         task_ref.clone(),
         at.clone(),
         retention.clone(),
         generation.clone(),
+        error.clone(),
     );
     crate::common::set_source_limits(&f.db.pool().await, 1048576, 1048576).await;
     f.state.source_retention = Some(Arc::new(
@@ -164,6 +182,7 @@ pub(crate) async fn task_ref(f: &mut Fixture, report: &mut ResultReport) -> Task
         calls,
         retention,
         generation,
+        error,
         _directory: directory,
     }
 }
