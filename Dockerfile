@@ -103,7 +103,8 @@ COPY --from=build /out/aq-server /usr/local/bin/aq-server
 # The host's side of server.deploy ships with the release it deploys; the host
 # copies this directory out once the release is healthy (scripts/release.py).
 COPY scripts/release.py scripts/roll.py scripts/log-build.py scripts/deploy.py scripts/release-pair.py \
-     scripts/release-images.py scripts/Dockerfile.supervisor-release /usr/share/agent-q/host-control/
+     scripts/release-images.py scripts/worker-rollout.py scripts/Dockerfile.supervisor-release \
+     /usr/share/agent-q/host-control/
 COPY --from=build /out/aq-host-control /usr/share/agent-q/host-control/aq-host-control
 COPY --from=aq-git-build /out/aq-git /usr/local/bin/aq-git
 COPY --from=aq-git-build /out/aq-git-build.json /usr/share/agent-q/aq-git-build.json

@@ -26,7 +26,9 @@ rollback = ["/usr/local/bin/aq-host-rollback"]   # same, with $AQ_HOST_PREVIOUS_
 # also supplies the locked restart path for this installation.
 # image_deploy = ["/usr/bin/python3", "-I", "/srv/aq/deploy.py"]
 # Runs only the one worker receiver/machine in the requested rollout step.
-# worker_update = ["/usr/bin/python3", "-I", "/srv/aq/worker-rollout.py", "--deployer", "/srv/aq/ms1-worker-deploy.py"]
+# worker-rollout.py ships with each release (scripts_dir below); the worker
+# deployer it drives is installed from the worker's own repository.
+# worker_update = ["/usr/bin/python3", "-I", "/var/lib/aq/host-control/scripts/current/worker-rollout.py", "--deployer", "/srv/aq/ms1-worker-deploy.py"]
 # Optional: after a failed step ($AQ_HOST_STEP) or health check (health), print
 # the probe result and log tail for the receipt.
 # logs   = ["journalctl", "--user", "-u", "aq-server", "-n", "40", "--no-pager"]

@@ -97,12 +97,14 @@ class ConfigTests(unittest.TestCase):
             (root / "fleet/manager.json").write_text("{}")
             text = (SCRIPTS.parent / "deploy/release.example.toml").read_text()
             (root / "release.toml").write_text(re.sub("(?m)^fleet_dir = .*$", f'fleet_dir = "{root}/fleet"', text))
-            for missing in (None, "release-images.py"):
+            for missing in (None, "release-images.py", "worker-rollout.py"):
                 if missing:
-                    (root / "copy" / missing).unlink()
+                    (root / "copy" / missing).rename(root / "aside")
                 done = subprocess.run([sys.executable, "-I", root / "copy/release.py", "--config", root / "release.toml", "check"],
                                       env={"PATH": str(root / "bin")}, capture_output=True, text=True, cwd=root)
                 self.assertEqual(done.returncode == 0, missing is None, done.stderr)
+                if missing:
+                    (root / "aside").rename(root / "copy" / missing)
 
 
 class BuildTests(Host):

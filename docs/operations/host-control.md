@@ -265,8 +265,9 @@ start writes a failed receipt for it rather than running it again.
 `scripts/release.py` is the host's side of a deploy for a Compose server with
 a supervisor fleet. It runs `scripts/roll.py` for the fleet. Every path and
 name comes from one file, `deploy/release.example.toml`. The server image
-carries the scripts, their siblings and `aq-host-control` in
-`/usr/share/agent-q/host-control`.
+carries the scripts, their siblings, `scripts/worker-rollout.py` (the
+`worker_update` command, [below](#published-image-deployment-and-worker-rollouts))
+and `aq-host-control` in `/usr/share/agent-q/host-control`.
 
 | Step | What `release.py` does |
 | --- | --- |
@@ -279,6 +280,12 @@ carries the scripts, their siblings and `aq-host-control` in
 The expected feature set is the server image's `io.agent-q.supervisor-features`
 label. The release receipt, the supervisor base and the fleet image must carry
 the same one. No script names a feature.
+
+The canary must be `running` before its upgrade and prove itself after it.
+Another supervisor that is not `running` (`crashlooping`, say) is upgraded all
+the same and not verified, so that it cannot block the deploy that may repair
+it. The activation log says so in an `aq-rollout-note:` line and the
+installation's supervisors get the same text as a message.
 
 A fleet manager whose recorded server differs from the live one does not
 refuse a deploy. The deploy rolls both, so they agree again. A deploy of the
@@ -294,6 +301,9 @@ disk:
   and the new release's copy becomes `current`;
 - after a failure, the two change places. A copy with broken scripts costs
   one deploy, and the fix ships with the other copy.
+
+A `rollback` command that fails is run once more through `fallback`, the copy
+that last carried a deploy out, when there is one.
 
 A copy becomes `current` only if its `aq-host-control --check` passes with this
 host's file. The daemon then replaces itself with the current copy's, keeping
@@ -320,8 +330,13 @@ activate = ["/usr/bin/python3", "/var/lib/aq/host-control/scripts/current/releas
 restart  = ["/usr/bin/python3", "/var/lib/aq/host-control/scripts/current/release.py", "--config", "/etc/aq/release.toml", "restart"]
 rollback = ["/usr/bin/python3", "/var/lib/aq/host-control/scripts/current/release.py", "--config", "/etc/aq/release.toml", "rollback"]
 refresh  = ["/usr/bin/python3", "/var/lib/aq/host-control/scripts/current/release.py", "--config", "/etc/aq/release.toml", "refresh"]
-logs     = ["/usr/bin/docker", "logs", "--tail", "40", "aq-server-1"]
+worker_update = ["/usr/bin/python3", "-I", "/var/lib/aq/host-control/scripts/current/worker-rollout.py", "--deployer", "/srv/aq/ms1-worker-deploy.py"]
 ```
+
+`worker_update` is needed only for [worker rollouts](#published-image-deployment-and-worker-rollouts).
+A `logs` command (the server's `docker logs --tail 40`, say) is optional. It
+runs after every failed step, a failed build included, and its output shares
+the receipt's 2048 bytes with the step's own.
 
 ### First installation
 
@@ -466,8 +481,11 @@ timer, or the two will fight over which build runs.
 
 ## Published image deployment and worker rollouts
 
-For a Compose installation, configure the host daemon's `image_deploy` command
-as shown in [the host configuration](../../deploy/host-control.example.toml).
+For a Compose installation that deploys with `scripts/deploy.py`, configure the
+host daemon's `image_deploy` command as shown in
+[the host configuration](../../deploy/host-control.example.toml). It takes the
+place of `build`, `migrate`, `activate`, `rollback` and `restart`, so a host on
+the [release scripts](#release-scripts) leaves it out.
 It runs the installed `deploy.py apply --host-request` when `server.deploy`
 receives a commit on main. The script selects `sha-<commit>` in the configured
 server image repository, checks the source revision label, and pins the pulled
@@ -480,7 +498,11 @@ takes the same host lock and refuses to restart while the deployment journal
 still records an unfinished switch. A new `server.deploy` request reconciles
 that journal before it can start another deployment.
 
-Install `worker-rollout.py` and the existing `ms1-worker-deploy.py` on the host.
+`worker-rollout.py` ships with each release like the
+[release scripts](#release-scripts): point `worker_update` at
+`scripts_dir/current/worker-rollout.py`. A host without `scripts_dir` copies it
+from the server image's `/usr/share/agent-q/host-control`. Install the existing
+`ms1-worker-deploy.py` on the host; it comes from the worker's repository.
 Set the host daemon's `worker_update` command and the server's
 `host_control.worker_rollout_enabled = true`. Both deployment commands use
 the owner-controlled `server_deploy_enabled` Setting. Disable the automatic
