@@ -9,4 +9,4 @@ UPDATE delivery_git_grants g SET push_owed=true FROM task_holds h
   WHERE h.attempt_id=g.attempt_id AND h.reason='source_push_owed' AND h.cleared_at IS NULL;
 ALTER TABLE delivery_pull_requests ADD COLUMN check_runs_head text;
 SET LOCAL lock_timeout TO DEFAULT;
-UPDATE meta SET value='372' WHERE key='state_format_version';
+UPDATE meta SET value='373' WHERE key='state_format_version';

@@ -3,6 +3,9 @@ use crate::AppState;
 use aq_settings::{
     Backend, Class, Error, Member, Pattern, Read, Receipt, Shape, Unit, WriteRequest, journal,
 };
+use aq_stall_ladder::policy::{
+    DEFAULT_REPLACEMENT_CEILING, DEFAULT_SILENCE_BOUND_SECS, ExecutionPolicy, MAX_NUDGES,
+};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -13,14 +16,45 @@ pub static PATTERNS: &[Pattern] = &[Pattern {
     fields: true,
     class: Class::Global,
     value_type: "object",
-    summary: "Harness silence limit, replacement ceiling and stopped-attempt report limit used by each stall sweep",
-    grammar: "harness_silence_secs: integer seconds from 1 through 604800 (one week). \
-replacement_ceiling: stall replacements per task lineage, a non-negative integer; 0 means no ceiling. \
-report_overdue_secs: seconds a stopped attempt's worker has to report before the server settles the attempt itself, \
-from 0 through 604800; 0 means it is never overdue.",
+    summary: "The stall ladder's limits, read by each stall sweep",
+    grammar: "Every field is a non-negative integer; durations are seconds up to 604800 (one week). \
+harness_silence_secs: from 1; an attempt with no output or events for this long is stopped and its task offered again from its last pushed commit. \
+replacement_ceiling: stall replacements per task lineage; 0 means no ceiling. At the ceiling a silence stop holds the task instead. \
+evidence_window_secs: no progress for this long opens a suspected stall; 0 means lack of progress never opens one. \
+grace_secs: from 1; how long a suspected stall waits before its first nudge, and how old the newest observation may be before the attempt cannot be judged. \
+nudge_limit: nudges per attempt, up to 8; 0 means none. \
+nudge_backoff_secs: the wait between nudges, doubled after each; 0 means no wait. \
+max_deferrals: nudges that may be deferred before the owner is notified; 0 means no limit. \
+notify_grace_secs: how long after the notification the attempt is stopped; 0 means it is never stopped for lack of progress. \
+stop_confirm_secs: a stop not proven within this long holds the task; 0 means it waits for the proof. \
+long_check_secs: an open tool call younger than this explains lack of progress; 0 means one of any age does. \
+report_overdue_secs: how long a stopped attempt's worker has to report before the server settles the attempt itself; 0 means it is never overdue.",
     replaces: None,
 }];
 pub struct Store(pub PgPool);
+
+const WEEK: u64 = 604800;
+/// Every field of the unit: its name, default, and least and greatest value.
+/// The defaults are [`ExecutionPolicy::v1`]. `report_overdue_secs` is no part
+/// of that policy: the stopped-attempt sweep reads it ([`report_overdue_ms`]).
+const FIELDS: [(&str, u64, u64, u64); 11] = [
+    ("harness_silence_secs", DEFAULT_SILENCE_BOUND_SECS, 1, WEEK),
+    (
+        "replacement_ceiling",
+        DEFAULT_REPLACEMENT_CEILING as u64,
+        0,
+        u32::MAX as u64,
+    ),
+    ("evidence_window_secs", 900, 0, WEEK),
+    ("grace_secs", 300, 1, WEEK),
+    ("nudge_limit", 2, 0, MAX_NUDGES as u64),
+    ("nudge_backoff_secs", 300, 0, WEEK),
+    ("max_deferrals", 3, 0, u32::MAX as u64),
+    ("notify_grace_secs", 600, 0, WEEK),
+    ("stop_confirm_secs", 300, 0, WEEK),
+    ("long_check_secs", 3600, 0, WEEK),
+    ("report_overdue_secs", DEFAULT_REPORT_OVERDUE_SECS, 0, WEEK),
+];
 
 /// The default of `report_overdue_secs`.
 pub const DEFAULT_REPORT_OVERDUE_SECS: u64 = 1800;
@@ -53,52 +87,56 @@ impl Store {
 }
 
 fn defaults(seconds: u64) -> Value {
-    json!({
-        "harness_silence_secs": seconds,
-        "replacement_ceiling": aq_stall_ladder::policy::DEFAULT_REPLACEMENT_CEILING,
-        "report_overdue_secs": DEFAULT_REPORT_OVERDUE_SECS,
-    })
+    let mut value: Value = (FIELDS.iter())
+        .map(|(field, default, ..)| ((*field).to_owned(), json!(default)))
+        .collect::<serde_json::Map<_, _>>()
+        .into();
+    value["harness_silence_secs"] = json!(seconds);
+    value
 }
 
 fn validate(value: &Value) -> Result<(), Error> {
-    if !value["harness_silence_secs"]
-        .as_u64()
-        .is_some_and(|v| (1..=604800).contains(&v))
-    {
-        return Err(Error::invalid(
-            "global.stall_limits.harness_silence_secs",
-            "Supply integer seconds from 1 through 604800.",
-        ));
+    for (field, _, least, most) in FIELDS {
+        if !value[field]
+            .as_u64()
+            .is_some_and(|v| (least..=most).contains(&v))
+        {
+            return Err(Error::invalid(
+                &format!("global.stall_limits.{field}"),
+                format!("Supply an integer from {least} through {most}."),
+            ));
+        }
     }
-    if value["replacement_ceiling"]
-        .as_u64()
-        .is_none_or(|v| u32::try_from(v).is_err())
-    {
-        return Err(Error::invalid(
-            "global.stall_limits.replacement_ceiling",
-            "Supply a non-negative integer; 0 means no ceiling.",
-        ));
-    }
-    if value["report_overdue_secs"]
-        .as_u64()
-        .is_none_or(|v| v > 604800)
-    {
-        return Err(Error::invalid(
-            "global.stall_limits.report_overdue_secs",
-            "Supply integer seconds from 0 through 604800; 0 means never overdue.",
-        ));
-    }
-    if value.as_object().is_none_or(|v| v.len() != 3) {
+    if value.as_object().is_none_or(|v| v.len() != FIELDS.len()) {
         return Err(Error::invalid(
             "global.stall_limits",
-            "Supply harness_silence_secs, replacement_ceiling and report_overdue_secs only.",
+            "Supply every field of the unit and no other.",
         ));
     }
     Ok(())
 }
 
+/// The sweep's policy from a valid unit value.
+fn policy_of(value: &Value) -> Option<ExecutionPolicy> {
+    let secs = |field: &str| Some(value[field].as_u64()? * 1000);
+    let count = |field: &str| u32::try_from(value[field].as_u64()?).ok();
+    Some(ExecutionPolicy {
+        evidence_window_ms: secs("evidence_window_secs")?,
+        grace_ms: secs("grace_secs")?,
+        nudge_limit: count("nudge_limit")?,
+        nudge_backoff_ms: secs("nudge_backoff_secs")?,
+        max_deferrals: count("max_deferrals")?,
+        notify_grace_ms: secs("notify_grace_secs")?,
+        stop_confirm_ms: secs("stop_confirm_secs")?,
+        replacement_ceiling: count("replacement_ceiling")?,
+        long_check_ms: secs("long_check_secs")?,
+        silence_bound_ms: secs("harness_silence_secs")?,
+        ..ExecutionPolicy::v1()
+    })
+}
+
 /// Read the current setting at the sweep boundary, without caching it at startup.
-pub(crate) async fn policy(state: &AppState) -> Result<super::policy::ExecutionPolicy, Error> {
+pub(crate) async fn policy(state: &AppState) -> Result<ExecutionPolicy, Error> {
     let store = Store(state.store.pool.clone());
     store
         .seed(state.config.workers.harness_silence_secs)
@@ -107,17 +145,14 @@ pub(crate) async fn policy(state: &AppState) -> Result<super::policy::ExecutionP
         .fetch_one(&store.0)
         .await?;
     validate(&value)?;
-    Ok(super::policy::ExecutionPolicy {
-        silence_bound_ms: value["harness_silence_secs"]
-            .as_u64()
-            .ok_or(Error::Internal)?
-            * 1000,
-        replacement_ceiling: value["replacement_ceiling"]
-            .as_u64()
-            .and_then(|v| u32::try_from(v).ok())
-            .ok_or(Error::Internal)?,
-        ..super::policy::ExecutionPolicy::v1()
-    })
+    policy_of(&value).ok_or(Error::Internal)
+}
+/// The windows a read judges an attempt's observations by: the sweep's, so the
+/// two agree. The defaults stand in when the Setting cannot be read.
+pub(crate) async fn windows(state: &AppState) -> ExecutionPolicy {
+    policy(state)
+        .await
+        .unwrap_or_else(|_| ExecutionPolicy::v1())
 }
 #[async_trait]
 impl Backend for Store {
@@ -139,9 +174,7 @@ impl Backend for Store {
         Ok(Some(Read {
             value,
             revision: revision.to_string(),
-            default: Some(defaults(
-                aq_stall_ladder::policy::DEFAULT_SILENCE_BOUND_SECS,
-            )),
+            default: Some(defaults(DEFAULT_SILENCE_BOUND_SECS)),
             ..Read::default()
         }))
     }
@@ -191,40 +224,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn limits_require_both_bounded_integer_fields() {
+    fn limits_require_every_field_as_a_bounded_integer() {
         let with = |field: &str, value: Value| {
             let mut v = defaults(3600);
             v[field] = value;
             v
         };
-        for seconds in [1, 3600, 21600, 604800] {
-            assert!(validate(&with("harness_silence_secs", json!(seconds))).is_ok());
+        for (field, _, least, most) in FIELDS {
+            for bound in [least, most] {
+                assert!(validate(&with(field, json!(bound))).is_ok(), "{field}");
+            }
+            let below = least.checked_sub(1).map_or(json!(-1), |v| json!(v));
+            for invalid in [
+                below,
+                json!(most + 1),
+                json!(1.5),
+                json!("120"),
+                Value::Null,
+            ] {
+                assert!(validate(&with(field, invalid)).is_err(), "{field}");
+            }
         }
-        for ceiling in [0, 1, 2, u64::from(u32::MAX)] {
-            assert!(validate(&with("replacement_ceiling", json!(ceiling))).is_ok());
-        }
-        for seconds in [0, 1800, 604800] {
-            assert!(validate(&with("report_overdue_secs", json!(seconds))).is_ok());
-        }
-        assert!(validate(&with("report_overdue_secs", json!(604801))).is_err());
-        for invalid in [json!(-1), json!(1.5), json!("120"), Value::Null] {
-            assert!(validate(&with("report_overdue_secs", invalid.clone())).is_err());
-            assert!(validate(&with("harness_silence_secs", invalid.clone())).is_err());
-            assert!(validate(&with("replacement_ceiling", invalid)).is_err());
-        }
-        for seconds in [json!(0), json!(604801)] {
-            assert!(validate(&with("harness_silence_secs", seconds)).is_err());
-        }
-        assert!(validate(&with("replacement_ceiling", json!(u64::from(u32::MAX) + 1))).is_err());
+        // Only these two have no off value.
+        let no_off = FIELDS.iter().filter(|f| f.2 > 0).map(|f| f.0);
+        assert_eq!(
+            no_off.collect::<Vec<_>>(),
+            ["harness_silence_secs", "grace_secs"]
+        );
         for value in [
             json!({}),
-            json!({"harness_silence_secs": 120}),
+            json!({"harness_silence_secs": 120, "replacement_ceiling": 1}),
             with("unknown", json!(1)),
             json!([]),
         ] {
             assert!(validate(&value).is_err());
         }
-        assert_eq!(aq_stall_ladder::policy::DEFAULT_SILENCE_BOUND_SECS, 3600);
-        assert_eq!(aq_stall_ladder::policy::DEFAULT_REPLACEMENT_CEILING, 1);
+    }
+
+    #[test]
+    fn the_defaults_are_the_v1_policy_and_every_field_reaches_the_sweep() {
+        assert_eq!(DEFAULT_SILENCE_BOUND_SECS, 3600);
+        assert_eq!(DEFAULT_REPLACEMENT_CEILING, 1);
+        let value = defaults(DEFAULT_SILENCE_BOUND_SECS);
+        assert_eq!(policy_of(&value), Some(ExecutionPolicy::v1()));
+        // Each field moves the policy, and zero is passed on as off.
+        let policy_fields = FIELDS.iter().filter(|f| f.0 != "report_overdue_secs");
+        for (field, _, least, _) in policy_fields {
+            let mut changed = value.clone();
+            changed[*field] = json!(least);
+            let policy = policy_of(&changed).unwrap();
+            assert_ne!(policy, ExecutionPolicy::v1(), "{field}");
+            assert_eq!(policy.validate(), Ok(()), "{field}");
+        }
     }
 }

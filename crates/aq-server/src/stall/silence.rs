@@ -103,14 +103,17 @@ pub(crate) async fn sample(
     }))
 }
 
-/// Called while cancellation owns the attempt locks. The stop request and
-/// quarantine commit together, leaving B4 to verify the stopped work.
-pub(crate) async fn hold(
+/// Called while cancellation owns the attempt locks: whether the attempt is
+/// still silent, so the stop goes ahead. B4 verifies the stopped work and the
+/// offer path replaces it from its retained source. With `hold` (the lineage's
+/// replacement ceiling is spent) the quarantine and the task's hold commit with
+/// the stop request instead.
+pub(crate) async fn confirm(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     state: &AppState,
     target: &Target,
     action: Uuid,
-    (policy, now): (&ExecutionPolicy, u64),
+    (policy, now, hold): (&ExecutionPolicy, u64, bool),
 ) -> Result<bool, AppError> {
     let bound = policy.silence_bound_ms;
     let Some(sample) = sample(tx, state, target.attempt_id, policy, now)
@@ -126,6 +129,12 @@ pub(crate) async fn hold(
             == super::evidence::InputState::HumanControlled
     {
         return Ok(false);
+    }
+    if !hold {
+        tracing::warn!(attempt = %target.attempt_id, task = %target.task_id,
+            observation = %json!(sample), silence_bound_ms = bound,
+            "silent attempt stopped; its task is offered again once the stop is proven");
+        return Ok(true);
     }
     let held = json!({"observation": sample, "silence_bound_ms": bound,
                       "task_claim": target.attempt_id, "workspace_id": target.workspace_id});

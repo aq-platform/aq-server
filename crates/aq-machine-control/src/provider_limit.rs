@@ -8,7 +8,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 /// The first state format with the table.
-pub const FORMAT: u32 = 368;
+pub const FORMAT: u32 = 369;
 /// A reset further away than the longest provider window (a week) is the worker's
 /// mistake, not a limit: it is cut to this.
 const LONGEST_WINDOW_MS: i64 = 7 * 24 * 3_600_000;

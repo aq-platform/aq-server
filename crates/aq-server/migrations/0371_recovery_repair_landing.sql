@@ -6,4 +6,4 @@ ALTER TABLE recovery_repairs DROP CONSTRAINT recovery_repairs_pkey;
 ALTER TABLE recovery_repairs ADD PRIMARY KEY (task_id);
 CREATE UNIQUE INDEX recovery_repairs_open ON recovery_repairs (signature) WHERE landed_at_ms IS NULL;
 
-UPDATE meta SET value='370' WHERE key='state_format_version';
+UPDATE meta SET value='371' WHERE key='state_format_version';
