@@ -18,6 +18,8 @@ fn catalog_defaults_and_scope_access() {
         json!(3),
         json!(5),
         json!([]),
+        json!([]),
+        json!(600),
     ];
     assert_eq!(PATTERNS.len(), defaults.len());
     for (pattern, default) in PATTERNS.iter().zip(defaults) {
