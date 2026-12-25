@@ -94,7 +94,14 @@ pub async fn record(
         aq_machine_control::launch_failure::report_failed(&mut conn, report.report_id);
     let launch_failed = launch_failed.await.map_err(db)?;
     drop(conn);
-    if launch_failed {
+    if let Some(limit) = report.provider_limit {
+        // The provider's limit, not the node's or the task's: it goes on the account,
+        // and the pair's streak moves only if the agent did take a turn.
+        super::provider_limit::reported(state, attempt, limit).await;
+        if report.agent_turns.is_some_and(|turns| turns > 0) {
+            super::launch_health::succeeded(state, attempt).await;
+        }
+    } else if launch_failed {
         let reason = serde_json::json!(report.stop.reason);
         let reason = reason.as_str().unwrap_or("stopped");
         let error = format!("{reason}: {}", report.conclusion.as_str());
@@ -555,8 +562,8 @@ pub struct RecordedResult {
     pub outcome_descriptor: aq_admission::RetainedArtifact,
     pub head_report_id: Uuid,
     pub is_current_report_head: bool,
-    /// Stopped before the agent's first turn and left nothing
-    /// ([`aq_machine_control::launch_failure`]): closed like a non-start.
+    /// Stopped before the agent's first turn and left nothing, or ended by a
+    /// provider limit ([`aq_machine_control::launch_failure`]): closed like a non-start.
     pub launch_failed: bool,
 }
 /// Historical read under common node/attempt locks. No current machine

@@ -37,16 +37,38 @@ platform pays: the task's budget is never charged.
 - Stopped and result reports carry `agent_turns`, counted from the harness
   transcript. A result with no turn, no source receipt and no moved branch
   head settles as `launch_failed`: not charged to `max_attempts`, not sent to
-  delivery, no return counted, offered again.
+  delivery, no return counted, offered again. "No moved branch head" compares
+  with the report's `started_head` (the head after the worker's own merge of
+  main), else with the lease.
+- A provider limit makes the provider account unavailable; the task is not
+  retried on it. A result report with `provider_limit` (optionally
+  `reset_at_ms`) settles as `provider_limited`, with or without turns: not
+  charged, not sent to delivery, nothing added to the streak, and what it
+  pushed stays on the task branch. `provider_account_limits` keeps the account
+  out of selection until the provider's reset, else for
+  `global.selection_defaults.provider_limit_recheck_ms` (default 15 minutes; 0
+  is off, and then a limit without a reset is offered again at once). Then the
+  account is offered again by itself. Running attempts on it are not touched.
+  The project supervisor is told once per limit.
+- A granted launch that the worker closes before the agent starts reports its
+  error on the same `POST /v2/worker/launch-failure`. The server keeps it
+  (`profiled_launch_errors`) for the closure and for `last_closure`
+  (`launch_closed`). An offer or preparation window that runs out keeps how far
+  the worker had come as its closure's detail.
 - Launch health belongs to the node and harness, not the task
   (`node_harness_launch_health`). After
   `global.selection_defaults.launch_failure_streak_limit` failures in a row (0
   is off) the pair gets one offer at a time, spaced by `launch_retry_backoff`,
   and selection records `node_harness_launch_failing`. The task is not held.
-  The project supervisor gets one mail per streak, with the last error.
+  The project supervisor gets one mail per streak, with the last error. An
+  attempt's first turn after the latest failure, a new boot or a new worker
+  build ends the streak. An admission race, a transport error, low sandbox disk
+  and a provider limit add nothing to it.
 - The hold `never_granted_retry_bound_exhausted` (Setting
   `max_never_granted_offers`) ends by itself when a node's boot or worker
-  build changes or the task's input changes.
+  build changes or the task's input changes. Launches that failed after their
+  grant count toward the same bound once their task claim is released, and the
+  hold's comment lists the distinct errors.
 - Running agents survive a worker service restart: the worker re-adopts them
   on `POST /v2/worker/readopt` and keeps renewing their permits, and it
   resends accepted offers and results through a server outage. An execution

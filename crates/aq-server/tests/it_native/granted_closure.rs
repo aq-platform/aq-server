@@ -1207,3 +1207,109 @@ async fn a_closure_refused_for_a_required_service_settles_as_never_started() {
     assert_eq!(hot["effects"]["kind"], "quiescent", "{hot}");
     assert_eq!(hot["retention"]["kind"], "retained", "{hot}");
 }
+
+/// Self-repair R12: a launch the worker closes after the grant carries the worker's own
+/// error to the closure's settlement and to `task.work`; it counts toward the same bound as
+/// a never-granted offer, and that hold's comment lists the distinct errors.
+#[tokio::test]
+async fn a_closed_granted_launch_carries_the_workers_error_and_counts_toward_the_bound() {
+    use aq_server::profiled_execution::{closure::settlement, no_grant};
+    use serde_json::{Value, json};
+    let mut c = closure::setup().await;
+    let r = request(&c).await;
+    common::native_offer::pin_policy(&mut c.case, |d| d.max_never_granted_offers = 1).await;
+    let (state, pool) = (&c.case.env.env.state, &c.case.env.env.pool);
+    let attempt = r.binding.attempt_id;
+    // The worker says why before it closes the launch. The attempt is granted, so the
+    // report closes nothing: its launch closure still owns it.
+    let body = json!({"attempt_id": attempt, "stage": "launch",
+        "error": "guardian exited before identity"});
+    let reply = common::native_offer::post(
+        state,
+        &c.case.env.env.credential,
+        "/v2/worker/launch-failure",
+        serde_json::to_vec(&body).unwrap(),
+    )
+    .await;
+    assert_eq!(reply.status(), 200);
+    let reply: Value =
+        serde_json::from_slice(&reply.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        (&reply["reason"], &reply["changed"]),
+        (&json!("launch_error"), &json!(true))
+    );
+    let never_granted: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM profiled_never_granted_closures WHERE attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(never_granted, 0);
+    let p = policy(&c, &r, 1).await;
+    let (status, bytes) = post(&c, p, &r).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    let settled = settlement::settle_and_release(state, attempt, None)
+        .await
+        .unwrap();
+    // The failed launch is released, so its node is free; the bound stops the next offer.
+    assert!(
+        matches!(settled, settlement::ClosureSettlement::Released),
+        "{settled:?}"
+    );
+    // The closure's settlement names the worker's error on the pair's launch health ...
+    let error: String = sqlx::query_scalar(
+        "SELECT last_error FROM node_harness_launch_health WHERE last_attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        error,
+        "launch_closed: launch: guardian exited before identity"
+    );
+    // ... and task.work shows it as the attempt's closure.
+    let task: Uuid =
+        sqlx::query_scalar("SELECT task_id FROM execution_attempts WHERE attempt_id=$1")
+            .bind(attempt)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    let shown = aq_profiled_state::replacement_sql::early_closure(&mut conn, (None, Some(task)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(shown["reason"], "launch_closed");
+    assert_eq!(shown["detail"], "launch: guardian exited before identity");
+    // One failed launch after a grant reaches the bound of one, as a never-granted offer would.
+    let counts = no_grant::attempt_counts(pool, task).await.unwrap();
+    assert_eq!((counts.never_granted, counts.launch_failures), (0, 1));
+    assert!(counts.never_granted_bound_exhausted());
+    let errors = aq_machine_control::attempts::launch_errors(&mut conn, task, 5)
+        .await
+        .unwrap();
+    assert_eq!(
+        errors,
+        ["launch_closed: launch: guardian exited before identity"]
+    );
+    drop(conn);
+    // The poll holds the task at the bound, and the hold's comment lists what failed.
+    let (status, body) = common::native_offer::poll(&c.case).await;
+    common::native_offer::assembled(&c.case).await;
+    assert_eq!(status, 200, "{body}");
+    let comment: String = sqlx::query_scalar(
+        "SELECT comment_body FROM task_holds WHERE task_id=$1 AND reason='never_granted_retry_bound_exhausted'",
+    )
+    .bind(task)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(
+        comment.ends_with(
+            " Distinct launch errors, newest first: (1) launch_closed: launch: guardian exited before identity"
+        ),
+        "{comment}"
+    );
+}

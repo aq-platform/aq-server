@@ -173,6 +173,7 @@ fn selection_value(defaults: &SelectionDefaults) -> Result<Value> {
     value["launch_failure_streak_limit"] = json!(defaults.launch_failure_streak_limit);
     value["offer_window_ms"] = json!(defaults.offer_window_ms);
     value["preparation_window_ms"] = json!(defaults.preparation_window_ms);
+    value["provider_limit_recheck_ms"] = json!(defaults.provider_limit_recheck_ms);
     Ok(value)
 }
 

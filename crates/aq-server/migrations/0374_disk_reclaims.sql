@@ -18,4 +18,4 @@ CREATE TABLE disk_reclaims (
 -- At most one order is open, whichever server process writes it.
 CREATE UNIQUE INDEX disk_reclaims_one_open ON disk_reclaims((TRUE)) WHERE receipt IS NULL;
 CREATE INDEX disk_reclaims_newest ON disk_reclaims(requested_at_ms DESC);
-UPDATE meta SET value='373' WHERE key='state_format_version';
+UPDATE meta SET value='374' WHERE key='state_format_version';
