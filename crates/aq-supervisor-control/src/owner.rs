@@ -726,6 +726,8 @@ mod tests {
         // `server.release_checks` is the global supervisor's read before a deploy.
         let read = format!("/api/server/release-checks/{}", "a".repeat(40));
         assert!(!names_only(P, &Method::GET, &read, None), "{read}");
+        // So is `server.logs`: a host log shows every project's work.
+        assert!(!names_only(P, &Method::GET, "/api/server/logs", None));
     }
 
     /// `supervisor.owner_escalate` and its status read name no project, even
