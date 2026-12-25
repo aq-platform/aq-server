@@ -451,8 +451,11 @@ settlement pass:
 - The report says nothing changed, or the agent took no turn: there is nothing
   to keep.
 - The report says something changed and the branch is still at the lease: the
-  task is held `source_push_owed`. The hold ends by itself when a later read
-  sees the branch move.
+  push is owed. It is recorded on the attempt's grant
+  (`delivery_git_grants.push_owed`), which accepts the push from then on, and
+  the task is held `source_push_owed` unless another hold (a pause, say) is
+  already its current one. The hold ends by itself when a later read sees the
+  branch move.
 
 An aq-git read error changes nothing; the next pass reads again. The worker's
 ordinary recovery resends an undelivered stopped or result report after a

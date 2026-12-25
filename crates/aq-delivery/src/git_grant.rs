@@ -499,9 +499,10 @@ pub async fn lookup(pool: &PgPool, attempt: Uuid, node: Uuid) -> sqlx::Result<Lo
 }
 
 /// Smart HTTP authority expires when the attempt releases its hold or
-/// records a result, unless its task is held `source_push_owed`: the owed push
-/// may still land, which ends that hold. Discovery via `lookup` is independent
-/// of this fence.
+/// records a result, unless the result's push is owed (`push_owed`, set with
+/// the `source_push_owed` hold and also when another hold is current): the
+/// owed push may still land, which settles it. Discovery via `lookup` is
+/// independent of this fence.
 pub async fn live<'e>(
     db: impl sqlx::PgExecutor<'e>,
     attempt: Uuid,
@@ -511,9 +512,8 @@ pub async fn live<'e>(
         "SELECT g.repository_id,g.base,g.task_ref,g.lease,g.update_from_main \
          FROM delivery_git_grants g JOIN execution_attempts a USING(attempt_id) \
          WHERE g.attempt_id=$1 AND a.node_id=$2 AND a.holds_task \
-         AND (NOT EXISTS(SELECT 1 FROM profiled_result_reports r WHERE r.attempt_id=g.attempt_id) \
-              OR EXISTS(SELECT 1 FROM task_holds h WHERE h.attempt_id=g.attempt_id \
-                        AND h.reason='source_push_owed' AND h.cleared_at IS NULL))",
+         AND (g.push_owed OR NOT EXISTS(SELECT 1 FROM profiled_result_reports r \
+              WHERE r.attempt_id=g.attempt_id))",
     )
     .bind(attempt)
     .bind(node)

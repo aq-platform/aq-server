@@ -287,6 +287,41 @@ async fn a_reported_change_missing_from_the_branch_holds_until_the_push_arrives(
     }
 }
 
+/// R30: the owed push opens the grant by itself. While another hold is the
+/// task's current one, no `source_push_owed` hold can be recorded, and the push
+/// must still be accepted, or it could never arrive.
+#[tokio::test]
+async fn an_owed_push_opens_the_grant_while_another_hold_is_current() {
+    let (f, report, served) = Box::pin(with_context(
+        ProcessOutcome::Success,
+        &CHANGED.replace("{}", "done"),
+        None,
+    ))
+    .await;
+    let at = (f.selection.lineage.project_id, f.selection.lineage.task_id);
+    let mut conn = f.db.pool().await.acquire().await.unwrap();
+    let by = ("the owner", "waiting for a deploy");
+    aq_machine_control::holds::pause(&mut conn, at, Uuid::new_v4(), by, chrono::Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(conn);
+    assert!(!grant_live(&f, &report).await);
+    assert!(!pass(&f, &report).await.source_retained);
+    let current = |holds: Vec<(String, Value, Option<String>, bool)>| {
+        let reasons = holds.into_iter().map(|h| (h.0, h.2));
+        reasons.collect::<Vec<_>>()
+    };
+    let paused = [("paused".to_owned(), None)];
+    assert_eq!(current(holds(&f).await), paused);
+    assert!(grant_live(&f, &report).await, "the owed push may land");
+    // The push arrives: custody settles, the grant closes, the pause stays.
+    *served.at.lock().unwrap() = Some("4".repeat(40));
+    assert!(pass(&f, &report).await.source_retained);
+    assert!(!grant_live(&f, &report).await);
+    assert_eq!(current(holds(&f).await), paused);
+}
+
 #[tokio::test]
 async fn an_unreadable_branch_changes_nothing_and_is_read_again() {
     let (mut f, report, served) =
