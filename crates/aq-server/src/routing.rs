@@ -250,13 +250,14 @@ pub async fn ensure_source(pool: &PgPool) -> Result<(), AppError> {
     Ok(aq_playbook_authoring::ensure_builtin(pool, &record).await?)
 }
 
-/// The routing document is empty (or unreadable): there is nothing to author.
+/// The routing source has no saved text: there is nothing to author.
 async fn no_document(pool: &PgPool) -> bool {
-    let document = aq_role_settings::routing_document(pool).await;
-    document.is_ok_and(|(markdown, _)| markdown.trim().is_empty())
+    aq_playbook_authoring::stored_markdown(pool, ROUTING_SOURCE)
+        .await
+        .is_ok_and(|text| text.is_none_or(|(markdown, _)| markdown.trim().is_empty()))
 }
 
-/// Authors the routing document after a save of it or of a level document. Nothing starts
+/// Authors the routing text after a save of a level document. Nothing starts
 /// for an empty document or when nothing the agent would see changed. A server without an
 /// open playbook engine, or without the source, only logs: the save has succeeded.
 pub async fn author(state: &AppState) {

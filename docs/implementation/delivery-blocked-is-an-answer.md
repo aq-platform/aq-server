@@ -5,9 +5,11 @@ changed nothing and is not accepted, used to go round a loop: sent back for
 policy, the same run again, held, then a timer returned it once more. With
 host catalog 2.13.0 the delivery document can tell a result made without some
 input from one whose task has nothing new, and a held result is looked at
-again by itself when its facts change. The delivery document is a Setting
-(`global.documents.delivery`), so this change does not edit it: the owner
-applies the Markdown below after the server pins catalog 2.13.0. The shipped
+again by itself when its facts change. The delivery document is the text of the
+library playbook `delivery`, so this change does not edit an installed one:
+save the Markdown below with `playbook.library.edit` after the server pins
+catalog 2.13.0, then compile it with `playbook.library.compile`. It is in force
+only when the active run contains it. The shipped
 default (`crates/aq-playbook-authoring/defaults/delivery/source.md`) is the
 whole document with these changes.
 
