@@ -446,7 +446,9 @@ A silence stop restarts the work. The stop spends one of the lineage's stall
 replacements (`global.stall_limits.replacement_ceiling`, default 1, 0 for no
 ceiling) and records no quarantine and no hold. Once the worker's Stopped
 receipt proves the stop and the stopped attempt's source is retained,
-ordinary scheduling offers the task again from its last pushed commit.
+ordinary scheduling offers the task again from its last pushed commit. A
+result the stopped attempt reported does not wait on delivery: a cancelled
+attempt's report is never accepted.
 
 When the ceiling is already spent, the stop request, a `harness_silence`
 quarantine and the task hold `stall_quarantined` commit together. The hold

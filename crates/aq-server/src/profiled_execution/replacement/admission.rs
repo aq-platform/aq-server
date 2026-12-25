@@ -83,6 +83,13 @@ pub(crate) async fn result_hold(
            WHEN EXISTS(SELECT 1 FROM checkpoint_continuation_requests c
                        WHERE c.predecessor=p.attempt_id) THEN NULL
            WHEN EXISTS(SELECT 1 FROM attempt_handoffs f WHERE f.attempt_id=p.attempt_id) THEN NULL
+           -- A silence stop below the replacement ceiling leaves its attempt to be
+           -- replaced (R23). A cancelled attempt's report is never accepted, so no
+           -- delivery of it is awaited; at the ceiling the quarantine holds the task.
+           WHEN EXISTS(SELECT 1 FROM profiled_cancellations c
+                       WHERE c.attempt_id=p.attempt_id AND c.reason='harness_silence')
+             AND NOT EXISTS(SELECT 1 FROM stall_quarantines q WHERE q.attempt_id=p.attempt_id)
+             THEN NULL
            WHEN $3 THEN 'held'
            WHEN {RECORDED_POLICY_RETRY_SQL} THEN NULL
            WHEN h.report_id IS NULL THEN NULL

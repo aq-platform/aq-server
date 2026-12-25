@@ -2013,6 +2013,147 @@ async fn quarantined_result_retry(outcome: aq_admission::transport::ProcessOutco
     );
 }
 
+/// Plan task R23. The stall sweep stops a silent attempt below the lineage's replacement
+/// ceiling without a quarantine or a hold. Once the stop is proven and the stopped attempt's
+/// pushed work is retained, the next poll offers the task again from that pushed commit.
+/// Nobody retries it.
+#[tokio::test]
+async fn a_silence_stopped_attempt_is_offered_again_from_its_last_pushed_commit() {
+    use super::handoff::{self, Completion};
+    use aq_admission::transport::ProcessOutcome;
+    use aq_observation_admission::{Operation, Request, VERSION};
+    use aq_server::{
+        observations::transport,
+        profiled_execution::stopped_settlement,
+        stall::{policy::ExecutionPolicy, runtime::Sweep},
+    };
+
+    let (mut f, first) = pushed_result_fixture().await;
+    let grant = handoff::granted(&mut f.case, &first).await;
+    let start = handoff::start(&f.case, &grant).await;
+    let state = f.case.env.env.state.clone();
+    let pool = f.case.env.env.pool.clone();
+    let (node, boot) = (f.case.env.env.node, f.case.request.identity.boot_id);
+    let lineage = f.case.env.lineage.clone();
+    let task = lineage.task_id;
+    let predecessor = first.offered.lifecycle_binding.attempt_id;
+
+    // The worker is in contact and relays the attempt's observations, and nothing has come
+    // from the attempt since it started.
+    let prepare = Request {
+        version: VERSION,
+        operation_id: Uuid::new_v4(),
+        node_id: node,
+        operation: Operation::Prepare {
+            boot_id: boot,
+            store_id: Uuid::new_v4(),
+        },
+    };
+    let prepared = transport::mutate(&state, node, &prepare).await.unwrap();
+    let activate = Request {
+        operation_id: Uuid::new_v4(),
+        operation: Operation::Activate {
+            marker: prepared.current_owner.marker,
+        },
+        ..prepare
+    };
+    transport::mutate(&state, node, &activate).await.unwrap();
+    let policy = ExecutionPolicy {
+        silence_bound_ms: 1,
+        ..ExecutionPolicy::v1()
+    };
+    // The case clock is fixed at the grant: move it past the silence limit.
+    let at = (state.clock)().timestamp_millis() + policy.silence_bound_ms as i64;
+    f.case.env.env.state.clock =
+        Arc::new(move || chrono::DateTime::from_timestamp_millis(at).unwrap());
+    let state = f.case.env.env.state.clone();
+    let now = at as u64;
+    sqlx::query(
+        "UPDATE nodes SET last_seen_at=to_timestamp($2::double precision/1000) WHERE id=$1",
+    )
+    .bind(node)
+    .bind(at)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(policy.replacement_ceiling, 1);
+    for _ in 0..2 {
+        Sweep::default().tick(&state, &policy, now).await.unwrap();
+    }
+    let (stop, rung, quarantines, spent): (String, String, i64, i32) = sqlx::query_as(
+        "SELECT c.reason,e.rung,(SELECT count(*) FROM stall_quarantines),b.replacements
+         FROM profiled_cancellations c JOIN stall_episodes e USING(attempt_id)
+         JOIN stall_lineage_budgets b USING(lineage_id) WHERE c.attempt_id=$1",
+    )
+    .bind(predecessor)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (stop.as_str(), rung.as_str(), quarantines, spent),
+        ("harness_silence", "replaced", 0, 1)
+    );
+    assert!(
+        aq_machine_control::holds::current(&pool, lineage.project_id, task)
+            .await
+            .unwrap()
+            .is_none(),
+        "a silence stop below the ceiling holds nothing"
+    );
+
+    // The worker stops the harness, reports what it pushed, and frees the slot.
+    handoff::record_result_after_start(
+        &f.case,
+        &start,
+        MERGE,
+        Completion::Pushed(ProcessOutcome::Cancelled),
+    )
+    .await;
+    let report = super::node_slots::machine_report(node, boot, now, []);
+    aq_swarm::machine::record(&pool, node, &report, now)
+        .await
+        .unwrap();
+    stopped_settlement::Sweep::default()
+        .tick(&state)
+        .await
+        .unwrap();
+
+    // This fixture's attempts have no phase proposal, so a stop never proves slot 1's compute
+    // free here (as in `node_slots::stopped_settlement`): the task is polled from a second slot.
+    super::node_slots::register(&f.case, 2, None).await;
+    let mut why = aq_server::test_support::scheduling_decisions(&mut f.case.env.env.state);
+    let mut offers = Vec::new();
+    // A poll that does not wait out the offer's assembly is answered by the next one.
+    for _ in 0..3 {
+        offers = super::node_slots::poll_slot(&f.case, 2).await;
+        if !offers.is_empty() {
+            break;
+        }
+        crate::common::native_offer::assembled_in_slot(&f.case, 2).await;
+    }
+    assert_eq!(offers.len(), 1, "not offered again: {:?}", why());
+    let second = offers.remove(0);
+    let successor = &second.offered.offer.binding;
+    assert_ne!(successor.attempt_id, predecessor);
+    assert_eq!(
+        successor.assignment_generation,
+        first.offered.offer.binding.assignment_generation + 1
+    );
+    let (base, lease, update_from_main) = f.grant(&second).await;
+    assert_eq!(base, OLD);
+    assert!(!update_from_main);
+    assert_eq!(
+        lease.as_deref(),
+        Some(MERGE),
+        "the replacement starts at the stopped attempt's last pushed commit"
+    );
+    let mut conn = pool.acquire().await.unwrap();
+    let overrides = aq_machine_control::holds::overrides(&mut conn, task)
+        .await
+        .unwrap();
+    assert!(overrides.is_empty(), "nobody retried it");
+}
+
 #[tokio::test]
 async fn result_ready_is_not_repeated_after_attempt_authority_ends() {
     use aq_server::{
