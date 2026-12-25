@@ -1348,7 +1348,8 @@ async fn offers(
                         // Every hold names what ends it: end one whose event has happened.
                         let version = versions.get(&task).copied();
                         if let Some(version) = version {
-                            holds::recheck(pool, task, version, at).await;
+                            let under = replacement::under_retry_limit(pool, task).await?;
+                            holds::recheck(pool, task, version, under, at).await;
                         }
                         if holds::paused(pool, task).await {
                             return Ok(Assessment::Blocked(holds::PAUSED));

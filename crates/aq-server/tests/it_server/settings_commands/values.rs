@@ -15,8 +15,6 @@ const UNITS: &[(&str, bool)] = &[
     ("global.selection_defaults", true),
     ("global.store_limits", true),
     ("global.profiles_snapshot", true),
-    ("global.documents.routing", false),
-    ("global.documents.delivery", false),
     ("global.documents.project_supervisor", false),
     ("global.documents.global_supervisor", false),
     ("global.observation_limits", true),
@@ -448,4 +446,22 @@ async fn listing_with_fields_shows_every_field_of_every_role_store_group() {
         .await
         .1;
     assert_eq!(units["entries"].as_array().unwrap().len(), 1, "{units}");
+}
+
+#[tokio::test]
+async fn a_policy_text_is_refused_with_the_library_commands() {
+    let f = Fixture::new().await;
+    for document in ["delivery", "routing"] {
+        let key = format!("global.documents.{document}");
+        let refused = assert_refusal(
+            f.command(None, "set", set(&key, json!("x"), &json!("0"), "Edit"))
+                .await,
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        );
+        let message = refused["message"].as_str().unwrap();
+        for command in ["playbook.library.edit", "playbook.library.compile"] {
+            assert!(message.contains(command), "{message}");
+        }
+    }
 }
