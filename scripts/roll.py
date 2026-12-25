@@ -129,19 +129,27 @@ class Roll:
 
     # ------------------------------------------------------------- forward
 
-    def upgrade(self, scope, before):
+    def upgrade(self, scope, before, canary=False):
+        """Whether `scope` runs on the new image. A supervisor that was not running before its upgrade
+        is upgraded all the same and reported: it must not block the deploy that may repair it."""
         name = self.approved["prefix"] + scope
         label = before["label"]
         row = self.supervisor(scope)
         require((row["profile"], row["project_id"]) == (before["profile"], before["project_id"]),
                 f"{label}: profile or project changed during the rollout")
+        unsound = None
         if inspect(name)["Image"] != self.approved["image"]:
             if row["enabled"]:
                 require(row["revision"] == before["revision"], f"{label}: its control changed during the rollout")
-                # Just after the server restart a healthy controller may not have reported yet.
-                wait(lambda: self.supervisor(scope)["phase"] == "running", f"{label}: not running before its upgrade")
+                try:
+                    # Just after the server restart a healthy controller may not have reported yet.
+                    wait(lambda: self.supervisor(scope)["phase"] == "running", f"{label}: not running before its upgrade")
+                except RuntimeError:
+                    if canary:
+                        raise
+                    unsound = self.supervisor(scope)["phase"] or "in no phase"
                 session = self.session(scope)
-                write(self.initial(scope), json.dumps({k: session[k] for k in ("instance_id", "inbox_cursor")}))
+                write(self.initial(scope), json.dumps({k: session.get(k) for k in ("instance_id", "inbox_cursor")}))
                 self.enable(scope, False, row["revision"])
             print("Graceful stop", label, flush=True)
             out("docker", "stop", "--timeout", "-1", name)
@@ -158,8 +166,22 @@ class Roll:
         def healthy():
             session = self.session(scope)
             return session["phase"] == "running" and session["cli_session_id"] and not session["last_error"]
+        if unsound:
+            self.report(scope, f"{label} was {unsound}, not running, before its upgrade. "
+                        "It was upgraded all the same and is not verified: inspect it.")
+            return False
         wait(healthy, f"{label}: the upgraded controller reported no healthy native session")
         print("Running", label, flush=True)
+        return True
+
+    def report(self, scope, body):
+        """To the activation log and to the installation's supervisors; the rollout goes on."""
+        print("aq-rollout-note:", body, flush=True)
+        with contextlib.suppress(subprocess.CalledProcessError):  # a message that cannot be sent stops nothing
+            for row in self.supervisors():
+                if row["enabled"] and not row["project_id"]:
+                    aq(self.cfg, "supervisor", "nudge", operation=self.id(scope, "unverified-" + row["id"]),
+                       params={"conversation_id": row["id"], "body": f"Deployment {self.operation}: {body}"})
 
     def initial(self, scope):
         return self.stage / f"{scope}.initial"
@@ -210,12 +232,12 @@ class Roll:
         installation = [scope for scope in scopes if not scopes[scope]["project_id"]]
         canary = (projects or installation)[:1]
         for scope in canary:
-            self.upgrade(scope, scopes[scope])
+            self.upgrade(scope, scopes[scope], canary=True)
             self.prove(scope)
         self.install(self.stage / "approved.json")
         for scope in [s for s in installation if s not in canary]:
-            self.upgrade(scope, scopes[scope])
-            self.prove(scope)
+            if self.upgrade(scope, scopes[scope]):
+                self.prove(scope)
         for scope in [s for s in projects if s not in canary]:
             self.upgrade(scope, scopes[scope])
 

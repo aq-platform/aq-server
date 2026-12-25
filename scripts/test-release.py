@@ -251,6 +251,23 @@ class ReplaceTests(Host):
         self.assertIn(["docker", "start", "aq-supervisor-" + PROJECT], self.commands)
         self.assertTrue(self.rows[PROJECT]["enabled"])
 
+    def test_a_broken_supervisor_that_is_not_the_canary_is_upgraded_and_reported(self):
+        self.rows[GLOBAL]["phase"] = "crashlooping"
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.fleet.roll()
+        self.assertEqual(self.containers, {GLOBAL: NEW_FLEET, PROJECT: NEW_FLEET, STOPPED: FLEET})
+        self.assertTrue(self.rows[GLOBAL]["enabled"])
+        self.assertEqual(roll.doc(self.live), self.approved)
+        self.assertIn("aq-rollout-note: Global was crashlooping, not running, before its upgrade", output.getvalue())
+        self.assertNotIn("Inbox processing verified " + GLOBAL, output.getvalue())
+
+    def test_a_broken_canary_fails_the_rollout(self):
+        self.rows[PROJECT]["phase"] = "crashlooping"
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "Project: not running"):
+            self.fleet.roll()
+        self.assertEqual(self.containers[PROJECT], FLEET)
+
     def test_a_controller_that_has_not_reported_yet_is_waited_for(self):
         phases = iter(["starting", "starting"])
         read = self.aq
