@@ -319,9 +319,12 @@ pub async fn attempt_recovery_wait(pool: &PgPool, h: &Hold) -> Option<Value> {
     if !h.stopped && h.status != "cancelling" {
         return None;
     }
-    let (stop, closure, has_result): (Option<String>, Option<Vec<u8>>, bool) = sqlx::query_as(
+    type Row = (Option<String>, Option<Vec<u8>>, bool, bool);
+    let (stop, closure, has_result, source_not_found): Row = sqlx::query_as(
         "SELECT a.state#>>'{stop,kind}', c.request_bytes,
-            EXISTS(SELECT 1 FROM profiled_result_reports r WHERE r.attempt_id=e.attempt_id)
+            EXISTS(SELECT 1 FROM profiled_result_reports r WHERE r.attempt_id=e.attempt_id),
+            EXISTS(SELECT 1 FROM stopped_attempt_settlements s WHERE s.attempt_id=e.attempt_id
+                     AND s.source_disposition='source_not_found')
          FROM execution_attempts e JOIN profiled_authority_hot a USING(attempt_id)
          LEFT JOIN profiled_launch_closures c USING(attempt_id)
          WHERE e.attempt_id=$1 AND e.holds_task",
@@ -330,6 +333,9 @@ pub async fn attempt_recovery_wait(pool: &PgPool, h: &Hold) -> Option<Value> {
     .fetch_optional(pool)
     .await
     .ok()??;
+    if source_not_found && !has_result && stop.as_deref() == Some("stopped") {
+        return Some(source_not_found_reason(h.attempt_id));
+    }
     let proof = closure.and_then(|bytes| {
         serde_json::from_slice::<aq_admission::granted_closure::Request>(&bytes)
             .ok()
@@ -337,6 +343,16 @@ pub async fn attempt_recovery_wait(pool: &PgPool, h: &Hold) -> Option<Value> {
             .map(|request| request.evidence.proves_never_started())
     });
     recovery_reason(h.attempt_id, stop.as_deref(), proof, has_result)
+}
+
+/// A stopped attempt without a recorded result whose task branch aq-git did not
+/// show within the server's verification bound (`source_not_found`): the
+/// server no longer waits for the slot, and the lineage is the project
+/// supervisor's decision.
+pub(crate) fn source_not_found_reason(attempt: Uuid) -> Value {
+    json!({"code": "stopped_source_not_found", "attempt_id": attempt,
+        "blocker_owner": "project_supervisor", "wake_condition": "owner_lineage_decision",
+        "message": "The attempt stopped without a recorded result and AQ did not find its task branch in aq-git within the verification bound. AQ refuses a late result whose pushed head aq-git cannot confirm, so the worker frees the slot. Read attempt.show, then restore the branch in aq-git (AQ still reads it on each pass), or use task.retry with fresh=true or attempt.abandon."})
 }
 
 pub(crate) fn recovery_reason(
