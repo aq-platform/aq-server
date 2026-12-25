@@ -62,6 +62,14 @@ impl Spool {
     pub fn withdraw(&self, operation: Uuid) -> bool {
         fs::remove_file(self.file("requests", operation)).is_ok()
     }
+    /// A claimed operation can still be changing the live service.
+    pub fn is_claimed(&self, operation: Uuid) -> io::Result<bool> {
+        self.file("claimed", operation).try_exists()
+    }
+
+    pub fn is_pending(&self, operation: Uuid) -> io::Result<bool> {
+        self.file("requests", operation).try_exists()
+    }
     /// The host's receipt, if there is one. A file that does not read as a
     /// well-formed receipt for this operation is an error, not an answer.
     pub fn receipt(&self, operation: Uuid) -> io::Result<Option<Receipt>> {
@@ -181,6 +189,7 @@ mod tests {
             requested_at_ms: 1,
             expires_at_ms: 2,
             reason: "reload credentials".into(),
+            worker: None,
         }
     }
 

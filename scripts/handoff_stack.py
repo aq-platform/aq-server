@@ -794,7 +794,8 @@ class ImageBackend:
                        "body": "Two-worker recovery fixture task: the deterministic fixture agent edits the file it "
                                "is given.", "acceptance_criteria": "The fixture agent concludes."}]
         if blocked_by:
-            operations.append({"op": "add_edge", "source": blocked_by, "target": task, "edge_type": "blocks"})
+            operations.append({"op": "add_edge", "source": blocked_by, "target": task,
+                               "edge_type": "blocks", "description": "ordering only"})
         self.mutate("task-" + task, "two-worker recovery fixture", operations)
         self.seen[task] = []
         return task

@@ -21,7 +21,8 @@ pub const RECORDED_POLICY_RETRY_SQL: &str =
       ELSE s.policy_actor='aq.settlement.default-policy@1' END)";
 
 /// AQ opens ready PRs. An open draft on the task branch is a forge-side hold.
-/// A branch lookup also finds drafts that AQ has never recorded locally.
+/// A branch lookup also finds drafts that AQ has never recorded locally. AQ's
+/// own check-run draft counts too: [`checks_draft`] tells it apart.
 pub(crate) async fn owner_draft(
     delivery: &Delivery,
     target: &DeliveryTarget,
@@ -35,6 +36,43 @@ pub(crate) async fn owner_draft(
             tracing::warn!(%task, %error, "could not verify the task branch's draft state");
             DeliveryError::Transport
         })
+}
+
+/// Whether the task's pull request is still the draft AQ opened for a check
+/// run its agent started. AQ marks it ready at the next publication, so it is
+/// no owner's hold.
+async fn checks_draft(db: &mut PgConnection, task: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM delivery_pull_requests WHERE task_id=$1 AND checks_draft)",
+    )
+    .bind(task)
+    .fetch_one(db)
+    .await
+}
+
+/// Ends the recorded owner draft hold of `report` once the forge shows no
+/// owner draft on the task branch: the result is then undecided again. A forge
+/// that does not answer keeps the hold. Whether the hold ended.
+pub async fn end_owner_draft(
+    db: &mut PgConnection,
+    (task, report): (Uuid, Uuid),
+    (delivery, target): (&Delivery, &DeliveryTarget),
+) -> Result<bool> {
+    if !checks_draft(db, task).await?
+        && !matches!(owner_draft(delivery, target, task).await, Ok(false))
+    {
+        return Ok(false);
+    }
+    let ended = sqlx::query(
+        "DELETE FROM delivery_decisions
+         WHERE result_id=$1 AND task_id=$2 AND decision='held' AND reason=$3",
+    )
+    .bind(report)
+    .bind(task)
+    .bind(OWNER_DRAFT)
+    .execute(db)
+    .await?;
+    Ok(ended.rows_affected() == 1)
 }
 
 /// How one run of a task started, as [`run_start`] reads it.
@@ -162,8 +200,9 @@ async fn run_start(db: &mut PgConnection, task: Uuid, attempt: Uuid) -> sqlx::Re
     })
 }
 
-/// Record a protected hold under the caller's result fence. It remains
-/// visible until an owner acts, including if the forge later changes again.
+/// Record a protected hold under the caller's result fence. An owner draft
+/// hold ends when the forge shows the draft gone, asked again on every call;
+/// an actorless one remains until an owner acts.
 pub async fn hold_if_protected(
     db: &mut PgConnection,
     (task, attempt, report): (Uuid, Uuid, Uuid),
@@ -179,13 +218,23 @@ pub async fn hold_if_protected(
     .await?
     .flatten();
     match recorded.as_deref() {
-        Some(OWNER_DRAFT) => return Ok(Some(OWNER_DRAFT)),
+        Some(OWNER_DRAFT) => {
+            let ended = match forge {
+                Some(forge) => end_owner_draft(db, (task, report), forge).await?,
+                None => false,
+            };
+            if !ended {
+                return Ok(Some(OWNER_DRAFT));
+            }
+        }
         Some(ACTORLESS_LINEAGE) => return Ok(Some(ACTORLESS_LINEAGE)),
         _ => {}
     }
     let draft = match forge {
-        Some((delivery, target)) => owner_draft(delivery, target, task).await,
-        None => Ok(false),
+        Some((delivery, target)) if !checks_draft(db, task).await? => {
+            owner_draft(delivery, target, task).await
+        }
+        _ => Ok(false),
     };
     let reason = if matches!(draft, Ok(true)) {
         OWNER_DRAFT

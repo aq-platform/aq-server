@@ -33,6 +33,7 @@ use std::{sync::OnceLock, time::Duration};
 use uuid::Uuid;
 
 mod release_checks;
+mod worker_rollout;
 
 /// Serializes the guard check and the insert of a request.
 const LOCK: i64 = 215_001;
@@ -57,6 +58,7 @@ pub fn boot() -> &'static Boot {
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .merge(worker_rollout::routes())
         .route("/api/server/restart", post(restart))
         .route("/api/server/deploy", post(deploy))
         .route("/api/server/operations", get(operations))
@@ -232,7 +234,9 @@ async fn operations(
 
 async fn facts(db: impl sqlx::PgExecutor<'_>) -> Result<Facts, sqlx::Error> {
     let (open, last): (Option<Uuid>, Option<i64>) = sqlx::query_as(
-        "SELECT (SELECT operation_id FROM server_operations WHERE state='requested'),(SELECT max(requested_at_ms) FROM server_operations WHERE state<>'refused')",
+        "SELECT COALESCE((SELECT operation_id FROM server_operations WHERE state='requested'),\
+                         (SELECT operation_id FROM worker_rollouts WHERE finished_at_ms IS NULL)),\
+                (SELECT max(requested_at_ms) FROM server_operations WHERE state<>'refused')",
     )
     .fetch_one(db)
     .await?;
@@ -412,6 +416,7 @@ async fn submit(state: &AppState, call: Call) -> Result<(StatusCode, Json<Value>
         requested_at_ms: now_ms,
         expires_at_ms: deadline,
         reason: reason.to_string(),
+        worker: None,
     };
     tracing::info!(operation = %call.operation_id, kind = call.kind.as_str(), via = call.via, "server operation requested");
     if let Err(error) = Spool::new(&host.spool_dir).write_request(&request) {
@@ -493,6 +498,17 @@ pub async fn settle_open(state: &AppState, boot: &Boot) -> Result<Option<Uuid>, 
         Some(spool) => spool.receipt(operation),
         None => Ok(None),
     };
+    // An expired but claimed operation can still activate or restore a release.
+    // Keep the deployment lock until the host has left a receipt.
+    if late
+        && !matches!(receipt, Ok(Some(_)))
+        && let Some(spool) = &spool
+    {
+        spool.withdraw(operation);
+        if spool.is_claimed(operation)? {
+            return Ok(None);
+        }
+    }
     // After the receipt: the host writes its last phase before the receipt,
     // so a receipt seen here comes with its complete progress.
     if let Some(spool) = &spool {
@@ -720,6 +736,9 @@ pub async fn run(state: AppState, mut stop: tokio::sync::watch::Receiver<bool>) 
         }
         if let Err(error) = settle_open(&state, boot()).await {
             tracing::warn!(%error, "cannot settle a server operation");
+        }
+        if let Err(error) = worker_rollout::tick(&state).await {
+            tracing::warn!(%error, "cannot advance the worker deployment playbook");
         }
         let revision = version_info().source_revision;
         if let Err(error) = reconcile_live(&state, boot(), &revision).await {

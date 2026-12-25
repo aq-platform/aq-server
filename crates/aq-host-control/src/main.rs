@@ -60,6 +60,10 @@ async fn handle_waiting(spool: &Spool, host: &CommandHost) {
         Err(error) => return tracing::error!(%error, "cannot read the spool"),
     };
     for request in waiting {
+        if matches!(spool.receipt(request.operation_id), Ok(Some(_))) {
+            spool.withdraw(request.operation_id);
+            continue;
+        }
         match spool.claim(request.operation_id) {
             Ok(true) => {}
             Ok(false) => continue,

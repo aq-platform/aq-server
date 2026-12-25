@@ -216,6 +216,16 @@ pub struct CredentialNeedsReload {
     pub since_ms: i64,
 }
 
+/// A playbook source whose saved text is not the one its active run was
+/// compiled from: the edit is not in force.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleSource {
+    pub id: String,
+    /// `None` for a server playbook.
+    pub project: Option<Uuid>,
+    pub edited_at_ms: i64,
+}
+
 /// The source rows of one moment, for every project.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Sources {
@@ -240,6 +250,7 @@ pub struct Sources {
     /// Counts are observations, including repeated polls, not ready tasks.
     /// The final field lists distinct observed task IDs (poll-level reasons have none).
     pub waiting: Vec<(String, i64, Vec<Uuid>)>,
+    pub dependency_waits: Vec<DependencyWait>,
     /// Last truncated Context refusals: project, task, observed time.
     pub context_truncated: Vec<(Uuid, Uuid, i64)>,
     pub completions: Vec<Completions>,
@@ -248,6 +259,17 @@ pub struct Sources {
     pub credentials: Vec<CredentialNeedsReload>,
     /// The standing health check's rows.
     pub health: health::Health,
+    pub stale_sources: Vec<StaleSource>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DependencyWait {
+    pub project: Uuid,
+    pub task: Uuid,
+    pub blocker: Uuid,
+    pub edge: Uuid,
+    pub why: String,
+    pub since_ms: i64,
 }
 
 /// The signals of design §7.2, in the order a digest lists them.
@@ -268,8 +290,10 @@ pub enum Signal {
     MergeQueue,
     WorkerAvailability,
     IdleSlots,
+    DependencyWait,
     ThroughputDrop,
     RepeatedOverride,
+    StalePlaybook,
     Project,
 }
 
@@ -290,8 +314,10 @@ impl Signal {
             Self::MergeQueue => "Merge queue and CI",
             Self::WorkerAvailability => "Worker slot availability",
             Self::IdleSlots => "Idle fleet slots and Graph-ready candidates",
+            Self::DependencyWait => "Dependency waits to review while slots are idle",
             Self::ThroughputDrop => "Throughput dropping",
             Self::RepeatedOverride => "Repeated supervisor overrides",
+            Self::StalePlaybook => "Playbook edits not in force",
             Self::Project => "Project digests",
         }
     }
@@ -324,9 +350,13 @@ impl Signal {
             Self::MergeQueue => "results waiting to merge",
             Self::WorkerAvailability => "worker slot availability",
             Self::IdleSlots => "idle fleet slots and Graph-ready candidates",
+            Self::DependencyWait if one => "dependency wait to review",
+            Self::DependencyWait => "dependency waits to review",
             Self::ThroughputDrop => "throughput drop",
             Self::RepeatedOverride if one => "repeated override",
             Self::RepeatedOverride => "repeated overrides",
+            Self::StalePlaybook if one => "playbook edit not in force",
+            Self::StalePlaybook => "playbook edits not in force",
             Self::Project => "project digest",
         }
     }
@@ -441,6 +471,23 @@ fn project_findings(
     mine: &impl Fn(Uuid) -> bool,
 ) {
     default_branch_findings(out, &sources.default_branch_checks, mine);
+    for wait in sources
+        .dependency_waits
+        .iter()
+        .filter(|wait| mine(wait.project))
+    {
+        out.push(finding(
+            Signal::DependencyWait,
+            clean(&wait.why),
+            Some(wait.project),
+            wait.edge.to_string(),
+            (1, wait.since_ms),
+            format!(
+                "Task {} waits on {} (edge {}). Why: {}. Check whether the named artifact is already on main or the edge is ordering only, then record the review with the dependency action.",
+                wait.task, wait.blocker, wait.edge, clean(&wait.why)
+            ),
+        ));
+    }
     #[cfg(feature = "project_environments")]
     for observation in sources.environments.iter().filter(|r| mine(r.project)) {
         let fleet = sources
@@ -661,6 +708,28 @@ fn project_findings(
         throughput(out, Some(c.project), (c.recent, c.baseline), limits);
     }
     health::project_findings(out, now, &sources.health, mine);
+    let stale = sources.stale_sources.iter();
+    out.extend(
+        stale
+            .filter(|s| s.project.is_some_and(mine))
+            .map(|s| stale_source(s, now)),
+    );
+}
+
+fn stale_source(s: &StaleSource, now: i64) -> Finding {
+    let id = clean(&s.id);
+    let detail = format!(
+        "playbook {id}: its text was saved {} ago and is newer than its active run, so the active run still decides. Compile it with playbook.library.compile",
+        age(now - s.edited_at_ms)
+    );
+    finding(
+        Signal::StalePlaybook,
+        "saved text not compiled",
+        s.project,
+        id,
+        (1, s.edited_at_ms),
+        detail,
+    )
 }
 
 fn observation_quota_finding(out: &mut Vec<Finding>, a: &ActiveAttempt, sources: &Sources) -> bool {
@@ -814,6 +883,12 @@ fn fleet_findings(out: &mut Vec<Finding>, now: i64, settings: &Settings, sources
         ));
     }
     health::fleet_findings(out, now, &settings.limits, &sources.health);
+    let stale = sources.stale_sources.iter();
+    out.extend(
+        stale
+            .filter(|s| s.project.is_none())
+            .map(|s| stale_source(s, now)),
+    );
     for c in &sources.credentials {
         let (provider, account) = (clean(&c.provider), clean(&c.account_reference));
         out.push(finding(

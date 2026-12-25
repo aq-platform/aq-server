@@ -20,6 +20,13 @@ build    = ["/usr/local/bin/aq-host-build"]
 activate = ["/usr/local/bin/aq-host-activate"]   # ln -sfn /opt/aq/builds/$AQ_HOST_COMMIT /opt/aq/current && systemctl --user restart aq-server
 restart  = ["systemctl", "--user", "restart", "aq-server"]
 rollback = ["/usr/local/bin/aq-host-rollback"]   # same, with $AQ_HOST_PREVIOUS_COMMIT
+# For the Compose image deployment, this replaces build, migrate, activate
+# and rollback for server.deploy. The host script selects the exact published
+# revision, pins its digest and owns the database backup and rollback. It
+# also supplies the locked restart path for this installation.
+# image_deploy = ["/usr/bin/python3", "-I", "/srv/aq/deploy.py"]
+# Runs only the one worker receiver/machine in the requested rollout step.
+# worker_update = ["/usr/bin/python3", "-I", "/srv/aq/worker-rollout.py", "--deployer", "/srv/aq/ms1-worker-deploy.py"]
 # Optional: after a failed step ($AQ_HOST_STEP) or health check (health), print
 # the probe result and log tail for the receipt.
 # logs   = ["journalctl", "--user", "-u", "aq-server", "-n", "40", "--no-pager"]
