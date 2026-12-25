@@ -3575,6 +3575,7 @@
               "closure_does_not_prove_nonstart",
               "closed_launch_settlement_pending",
               "stopped_result_recovery_pending",
+              "stopped_source_not_found",
               "launch_overdue"
             ]
           },
@@ -3590,7 +3591,8 @@
             "enum": [
               "aq_operator",
               "aq_scheduler",
-              "aq_worker"
+              "aq_worker",
+              "project_supervisor"
             ]
           },
           "wake_condition": {
@@ -3598,6 +3600,7 @@
               "original_launch_evidence_reconciled",
               "closed_launch_settlement",
               "stopped_result_reconciled",
+              "owner_lineage_decision",
               "launch_overdue_settlement"
             ]
           },
@@ -4109,7 +4112,8 @@
           "export_unavailable",
           "retention_inspection_unavailable",
           "export_capacity_busy",
-          "export_mismatch"
+          "export_mismatch",
+          "retained_source_unrecoverable"
         ]
       },
       "HumanOfferRefusalReason": {

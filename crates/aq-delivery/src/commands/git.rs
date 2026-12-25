@@ -295,6 +295,19 @@ impl SocketGit {
             .await
     }
 
+    /// Retain the exact commit `head` of the central pool (an empty candidate at it) under
+    /// `operation`, whose ID is the handle: a replacement's base whose original retention
+    /// handle central aq-git no longer holds. A replay answers the same candidate.
+    pub async fn retain_replacement_base(
+        &self,
+        repo: &GitTarget,
+        operation: Uuid,
+        head: &str,
+    ) -> Result<(), GitFailure> {
+        self.retain_exact(repo, operation, head, None, "Retain replacement source")
+            .await
+    }
+
     /// Git submodules M9: `candidate.create` with the one authorized pin
     /// transition. The candidate starts at the parent commit the transition
     /// names, merges the unchanged-pin `source` (none for a pin-only update)

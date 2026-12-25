@@ -574,7 +574,8 @@ pub async fn pinned_binding_current<'e>(
 }
 
 /// Whether `export` re-pins the predecessor's retained commit in the same
-/// repository and binding generation under the current project binding.
+/// repository and binding generation under the current project binding, held by the
+/// predecessor's export handle or by the handle that re-retained its lost base.
 pub async fn repins_retained(
     conn: &mut sqlx::PgConnection,
     predecessor: uuid::Uuid,
@@ -596,7 +597,10 @@ pub async fn repins_retained(
             r.base.clone(),
         )
     };
-    let same = export.source_retention_handle == retained.operation_id
+    // The predecessor's export handle, or the handle AQ re-retained its exact base under after
+    // central aq-git lost that export (`Request::recovered_base_handle`).
+    let handle = export.source_retention_handle;
+    let same = (handle == retained.operation_id || handle == retained.recovered_base_handle())
         && scope(export) == scope(&retained);
     Ok(same && pinned_binding_current(conn, predecessor, export.project_revision).await?)
 }

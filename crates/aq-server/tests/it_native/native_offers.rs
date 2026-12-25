@@ -50,6 +50,8 @@ mod placement;
 mod project_execution;
 #[path = "native_offers/readoption.rs"]
 mod readoption;
+#[path = "native_offers/retained_source_recovery.rs"]
+mod retained_source_recovery;
 #[path = "native_offers/routed.rs"]
 mod routed;
 #[path = "native_offers/self_clearing.rs"]

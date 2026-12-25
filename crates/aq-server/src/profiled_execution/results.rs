@@ -165,13 +165,55 @@ pub async fn record_pushed(
     if let Some(receipt) = superseded(state, node, report).await? {
         return Ok(receipt);
     }
-    super::git_grant::workspaces::extensions::checkpoint::require_complete(
-        state, node, report, headers,
-    )
-    .await?;
-    super::git_grant::confirm(state, node.id(), report, headers).await?;
+    let confirmed = async {
+        super::git_grant::workspaces::extensions::checkpoint::require_complete(
+            state, node, report, headers,
+        )
+        .await?;
+        super::git_grant::confirm(state, node.id(), report, headers).await
+    };
+    if let Err(error) = confirmed.await {
+        return Err(final_without_source(state, report, error).await);
+    }
     pin_candidate(state, report, headers).await?;
     record(state, node, report).await
+}
+/// A report whose pushed head cannot be confirmed once the stopped-attempt
+/// settlement has recorded `source_not_found` for its attempt (aq-git did not
+/// show the task branch within `SOURCE_VERIFY_LIMIT_MS`) is answered finally,
+/// so its worker frees the slot instead of resending it forever (live
+/// 2026-12-25: a 503 every 5 s while recovery waited for that slot). Other
+/// refusals, and every refusal before that outcome, are returned unchanged.
+async fn final_without_source(
+    state: &AppState,
+    report: &ResultReport,
+    error: AppError,
+) -> AppError {
+    if !matches!(
+        error,
+        AppError::Unavailable { .. }
+            | AppError::Maintenance(_)
+            | AppError::Conflict(_)
+            | AppError::WorkspaceSource(_)
+    ) {
+        return error;
+    }
+    let attempt = report.binding.attempt_id;
+    match super::stopped_settlement::source_not_found(state, attempt).await {
+        Ok(true) => {
+            tracing::warn!(%attempt, report_id = %report.report_id, refused = ?error,
+                "result refused finally: the stopped attempt's source was not found in aq-git");
+            AppError::ResultRefusedFinal {
+                code: "result_source_not_found",
+                detail: "AQ did not find this attempt's task branch in aq-git within the verification bound and recorded source_not_found; the report is not recorded. Archive the attempt and free the slot; the project supervisor decides the lineage".into(),
+            }
+        }
+        Ok(false) => error,
+        Err(lookup) => {
+            tracing::debug!(%attempt, ?lookup, "stopped source outcome unread");
+            error
+        }
+    }
 }
 /// The answer to a new report of an attempt that no longer holds its task
 /// (completed, abandoned or retried through another attempt): it can change

@@ -582,6 +582,22 @@ pub enum PushedRefusal {
     Refused(&'static str),
     /// The database or aq-git is unavailable; the same report may be retried.
     Unavailable,
+    /// aq-git answered `ref.show` with a refusal it does not ask to be sent
+    /// again (for example a binding generation it no longer serves after a
+    /// replacement), or the attempt names no binding generation to ask under:
+    /// the same report cannot be confirmed by waiting for aq-git.
+    GitRefused,
+}
+impl PushedRefusal {
+    /// The typed cause a refusal is logged and answered under.
+    pub fn cause(self) -> &'static str {
+        match self {
+            Self::BadRequest(_) => "pushed_ref_invalid",
+            Self::Refused(_) => "pushed_ref_refused",
+            Self::Unavailable => "aq_git_unavailable",
+            Self::GitRefused => "aq_git_refused",
+        }
+    }
 }
 
 /// Confirms and records what a new result report of `node`'s `attempt` says
@@ -654,10 +670,19 @@ async fn confirm_head(
         .and_then(|g| u64::try_from(g).ok());
     let target = GitTarget {
         repository_id: row.get("repository_id"),
-        binding_generation: generation.ok_or(PushedRefusal::Unavailable)?,
+        binding_generation: generation.ok_or(PushedRefusal::GitRefused)?,
     };
     let head = git.show_ref(&target, &task_ref).await;
-    let head = head.map_err(|_| PushedRefusal::Unavailable)?;
+    let head = head.map_err(|failure| {
+        tracing::warn!(repository_id = %target.repository_id,
+            binding_generation = target.binding_generation, %task_ref, code = %failure.code,
+            transient = failure.transient, "aq-git did not confirm the pushed task ref");
+        if failure.transient {
+            PushedRefusal::Unavailable
+        } else {
+            PushedRefusal::GitRefused
+        }
+    })?;
     match pushed_at {
         Some(p) if head.as_deref() != Some(p.head.as_str()) => {
             return Err(PushedRefusal::Refused(
