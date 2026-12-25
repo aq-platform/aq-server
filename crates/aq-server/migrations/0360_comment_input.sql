@@ -29,4 +29,4 @@ $$;
 UPDATE task_holds SET ends_on=ends_on||'{"on":"limit_or_input","input":null,"graph_version":null}'::jsonb
   WHERE cleared_at IS NULL AND ends_on->>'on'='setting' AND ends_on->>'setting'='max_attempts';
 SET LOCAL lock_timeout TO DEFAULT;
-UPDATE meta SET value='359' WHERE key='state_format_version';
+UPDATE meta SET value='360' WHERE key='state_format_version';
