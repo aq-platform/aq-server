@@ -1,11 +1,11 @@
 {
   "candidate_format": 1,
   "source_repository": "aq-worker",
-  "source_revision": "c6dc09e0d0296757ec06e6434a408e6044aeec07",
+  "source_revision": "4bc80650ccac0810819e56fd5b158367947abb93",
   "version": "0.5.1",
   "archive": "aq-worker-source.tar.gz",
-  "archive_sha256": "bebef1da88b201efa31b87b0a88d3126ca12432f7b0a934492e61e75acefd7a1",
-  "lockfile_sha256": "35226d489ce643db0e69c33492f69c78db6528952f0cdf34aaad70b37d4f3a8d",
+  "archive_sha256": "84940af8543dfb2252eb0459cbbf72aa363f975af1b3929f3acf588dae8cc3a6",
+  "lockfile_sha256": "9cac4e69a65d3fa99ad54820d25dc26ad9f4b96fdee46521e5b0382813c818a8",
   "foundation_protocol": 1,
   "execution_protocol": 2,
   "worker_journal_format": 4,
@@ -13,7 +13,7 @@
   "distribution": "Source archive from the merged aq-worker revision. Builds use the vendored archive and public contracts.",
   "repository": "https://github.com/aq-platform/aq-worker.git",
   "protected_ref": "main",
-  "archiver": "git version 2.56.0",
-  "archive_command": "git archive --format=tar.gz c6dc09e0d0296757ec06e6434a408e6044aeec07",
+  "archiver": "none (rebuilt without Git; see archive_command)",
+  "archive_command": "Rebuilt without Git from the AQ read-only aq-worker checkout of <source_revision> in git archive --format=tar.gz layout (pax comment <source_revision>, git tree order, modes 0664/0775, zlib level 6); entry mtime 1798221475 is the checkout time, not the commit time, so this is not a byte-exact git archive (owner decision a5689a54).",
   "protected_checks": []
 }
