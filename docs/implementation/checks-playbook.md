@@ -67,8 +67,9 @@ Any other command from such a run, or one naming another task, is refused
 `unknown_task`.
 
 A task with a retained result (any attempt's, a launch failure aside) is that
-result's to deliver, so a check run is refused `unknown_task` before any of
-`branch.publish`, `pull_request.open` or `pull_request.await_checks` starts
+result's to deliver, so a check run's `branch.publish` and
+`pull_request.open` are refused `unknown_task` and its `pull_request.await_checks`
+answers `closed`, before any publication, pull request or wait starts
 (typed code `check_run_retained_result`, `aq_delivery::commands::CheckRunRefusal`).
 Task 312c8c59: on 2026-12-25 a running attempt's check run published its head,
 opened draft #1145 described by an older attempt's result, and waited on its

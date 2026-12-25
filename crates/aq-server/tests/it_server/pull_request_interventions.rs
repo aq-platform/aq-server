@@ -1310,12 +1310,23 @@ async fn a_running_attempts_check_run_starts_nothing_under_an_older_result() {
             .map(|r| r.code()),
         Some("check_run_retained_result"),
     );
-    for (name, input) in [
-        ("branch.publish", json!({"task": f.task})),
-        ("pull_request.open", json!({"task": f.task})),
+    // Each answers its catalog's refusal: a wait, which has no refusal
+    // outcome, answers `closed` and waits on nothing.
+    for (name, input, answer) in [
+        (
+            "branch.publish",
+            json!({"task": f.task}),
+            ("refused", Some("unknown_task")),
+        ),
+        (
+            "pull_request.open",
+            json!({"task": f.task}),
+            ("refused", Some("unknown_task")),
+        ),
         (
             "pull_request.await_checks",
             json!({"task": f.task, "required": ["tests"], "deadline_ms": 60_000}),
+            ("closed", None),
         ),
     ] {
         let refused = runs
@@ -1332,7 +1343,7 @@ async fn a_running_attempts_check_run_starts_nothing_under_an_older_result() {
             .unwrap_or_else(|| panic!("{name} was accepted for a running attempt"));
         assert_eq!(
             (refused.outcome.as_str(), refused.output["reason"].as_str()),
-            ("refused", Some("unknown_task")),
+            answer,
             "{name}"
         );
     }
