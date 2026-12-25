@@ -234,6 +234,7 @@ pub fn classify(path: &str) -> Class {
     if matches!(
         path,
         "/v1/worker/control"
+            | "/v1/worker/kept-pushes"
             | "/v1/worker/environments"
             | "/v1/worker/environments/ready"
             | "/v1/worker/environments/claim"

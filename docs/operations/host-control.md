@@ -72,6 +72,7 @@ A command is refused (HTTP status, `error` in the body) when:
 | `not_configured` | 503 | no `[host_control]` section (a deploy also needs `repository`) |
 | `in_progress` | 409 | another restart or deploy has no outcome yet (one at a time, enforced by a unique index) |
 | `cooling_down` | 409 | inside the cool-down; `retry_after_ms` says how long |
+| `repeated_failure` | 409 | the command failed the same way `repair_failure_count` times and its fix task has not landed; the message names the task |
 | `invalid_commit` | 400 | not a full 40-digit lowercase commit |
 | `not_on_main` | 403 | the commit is outside the history of the freshly fetched branch (default `origin/main`) |
 | `fetch_failed` | 503 | Git could not refresh the deploy branch from `origin` |
@@ -617,15 +618,53 @@ compensating receiver update to each affected machine's own prior revision.
 An idle canary with no new result before the deadline also rolls back.
 Inspect `worker.rollout.show` for the outcome of every update and rollback.
 
+A new build that holds slots is rolled back before it reaches the next
+machine. AQ records each node's count of held slots (the worker's slot
+availability report, without slots that are finishing an attempt, which every
+healthy build reports) before its machine is updated. After the update, a node
+that reports more held slots than the supervisor Setting
+`worker_rollout_held_slots` (default 1), and more than it had before, ends the
+rollout with `error` `new_build_held_slots` and the compensating updates. The
+rollback is a host request to the update receiver, so it needs no free slot.
+Set the Setting to 0 to switch the check off; it is read on every tick, so a
+change applies to an open rollout. The last machine is judged only until its
+update is confirmed.
+
+While a rollout is open, one node of the last machine still to be updated
+keeps `worker_rollout_repair_slots` idle slots (default 1) for recovery repair
+tasks, so the fix for a bad build has a slot on the previous build. Other
+tasks are not offered those slots, and the poll records
+`worker_rollout_repair_reserve`. The reserve ends when the last machine's
+update begins or the rollout finishes. A fleet of one machine has no node on
+the previous build and no reserve. 0 keeps no slot.
+
 ### Recovery repair tasks
 
 Set `supervisor.repair_project` to the AQ project that should own recovery
 repairs. Set `supervisor.repair_workspace_projects` to the AQ sibling projects
 the repair agent needs to write. Each source workspace must have a
-preauthorized write policy for the repair project. AQ reserves one repair
-task per signature and attaches later observations to it. The failure count,
-lookback, and no-progress threshold come from `repair_failure_count`,
+preauthorized write policy for the repair project. AQ reserves one open
+repair task per signature and attaches later observations to it. The failure
+count, lookback, and no-progress threshold come from `repair_failure_count`,
 `repair_failure_window_ms`, and `repair_no_progress_ms` in supervisor Settings.
+`repair_failure_count` 0 switches repeated-failure repairs and their stops off.
+
+The sources are slot recovery incidents, task holds that make no progress,
+launches that fail before the agent's first turn, and failed `server.deploy`
+and `server.restart` operations. A launch failure's signature is the worker's
+error. A failed server operation has a machine-readable signature only when a
+rollout probe failed; otherwise AQ derives one from the first error line of
+the stored rollout log tail, or of the build log tail in the operation's
+detail (the last line when no line says "error"), with IDs and digits removed.
+Server operation failures count since the operation last succeeded, however
+far apart; the other sources count inside the lookback.
+
+While the repair of a server operation is open, the next request for that
+operation is refused with `repeated_failure` and the fix task's ID. The stop
+ends when the fix lands (its change merges or its completion is confirmed) or
+the operation succeeds. After that the same failure counts from zero and can
+be filed again. The owner overrides a stop by setting `repair_failure_count`
+to 0, which records a reason as every Settings write does.
 
 After the fixed revision rolls out, `worker.slot.recover` queues a retained
 reconciliation archive on its original node and slot. Pass the node ID, slot,

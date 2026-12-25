@@ -396,6 +396,13 @@ pub async fn graph_limits(pool: &PgPool) -> Result<crate::graph::GraphLimits> {
 /// The playbook driver's limits, read on their own (the driver reads them at
 /// every quantum): the defaults until the store's limits are first saved.
 pub async fn driver_limits<'a>(db: impl PgExecutor<'a>) -> Result<driver::DriverLimits> {
+    Ok(store_limits(db).await?.driver)
+}
+/// The dashboard's read limits, read at every Overview read.
+pub async fn dashboard_limits<'a>(db: impl PgExecutor<'a>) -> Result<dashboard::DashboardLimits> {
+    Ok(store_limits(db).await?.dashboard)
+}
+async fn store_limits<'a>(db: impl PgExecutor<'a>) -> Result<StoreLimits> {
     let stored: Option<Option<serde_json::Value>> =
         sqlx::query_scalar("SELECT limits FROM role_settings WHERE singleton")
             .fetch_optional(db)
@@ -403,8 +410,7 @@ pub async fn driver_limits<'a>(db: impl PgExecutor<'a>) -> Result<driver::Driver
     let Some(Some(value)) = stored else {
         return Ok(Default::default());
     };
-    let limits: StoreLimits = serde_json::from_value(value).map_err(|_| Error::Internal)?;
-    Ok(limits.driver)
+    serde_json::from_value(value).map_err(|_| Error::Internal)
 }
 /// The node limits and their revision (the defaults at revision 0 until first
 /// saved), read on the caller's connection, apart from the other Settings values.

@@ -83,7 +83,8 @@ async fn the_delivery_limits_are_defaulted_validated_and_fenced_over_http() {
         "require_landed_results": true, "check_log_bytes": 16384,
         "longest_merge_queue_wait_ms": 14400000,
         "github_poll_interval_ms": 30000, "publication_refusal_limit": 5,
-        "repair_attempt_limit": 2, "pr_head_owner_id": null});
+        "repair_attempt_limit": 2, "pr_head_owner_id": null,
+        "source_reconcile_ms": 300000});
     let (status, body) = f.owner().get(PATH).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body, json!({"limits": defaults, "revision": "0"}));
@@ -188,9 +189,12 @@ async fn the_delivery_limits_are_defaulted_validated_and_fenced_over_http() {
 fn invalid_delivery_limits(defaults: &Value) -> Vec<Value> {
     let mut cases = Vec::new();
     for field in defaults.as_object().unwrap().keys() {
-        let mut zero = defaults.clone();
-        zero[field] = json!(0);
-        cases.push(zero);
+        // 0 switches the source reconcile window off.
+        if field != "source_reconcile_ms" {
+            let mut zero = defaults.clone();
+            zero[field] = json!(0);
+            cases.push(zero);
+        }
         let mut huge = defaults.clone();
         huge[field] = json!(u64::MAX);
         cases.push(huge);
@@ -199,6 +203,7 @@ fn invalid_delivery_limits(defaults: &Value) -> Vec<Value> {
         cases.push(negative);
         // A field Settings stored before it existed reads as its default.
         if ![
+            "source_reconcile_ms",
             "require_landed_results",
             "check_log_bytes",
             "longest_merge_queue_wait_ms",
@@ -224,7 +229,7 @@ fn invalid_delivery_limits(defaults: &Value) -> Vec<Value> {
 async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
     const PATH: &str = "/api/settings/supervisor-limits";
     let f = started().await;
-    let defaults = json!({
+    let mut defaults = json!({
         "digest_interval_ms": 600000, "event_wake_interval_ms": 600000,
         "digest_no_progress_ms": 1800000,
         "digest_repeat_failures": 5, "digest_operation_running_ms": 900000,
@@ -236,6 +241,7 @@ async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
         "heartbeat_stale_ms": 120000, "notes_max_bytes": 65536, "inspect_actions": 50,
         "inspect_terminal_lines": 100, "inspect_terminal_max_bytes": 16384,
         "diagnostics_log_lines": 200, "diagnostics_query_chars": 200,
+        "read_grants_enabled": 0,
         "mail_retained_messages": 5000, "server_restart_enabled": 0,
         "server_deploy_enabled": 0, "host_exec_enabled": 0, "server_control_cooldown_ms": 300000,
         "server_control_health_timeout_ms": 120000, "server_control_timeout_ms": 1800000,
@@ -244,6 +250,17 @@ async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
         "repair_failure_window_ms": 1800000, "repair_no_progress_ms": 1800000,
         "repair_tasks_per_tick": 8, "repair_evidence_rows": 12,
         "github_profile": null, "github_projects_enabled": false});
+    // A second literal: one with every limit is past the macro recursion limit.
+    let health = json!({
+        "health_build_behind_ms": 86400000, "health_slot_held_ms": 3600000,
+        "health_lost_work_ms": 86400000, "health_disk_free_bytes": 68719476736u64,
+        "reclaim_interval_ms": 0, "reclaim_dumps_kept": 3, "reclaim_old_ms": 86400000});
+    for (name, default) in health.as_object().unwrap() {
+        defaults[name] = default.clone();
+    }
+    // Added outside the literal: it is at `json!`'s recursion limit.
+    defaults["worker_rollout_held_slots"] = json!(1);
+    defaults["worker_rollout_repair_slots"] = json!(1);
     let (status, body) = f.owner().get(PATH).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body, json!({"limits": defaults, "revision": "0"}));
@@ -300,9 +317,12 @@ async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
     let expected = saved["revision"].clone();
     let mut cases = Vec::new();
     for field in defaults.as_object().unwrap().keys() {
-        let mut huge = defaults.clone();
-        huge[field] = json!(u64::MAX);
-        cases.push(huge);
+        // The supervisor document has no largest limit.
+        if field != "document_max_bytes" {
+            let mut huge = defaults.clone();
+            huge[field] = json!(u64::MAX);
+            cases.push(huge);
+        }
         let mut negative = defaults.clone();
         negative[field] = json!(-1);
         cases.push(negative);

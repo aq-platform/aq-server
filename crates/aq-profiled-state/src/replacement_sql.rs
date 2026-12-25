@@ -299,35 +299,67 @@ pub async fn predecessor_project_revision<'e>(
 /// Format 322: a no-grant closure can be a worker's decline, with its detail.
 const LAUNCH_FAILURE_FORMAT: u32 = 322;
 
+macro_rules! early_closure_sql {
+    ($detail:expr, $closed:expr) => {
+        concat!(
+            "SELECT f FROM execution_attempts a CROSS JOIN LATERAL (",
+            "SELECT jsonb_build_object('attempt_id',c.attempt_id,'reason',c.reason,'detail',",
+            $detail,
+            ",'at_ms',c.closed_at_ms) f ",
+            "FROM profiled_never_granted_closures c WHERE c.attempt_id=a.attempt_id ",
+            "UNION ALL SELECT jsonb_build_object('attempt_id',r.attempt_id,'reason',CASE WHEN ",
+            aq_machine_control::provider_limited_sql!("r"),
+            " THEN $4::text ELSE $3::text END,",
+            "'detail',convert_from(r.report_bytes,'UTF8')::jsonb->>'conclusion',",
+            "'at_ms',(convert_from(r.receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::BIGINT) ",
+            "FROM profiled_result_heads h JOIN profiled_result_reports r ON (r.attempt_id,r.report_id)=(h.attempt_id,h.report_id) ",
+            "WHERE h.attempt_id=a.attempt_id AND ",
+            aq_machine_control::launch_failure_sql!("r"),
+            " ",
+            $closed,
+            ") x WHERE a.kind='profiled_v1' AND ($1::uuid IS NULL OR a.attempt_id=$1) AND ($2::uuid IS NULL OR a.task_id=$2) ",
+            "ORDER BY (f->>'at_ms')::BIGINT DESC LIMIT 1"
+        )
+    };
+}
+
 /// How `attempt`, or the latest of `task`'s attempts that did, ended before
 /// its agent's first turn: its no-grant closure (the reason, and the declining
 /// worker's stage and error as `detail`) or a stop with no agent turn
-/// (`launch_failed`, the worker's stop text as `detail`).
+/// (`launch_failed`, the worker's stop text as `detail`), a provider limit
+/// (`provider_limited`), or a granted launch its worker closed (`launch_closed`,
+/// the worker's error as `detail`).
 pub async fn early_closure(
     conn: &mut sqlx::PgConnection,
     (attempt, task): (Option<uuid::Uuid>, Option<uuid::Uuid>),
 ) -> Result<Option<serde_json::Value>, aq_machine_control::Error> {
-    if format(conn).await? < LAUNCH_FAILURE_FORMAT {
+    let format = format(conn).await?;
+    if format < LAUNCH_FAILURE_FORMAT {
         return Ok(None);
     }
-    Ok(sqlx::query_scalar(concat!(
-        "SELECT f FROM execution_attempts a CROSS JOIN LATERAL (",
-        "SELECT jsonb_build_object('attempt_id',c.attempt_id,'reason',c.reason,'detail',c.detail,'at_ms',c.closed_at_ms) f ",
-        "FROM profiled_never_granted_closures c WHERE c.attempt_id=a.attempt_id ",
-        "UNION ALL SELECT jsonb_build_object('attempt_id',r.attempt_id,'reason',$3::text,",
-        "'detail',convert_from(r.report_bytes,'UTF8')::jsonb->>'conclusion',",
-        "'at_ms',(convert_from(r.receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::BIGINT) ",
-        "FROM profiled_result_heads h JOIN profiled_result_reports r ON (r.attempt_id,r.report_id)=(h.attempt_id,h.report_id) ",
-        "WHERE h.attempt_id=a.attempt_id AND ",
-        aq_machine_control::launch_failure_sql!("r"),
-        ") x WHERE a.kind='profiled_v1' AND ($1::uuid IS NULL OR a.attempt_id=$1) AND ($2::uuid IS NULL OR a.task_id=$2) ",
-        "ORDER BY (f->>'at_ms')::BIGINT DESC LIMIT 1"
-    ))
-    .bind(attempt)
-    .bind(task)
-    .bind(aq_machine_control::launch_failure::REASON)
-    .fetch_optional(conn)
-    .await?)
+    // From migration 369 a granted launch the worker closed is shown too, and what the
+    // worker last reported (`profiled_launch_errors`) is the detail of an expired window.
+    let sql = match format >= aq_machine_control::provider_limit::FORMAT {
+        true => early_closure_sql!(
+            "COALESCE(c.detail,(SELECT e.detail FROM profiled_launch_errors e WHERE e.attempt_id=c.attempt_id))",
+            "UNION ALL SELECT jsonb_build_object('attempt_id',c.attempt_id,'reason',$5::text,\
+             'detail',COALESCE((SELECT e.detail FROM profiled_launch_errors e WHERE e.attempt_id=c.attempt_id),$6::text),\
+             'at_ms',c.recorded_at_ms) FROM profiled_launch_closures c WHERE c.attempt_id=a.attempt_id "
+        ),
+        false => early_closure_sql!(
+            "c.detail",
+            "UNION ALL SELECT NULL::jsonb WHERE $5::text IS NULL AND $6::text IS NULL "
+        ),
+    };
+    Ok(sqlx::query_scalar(sql)
+        .bind(attempt)
+        .bind(task)
+        .bind(aq_machine_control::launch_failure::REASON)
+        .bind(aq_machine_control::launch_failure::PROVIDER_LIMITED)
+        .bind(aq_machine_control::closed_launch::CLOSED)
+        .bind(aq_machine_control::closed_launch::NO_ERROR)
+        .fetch_optional(conn)
+        .await?)
 }
 
 pub async fn inspect(

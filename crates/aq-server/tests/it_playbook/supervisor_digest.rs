@@ -836,3 +836,201 @@ async fn actor_activity_and_current_delivery_attempt_drive_the_digest() {
         );
     }
 }
+
+/// Self-repair plan R25: the standing health check reads its rows from the
+/// database, and the same findings reach the digests.
+#[tokio::test]
+async fn the_standing_health_check_reads_each_item_and_names_what_clears_it() {
+    use aq_playbook_domain::supervisor_digest::health;
+    const HOUR: i64 = 60 * MINUTE;
+    const GIB: i64 = 1 << 30;
+    let db = TestDb::create().await;
+    let _store = db.store().await;
+    let pool = db.pool().await;
+    let (project, conversation) = supervised(&pool).await;
+    let global = enable_supervisor(&pool, None).await;
+    let (node, platform) = (Uuid::new_v4(), Uuid::new_v4());
+    let [lost, silent, cancelled, turnless, finishing, asked] = [(); 6].map(|()| Uuid::new_v4());
+    let (old, head) = ("a".repeat(40), "b".repeat(40));
+    let mut tx = pool.begin().await.unwrap();
+    // Fixture construction only: rows stand in for workers, runs and the owner.
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+    // Builds: the worker and the server both run a commit main left two days ago.
+    sqlx::query("INSERT INTO nodes(id,name,credential_hash,worker_version,protocol_version,enrolled_at,last_seen_at) VALUES($1,'desk-1',$1::text,$2,1,now(),to_timestamp($3::double precision/1000))")
+        .bind(node).bind(format!("0.5.1+{old}")).bind(NOW)
+        .execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO server_operations(operation_id,kind,reason,requested_by,requested_via,requested_at_ms,deadline_ms,boot_id,state,commit_sha,finished_at_ms) VALUES($1,'deploy','ship',$1,'owner',1,2,$1,'succeeded',$2,3)")
+        .bind(Uuid::new_v4()).bind(&old)
+        .execute(&mut *tx).await.unwrap();
+    for (commit, seen) in [(&old, NOW - 48 * HOUR), (&head, NOW - HOUR)] {
+        sqlx::query("INSERT INTO default_branch_checks(project_id,head,observed_at_ms,state,failing) VALUES($1,$2,$3,'green','[]')")
+            .bind(platform).bind(commit).bind(seen)
+            .execute(&mut *tx).await.unwrap();
+    }
+
+    // A slot held for two hours, and both disks under 64 GiB.
+    let report = json!({
+        "disk_free_bytes": 50 * GIB, "machine": {"key": "desk"},
+        "slot_availability": {"observed_at_ms": NOW, "unavailable": [
+            {"slot": 4, "code": "result_source_retention_failed", "since_ms": NOW - 2 * HOUR,
+             "identity": {"status": "known", "attempt_id": lost}},
+            {"slot": 5, "code": "finishing_attempt", "since_ms": NOW - MINUTE, "identity": {"status": "unknown"}}]}
+    });
+    sqlx::query("INSERT INTO node_machine_reports(node_id,report,received_at_ms) VALUES($1,$2,$3)")
+        .bind(node)
+        .bind(report)
+        .bind(NOW)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    // Malformed reports of other workers are skipped and hide nothing.
+    for report in [
+        json!({"disk_free_bytes": "low", "slot_availability": {"observed_at_ms": NOW, "unavailable": "none"}}),
+        json!({"disk_free_bytes": null, "slot_availability": {"observed_at_ms": NOW, "unavailable": [
+            {"slot": "one", "code": "held", "since_ms": 1}, {"slot": 1, "since_ms": 1}, 7]}}),
+    ] {
+        let node = Uuid::new_v4();
+        sqlx::query("INSERT INTO nodes(id,name,credential_hash,worker_version,protocol_version,enrolled_at) VALUES($1,$1::text,$1::text,'0.5.1',1,now())")
+            .bind(node)
+            .execute(&mut *tx).await.unwrap();
+        sqlx::query(
+            "INSERT INTO node_machine_reports(node_id,report,received_at_ms) VALUES($1,$2,$3)",
+        )
+        .bind(node)
+        .bind(report)
+        .bind(NOW)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    sqlx::query("INSERT INTO node_storage_reports(subject,used_bps,report,observed_at_ms) VALUES('central',9000,$1,$2)")
+        .bind(json!({"disk_free_bytes": 40 * GIB})).bind(NOW)
+        .execute(&mut *tx).await.unwrap();
+
+    // Five started runs settled after their stop. Only two lost something:
+    // one gave up unpushed work, one had a turn and sent no result report.
+    // A cancelled run owes no report, a run without a turn had no work, and
+    // a run that still holds its task may still report.
+    for (attempt, disposition, turns) in [
+        (lost, "unpushed_work_not_retained", None),
+        (silent, "no_source", Some(3)),
+        (cancelled, "no_source", Some(3)),
+        (turnless, "unpushed_work_not_retained", Some(0)),
+        (finishing, "worker_report_pending", Some(3)),
+    ] {
+        let task = Uuid::new_v4();
+        sqlx::query("INSERT INTO execution_attempts(attempt_id,task_id,node_id,offer_id,session_id,holds_task,state) VALUES($1,$2,$3,$4,$5,$6,'{}')")
+            .bind(attempt).bind(task).bind(node).bind(Uuid::new_v4()).bind(Uuid::new_v4()).bind(attempt == finishing)
+            .execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO profiled_launches(attempt_id,decision_id,source_observation_id,launch_binding,launch_manifest,manifest_digest,execution_spec,execution_spec_digest,graph_task_observation,source_binding,offer_expires_at_ms) VALUES($1,$2,$2,'{}','{}',repeat('a',64),$3,repeat('b',64),'{}','{}',1)")
+            .bind(attempt).bind(Uuid::new_v4()).bind(json!({"lifecycle": {"project_id": project}}))
+            .execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO profiled_started_receipts(attempt_id,node_id,operation_id,request_bytes,request_digest,receipt_bytes,before_record_revision) VALUES($1,$2,$3,'{}',encode(sha256('{}'),'hex'),'{}',1)")
+            .bind(attempt).bind(node).bind(Uuid::new_v4())
+            .execute(&mut *tx).await.unwrap();
+        if let Some(turns) = turns {
+            sqlx::query("INSERT INTO profiled_stopped_receipts(attempt_id,node_id,operation_id,request_bytes,request_digest,proof_bytes,proof_digest,receipt_bytes,before_record_revision,before_grant_revision) VALUES($1,$2,$3,$4,encode(sha256($4),'hex'),'{}',encode(sha256('{}'),'hex'),'{}',1,1)")
+                .bind(attempt).bind(node).bind(Uuid::new_v4()).bind(json!({"agent_turns": turns}).to_string().into_bytes())
+                .execute(&mut *tx).await.unwrap();
+        }
+        sqlx::query("INSERT INTO stopped_attempt_settlements(attempt_id,task_id,trigger,source_disposition,evidence,recorded_at_ms,updated_at_ms) VALUES($1,$2,'slot_freed',$3,'{}',$4,$4)")
+            .bind(attempt).bind(task).bind(disposition).bind(NOW - 30 * MINUTE)
+            .execute(&mut *tx).await.unwrap();
+    }
+    sqlx::query("INSERT INTO profiled_cancellations(attempt_id,cancellation_id,binding,reason,authority_revision,recorded_at_ms) VALUES($1,$2,$3,'owner',1,1)")
+        .bind(cancelled).bind(Uuid::new_v4()).bind(json!({"attempt_id": cancelled}))
+        .execute(&mut *tx).await.unwrap();
+
+    // A question asked three hours ago by a task AQ completed an hour ago.
+    let question = Uuid::new_v4();
+    sqlx::query("INSERT INTO question_decisions(decision_id,attempt_id,operation_id,node_id,project_id,workspace_id,task_id,session,attempt_generation,question,question_digest,subject_revision,decision_revision,state,expires_at_ms,wait_id,created_at_ms) VALUES($1,$2,$2,$3,$4,$2,$5,'{}',1,'Which one?','d','1',1,'pending',$6,$2,$7)")
+        .bind(question).bind(Uuid::new_v4()).bind(node).bind(project).bind(asked).bind(NOW + HOUR).bind(NOW - 3 * HOUR)
+        .execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO profiled_auto_settlements(report_id,attempt_id,policy_actor,disposition,evidence,created_at_ms,updated_at_ms,operation_id,workspace_id,task_id,expected_version,expected_content_revision,payload_bytes,receipt) VALUES($1,$1,'aq.settlement.default-policy@1','confirmed','{}',$3,$3,$1,$1,$2,1,1,'{}','{}')")
+        .bind(Uuid::new_v4()).bind(asked).bind(NOW - HOUR)
+        .execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+
+    // The one read.
+    let limits = aq_role_settings::supervisor::SupervisorLimits::default();
+    let mut conn = pool.acquire().await.unwrap();
+    let found = health::read(&mut conn, NOW, &limits, NOW - MINUTE)
+        .await
+        .unwrap();
+    drop(conn);
+    let mut causes: Vec<(&str, &str)> = found
+        .iter()
+        .map(|f| (f.cause.as_str(), f.subject.as_str()))
+        .collect();
+    causes.sort();
+    let (lost_id, silent_id, question_id, slot) = (
+        lost.to_string(),
+        silent.to_string(),
+        question.to_string(),
+        format!("{node}/4"),
+    );
+    assert_eq!(
+        causes,
+        [
+            ("build behind main", "the server"),
+            ("build behind main", "worker desk-1"),
+            ("disk space low", "central"),
+            ("disk space low", "machine desk"),
+            ("question pending on a closed task", question_id.as_str()),
+            ("run ended with no result report", silent_id.as_str()),
+            ("slot held", slot.as_str()),
+            ("unpushed work not retained", lost_id.as_str()),
+        ],
+        "{found:#?}"
+    );
+    let detail = |cause: &str, subject: &str| {
+        &found
+            .iter()
+            .find(|f| f.cause == cause && f.subject == subject)
+            .unwrap()
+            .detail
+    };
+    assert!(detail("build behind main", "worker desk-1").contains("main has been ahead of it for 2d 0h (now at bbbbbbbbbbbb). Roll the node to main with worker.rollout.start"), "{found:#?}");
+    assert!(
+        detail("slot held", &slot).contains(&format!(
+            "held as result_source_retention_failed for attempt {lost} for 2h 0m"
+        )),
+        "{found:#?}"
+    );
+    assert!(
+        detail("disk space low", "central")
+            .contains("AQ orders no reclaim while reclaim_interval_ms is 0"),
+        "{found:#?}"
+    );
+
+    // Every digest checks it: the project's own items go to its supervisor,
+    // the fleet's to the global one.
+    tick(&pool, NOW).await;
+    let body = &inbox(&pool, conversation).await[0].1;
+    assert!(body.contains("\n\nStanding health checks:\n"), "{body}");
+    assert!(
+        body.contains(&format!("question {question} of task {asked}")),
+        "{body}"
+    );
+    assert!(
+        body.contains("unpushed work not retained (1):")
+            && body.contains("run ended with no result report (1):"),
+        "{body}"
+    );
+    assert!(!body.contains("build behind main"), "{body}");
+    let body = &inbox(&pool, global).await[0].1;
+    assert!(
+        body.contains("build behind main (2):")
+            && body.contains("slot held (1):")
+            && body.contains("disk space low (2):"),
+        "{body}"
+    );
+    assert!(
+        !body.contains("question pending on a closed task"),
+        "{body}"
+    );
+}

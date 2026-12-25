@@ -390,6 +390,188 @@ async fn launch_failures_in_a_row_stop_offers_to_their_node_and_harness_until_it
     assert_eq!(poll_offers(&body).len(), 1);
 }
 
+async fn report(c: &Case, attempt: Uuid, stage: &str, error: &str) -> Value {
+    let body = serde_json::json!({"attempt_id": attempt, "stage": stage, "error": error});
+    let r = post(
+        &c.env.env.state,
+        &c.env.env.credential,
+        "/v2/worker/launch-failure",
+        serde_json::to_vec(&body).unwrap(),
+    )
+    .await;
+    assert_eq!(r.status(), 200);
+    serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes()).unwrap()
+}
+
+async fn streaks(c: &Case) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM node_harness_launch_health")
+        .fetch_one(&c.env.env.pool)
+        .await
+        .unwrap()
+}
+
+/// Self-repair R12: the worker's own admission-race path declines with the stage
+/// `admission_race` or `admission_race_exhausted` and no reason field. Neither adds to the
+/// pair's streak, and neither is a never-granted offer of the task's bound.
+#[tokio::test]
+async fn the_workers_admission_race_stages_add_nothing_to_the_streak() {
+    let c = setup().await;
+    for (stage, detail) in [
+        ("admission_race", "admission_race: admission inputs changed"),
+        (
+            "admission_race_exhausted",
+            "admission_race: admission_race_exhausted: admission inputs changed",
+        ),
+    ] {
+        let (status, body) = poll_offered(&c).await;
+        assert_eq!(status, 200, "{body}");
+        let attempt = poll_offers(&body)[0].offered.offer.binding.attempt_id;
+        report(&c, attempt, stage, "admission inputs changed").await;
+        let recorded: String = sqlx::query_scalar(
+            "SELECT detail FROM profiled_never_granted_closures WHERE attempt_id=$1",
+        )
+        .bind(attempt)
+        .fetch_one(&c.env.env.pool)
+        .await
+        .unwrap();
+        assert_eq!(recorded, detail);
+        assert_eq!(streaks(&c).await, 0, "{stage}");
+    }
+    for task in [c.env.lineage.task_id, c.second_task] {
+        let n = no_grant::attempt_counts(&c.env.env.pool, task)
+            .await
+            .unwrap();
+        assert_eq!(n.never_granted, 0, "a race is not a never-granted offer");
+    }
+}
+
+/// Self-repair R12: a node that could not reach the server, or whose sandbox disk was
+/// below its headroom, says nothing about its harness: no streak. The decline is still
+/// recorded with the worker's error.
+#[tokio::test]
+async fn transport_errors_and_low_sandbox_disk_add_nothing_to_the_streak() {
+    let c = setup().await;
+    for error in [
+        "phase transport failed; disposition unknown",
+        "reserve_with_workspaces: native request transport failed; disposition unknown",
+        "native grant withheld: sandbox_disk_headroom_unavailable: 1 available, 9 required",
+    ] {
+        let (status, body) = poll_offered(&c).await;
+        assert_eq!(status, 200, "{body}");
+        let attempt = poll_offers(&body)[0].offered.offer.binding.attempt_id;
+        let reply = report(&c, attempt, "preparation", error).await;
+        assert_eq!(reply["reason"], "worker_declined", "{reply}");
+        assert_eq!(streaks(&c).await, 0, "{error}");
+    }
+    // A real launch failure of the same pair still counts.
+    let (status, body) = poll_offered(&c).await;
+    assert_eq!(status, 200, "{body}");
+    decline(&c, poll_offers(&body)[0].offered.offer.binding.attempt_id).await;
+    assert_eq!(health(&c).await.0, 1);
+}
+
+/// Self-repair R12: an offer window that runs out keeps what the worker last reported as
+/// the closure's detail in `task.work`.
+#[tokio::test]
+async fn an_expired_offer_window_records_what_the_worker_last_reported() {
+    let c = setup().await;
+    let (status, body) = poll_offered(&c).await;
+    assert_eq!(status, 200, "{body}");
+    let attempt = poll_offers(&body)[0].offered.offer.binding.attempt_id;
+    c.env.env.time.fetch_add(30_001, Ordering::SeqCst);
+    let closed = no_grant::close_expired(&c.env.env.state, c.env.env.node, attempt)
+        .await
+        .unwrap()
+        .expect("the window ran out");
+    assert_eq!(closed.proof.reason, "offer_expired");
+    let mut conn = c.env.env.pool.acquire().await.unwrap();
+    let shown = aq_profiled_state::replacement_sql::early_closure(&mut conn, (Some(attempt), None))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(shown["reason"], "offer_expired");
+    let detail = shown["detail"].as_str().unwrap();
+    assert!(
+        detail.starts_with(
+            "the worker never accepted the offer; the server last heard from its node at "
+        ),
+        "{detail}"
+    );
+}
+
+/// Self-repair R12: the streak ends at the first agent turn the server observes on the
+/// pair, without waiting for that attempt's result.
+#[tokio::test]
+async fn the_streak_clears_at_the_first_observed_agent_turn() {
+    use aq_machine_control::launch_health::{Limits, backing_off};
+    let c = setup().await;
+    let pool = c.env.env.pool.clone();
+    for _ in 0..3 {
+        let (status, body) = poll_offered(&c).await;
+        assert_eq!(status, 200, "{body}");
+        decline(&c, poll_offers(&body)[0].offered.offer.binding.attempt_id).await;
+    }
+    not_offered(&c).await;
+    // Past the backoff the pair gets its one launch; while it runs, no other task.
+    sqlx::query("UPDATE node_harness_launch_health SET last_failed_at_ms=last_failed_at_ms-30001")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, body) = poll_offered(&c).await;
+    assert_eq!(status, 200, "{body}");
+    let attempt = poll_offers(&body)[0].offered.offer.binding.attempt_id;
+    let now = c.env.env.time.load(Ordering::SeqCst);
+    let harness = health(&c).await.2;
+    let other_task = || async {
+        let pair = (c.env.env.node, harness.as_str(), c.request.identity.boot_id);
+        let limits = Limits {
+            streak_limit: 3,
+            initial_delay_ms: 30_000,
+            max_delay_ms: 300_000,
+        };
+        let mut conn = pool.acquire().await.unwrap();
+        backing_off(&mut conn, pair, Uuid::new_v4(), now, limits)
+            .await
+            .unwrap()
+    };
+    assert!(other_task().await.is_some(), "one launch at a time");
+    sqlx::query("INSERT INTO observation_nodes(node_id) VALUES($1) ON CONFLICT DO NOTHING")
+        .bind(c.env.env.node)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let event = |sequence: i64, kind: &'static str| {
+        let (pool, node, lineage) = (pool.clone(), c.env.env.node, c.env.lineage.task_id);
+        async move {
+            sqlx::query("INSERT INTO observation_events(event_id,node_id,sequence,lineage_id,attempt_id,recorded_at_ms,record,decision) VALUES($1,$2,$3,$4,$5,$6,$7,'{}')")
+                .bind(Uuid::new_v4()).bind(node).bind(sequence).bind(lineage).bind(attempt).bind(now + sequence)
+                .bind(serde_json::json!({"body":{"kind":{"kind":kind}}}))
+                .execute(&pool).await.unwrap();
+        }
+    };
+    let streak: (Uuid, String, Uuid, String, Uuid) = sqlx::query_as(
+        "SELECT node_id,harness,boot_id,worker_build,last_attempt_id FROM node_harness_launch_health",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    // Token usage is not a turn.
+    event(1, "usage").await;
+    assert!(other_task().await.is_some());
+    assert_eq!(health(&c).await.0, 3);
+    event(2, "turn_boundary").await;
+    assert_eq!(other_task().await, None, "the pair is healthy again");
+    assert_eq!(streaks(&c).await, 0);
+    // A later streak on the pair is not ended by the further turns of that attempt: it
+    // was already taking turns before the failure, so they say nothing about a launch now.
+    sqlx::query("INSERT INTO node_harness_launch_health(node_id,harness,boot_id,worker_build,streak,last_attempt_id,last_error,last_failed_at_ms) VALUES($1,$2,$3,$4,3,$5,'docker image pull failed',$6)")
+        .bind(streak.0).bind(&streak.1).bind(streak.2).bind(&streak.3).bind(streak.4).bind(now + 3)
+        .execute(&pool).await.unwrap();
+    event(4, "tool_started").await;
+    assert!(other_task().await.is_some(), "an older attempt's turn");
+    assert_eq!(health(&c).await.0, 3);
+}
+
 async fn repair(c: &Case) {
     for (n, task) in [c.env.lineage.task_id, c.second_task]
         .into_iter()

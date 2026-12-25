@@ -654,9 +654,29 @@ async fn scoped_playbook_dashboard_settings_use_one_revision_per_key() {
             Some(json!(2)),
         ),
         (
+            "global.playbooks.sandbox_check_max_commands".to_owned(),
+            json!(32),
+            Some(json!(1)),
+        ),
+        (
+            "global.playbooks.sandbox_check_max_command_bytes".to_owned(),
+            json!(4096),
+            Some(json!(0)),
+        ),
+        (
             format!("{prefix}.sandbox_check"),
             json!([]),
+            Some(json!(["cargo test"])),
+        ),
+        (
+            format!("{prefix}.node_check"),
+            json!([]),
             Some(json!(["pg_isready"])),
+        ),
+        (
+            format!("{prefix}.node_check_limit_secs"),
+            json!(600),
+            Some(json!(0)),
         ),
     ] {
         let read = format!("{path}?key={key}");

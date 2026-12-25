@@ -269,6 +269,8 @@ pub(super) async fn record_result_after_start(
     }
     let report = ResultReport {
         agent_turns: None,
+        provider_limit: None,
+        started_head: None,
         schema_version: 1,
         operation_id: Uuid::new_v4(),
         report_id,

@@ -291,6 +291,58 @@ async fn stall_replacement_ceiling_upgrade_adds_the_default_and_keeps_the_silenc
 }
 
 #[tokio::test]
+async fn stopped_attempt_report_limit_upgrade_adds_the_default_and_keeps_the_other_limits() {
+    use aq_server::test_support::{TestDb, migrate_profile, migration};
+    let limit = migration("stopped_attempt_report_limit");
+    let db = TestDb::create().await;
+    let pool = db.pool().await;
+    migrate_profile(&pool, limit - 1).await.unwrap();
+    sqlx::query("INSERT INTO stall_settings(singleton,value) VALUES(true,'{\"harness_silence_secs\":21600,\"replacement_ceiling\":2}')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    migrate_profile(&pool, limit).await.unwrap();
+    let value: serde_json::Value =
+        sqlx::query_scalar("SELECT value FROM stall_settings WHERE singleton")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({"harness_silence_secs": 21600, "replacement_ceiling": 2,
+            "report_overdue_secs": 1800})
+    );
+}
+
+#[tokio::test]
+async fn stall_ladder_limits_upgrade_adds_the_defaults_and_keeps_stored_fields() {
+    use aq_server::test_support::{TestDb, migrate_profile, migration};
+    let limits = migration("stall_ladder_limits");
+    let db = TestDb::create().await;
+    let pool = db.pool().await;
+    migrate_profile(&pool, limits - 1).await.unwrap();
+    let stored = serde_json::json!({"harness_silence_secs": 21600, "replacement_ceiling": 2});
+    sqlx::query("INSERT INTO stall_settings(singleton,value) VALUES(true,$1)")
+        .bind(&stored)
+        .execute(&pool)
+        .await
+        .unwrap();
+    migrate_profile(&pool, limits).await.unwrap();
+    let value: serde_json::Value =
+        sqlx::query_scalar("SELECT value FROM stall_settings WHERE singleton")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let mut expected = serde_json::json!({"evidence_window_secs": 900, "grace_secs": 300,
+        "nudge_limit": 2, "nudge_backoff_secs": 300, "max_deferrals": 3,
+        "notify_grace_secs": 600, "stop_confirm_secs": 300, "long_check_secs": 3600});
+    for (field, kept) in stored.as_object().unwrap() {
+        expected[field] = kept.clone();
+    }
+    assert_eq!(value, expected);
+}
+
+#[tokio::test]
 async fn scoped_upgrade_keeps_all_changes_in_the_store_transaction() {
     use aq_server::test_support::{TestDb, migrate_profile, migration};
     let before = migration("stall_settings") - 1;

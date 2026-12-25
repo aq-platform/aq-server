@@ -330,7 +330,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner(
         "platform.diagnostics",
         "dashboard.read",
-        "Platform diagnostics: recent server warnings and errors, Postgres lock waits and long statements, owner-loop lag and the event rate (global supervisor and owner; read-only; bounded by the supervisor Settings)",
+        "Platform diagnostics: the standing health check (health: builds behind main, held slots, runs that lost work or ended with no result report, low disk and the last reclaim, questions pending on a closed task; each finding names the command that clears it), recent server warnings and errors, Postgres lock waits and long statements, owner-loop lag and the event rate (global supervisor and owner; read-only; bounded by the supervisor Settings)",
         "/api/platform/diagnostics",
     ),
 ];

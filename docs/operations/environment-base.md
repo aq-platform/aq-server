@@ -1,11 +1,16 @@
 # AQ base template: publish, configure and confirm
 
-Project environments (spec 0017) are built on the AQ base template. The server
-learns the base only from its vault config: at startup it records the
-`[environment_base]` table as the newest base version. Until a base is
-recorded, every `environment try` is refused with `no_base_template` ("no AQ
-base template is admitted yet") and every `environment.build` fails at its
-`base` step.
+Project environments (spec 0017) are built on the AQ base template. The base
+and the nodes that build on it are the Setting `global.environments`, which an
+owner or the global supervisor sets with `settings.set`. Nothing is read from
+a host file and no restart is needed. Until a base is set, every
+`environment try` is refused with `no_base_template` ("no AQ base template is
+admitted yet") and every `environment.build` fails at its `base` step.
+
+| Field | Value |
+| --- | --- |
+| `global.environments.base` | `null`, or `{id, image, harnesses}`: the base template. `image` is `repo@sha256:…`, never a tag. |
+| `global.environments.builders` | The IDs of the enrolled nodes that may claim and complete `environment.build` and `environment try` jobs. |
 
 ## What CI publishes
 
@@ -28,87 +33,89 @@ the worker's `build-aqv2.sh`.
 All three are pushed by digest only, with no tags. The job pulls the pushed
 base and checks it: Bookworm, agent uid 10002, `git`, `tmux`, `bwrap` and
 `aq-worker`. It then reads `/opt/aq/manifest.json` from the base and renders
-the server block from it. The run records:
+the Setting value from it. The run records:
 
 - a `::notice` titled **AQ base template** with `repo@sha256:…` and the
   harness versions;
-- the job summary, with the ready-to-paste `[environment_base]` block;
-- the artifact `environment-base-<commit>-<attempt>`: `environment-base.toml`
-  (the block), `environment-base.json` (the same values), `bundle-manifest.json`
-  and `source.json` (worker revision and archive digest).
+- the job summary, with the value of `global.environments.base` and the OS and
+  runtime images it was composed from;
+- the artifact `environment-base-<commit>-<attempt>`: `environment-base.json`
+  (the Setting value), `bundle-manifest.json` and `source.json` (worker
+  revision and archive digest).
 
-The job does not gate the server pair, and a base never reaches the host by
-itself. The owner adopts one by editing the config.
+The job does not gate the server pair, and a base is not adopted by itself:
+an owner or the global supervisor sets the Setting.
 
 The images contain public inputs only. If the new GHCR packages are private,
 make `aq-base` visible to the build nodes before configuring it, or give
 those nodes pull access. A build node pulls the base when it builds a project
 environment.
 
-## Add or update `[environment_base]` on the host
+## Set the base and the builders
 
-`deploy/environment-base.example.toml` shows the shape. Take the real block
-from the run that built the server you deploy (same commit). Use the job
-summary or download the artifact:
+`deploy/environment-base.example.json` shows the shape of the base. Take the
+real value from the run that built the server you run (same commit). Use the
+job summary or download the artifact:
 
 ```sh
 gh run download <run id> --repo aq-platform/aq-server \
   --name environment-base-<commit>-<attempt> --dir /tmp/environment-base
-cat /tmp/environment-base/environment-base.toml
 ```
 
-1. Find the effective vault `config.toml`, as in
-   [automated deploy](automated-deploy.md): `/vault/settlement/config.toml`
-   when it exists, otherwise `/vault/config.toml`. Save a copy beside your
-   other rollback files.
-2. Add the block as one top-level table. If `[environment_base]` is already
-   there, replace that whole table: TOML allows a table only once. Write
-   through the existing file so a bind mount keeps its inode, for example
-   `cat new.toml > "$config"`. The table has exactly `id`, `image` and
-   `harnesses`. An unknown key, a tag in place of `@sha256:` or a second table
-   stops the server at startup with a config error.
-3. Restart the server so it reads the config, for example
-   `aqc restart server` with the live stack's Compose command (`aqc`, see
-   automated deploy A6). A deploy of a new server image also restarts it.
+Set it at the revision `settings.get` answers, then name the builder nodes
+(`worker.list` returns their IDs):
+
+```sh
+revision() { aq --json settings get global.environments | jq -r '.data.revision'; }
+aq settings set global.environments.base \
+  --value "$(cat /tmp/environment-base/environment-base.json)" \
+  --expected-revision "$(revision)" --reason "AQ base template of <commit>"
+aq settings set global.environments.builders --value '["<node id>"]' \
+  --expected-revision "$(revision)" --reason "Template builder"
+```
+
+The base has exactly `id`, `image` and `harnesses`. An unknown field, a tag in
+place of `@sha256:` or a builder that is not an enrolled node is refused with
+`invalid_setting`, and nothing changes. Every node asks for jobs; the Setting
+decides which nodes the server hands them to. A node it does not list is
+refused at `claim` and `complete` (403), and asks again later, so a newly
+listed node starts building without a restart.
 
 The server must be built with `project_environments`; the production
 `CARGO_FEATURES` in `server-image.yml` include it. A server built without that
-feature does not know the table and refuses the config.
+feature does not have the Setting.
 
 ## Confirm the base was admitted
 
-When the configured digest differs from the newest recorded base, the server
-logs this at startup:
+When the image digest differs from the newest recorded base, the set records
+the next base version in the same transaction and the server logs:
 
 ```
-INFO … AQ base template admitted from the boot config base=ghcr.io/aq-platform/aq-base@sha256:…
+INFO … AQ base template admitted base=ghcr.io/aq-platform/aq-base@sha256:…
 ```
+
+Setting the same digest again records nothing. To confirm the base at any
+time, read the Setting, or check the newest base version (no project):
 
 ```sh
-aqc logs server 2>&1 | grep 'AQ base template admitted from the boot config'
-```
-
-A restart with the same digest records nothing and logs nothing. To confirm
-the base at any time, check the newest base version (no project):
-
-```sh
+aq settings get global.environments
 aqc exec -T postgres sh -ec '
   export PGPASSWORD="$(cat /run/secrets/postgres_password)"
   exec psql -w -U agent_q -d agent_q -c "SELECT environment_id, version, image, harnesses, admitted_at
     FROM environment_versions WHERE project_id IS NULL ORDER BY admitted_at DESC LIMIT 1"'
 ```
 
-Its `image` must be the configured `repo@sha256:…`. After that,
+Its `image` must be the `repo@sha256:…` you set. After that,
 `aq environment try` from a task sandbox queues a job instead of answering
-`no_base_template`.
+`no_base_template`, and a listed builder claims it.
 
 ## Changing or removing the base
 
-- **Update.** Replace the table with a newer run's block and restart. The new
+- **Update.** Set `global.environments.base` to a newer run's value. The new
   digest is recorded as the next `aq-base` version. Projects whose
   environments were built on the previous base receive
   `aq.environment.base_changed` once, so they can rebuild.
-- **Roll back.** Put the older block back and restart. A digest that differs
-  from the newest one is recorded again as the newest version.
-- **Remove.** Deleting the table does not delete recorded bases. The newest
-  recorded base stays in use.
+- **Roll back.** Set the older value again. A digest that differs from the
+  newest one is recorded again as the newest version.
+- **Remove.** Setting the base to `null` does not delete recorded bases. The
+  newest recorded base stays in use.

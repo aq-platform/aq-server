@@ -151,7 +151,8 @@ pub(crate) async fn retain_wait(
     };
     let repo = aq_delivery::source_checks::Repository {
         id: identity.repository_id,
-        generation: identity.binding_generation,
+        // `validate_target` accepted this target; aq-git refuses an older one.
+        generation: target.git.binding_generation,
     };
     let journal = aq_delivery::offer_source::read(
         socket,
