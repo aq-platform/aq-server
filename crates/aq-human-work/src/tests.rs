@@ -867,6 +867,27 @@ fn closed_launch_shows_the_owner_and_the_event_that_can_release_it() {
     let stopped = crate::holds::recovery_reason(attempt, Some("stopped"), None, false).unwrap();
     assert_eq!(stopped["blocker_owner"], "aq_scheduler");
     assert!(crate::holds::recovery_reason(attempt, Some("stopped"), None, true).is_none());
+    // The server's typed outcome hands the lineage to the project supervisor.
+    let not_found = crate::holds::source_not_found_reason(attempt);
+    assert_eq!(not_found["code"], "stopped_source_not_found");
+    assert_eq!(not_found["blocker_owner"], "project_supervisor");
+    let stopped_hold =
+        Hold::from_authority(attempt, &authority("finished", "stopped", Value::Null));
+    let result = readiness(
+        Some("active"),
+        Some(&stopped_hold),
+        Some(not_found),
+        TaskDependencies::new(vec![], true),
+    );
+    assert_eq!(result["state"], "held", "{result}");
+    assert!(
+        result["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["code"] == "stopped_source_not_found"),
+        "{result}"
+    );
 }
 
 #[test]
