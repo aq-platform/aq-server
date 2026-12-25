@@ -87,6 +87,7 @@ async fn supervisor_held_slot_diagnosis_uses_the_enrolled_receiver_wire() {
     report.observed_at_ms = now;
     report.sandbox_admission = None;
     report.slot_availability = Some(aq_dashboard_contract::SlotAvailabilityReport {
+        recovery_incidents: Vec::new(),
         node_id: node,
         boot_id: current_boot,
         observed_at_ms: now,
@@ -541,6 +542,7 @@ pub(super) async fn report_hold_on(pool: &sqlx::PgPool, node: Uuid, boot: Uuid, 
     report.sandbox_admission = None;
     // The server knows no attempt for this slot: only the worker's report counts.
     report.slot_availability = Some(aq_dashboard_contract::SlotAvailabilityReport {
+        recovery_incidents: Vec::new(),
         node_id: node,
         boot_id: boot,
         observed_at_ms: now,

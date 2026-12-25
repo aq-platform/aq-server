@@ -136,6 +136,7 @@ async fn tick(pool: &PgPool, now: i64) -> Tick {
         worker_scope(),
         false,
         Default::default(),
+        async |_| Vec::new(),
         digest_in,
     )
     .await

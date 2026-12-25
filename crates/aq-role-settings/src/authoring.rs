@@ -33,6 +33,12 @@ fn default_owner_tests() -> u64 {
 fn default_owner_test_bytes() -> u64 {
     65_536
 }
+fn default_workspace_files() -> u64 {
+    2_048
+}
+fn default_workspace_bytes() -> u64 {
+    16_777_216
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,6 +55,12 @@ pub struct AuthoringLimits {
     pub max_turns: u32,
     /// Largest `out/outcome.json` read back.
     pub outcome_bytes: u64,
+    /// Most files the workspace an agent starts with may hold; 0 is no limit.
+    #[serde(default = "default_workspace_files")]
+    pub workspace_files: u64,
+    /// Most bytes of those files, paths and contents together; 0 is no limit.
+    #[serde(default = "default_workspace_bytes")]
+    pub workspace_bytes: u64,
     /// Engine transitions all cases of one save may take together.
     pub case_transitions: usize,
     /// Cases of the previous artifact one save may leave out and still carry
@@ -78,6 +90,8 @@ impl Default for AuthoringLimits {
             deadline_ms: 1_800_000,
             max_turns: 200,
             outcome_bytes: 4_194_304,
+            workspace_files: default_workspace_files(),
+            workspace_bytes: default_workspace_bytes(),
             case_transitions: CASE_TRANSITIONS,
             regression_cases: 200,
             check_deadline_ms: 600_000,
@@ -90,6 +104,7 @@ impl Default for AuthoringLimits {
 }
 impl AuthoringLimits {
     /// Every value in its range; the message names the first that is not.
+    /// Any `workspace_files` and `workspace_bytes` will do.
     pub fn validate(&self) -> Result<(), String> {
         let fields = [
             ("owner_tests", self.owner_tests, 1, 100_000),

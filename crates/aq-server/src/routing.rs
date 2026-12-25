@@ -7,6 +7,7 @@ use crate::{
     error::{AppError, db},
 };
 mod http;
+pub(crate) mod result_reviews;
 use aq_routing::{Class, CompactRoute, Placement, Route, Source, classify::Options};
 pub use aq_routing::{StoredRoute, Written};
 pub(crate) use http::{admin_routes, settings_routes, view};
@@ -324,6 +325,29 @@ pub async fn placements(
     .map_err(db)?
     .into_iter()
     .collect();
+    let retry_tasks: Vec<_> = if on && result_reviews::supported(state) {
+        ids.iter()
+            .copied()
+            .filter(|id| ended.contains_key(id))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let reviewed = if retry_tasks.is_empty() {
+        std::collections::BTreeMap::new()
+    } else {
+        result_reviews::prior(pool, &retry_tasks)
+            .await
+            .map_err(db)?
+            .into_iter()
+            .map(|(task, class, report)| (task, (class, report)))
+            .collect()
+    };
+    let options = if reviewed.is_empty() {
+        Options::default()
+    } else {
+        options(state).await?
+    };
     let (now, project) = (
         (state.clock)().timestamp_millis(),
         record.binding.project_id,
@@ -332,10 +356,22 @@ pub async fn placements(
     for task in ready {
         let (id, metadata) = (task.revision.task_id, &task.node["metadata"]);
         let attempts = ended.get(&id).map_or(0, |n| *n as u64);
-        let placement = Placement::of(true, on, metadata, attempts);
-        if placement == Placement::Reroute
-            && matches!(CompactRoute::from_metadata(metadata), Ok(Some(_)))
+        let stored = CompactRoute::from_metadata(metadata).ok().flatten();
+        if let Some((prior, report)) = reviewed.get(&id)
+            && let Ok(prior) = prior.parse()
+            && stored
+                .as_ref()
+                .is_none_or(|r| r.s == Source::Router && r.a < attempts)
+            && let Some(next) = retry_route(&options, prior, stored.as_ref(), attempts, *report)
         {
+            let t = &task.revision;
+            // Let the next poll read the graph version that names the new route.
+            write(state, t.workspace_id, id, t.version, &next).await?;
+            out.insert(id, Placement::Wait);
+            continue;
+        }
+        let placement = Placement::of(true, on, metadata, attempts);
+        if placement == Placement::Reroute && stored.is_some() {
             // Retried after it was routed: the route goes, and the task is
             // asked about at its new version on the next poll.
             let t = &task.revision;
@@ -364,6 +400,56 @@ pub async fn placements(
             .map_err(db)?;
     }
     Ok(out)
+}
+
+fn retry_route(
+    options: &Options,
+    prior: Class,
+    stored: Option<&CompactRoute>,
+    ended_attempts: u64,
+    report: Uuid,
+) -> Option<Route> {
+    use std::ops::Bound::{Excluded, Unbounded};
+    let balancing = stored.and_then(|r| r.balancing.as_deref()).cloned();
+    let class = options
+        .classes
+        .range((Excluded(prior), Unbounded))
+        .find(|(_, offers)| {
+            offers.iter().any(|offer| {
+                balancing.as_ref().is_none_or(|p| {
+                    p.allows_composition(&offer.harness, &offer.provider)
+                        && p.qualification.as_ref().is_none_or(|q| {
+                            q.locality != aq_routing::Locality::LocalOnly
+                                || (offer.harness == "opencode" && offer.provider == "ollama")
+                        })
+                })
+            })
+        })
+        .map(|(class, _)| *class)
+        // At the top of the installed ladder, keep the existing class.
+        .or_else(|| stored.filter(|r| r.c >= prior).map(|r| r.c))?;
+    Some(Route {
+        class,
+        balancing,
+        harnesses: stored.map(|r| r.h.clone()).unwrap_or_default(),
+        providers: stored.map(|r| r.p.clone()).unwrap_or_default(),
+        prefer: stored.map(|r| r.pf.clone()).unwrap_or_default(),
+        lane: stored.and_then(|r| r.l.clone()),
+        provider_intent: aq_routing::ProviderIntent::Any,
+        reasons: vec![aq_routing::RouteReason {
+            code: "retry_after_result_review".into(),
+            detail: format!(
+                "Result {report} did not meet its acceptance criteria (prior route {prior})."
+            ),
+        }],
+        classification: None,
+        policy_digest: None,
+        structure_revision: None,
+        source: Source::Router,
+        ended_attempts,
+        judgment: None,
+        environment: stored.and_then(|r| r.e.clone()),
+    })
 }
 
 /// Records that a ready task waits for a route. The playbook owner sends

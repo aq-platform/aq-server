@@ -2505,6 +2505,15 @@
                   "default": false,
                   "description": "Make the subject, held at a limit an owner retry overrides, wait for the blocker instead:\nafter the edge is added, the hold's override is recorded, and the task is replaced once\nthe blocker completes. A task without such a hold is refused and no edge is added.",
                   "type": "boolean"
+                },
+                "why": {
+                  "description": "What the task consumes from the blocker. Omitted means ordering only.",
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [
@@ -2556,6 +2565,14 @@
                   "default": false,
                   "description": "Replace a resumable limit hold with a wait on the blocker.",
                   "type": "boolean"
+                },
+                "why": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [
@@ -2638,6 +2655,14 @@
                   "pattern": "^[1-9][0-9]{0,18}$",
                   "type": "string"
                 },
+                "finding_id": {
+                  "description": "An agent finding to record in the Graph history as the reason.",
+                  "format": "uuid",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "operation_id": {
                   "format": "uuid",
                   "type": "string"
@@ -2645,6 +2670,15 @@
                 "project_id": {
                   "format": "uuid",
                   "type": "string"
+                },
+                "replacement_why": {
+                  "description": "Replace the edge atomically with a new why, keeping both endpoints.",
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [
@@ -2763,6 +2797,15 @@
                     "target": {
                       "format": "uuid",
                       "type": "string"
+                    },
+                    "why": {
+                      "description": "What the target consumes from the source. Omitted means ordering only.",
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "type": [
+                        "string",
+                        "null"
+                      ]
                     }
                   },
                   "required": [
@@ -4050,6 +4093,15 @@
         "target": {
           "format": "uuid",
           "type": "string"
+        },
+        "why": {
+          "description": "What the target consumes from the source. Omitted means ordering only.",
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [

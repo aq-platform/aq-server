@@ -188,9 +188,12 @@ workspace instead of as one prompt. Its task row has `workspace_kind = 'agent'`.
 - **Workspace.** A fresh directory under `scratch` per candidate, built while
   it is still root's and then handed to 10002 without following links. It holds
   only the request's files (relative paths, segments of at most 255 bytes,
-  paths of at most 4096, at most 256 files and 1 MiB) and the agent's own
-  temporary directory `.tmp` (its `TMPDIR`). It is removed when the candidate
-  ends, however it ends.
+  paths of at most 4096) and the agent's own temporary directory `.tmp` (its
+  `TMPDIR`). It is removed when the candidate ends, however it ends. How many
+  files a request may bring, and their bytes together, are the Settings
+  `global.authoring_limits.workspace_files` (default 2048) and
+  `workspace_bytes` (default 16777216); 0 is no limit. They are read when work
+  is submitted or retried.
 - **Home.** `homes/<run>` stays root's (0711). It holds the agent's own
   `home/` (its `HOME`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, owned by 10002), and,
   root-owned and not writable by the agent, Claude's `settings.json` (0644) and

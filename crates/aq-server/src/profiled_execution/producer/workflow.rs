@@ -1857,7 +1857,7 @@ async fn offers(
             }
             // This poll or another may have released the predecessor since placement.
             // Let routing refresh the task before publishing an offer pinned to its revision.
-            if route.is_some_and(|r| r.can_refresh()) {
+            if route.is_some_and(|r| r.s == aq_routing::Source::Router) {
                 let placement = on_heap(|| {
                     crate::routing::placements(state, &record, std::slice::from_ref(item))
                 })

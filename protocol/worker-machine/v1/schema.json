@@ -254,6 +254,47 @@
         "cloud"
       ]
     },
+    "RecoveryIncident": {
+      "type": "object",
+      "properties": {
+        "archive_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "attempt_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "cause": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "code": {
+          "type": "string",
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-z0-9_]+$"
+        },
+        "slot": {
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 1024,
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "slot",
+        "code",
+        "cause"
+      ]
+    },
     "SlotAvailabilityReport": {
       "type": "object",
       "properties": {
@@ -269,6 +310,13 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0
+        },
+        "recovery_incidents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RecoveryIncident"
+          },
+          "maxItems": 2048
         },
         "unavailable": {
           "type": "array",
