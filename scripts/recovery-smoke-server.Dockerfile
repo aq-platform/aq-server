@@ -11,7 +11,7 @@ COPY vendor ./vendor
 COPY protocol ./protocol
 # Shares the server Dockerfile's target cache: touch path-crate sources in the
 # build step so another tree's artifacts are never reused (see Dockerfile).
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,sharing=locked,target=/usr/local/cargo/registry \
     --mount=type=cache,sharing=locked,target=/build/target \
     find crates vendor protocol -type f -exec touch {} + \
     && cargo build --locked --profile "$CARGO_PROFILE" --bin aq-server --features recovery-test-support \

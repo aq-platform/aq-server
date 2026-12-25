@@ -10,7 +10,7 @@ RUN sha256sum --check worker-candidate.sha256 \
     && mkdir /build && tar -xzf aq-worker-source.tar.gz -C /build
 WORKDIR /build
 ENV AQ_SOURCE_REVISION=${AQ_SOURCE_REVISION}
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,sharing=locked,target=/usr/local/cargo/registry \
     --mount=type=cache,id=aq-worker-${AQ_WORKER_ARCHIVE_SHA256},sharing=locked,target=/build/target \
     cargo build --locked --release --bins \
     && mkdir /out \

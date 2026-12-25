@@ -142,7 +142,7 @@ class PolicyTests(unittest.TestCase):
             "cargo first": (DOCKERFILE.replace("python3 -I /usr/local/libexec/aq-content-mtimes", "cargo fetch && python3 -I /usr/local/libexec/aq-content-mtimes"), "python3 -I"),
             "not joined by &&": (DOCKERFILE.replace("protocol \\\n    && cargo build", "protocol ; cargo build"), "&&"),
             "state outside the cache": (DOCKERFILE.replace("target/.aq-content-mtimes.json", "/tmp/state.json"), "state"),
-            "second cache mount": (DOCKERFILE.replace("RUN --mount=type=cache,target=/usr/local/cargo/registry", "RUN --mount=type=cache,id=x,sharing=locked,target=/build/target true\nRUN --mount=type=cache,target=/usr/local/cargo/registry"), "exactly one"),
+            "second cache mount": (DOCKERFILE.replace("RUN --mount=type=cache,sharing=locked,target=/usr/local/cargo/registry", "RUN --mount=type=cache,id=x,sharing=locked,target=/build/target true\nRUN --mount=type=cache,target=/usr/local/cargo/registry"), "exactly one"),
             "no cache mount": (DOCKERFILE.replace(",sharing=locked,target=/build/target", ",target=/build/target"), "exactly one"),
             "release prefix in the dockerfile": (DOCKERFILE.replace(LITERAL_CACHE_ID, "aq-supervisor-host-protected-content-0"), "release prefix"),
             "ADD": (DOCKERFILE.replace("COPY protocol ./protocol", "ADD protocol ./protocol"), "ADD"),

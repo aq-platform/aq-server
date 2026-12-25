@@ -23,7 +23,7 @@ RUN git=/opt/aq-git-runtime/bin/git && $git init --quiet --bare /tmp/aq-git.git 
     && test "$(gzip -dc /tmp/source.tar.gz | $git get-tar-commit-id)" = '1b13a48ca41847a02314bad6d500d61cda753e0d' \
     && tar -xzf /tmp/source.tar.gz -C /src && rm -rf /tmp/aq-git.git /tmp/source.tar.gz \
     && echo 'bd0ba0ebf8936ee235093176cbe8447a19ed53e528aafabf262e620d5e8c48db  Cargo.lock' | sha256sum -c -
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,sharing=locked,target=/usr/local/cargo/registry \
     cargo build --locked --release -p aq-git-cli \
     && mkdir /out && install -m 0755 target/release/aq-git /out/aq-git \
     && host=$(rustc -vV | sed -n 's/^host: //p') && test "$host" = 'x86_64-unknown-linux-gnu' \
@@ -66,7 +66,7 @@ COPY protocol ./protocol
 # every path-crate source (workspace, vendor/ and protocol/) in the same step
 # as the build makes it newer than any cached artifact, so path crates are
 # always rebuilt from this context while registry dependencies stay cached.
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,sharing=locked,target=/usr/local/cargo/registry \
     --mount=type=cache,sharing=locked,target=/build/target \
     case "$CARGO_PROFILE" in dev|test|bench) echo "unsupported CARGO_PROFILE=$CARGO_PROFILE" >&2; exit 1;; esac \
     && find crates vendor protocol -type f -exec touch {} + \

@@ -29,7 +29,7 @@ ARG CARGO_PROFILE=release
 # backwards or the saved state is untrustworthy, the script clears its owned
 # target cache before Cargo checks freshness. Only builds using this scheme
 # may use this cache id (v3 binds saved state to the cache owner marker).
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,sharing=locked,target=/usr/local/cargo/registry \
     --mount=type=cache,id=aq-supervisor-host-release-content-v3,sharing=locked,target=/build/target \
     python3 -I /usr/local/libexec/aq-content-mtimes target/.aq-content-mtimes.json \
         Cargo.toml Cargo.lock rust-toolchain.toml crates vendor protocol \

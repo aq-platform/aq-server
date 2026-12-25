@@ -152,7 +152,7 @@ RUN git={GIT_RUNTIME}/bin/git && $git init --quiet --bare /tmp/aq-git.git \\
     && test "$(gzip -dc /tmp/source.tar.gz | $git get-tar-commit-id)" = '{rev}' \\
     && tar -xzf /tmp/source.tar.gz -C /src && rm -rf /tmp/aq-git.git /tmp/source.tar.gz \\
     && echo '{m['cargo_lock_sha256']}  Cargo.lock' | sha256sum -c -
-RUN --mount=type=cache,target=/usr/local/cargo/registry \\
+RUN --mount=type=cache,sharing=locked,target=/usr/local/cargo/registry \\
     {build} \\
     && mkdir /out && install -m 0755 target/release/aq-git /out/aq-git \\
     && host=$(rustc -vV | sed -n 's/^host: //p') && test "$host" = '{m['target_triple']}' \\
