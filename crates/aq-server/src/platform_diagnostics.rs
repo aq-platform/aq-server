@@ -307,6 +307,7 @@ pub async fn collect(
     .bind(rows.min(16))
     .fetch_all(&mut *tx)
     .await?;
+    let worker_checks = aq_manual_sessions::worker_checks::active(&mut tx, now_ms).await?;
     tx.rollback().await?;
 
     let (lines, warnings, errors) = ring.recent(rows as usize);
@@ -320,6 +321,11 @@ pub async fn collect(
                 json!({"supervisor_id":id,"commands":commands,"rest_requests":requests})).collect::<Vec<_>>()},
         },
         "bounds": {"rows": rows, "query_chars": chars},
+        // Owner checks queued or running per node (worker.check.list, worker.check.cancel).
+        "worker_checks": {
+            "no_progress_ms": aq_manual_sessions::worker_checks::NO_PROGRESS_MS,
+            "active": worker_checks,
+        },
         "server_log": {
             "warnings_kept": warnings,
             "errors_kept": errors,

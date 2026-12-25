@@ -6,6 +6,9 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tower::ServiceExt;
 
+#[path = "workspace_requests/refresh.rs"]
+mod refresh;
+
 pub(super) async fn call(c: &Case, path: &str, token: &str, body: Option<Value>) -> (u16, Value) {
     let request = if body.is_some() {
         Request::post(path)
@@ -36,6 +39,9 @@ struct Fixture {
     token: String,
     target: Uuid,
     repository: Uuid,
+    /// The sibling's current configured head; the peer retains it as well as
+    /// the original pin, so a test can advance the target past a stored pin.
+    head: Arc<std::sync::Mutex<String>>,
     git: tokio::task::JoinHandle<()>,
 }
 
@@ -111,6 +117,8 @@ async fn setup(share: Option<&str>) -> Fixture {
     let mut retention = old_runtime.config.clone();
     retention.git_socket = c.env.env._dir.path().join("workspace-git.sock");
     let listener = tokio::net::UnixListener::bind(&retention.git_socket).unwrap();
+    let head = Arc::new(std::sync::Mutex::new("a".repeat(40)));
+    let current = head.clone();
     let git = tokio::spawn(async move {
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -136,10 +144,20 @@ async fn setup(share: Option<&str>) -> Fixture {
             let result = match request["operation"].as_str().unwrap() {
                 "inspect" => json!({"oid":request["params"]["oid"],
                     "tree":{"algorithm":"sha1","hex":"b".repeat(40)}}),
-                "retention.inspect" => json!({"version":1,"id":request["params"]["handle_id"],
+                "retention.inspect" => {
+                    let mut refs = vec![
+                        json!({"name":"refs/aq-git/checkpoints/sibling","oid":"a".repeat(40)}),
+                    ];
+                    let head = current.lock().unwrap().clone();
+                    if head != "a".repeat(40) {
+                        refs.push(
+                            json!({"name":"refs/aq-git/checkpoints/sibling-head","oid":head}),
+                        );
+                    }
+                    json!({"version":1,"id":request["params"]["handle_id"],
                     "repository_id":repository,"binding_generation":1,"generation":1,"state":"active",
-                    "refs":[{"name":"refs/aq-git/checkpoints/sibling","oid":"a".repeat(40)}],
-                    "release_operation":null,"release_reason":null}),
+                    "refs":refs,"release_operation":null,"release_reason":null})
+                }
                 other => panic!("unexpected sibling Git operation {other}"),
             };
             let reply = json!({"protocol_version":1,"request_id":request["request_id"],"ok":true,"result":result});
@@ -195,6 +213,7 @@ async fn setup(share: Option<&str>) -> Fixture {
         token,
         target,
         repository,
+        head,
         git,
     }
 }
