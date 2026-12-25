@@ -271,8 +271,8 @@ carries the scripts, their siblings and `aq-host-control` in
 | Step | What `release.py` does |
 | --- | --- |
 | `build` | Checks that the commit is on main with successful `ci` and `server-image` push runs. Pulls the server image, verifies the published pair, composes the fleet image from the published base and the installed fleet's native tools, and writes the fleet manager's next configuration. The live release is untouched |
-| `activate` | Dumps the database, recreates the server, then upgrades the supervisors one at a time behind a canary. The fleet manager's configuration, its recorded server image included, is replaced after the canary passes |
-| `rollback` | Restores the previous server and the fleet. If a migration ran, it also restores the dump, unless attempts were recorded since |
+| `activate` | Dumps the database, recreates the central aq-git when the release pins another build of it (below), recreates the server, then upgrades the supervisors one at a time behind a canary. The fleet manager's configuration, its recorded server image included, is replaced after the canary passes |
+| `rollback` | Restores the previous aq-git image if `activate` replaced it, the previous server and the fleet. If a migration ran, it also restores the dump, unless attempts were recorded since |
 | `restart` | Recreates the server on the image it runs |
 | `refresh` | Copies the live release's scripts and daemon to `scripts_dir/<commit>` and runs that copy's `check` |
 
@@ -300,8 +300,22 @@ host's file. The daemon then replaces itself with the current copy's, keeping
 its process ID. A copy that cannot be fetched leaves the links as they are, and
 the operation's `detail` says why.
 
-The central aq-git is not part of a deploy. Whether an agent's fetch and push
-survive its restart is not tested.
+**The central aq-git.** The Compose service `aq-git` of the server's project
+runs the server image, which carries the aq-git build that
+`vendor/git-candidate.json` pins (`/usr/share/agent-q/git-candidate.json` in
+the image). `activate` compares that file in the release's image with the one
+in the image aq-git runs. When they are equal aq-git is left alone. When they
+differ, or the running image has none, it writes the release's image into the
+`aq-git` service's `image:` line of `compose_override`, which must have one,
+and recreates only that service, before the server. It then requires that the
+container's `/usr/local/bin/aq-git` is the build the image attests
+(`aq-git-build.json`): a host mount that replaces the binary fails the deploy
+instead of passing as refreshed. `rollback` puts the line and the container
+back. While aq-git restarts, an agent's fetch or push is
+refused with 503. The same clone and grant work again once it serves
+(`native_offers::git_grant::a_node_fetches_and_pushes_again_after_aq_git_restarts`).
+A restarted aq-git is on its default admission limits until the server hands
+it `global.git_admission_limits` again, within a minute.
 
 **Logs.** `operations/<operation>/release-build.log` holds the build.
 `scripts/log-build.py` prints its redacted end for the receipt.
