@@ -20,12 +20,16 @@ use uuid::Uuid;
 pub(crate) const COMMAND: &str = "result.integration.submit";
 
 pub(crate) fn routes() -> Router<AppState> {
-    let path = crate::commands::registry()
-        .get(COMMAND)
-        .and_then(|spec| spec.agent)
-        .expect("registered agent route")
-        .path;
-    Router::new().route(path, post(submit))
+    // A literal, so the static route audit (it_server `commands::`) sees the
+    // mounted path. It must stay the registry's agent route of COMMAND.
+    debug_assert_eq!(
+        crate::commands::registry()
+            .get(COMMAND)
+            .and_then(|spec| spec.agent)
+            .map(|route| route.path),
+        Some("/v1/agent/results/integration/check"),
+    );
+    Router::new().route("/v1/agent/results/integration/check", post(submit))
 }
 
 async fn submit(
