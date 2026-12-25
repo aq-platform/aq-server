@@ -19,6 +19,10 @@ pub const UNRETAINED_COMPLETION: &str = "unretained_completion";
 /// saved work is gone or its candidate operation's outcome is final. Never started silently
 /// from the original base; an owner fresh start is the explicit exit.
 pub const HANDOFF_HOLD: &str = "handoff_saved_work_unavailable";
+/// A replacement whose predecessor's retained base commit can never be recovered: its
+/// retention handle no longer holds it and neither central aq-git nor the remote has it. Never
+/// started from another base silently; an owner fresh start is the explicit exit.
+pub const SOURCE_HOLD: &str = "replacement_retained_source_unrecoverable";
 /// A retained integration whose attempt is exhausted and whose task ref central aq-git lost,
 /// with no retained checkpoint left to recreate it: an unrecoverable handoff. The offer path
 /// holds it as `retained_integration_attempt_exhausted`; aq-server's retry names this code
@@ -28,7 +32,7 @@ pub const RETAINED_SOURCE_UNRECOVERABLE: &str = "retained_integration_source_unr
 pub fn supports(code: &str) -> bool {
     matches!(
         code,
-        HOLD | UNPUBLISHED_HOLD | HANDOFF_HOLD | RETAINED_SOURCE_UNRECOVERABLE
+        HOLD | UNPUBLISHED_HOLD | HANDOFF_HOLD | SOURCE_HOLD | RETAINED_SOURCE_UNRECOVERABLE
     )
 }
 
@@ -67,7 +71,7 @@ pub fn refusal(fresh: bool, held: Option<&'static str>) -> Option<(&'static str,
         (true, held) if !held.is_some_and(supports) => {
             let why = held.map_or_else(|| "it is not held".into(), holds::phrase);
             let message = format!(
-                "Fresh retry needs a changed binding, unpublished delivery, unrecoverable handoff, or outdated base; {why}."
+                "Fresh retry needs a changed binding, unpublished delivery, unrecoverable handoff or retained source, or outdated base; {why}."
             );
             Some((held.unwrap_or("fresh_retry_not_applicable"), message))
         }
@@ -218,6 +222,13 @@ mod tests {
         assert_eq!(code, HANDOFF_HOLD);
         assert!(text.contains("fresh=true"), "{text}");
         assert!(holds::is_hold(HANDOFF_HOLD));
+        // An unrecoverable retained source: only a fresh start releases it.
+        assert_eq!(refusal(true, Some(SOURCE_HOLD)), None);
+        let (code, text) = refusal(false, Some(SOURCE_HOLD)).unwrap();
+        assert_eq!(code, SOURCE_HOLD);
+        assert!(text.contains("fresh=true"), "{text}");
+        assert!(text.chars().count() <= 256, "{text}");
+        assert!(holds::is_hold(SOURCE_HOLD));
         // An exhausted retained integration is a fresh start only once AQ found its task ref
         // and retained checkpoint both gone (an unrecoverable handoff).
         assert_eq!(refusal(true, Some(RETAINED_SOURCE_UNRECOVERABLE)), None);

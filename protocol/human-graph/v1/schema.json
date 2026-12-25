@@ -4097,7 +4097,8 @@
           "export_unavailable",
           "retention_inspection_unavailable",
           "export_capacity_busy",
-          "export_mismatch"
+          "export_mismatch",
+          "retained_source_unrecoverable"
         ]
       },
       "HumanOfferRefusalReason": {

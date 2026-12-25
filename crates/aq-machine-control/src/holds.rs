@@ -121,7 +121,7 @@ pub fn phrase(code: &str) -> String {
             "its held result's retained head has a verified source conflict with current main, which one integration attempt from the retained task head repairs (its delivery return count is kept)"
         }
         "source_conflict_unverifiable" => {
-            "the asserted source conflict of its held result could not be verified against the latest synced main (no held published result, no synced main, or central Git could not compare them)"
+            "the asserted source conflict of its held result could not be verified: delivery recorded no pull request conflict on its retained head and it could not be compared with the latest synced main (the refusal's blocking references name the missing evidence, for example no_recorded_conflict, main_not_synced or migration_catalog_unreadable)"
         }
         "source_conflict_not_found" => {
             "the latest synced main shows no source conflict with its held result's retained head (no pull request conflict and no migration number taken twice)"
@@ -147,7 +147,10 @@ pub fn phrase(code: &str) -> String {
             "its handoff successor was refused on every poll for 10 minutes (AQ keeps trying it)"
         }
         "replacement_successor_stuck" => {
-            "its replacement was refused on every poll for 10 minutes (AQ keeps trying it)"
+            "its replacement was refused on every poll for 10 minutes (AQ keeps trying it; a lost retained base needs task.retry fresh=true)"
+        }
+        crate::fresh::SOURCE_HOLD => {
+            "its replacement's retained base commit is gone from central aq-git and the remote (retry with fresh=true to start from the project's current source)"
         }
         "route_class_unassigned" => {
             "its route names a class with no assigned profile, so it is routed again"
@@ -422,6 +425,7 @@ pub fn is_hold(code: &str) -> bool {
                 | "replacement_project_revision_changed"
                 | "replacement_after_unpublished_delivery_needs_new_source"
                 | crate::fresh::HANDOFF_HOLD
+                | crate::fresh::SOURCE_HOLD
                 | "stall_quarantined"
                 | "handoff_successor_stuck"
                 | "replacement_successor_stuck"
@@ -1520,6 +1524,7 @@ mod tests {
             "route_class_unassigned",
             "replacement_publication_redispatch_pending",
             "replacement_publication_unreachable",
+            crate::fresh::SOURCE_HOLD,
         ];
         let phrases: std::collections::BTreeSet<String> = known.iter().map(|c| phrase(c)).collect();
         assert_eq!(phrases.len(), known.len(), "one distinct phrase per code");

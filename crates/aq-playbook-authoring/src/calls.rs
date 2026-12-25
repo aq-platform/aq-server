@@ -1,6 +1,7 @@
 //! Resolve authored calls against the active engine catalog and protect callers' interfaces.
 use crate::{Server, SourceRecord, save::Refusal};
 use aq_playbooks_model::{Artifact, CallableDependency, interface_compatible};
+use serde_json::Value;
 use sqlx::{PgExecutor, PgPool, Postgres, Transaction, types::Json};
 use std::collections::{BTreeMap, BTreeSet};
 use tokio::sync::{Mutex, MutexGuard};
@@ -23,8 +24,12 @@ impl Context {
         })
     }
 
-    pub(crate) fn verify_callees(&self, record: &SourceRecord) -> Result<(), Refusal> {
-        verify_callees(record, &self.callables)
+    pub(crate) fn verify_callees(
+        &self,
+        record: &SourceRecord,
+        draft: &Value,
+    ) -> Result<(), Refusal> {
+        verify_callees(record, draft, &self.callables)
     }
 
     pub(crate) fn verify_interfaces(
@@ -145,11 +150,18 @@ pub(crate) async fn callers(
         .collect())
 }
 
+/// Checks the callees `draft` calls. The record of a library source names every
+/// active playbook, and what one it does not call needs is no fault of it.
 fn verify_callees(
     record: &SourceRecord,
+    draft: &Value,
     callables: &BTreeMap<String, CallableDependency>,
 ) -> Result<(), Refusal> {
-    for binding in &record.callees {
+    let called: BTreeSet<&str> = (draft["steps"].as_object().into_iter().flatten())
+        .filter(|(_, step)| step["op"]["kind"] == "call")
+        .filter_map(|(_, step)| step["op"]["dependency"].as_str())
+        .collect();
+    for binding in (record.callees.iter()).filter(|b| called.contains(b.as_str())) {
         let Some(dependency) = callables.get(binding) else {
             return Err(Refusal::coded(
                 "callee_not_active",
