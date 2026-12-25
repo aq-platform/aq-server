@@ -15,7 +15,6 @@ fn ref_show_peer(
     task_ref: String,
     head: Arc<Mutex<Option<String>>>,
     retention: Arc<Mutex<Option<Value>>>,
-    generation: Arc<Mutex<Option<u64>>>,
 ) -> Arc<Mutex<usize>> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let calls = Arc::new(Mutex::new(0));
@@ -64,13 +63,7 @@ fn ref_show_peer(
                 let oid = at.map(|hex| json!({"algorithm": "sha1", "hex": hex}));
                 json!({"ref": request["params"]["ref"], "oid": oid})
             };
-            let mut reply = json!({"protocol_version": 1, "request_id": request["request_id"], "ok": true, "result": result});
-            let current = *generation.lock().unwrap();
-            if current.is_some_and(|g| request["expected_binding_generation"] != g) {
-                reply = json!({"protocol_version": 1, "request_id": request["request_id"], "ok": false,
-                    "error": {"code": "binding_conflict", "message": "Expected current binding generation",
-                        "details": {"binding_generation": current}, "retry": "refresh_inputs"}});
-            }
+            let reply = json!({"protocol_version": 1, "request_id": request["request_id"], "ok": true, "result": result});
             let mut bytes = serde_json::to_vec(&reply).unwrap();
             bytes.push(b'\n');
             reader.get_mut().write_all(&bytes).await.unwrap();
@@ -102,8 +95,6 @@ pub(crate) struct TaskRef {
     pub at: Arc<Mutex<Option<String>>>,
     pub calls: Arc<Mutex<usize>>,
     pub retention: Arc<Mutex<Option<Value>>>,
-    /// aq-git's binding generation; it refuses any other (`None`: accepts all).
-    pub generation: Arc<Mutex<Option<u64>>>,
     _directory: tempfile::TempDir,
 }
 impl TaskRef {
@@ -134,13 +125,11 @@ pub(crate) async fn task_ref(f: &mut Fixture, report: &mut ResultReport) -> Task
     let socket = directory.path().join("git.sock");
     let at = Arc::new(Mutex::new(None));
     let retention = Arc::new(Mutex::new(None));
-    let generation = Arc::new(Mutex::new(None));
     let calls = ref_show_peer(
         socket.clone(),
         task_ref.clone(),
         at.clone(),
         retention.clone(),
-        generation.clone(),
     );
     crate::common::set_source_limits(&f.db.pool().await, 1048576, 1048576).await;
     f.state.source_retention = Some(Arc::new(
@@ -163,7 +152,6 @@ pub(crate) async fn task_ref(f: &mut Fixture, report: &mut ResultReport) -> Task
         at,
         calls,
         retention,
-        generation,
         _directory: directory,
     }
 }
@@ -259,51 +247,6 @@ async fn a_report_is_recorded_only_when_its_task_ref_is_at_the_reported_head() {
         .unwrap();
     assert_eq!(*calls.lock().unwrap(), 3);
     check_closed_grant(&pool, report.binding.attempt_id, auth.id()).await;
-}
-
-/// Live 2026-12-25: approving a Home ref moved aq-git's binding generation while
-/// attempts ran, and their results were answered 503 on every retry.
-#[tokio::test]
-async fn a_result_survives_an_added_ref_but_not_another_binding_change() {
-    let (mut f, _, mut report) = prepare(true, true).await;
-    let auth = context(&f).await;
-    let pool = f.db.pool().await;
-    let served = task_ref(&mut f, &mut report).await;
-    let (repository, launched): (Uuid, i64) = sqlx::query_as(
-        "SELECT g.repository_id,(l.execution_spec#>>'{source,repository_binding_generation}')::bigint
-         FROM delivery_git_grants g JOIN profiled_launches l USING(attempt_id) WHERE attempt_id=$1",
-    )
-    .bind(report.binding.attempt_id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    let head = "4".repeat(40);
-    *served.at.lock().unwrap() = Some(head.clone());
-    let named = Pushed::At(PushedRef {
-        reference: served.task_ref.clone(),
-        head,
-    });
-
-    // aq-git moved on and nothing says that only approvals changed: a permanent refusal.
-    *served.generation.lock().unwrap() = Some(launched as u64 + 1);
-    let refused = results::record_pushed(&f.state, &auth, &report, &headers(&named))
-        .await
-        .unwrap_err();
-    assert_eq!(refused.status().as_u16(), 409);
-    assert!(format!("{refused:?}").contains("binding changed"));
-    assert_eq!(record_count(&pool, report.report_id).await, 0);
-
-    // Only approvals changed: the same retry is recorded.
-    sqlx::query("INSERT INTO repository_binding_ref_changes VALUES($1,$2+1,gen_random_uuid(),gen_random_uuid(),1)")
-        .bind(repository)
-        .bind(launched)
-        .execute(&pool)
-        .await
-        .unwrap();
-    results::record_pushed(&f.state, &auth, &report, &headers(&named))
-        .await
-        .unwrap();
-    assert_eq!(record_count(&pool, report.report_id).await, 1);
 }
 
 /// Live 2026-12-20: a recovered worker reported an attempt whose task had

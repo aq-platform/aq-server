@@ -95,7 +95,7 @@ pub async fn retained_result(
          WHERE p.report_id=$1 AND p.head IS NOT NULL
            AND l.execution_spec#>>'{lifecycle,project_id}'=$2::uuid::text
            AND l.execution_spec#>>'{source,repository_id}'=$3::uuid::text
-           AND current_binding_generation($3,(l.execution_spec#>>'{source,repository_binding_generation}')::bigint)=$4::bigint",
+           AND l.execution_spec#>>'{source,repository_binding_generation}'=$4::bigint::text",
     )
     .bind(report)
     .bind(source.project_id)

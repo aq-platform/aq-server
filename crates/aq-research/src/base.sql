@@ -13,7 +13,7 @@ SELECT t.base_task,
             WHERE a.task_id = t.base_task
               AND l.execution_spec #>> '{source,project_id}' = $2::uuid::text
               AND l.execution_spec #>> '{source,repository_id}' = $3::uuid::text
-              AND current_binding_generation($3, (l.execution_spec #>> '{source,repository_binding_generation}')::bigint)::text = $5
+              AND l.execution_spec #>> '{source,repository_binding_generation}' = $5
             ORDER BY l.offer_expires_at_ms, a.attempt_id LIMIT 1),
            (SELECT g.base
             FROM execution_attempts a JOIN delivery_git_grants g USING (attempt_id)

@@ -27,7 +27,7 @@ pub async fn read(
            AND l.execution_spec#>>'{lifecycle,project_id}'=$1::uuid::text
            AND l.execution_spec#>>'{task,workspace_id}'=$2::uuid::text
            AND g.repository_id=$5 AND l.execution_spec#>>'{source,repository_id}'=$5::uuid::text
-           AND current_binding_generation($5,(l.execution_spec#>>'{source,repository_binding_generation}')::bigint)=$6::bigint",
+           AND l.execution_spec#>>'{source,repository_binding_generation}'=$6::bigint::text",
     )
     .bind(project)
     .bind(workspace)

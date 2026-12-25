@@ -118,7 +118,7 @@ impl Service {
         let mut tx = self.tx().await?;
         self.runtime(&self.namespace_locked(&mut tx).await?, owner)?;
         let repair: Option<Json<Repair>> = sqlx::query_scalar(
-            "SELECT to_jsonb(r) || jsonb_build_object('repository_generation',current_binding_generation(r.repository_id,r.repository_generation)) FROM delivery_repairs r
+            "SELECT to_jsonb(r) FROM delivery_repairs r
              JOIN delivery_decisions d ON d.result_id=r.original_result AND d.decision='held'
              JOIN profiled_result_heads h ON h.report_id=d.result_id
              JOIN execution_attempts a ON a.attempt_id=h.attempt_id AND a.holds_task
@@ -158,8 +158,7 @@ impl Service {
         let rechecked: Vec<Json<Candidate>> = sqlx::query_scalar(
             "SELECT to_jsonb(candidate) FROM (
              SELECT r.original_task,r.original_result,a.attempt_id,r.project_id,r.repository_id,
-                    current_binding_generation(r.repository_id,r.repository_generation) AS repository_generation,
-                    r.pull_request,r.published_head AS failing_head,
+                    r.repository_generation,r.pull_request,r.published_head AS failing_head,
                     r.failure_on_repair AS failure,(b.binding->>'graph_workspace_id')::uuid AS workspace_id
              FROM delivery_repairs r JOIN delivery_decisions d ON d.result_id=r.original_result
              JOIN profiled_result_heads h ON h.report_id=d.result_id
@@ -325,7 +324,7 @@ impl Service {
         let mut tx = self.tx().await?;
         task.lock(&mut tx).await?;
         let Json(repair): Json<Repair> = sqlx::query_scalar(
-            "SELECT to_jsonb(r) || jsonb_build_object('repository_generation',current_binding_generation(r.repository_id,r.repository_generation)) FROM delivery_repairs r WHERE r.repair_task=$1 AND NOT r.escalated",
+            "SELECT to_jsonb(r) FROM delivery_repairs r WHERE r.repair_task=$1 AND NOT r.escalated",
         )
         .bind(repair.repair_task)
         .fetch_one(&mut *tx)
@@ -687,8 +686,7 @@ pub(super) async fn replay(
         return Ok(Some(delivery::Completion::refused("unreachable")));
     }
     let row: Option<(i64, Uuid, i64, String)> = sqlx::query_as(
-        "SELECT r.pull_request,r.repository_id,
-                current_binding_generation(r.repository_id,r.repository_generation),p.head
+        "SELECT r.pull_request,r.repository_id,r.repository_generation,p.head
          FROM delivery_repairs r JOIN delivery_pushed_results p ON p.report_id=r.original_result
          WHERE r.original_result=$1 AND r.original_task=$2 AND r.project_id=$3
            AND r.published_head IS NOT NULL
@@ -792,7 +790,7 @@ pub(crate) async fn grant(
         return Ok(None);
     }
     let Some(Json(r)) = sqlx::query_scalar::<_, Json<Repair>>(
-        "SELECT to_jsonb(r) || jsonb_build_object('repository_generation',current_binding_generation(r.repository_id,r.repository_generation)) FROM delivery_repairs r WHERE repair_task=$1",
+        "SELECT to_jsonb(r) FROM delivery_repairs r WHERE repair_task=$1",
     )
     .bind(task)
     .fetch_optional(&state.store.pool)

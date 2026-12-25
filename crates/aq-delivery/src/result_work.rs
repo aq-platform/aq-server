@@ -28,8 +28,8 @@ pub struct Recorded {
     pub head: Option<String>,
     pub repository_id: Option<Uuid>,
     pub base: Option<String>,
-    /// The repository binding generation of the attempt's launch, brought
-    /// current over Home source approvals; aq-git checks every query against it.
+    /// The repository binding generation of the attempt's launch, which aq-git
+    /// checks every query against.
     pub binding_generation: Option<u64>,
     pub checkpoint: Option<RetainedCheckpoint>,
 }
@@ -38,7 +38,7 @@ pub struct Recorded {
 pub async fn recorded(db: impl PgExecutor<'_>, report_id: Uuid) -> sqlx::Result<Recorded> {
     let row = sqlx::query(
         "SELECT p.report_id IS NOT NULL AS row,p.task_ref,p.head,g.repository_id,g.base,p.source_receipt_id,s.artifact_id,\
-         current_binding_generation(g.repository_id,(l.execution_spec#>>'{source,repository_binding_generation}')::bigint) AS generation \
+         (l.execution_spec#>>'{source,repository_binding_generation}')::bigint AS generation \
          FROM profiled_result_reports r \
          LEFT JOIN delivery_pushed_results p ON p.report_id=r.report_id \
          LEFT JOIN source_transfers s ON s.import_operation_id=p.source_receipt_id \
