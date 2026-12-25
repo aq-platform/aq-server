@@ -1,6 +1,6 @@
 {
   "source_repository": "https://github.com/aq-platform/aq-worker",
-  "source_revision": "8c8d8876123eee252d4c71de5cf4a73a7f2f8b7a",
+  "source_revision": "7a326c064aa7044102391d4ba62e6f252ae17f95",
   "source_path": "crates/aq-protocol",
   "files": {
     "src/lib.rs": "0a6c33749a8157b6fc348650e97a606890880c05fea3fa5602fea8edc930c6f1",
