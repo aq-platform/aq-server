@@ -2124,6 +2124,13 @@
                         "null"
                       ]
                     },
+                    "why": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "The dependency's purpose. Legacy edges with no description show unspecified. Null when the aggregate named a blocker whose edge was unavailable."
+                    },
                     "project_id": {
                       "type": [
                         "string",
@@ -2429,6 +2436,24 @@
               "reasons"
             ],
             "additionalProperties": false
+          },
+          "recovery_evidence": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "node_id": { "type": ["string", "null"], "format": "uuid" },
+                "slot": { "type": ["integer", "null"], "minimum": 1 },
+                "attempt_id": { "type": ["string", "null"], "format": "uuid" },
+                "archive_id": { "type": ["string", "null"], "format": "uuid" },
+                "task_id": { "type": ["string", "null"], "format": "uuid" },
+                "hold_code": { "type": "string" },
+                "journal_cause": { "type": "string" },
+                "first_seen_ms": { "type": "integer" }
+              },
+              "required": ["node_id", "slot", "attempt_id", "archive_id", "task_id", "hold_code", "journal_cause", "first_seen_ms"],
+              "additionalProperties": false
+            }
           },
           "hold_observation": {
             "$ref": "#/components/schemas/HumanHoldObservation"
@@ -2972,14 +2997,22 @@
             "maxLength": 96
           },
           "blocker_owner": {
-            "const": "project_owner"
+            "enum": [
+              "project_owner",
+              "repository_maintainer"
+            ]
           },
           "result_id": {
             "type": "string",
             "format": "uuid"
           },
           "wake_condition": {
-            "const": "owner_retry_authorized"
+            "enum": [
+              "owner_retry_authorized",
+              "owner_publication_redispatch",
+              "pull_request_ready_for_review",
+              "forge_branch_matches_result_or_publish_lease"
+            ]
           },
           "attempt_id": {
             "type": [
@@ -3713,6 +3746,7 @@
           "mode": { "enum": ["publish", "queue"] },
           "reason": { "type": "string", "minLength": 1, "maxLength": 2048 },
           "release_condition": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "partial_result_id": { "type": ["string", "null"], "format": "uuid" },
           "owner": { "$ref": "#/components/schemas/HumanDeliveryHoldActor" },
           "activation": { "$ref": "#/components/schemas/HumanDeliveryHoldRevision" },
           "recorded_at_ms": { "type": "integer", "minimum": 1 },

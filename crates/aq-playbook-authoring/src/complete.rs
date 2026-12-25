@@ -17,8 +17,6 @@ use aq_internal_work::{Outcome, Reason, store as internal};
 use aq_playbooks_model::Artifact;
 use aq_playbooks_simulation::cases::{Outcome as Authored, quote};
 pub use reinstall::reinstall_active;
-#[cfg(feature = "delivery_enrollment")]
-pub use saving::enrollment;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::time::Duration;
@@ -803,8 +801,7 @@ pub async fn serve<S: Server>(s: S, mut stop: tokio::sync::watch::Receiver<bool>
         if let Err(e) = tick(&s).await {
             tracing::warn!(error = %e, "authoring runs not advanced");
         }
-        // The delivery document is Settings' too: a missed save is caught up
-        // on a slower pass (spec 0016 §8).
+        // A saved delivery text is authored on a slower pass (spec 0016 §8).
         if pass % 30 == 0
             && let Some(record) = s.delivery()
         {

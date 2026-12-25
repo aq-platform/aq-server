@@ -44,7 +44,7 @@ platform pays: the task's budget is never charged.
 Conflicts, failed checks and queue ejections go back to it, and it can merge
 main, run CI and read the logs itself.
 
-- The delivery document (`global.documents.delivery`) sends a conflict back
+- The delivery text (library playbook `delivery`) sends a conflict back
   as `merge_conflict` and failed checks or a merge-queue ejection as
   `checks_failed`, both with `update_from_main`, to the same task and branch.
   (merging, S4)
@@ -69,8 +69,9 @@ No new input, no new attempt. The task wakes when the need is met.
 - `work.read` reports `stated_outcome` (the agent's last `Outcome:` line),
   `agent_turns`, `input_revision`, `attempt_input_revision` and
   `pending_question`. The input revision is a digest of the task text and
-  criteria, its dependencies and their states, its workspace grants, comments
-  by a person or supervisor, and answered questions. (merging, S4)
+  criteria, its dependencies and their states, its workspace grants (repositories
+  and their pinned commits, services), comments marked as input, and answered
+  questions. A status note is not input. (merging, S4)
 - The delivery document's "When the agent needs input": if the input changed
   since the attempt started, the result goes back as `new_input`; if not, it
   is held once as `needs_input` and the supervisor is told. It is never sent
@@ -80,8 +81,7 @@ No new input, no new attempt. The task wakes when the need is met.
   (Settings text below)
 - A pending owner question parks its task (`owner_question_pending`); the
   answer ends the hold. (main)
-- The routing document does not send human-only work to a sandbox. (Settings
-  text below)
+- The routing text does not send human-only work to a sandbox. (Text below)
 
 ## 4. Holds clear themselves
 
@@ -90,8 +90,10 @@ decision: widening scope, crossing projects or something irreversible.
 "Retry", "CI failed", "conflict" and "no changes" are never decisions.
 
 - Every task hold records what ends it in `task_holds.ends_on`: `new_attempt`,
-  `setting` (a budget hold ends when its Setting allows the count),
-  `input` (a Graph edit, a person's or supervisor's comment, an answer),
+  `limit_or_input` (a retry-budget hold ends on new input, or once its count
+  is under Setting `max_attempts`; a change of the stored value alone ends
+  nothing), `setting` (the cost budget's Setting changed), `input` (a Graph
+  edit, a comment marked as input, an answer, a workspace grant),
   `fleet_or_input`, or `command` (`task.resume`). The scheduler re-checks each
   ready task's hold and ends it when its event has happened. `task.work` shows
   the ending in words. (main)
@@ -100,11 +102,12 @@ decision: widening scope, crossing projects or something irreversible.
 - A held delivery result has no timer. The server stores the digest of its
   facts (`delivery_decisions.facts_digest`) and announces it again when its
   pull request, checks, task input or pending question change, at most once
-  per `decision_repeat_ms`. `task.retry` on a held result re-runs delivery and
+  per `decision_repeat_ms`. A `returns_exhausted` result is also announced once
+  its count is under `max_returns`. New input since the result's attempt was
+  offered makes `work.read` report `returns` 0, once per input. `task.retry` on a held result re-runs delivery and
   starts no agent. Hold expiry, `task.hold.extend` and both owner-gated hold
   lists are deleted. (merging, S4)
-- The supervisor documents say which questions reach the owner. (Settings
-  text below)
+- The shipped supervisor role texts say which questions reach the owner.
 
 ## 5. Agents unstick themselves
 
@@ -136,8 +139,7 @@ A supervisor may narrow a task's criteria within its scope, as long as the
 change can be undone. Each dropped promise becomes a ticket and the owner gets
 a notice. Only a choice that widens scope reaches the owner.
 
-- The project and global supervisor documents state this (Settings text
-  below). It uses commands that exist: `task.edit`, `task.create`,
+- The shipped project and global supervisor role texts state this. It uses commands that exist: `task.edit`, `task.create`,
   `supervisor.post` for the notice, and `question.ask` or
   `supervisor.owner_escalate` for a real choice.
 - With S4, an edit changes the task's input revision, so a narrowed task goes
@@ -150,63 +152,34 @@ a notice. Only a choice that widens scope reaches the owner.
 
 ## Settings text to apply
 
-The live documents are Settings in the database. The new texts are the live
-texts of 2026-12-19 with the changes below. Apply them with the Settings commands (or
-the dashboard) after the server with S4 is deployed, since the role texts
-rely on `stated_outcome`.
+The delivery and routing texts are not Settings. Each is one library
+playbook (`delivery`, `routing`): change its text with `playbook.library.edit`,
+then compile it with `playbook.library.compile`. A saved text decides nothing
+until a compile of it is the active run, so a rule is in force only when the
+active run contains it. `playbook.library.list` shows `edited` for a text that
+is newer than its active run, and the supervisor digest names it. When a new
+delivery artifact becomes active, delivery announces each held result of the
+project once more, and the new text decides it.
+
+The supervisor role texts ship with the server
+(`crates/aq-supervisor-host/src/session/project_role.txt` and
+`global_role.txt`). `global.documents.project_supervisor` and
+`global.documents.global_supervisor` hold only what this installation adds:
+the text is appended to the shipped role, and wins where the two differ. Rules
+every installation needs belong in the shipped files. A supervisor reads the
+result at its next start or renewal.
+
+The role texts of `global.roles.*` are Settings. The changes below were made
+to the live texts of 2026-12-19.
 
 | File | Setting |
 | --- | --- |
-| `project_supervisor.md` | `global.documents.project_supervisor` |
-| `global_supervisor.md` | `global.documents.global_supervisor` |
 | `role_developer.md` | `global.roles.developer` |
 | `role_tester.md` | `global.roles.tester` |
 | `role_writer.md` | `global.roles.writer` |
-| `routing.md` | `global.documents.routing` |
 
-The live global supervisor document is empty, so the compiled text runs. The
-same edit is made to the compiled defaults in
-`crates/aq-supervisor-host/src/session/global_role.txt` and `project_role.txt`
-and to the bundled `crates/aq-profiles/defaults/roles/developer.md`, so
-setting `global.documents.global_supervisor` is optional once this is
-deployed.
-
-### Project supervisor (`global.documents.project_supervisor`)
-
-1. Old: "Escalate changes to owner requirements, permissions or human
-   signoffs."
-   New: "Ask the owner only for a choice that widens scope, crosses projects
-   or cannot be undone, and for human signoffs."
-2. Old: "- Change the task with task.edit when its own instructions make it
-   fail, or end it with task.cancel when it should not be done."
-   New: the same sentence, followed by "You may narrow a task's acceptance
-   criteria inside this project when the change can be undone. File each
-   dropped promise as its own task with task.create, and tell the owner with
-   supervisor.post: a notice, not a question."
-3. Old: "- Own each hold. Investigate, act and verify progress. Use
-   supervisor.escalate only for decisions outside your authority."
-   New: "- Own each hold. Investigate, act and verify progress. "Retry", "CI
-   failed", "conflict" and "no changes" are never owner questions: handle
-   them yourself. Answer agents' requests for data or access; pass what you
-   cannot answer to the global supervisor with supervisor.escalate, never to
-   the owner. Use supervisor.escalate only for decisions outside your
-   authority. Only a choice that widens scope, crosses projects or cannot be
-   undone becomes an owner question, asked with choices."
-
-### Global supervisor (`global.documents.global_supervisor`)
-
-Old: none. New paragraph before "For an existing owner decision, call
-supervisor.owner_escalate …":
-
-> Supervisors narrow, the owner widens. You or a project supervisor may narrow
-> a task's acceptance criteria within your scope with task.edit when the
-> change can be undone. File each dropped promise as its own task with
-> task.create, and tell the owner with supervisor.post: a notice, not a
-> question. Only a choice that widens scope, crosses projects or cannot be
-> undone becomes an owner question, asked with choices. Requests for data or
-> access from project supervisors and agents are yours to answer; never pass
-> them to the owner. "Retry", "CI failed", "conflict" and "no changes" are
-> never owner questions.
+The bundled `crates/aq-profiles/defaults/roles/developer.md` has the same
+edit.
 
 ### Developer, tester and writer roles (`global.roles.*`)
 
@@ -227,9 +200,9 @@ supervisor.owner_escalate …":
 3. Developer and tester only. Old: "`Criterion N: met|not met - <evidence>`"
    New: "`Criterion N: met|not met|pending - <evidence>`"
 
-### Routing (`global.documents.routing`)
+### Routing (library playbook `routing`)
 
-Old: none. New section before "## Select among eligible candidates":
+Section before "## Select among eligible candidates":
 
 > ## Work only a person can do
 >

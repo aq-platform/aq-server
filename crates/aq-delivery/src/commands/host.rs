@@ -744,9 +744,10 @@ pub async fn run_step(
                 }
             }
             let admitted = if command == "branch.publish" && !checks_run {
-                if request
-                    .get("publication_target")
-                    .is_some_and(|p| serde_json::to_value(target).ok().as_ref() != Some(p))
+                // A target frozen before a change of Home source approvals only
+                // is still this target (task d4894acd).
+                if let Some(frozen) = request.get("publication_target")
+                    && !crate::binding_refs::same_target(&mut *db, frozen, target).await?
                 {
                     return Ok(Some(Completion::refused("no_branch")));
                 }

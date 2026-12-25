@@ -4,9 +4,10 @@
 executed.** Nothing in this document has been run against `aq`.
 
 **Changed by [spec 0014](../specs/0014-roles-and-profiles.md) (2026-11-16).**
-The Settings routes named below moved: the routing text is read and saved at
-`GET`/`PUT /api/settings/routing-document` (`{markdown, revision}`, with
-`expected_revision` and `operation_id`); the routing switch is at
+The Settings routes named below moved: the routing text is the library playbook
+`routing`, read and saved at `GET`/`PUT /api/playbooks/routing/description`
+(`{markdown, revision}`, with `expected_revision`) and put in force by a
+compile (`playbook.library.compile`); the routing switch is at
 `/api/settings/routing`; the structure route
 with its `parents` and `assignments` is gone, and no save takes an
 `expected_catalog_revision`. A level's id is the router's class and its
@@ -87,7 +88,7 @@ holding `[playbooks]`), the Compose override
 `$B/intelligence-settings.compose.yaml`, and the Settings documents:
 
 ```bash
-curl -fsS "$API/api/settings/routing-document" > "$R/routing-document-before.json"
+curl -fsS "$API/api/playbooks/routing/description" > "$R/routing-document-before.json"
 curl -fsS "$API/api/settings/internal-work" > "$R/internal-work-settings-before.json"
 curl -fsS "$API/api/settings/routing" > "$R/routing-before.json"
 ```
@@ -340,16 +341,14 @@ diff "$R/routing-live.md" docs/specs/0011-routing-policy-default.md
 
 Expected: a diff. Show it to the owner before saving.
 
-5.3. Save the repo copy as the routing document. In the dashboard: Settings >
-Intelligence, routing editor, replace the text with the content of
-`docs/specs/0011-routing-policy-default.md`, save. By API it is
-`PUT /api/settings/routing-document` with `operation_id`,
+5.3. Save the repo copy as the routing text. In the dashboard: Playbooks >
+`routing`, replace the text with the content of
+`docs/specs/0011-routing-policy-default.md`, save, compile. By API it is
+`PUT /api/playbooks/routing/description` with
 `expected_revision` (the `revision` of a fresh GET) and `markdown` read from
-the repo file. Expected: `{revision, digest}` with a higher revision. The save
-creates the `routing` source grant and starts one authoring run (nothing
-starts for an empty document, or when neither the text nor what Settings
-offers changed). Rollback: save the text of
-`routing-live.md` back; that starts another authoring run.
+the repo file. Expected: a higher revision. The save starts nothing;
+`playbook.library.compile` starts one authoring run. Rollback: save the text
+of `routing-live.md` back and compile again.
 
 5.4. Watch the run. It may take up to 30 minutes.
 

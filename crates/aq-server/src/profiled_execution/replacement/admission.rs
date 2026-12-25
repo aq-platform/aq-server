@@ -90,6 +90,9 @@ pub(crate) async fn result_hold(
                        WHERE c.attempt_id=p.attempt_id AND c.reason='harness_silence')
              AND NOT EXISTS(SELECT 1 FROM stall_quarantines q WHERE q.attempt_id=p.attempt_id)
              THEN NULL
+           -- Delivery's own return starts the next attempt after an owner retry
+           -- too: its playbook counts returns against the project's max_returns.
+           WHEN s.evidence->>'decision'='work.return' AND {RECORDED_POLICY_RETRY_SQL} THEN NULL
            WHEN $3 THEN 'held'
            WHEN {RECORDED_POLICY_RETRY_SQL} THEN NULL
            WHEN h.report_id IS NULL THEN NULL

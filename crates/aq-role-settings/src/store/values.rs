@@ -11,8 +11,6 @@ pub(crate) enum Group {
     SelectionDefaults,
     StoreLimits,
     Snapshot,
-    Routing,
-    Delivery,
     ProjectSupervisor,
     GlobalSupervisor,
     Observation,
@@ -31,6 +29,8 @@ pub(crate) struct Spec {
     pub key: &'static str,
     pub summary: &'static str,
     pub replaces: Option<&'static str>,
+    /// Only a test reads it: every owner route must have a key.
+    #[cfg_attr(not(test), expect(dead_code))]
     pub path: Option<&'static str>,
 }
 
@@ -73,30 +73,16 @@ pub(crate) const GROUPS: &[Spec] = &[
         Some("/api/settings/profiles/snapshot"),
     ),
     spec(
-        Group::Routing,
-        "global.documents.routing",
-        "Routing document: the text the routing playbook is authored from",
-        Some("settings.routing_document.show"),
-        Some("/api/settings/routing-document"),
-    ),
-    spec(
-        Group::Delivery,
-        "global.documents.delivery",
-        "Delivery document: the text the delivery playbook is authored from",
-        Some("settings.delivery_document.show"),
-        Some("/api/settings/delivery-document"),
-    ),
-    spec(
         Group::ProjectSupervisor,
         "global.documents.project_supervisor",
-        "Project supervisor role text; empty means the compiled text",
+        "This installation's additions, appended to the project supervisor's shipped role text",
         Some("settings.supervisor_document.show"),
         Some("/api/settings/supervisor-document"),
     ),
     spec(
         Group::GlobalSupervisor,
         "global.documents.global_supervisor",
-        "Global supervisor role text; empty means the compiled text",
+        "This installation's additions, appended to the global supervisor's shipped role text",
         Some("settings.global_supervisor_document.show"),
         Some("/api/settings/global-supervisor-document"),
     ),
@@ -161,10 +147,7 @@ impl Group {
     }
 
     pub(crate) fn document(self) -> bool {
-        matches!(
-            self,
-            Self::Routing | Self::Delivery | Self::ProjectSupervisor | Self::GlobalSupervisor
-        )
+        matches!(self, Self::ProjectSupervisor | Self::GlobalSupervisor)
     }
 
     /// A unit set merges into the stored value instead of replacing it.
@@ -199,7 +182,6 @@ pub(super) async fn read_group(
     state: &Settings,
     group: Group,
 ) -> Result<(Value, i64)> {
-    let text = |markdown: &str| Value::String(markdown.to_owned());
     Ok(match group {
         Group::SelectionDefaults => (
             selection_value(&state.selection_defaults)?,
@@ -210,14 +192,12 @@ pub(super) async fn read_group(
             json!({"active_digest": state.active_digest}),
             state.revision,
         ),
-        Group::Routing => (text(&state.routing_markdown), state.routing_revision),
-        Group::Delivery => (text(&state.delivery_markdown), state.delivery_revision),
         Group::ProjectSupervisor => {
             let (markdown, revision) = supervisor_document(conn).await?;
             (Value::String(markdown), revision)
         }
         Group::GlobalSupervisor => (
-            text(&state.global_supervisor_markdown),
+            Value::String(state.global_supervisor_markdown.clone()),
             state.global_supervisor_revision,
         ),
         Group::Observation => {
@@ -258,9 +238,7 @@ pub(super) fn default_value(group: Group) -> Result<Option<Value>> {
         Group::SelectionDefaults => selection_value(&SelectionDefaults::default())?,
         Group::StoreLimits => json(&StoreLimits::default())?,
         Group::Snapshot => return Ok(None),
-        Group::Routing | Group::Delivery | Group::ProjectSupervisor | Group::GlobalSupervisor => {
-            Value::String(String::new())
-        }
+        Group::ProjectSupervisor | Group::GlobalSupervisor => Value::String(String::new()),
         Group::Observation => json(&observation::ObservationLimits::default())?,
         Group::Node => json(&node::NodeLimits::default())?,
         Group::Authoring => json(&authoring::AuthoringLimits::default())?,
@@ -279,13 +257,11 @@ pub(super) fn group_of(change: &Change) -> Option<Group> {
         Change::Save { .. } | Change::Delete { .. } => return None,
         Change::SelectionDefaults(_) => Group::SelectionDefaults,
         Change::Limits(_) => Group::StoreLimits,
-        Change::RoutingDocument(_) => Group::Routing,
         Change::ObservationLimits(_) => Group::Observation,
         Change::NodeLimits(_) => Group::Node,
         Change::AuthoringLimits(_) => Group::Authoring,
         Change::SourceRetentionLimits(_) => Group::SourceRetention,
         Change::SupervisorDocument(_) => Group::ProjectSupervisor,
-        Change::DeliveryDocument(_) => Group::Delivery,
         Change::DeliveryLimits(_) => Group::DeliveryLimits,
         Change::SupervisorLimits(_) => Group::SupervisorLimits,
         Change::GlobalSupervisorDocument(_) => Group::GlobalSupervisor,
@@ -311,10 +287,9 @@ pub(super) fn value_after(change: &Change, state: &Settings) -> Result<Value> {
         Change::Save { .. } | Change::Delete { .. } => Ok(Value::Null),
         Change::SelectionDefaults(defaults) => selection_value(defaults),
         Change::Limits(limits) => json(limits),
-        Change::RoutingDocument(markdown)
-        | Change::SupervisorDocument(markdown)
-        | Change::DeliveryDocument(markdown)
-        | Change::GlobalSupervisorDocument(markdown) => Ok(Value::String(markdown.clone())),
+        Change::SupervisorDocument(markdown) | Change::GlobalSupervisorDocument(markdown) => {
+            Ok(Value::String(markdown.clone()))
+        }
         Change::ObservationLimits(limits) => json(limits),
         Change::NodeLimits(limits) => json(limits),
         Change::AuthoringLimits(limits) => json(limits),
@@ -349,12 +324,10 @@ pub(super) fn check(group: Group, value: &Value) -> std::result::Result<(), Stri
             limits.startup.validate()
         }
         Group::Snapshot => Err("The active snapshot is read-only".into()),
-        Group::Routing | Group::Delivery | Group::ProjectSupervisor | Group::GlobalSupervisor => {
-            match value {
-                Value::String(_) => Ok(()),
-                _ => Err("Supply the document's Markdown as a string".into()),
-            }
-        }
+        Group::ProjectSupervisor | Group::GlobalSupervisor => match value {
+            Value::String(_) => Ok(()),
+            _ => Err("Supply the document's Markdown as a string".into()),
+        },
         Group::Observation => parse::<observation::ObservationLimits>(value)?.validate(),
         Group::Node => parse::<node::NodeLimits>(value)?.validate(),
         Group::Authoring => parse::<authoring::AuthoringLimits>(value)?.validate(),
@@ -436,8 +409,6 @@ pub(super) fn change_of(group: Group, value: Value) -> std::result::Result<Chang
         Group::SelectionDefaults => Change::SelectionDefaults(parse(&value)?),
         Group::StoreLimits => Change::Limits(parse(&value)?),
         Group::Snapshot => return Err("The active snapshot is read-only".into()),
-        Group::Routing => Change::RoutingDocument(markdown(value)?),
-        Group::Delivery => Change::DeliveryDocument(markdown(value)?),
         Group::ProjectSupervisor => Change::SupervisorDocument(markdown(value)?),
         Group::GlobalSupervisor => Change::GlobalSupervisorDocument(markdown(value)?),
         Group::Observation => Change::ObservationLimits(parse(&value)?),

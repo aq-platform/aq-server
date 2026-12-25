@@ -85,14 +85,26 @@ AQ captures runtime metadata and numeric usage from the supervisor controller an
 native transcripts. Coverage starts with the retained observations available to
 the updated controller and can vary by harness.
 
+## Comments and task input
+
+A comment says whether it is input: something the task's next attempt can act
+on, such as an answer, a decision or a corrected fact. `task.comment.add` takes
+`input` (`aq comment add --input true`). Omitted, a person's comment is input
+and a supervisor's is a status note, because most supervisor comments record a
+sweep or a decision to leave a hold. Pass `"input": true` when a comment gives
+the agent something new. Only input ends a stall quarantine, a never-granted
+hold or a retry-budget hold, starts its budget again, or lets delivery return a
+held result; a status note changes nothing. An edited comment keeps its flag.
+
 ## Investigating a delivery hold
 
 Read `task.work` and `task.history` and match the held result. Resolve the
 cause directly when possible. A delivery hold has no timer. Delivery announces
 the result again, and its document decides again, when the pull request or its
-checks change, when the task's text, dependencies, workspace grants, owner or
-supervisor comments or answered questions change, or when an owner question
-is asked or answered. `task.retry` on a held result runs delivery again
+checks change, when the task's text, dependencies, workspace grants, input comments
+or answered questions change, or when an owner question is asked or answered.
+A `returns_exhausted` hold is also announced once its count is under
+`project.<id>.delivery.max_returns`. `task.retry` on a held result runs delivery again
 without starting an agent.
 
 For longer repairs, link a real prerequisite with `task.dependency.add` in the
@@ -1019,6 +1031,11 @@ protects `main` and the project's target (`protected_branch`); stale revisions
 return `revision_conflict`. A binding change advances its generation and the
 project revision, records an audit receipt, and lets held `git-branch` tasks
 re-evaluate on their next scheduling pass without editing their labels.
+Each generation such an approval commits is recorded as changing only
+`allowed_refs`. A result admitted under an older generation therefore still
+publishes, and `result.publication.reconcile` and `result.publication.redispatch`
+still recover it. A branch change or any other binding change records no such
+generation, and results pinned before it are still refused.
 For owner-authored PRs held as `pull_request_not_recorded`, approve the Home
 branch with `project.binding.refs.add`, then replace `git-pr:<number>` with
 `git-branch:<branch>`. See [task workspaces](task-workspaces.md) for commands.
