@@ -228,7 +228,6 @@ async fn stalled_retention_inspection_holds_exact_handle_across_hourly_reaping()
             .await
             .unwrap();
         assert_eq!(count, 1);
-        #[cfg(feature = "supervisor_full_access")]
         {
             // The owner can explicitly request one recheck if a reaped handle
             // can no longer recover. This must not reserve anything by itself.
