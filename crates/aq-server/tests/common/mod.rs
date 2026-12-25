@@ -265,32 +265,28 @@ pub async fn until_lock_wait(pool: &sqlx::PgPool) {
     }
 }
 
-/// Spec 0017 §6.4: the deploy example `[environment_base]` block, the shape
-/// server-image.yml emits for the host's vault config.
+/// Spec 0017 §6.4: the deploy example of the Setting value
+/// `global.environments.base`, the shape server-image.yml emits.
 #[cfg(feature = "project_environments")]
 pub const ENVIRONMENT_BASE_EXAMPLE: &str =
-    include_str!("../../../../deploy/environment-base.example.toml");
+    include_str!("../../../../deploy/environment-base.example.json");
 
-/// Starts `state` as the server starts (`role_settings::install`) with the
-/// vault config `config.toml` holding `block` (`None`: no `[environment_base]`).
-/// The config goes through the server's own loader. Returns the loaded base.
+/// Sets `global.environments.<field>` as the owner does: `settings.set` on
+/// the admin app of `state`, at the revision `settings.get` answers.
 #[cfg(feature = "project_environments")]
-pub async fn start_with_environment_base(
-    state: &mut aq_server::AppState,
-    block: Option<&str>,
-) -> Option<aq_environments::commands::Base> {
-    const MINIMAL: &str = "format_version = 1\nenvironment = \"development\"\n\n\
-        [server]\nadmin_bind = \"127.0.0.1:0\"\nworker_bind = \"127.0.0.1:0\"\n\
-        public_origin = \"http://127.0.0.1:8080\"\n\n\
-        [auth]\nmode = \"dev\"\ndev_email = \"owner@localhost\"\n\n\
-        [bootstrap]\nenabled = false\n";
-    let vault = tempfile::tempdir().unwrap();
-    let text = format!("{MINIMAL}\n{}", block.unwrap_or_default());
-    std::fs::write(vault.path().join("config.toml"), text).unwrap();
-    let loaded = aq_server::config::load(vault.path()).expect("the vault config loads");
-    let mut config = (*state.config).clone();
-    config.environment_base = loaded.environment_base.clone();
-    state.config = Arc::new(config);
-    aq_server::test_support::start_role_settings(state).await;
-    loaded.environment_base
+pub async fn set_environments(
+    state: &aq_server::AppState,
+    field: &str,
+    value: Value,
+) -> (axum::http::StatusCode, Value) {
+    let admin = aq_server::build_admin_router(state.clone());
+    let key = format!("global.environments.{field}");
+    let owner = "owner@localhost";
+    let get = json!({"params": {"key": key}});
+    let (status, read) =
+        selection::call(&admin, "/api/v1/commands/settings.get", Some(get), owner).await;
+    assert_eq!(status, 200, "{read}");
+    let set = json!({"params": {"key": key, "value": value, "expected_revision": read["revision"]},
+        "operation_id": uuid::Uuid::new_v4(), "reason": "test"});
+    selection::call(&admin, "/api/v1/commands/settings.set", Some(set), owner).await
 }

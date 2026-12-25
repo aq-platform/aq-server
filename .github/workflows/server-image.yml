@@ -6,7 +6,7 @@ name: server-image
 # while the verified pair's commit is still main's head.
 # Tagged, signed releases for the updater stay in release.yml.
 # The AQ base template (spec 0017 section 6.4) is built beside them and its
-# `[environment_base]` block is uploaded for the host's config.
+# value for the Setting `global.environments.base` is uploaded.
 
 on:
   workflow_dispatch:
@@ -286,7 +286,7 @@ jobs:
     name: build AQ base template
     # The vendored aq-worker revision's sandbox OS with its /opt/aq runtime
     # bundle (docs/operations/environment-base.md). It does not gate the
-    # server pair: the host adopts a new base only by its config.
+    # server pair: AQ adopts a new base only when the Setting is set.
     if: github.repository == 'aq-platform/aq-server' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && github.ref_protected
     needs: deploy-script
     runs-on: ubuntu-latest
@@ -363,7 +363,7 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
 
-      - name: Check the pushed base and render its [environment_base] block
+      - name: Check the pushed base and render the global.environments.base Setting value
         shell: bash
         env:
           OS_DIGEST: ${{ steps.os.outputs.digest }}
@@ -378,8 +378,7 @@ jobs:
             '. /etc/os-release; test "$ID:$VERSION_CODENAME" = debian:bookworm; test "$(id -u agent)" = 10002; git --version; tmux -V; bwrap --version; /opt/aq/bin/aq-worker --version'
           docker run --rm --network none --entrypoint /bin/cat "$base" /opt/aq/manifest.json > "$out/bundle-manifest.json"
           python3 -I scripts/environment-base.py block --image "$base" --manifest "$out/bundle-manifest.json" \
-            --os "$SANDBOX_OS_REPO@$OS_DIGEST" --runtime "$SANDBOX_RUNTIME_REPO@$RUNTIME_DIGEST" \
-            --commit "$GITHUB_SHA" --json "$out/environment-base.json" > "$out/environment-base.toml"
+            > "$out/environment-base.json"
           cp "$RUNNER_TEMP/base-source.json" "$out/source.json"
           harnesses=$(python3 -c 'import json,sys; print(", ".join(h["harness"] + " " + h["version"] for h in json.load(open(sys.argv[1]))["harnesses"]))' "$out/environment-base.json")
           echo "AQ base template: $base"
@@ -388,11 +387,16 @@ jobs:
           {
             echo '### AQ base template'
             echo
-            echo "Add this to the server's vault config.toml and restart (docs/operations/environment-base.md):"
+            echo "Built at $GITHUB_SHA. Set it as the Setting global.environments.base (docs/operations/environment-base.md):"
             echo
-            echo '```toml'
-            cat "$out/environment-base.toml"
+            echo '```json'
+            cat "$out/environment-base.json"
             echo '```'
+            echo
+            echo "Its parts, for a template builder's os_image and runtime_image:"
+            echo
+            echo "- os_image: $SANDBOX_OS_REPO@$OS_DIGEST"
+            echo "- runtime_image: $SANDBOX_RUNTIME_REPO@$RUNTIME_DIGEST"
           } >>"$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

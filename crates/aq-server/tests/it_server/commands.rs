@@ -365,7 +365,8 @@ mod tests {
 /// Node routes reviewed here rather than in the published `routes.json`,
 /// which documents the default build: spec 0017's builder and environment
 /// routes under the node credential (`worker_api::authenticate_context`;
-/// claim and complete only for the `template-build` worker group; qualify
+/// claim and complete only for the nodes the Setting
+/// `global.environments.builders` lists; qualify
 /// and its completion for the node's own sandbox_check jobs), mounted
 /// only with `project_environments`. They join `routes.json` when the
 /// feature is removed.

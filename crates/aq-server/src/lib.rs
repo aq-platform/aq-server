@@ -13,6 +13,8 @@ mod plugin_assets;
 mod scheduling_diagnostics;
 mod task_workspace_resume;
 pub use aq_delivery as delivery;
+#[cfg(feature = "project_environments")]
+mod environment_settings;
 pub mod error;
 pub mod execution;
 pub mod execution_permits;
@@ -477,7 +479,6 @@ fn build_worker_router_inner(
     let closure = closure.merge(profiled_execution::project_execution::machine_routes());
     #[cfg(feature = "project_environments")]
     let closure = closure.merge(aq_environments::worker::routes_with_worker_state(
-        &state.config.projects,
         state.control_view(),
     ));
 
