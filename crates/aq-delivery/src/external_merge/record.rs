@@ -37,9 +37,9 @@ pub async fn exact(
         "SELECT x.operation_id,m.pull_request,m.merge_sha
          FROM delivery_external_merges x JOIN delivery_merge_evidence m USING(operation_id)
          WHERE x.report_id=$1 AND x.task_id=$2 AND x.attempt_id=$3 AND m.result_id=$1
-           AND m.task_id=$2 AND m.attempt_id=$3 AND m.project_id=$4 AND m.target=$5
+           AND m.task_id=$2 AND m.attempt_id=$3 AND m.project_id=$4 AND current_binding_json(m.target)=$5
            AND m.target_ref=$6 AND m.expected_head_sha=$7
-           AND x.receipt->'identity'=$8 AND x.receipt @> $9
+           AND current_binding_json(x.receipt->'identity')=$8 AND x.receipt @> $9
            AND x.receipt->'operation_id'=to_jsonb(x.operation_id)
            AND x.receipt->'actor_id'=to_jsonb(x.actor_id)
            AND x.receipt#>'{merged,pull_request}'=to_jsonb(m.pull_request)
@@ -75,23 +75,24 @@ pub async fn recorded(
     operation: Uuid,
     actor: Uuid,
 ) -> Result<Option<Value>> {
-    let own: Option<Value> =
-        sqlx::query_scalar("SELECT receipt FROM delivery_external_merges WHERE operation_id=$1")
-            .bind(operation)
-            .fetch_optional(&mut *db)
-            .await?;
+    let own: Option<Value> = sqlx::query_scalar(
+        "SELECT current_binding_json(receipt) FROM delivery_external_merges WHERE operation_id=$1",
+    )
+    .bind(operation)
+    .fetch_optional(&mut *db)
+    .await?;
     if let Some(receipt) = own {
         if receipt["identity"] != json!(identity) || receipt["actor_id"] != json!(actor) {
             return Err(DeliveryError::IdempotencyConflict);
         }
         return Ok(Some(receipt));
     }
-    Ok(
-        sqlx::query_scalar("SELECT receipt FROM delivery_external_merges WHERE report_id=$1")
-            .bind(identity.report_id)
-            .fetch_optional(&mut *db)
-            .await?,
+    Ok(sqlx::query_scalar(
+        "SELECT current_binding_json(receipt) FROM delivery_external_merges WHERE report_id=$1",
     )
+    .bind(identity.report_id)
+    .fetch_optional(&mut *db)
+    .await?)
 }
 
 /// Records the verified merge once: the merge evidence the playbook's own
@@ -213,7 +214,7 @@ pub async fn replay(
            m.expected_head_sha,m.merge_sha
          FROM delivery_external_merges x JOIN delivery_merge_evidence m USING(operation_id)
          WHERE x.report_id=$1 AND x.task_id=$2 AND x.attempt_id=$3 AND m.result_id=$1
-           AND m.task_id=$2 AND m.attempt_id=$3 AND m.project_id=$4 AND m.target=$5
+           AND m.task_id=$2 AND m.attempt_id=$3 AND m.project_id=$4 AND current_binding_json(m.target)=$5
            AND m.target_ref=$6",
     )
     .bind(result)

@@ -7,7 +7,7 @@
  AND (
      SELECT o.status='conflict'
        AND o.request->>'pull_request'=m.pull_request::text
-       AND COALESCE(o.request->'check_target',m.target)=m.target
+       AND current_binding_json(COALESCE(o.request->'check_target',m.target))=current_binding_json(m.target)
        AND COALESCE(o.request->>'pull_request_head',o.request->>'result_head')
            <> x.receipt#>>'{merged,pull_request_head}'
      FROM playbook_host_operations o

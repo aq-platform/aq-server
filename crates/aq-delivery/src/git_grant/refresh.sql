@@ -7,7 +7,7 @@ SELECT COALESCE((
               AND o.status = 'conflict'
               AND o.request#>>'{result_ready,result_id}' = d.result_id::text
               AND COALESCE(o.request->>'result_head', o.request->>'expected_head_sha') = $2
-              AND COALESCE(o.request->'check_target', o.request->'merge_target')->'git' @> $3::jsonb
+              AND current_binding_json(COALESCE(o.request->'check_target', o.request->'merge_target'))->'git' @> $3::jsonb
         ))
     FROM delivery_decisions d WHERE task_id = $1 ORDER BY decided_at_ms DESC, result_id LIMIT 1
 ), false), EXISTS (

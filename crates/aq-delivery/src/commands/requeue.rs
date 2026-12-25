@@ -71,7 +71,7 @@ impl QueueRecovery<'_> {
     ) -> Result<Option<(i64, Json<Recovery>)>, DeliveryError> {
         Ok(sqlx::query_as(
             "SELECT deadline_ms, state FROM delivery_merge_queue_recoveries
-             WHERE task_id=$1 AND result_head=$2 AND target=$3 AND pull_request=$4",
+             WHERE task_id=$1 AND result_head=$2 AND current_binding_json(target)=$3 AND pull_request=$4",
         )
         .bind(self.merge.task)
         .bind(self.result)
@@ -518,7 +518,7 @@ impl QueueRecovery<'_> {
         // row. This transaction commits independently, before any forge write.
         let updated = sqlx::query(
             "UPDATE delivery_merge_queue_recoveries SET state=$5
-             WHERE task_id=$1 AND result_head=$2 AND target=$3 AND pull_request=$4",
+             WHERE task_id=$1 AND result_head=$2 AND current_binding_json(target)=$3 AND pull_request=$4",
         )
         .bind(self.merge.task)
         .bind(self.result)

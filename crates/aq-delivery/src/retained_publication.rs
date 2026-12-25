@@ -162,7 +162,7 @@ pub async fn identity(
 ) -> Result<Identity> {
     let row = sqlx::query(
         "SELECT a.task_id,r.attempt_id,p.head,g.repository_id,p.source_receipt_id,s.artifact_id,
-         (l.execution_spec#>>'{source,repository_binding_generation}')::bigint AS generation
+         current_binding_generation(g.repository_id,(l.execution_spec#>>'{source,repository_binding_generation}')::bigint) AS generation
          FROM profiled_result_reports r JOIN execution_attempts a USING(attempt_id)
          JOIN profiled_launches l USING(attempt_id)
          JOIN delivery_git_grants g USING(attempt_id)
@@ -457,7 +457,7 @@ const ACTIVE_MARKERS: &str = "WITH running AS MATERIALIZED (
                      x.report_id=m.result_id AND m.task_id=x.task_id
                      AND m.project_id::text=o.request#>>'{result_ready,project_id}'
                      AND m.attempt_id=x.attempt_id AND m.attempt_id::text=o.request#>>'{result_ready,attempt_id}'
-                     AND m.target=o.request->'merge_target'
+                     AND current_binding_json(m.target)=current_binding_json(o.request->'merge_target')
                      AND m.pull_request::text=o.request->>'pull_request'
                      AND m.expected_head_sha=o.request->>'expected_head_sha'
                      AND x.receipt#>>'{merged,pull_request_head}'=
@@ -823,7 +823,7 @@ async fn observe(
         .execute(&mut *db)
         .await?;
     if let Some(row) = sqlx::query(
-        "SELECT request,evidence FROM retained_publication_recoveries WHERE operation_id=$1",
+        "SELECT current_binding_json(request) AS request,evidence FROM retained_publication_recoveries WHERE operation_id=$1",
     )
     .bind(operation)
     .fetch_optional(&mut *db)
@@ -850,7 +850,7 @@ async fn observe(
             "result is no longer held and eligible",
         ));
     }
-    let row = sqlx::query("SELECT command_name,request,subject_id,status,output FROM playbook_host_operations WHERE operation_id=$1")
+    let row = sqlx::query("SELECT command_name,current_binding_json(request) AS request,subject_id,status,output FROM playbook_host_operations WHERE operation_id=$1")
         .bind(original).fetch_optional(&mut *db).await?.ok_or(DeliveryError::InvalidInput("publication not found"))?;
     let operation_kind: String = row.get("command_name");
     if operation_kind != "branch.publish" {
@@ -1196,7 +1196,7 @@ async fn host_published(db: &mut PgConnection, request: &Value) -> Result<Option
            AND request#>>'{result_ready,task_id}'=$1 AND request#>>'{result_ready,project_id}'=$2
            AND request#>>'{result_ready,attempt_id}'=$3 AND request#>>'{result_ready,result_id}'=$4
            AND request->>'result_head'=$5 AND output->>'head'=$5
-           AND request->'publication_target' IS NOT DISTINCT FROM $6::jsonb
+           AND current_binding_json(request->'publication_target') IS NOT DISTINCT FROM current_binding_json($6::jsonb)
          ORDER BY completed_at_ms,operation_id LIMIT 1",
     )
     .bind(task)
@@ -1501,7 +1501,7 @@ pub async fn authorize_redispatch_for(
     .await?;
     lock_publication(&mut tx, identity.report_id).await?;
     if let Some(stored) = sqlx::query_scalar::<_, Value>(
-        "SELECT request FROM retained_publication_redispatch_requests WHERE operation_id=$1",
+        "SELECT current_binding_json(request) FROM retained_publication_redispatch_requests WHERE operation_id=$1",
     )
     .bind(operation)
     .fetch_optional(&mut *tx)
@@ -1622,7 +1622,7 @@ pub async fn inspect_operation(
     identity: &Identity,
     original: Uuid,
 ) -> Result<Value> {
-    let row = sqlx::query("SELECT request,subject_id,status,output FROM playbook_host_operations WHERE operation_id=$1 AND command_name='branch.publish'")
+    let row = sqlx::query("SELECT current_binding_json(request) AS request,subject_id,status,output FROM playbook_host_operations WHERE operation_id=$1 AND command_name='branch.publish'")
         .bind(original).fetch_optional(pool).await?.ok_or(DeliveryError::InvalidInput("publication not found"))?;
     let request: Value = row.get("request");
     if !identity.matches(&request, row.get("subject_id"))

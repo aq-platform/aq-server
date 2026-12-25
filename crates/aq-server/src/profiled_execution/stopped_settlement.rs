@@ -53,6 +53,8 @@
 //!   branch where the lease left it. A branch that is missing with no such
 //!   publication is recorded as `task_branch_missing`: the server reads aq-git
 //!   again on each pass and the recovery owner is the server, not the worker.
+//!   A repository binding that no longer covers the attempt is recorded as
+//!   `task_branch_binding_changed`, for the project supervisor.
 //!   Without a Git grant the attempt's own verified input export is its source
 //!   (for a reported result, only when the result changed nothing). When none
 //!   is available the reason is recorded as the source disposition and
@@ -235,6 +237,9 @@ impl Sweep {
     }
 }
 
+/// aq-git refuses the attempt's launch binding; reading again does not help.
+const BINDING_CHANGED: &str = "task_branch_binding_changed";
+
 /// The attempt's task-branch custody, read from aq-git before any lock is
 /// taken (no SQL connection crosses remote I/O).
 struct Branch {
@@ -246,7 +251,7 @@ struct Branch {
 async fn read_branch(state: &AppState, attempt: Uuid) -> Result<Option<Branch>, AppError> {
     let Some(row) = sqlx::query(
         "SELECT g.repository_id,g.task_ref,g.lease,
-                (l.execution_spec#>>'{source,repository_binding_generation}')::bigint AS generation
+                current_binding_generation(g.repository_id,(l.execution_spec#>>'{source,repository_binding_generation}')::bigint) AS generation
          FROM delivery_git_grants g JOIN profiled_launches l USING(attempt_id) WHERE g.attempt_id=$1",
     )
     .bind(attempt)
@@ -271,7 +276,10 @@ async fn read_branch(state: &AppState, attempt: Uuid) -> Result<Option<Branch>, 
             let git = SocketGit::new(&retention.config.git_socket);
             git.show_ref(&target, &task_ref).await.map_err(|error| {
                 tracing::debug!(%attempt, ?error, "task branch unread; read again next pass");
-                "task_branch_unread"
+                match error.binding_changed() {
+                    true => BINDING_CHANGED,
+                    false => "task_branch_unread",
+                }
             })
         }
     };
@@ -1026,6 +1034,15 @@ async fn branch_locked(
     let id = format!("aq.git-task-ref/{attempt}");
     let head = match branch.head {
         Ok(head) => head,
+        Err(BINDING_CHANGED) => {
+            return Ok((
+                BINDING_CHANGED,
+                None,
+                json!({"source_disposition": BINDING_CHANGED, "reason": BINDING_CHANGED,
+                    "ref": branch.task_ref, "owner": "project_supervisor",
+                    "detail": "The repository binding was replaced after the attempt launched, so aq-git refuses its task branch and its result."}),
+            ));
+        }
         Err(reason) => {
             return Ok((
                 "task_branch_unread",

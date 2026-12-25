@@ -138,6 +138,11 @@ impl Facts {
                 "attempt.show",
                 "The attempt's task branch is missing in aq-git and no merge into main or open pull request records its head. The server reads aq-git again on each pass; restore the branch or decide on the lineage.",
             )
+        } else if source == Some("task_branch_binding_changed") {
+            (
+                "attempt.abandon",
+                "The repository binding was replaced after the attempt launched, so aq-git refuses its task branch and its result can never be confirmed. Save anything needed from the branch, then attempt.abandon ends the lineage.",
+            )
         } else if source == Some("source_unavailable") {
             (
                 "attempt.abandon",

@@ -68,13 +68,14 @@ pub(super) async fn verify_legacy(
         return Ok(None);
     };
     let (generation, target): (i64, String) = sqlx::query_as(
-        "SELECT (l.execution_spec#>>'{source,repository_binding_generation}')::bigint,
+        "SELECT (p.binding->>'repository_binding_generation')::bigint,
                 COALESCE(p.binding#>>'{publication,target}', 'refs/heads/main')
          FROM profiled_launches l JOIN project_execution_bindings p
            ON p.project_id::text=l.launch_manifest#>>'{bindings,project_id}'
          WHERE l.attempt_id=$1 AND p.binding->>'enabled'='true'
            AND p.binding#>>'{repository_id}'=$2
-           AND p.binding#>>'{repository_binding_generation}'=l.execution_spec#>>'{source,repository_binding_generation}'",
+           AND (p.binding->>'repository_binding_generation')::bigint=
+             current_binding_generation((l.execution_spec#>>'{source,repository_id}')::uuid,(l.execution_spec#>>'{source,repository_binding_generation}')::bigint)",
     )
     .bind(attempt).bind(grant.repository_id.to_string()).fetch_optional(&mut **tx)
     .await.map_err(crate::error::db)?.ok_or_else(replan)?;

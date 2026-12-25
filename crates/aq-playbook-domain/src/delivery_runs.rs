@@ -655,6 +655,12 @@ impl DeliveryRuns<'_> {
         let target = self.operations.target(project).await?;
         let commands = self.operations.commands().await;
         let now = now()?;
+        // The targets this request froze stay valid over binding additions.
+        let stored = request;
+        let request: &Value = &sqlx::query_scalar("SELECT current_binding_json($1)")
+            .bind(stored)
+            .fetch_one(&mut **db)
+            .await?;
 
         let result_required = command != "main.sync"
             && request["started_by_task"].is_null()
@@ -678,7 +684,7 @@ impl DeliveryRuns<'_> {
                 return Ok(Some(Completion::new("merged", json!({}))));
             }
             let recovered = if command == "pull_request.merge" {
-                self.waiting_child_replay(db, operation, request, target.as_ref())
+                self.waiting_child_replay(db, operation, stored, target.as_ref())
                     .await?
             } else {
                 None
@@ -744,7 +750,7 @@ impl DeliveryRuns<'_> {
                         && let Some(target) = &target
                     {
                         return self
-                            .retire_external_wait(db, operation, request, target)
+                            .retire_external_wait(db, operation, stored, target)
                             .await;
                     }
                     if merging && request["delivery_admission_waited"] != true {
