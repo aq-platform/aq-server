@@ -14,7 +14,7 @@ source. AQ checks stop and effects evidence before releasing the task claim.
 
 ## Coordinated aq-worker change
 
-Start from `aq-platform/aq-worker@7a326c064aa7044102391d4ba62e6f252ae17f95`
+Start from `aq-platform/aq-worker@e7c19cdb149e35bf57511c21cee21632b8f5bcae`
 (0.5.1), the exact source revision in `vendor/worker-candidate.json`. The
 managed implementation of `POST /v1/agent/workspace/commits` is
 `ManagedRecording::record` in

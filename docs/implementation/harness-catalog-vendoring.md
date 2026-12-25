@@ -21,7 +21,7 @@ The server reads harness facts from one vendored copy of aq-worker's
   Antigravity model IDs.
 - Node protocol: `vendor/aq-protocol-0.1.8-source.json` pins the exact worker
   protocol source and model-capability fixture. The official worker source
-  candidate at `7a326c064aa7044102391d4ba62e6f252ae17f95` contains the same bytes.
+  candidate at `e7c19cdb149e35bf57511c21cee21632b8f5bcae` contains the same bytes.
 
 New launch IDs have no CLI versions and no legacy aliases. See the
 [PR description and rollout window](harness-catalog-pr-description.md).
