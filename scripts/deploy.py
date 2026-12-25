@@ -3,6 +3,7 @@
 
   deploy.py [--config FILE] apply [--image REF] [--retry-failed]
   deploy.py [--config FILE] status
+  deploy.py [--config FILE] restart
   deploy.py [--config FILE] rollback [--restore-backup]
   deploy.py [--config FILE] ack
 
@@ -588,27 +589,37 @@ class Deployer:
 
     # -------------------------------------------------------------- apply
 
-    def apply(self, ref=None, retry_failed=False):
+    def apply(self, ref=None, retry_failed=False, expected_revision=None):
         state = self.load()
         if state["needs_operator"]:
             raise Failure(f"needs operator: {state['needs_operator']} (fix the stack, then run `ack`)")
         if state["in_flight"]:
             self.recover(state)
-            return
+            if expected_revision is None:
+                return
+            state = self.load()
+            if state["needs_operator"]:
+                raise Failure(state["needs_operator"])
         self.resume(state)
         ref = ref or self.cfg.image
         self.host.pull(ref)
         info = self.host.image(ref)
         target = release(ref if "@sha256:" in ref else pinned(ref, info), info)
+        if expected_revision is not None and target["revision"] != expected_revision:
+            raise Failure(f"{ref} resolved to {target['revision']}, expected {expected_revision}")
         current = state["current"]
         running = self.host.running_image()
         if running == target["id"]:
+            if expected_revision is not None and not self.ready(target):
+                raise Failure(f"server runs {expected_revision} without verified readiness")
             log(f"server already runs {target['revision'][:12]}")
             return
         if running != current["id"]:
             raise Failure(f"the server runs {running}, not the recorded {current['image']}: it was changed by hand; "
                           f"put the running image in {self.cfg.release_env} and remove {self.path} to adopt it")
         if target["image"] in state["failed"] and not retry_failed:
+            if expected_revision is not None:
+                raise Failure(f"the pinned release previously failed: {state['failed'][target['image']]}")
             log(f"skipping {target['image']}: it failed here before ({state['failed'][target['image']]})")
             return
         refusal = None
@@ -669,6 +680,12 @@ class Deployer:
         state["current"], state["previous"] = previous, None
         self.save(state)
 
+    def restart(self):
+        state = self.load()
+        if state["in_flight"] or state["needs_operator"]:
+            raise Deferred("a server deployment still needs to settle before restarting")
+        self.host.compose("restart", SERVICE)
+
     def ack(self):
         state = self.load()
         state["needs_operator"] = None
@@ -685,8 +702,10 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
     apply = sub.add_parser("apply")
     apply.add_argument("--image", help="deploy this reference instead of [deploy] image")
+    apply.add_argument("--host-request", action="store_true", help="deploy the exact published AQ_HOST_COMMIT")
     apply.add_argument("--retry-failed", action="store_true")
     sub.add_parser("status")
+    sub.add_parser("restart")
     rollback = sub.add_parser("rollback")
     rollback.add_argument("--restore-backup", action="store_true")
     sub.add_parser("ack")
@@ -706,9 +725,18 @@ def main(argv=None):
             return DEFERRED
         try:
             if args.command == "apply":
-                deployer.apply(args.image, args.retry_failed)
+                revision = None
+                image = args.image
+                if args.host_request:
+                    revision = os.environ.get("AQ_HOST_COMMIT", "")
+                    if image or not re.fullmatch(r"[0-9a-f]{40}", revision):
+                        raise ValueError("--host-request requires a full AQ_HOST_COMMIT and selects its published image")
+                    image = f"{repository(cfg.image)}:sha-{revision}"
+                deployer.apply(image, args.retry_failed, revision)
             elif args.command == "status":
                 print(json.dumps(deployer.status(), indent=2))
+            elif args.command == "restart":
+                deployer.restart()
             elif args.command == "rollback":
                 deployer.rollback(args.restore_backup)
             else:

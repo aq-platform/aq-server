@@ -28,7 +28,7 @@ pub static SWARM_PATTERNS: &[Pattern] = &[Pattern {
     class: Class::Global,
     value_type: "object",
     summary: "Swarm: usage mode, Normal and Reduced level matrices, provider, cell and supervisor limits, balancing",
-    grammar: "Object; a unit set replaces every field. normal and reduced map provider to level to limit (null: no matrix). limits.provider_limits.<provider>, limits.supervisor_provider_limits.<provider> and limits.cell_limits.<provider>.<level> are a limit or null (no limit); a field set adds a missing entry. List with depth=fields for the field keys",
+    grammar: "Object; a unit set replaces every field. normal and reduced map provider to level to limit (null: no matrix). limits.provider_limits.<provider>, limits.supervisor_provider_limits.<provider> and limits.cell_limits.<provider>.<level> are a limit or null (no limit); a field set adds a missing entry. limits.result_review_window_ms is the routing score lookback (null: 30 days, zero: disabled). List with depth=fields for the field keys",
     replaces: None,
 }];
 
@@ -101,6 +101,7 @@ pub fn swarm_value(settings: &Settings) -> Value {
             "supervisor_provider_limits": limit_map(
                 limits.supervisor_provider_limits.iter().map(|p| (&p.provider, p.limit))),
             "balancing": limits.balancing,
+            "result_review_window_ms": limits.result_review_window_ms,
             "provider_limits": limit_map(limits.provider_limits.iter().map(|p| (&p.provider, p.limit))),
             "cell_limits": cells,
             "credit_preferences": limits.credit_preferences,
@@ -217,6 +218,11 @@ fn parse_swarm(
         );
         let balancing: Option<aq_selection::BalancingPolicy> =
             fields.field("balancing", "a balancing policy object");
+        let review_window: Option<Option<u64>> = if value.get("result_review_window_ms").is_some() {
+            fields.field("result_review_window_ms", "null or a non-negative integer")
+        } else {
+            Some(None)
+        };
         let providers: Option<Limits> =
             fields.field("provider_limits", "an object of provider to limit or null");
         let cells: Option<BTreeMap<String, Limits>> = fields.field(
@@ -230,15 +236,24 @@ fn parse_swarm(
             Some(capacity),
             Some(supervisor),
             Some(balancing),
+            Some(review_window),
             Some(providers),
             Some(cells),
             Some(credit),
-        ) = (capacity, supervisor, balancing, providers, cells, credit)
-        {
+        ) = (
+            capacity,
+            supervisor,
+            balancing,
+            review_window,
+            providers,
+            cells,
+            credit,
+        ) {
             parsed = Some(crate::Limits {
                 supervisor_capacity: capacity,
                 supervisor_provider_limits: provider_limits(supervisor),
                 balancing,
+                result_review_window_ms: review_window,
                 provider_limits: provider_limits(providers),
                 cell_limits: cells
                     .into_iter()

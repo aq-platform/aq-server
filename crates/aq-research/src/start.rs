@@ -262,6 +262,7 @@ fn payload(
                 id: Uuid::new_v5(&task.id, b"blocks"),
                 source: run,
                 target: task.id,
+                why: Some("Research results for the source pair".into()),
             }
             .operation()
         })
