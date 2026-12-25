@@ -2769,34 +2769,35 @@ async fn lost_task_ref(f: &Fixture, token: &str, integration: Uuid, artifact: bo
         f.task_heads.lock().unwrap().remove(&reference).as_deref(),
         Some(SECOND_MERGE)
     );
-    let mut records = f.central_records.lock().unwrap();
-    if artifact {
-        let mut payload = json!({"operation":"artifact.import","repository_id":repository,
-            "expected_binding_generation":1,"params":{"artifact_handle":handle}});
-        payload.sort_all_objects();
-        use sha2::Digest;
-        let hash = hex::encode(sha2::Sha256::digest(serde_json::to_vec(&payload).unwrap()));
-        records.insert(
-            import.to_string(),
-            json!({"version":1,"id":import,"status":"complete",
-            "phase":"complete","generation":2,"error":null,"payload":payload,"payload_hash":hash,
-            "metadata":{"transfer_id":handle,"manifest_digest":central["manifest_digest"]},
-            "result":central}),
-        );
-        records.insert(
-            handle.to_string(),
-            json!({"version":1,"id":handle,"repository_id":repository,
-            "binding_generation":1,"generation":1,"state":"active","resource":"transfer",
-            "refs":[{"name":format!("refs/aq-git/transfers/{handle}"),"oid":SECOND_MERGE}],
-            "release_operation":null,"release_reason":null}),
-        );
-    } else {
-        // A replaced aq-git has neither the import journal nor the retention.
-        let missing = |code: &str| json!({"error":{"code":code,"message":"not found","details":{},"retry":"never"}});
-        records.insert(import.to_string(), missing("operation_not_found"));
-        records.insert(handle.to_string(), missing("retention_not_found"));
+    {
+        let mut records = f.central_records.lock().unwrap();
+        if artifact {
+            let mut payload = json!({"operation":"artifact.import","repository_id":repository,
+                "expected_binding_generation":1,"params":{"artifact_handle":handle}});
+            payload.sort_all_objects();
+            use sha2::Digest;
+            let hash = hex::encode(sha2::Sha256::digest(serde_json::to_vec(&payload).unwrap()));
+            records.insert(
+                import.to_string(),
+                json!({"version":1,"id":import,"status":"complete",
+                "phase":"complete","generation":2,"error":null,"payload":payload,"payload_hash":hash,
+                "metadata":{"transfer_id":handle,"manifest_digest":central["manifest_digest"]},
+                "result":central}),
+            );
+            records.insert(
+                handle.to_string(),
+                json!({"version":1,"id":handle,"repository_id":repository,
+                "binding_generation":1,"generation":1,"state":"active","resource":"transfer",
+                "refs":[{"name":format!("refs/aq-git/transfers/{handle}"),"oid":SECOND_MERGE}],
+                "release_operation":null,"release_reason":null}),
+            );
+        } else {
+            // A replaced aq-git has neither the import journal nor the retention.
+            let missing = |code: &str| json!({"error":{"code":code,"message":"not found","details":{},"retry":"never"}});
+            records.insert(import.to_string(), missing("operation_not_found"));
+            records.insert(handle.to_string(), missing("retention_not_found"));
+        }
     }
-    drop(records);
     let retry = |operation: Uuid, fresh: bool| {
         json!({"operation_id":operation,"reason":"Central aq-git lost the retained task ref",
             "params":{"project_id":project,"task_id":task,"expected_version":"1","fresh":fresh}})
