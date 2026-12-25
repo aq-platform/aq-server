@@ -901,6 +901,35 @@ fn exhausted_delivery_names_the_retry_owner_and_original_result() {
 }
 
 #[test]
+fn a_delivery_hold_names_only_owners_and_wakes_of_the_published_schema() {
+    let schema: Value =
+        serde_json::from_str(include_str!("../../../protocol/human-graph/v1/schema.json")).unwrap();
+    let published = &schema["components"]["schemas"]["HumanHoldReason"]["properties"];
+    let stopped = Hold::from_authority(
+        Uuid::new_v4(),
+        &authority("finished", "stopped", Value::Null),
+    );
+    for reason in [
+        "owner_draft",
+        "actorless_lineage",
+        "returns_exhausted",
+        "publication_stuck",
+        "publication_refused",
+        "publish_conflict",
+    ] {
+        let shown = delivery_hold(&stopped, Uuid::new_v4(), reason, None);
+        for field in ["blocker_owner", "wake_condition"] {
+            let allowed = published[field]["enum"].as_array().unwrap();
+            assert!(
+                allowed.contains(&shown[field]),
+                "{reason}: {}",
+                shown[field]
+            );
+        }
+    }
+}
+
+#[test]
 fn a_publication_refused_before_dispatch_names_the_cause_and_the_redispatch_command() {
     // Task 5e6ef613: the 25a7152b loop, refused `no_branch` before dispatch.
     let attempt = Uuid::new_v4();

@@ -34,9 +34,8 @@ uses `replacement_release`; an already-existing release uses
 `existing_replacement_release`. Both IDs name the predecessor, not a new attempt.
 
 The regression in `native_offers::holds` covers an expired offer, the first
-owner-authorized run, refusal of the extra delivery return (including a retained
-pre-fix decision), duplicate retry receipts, another expired offer, and the next
-explicitly authorized start. It polls another slot while a claim is live and
+owner-authorized run, the start that delivery's recorded return admits, duplicate
+retry receipts, another expired offer, and the next explicitly authorized start. It polls another slot while a claim is live and
 checks that failure of the last start admits no automatic extra attempt.
 Generation labels in that test refer to the incident's roles, not absolute
 fixture generation numbers.
