@@ -8,4 +8,4 @@ UPDATE playbook_sources s SET description_markdown=
 ALTER TABLE role_settings
     DROP COLUMN routing_markdown, DROP COLUMN routing_revision,
     DROP COLUMN delivery_markdown, DROP COLUMN delivery_revision;
-UPDATE meta SET value='359' WHERE key='state_format_version';
+UPDATE meta SET value='360' WHERE key='state_format_version';
