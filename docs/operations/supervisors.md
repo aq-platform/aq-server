@@ -42,6 +42,9 @@ The global supervisor can also restart the AQ server itself (`server.restart`,
 to reload credentials read at startup) and deploy a merged commit
 (`server.deploy`). Both are off until the owner enables them in Settings and
 need the host program described in [host-control.md](host-control.md).
+Once deploys are enabled, a commit that `server.release_checks` reports
+`ready_to_deploy` is deployed without asking the owner, who gets a notice
+afterwards.
 
 ## Session telemetry
 
