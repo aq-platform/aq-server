@@ -456,6 +456,14 @@ pub async fn reclaim_waiting(
             receipt.finished_at_ms = i64::try_from(now_secs() * 1000).unwrap_or(i64::MAX);
             tracing::info!(operation = %request.operation_id, freed_bytes = receipt.freed_bytes,
                 freed = receipt.freed.len(), left = receipt.left.len(), error = ?receipt.error, "disk reclaim");
+            // The server closes one order before it writes the next, so it has
+            // read (or given up on) every earlier answer: only the newest stays.
+            let answers = fs::read_dir(spool.dir.join("receipts"));
+            for old in answers.into_iter().flatten().flatten() {
+                if old.path().extension().and_then(|s| s.to_str()) == Some(EXTENSION) {
+                    let _ = fs::remove_file(old.path());
+                }
+            }
             write(&answer, &receipt)?;
         }
         fs::remove_file(path)?;
@@ -698,6 +706,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(refused.error.as_deref(), Some("not_configured"));
+        assert_eq!(
+            receipt(&spool.dir, ordered.operation_id).unwrap(),
+            None,
+            "only the newest answer stays in the spool"
+        );
         assert!(
             fs::read_dir(root.join("spool/requests"))
                 .unwrap()

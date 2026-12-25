@@ -109,8 +109,10 @@ struct Reclaimable {
 struct ReclaimableAnswer {
     /// The Setting `health_disk_free_bytes`: reclaim below this; 0 is off.
     reclaim_below_bytes: u64,
-    /// Attempts of this machine that no longer hold their task: nothing of
-    /// theirs is waited for. An attempt the server does not know is not listed.
+    /// Attempts of this machine that no longer hold their task. An attempt the
+    /// server does not know is not listed. Not a statement that the work is
+    /// kept: the worker still keeps the sandbox of a slot it holds itself
+    /// (`result_source_retention_failed`) and of a source it still owes.
     released: Vec<Uuid>,
 }
 

@@ -78,7 +78,25 @@ images = ["docker", "image", "prune", "--all", "--force", "--filter", "until={ol
 
 `volume` must be on the filesystem the server's own sample measures (the one
 holding its data directory). Without `[reclaim]` the host answers
-`not_configured` and deletes nothing.
+`not_configured` and deletes nothing. The spool keeps only the newest answer:
+the host deletes the earlier ones when it answers the next order.
+
+Known limits:
+
+- The order is caused by the server's own sample alone, and the host does not
+  compare its `volume` with the Setting. Where the server's data directory is
+  a container volume on another disk than the worktrees and dumps (Docker
+  Desktop keeps volumes and images on its own disk), a low container disk
+  orders a reclaim of worktrees and dumps that cannot free it, and a low
+  worktree disk orders nothing. On such a host only `images` frees the disk
+  the server measures.
+- The `images` example removes every image no container uses, tagged ones
+  too, once it is older than `reclaim_old_ms`. That includes a previous
+  release kept for a rollback and a locally built image nothing runs at the
+  moment. Drop `--all` to remove only untagged images.
+- Dumps are kept by file time across a whole dump directory, its
+  subdirectories included; the reclaim does not know which dump a release
+  script still names as its rollback.
 
 A worktree's `target` folder is deleted only when all of these hold:
 
@@ -109,7 +127,11 @@ POST /v1/worker/storage/reclaimable        (node credential)
 ```
 
 `released` lists the asked attempts of this machine's nodes that no longer hold
-their task. An attempt the server does not know is not listed.
+their task. An attempt the server does not know is not listed. It says only
+that the task has moved on. It does not say the attempt's work is kept: on
+2026-12-25 three attempts whose slot the worker held as
+`result_source_retention_failed` no longer held their task. The worker must
+keep the sandbox of a slot it still holds and of a source it still owes.
 `reclaim_below_bytes` is `health_disk_free_bytes`. The worker's half (asking
 for the attempts of its stopped containers and removing the released ones when
 free space is under `reclaim_below_bytes`) is not built yet.
