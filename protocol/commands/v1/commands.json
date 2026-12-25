@@ -16578,7 +16578,7 @@
       "principals": {
         "owner": {
           "body": "params",
-          "params_digest": "sha256:f779fa090aad903dcfd83d47a4fc665fe7941cd418764224cf23e4411a2ee535",
+          "params_digest": "sha256:a7d131c523081fa4f420a5fa41ef9438a24c329177592c14915a3bd9dc8713ba",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -16609,6 +16609,41 @@
               "task_id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "until": {
+                "additionalProperties": false,
+                "description": "The merge, deploy or task the hold waits for; AQ withdraws the hold when it has happened. Name exactly one of task_id, pull_request and commit",
+                "properties": {
+                  "commit": {
+                    "pattern": "^[0-9a-f]{40}$",
+                    "type": "string"
+                  },
+                  "on": {
+                    "enum": [
+                      "merge",
+                      "deploy",
+                      "task"
+                    ]
+                  },
+                  "project_id": {
+                    "description": "The project of the task or pull request; default: this task's project",
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "pull_request": {
+                    "maximum": 1000000000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "task_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
               }
             },
             "required": [
@@ -16628,7 +16663,7 @@
         },
         "supervisor": {
           "body": "params",
-          "params_digest": "sha256:f779fa090aad903dcfd83d47a4fc665fe7941cd418764224cf23e4411a2ee535",
+          "params_digest": "sha256:a7d131c523081fa4f420a5fa41ef9438a24c329177592c14915a3bd9dc8713ba",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -16659,6 +16694,41 @@
               "task_id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "until": {
+                "additionalProperties": false,
+                "description": "The merge, deploy or task the hold waits for; AQ withdraws the hold when it has happened. Name exactly one of task_id, pull_request and commit",
+                "properties": {
+                  "commit": {
+                    "pattern": "^[0-9a-f]{40}$",
+                    "type": "string"
+                  },
+                  "on": {
+                    "enum": [
+                      "merge",
+                      "deploy",
+                      "task"
+                    ]
+                  },
+                  "project_id": {
+                    "description": "The project of the task or pull request; default: this task's project",
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "pull_request": {
+                    "maximum": 1000000000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "task_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
               }
             },
             "required": [
@@ -16677,7 +16747,7 @@
           }
         }
       },
-      "summary": "Hold a task before delivery. Publish mode retains the result without publishing it. Queue mode permits a reviewable pull request and requires separate approval before enqueue.",
+      "summary": "Hold a task before delivery. Publish mode retains the result without publishing it. Queue mode permits a reviewable pull request and requires separate approval before enqueue. Name what the hold waits for in until (a merge, a deploy or a task) whenever it waits for one: AQ then withdraws the hold by itself when that has happened.",
       "target": {
         "rule": "own"
       }
@@ -18259,7 +18329,7 @@
       "principals": {
         "owner": {
           "body": "action_request",
-          "params_digest": "sha256:55723a165d16dea35f9d25531eee4f0a92a7378923f60428a7ee2d15ca7cadfa",
+          "params_digest": "sha256:4de71d2a95c210b3029467bfcdceff5fb8b164ba59cde640724ad1bb82b799b1",
           "params_schema": {
             "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.pause"
           },
@@ -18280,7 +18350,7 @@
         },
         "supervisor": {
           "body": "action_request",
-          "params_digest": "sha256:55723a165d16dea35f9d25531eee4f0a92a7378923f60428a7ee2d15ca7cadfa",
+          "params_digest": "sha256:4de71d2a95c210b3029467bfcdceff5fb8b164ba59cde640724ad1bb82b799b1",
           "params_schema": {
             "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.pause"
           },
@@ -18300,7 +18370,7 @@
           }
         }
       },
-      "summary": "Pause a task, with a reason: no attempt of it starts until task.resume; a running attempt continues",
+      "summary": "Pause a task, with a reason: no attempt of it starts until task.resume; a running attempt continues. Name what the pause waits for in until (a merge, a deploy or a task) whenever it waits for one: AQ then ends the pause by itself when that has happened",
       "target": {
         "rule": "subject"
       }
@@ -21162,7 +21232,7 @@
       "principals": {
         "owner": {
           "body": "params",
-          "params_digest": "sha256:ed99f2abdbddb056ea8dedf6abe8b3a163b7a6182ee8395ac3888e14dded4f94",
+          "params_digest": "sha256:5ea880453c7cd5583d502638b64704d45cd6e5fc68e130566b4c6840cf1a34b0",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -21198,8 +21268,6 @@
               }
             },
             "required": [
-              "decision_id",
-              "decision_revision",
               "home_project_id",
               "task_id",
               "workspace_id",
@@ -21215,7 +21283,7 @@
         },
         "supervisor": {
           "body": "params",
-          "params_digest": "sha256:ed99f2abdbddb056ea8dedf6abe8b3a163b7a6182ee8395ac3888e14dded4f94",
+          "params_digest": "sha256:5ea880453c7cd5583d502638b64704d45cd6e5fc68e130566b4c6840cf1a34b0",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -21251,8 +21319,6 @@
               }
             },
             "required": [
-              "decision_id",
-              "decision_revision",
               "home_project_id",
               "task_id",
               "workspace_id",
@@ -21267,7 +21333,7 @@
           }
         }
       },
-      "summary": "Refresh an approved read share to the target's current revision and configured head (re-pins and retains the new commit; repository, generation and access never change), or approve the exact pending source request it names, using an answered owner decision; use an owner-selected question.ask workspace_approval choice at its answered revision, or answer JSON naming action workspace.binding.reapprove and the exact home_project_id, task_id, workspace_id, target_project_id and access",
+      "summary": "Refresh an approved read share to the target's current revision and configured head (re-pins and retains the new commit; repository, generation and access never change), or approve the exact pending source request it names, using an answered owner decision; use an owner-selected question.ask workspace_approval choice at its answered revision, or answer JSON naming action workspace.binding.reapprove and the exact home_project_id, task_id, workspace_id, target_project_id and access. With Setting global.supervisor_limits.read_grants_enabled, leave out decision_id and decision_revision to grant read access yourself, without asking the owner",
       "target": {
         "rule": "own"
       }

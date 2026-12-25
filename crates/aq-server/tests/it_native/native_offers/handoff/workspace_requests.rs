@@ -1147,7 +1147,7 @@ async fn a_supervisor_grants_a_read_only_request_when_the_setting_allows() {
     assert_eq!(source["commit_oid"], before["commit_oid"]);
     assert_eq!(f.blocker().await, None, "the held task wakes");
     let audits: Vec<Value> = sqlx::query_scalar(
-        "SELECT target FROM command_audit WHERE command='workspace.binding.reapprove' AND decision='allow'",
+        "SELECT target FROM command_audit WHERE command='workspace.binding.reapprove' AND decision='allow' AND target ? 'decision_id'",
     ).fetch_all(&f.fixture.c.env.env.pool).await.unwrap();
     assert_eq!(audits.len(), 1, "{audits:?}");
     assert_eq!(audits[0]["decision_id"], Value::Null);
@@ -1157,7 +1157,7 @@ async fn a_supervisor_grants_a_read_only_request_when_the_setting_allows() {
     assert_eq!(status, 200, "{replay}");
     assert_eq!(replay, out);
     let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM command_audit WHERE command='workspace.binding.reapprove' AND decision='allow'",
+        "SELECT count(*) FROM command_audit WHERE command='workspace.binding.reapprove' AND decision='allow' AND target ? 'decision_id'",
     ).fetch_one(&f.fixture.c.env.env.pool).await.unwrap();
     assert_eq!(count, 1);
 }

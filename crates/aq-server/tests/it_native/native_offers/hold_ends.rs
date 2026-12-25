@@ -227,7 +227,7 @@ async fn a_pending_question_closes_when_its_task_completes() {
             "expected_revision":"1","answer":"The disposable one"}}),
     )
     .await;
-    assert!(!status.is_success(), "{status} {body}");
+    assert_eq!(body["data"]["disposition"], "conflict", "{status} {body}");
     let state: String =
         sqlx::query_scalar("SELECT state FROM question_decisions WHERE decision_id=$1")
             .bind(decision)
