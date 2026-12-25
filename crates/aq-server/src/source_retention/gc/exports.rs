@@ -125,13 +125,21 @@ async fn release(state: &AppState, rt: &Runtime, tick: &mut Tick, operation: Uui
     let request = match saved {
         Some(request) => request,
         None => {
+            // shortcut: a saved request keeps its generation; re-freeze it here if additions strand one.
+            let generation = aq_delivery::git_grant::current_binding_generation(
+                &state.store.pool,
+                export.repository_id,
+                export.binding_generation,
+            )
+            .await
+            .map_err(internal)?;
             // An export can finish after its SQL reservation was released.
             // Neither a missing nor a pending journal entry proves completion.
             let receipt = super::super::profiled_base::export_receipt(
                 state,
                 operation,
                 export.repository_id,
-                export.binding_generation,
+                generation,
             )
             .await;
             if !matches!(receipt, super::super::profiled_base::GitReceipt::Recorded {
@@ -142,7 +150,7 @@ async fn release(state: &AppState, rt: &Runtime, tick: &mut Tick, operation: Uui
             }
             let inspect = json!({"protocol_version":1,"request_id":Uuid::new_v4(),
                 "operation":"retention.inspect","repository_id":export.repository_id,
-                "expected_binding_generation":export.binding_generation,
+                "expected_binding_generation":generation,
                 "params":{"handle_id":operation,"limit":1},"deadline_ms":tick.deadline.as_millis() as u64});
             let record = exchange(rt, tick, &inspect, correlation).await?;
             let observed = RetentionRecord(&record);
@@ -159,7 +167,7 @@ async fn release(state: &AppState, rt: &Runtime, tick: &mut Tick, operation: Uui
             let id = Uuid::new_v4();
             let request = json!({"protocol_version":1,"request_id":id,"operation_id":id,
                 "operation":"retention.release","repository_id":export.repository_id,
-                "expected_binding_generation":export.binding_generation,
+                "expected_binding_generation":generation,
                 "params":{"handle_id":operation,"expected_generation":record["generation"],
                     "refs":record["refs"],"reason":"source_export.settled"},"deadline_ms":10000});
             sqlx::query("UPDATE source_export_retention_releases SET request=$2 WHERE export_operation_id=$1 AND request IS NULL")

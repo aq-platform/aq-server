@@ -311,6 +311,12 @@ async fn change(
         .map_err(db)?;
     let mut revision = current.revision;
     if final_generation != generation {
+        // Attempts launched at `generation` stay valid: nothing was taken away.
+        if add {
+            sqlx::query("INSERT INTO repository_binding_additions(repository_id,from_generation,to_generation) VALUES($1,$2,$3)")
+                .bind(repository).bind(generation as i64).bind(final_generation as i64)
+                .execute(&mut *tx).await.map_err(db)?;
+        }
         current.binding.repository_binding_generation = final_generation;
         let observation = prepare_binding(state, &mut tx, &current.binding).await?;
         let mutated = mutate_locked(

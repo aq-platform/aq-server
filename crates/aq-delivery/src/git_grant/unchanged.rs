@@ -90,7 +90,7 @@ pub(super) async fn confirm(
     let db = &mut *tx;
     let row = sqlx::query(
         "SELECT g.repository_id,g.task_ref,g.base,g.lease,
-                (l.execution_spec#>>'{source,repository_binding_generation}')::bigint AS generation
+                current_binding_generation(g.repository_id,(l.execution_spec#>>'{source,repository_binding_generation}')::bigint) AS generation
          FROM delivery_git_grants g JOIN execution_attempts a USING(attempt_id)
          JOIN profiled_launches l USING(attempt_id)
          JOIN profiled_authority_hot h USING(attempt_id)
@@ -168,8 +168,8 @@ async fn clean_history(
              AND pg.base=g.base AND pg.task_ref=g.task_ref AND pg.repository_id=g.repository_id
              AND NOT pg.update_from_main AND (pg.lease IS NULL OR pg.lease=pg.base)
              AND pl.execution_spec#>>'{source,project_id}'=l.execution_spec#>>'{source,project_id}'
-             AND pl.execution_spec#>>'{source,repository_binding_generation}'=
-                 l.execution_spec#>>'{source,repository_binding_generation}'
+             AND current_binding_generation(g.repository_id,(pl.execution_spec#>>'{source,repository_binding_generation}')::bigint)=
+                 current_binding_generation(g.repository_id,(l.execution_spec#>>'{source,repository_binding_generation}')::bigint)
              AND (pl.launch_binding->>'assignment_generation')::bigint
                  < (l.launch_binding->>'assignment_generation')::bigint
            FOR SHARE OF r,h,d,pg,pl)

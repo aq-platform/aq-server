@@ -56,7 +56,7 @@ async fn attested_ci(state: &AppState, main: &MainSync) -> Result<Option<Vec<CiC
          WHERE c.check_id=$1 AND c.validator_digest=$2 AND c.checkpoint=$3
            AND l.execution_spec#>>'{lifecycle,project_id}'=$4::uuid::text
            AND l.execution_spec#>>'{source,repository_id}'=$5::uuid::text
-           AND l.execution_spec#>>'{source,repository_binding_generation}'=$6::bigint::text
+           AND current_binding_generation($5,(l.execution_spec#>>'{source,repository_binding_generation}')::bigint)=$6::bigint
            AND c.evidence->>'kind'='owner_or_project_supervisor_ci_attestation'
            AND c.evidence->>'head'=c.checkpoint
          ORDER BY c.recorded_at_ms DESC, c.attempt_id, c.source_operation_id LIMIT 1",

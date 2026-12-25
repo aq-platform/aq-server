@@ -714,7 +714,7 @@ async fn branch_custody(
     let (attempt, report_id) = (r.report.binding.attempt_id, r.report.report_id);
     let Some(row) = sqlx::query(
         "SELECT g.repository_id,g.task_ref,g.lease,
-                (l.execution_spec#>>'{source,repository_binding_generation}')::bigint AS generation
+                current_binding_generation(g.repository_id,(l.execution_spec#>>'{source,repository_binding_generation}')::bigint) AS generation
          FROM delivery_git_grants g JOIN profiled_launches l USING(attempt_id) WHERE g.attempt_id=$1",
     )
     .bind(attempt)

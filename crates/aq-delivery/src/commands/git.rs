@@ -62,6 +62,14 @@ pub struct GitFailure {
     pub details: Value,
 }
 impl GitFailure {
+    /// aq-git's binding is at another generation: the same question is never
+    /// answered, however often it is asked.
+    pub fn binding_changed(&self) -> bool {
+        matches!(
+            self.code.as_str(),
+            "binding_conflict" | "binding_generation_mismatch"
+        )
+    }
     pub(crate) fn transport() -> Self {
         Self {
             code: "transport".into(),

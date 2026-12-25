@@ -216,6 +216,22 @@ pub async fn base_task_ref_matches(
     Ok(head.as_deref() == Some(source.resolved_object.hex.as_str()))
 }
 
+/// The generation aq-git now has for a binding stored at `generation`, when every change since
+/// only added allowances; else one that aq-git refuses.
+pub async fn current_binding_generation(
+    db: impl sqlx::PgExecutor<'_>,
+    repository: Uuid,
+    generation: u64,
+) -> sqlx::Result<u64> {
+    let stored = i64::try_from(generation).unwrap_or(i64::MAX);
+    let current: i64 = sqlx::query_scalar("SELECT current_binding_generation($1,$2)")
+        .bind(repository)
+        .bind(stored)
+        .fetch_one(db)
+        .await?;
+    Ok(u64::try_from(current).unwrap_or(generation))
+}
+
 /// The head central aq-git shows now for `attempt`'s granted task ref (`Some(None)`: no such
 /// branch); `None` when the attempt has no grant, or aq-git is not configured or did not answer.
 pub async fn granted_ref_head(
@@ -225,7 +241,7 @@ pub async fn granted_ref_head(
 ) -> Option<Option<String>> {
     let row = sqlx::query(
         "SELECT g.repository_id,g.task_ref,\
-         (l.execution_spec#>>'{source,repository_binding_generation}')::bigint AS generation \
+         current_binding_generation(g.repository_id,(l.execution_spec#>>'{source,repository_binding_generation}')::bigint) AS generation \
          FROM delivery_git_grants g JOIN profiled_launches l USING(attempt_id) WHERE g.attempt_id=$1",
     )
     .bind(attempt)
@@ -608,7 +624,7 @@ pub async fn confirm_pushed(
     }
     let row = sqlx::query(
         "SELECT g.repository_id,g.task_ref,g.lease,\
-         (l.execution_spec#>>'{source,repository_binding_generation}')::bigint AS generation,\
+         current_binding_generation(g.repository_id,(l.execution_spec#>>'{source,repository_binding_generation}')::bigint) AS generation,\
          EXISTS(SELECT 1 FROM profiled_result_reports r WHERE r.report_id=$3) AS recorded \
          FROM delivery_git_grants g JOIN execution_attempts a USING(attempt_id) \
          JOIN profiled_launches l USING(attempt_id) WHERE g.attempt_id=$1 AND a.node_id=$2",
@@ -657,7 +673,12 @@ async fn confirm_head(
         binding_generation: generation.ok_or(PushedRefusal::Unavailable)?,
     };
     let head = git.show_ref(&target, &task_ref).await;
-    let head = head.map_err(|_| PushedRefusal::Unavailable)?;
+    let head = head.map_err(|error| match error.binding_changed() {
+        true => PushedRefusal::Refused(
+            "the repository binding changed since the attempt launched and no longer covers it",
+        ),
+        false => PushedRefusal::Unavailable,
+    })?;
     match pushed_at {
         Some(p) if head.as_deref() != Some(p.head.as_str()) => {
             return Err(PushedRefusal::Refused(

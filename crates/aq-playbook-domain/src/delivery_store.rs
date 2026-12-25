@@ -812,7 +812,7 @@ async fn recover_held_delivery(
                   ORDER BY m.completed_at_ms DESC,m.operation_id DESC LIMIT 1),'') = 'merge_queue_manual_removal' AS manually_removed,
          (l.execution_spec#>>'{lifecycle,project_id}')::uuid AS project_id,
          (l.execution_spec#>>'{task,workspace_id}')::uuid AS workspace_id,
-         l.execution_spec#>>'{source,repository_binding_generation}' AS repository_generation
+         current_binding_generation(g.repository_id,(l.execution_spec#>>'{source,repository_binding_generation}')::bigint)::text AS repository_generation
          FROM delivery_decisions d JOIN profiled_result_heads h ON h.report_id=d.result_id
          JOIN execution_attempts a ON a.attempt_id=h.attempt_id AND a.task_id=d.task_id
          JOIN nodes n ON n.id=a.node_id
@@ -825,7 +825,7 @@ async fn recover_held_delivery(
          LEFT JOIN delivery_branch_refreshes refresh ON refresh.task_id=a.task_id AND refresh.result_head=p.head
          LEFT JOIN profiled_auto_settlements s ON s.report_id=h.report_id AND s.disposition='held'
          LEFT JOIN LATERAL (
-             SELECT o.request,o.status,o.observed_at_ms,pr.checks_state,pr.checks_head,pr.updated_at_ms
+             SELECT current_binding_json(o.request) AS request,o.status,o.observed_at_ms,pr.checks_state,pr.checks_head,pr.updated_at_ms
              FROM playbook_host_operations o
              JOIN profiled_result_reports r ON r.report_id=h.report_id AND r.attempt_id=a.attempt_id
              JOIN delivery_pull_requests pr ON pr.task_id=a.task_id AND pr.state='open'
@@ -865,7 +865,7 @@ async fn recover_held_delivery(
                   AND (SELECT b.created_at_ms>check_run.updated_at_ms
                          AND b.record#>'{binding,enabled}'='false'::jsonb
                          AND b.record#>>'{binding,repository_id}'=g.repository_id::text
-                         AND b.record#>>'{binding,repository_binding_generation}'=l.execution_spec#>>'{source,repository_binding_generation}'
+                         AND current_binding_generation(g.repository_id,(b.record#>>'{binding,repository_binding_generation}')::bigint)=current_binding_generation(g.repository_id,(l.execution_spec#>>'{source,repository_binding_generation}')::bigint)
                        FROM project_execution_binding_history b
                        WHERE b.project_id=(l.execution_spec#>>'{lifecycle,project_id}')::uuid
                          AND b.created_at_ms<=check_run.observed_at_ms

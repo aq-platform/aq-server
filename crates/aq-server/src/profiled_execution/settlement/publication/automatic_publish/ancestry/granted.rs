@@ -361,7 +361,13 @@ async fn scope_for(
     let admitted = &r.spec.source;
     let identity = (
         admitted.repository_id,
-        admitted.repository_binding_generation,
+        aq_delivery::git_grant::current_binding_generation(
+            &state.store.pool,
+            admitted.repository_id,
+            admitted.repository_binding_generation,
+        )
+        .await
+        .map_err(db)?,
     );
     if !binding.enabled
         || (binding.repository_id, binding.repository_binding_generation) != identity
