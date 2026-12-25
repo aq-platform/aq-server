@@ -227,6 +227,30 @@ class ReplaceTests(Host):
         self.assertEqual(roll.doc(self.live), manager(), "the fleet configuration changes only after the canary")
         self.assertEqual(self.containers[GLOBAL], FLEET)
 
+    def test_a_fleet_already_on_the_new_image_is_proven_and_recorded(self):
+        # A rollout cut short after the containers moved: the repair deploy finds them on the image.
+        self.containers.update({GLOBAL: NEW_FLEET, PROJECT: NEW_FLEET})
+        cursors = iter(range(9, 99))
+        read = self.aq
+
+        def aq(cfg, *command, **kwargs):
+            answer = read(cfg, *command, **kwargs)
+            if command == ("supervisor", "inspect"):
+                answer["session"]["inbox_cursor"] = next(cursors)
+            return answer
+        with patch.object(roll, "aq", aq), contextlib.redirect_stdout(io.StringIO()):
+            self.fleet.roll()
+        self.assertEqual(roll.doc(self.live), self.approved)
+
+    def test_a_supervisor_stopped_before_its_upgrade_is_started_again(self):
+        exited = {"Image": FLEET, "State": {"Status": "exited", "ExitCode": 1}}
+        with patch.object(roll, "inspect", return_value=exited), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "exit code 1"):
+                self.fleet.roll()
+            self.fleet.restore()
+        self.assertIn(["docker", "start", "aq-supervisor-" + PROJECT], self.commands)
+        self.assertTrue(self.rows[PROJECT]["enabled"])
+
     def test_a_controller_that_has_not_reported_yet_is_waited_for(self):
         phases = iter(["starting", "starting"])
         read = self.aq

@@ -141,7 +141,7 @@ class Roll:
                 # Just after the server restart a healthy controller may not have reported yet.
                 wait(lambda: self.supervisor(scope)["phase"] == "running", f"{label}: not running before its upgrade")
                 session = self.session(scope)
-                write(self.stage / f"{scope}.initial", json.dumps({k: session[k] for k in ("instance_id", "inbox_cursor")}))
+                write(self.initial(scope), json.dumps({k: session[k] for k in ("instance_id", "inbox_cursor")}))
                 self.enable(scope, False, row["revision"])
             print("Graceful stop", label, flush=True)
             out("docker", "stop", "--timeout", "-1", name)
@@ -161,12 +161,19 @@ class Roll:
         wait(healthy, f"{label}: the upgraded controller reported no healthy native session")
         print("Running", label, flush=True)
 
+    def initial(self, scope):
+        return self.stage / f"{scope}.initial"
+
     def prove(self, scope):
         """The upgraded supervisor reads its inbox and runs a command."""
+        if not self.initial(scope).exists():
+            # On the new image before this operation (a rollout cut short): only its inbox has to move.
+            write(self.initial(scope), json.dumps(
+                {"instance_id": None, "inbox_cursor": self.session(scope)["inbox_cursor"]}))
         aq(self.cfg, "supervisor", "nudge", operation=self.id(scope, "nudge"), params={
             "conversation_id": scope, "body": "Deployment verification: read your queued messages and inspect the "
             "current queue for your scope. Continue the existing work and keep its pending decisions."})
-        initial = doc(self.stage / f"{scope}.initial")
+        initial = doc(self.initial(scope))
         checks = {}
 
         def proven():
@@ -232,6 +239,8 @@ class Roll:
                 self.replace(scope, self.stage / "before.json")
                 self.enable(scope, True, revision, "restore")
             elif not row["enabled"] and revision == original["revision"] + 1:
+                # The rollout may have stopped it already, and Docker does not restart a stopped container.
+                out("docker", "start", name)
                 self.enable(scope, True, revision, "restore")
 
 
