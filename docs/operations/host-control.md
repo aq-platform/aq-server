@@ -700,10 +700,11 @@ The release file supplies `backups_dir` (for example `/home/aq/deploy/backups`),
 `agent_q-before-<unix seconds>.dump` are candidates. The host takes the same
 lock as `release.py`, reads the `current` and `fallback` script links and
 protects backups named by their operation journals (including retries and
-operations switching from those releases). Missing links or unreadable
-journals defer pruning and appear in the reclaim receipt. A busy deploy also
-defers pruning. Keep those journals until the corresponding release no longer
-needs its backup. Generic `dump_dirs` reclaim excludes these pre-deploy files.
+operations switching from those releases). Missing links, identical current
+and fallback releases, or unreadable journals defer pruning and appear in the
+reclaim receipt. A busy deploy also defers pruning. Keep those journals until
+the corresponding release no longer needs its backup. Generic `dump_dirs`
+reclaim excludes these pre-deploy files.
 
 Without a low Docker disk, periodic retention does not prune images, build
 folders or generic dumps. Their existing `health_disk_free_bytes`,

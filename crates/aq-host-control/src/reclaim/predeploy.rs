@@ -48,6 +48,13 @@ pub(super) fn prune(config: &Path, kept: u64) -> io::Result<Vec<Result<Item, Ite
             .ok_or_else(|| io::Error::other("invalid release script link"))?;
         revisions.push(revision.to_owned());
     }
+    // A successful deploy whose script refresh failed can leave both links
+    // on an older release. They cannot identify the live rollback pair.
+    if revisions[0] == revisions[1] {
+        return Err(io::Error::other(
+            "current and fallback releases are ambiguous",
+        ));
+    }
     let mut protected = Vec::new();
     // Keep every backup associated with either release, including retries.
     // An unreadable journal defers pruning: it may contain a needed reference.
@@ -155,6 +162,12 @@ mod tests {
                 );
             }
             assert!(p.join("backups/manual.dump").exists());
+            fs::remove_file(p.join("scripts/fallback")).unwrap();
+            symlink("a".repeat(40), p.join("scripts/fallback")).unwrap();
+            assert!(
+                prune(&config, keep).is_err(),
+                "ambiguous releases keep all dumps"
+            );
             fs::remove_file(p.join("scripts/current")).unwrap();
             assert!(
                 prune(&config, keep).is_err(),
