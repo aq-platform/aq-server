@@ -3546,6 +3546,14 @@ mod delivery {
             queue: Mutex<Option<queue_recovery::Queue>>,
             /// Central aq-git's `contains` answer (`None`: the ancestor is not there).
             descends: Mutex<Option<bool>>,
+            /// Task 36719f1d: the pull request is in the merge queue at its head.
+            queued: Mutex<bool>,
+            /// Queue reads that still answer "not queued" (a race with an enqueue).
+            queue_hidden: Mutex<u32>,
+            /// The remote refuses every push (`remote_rejected`).
+            push_rejected: Mutex<bool>,
+            /// A push moves the pull request head to the published head.
+            pr_follows_push: Mutex<bool>,
         }
         #[async_trait::async_trait]
         impl GitPort for Fake {
@@ -3633,7 +3641,18 @@ mod delivery {
                         details: Value::Null,
                     });
                 }
+                if *self.push_rejected.lock().unwrap() {
+                    return Err(GitFailure {
+                        code: "rejected".into(),
+                        message: "remote_rejected".into(),
+                        transient: false,
+                        details: Value::Null,
+                    });
+                }
                 let head = expected_source.map_or_else(|| oid('a'), str::to_owned);
+                if *self.pr_follows_push.lock().unwrap() {
+                    *self.pr_head.lock().unwrap() = head.clone();
+                }
                 Ok(RefPublication::Published { head })
             }
             async fn delete_ref(
@@ -3700,9 +3719,31 @@ mod delivery {
             async fn branch_has_draft(&self, _: &GitHubRepository, _: &str) -> GitHubResult<bool> {
                 Ok(*self.owner_draft.lock().unwrap())
             }
+<<<<<<< HEAD
             async fn describe(&self, _: &GitHubRepository, pr: u64, _: &str) -> GitHubResult<()> {
                 self.log.lock().unwrap().push(format!("describe {pr}"));
                 Ok(())
+=======
+            async fn queue_membership(
+                &self,
+                _: &GitHubRepository,
+                _: &PullRequest,
+            ) -> GitHubResult<Option<aq_delivery::QueueEntry>> {
+                let mut hidden = self.queue_hidden.lock().unwrap();
+                if *hidden > 0 {
+                    *hidden -= 1;
+                    return Ok(None);
+                }
+                Ok(self
+                    .queued
+                    .lock()
+                    .unwrap()
+                    .then_some(aq_delivery::QueueEntry { position: Some(1) }))
+            }
+            async fn dequeue(&self, _: &GitHubRepository, pr: u64) -> GitHubResult<bool> {
+                self.log.lock().unwrap().push(format!("dequeue {pr}"));
+                Ok(std::mem::take(&mut *self.queued.lock().unwrap()))
+>>>>>>> refs/remotes/central/main
             }
             async fn ready_for_review(&self, _: &GitHubRepository, pr: u64) -> GitHubResult<()> {
                 *self.owner_draft.lock().unwrap() = false;
@@ -4051,6 +4092,10 @@ mod delivery {
                 repair_branch: Mutex::default(),
                 queue: Mutex::default(),
                 descends: Mutex::default(),
+                queued: Mutex::default(),
+                queue_hidden: Mutex::default(),
+                push_rejected: Mutex::default(),
+                pr_follows_push: Mutex::default(),
             });
             // By value: the port of a shared (cloned) service is not replaced.
             h.service = h
