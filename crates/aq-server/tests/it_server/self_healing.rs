@@ -159,7 +159,12 @@ fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["-c", "user.name=agent", "-c", "user.email=agent@example.test"])
+        .args([
+            "-c",
+            "user.name=agent",
+            "-c",
+            "user.email=agent@example.test",
+        ])
         .args(args)
         .output()
         .unwrap();
@@ -477,10 +482,19 @@ worker_rollout_enabled=true
     /// result after `ms`.
     async fn start_agent(&mut self, task: Uuid, node: usize, ms: i64, success: bool) -> Uuid {
         let attempt = self.attempt(task, node).await;
+        // The started receipt as the receipt table stores it; like the result
+        // below, only the fields readers use are seeded, past the guard that
+        // checks the whole launch.
         let body = serde_json::to_vec(&json!({"recorded_at_ms": self.at()})).unwrap();
+        let mut tx = self.pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL session_replication_role=replica")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
         sqlx::query("INSERT INTO profiled_started_receipts(attempt_id,node_id,operation_id,request_bytes,request_digest,receipt_bytes,before_record_revision) VALUES($1,$2,$3,$4,encode(sha256($4),'hex'),$4,1)")
             .bind(attempt).bind(self.nodes[node].id).bind(Uuid::new_v4()).bind(body)
-            .execute(&self.pool).await.unwrap();
+            .execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
         self.agents.push(Agent {
             task,
             attempt,
@@ -682,7 +696,10 @@ worker_rollout_enabled=true
             }
             self.pass(SETTLE).await;
         }
-        panic!("rollout never reached {state}: {}", self.rollout(operation).await);
+        panic!(
+            "rollout never reached {state}: {}",
+            self.rollout(operation).await
+        );
     }
 
     /// Detection and the fix, shared by both runs: the fault holds work on
@@ -736,12 +753,22 @@ worker_rollout_enabled=true
         git(forge, &["checkout", "--quiet", "-b", &branch]);
         std::fs::write(forge.join("reconcile.txt"), change).unwrap();
         git(forge, &["add", "reconcile.txt"]);
-        git(forge, &["commit", "--quiet", "-m", "Archive exhausted recoveries"]);
+        git(
+            forge,
+            &["commit", "--quiet", "-m", "Archive exhausted recoveries"],
+        );
         let head = git(forge, &["rev-parse", "HEAD"]);
         git(forge, &["checkout", "--quiet", "main"]);
         git(
             forge,
-            &["merge", "--quiet", "--no-ff", &branch, "-m", "Merge the fix"],
+            &[
+                "merge",
+                "--quiet",
+                "--no-ff",
+                &branch,
+                "-m",
+                "Merge the fix",
+            ],
         );
         let merge = git(forge, &["rev-parse", "HEAD"]);
         for _ in 0..MERGE_MS / MINUTE {
@@ -781,7 +808,8 @@ worker_rollout_enabled=true
         let operation = Uuid::new_v4();
         let params = json!({"operation_id":operation,"canary_node_id":self.nodes[0].id,
             "revision":revision,"reason":format!("Ship fix task {fix}")});
-        let (status, body) = supervised(&self.machine, &token, "worker.rollout.start", params).await;
+        let (status, body) =
+            supervised(&self.machine, &token, "worker.rollout.start", params).await;
         assert!(status.is_success(), "{status}: {body}");
         let rollout = self.rollout(operation).await;
         assert_eq!(rollout["requested_via"], "supervisor");
@@ -956,7 +984,11 @@ async fn a_canary_that_cannot_verify_rolls_back_and_the_held_work_stays_held() {
     let operation = w.supervisor_rolls_out(&merge, fix).await;
     w.until_rollout(operation, "verifying").await;
     w.mark("canary updated");
-    assert_eq!(w.held_slots(0).await, 1, "the new build still holds the slot");
+    assert_eq!(
+        w.held_slots(0).await,
+        1,
+        "the new build still holds the slot"
+    );
 
     // An agent on the new canary build finishes, but without success.
     let probe = Uuid::new_v4();
@@ -975,7 +1007,10 @@ async fn a_canary_that_cannot_verify_rolls_back_and_the_held_work_stays_held() {
     assert!(rollout["proof"].is_null(), "{rollout}");
     let targets = rollout["targets"].as_array().unwrap();
     assert_eq!(targets[0]["rollback"]["outcome"], "succeeded");
-    assert!(targets[1]["update"].is_null(), "the fleet never got the build");
+    assert!(
+        targets[1]["update"].is_null(),
+        "the fleet never got the build"
+    );
     assert_eq!(w.worker_version(0).await, format!("0.1.0+{OLD}"));
     assert_eq!(w.worker_version(1).await, format!("0.1.0+{OLD}"));
 
