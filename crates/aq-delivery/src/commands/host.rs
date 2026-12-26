@@ -611,8 +611,10 @@ async fn eligible_merge_head<'c>(
 /// refresh or (queued earlier than this one) its last look is younger than
 /// `longest_check_wait_ms`, and no decision on the task came after both. A
 /// pending refresh of this task waits for GitHub. Nothing caps refreshes:
-/// each needs green checks on the current head and a (head, base) pair not
-/// asked for before, so they are bounded by how often main moves.
+/// each needs green checks on the current head (or, for a result a
+/// `task.retry` reran while held, `retried`, checks that failed on a head
+/// lacking the base's current head) and a (head, base) pair not asked for
+/// before, so they are bounded by how often main moves.
 async fn with_refresh(
     db: &mut PgConnection,
     request: &Value,
@@ -626,8 +628,15 @@ async fn with_refresh(
     };
     let longest = request["longest_check_wait_ms"].as_i64();
     let since = now_ms.saturating_sub(longest.unwrap_or(0));
-    type Row = (Option<String>, Option<String>, Option<String>, bool, bool);
-    let (from, base, merged, pending, taken): Row = sqlx::query_as(
+    type Row = (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        bool,
+        bool,
+        bool,
+    );
+    let (from, base, merged, pending, taken, retried): Row = sqlx::query_as(
         "SELECT r.from_head,r.base_head,r.merged_head,
          COALESCE(r.merged_head IS NULL AND r.requested_at_ms>$3,false),
          EXISTS(SELECT 1 FROM delivery_branch_refreshes o JOIN delivery_pull_requests p ON p.task_id=o.task_id
@@ -635,7 +644,11 @@ async fn with_refresh(
            AND (o.requested_at_ms>$3 OR (o.seen_at_ms>$3
              AND (o.queued_at_ms,o.task_id)<(COALESCE(r.queued_at_ms,$5),$1)))
            AND NOT EXISTS(SELECT 1 FROM delivery_decisions d WHERE d.task_id=o.task_id
-             AND d.decided_at_ms>=GREATEST(o.seen_at_ms,COALESCE(o.requested_at_ms,0))))
+             AND d.decided_at_ms>=GREATEST(o.seen_at_ms,COALESCE(o.requested_at_ms,0)))),
+         -- Task d5ee42e1: task.retry reran this held result (migration 0388; read
+         -- through to_jsonb so that an older schema reads no retry).
+         EXISTS(SELECT 1 FROM delivery_decisions d WHERE d.result_id=$6 AND d.task_id=$1
+           AND d.decision='held' AND to_jsonb(d)->>'retried_at_ms' IS NOT NULL)
          FROM (SELECT $1::uuid AS task_id) t
          LEFT JOIN delivery_branch_refreshes r ON r.task_id=t.task_id AND r.result_head=$2",
     )
@@ -644,11 +657,13 @@ async fn with_refresh(
     .bind(since)
     .bind(target.git.repository_id)
     .bind(now_ms)
+    .bind(request_uuid(&request["result_ready"], "result_id"))
     .fetch_one(db)
     .await?;
     let allow = !pending && !taken;
     request["refresh"] = json!({
         "from": from, "base": base, "merged": merged, "allow": longest.map(|_| allow),
+        "retried": retried,
     });
     Ok(request)
 }

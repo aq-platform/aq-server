@@ -103,18 +103,22 @@ async fn retry_of_a_held_result_reruns_delivery_and_starts_no_agent() {
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
     assert!(body.to_string().contains("delivery_rerun"), "{body}");
-    let (decision, reason, digest): (String, String, Option<String>) = sqlx::query_as(
-        "SELECT decision,reason,facts_digest FROM delivery_decisions WHERE result_id=$1",
-    )
-    .bind(env.report.report_id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let (decision, reason, digest, retried): (String, String, Option<String>, Option<i64>) =
+        sqlx::query_as(
+            "SELECT decision,reason,facts_digest,retried_at_ms FROM delivery_decisions WHERE result_id=$1",
+        )
+        .bind(env.report.report_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     assert_eq!(
         (decision.as_str(), reason.as_str(), digest.as_deref()),
         ("held", "needs_input", Some("")),
         "held until delivery decides again"
     );
+    // Task d5ee42e1: the rerun records the retry, so that a check wait of the
+    // rerun merges current main under checks that failed before main moved.
+    assert!(retried.is_some_and(|at| at > 0), "{retried:?}");
     assert_eq!(attempts().await, before, "no agent starts");
     assert!(env.holds_task().await);
 }
@@ -1245,6 +1249,64 @@ async fn a_checks_failed_return_posts_what_the_failed_checks_showed() {
         panic,
         "untrusted",
         &"4".repeat(40),
+    ] {
+        assert!(body.contains(shown), "{shown} not in {body}");
+    }
+    assert_eq!(
+        posted[0].author,
+        aq_task_comments::Author::System {
+            component: "aq.swarm".into()
+        }
+    );
+}
+
+/// Task d5ee42e1: a retried result whose merge of current main conflicted is
+/// returned with a task comment that names main's head, the retained commit
+/// and the conflicting paths, for the next attempt. Once per result.
+#[tokio::test]
+async fn a_stale_checks_conflict_return_posts_the_conflicting_paths() {
+    let env = Box::pin(held_retry_env(
+        aq_admission::transport::ProcessOutcome::Failed,
+    ))
+    .await;
+    let history = RetryHistory::of(env).await;
+    let thread = aq_task_comments::Thread {
+        project_id: history.env.f.selection.lineage.project_id,
+        task_id: history.task,
+    };
+    let wait = history
+        .record("pull_request.await_checks", "conflict", history.result)
+        .await;
+    let main = "5".repeat(40);
+    let detail = format!(
+        "Required checks (lint) failed on {}, which lacks main head {main}. Conflicting paths: src/lib.rs, docs/a.md.",
+        "4".repeat(40)
+    );
+    sqlx::query("UPDATE playbook_host_operations SET request=request||jsonb_build_object('answer_note',$2::text) WHERE operation_id=$1")
+        .bind(wait)
+        .bind(format!("{}: {detail}", aq_delivery::commands::STALE_CHECKS_CONFLICT))
+        .execute(&history.pool)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            super::send_back(&history.env, "merge_conflict").await,
+            Settled::Returned
+        );
+    }
+    let (comments, _) = aq_task_comments::list(&history.pool, thread, None, 20)
+        .await
+        .unwrap();
+    let posted: Vec<_> = (comments.iter())
+        .filter(|c| (c.body.as_deref()).is_some_and(|b| b.contains("does not merge")))
+        .collect();
+    assert_eq!(posted.len(), 1, "{comments:?}");
+    let body = posted[0].body.as_deref().unwrap();
+    for shown in [
+        "src/lib.rs, docs/a.md",
+        main.as_str(),
+        &"4".repeat(40),
+        &history.result.to_string(),
     ] {
         assert!(body.contains(shown), "{shown} not in {body}");
     }

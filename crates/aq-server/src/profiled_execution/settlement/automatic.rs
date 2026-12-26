@@ -1813,19 +1813,26 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
     Ok(Settled::Returned)
 }
 
-/// The system comment naming what the result's failed required checks
-/// showed, once per result. Best effort: it never fails the return.
+/// The system comments naming what the result's failed required checks
+/// showed, and the conflict a retry's merge of current main into its retained
+/// commit ran into (task d5ee42e1: the target head and the conflicting paths),
+/// each once per result. Best effort: they never fail the return.
 async fn post_failed_checks(state: &AppState, report_id: Uuid, thread: aq_task_comments::Thread) {
     let pool = &state.store.pool;
     let max = aq_task_comments::MAX_BODY_BYTES;
     // A bounded read (bridge timeouts), so that a slow database cannot hold the return.
-    let body = async {
+    let bodies = async {
+        use aq_playbook_domain::delivery_store as store;
         let mut tx = aq_playbook_domain::bridge_tx(pool).await?;
-        aq_playbook_domain::delivery_store::failed_checks_comment(&mut tx, report_id, max).await
+        let checks = store::failed_checks_comment(&mut tx, report_id, max).await?;
+        let conflict = store::stale_checks_conflict_comment(&mut tx, report_id).await?;
+        Ok::<_, aq_playbook_domain::Error>([
+            ("aq.checks-failed", checks),
+            ("aq.stale-checks-conflict", conflict),
+        ])
     };
-    let body = match body.await {
-        Ok(Some(body)) => body,
-        Ok(None) => return,
+    let bodies = match bodies.await {
+        Ok(bodies) => bodies,
         Err(error) => {
             tracing::warn!(%report_id, ?error, "failed checks comment not read");
             return;
@@ -1834,13 +1841,13 @@ async fn post_failed_checks(state: &AppState, report_id: Uuid, thread: aq_task_c
     let author = aq_task_comments::Author::System {
         component: "aq.swarm".into(),
     };
-    let id = Uuid::new_v5(
-        &thread.task_id,
-        format!("aq.checks-failed/{report_id}").as_bytes(),
-    );
-    match aq_task_comments::add(pool, id, thread, &author, &body, (state.clock)()).await {
-        Ok(_) | Err(aq_task_comments::Error::IdConflict) => {}
-        Err(error) => tracing::warn!(%report_id, ?error, "failed checks comment not posted"),
+    for (kind, body) in bodies {
+        let Some(body) = body else { continue };
+        let id = Uuid::new_v5(&thread.task_id, format!("{kind}/{report_id}").as_bytes());
+        match aq_task_comments::add(pool, id, thread, &author, &body, (state.clock)()).await {
+            Ok(_) | Err(aq_task_comments::Error::IdConflict) => {}
+            Err(error) => tracing::warn!(%report_id, ?error, kind, "delivery comment not posted"),
+        }
     }
 }
 

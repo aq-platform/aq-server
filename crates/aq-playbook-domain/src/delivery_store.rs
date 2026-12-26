@@ -1431,10 +1431,23 @@ pub async fn held_pr_evidence(db: &mut PgConnection, result: Uuid) -> Result<Opt
     if let Some(merged) = merged_hold(db, result).await? {
         return Ok(Some(merged));
     }
-    let observed: Option<(String, String, String, Uuid, Option<String>, Uuid)> = sqlx::query_as(
-        "SELECT o.command_name,o.status,p.head,a.task_id,o.request->>'answer_note',o.operation_id FROM delivery_pushed_results p
+    type Observed = (
+        String,
+        String,
+        String,
+        Uuid,
+        Option<String>,
+        Uuid,
+        Option<String>,
+        Option<String>,
+        Option<Value>,
+    );
+    let observed: Option<Observed> = sqlx::query_as(
+        "SELECT o.command_name,o.status,p.head,a.task_id,o.request->>'answer_note',o.operation_id,
+                r.merged_head,r.base_head,o.output->'names' FROM delivery_pushed_results p
          JOIN profiled_result_heads h ON h.report_id=p.report_id JOIN execution_attempts a ON a.attempt_id=h.attempt_id
          JOIN playbook_host_operations o ON o.subject_id=a.task_id::text
+         LEFT JOIN delivery_branch_refreshes r ON r.task_id=a.task_id AND r.result_head=p.head
          WHERE p.report_id=$1 AND o.request#>>'{result_ready,result_id}'=p.report_id::text
            AND o.request#>>'{result_ready,attempt_id}'=a.attempt_id::text
            AND COALESCE(o.request->>'result_head',o.request->>'expected_head_sha')=p.head
@@ -1452,10 +1465,24 @@ pub async fn held_pr_evidence(db: &mut PgConnection, result: Uuid) -> Result<Opt
     .bind(aq_delivery::commands::MERGE_QUEUE_AQ_REMOVAL)
     .fetch_optional(&mut *db)
     .await?;
-    let Some((command, status, head, task, note, operation)) = observed else {
+    let Some((command, status, head, task, note, operation, merged, base, names)) = observed else {
         return Ok(None);
     };
     let mut evidence = format!("AQ recorded {status} from {command} on published head {head}.");
+    // Task d5ee42e1: checks a retry reran on the merge of main into the head.
+    if command == "pull_request.await_checks"
+        && status == "failed"
+        && let Some(merged) = merged
+    {
+        let names: Vec<&str> = (names.as_ref().and_then(Value::as_array))
+            .map(|n| n.iter().filter_map(Value::as_str).take(8).collect())
+            .unwrap_or_default();
+        let base = base.map_or(String::new(), |base| format!(" {base}"));
+        evidence.push_str(&format!(
+            " The required checks ran on {merged}, the merge of main{base} into it, and failed: {}.",
+            names.join(", ")
+        ));
+    }
     if let Some(removal) = note
         .as_deref()
         .and_then(|note| queue_removal_evidence(note, operation))
@@ -1467,7 +1494,8 @@ pub async fn held_pr_evidence(db: &mut PgConnection, result: Uuid) -> Result<Opt
         evidence.push_str(" GitHub reported that this head is behind its base branch.");
     }
     if let Some((code, detail)) = note.as_deref().and_then(|note| note.split_once(": "))
-        && code == aq_delivery::commands::PR_HEAD_HOLD
+        && (code == aq_delivery::commands::PR_HEAD_HOLD
+            || code == aq_delivery::commands::STALE_CHECKS_CONFLICT)
     {
         evidence.push(' ');
         evidence.push_str(detail);
@@ -1485,7 +1513,7 @@ pub async fn held_pr_evidence(db: &mut PgConnection, result: Uuid) -> Result<Opt
 /// claims a repair only when the retry can admit one.
 async fn retry_repair(db: &mut PgConnection, task: Uuid, result: Uuid) -> Result<String> {
     if !aq_delivery::git_grant::source_conflict(&mut *db, task, result).await? {
-        return Ok("AQ verified that this held result qualifies for repair through task.retry. task.retry reruns delivery without starting a worker, unless an owner supplies a reason to override an exhausted lineage retry budget and authorize replacement.".into());
+        return Ok("AQ verified that this held result qualifies for repair through task.retry. task.retry reruns delivery without starting a worker, unless an owner supplies a reason to override an exhausted lineage retry budget and authorize replacement. If the recorded required checks failed on a head that lacks the target branch's current head, the rerun merges that head into the task branch as a new commit and waits for the checks on it; a content conflict returns the task to its agent with the conflicting paths.".into());
     }
     let question = aq_profiled_state::replacement_sql::pending_owner_question(db, task, None)
         .await
@@ -1610,6 +1638,36 @@ pub fn with_log(mut body: String, log: &str) -> String {
         body.push_str(&log_section(kept));
     }
     body
+}
+
+/// The task comment for a result returned after a retry's refresh of its stale
+/// failed checks conflicted (task d5ee42e1,
+/// [`aq_delivery::commands::STALE_CHECKS_CONFLICT`]): the current target head,
+/// the retained head and the conflicting paths, so that the next attempt
+/// resolves them. `None` when no such conflict is recorded for this result.
+pub async fn stale_checks_conflict_comment(
+    db: &mut PgConnection,
+    result: Uuid,
+) -> Result<Option<String>> {
+    let detail: Option<String> = sqlx::query_scalar(
+        "SELECT substr(o.request->>'answer_note',length($2)+3) FROM delivery_pushed_results p
+         JOIN profiled_result_heads h ON h.report_id=p.report_id AND h.attempt_id=p.attempt_id
+         JOIN execution_attempts a ON a.attempt_id=h.attempt_id
+         JOIN playbook_host_operations o ON o.subject_id=a.task_id::text
+         WHERE p.report_id=$1 AND o.command_name='pull_request.await_checks' AND o.status='conflict'
+           AND starts_with(o.request->>'answer_note',$2||': ')
+           AND o.request->>'result_head'=p.head
+           AND o.request#>>'{result_ready,result_id}'=p.report_id::text
+           AND o.request#>>'{result_ready,attempt_id}'=a.attempt_id::text
+         ORDER BY o.completed_at_ms DESC NULLS LAST,o.operation_id LIMIT 1",
+    )
+    .bind(result)
+    .bind(aq_delivery::commands::STALE_CHECKS_CONFLICT)
+    .fetch_optional(db)
+    .await?;
+    Ok(detail.map(|detail| {
+        format!("AQ: delivery returned result {result}: current main does not merge into its retained commit. {detail}")
+    }))
 }
 
 /// The task comment for a result returned after its required checks failed:
