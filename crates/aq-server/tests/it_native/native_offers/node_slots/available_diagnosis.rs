@@ -97,7 +97,8 @@ async fn available_diagnosis_releases_only_the_exact_stopped_claim_after_both_ga
             post(json!({})).await.1,
             json!({
                 "operation_id":id,"kind":"held_slot_diagnosis_v1","node_id":node,"boot_id":boot,
-                "slot":slot,"expected_attempt_id":attempt,"expected_generation":generation
+                "slot":slot,"expected_attempt_id":attempt,"expected_generation":generation,
+                "accepted_sections":["post_stop_v1"]
             })
         );
     };
