@@ -24,6 +24,15 @@ use uuid::Uuid;
 /// Settles the open order from the host's answer, then orders a reclaim when
 /// the disk is under the Setting and the last order is old enough.
 pub async fn tick(pool: &PgPool, spool_dir: &Path, now_ms: i64) -> Result<(), sqlx::Error> {
+    let ms = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+    // The sample comes from the host, not the container's /home filesystem.
+    let home = reclaim::home_disk(spool_dir).ok().filter(|sample| {
+        sample.observed_at_ms <= now_ms && now_ms.saturating_sub(sample.observed_at_ms) <= 120_000
+    });
+    sqlx::query("UPDATE node_storage_reports SET report = CASE WHEN $1::bigint IS NULL THEN report - 'home_disk_free_bytes' - 'home_disk_observed_at_ms' ELSE report || jsonb_build_object('home_disk_free_bytes', $1::bigint, 'home_disk_observed_at_ms', $2::bigint) END WHERE subject='central'")
+        .bind(home.as_ref().map(|s| ms(s.free_bytes)))
+        .bind(home.as_ref().map(|s| s.observed_at_ms))
+        .execute(pool).await?;
     let open: Option<(Uuid, i64)> = sqlx::query_as(
         "SELECT operation_id,expires_at_ms FROM disk_reclaims WHERE receipt IS NULL",
     )
@@ -49,8 +58,7 @@ pub async fn tick(pool: &PgPool, spool_dir: &Path, now_ms: i64) -> Result<(), sq
     let (limits, _) = aq_role_settings::supervisor_limits(pool)
         .await
         .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
-    let ms = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
-    if limits.health_disk_free_bytes == 0 || limits.reclaim_interval_ms == 0 {
+    if limits.reclaim_interval_ms == 0 {
         return Ok(());
     }
     let free: Option<i64> = sqlx::query_scalar(
@@ -60,15 +68,27 @@ pub async fn tick(pool: &PgPool, spool_dir: &Path, now_ms: i64) -> Result<(), sq
     .fetch_optional(pool)
     .await?
     .flatten();
-    let Some(free) = free.filter(|free| *free < ms(limits.health_disk_free_bytes)) else {
+    let docker_low = limits.health_disk_free_bytes > 0
+        && free.is_some_and(|free| free < ms(limits.health_disk_free_bytes));
+    if !docker_low && home.is_none() {
         return Ok(());
-    };
+    }
+    let free = free.unwrap_or(0);
     let expires_at_ms = now_ms.saturating_add(ms(limits.reclaim_interval_ms));
     let request = Request {
         operation_id: Uuid::new_v4(),
         expires: u64::try_from(expires_at_ms / 1000).unwrap_or(0),
-        dumps_kept: limits.reclaim_dumps_kept,
-        old_secs: limits.reclaim_old_ms / 1000,
+        dumps_kept: if docker_low {
+            limits.reclaim_dumps_kept
+        } else {
+            0
+        },
+        predeploy_dumps_kept: limits.reclaim_predeploy_dumps_kept,
+        old_secs: if docker_low {
+            limits.reclaim_old_ms / 1000
+        } else {
+            0
+        },
     };
     // The unique index on the open order makes a second server's insert a no-op.
     let ordered = sqlx::query(

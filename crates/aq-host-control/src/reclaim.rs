@@ -29,6 +29,8 @@ use std::{
 };
 use uuid::Uuid;
 
+mod predeploy;
+
 const EXTENSION: &str = "reclaim";
 /// Entries a receipt lists of what was freed and of what was left; the rest
 /// is counted. Keeps the receipt inside the spool's file bound.
@@ -40,6 +42,12 @@ const LISTED: usize = 40;
 pub struct Config {
     /// A path on the filesystem to free; its free space is in the receipt.
     pub volume: PathBuf,
+    /// Host home filesystem (sampled here, outside the server container).
+    #[serde(default = "home_volume")]
+    pub home_volume: PathBuf,
+    /// Release-script configuration; supplies backups_dir, state_dir,
+    /// scripts_dir and server_lock for protected pre-deploy dump retention.
+    pub predeploy_config: Option<PathBuf>,
     /// Directories whose children are worktrees.
     #[serde(default)]
     pub worktree_roots: Vec<PathBuf>,
@@ -54,7 +62,9 @@ pub struct Config {
 }
 impl Config {
     pub fn validate(&self) -> Result<(), String> {
-        let paths = std::iter::once(&self.volume)
+        let paths = [&self.volume, &self.home_volume]
+            .into_iter()
+            .chain(self.predeploy_config.iter())
             .chain(&self.worktree_roots)
             .chain(&self.dump_dirs);
         if paths.into_iter().any(|p| !p.is_absolute()) {
@@ -77,6 +87,27 @@ impl Config {
     }
 }
 
+fn home_volume() -> PathBuf {
+    "/home".into()
+}
+
+fn predeploy_kept() -> u64 {
+    5
+}
+
+/// Host filesystem sample shared with the server via its existing spool.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HomeDisk {
+    pub free_bytes: u64,
+    pub observed_at_ms: i64,
+}
+
+pub fn home_disk(spool: &Path) -> io::Result<HomeDisk> {
+    Ok(serde_json::from_slice(&read_bounded(
+        &spool.join("status/home-disk.json"),
+    )?)?)
+}
+
 /// The server's order: `<spool>/requests/<operation_id>.reclaim`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
@@ -85,6 +116,9 @@ pub struct Request {
     pub expires: u64,
     /// Dumps kept in each dump directory, newest first; 0 deletes none.
     pub dumps_kept: u64,
+    /// Periodic retention of release-script dumps, independent of disk pressure.
+    #[serde(default = "predeploy_kept")]
+    pub predeploy_dumps_kept: u64,
     /// How long a build folder must be idle, and how old an image must be; 0
     /// deletes neither.
     pub old_secs: u64,
@@ -294,6 +328,7 @@ pub fn files(config: &Config, request: &Request, now: SystemTime, live_now: &Liv
             .flat_map(|d| fs::read_dir(d).into_iter().flatten().flatten())
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|x| x == "dump"))
+            .filter(|p| !predeploy::is_dump(p))
             .filter(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
             .filter_map(|p| Some((modified(&p)?, p)))
             .collect();
@@ -304,6 +339,16 @@ pub fn files(config: &Config, request: &Request, now: SystemTime, live_now: &Liv
         };
         for (_, path) in dumps.iter().skip(beyond) {
             record(delete("dump", path, |p| fs::remove_file(p)));
+        }
+    }
+    if let Some(path) = &config.predeploy_config {
+        match predeploy::prune(path, request.predeploy_dumps_kept.max(1)) {
+            Ok(items) => {
+                for entry in items {
+                    record(entry);
+                }
+            }
+            Err(error) => record(Err(item("dump", path, None, Some(error.to_string())))),
         }
     }
     let old = Duration::from_secs(request.old_secs);
@@ -429,6 +474,18 @@ pub async fn reclaim_waiting(
     config: Option<&Config>,
     command_timeout: Duration,
 ) -> io::Result<()> {
+    if let Some(config) = config {
+        let stats = nix::sys::statvfs::statvfs(&config.home_volume)?;
+        write(
+            &spool.dir.join("status/home-disk.json"),
+            &HomeDisk {
+                free_bytes: stats
+                    .blocks_available()
+                    .saturating_mul(stats.fragment_size()),
+                observed_at_ms: i64::try_from(now_secs() * 1000).unwrap_or(i64::MAX),
+            },
+        )?;
+    }
     let dir = spool.dir.join("requests");
     if !dir.is_dir() {
         return Ok(());
@@ -503,6 +560,8 @@ mod tests {
     fn config(volume: &Path) -> Config {
         Config {
             volume: volume.into(),
+            home_volume: volume.into(),
+            predeploy_config: None,
             worktree_roots: vec![volume.join("wt")],
             dump_dirs: vec![volume.join("backups"), volume.join("operations")],
             images: None,
@@ -515,6 +574,7 @@ mod tests {
             operation_id: Uuid::new_v4(),
             expires: now_secs() + 600,
             dumps_kept,
+            predeploy_dumps_kept: 5,
             old_secs,
         }
     }
