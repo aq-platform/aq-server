@@ -1,0 +1,35 @@
+BEGIN
+SET
+SET
+INSERT 0 1
+ scenario | differences
+----------+-------------
+ fleet    |           0
+(1 row)
+
+ scenario | differences
+----------+-------------
+ project  |           0
+(1 row)
+
+ scenario | differences
+----------+-------------
+ task     |           0
+(1 row)
+
+      scenario       | differences
+---------------------+-------------
+ task without events |           0
+(1 row)
+
+     scenario      | differences
+-------------------+-------------
+ historical window |           0
+(1 row)
+
+   scenario   | differences
+--------------+-------------
+ empty window |           0
+(1 row)
+
+ROLLBACK

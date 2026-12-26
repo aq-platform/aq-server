@@ -29,7 +29,7 @@ def main():
             f"SET LOCAL statement_timeout={args.statement_timeout_ms};\n"
             "PREPARE report(uuid,uuid,bigint,bigint,bigint) AS " + query + "\n"
             "EXPLAIN (ANALYZE, BUFFERS, SETTINGS) EXECUTE "
-            f"report(NULL,NULL,1395200000,2000000000,{limit});\nCOMMIT;\n"
+            f"report(NULL,NULL,3395200000,4000000000,{limit});\nCOMMIT;\n"
         )
         result = subprocess.run(
             ["psql", "-X", "--dbname", os.environ["DATABASE_URL"], "-v", "ON_ERROR_STOP=1"],

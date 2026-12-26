@@ -1,0 +1,47 @@
+SELECT version();
+                                                           version
+------------------------------------------------------------------------------------------------------------------------------
+ PostgreSQL 17.12 (Debian 17.12-1.pgdg12+1) on x86_64-pc-linux-gnu, compiled by gcc (Debian 12.2.0-14+deb12u1) 12.2.0, 64-bit
+(1 row)
+
+SELECT 'observation_events' AS relation, count(*) AS rows,
+       count(*) FILTER (WHERE recorded_at_ms BETWEEN 3395200000 AND 4000000000) AS default_week
+FROM observation_events
+UNION ALL
+SELECT 'observation_facts', count(*), count(*) FILTER (WHERE recorded_at_ms BETWEEN 3395200000 AND 4000000000)
+FROM observation_facts JOIN observation_events USING(event_id)
+UNION ALL
+SELECT 'observation_call_heads', count(*), NULL FROM observation_call_heads
+UNION ALL
+SELECT 'execution_attempts', count(*), NULL FROM execution_attempts
+UNION ALL
+SELECT 'profiled_launches', count(*), NULL FROM profiled_launches
+UNION ALL
+SELECT 'admission_source_observations', count(*), NULL FROM admission_source_observations
+UNION ALL
+SELECT 'intelligence_attempt_selections', count(*), NULL FROM intelligence_attempt_selections
+UNION ALL
+SELECT 'profiled_started_receipts', count(*),
+       count(*) FILTER (WHERE performance_started_at(receipt_bytes) BETWEEN 3395200000 AND 4000000000)
+FROM profiled_started_receipts;
+            relation             |  rows   | default_week
+---------------------------------+---------+--------------
+ admission_source_observations   |  400000 |
+ profiled_launches               |  400000 |
+ execution_attempts              |  400000 |
+ intelligence_attempt_selections |  400000 |
+ observation_call_heads          | 3000000 |
+ observation_events              | 4400000 |      1200000
+ profiled_started_receipts       |  400000 |        80000
+ observation_facts               | 3400000 |      1000000
+(8 rows)
+
+SELECT min(recorded_at_ms), max(recorded_at_ms),
+       round((max(recorded_at_ms)-min(recorded_at_ms))::numeric/86400000,3) AS history_span_days,
+       count(*) FILTER (WHERE decision#>>'{supersedes,event_id}' IS NOT NULL) AS corrections
+FROM observation_events;
+    min    |    max     | history_span_days | corrections
+-----------+------------+-------------------+-------------
+ 976000000 | 3954000000 |            34.468 |      400000
+(1 row)
+
