@@ -3719,11 +3719,10 @@ mod delivery {
             async fn branch_has_draft(&self, _: &GitHubRepository, _: &str) -> GitHubResult<bool> {
                 Ok(*self.owner_draft.lock().unwrap())
             }
-<<<<<<< HEAD
             async fn describe(&self, _: &GitHubRepository, pr: u64, _: &str) -> GitHubResult<()> {
                 self.log.lock().unwrap().push(format!("describe {pr}"));
                 Ok(())
-=======
+            }
             async fn queue_membership(
                 &self,
                 _: &GitHubRepository,
@@ -3743,7 +3742,6 @@ mod delivery {
             async fn dequeue(&self, _: &GitHubRepository, pr: u64) -> GitHubResult<bool> {
                 self.log.lock().unwrap().push(format!("dequeue {pr}"));
                 Ok(std::mem::take(&mut *self.queued.lock().unwrap()))
->>>>>>> refs/remotes/central/main
             }
             async fn ready_for_review(&self, _: &GitHubRepository, pr: u64) -> GitHubResult<()> {
                 *self.owner_draft.lock().unwrap() = false;
