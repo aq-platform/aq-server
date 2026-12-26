@@ -21,6 +21,6 @@ aq-harness-catalog.workspace = true
 
 [dev-dependencies]
 # Qualify preparation against the same edition of the contract as delegated permits.
-aq-admission-rollout = { package = "aq-admission", path = "../../vendor/aq-admission-0.3.8", version = "=0.3.8" }
+aq-admission-rollout = { package = "aq-admission", path = "../../vendor/aq-admission-0.3.9", version = "=0.3.9" }
 aq-harness-catalog.workspace = true
 uuid = { version = "1", features = ["v4"] }

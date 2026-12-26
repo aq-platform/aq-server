@@ -1,0 +1,206 @@
+[package]
+edition = "2024"
+name = "aq-admission"
+version = "0.3.9"
+build = false
+publish = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "AQ native execution wire contracts, delegated sandbox permits, schemas and conformance fixtures"
+readme = "README.md"
+
+[lib]
+name = "aq_admission"
+path = "src/lib.rs"
+
+[[example]]
+name = "export"
+path = "examples/export.rs"
+
+[[example]]
+name = "export_control"
+path = "examples/export_control.rs"
+
+[[example]]
+name = "export_granted_closure"
+path = "examples/export_granted_closure.rs"
+
+[[example]]
+name = "export_outcome"
+path = "examples/export_outcome.rs"
+
+[[example]]
+name = "export_preparation_refresh"
+path = "examples/export_preparation_refresh.rs"
+
+[[example]]
+name = "export_preparation_v2"
+path = "examples/export_preparation_v2.rs"
+
+[[example]]
+name = "export_result_record"
+path = "examples/export_result_record.rs"
+
+[[example]]
+name = "export_scoped_presence"
+path = "examples/export_scoped_presence.rs"
+
+[[example]]
+name = "export_spec"
+path = "examples/export_spec.rs"
+
+[[example]]
+name = "export_started"
+path = "examples/export_started.rs"
+
+[[example]]
+name = "export_startup"
+path = "examples/export_startup.rs"
+
+[[example]]
+name = "export_stopped"
+path = "examples/export_stopped.rs"
+
+[[example]]
+name = "export_transport"
+path = "examples/export_transport.rs"
+
+[[test]]
+name = "common"
+path = "tests/common.rs"
+
+[[test]]
+name = "contracts"
+path = "tests/contracts.rs"
+
+[[test]]
+name = "control"
+path = "tests/control.rs"
+
+[[test]]
+name = "control_common"
+path = "tests/control_common.rs"
+
+[[test]]
+name = "execution_spec"
+path = "tests/execution_spec.rs"
+
+[[test]]
+name = "granted_closure"
+path = "tests/granted_closure.rs"
+
+[[test]]
+name = "granted_closure_common"
+path = "tests/granted_closure_common.rs"
+
+[[test]]
+name = "outcome"
+path = "tests/outcome.rs"
+
+[[test]]
+name = "placement"
+path = "tests/placement.rs"
+
+[[test]]
+name = "preparation_refresh"
+path = "tests/preparation_refresh.rs"
+
+[[test]]
+name = "preparation_refresh_common"
+path = "tests/preparation_refresh_common.rs"
+
+[[test]]
+name = "preparation_v2"
+path = "tests/preparation_v2.rs"
+
+[[test]]
+name = "preparation_v2_baseline"
+path = "tests/preparation_v2_baseline.rs"
+
+[[test]]
+name = "preparation_v2_common"
+path = "tests/preparation_v2_common.rs"
+
+[[test]]
+name = "result_record"
+path = "tests/result_record.rs"
+
+[[test]]
+name = "scoped_presence"
+path = "tests/scoped_presence.rs"
+
+[[test]]
+name = "scoped_presence_common"
+path = "tests/scoped_presence_common.rs"
+
+[[test]]
+name = "spec_common"
+path = "tests/spec_common.rs"
+
+[[test]]
+name = "started"
+path = "tests/started.rs"
+
+[[test]]
+name = "started_common"
+path = "tests/started_common.rs"
+
+[[test]]
+name = "startup"
+path = "tests/startup.rs"
+
+[[test]]
+name = "startup_common"
+path = "tests/startup_common.rs"
+
+[[test]]
+name = "stopped"
+path = "tests/stopped.rs"
+
+[[test]]
+name = "task_lineage"
+path = "tests/task_lineage.rs"
+
+[[test]]
+name = "transport"
+path = "tests/transport.rs"
+
+[dependencies.aq-lifecycle-protocol]
+version = "=0.1.0"
+
+[dependencies.aq-session-protocol]
+version = "=0.1.0"
+
+[dependencies.schemars]
+version = "1"
+
+[dependencies.serde]
+version = "1"
+features = ["derive"]
+
+[dependencies.serde_json]
+version = "1"
+
+[dependencies.thiserror]
+version = "2"
+
+[dependencies.uuid]
+version = "1"
+features = [
+    "serde",
+    "v5",
+]
+
+[[test]]
+name = "sandbox"
+path = "tests/sandbox.rs"
+
+[[example]]
+name = "export_sandbox"
+path = "examples/export_sandbox.rs"
+
+[dependencies.aq-harness-catalog]
+version = "=0.1.4"

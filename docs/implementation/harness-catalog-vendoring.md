@@ -5,17 +5,17 @@ The server reads harness facts from one vendored copy of aq-worker's
 `aq-harness-catalog` crate:
 
 - The workspace dependency and crates.io patch select
-  `vendor/aq-harness-catalog-0.1.3` at `=0.1.3`. All five files come from
+  `vendor/aq-harness-catalog-0.1.4` at `=0.1.4`. All five files come from
   aq-worker at the revision in the source pin below, produced by that
   revision's `scripts/vendor-harness-catalog.py`. Their sizes and SHA-256
-  digests are in `vendor/aq-harness-catalog-0.1.3-source.json`.
-- `vendor/admission-contract.json` pins admission 0.3.8 from the aq-worker
-  revision it names (slot readoption's `last_output_sequence`, WS2). Its
+  digests are in `vendor/aq-harness-catalog-0.1.4-source.json`.
+- `vendor/admission-contract.json` pins admission 0.3.9 from the aq-worker
+  revision it names (Claude CLI 2.1.357). Its
   extracted source retains the server's opt-in shared-build-cache capability.
   The manifest names the five files carrying that extension.
   Both upstream archives and release manifests are retained in `vendor/`.
-  Admission 0.3.7 remains intact for the preceding release, and catalog 0.1.2
-  and admission 0.3.6 for the one before it.
+  Catalog 0.1.3 and admission 0.3.8 remain intact for the preceding release,
+  alongside earlier retained publications.
 - Catalog 0.1.1 remains available to the retained admission 0.3.5 source.
   Profile validation and selection still refuse the eleven retired Gemini 3
   Antigravity model IDs.
@@ -98,6 +98,15 @@ the next signed server deployment. Restore the previous config together
 with the previous server image on rollback. Older images reject the new
 setting. Keep all prior retained definitions and observations.
 
+### Current recipe exports
+
+The compiled image and bundle Definitions in `protocol/harness-catalog-rollout/v3/`
+come from aq-worker `d7ccdaad4e426d1eccf862a45e03454574d31dcd` (PR #380),
+in both feature modes. Catalog 0.1.4 advances Claude to 2.1.357 with matching
+archive and recipe digests; IDs stay unchanged. Server-generated adapter and
+qualification Definitions derive their content revisions from these catalog pins.
+See the [Claude companion PR notes](claude-cli-2.1.357-rollout.md).
+
 ### Previous recipe exports
 
 The image and bundle Definition exports in `protocol/harness-catalog-rollout/v2/`
@@ -173,5 +182,5 @@ server follows it:
 
 The [earlier Codex rollout pin record](codex-cli-0.177.3-rollout.md) preserves
 the release hashes and Definition exports for catalog 0.1.0. The current
-preparation families use the CLI pin from catalog 0.1.2. The historical
+preparation families use the CLI pin from catalog 0.1.4. The historical
 one-hour dialect retains its original version rules and receipt digests.

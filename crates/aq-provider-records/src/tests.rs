@@ -439,6 +439,52 @@ fn codex_rollout_definitions_pin_the_updated_recipe_and_content_revision() {
 }
 
 #[test]
+fn claude_rollout_definitions_pin_the_updated_recipe_and_content_revision() {
+    let config = configured(&["codex"]);
+    let records = [record(1, spec("anthropic", "claude_oauth_token"))];
+    let generated = generate(&records, &config.base()).unwrap();
+    let harness = generated
+        .harnesses
+        .iter()
+        .find(|h| h.harness == "claude")
+        .unwrap();
+    assert_eq!(harness.cli_version, "2.1.357");
+    let definition = generated
+        .definitions
+        .iter()
+        .find(|d| d.artifact == harness.adapter)
+        .unwrap();
+    let mut body: Value = serde_json::from_str(&definition.body).unwrap();
+    let claude = aq_harness_catalog::catalog().harness("claude").unwrap();
+    assert_eq!(body["profile"], "claude-docker-local-result-local-v1");
+    assert_eq!(
+        body["recipe"],
+        json!({
+            "id": claude.bundle_recipe.id,
+            "version": claude.bundle_recipe.version,
+            "digest": claude.bundle_recipe.digest,
+        })
+    );
+    assert_eq!(
+        definition.artifact.version,
+        generated_version(&Digest::of(definition.body.as_bytes()))
+    );
+    let historical: Value = serde_json::from_str(include_str!(
+        "../../../protocol/harness-catalog-rollout/v2/bundle-definitions.json"
+    ))
+    .unwrap();
+    let recipe = &historical["recipe"];
+    // Keep the same IDs and recipe version, but require a new content revision.
+    assert_eq!(recipe["id"], body["recipe"]["id"]);
+    assert_eq!(recipe["version"], body["recipe"]["version"]);
+    body["recipe"]["digest"] = recipe["digest"].clone();
+    assert_ne!(
+        definition.artifact.version,
+        generated_version(&Digest::of(body.to_string().as_bytes()))
+    );
+}
+
+#[test]
 fn generated_antigravity_source_preserves_identity_and_accepts_reviewed_stream_usage() {
     use aq_accounting::wire::{Counter, Counters, UnknownReason};
     let config = configured(&["claude"]);

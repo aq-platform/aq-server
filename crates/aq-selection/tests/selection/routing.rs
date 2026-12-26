@@ -77,6 +77,39 @@ fn node_advertising_both_sandbox_harnesses_is_selected_for_either() {
         let chosen = select(&catalog, &input).unwrap().resolved.unwrap().choice;
         assert_eq!(chosen.harness, harness);
     }
+    // A worker still advertising the preceding Claude bundle cannot serve the
+    // refreshed route. CLI version and archive digest must move together.
+    let claude = input
+        .node
+        .harnesses
+        .iter()
+        .position(|h| h.harness == "claude")
+        .unwrap();
+    let current = input.node.harnesses[claude].clone();
+    input.node.harnesses[claude].cli_version = "2.1.318".into();
+    input.node.harnesses[claude]
+        .bundle
+        .as_mut()
+        .unwrap()
+        .version = "2.1.318".into();
+    assert!(select(&catalog, &input).unwrap().resolved.is_none());
+    input.node.harnesses[claude] = current.clone();
+    input.node.harnesses[claude]
+        .bundle
+        .as_mut()
+        .unwrap()
+        .bundle_digest = Some("0".repeat(64));
+    assert!(select(&catalog, &input).unwrap().resolved.is_none());
+    input.node.harnesses[claude] = current;
+    assert_eq!(
+        select(&catalog, &input)
+            .unwrap()
+            .resolved
+            .unwrap()
+            .choice
+            .harness,
+        "claude"
+    );
     // Without the sandbox adapter identity the Codex harness is refused.
     input.node.harnesses[0].adapter.id =
         aq_session_protocol::Text::new("aq.codex-result-local-adapter").unwrap();
