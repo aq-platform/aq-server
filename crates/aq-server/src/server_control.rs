@@ -37,6 +37,12 @@ mod release_checks;
 mod worker_rollout;
 pub(crate) use worker_rollout::repair_reserve;
 
+/// One pass of the worker rollout playbook, as [`run`] makes it every few seconds.
+#[cfg(feature = "test-support")]
+pub(crate) async fn worker_rollout_tick(state: &AppState) -> Result<(), sqlx::Error> {
+    worker_rollout::tick(state).await
+}
+
 /// Serializes the guard check and the insert of a request.
 const LOCK: i64 = 215_001;
 const SETTLE_EVERY: Duration = Duration::from_secs(5);
