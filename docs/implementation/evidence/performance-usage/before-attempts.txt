@@ -1,0 +1,79 @@
+SET
+SET
+PREPARE
+                                                                                                               QUERY PLAN
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Limit  (cost=3800.75..3800.76 rows=1 width=105) (actual time=3148.924..3149.567 rows=2049 loops=1)
+   Buffers: shared hit=1309928 read=20471 written=6, temp read=1504 written=1998
+   CTE scoped_events
+     ->  Index Scan using retention_observation_age on observation_events e  (cost=0.43..398.22 rows=1 width=17) (actual time=0.115..222.725 rows=100000 loops=1)
+           Index Cond: ((recorded_at_ms >= $3) AND (recorded_at_ms <= $4))
+           Filter: (((decision #>> '{supersedes,event_id}'::text[]) IS NULL) AND (((decision ->> 'kind'::text) = ANY ('{append,unresolved}'::text[])) OR ((record #>> '{body,kind,kind}'::text[]) = 'gap'::text)))
+           Rows Removed by Filter: 100000
+           Buffers: shared hit=49 read=8000 written=4
+   ->  Sort  (cost=3402.53..3402.54 rows=1 width=105) (actual time=3148.921..3149.094 rows=2049 loops=1)
+         Sort Key: (CASE WHEN ($2 IS NOT NULL) THEN (((l.launch_binding ->> 'assignment_generation'::text))::bigint) ELSE NULL::bigint END), a.attempt_id
+         Sort Method: top-N heapsort  Memory: 337kB
+         Buffers: shared hit=1309928 read=20471 written=6, temp read=1504 written=1998
+         ->  GroupAggregate  (cost=3402.47..3402.52 rows=1 width=105) (actual time=2922.081..3107.147 rows=100000 loops=1)
+               Group Key: a.attempt_id, ((s.selection #>> '{choice,model}'::text[])), (((l.launch_binding ->> 'assignment_generation'::text))::bigint), ((head.state ->> 'status'::text))
+               Buffers: shared hit=1309922 read=20471 written=6, temp read=1504 written=1998
+               ->  Sort  (cost=3402.47..3402.47 rows=1 width=142) (actual time=2922.059..2957.348 rows=110000 loops=1)
+                     Sort Key: a.attempt_id, ((s.selection #>> '{choice,model}'::text[])), (((l.launch_binding ->> 'assignment_generation'::text))::bigint), ((head.state ->> 'status'::text))
+                     Sort Method: external merge  Disk: 11216kB
+                     Buffers: shared hit=1309922 read=20471 written=6, temp read=1504 written=1998
+                     ->  Nested Loop Left Join  (cost=50.82..3402.46 rows=1 width=142) (actual time=432.984..2797.848 rows=110000 loops=1)
+                           Join Filter: (evidence.attempt_id = head.attempt_id)
+                           Buffers: shared hit=1309919 read=20471 written=6, temp read=102 written=593
+                           ->  Nested Loop Left Join  (cost=50.82..3402.43 rows=1 width=187) (actual time=432.970..2415.808 rows=110000 loops=1)
+                                 Filter: (COALESCE(((l.graph_task_observation #>> '{native_offer,offered,clock,server_time_ms}'::text[]))::bigint, ((s.selection ->> 'selected_at_ms'::text))::bigint, '0'::bigint) <= $4)
+                                 Buffers: shared hit=1309919 read=20471 written=6, temp read=102 written=593
+                                 ->  Nested Loop Left Join  (cost=50.40..3395.59 rows=1 width=187) (actual time=432.928..1830.534 rows=110000 loops=1)
+                                       Filter: (($1 IS NULL) OR (so.project_id = $1))
+                                       Buffers: shared hit=873082 read=17308 written=5, temp read=102 written=593
+                                       ->  Hash Join  (cost=49.57..3373.16 rows=3 width=41) (actual time=432.825..615.982 rows=110000 loops=1)
+                                             Hash Cond: (a.attempt_id = evidence.attempt_id)
+                                             Buffers: shared hit=49 read=10341 written=4, temp read=102 written=593
+                                             ->  Seq Scan on execution_attempts a  (cost=0.00..3291.00 rows=501 width=16) (actual time=0.060..46.768 rows=100000 loops=1)
+                                                   Filter: (($2 IS NULL) OR (task_id = $2))
+                                                   Buffers: shared read=2041
+                                             ->  Hash  (cost=43.29..43.29 rows=502 width=25) (actual time=432.729..432.736 rows=110000 loops=1)
+                                                   Buckets: 131072 (originally 1024)  Batches: 1 (originally 1)  Memory Usage: 7148kB
+                                                   Buffers: shared hit=49 read=8300 written=4, temp read=102 written=593
+                                                   ->  Append  (cost=0.02..43.29 rows=502 width=25) (actual time=323.812..400.652 rows=110000 loops=1)
+                                                         Buffers: shared hit=49 read=8300 written=4, temp read=102 written=593
+                                                         ->  Subquery Scan on evidence  (cost=0.02..0.04 rows=1 width=25) (actual time=323.810..382.435 rows=100000 loops=1)
+                                                               Buffers: shared hit=49 read=8000 written=4, temp read=102 written=593
+                                                               ->  HashAggregate  (cost=0.02..0.03 rows=1 width=24) (actual time=323.809..368.682 rows=100000 loops=1)
+                                                                     Group Key: scoped_events.attempt_id
+                                                                     Batches: 5  Memory Usage: 8265kB  Disk Usage: 1544kB
+                                                                     Buffers: shared hit=49 read=8000 written=4, temp read=102 written=593
+                                                                     ->  CTE Scan on scoped_events  (cost=0.00..0.02 rows=1 width=17) (actual time=0.119..261.470 rows=100000 loops=1)
+                                                                           Buffers: shared hit=49 read=8000 written=4, temp written=329
+                                                         ->  Subquery Scan on "*SELECT* 2"  (cost=0.29..36.29 rows=500 width=25) (actual time=0.487..8.137 rows=10000 loops=1)
+                                                               Buffers: shared read=300
+                                                               ->  Index Scan using performance_observation_started_at on profiled_started_receipts  (cost=0.29..31.29 rows=500 width=25) (actual time=0.486..6.027 rows=10000 loops=1)
+                                                                     Index Cond: ((performance_started_at(receipt_bytes) >= $3) AND (performance_started_at(receipt_bytes) <= $4))
+                                                                     Buffers: shared read=300
+                                                         ->  Subquery Scan on "*SELECT* 3"  (cost=0.42..4.45 rows=1 width=25) (actual time=0.009..0.010 rows=0 loops=1)
+                                                               ->  Index Only Scan using execution_task_history on execution_attempts  (cost=0.42..4.44 rows=1 width=25) (actual time=0.009..0.009 rows=0 loops=1)
+                                                                     Index Cond: (task_id = $2)
+                                                                     Heap Fetches: 0
+                                       ->  Nested Loop Left Join  (cost=0.83..7.46 rows=1 width=178) (actual time=0.010..0.010 rows=1 loops=110000)
+                                             Buffers: shared hit=873033 read=6967 written=1
+                                             ->  Index Scan using profiled_launches_pkey on profiled_launches l  (cost=0.42..6.96 rows=1 width=178) (actual time=0.005..0.005 rows=1 loops=110000)
+                                                   Index Cond: (attempt_id = evidence.attempt_id)
+                                                   Buffers: shared hit=434707 read=5293 written=1
+                                             ->  Index Scan using admission_source_observations_pkey on admission_source_observations so  (cost=0.42..0.50 rows=1 width=32) (actual time=0.004..0.004 rows=1 loops=110000)
+                                                   Index Cond: (observation_id = l.source_observation_id)
+                                                   Buffers: shared hit=438326 read=1674
+                                 ->  Index Scan using intelligence_attempt_selections_pkey on intelligence_attempt_selections s  (cost=0.42..6.82 rows=1 width=117) (actual time=0.004..0.004 rows=1 loops=110000)
+                                       Index Cond: (attempt_id = evidence.attempt_id)
+                                       Buffers: shared hit=436837 read=3163 written=1
+                           ->  Seq Scan on profiled_authority_hot head  (cost=0.00..0.00 rows=1 width=48) (actual time=0.000..0.000 rows=0 loops=110000)
+ Settings: plan_cache_mode = 'force_generic_plan'
+ Planning:
+   Buffers: shared hit=639 read=105 dirtied=1
+ Planning Time: 7.556 ms
+ Execution Time: 3160.013 ms
+(73 rows)
