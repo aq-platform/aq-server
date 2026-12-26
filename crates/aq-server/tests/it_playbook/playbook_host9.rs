@@ -2759,6 +2759,7 @@ mod delivery {
     mod decisions;
     mod judgment;
     mod publication_fixture;
+    mod read_failures;
     mod retention_stall;
 
     #[tokio::test]
