@@ -43,6 +43,13 @@ const TERMINAL_UPLOAD_QUEUE_WAIT: Duration = Duration::from_millis(2000);
 const MIN_QUEUE: usize = 8;
 const MAX_QUEUE_WAIT: Duration = Duration::from_secs(1);
 
+/// When the admission gate stops waiting for this request's handler and
+/// answers 503 "request deadline exceeded". The gate inserts it as a request
+/// extension, so a long-poll handler can return a normal answer before it.
+/// Nested gates (a command forwarded to its route) keep the earlier deadline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestDeadline(pub Instant);
+
 /// A request lane: `slots` run at once and `in_system` bounds running plus waiting.
 struct Lane {
     slots: Semaphore,
@@ -553,7 +560,7 @@ fn playbook_switch(path: &str) -> bool {
 
 async fn gate_inner(
     State(admission): State<Arc<Admission>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let path = request.uri().path().to_owned();
@@ -591,8 +598,16 @@ async fn gate_inner(
         }
     };
     let post = request.method() == axum::http::Method::POST;
+    let deadline = arrival.checked_add(timeout);
+    if let Some(deadline) = deadline {
+        let earlier = request
+            .extensions()
+            .get::<RequestDeadline>()
+            .map_or(deadline, |outer| outer.0.min(deadline));
+        request.extensions_mut().insert(RequestDeadline(earlier));
+    }
     let handled = next.run(request);
-    let outcome = match arrival.checked_add(timeout) {
+    let outcome = match deadline {
         Some(deadline) => tokio::time::timeout_at(deadline, handled).await,
         None => Ok(handled.await),
     };

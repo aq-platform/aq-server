@@ -33,7 +33,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             "playbook.run.wait",
             op::PLAYBOOK_WAIT,
             P,
-            "Wait for a run's outcome and output",
+            "Wait for a run's outcome and output. The server serves at most 10 s per request (less near the request deadline): a longer timeout_ms answers status running with run_status, applied_timeout_ms and capped, so wait again; the aq CLI repeats the wait up to timeout_ms itself",
         ),
         post_route(
             "/v1/agent/playbooks/wait",

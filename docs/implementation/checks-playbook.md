@@ -16,7 +16,9 @@ aq playbook run start --param playbook_id=checks --param 'input={"task":"<task i
 aq playbook run wait --param run_id=<run_id> --param timeout_ms=600000
 ```
 
-Repeat the wait while it answers `"status":"running"`. The run's `outcome` is
+Repeat the wait while it answers `"status":"running"`. The server serves at
+most 10 s per wait request; the `aq` CLI repeats capped waits up to the whole
+`timeout_ms`, so one command can still wait ten minutes. The run's `outcome` is
 one of:
 
 | Outcome | Meaning |
