@@ -1528,6 +1528,24 @@ mod standing_health {
     }
 
     #[test]
+    fn home_disk_uses_an_independent_threshold_in_the_digest() {
+        let mut settings = settings();
+        let mut health = Health::default();
+        health.disks.push(Disk {
+            subject: "central home".into(),
+            free_bytes: 40 * GIB,
+            observed_at_ms: NOW,
+        });
+        settings.limits.health_disk_free_bytes = 0;
+        let findings = found(&settings, health.clone(), Scope::Global);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].1.contains("central home: 40.0 GiB free"));
+        assert!(findings[0].1.contains("health_home_disk_free_bytes"));
+        settings.limits.health_home_disk_free_bytes = 0;
+        assert!(found(&settings, health, Scope::Global).is_empty());
+    }
+
+    #[test]
     fn nothing_is_found_under_a_setting_and_zero_switches_a_check_off() {
         let mut healthy = unhealthy();
         for b in &mut healthy.builds {
