@@ -524,6 +524,18 @@ async fn record_source_failure(
     claim: &aq_machine_control::offer_assembly::TaskClaim,
     reason: SourceFailure,
 ) {
+    record_source_failure_naming(state, diagnostics, refused, claim, reason, None).await;
+}
+/// [`record_source_failure`] of a retained or handoff source, naming the exact object it
+/// selected ([`aq_role_settings::refusals::RetainedSource`], task b56041f3).
+async fn record_source_failure_naming(
+    state: &AppState,
+    diagnostics: &PollDiagnostics<'_>,
+    refused: RefusedTask,
+    claim: &aq_machine_control::offer_assembly::TaskClaim,
+    reason: SourceFailure,
+    retained_source: Option<aq_role_settings::refusals::RetainedSource>,
+) {
     let assembly = claim.observation();
     let refusal = assembly.git_refusal.as_ref();
     tracing::warn!(
@@ -535,6 +547,8 @@ async fn record_source_failure(
         git_operation_state = refusal.and_then(|r| r.operation_state),
         git_retry_after_ms = refusal.and_then(|r| r.retry_after_ms),
         wait_ms = assembly.wait_ms,
+        retained_commit = retained_source.as_ref().map(|r| r.commit.as_str()),
+        retained_handle = ?retained_source.as_ref().map(|r| r.retention_handle),
         reason = reason.code(), "offer source observation refused"
     );
     if crate::role_settings::tables(state) {
@@ -551,6 +565,7 @@ async fn record_source_failure(
                     operation_state: r.operation_state.map(str::to_owned),
                     retry_after_ms: r.retry_after_ms,
                 }),
+                retained_source,
             },
             (state.clock)().timestamp_millis(),
         )
@@ -2123,8 +2138,47 @@ async fn offers(
                         return Ok(false);
                     }
                     Err(AppError::SourceObservation(reason)) => {
-                        record_source_failure(state, &diagnostics, refused_task, &claim, reason)
-                            .await;
+                        // Task b56041f3: a refused retained or handoff source names the exact
+                        // commit and handle it selected, and the recovery AQ supports.
+                        let retained_refusal = reason.about_retained_source();
+                        let selected = match (&handoff, &repin, &replacement) {
+                            _ if !retained_refusal => None,
+                            (Some(b), _, _) => {
+                                Some((b.predecessor, &b.oid, b.retention_handle, None))
+                            }
+                            (None, Some(e), Some(r)) => Some((
+                                r.predecessor,
+                                &e.base.hex,
+                                e.operation_id,
+                                Some(e.recovered_base_handle()),
+                            )),
+                            _ => None,
+                        };
+                        let named = match selected {
+                            Some((predecessor, commit, handle, again)) => Some(
+                                on_heap(|| {
+                                    source::named_retained(
+                                        state,
+                                        predecessor,
+                                        commit,
+                                        handle,
+                                        again,
+                                    )
+                                })
+                                .await,
+                            ),
+                            None => None,
+                        };
+                        let detail = named.as_ref().and_then(|n| n.explain(reason));
+                        record_source_failure_naming(
+                            state,
+                            &diagnostics,
+                            refused_task,
+                            &claim,
+                            reason,
+                            named,
+                        )
+                        .await;
                         if reason.node_wide() {
                             return Ok(true);
                         }
@@ -2137,7 +2191,8 @@ async fn offers(
                             )
                             && let Some(s) = successor
                         {
-                            holds::skipped(&state.store.pool, s, reason.code(), (state.clock)())
+                            let (pool, now) = (&state.store.pool, (state.clock)());
+                            holds::skipped_naming(pool, s, reason.code(), detail.as_deref(), now)
                                 .await;
                             diagnostics.forget_skip_reason(s.task);
                         }
@@ -2286,7 +2341,31 @@ async fn offers(
             .await;
             let (source, renewed) = match observed {
                 Err(AppError::SourceObservation(reason)) => {
-                    record_source_failure(state, &diagnostics, refused_task, &claim, reason).await;
+                    // Task b56041f3: a replacement's retained export names its exact commit.
+                    let retained_refusal = !fresh_base && reason.about_retained_source();
+                    let named = match replacement.as_ref().filter(|_| retained_refusal) {
+                        Some(r) => {
+                            let export = token.request();
+                            let (commit, handle) = (&export.base.hex, export.operation_id);
+                            // Only the predecessor's own export is retained again by AQ.
+                            let again = repin.is_none().then(|| export.recovered_base_handle());
+                            let predecessor = r.predecessor;
+                            let named = || {
+                                source::named_retained(state, predecessor, commit, handle, again)
+                            };
+                            Some(on_heap(named).await)
+                        }
+                        None => None,
+                    };
+                    record_source_failure_naming(
+                        state,
+                        &diagnostics,
+                        refused_task,
+                        &claim,
+                        reason,
+                        named,
+                    )
+                    .await;
                     if reason.node_wide() {
                         return Ok(true);
                     }

@@ -229,7 +229,7 @@ async fn an_unrecoverable_base_is_held_for_an_owner_fresh_retry() {
 async fn a_handle_holding_another_commit_is_still_a_mismatch() {
     let (c, predecessor) = failed_once(None).await;
     let task = c.env.lineage.task_id;
-    let (lost, _) = export_of(&c, predecessor).await;
+    let (lost, request) = export_of(&c, predecessor).await;
     // The export handle is active and holds a different commit than the request's base.
     c.source_loss.changed_handles.lock().unwrap().insert(lost);
     refused_poll(&c).await;
@@ -241,5 +241,31 @@ async fn a_handle_holding_another_commit_is_still_a_mismatch() {
             .unwrap();
     assert_eq!(refusal["reason"], "retained_object_mismatch", "{refusal}");
     assert!(c.source_loss.retained_again.lock().unwrap().is_empty());
-    assert_eq!(held_reason(&work(&c, task).await), None);
+    let readiness = work(&c, task).await;
+    assert_eq!(held_reason(&readiness), None);
+    // Task b56041f3: the refusal names the exact commit, the handle that should hold it, the
+    // handle AQ retains it again under and the task branch, and the recovery AQ supports; it
+    // does not send the owner to a fresh start.
+    let named = &refusal["retained_source"];
+    assert_eq!(named["predecessor"], json!(predecessor), "{refusal}");
+    assert_eq!(named["commit"], json!(request.base.hex), "{refusal}");
+    assert_eq!(named["retention_handle"], json!(lost), "{refusal}");
+    let again = request.recovered_base_handle();
+    assert_eq!(named["recovery_handle"], json!(again), "{refusal}");
+    let branch = aq_delivery::commands::task_branch(task);
+    assert_eq!(named["task_ref"], json!(branch), "{refusal}");
+    let shown = (readiness["reasons"].as_array().unwrap().iter())
+        .find(|r| r["code"] == "source_observation")
+        .cloned()
+        .unwrap_or_else(|| panic!("{readiness}"));
+    let message = shown["message"].as_str().unwrap();
+    for exact in [
+        &request.base.hex,
+        &lost.to_string(),
+        &again.to_string(),
+        &branch,
+    ] {
+        assert!(message.contains(exact.as_str()), "{exact}: {shown}");
+    }
+    assert!(message.contains("no fresh=true retry is needed"), "{shown}");
 }
