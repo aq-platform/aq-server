@@ -9,7 +9,7 @@ const B: &str = "cccccccccccccccccccccccccccccccccccccccc";
 impl ReapprovalFixture {
     /// Advance the target's configured head to `oid`: the synthetic peer now
     /// retains it and the target policy resolves to it, as after main moves.
-    async fn advance(&mut self, oid: &str) {
+    pub(super) async fn advance(&mut self, oid: &str) {
         *self.fixture.head.lock().unwrap() = oid.to_owned();
         let state = &mut self.fixture.c.env.env.state;
         let config = Arc::make_mut(&mut state.config);

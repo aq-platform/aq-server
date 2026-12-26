@@ -41,6 +41,7 @@ struct Fixture {
     token: String,
     target: Uuid,
     repository: Uuid,
+    git_binding: Arc<std::sync::Mutex<(Uuid, i64)>>,
     /// The sibling's current configured head; the peer retains it as well as
     /// the original pin, so a test can advance the target past a stored pin.
     head: Arc<std::sync::Mutex<String>>,
@@ -121,6 +122,8 @@ async fn setup(share: Option<&str>) -> Fixture {
     let listener = tokio::net::UnixListener::bind(&retention.git_socket).unwrap();
     let head = Arc::new(std::sync::Mutex::new("a".repeat(40)));
     let current = head.clone();
+    let git_binding = Arc::new(std::sync::Mutex::new((repository, 1)));
+    let git_current = git_binding.clone();
     let git = tokio::spawn(async move {
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -130,6 +133,7 @@ async fn setup(share: Option<&str>) -> Fixture {
                 .await
                 .unwrap();
             let request: Value = serde_json::from_str(&line).unwrap();
+            let (repository, generation) = *git_current.lock().unwrap();
             if request["repository_id"] != json!(repository) {
                 let mut upstream = tokio::net::UnixStream::connect(&original_socket)
                     .await
@@ -145,7 +149,7 @@ async fn setup(share: Option<&str>) -> Fixture {
             }
             let result = match request["operation"].as_str().unwrap() {
                 // A binding edit of the sibling verifies its repository again.
-                "repo.show" => json!({"repository_id":repository,"binding_generation":1,
+                "repo.show" => json!({"repository_id":repository,"binding_generation":generation,
                     "mode":"central","object_format":"sha1"}),
                 "inspect" => json!({"oid":request["params"]["oid"],
                     "tree":{"algorithm":"sha1","hex":"b".repeat(40)}}),
@@ -160,7 +164,7 @@ async fn setup(share: Option<&str>) -> Fixture {
                         );
                     }
                     json!({"version":1,"id":request["params"]["handle_id"],
-                    "repository_id":repository,"binding_generation":1,"generation":1,"state":"active",
+                    "repository_id":repository,"binding_generation":generation,"generation":1,"state":"active",
                     "refs":refs,"release_operation":null,"release_reason":null})
                 }
                 other => panic!("unexpected sibling Git operation {other}"),
@@ -218,6 +222,7 @@ async fn setup(share: Option<&str>) -> Fixture {
         token,
         target,
         repository,
+        git_binding,
         head,
         git,
     }
@@ -541,10 +546,15 @@ impl ReapprovalFixture {
     /// `stale` moves the target binding to revision 2 after the request; a
     /// `workspace.share.request` share leaves the request pending owner review.
     async fn with(share: &str, stale: bool) -> Self {
+        Self::with_access(share, stale, "read").await
+    }
+
+    async fn with_access(share: &str, stale: bool, access: &str) -> Self {
         let fixture = setup(Some(share)).await;
         fixture.c.metadata.lock().unwrap()["aq:project_id"] =
             json!(fixture.c.env.lineage.project_id);
-        assert_eq!(request(&fixture, "read").await.0, 200);
+        let (status, body) = request(&fixture, access).await;
+        assert_eq!(status, 200, "{body}");
         let state = &fixture.c.env.env.state;
         let pool = &fixture.c.env.env.pool;
         let home = fixture.c.env.lineage.project_id;
