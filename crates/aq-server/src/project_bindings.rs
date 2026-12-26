@@ -258,6 +258,7 @@ async fn put_request(
         existing_receipt(&state.store.pool, actor_id, request.operation_id, &digest).await?
     {
         install_profiled_policies_after_commit(&state).await;
+        workspace::repin::recheck(&state, Some(id)).await;
         return Ok(receipt);
     }
     let observation = {
@@ -276,6 +277,7 @@ async fn put_request(
     )
     .await?;
     install_profiled_policies_after_commit(&state).await;
+    workspace::repin::recheck(&state, Some(id)).await;
     Ok(response)
 }
 async fn prepare_binding(
@@ -486,7 +488,7 @@ async fn mutate_locked(
     sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation) VALUES($1,$2,$3,$4,$5) ON CONFLICT(project_id) DO UPDATE SET revision=excluded.revision,binding=excluded.binding,validated_at_ms=excluded.validated_at_ms,binding_observation=excluded.binding_observation").bind(id).bind(record.revision as i64).bind(serde_json::to_value(&record.binding).unwrap()).bind(validated).bind(serde_json::to_value(&observation).unwrap()).execute(&mut *tx).await.map_err(db)?;
     sqlx::query("INSERT INTO project_execution_binding_history(project_id,revision,record,actor_id,created_at_ms) VALUES($1,$2,$3,$4,$5)").bind(id).bind(record.revision as i64).bind(&value).bind(actor).bind(now).execute(&mut *tx).await.map_err(db)?;
     if !disable {
-        workspace::repin(tx, &record).await?;
+        workspace::repin::revision(tx, &record).await?;
     }
     let response = json!({"operation_id":op,"record":record,"disposition":if disable{"disabled"}else{"bound"}});
     sqlx::query("INSERT INTO project_execution_operations(actor_id,operation_id,payload_digest,response) VALUES($1,$2,$3,$4)").bind(actor).bind(op).bind(digest).bind(&response).execute(&mut *tx).await.map_err(db)?;

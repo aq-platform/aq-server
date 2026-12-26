@@ -79,6 +79,7 @@ async fn pass(state: &AppState, operations: &ServerDelivery) {
             tracing::warn!(%error, "main sync pass deferred");
         }
     }
+    crate::project_bindings::workspace::repin::recheck(state, None).await;
     // Checks also cover task-limited and immutable-source projects: neither
     // should hide an unhealthy default branch from its supervisor.
     let Some(commands) = operations.commands().await else {

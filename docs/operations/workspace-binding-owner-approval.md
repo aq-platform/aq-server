@@ -1,13 +1,17 @@
 # Task-scoped workspace binding reapproval
 
-Most binding edits need none of this. When a target binding changes and its
-repository and binding generation do not, AQ pins the approved read sources
-again by itself and decides pending requests again
-([Target project policy](task-workspaces.md#target-project-policy)). An owner
-reapproval is for what that leaves held on `workspace_expansion_binding_stale`
-(a read share the target withdrew or turned into a request), for a request
-that still needs its owner, and for moving an approved share to the target's
-current head.
+When a target binding changes and keeps its repository, AQ reevaluates read
+sources under the current sharing policy. Revision-only edits keep the commit.
+Generation changes move eligible read pins to the current configured head
+automatically, including during startup and periodic rechecks. A replacement
+repository or a write source pinned to an earlier generation requires a new
+`task.workspace.request`. A read pin whose sharing policy no longer allows
+access stays held until sharing is restored and AQ can recheck it or the task
+can make a new request. See [Target project policy](task-workspaces.md#target-project-policy).
+
+An owner reapproval can approve a pending read request, refresh an approved
+read share to the current head, or restore a stale read pin at the same
+repository and generation when the policy still lets the home project ask.
 
 A supervisor uses `question.ask` with its usual `project_id`, `task_id`,
 `operation_id`, `question`, `choices` and `recommended_choice`. Add

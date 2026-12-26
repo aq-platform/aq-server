@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 use std::{ffi::OsString, path::PathBuf, sync::OnceLock};
 use uuid::Uuid;
 
-pub use surface::Invocation;
+pub use surface::{Invocation, PLAYBOOK_WAIT_SLICE_MS};
 pub use typed::{
     Comment, Conversation, Knowledge, Message, Operation, Question, Settings, Task, Wait,
 };
