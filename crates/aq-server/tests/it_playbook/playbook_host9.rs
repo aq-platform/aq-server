@@ -295,6 +295,9 @@ mod adapters {
         /// While set, the attempt-count read inside a command does not answer
         /// (the transient `playbook_capacity_exhausted` of a busy store).
         pub unavailable: Mutex<bool>,
+        /// While set, the attempt-count read inside a command has no known
+        /// outcome (a store that does not answer in time, task 171e1ace).
+        pub unknown: std::sync::atomic::AtomicBool,
     }
     impl FakeRouting {
         /// The host's reads take `ms` of its clock from now on.
@@ -316,6 +319,9 @@ mod adapters {
             }
             if *self.unavailable.lock().unwrap() {
                 return Err(Error::Overloaded);
+            }
+            if self.unknown.load(Ordering::SeqCst) {
+                return Err(Error::Unknown);
             }
             Ok(*self.attempts.lock().unwrap())
         }
@@ -434,6 +440,7 @@ mod adapters {
             environments: Mutex::default(),
             read_cost: Mutex::default(),
             unavailable: Mutex::default(),
+            unknown: Default::default(),
         });
         let service = Service::new_host2(
             &f.state,
@@ -2275,6 +2282,7 @@ mod delivery {
             environments: Mutex::default(),
             read_cost: Mutex::default(),
             unavailable: Mutex::default(),
+            unknown: Default::default(),
         });
         let port = Arc::new(Port::default());
         let settle = Arc::new(Settle::default());

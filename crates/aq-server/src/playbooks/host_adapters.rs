@@ -400,6 +400,11 @@ impl Service {
         if let Some(cause) = cause.filter(|cause| !cause.recoverable()) {
             self.record_refusal_notice(&mut tx, intent, &cause).await?;
         }
+        // Recovery closed a delivery read that never answered: the engine
+        // cancels its run at that step (task 171e1ace).
+        if let Some(cause) = cause.filter(|_| intent.command.name == "work.read") {
+            self.read_closed(&mut tx, intent, &cause).await;
+        }
         tx.commit().await?;
         if let Some(cause) = cause {
             tracing::warn!(

@@ -305,6 +305,41 @@ pub async fn notify_supervisor(
     raised.await.map_err(|_| crate::Error::Unknown)
 }
 
+/// Raises the finding of a delivery run that ended at playbook step `step`
+/// because its `command` had no answer (task 171e1ace), on the same internal
+/// work failure path as [`notify_supervisor`]: once per task, command and
+/// step, with `words` naming the run and the cause. `Some` when this call
+/// raised it.
+pub async fn notify_run_closed(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    now_ms: i64,
+    (task, project): (uuid::Uuid, uuid::Uuid),
+    command: &str,
+    step: &str,
+    words: &str,
+) -> crate::Result<Option<uuid::Uuid>> {
+    use aq_internal_work::{Affected, Purpose, Reason, store};
+    let affected = Affected {
+        kind: "task".into(),
+        id: task.to_string(),
+        project_id: Some(project),
+    };
+    let cause = run_closed_cause(command, step);
+    let failure = store::FailureCause {
+        purpose: Purpose::PlaybookCall,
+        affected: &affected,
+        cause: &cause,
+    };
+    let raised = failure.record_in(tx, now_ms, (Reason::NoCandidate, words));
+    raised.await.map_err(|_| crate::Error::Unknown)
+}
+
+/// The internal-work failure cause of a delivery run that ended at `step`
+/// for want of a `command` answer ([`notify_run_closed`]).
+pub fn run_closed_cause(command: &str, step: &str) -> String {
+    format!("playbook_run_closed:{command}:{step}")
+}
+
 /// The recorded causes of the named intents the host refused or closed.
 pub async fn closed_causes(
     db: &mut sqlx::PgConnection,
