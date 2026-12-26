@@ -6,8 +6,9 @@ The server reads harness facts from one vendored copy of aq-worker's
 
 - The workspace dependency and crates.io patch select
   `vendor/aq-harness-catalog-0.1.6` at `=0.1.6`. All five files come from
-  aq-worker `1fb84d9f0e24b3f22d66178a7c20b228bfba3f50` (the head of the aq-worker harness cutover PR #411,
-  which re-lands aq-worker #379, #380 and #381 in one change), produced by that
+  aq-worker `1fb84d9f0e24b3f22d66178a7c20b228bfba3f50` (the head of the
+  aq-worker harness cutover PR #411, which re-lands aq-worker #379, #380 and
+  #381 in one change), produced by that
   revision's `scripts/vendor-harness-catalog.py`. They are byte-identical to
   its `aq-harness-catalog-0.1.6` release archive. Their sizes and SHA-256
   digests are in `vendor/aq-harness-catalog-0.1.6-source.json`. Catalog 0.1.6
@@ -29,10 +30,14 @@ The server reads harness facts from one vendored copy of aq-worker's
   protocol source and model-capability fixture. The official worker source
   candidate at `1fb84d9f0e24b3f22d66178a7c20b228bfba3f50` contains the same bytes.
 - Worker source: `vendor/aq-worker-source.tar.gz` is the `git archive` of the
-  same revision `1fb84d9f0e24b3f22d66178a7c20b228bfba3f50`, so the fixture workers that CI builds from it
-  (LFS custody, two-worker recovery, checkpoint runtime) bundle catalog 0.1.6
-  and advertise the recipes the server pins. The fixtures' Claude version
-  strings follow catalog 0.1.6 (Claude 2.1.357).
+  same revision, so the fixture workers that CI builds from it (LFS custody,
+  two-worker recovery, checkpoint runtime) bundle catalog 0.1.6 and advertise
+  the recipes the server pins. The profiled stack's CLI version and the
+  handoff fixture report Claude 2.1.357. The checkpoint qualification fixture
+  (`tools/qualification/managed_checkpoint_agent.py` in the worker archive)
+  still reports `2.1.318 (deterministic AQ qualification fixture)` at that
+  revision, so `scripts/checkpoint-runtime.py`, its probe and the
+  `checkpoint-template` stage keep that exact string.
 
 New launch IDs have no CLI versions and no legacy aliases. See the
 [PR description and rollout window](harness-catalog-pr-description.md).
@@ -112,26 +117,10 @@ setting. Keep all prior retained definitions and observations.
 ### Recipe exports
 
 `protocol/harness-catalog-rollout/v3/` holds the `aq-worker ms1-definitions`
-exports of aq-worker `1fb84d9f`, built without default features (image
-recipes) and with `provider_records` (bundle recipes):
-
-```sh
-cargo run -p aq-worker --locked --no-default-features --bin aq-worker -- ms1-definitions
-cargo run -p aq-worker --locked --no-default-features --features provider_records --bin aq-worker -- ms1-definitions
-```
-
-They match catalog 0.1.6 in both recipe modes. The v1 and v2 exports are
+exports of aq-worker `1fb84d9f`, built with `--no-default-features` (image
+recipes) and with `--no-default-features --features provider_records` (bundle
+recipes). They match catalog 0.1.6 in both recipe modes. The v1 and v2 exports are
 retained unchanged; v2 matches catalog 0.1.2 and 0.1.3.
-
-## Rollout
-
-This change is the aq-server half of the harness cutover, paired with
-aq-worker PR #411 (head `1fb84d9f`). It does not merge without the owner's
-explicit OK. Operator rollout of that worker revision (sandbox template,
-worker restage and node install) stays with the aq-worker side. Do not deploy
-a server built from this change before the fleet workers run `1fb84d9f`: workers
-on an older catalog advertise recipe digests this server refuses, so their
-native offers would be declined.
 
 The OpenCode Ollama and Magnitude route qualification bodies keep
 `cli_version` 1.18.35, matching the bytes that worker revision's node service
@@ -208,3 +197,13 @@ The [earlier Codex rollout pin record](codex-cli-0.177.3-rollout.md) preserves
 the release hashes and Definition exports for catalog 0.1.0. The current
 preparation families use the CLI pin from catalog 0.1.2. The historical
 one-hour dialect retains its original version rules and receipt digests.
+
+## Rollout
+
+This change is the aq-server half of the harness cutover, paired with
+aq-worker PR #411 (head `1fb84d9f`). It does not merge without the owner's
+explicit OK. Operator rollout of that worker revision (sandbox template,
+worker restage and node install) stays with the aq-worker side. Do not deploy
+a server built from this change before the fleet workers run `1fb84d9f`: workers
+on an older catalog advertise recipe digests this server refuses, so their
+native offers would be declined.
