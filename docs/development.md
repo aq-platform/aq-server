@@ -358,6 +358,17 @@ only real overload, with the retryable 503/429 each route already used:
 
 Playbook inspection no longer also takes the playbook work budget (2).
 
+The other playbook driver routes (`crates/aq-server/src/playbooks/api.rs`)
+have three lanes that refuse at once when full: run work (starts, admission
+retries, drive, recovery, installs: 2 at once), control (stop, revoke,
+cancel, deactivate: 2) and reads (every `GET`, such as `/api/playbooks/status`,
+`/bindings/{id}`, `/runs/{id}` and `/admissions/{id}`: 4). A read never takes a
+run-work place, so the deployment and run pages load while starts fill run
+capacity. A refusal is 429 `playbook_capacity_exhausted` with
+`Retry-After: 1` and a `reason` naming the lane: `run_capacity`,
+`read_capacity` or `control_capacity`. The inspection gate above answers
+`read_capacity`. These places bound requests, not how many runs execute.
+
 Terminal output uploads use four reserved database connections, a bounded admission
 queue, and a 3.75-second total request budget. Authentication and dispatch share
 the handler budget; output watermarks are committed together for a batch.

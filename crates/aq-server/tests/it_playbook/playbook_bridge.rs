@@ -1225,6 +1225,9 @@ async fn actual_http_renew_cancel_progress_while_real_mail_host_exhausts_bridge_
         .unwrap()
     });
     wait_locks(&pool, 2).await;
+    // The held drive takes a run place and the held admission read a read
+    // place. Reads have their own places (task 30bce1b4), so the status read
+    // still answers while the mail host holds the bridge work permits.
     assert_eq!(
         client
             .get(format!("http://{a}/api/playbooks/status"))
@@ -1232,7 +1235,7 @@ async fn actual_http_renew_cancel_progress_while_real_mail_host_exhausts_bridge_
             .await
             .unwrap()
             .status(),
-        429
+        200
     );
     let renewed = client
         .post(format!("http://{w}/v2/worker/renew"))
