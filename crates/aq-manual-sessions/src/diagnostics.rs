@@ -117,7 +117,8 @@ pub async fn order_worker_job(
         slot: Some(slot),
         archive_id,
     };
-    order(pool, actor, node, req).await?;
+    // A playbook runs as its namespace owner, so the job is the owner's.
+    order(pool, actor, None, node, req).await?;
     Ok(operation_id)
 }
 
@@ -128,11 +129,19 @@ async fn request(
     Json(req): Json<Request>,
 ) -> Result<Json<Value>> {
     let actor = (s.owner)(headers).await?;
-    let operation_id = order(&s.pool, actor, node, req).await?;
+    let supervisor = s.supervisor().map(|(id, _)| id);
+    let operation_id = order(&s.pool, actor, supervisor, node, req).await?;
     Ok(Json(json!({"operation_id":operation_id})))
 }
 
-async fn order(pool: &sqlx::PgPool, actor: Uuid, node: Uuid, req: Request) -> Result<Uuid> {
+/// `supervisor` is the global supervisor acting for the owner, if one is.
+async fn order(
+    pool: &sqlx::PgPool,
+    actor: Uuid,
+    supervisor: Option<Uuid>,
+    node: Uuid,
+    req: Request,
+) -> Result<Uuid> {
     valid_id(req.operation_id)?;
     if !req.valid() {
         return Err(bad(
@@ -182,7 +191,6 @@ async fn order(pool: &sqlx::PgPool, actor: Uuid, node: Uuid, req: Request) -> Re
         _ => None,
     };
     let boot = held_slot::identity(&mut tx, node).await?.1;
-    let supervisor = s.supervisor().map(|(id, _)| id);
     sqlx::query(
         "INSERT INTO worker_diagnostic_jobs
         (id,node_id,actor_id,kind,installer_sha256,slot,status,created_at_ms,updated_at_ms,slot_release_target,
