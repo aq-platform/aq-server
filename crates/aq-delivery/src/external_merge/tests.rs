@@ -606,3 +606,196 @@ fn replays_answer_as_a_delivery_aq_made_itself() {
         assert!(replay_completion(other, &recorded).is_none(), "{other}");
     }
 }
+
+/// Central aq-git over the scratch repository: `diff.patch` refuses any patch
+/// over [`MAX_PATCH_BYTES`], as aq-git does, and `diff.patch.paths` and the
+/// migration catalog read the repository path-scoped (when `scoped`).
+struct Limited<'a> {
+    repo: &'a Repo,
+    scoped: bool,
+}
+#[async_trait::async_trait]
+impl Lineage for Limited<'_> {
+    async fn contains(&self, ancestor: &str, descendant: &str) -> Result<bool> {
+        self.repo.contains(ancestor, descendant).await
+    }
+    async fn patch(&self, base: &str, target: &str) -> std::result::Result<Patch, PatchError> {
+        let patch = self.repo.patch(base, target).await?;
+        if patch.size > MAX_PATCH_BYTES {
+            return Err(PatchError::LimitExceeded {
+                limit: MAX_PATCH_BYTES,
+            });
+        }
+        Ok(patch)
+    }
+    async fn paths_patch(
+        &self,
+        base: &str,
+        target: &str,
+        mut paths: Vec<Vec<u8>>,
+    ) -> std::result::Result<(Patch, String), PatchError> {
+        if !self.scoped {
+            return Err(PatchError::Unsupported);
+        }
+        paths.sort_unstable();
+        paths.dedup();
+        let names: Vec<String> = paths
+            .iter()
+            .map(|p| String::from_utf8(p.clone()).unwrap())
+            .collect();
+        let mut args = vec!["--literal-pathspecs", "diff", "--binary", "--full-index"];
+        args.extend(["-M", base, target, "--"]);
+        args.extend(names.iter().map(String::as_str));
+        let bytes = git(self.repo.path(), &args).map_err(|_| PatchError::ObjectUnavailable)?;
+        assert!(
+            bytes.len() as u64 <= MAX_PATCH_BYTES,
+            "the scoped patch is bounded"
+        );
+        let mut selection = Sha256::new();
+        for path in &paths {
+            selection.update(path);
+            selection.update([0]);
+        }
+        let patch = Patch {
+            base: base.into(),
+            target: target.into(),
+            size: bytes.len() as u64,
+            sha256: hex::encode(Sha256::digest(&bytes)),
+            bytes,
+        };
+        Ok((patch, hex::encode(selection.finalize())))
+    }
+    async fn migrations(&self, commit: &str) -> std::result::Result<Vec<String>, PatchError> {
+        let dir = crate::delivered_ancestry::MIGRATIONS;
+        let listed = run(self.repo.path(), &["ls-tree", "--name-only", commit, dir]);
+        Ok(listed.lines().map(str::to_owned).collect())
+    }
+}
+
+const MIGRATION: &str = "crates/aq-server/migrations/";
+const OURS: &str = "CREATE TABLE ours(\n    id UUID PRIMARY KEY,\n    kind TEXT NOT NULL,\n    \
+                    recorded_at_ms BIGINT NOT NULL\n);\nCREATE INDEX ours_recorded ON ours(recorded_at_ms);";
+fn stamped(number: u32, body: &str) -> String {
+    format!("{body}\nUPDATE meta SET value='{number}' WHERE key='state_format_version';\n")
+}
+
+/// aq-server PR 1039 (task add07564): the retained result changed `lib.rs`
+/// and created migration 0010; main then gained a file far over the 4 MiB
+/// patch limit and its own 0010, and the task branch was updated with main,
+/// renumbering the result's migration to 0011, before the pull request merged.
+/// `edit` is a later edit of `lib.rs` on the updated branch, if any.
+fn over_limit(edit: Option<&str>) -> (Repo, String, String, String, String) {
+    let repo = Repo::new();
+    std::fs::create_dir_all(repo.path().join(MIGRATION)).unwrap();
+    let base = repo
+        .on("main")
+        .write("lib.rs", "one\n")
+        .write(
+            &format!("{MIGRATION}0009_start.sql"),
+            &stamped(9, "SELECT 9;"),
+        )
+        .commit();
+    let ours = format!("{MIGRATION}0010_ours.sql");
+    let retained = repo
+        .on("aq/task")
+        .write("lib.rs", "two\n")
+        .write(&ours, &stamped(10, OURS))
+        .commit();
+    let large: String = (0..200_000)
+        .map(|n| format!("line {n:08} of main\n"))
+        .collect();
+    assert!(large.len() as u64 > MAX_PATCH_BYTES);
+    repo.switch("main")
+        .write("large.txt", &large)
+        .write(
+            &format!("{MIGRATION}0010_theirs.sql"),
+            &stamped(10, "CREATE TABLE theirs();"),
+        )
+        .commit();
+    repo.switch("aq/task");
+    repo.merge("main");
+    run(
+        repo.path(),
+        &["mv", &ours, &format!("{MIGRATION}0011_ours.sql")],
+    );
+    repo.write(&format!("{MIGRATION}0011_ours.sql"), &stamped(11, OURS));
+    if let Some(edit) = edit {
+        repo.write("lib.rs", edit);
+    }
+    let head = repo.commit();
+    repo.switch("main");
+    let merge = repo.merge("aq/task");
+    (repo, base, retained, head, merge)
+}
+
+#[tokio::test]
+async fn f30f1e75_an_update_over_the_patch_limit_is_verified_path_scoped() {
+    let (repo, base, retained, head, merge) = over_limit(None);
+    let full = repo.patch(&retained, &head).await.unwrap();
+    assert!(
+        full.size > MAX_PATCH_BYTES,
+        "the fixture patch exceeds the limit"
+    );
+    let id = identity(&retained);
+    let scoped = Limited {
+        repo: &repo,
+        scoped: true,
+    };
+    let forge_at = || forge(Some(merged(1039, &head, &merge)));
+    let verdict = judge(forge_at(), &id, (&base, Some(&merge), None), &scoped);
+    let Verdict::Merged(m) = verdict.await.unwrap() else {
+        panic!("the provable merge should be delivered")
+    };
+    assert_eq!(
+        (m.fit, m.pull_request, m.merge_sha.as_str()),
+        (Fit::Updated, 1039, merge.as_str())
+    );
+    let patches = m.patches.unwrap();
+    assert_eq!(patches["source_base"], json!(base));
+    assert_eq!(
+        patches["original_paths_selection_sha256"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    assert_eq!(
+        patches["renumbered_migrations"],
+        json!([{"from":format!("{MIGRATION}0010_ours.sql"),"to":format!("{MIGRATION}0011_ours.sql"),
+            "from_number":10,"to_number":11}])
+    );
+
+    // Without a path-scoped read the merge is not provable: a typed refusal.
+    let unscoped = Limited {
+        repo: &repo,
+        scoped: false,
+    };
+    let verdict = judge(forge_at(), &id, (&base, Some(&merge), None), &unscoped).await;
+    let Verdict::Refused {
+        reason: why,
+        detail,
+    } = verdict.unwrap()
+    else {
+        panic!("an unreadable later patch proves nothing")
+    };
+    assert_eq!(why, UNVERIFIABLE);
+    assert_eq!(detail["why"], PatchError::Unsupported.to_string());
+    // The merge must still be on synced main.
+    let verdict = judge(forge_at(), &id, (&base, Some(&base), None), &scoped).await;
+    assert_eq!(reason(verdict.unwrap()), NOT_IN_SYNCED_MAIN);
+}
+
+#[tokio::test]
+async fn f30f1e75_a_change_lost_in_an_update_over_the_patch_limit_is_refused() {
+    for (edit, expected) in [("one\n", REVERTED), ("three\n", UNVERIFIABLE)] {
+        let (repo, base, retained, head, merge) = over_limit(Some(edit));
+        let scoped = Limited {
+            repo: &repo,
+            scoped: true,
+        };
+        let forge = forge(Some(merged(1039, &head, &merge)));
+        let id = identity(&retained);
+        let verdict = judge(forge, &id, (&base, Some(&merge), None), &scoped).await;
+        assert_eq!(reason(verdict.unwrap()), expected, "{edit:?}");
+    }
+}

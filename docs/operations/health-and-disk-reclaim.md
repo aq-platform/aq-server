@@ -20,6 +20,7 @@ command that clears it.
 | unpushed work not retained | A run with an agent turn was settled with its unpushed work given up | `health_lost_work_ms` (1 day, the window read) | Must stay at zero: read `attempt.activity` and `task.work`, file one fix task |
 | run ended with no result report | A started run with a turn stopped without a result report and was not cancelled | `health_lost_work_ms` | The same |
 | disk space low | The server's host or a worker machine has less free space | `health_disk_free_bytes` (64 GiB) | The reclaim below; `host.exec` for more |
+| disk space low (`central home`) | The host home disk has less free space | `health_home_disk_free_bytes` (64 GiB) | Periodic pre-deploy retention below; `host.exec` for more |
 | question pending on a closed task | A pending question whose task AQ completed after it was asked | none | `question.answer` |
 
 A playbook whose saved text is newer than its active run is the digest finding
@@ -58,7 +59,8 @@ The policy is in the order, so it is a Setting, not a host file:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `reclaim_dumps_kept` | 3 | Pre-deploy database dumps kept per dump directory; 0 keeps all |
+| `reclaim_dumps_kept` | 3 | Generic database dumps kept per dump directory; 0 keeps all |
+| `reclaim_predeploy_dumps_kept` | 5 | Release-script dumps kept periodically; current and previous deploy backups are also protected |
 | `reclaim_old_ms` | 1 day | A build folder goes when nothing in it was written for this long, and images older than this go; 0 keeps all |
 
 What the host may touch is in the host file, because only the host knows its
@@ -92,15 +94,16 @@ Known limits:
   a container volume on another disk than the worktrees and dumps (Docker
   Desktop keeps volumes and images on its own disk), a low container disk
   orders a reclaim of worktrees and dumps that cannot free it, and a low
-  worktree disk orders nothing. On such a host only `images` frees the disk
-  the server measures.
+  worktree disk needs the separate host home-disk sample. On such a host
+  only `images` frees the Docker disk.
 - The `images` example removes every image no container uses, tagged ones
   too, once it is older than `reclaim_old_ms`. That includes a previous
   release kept for a rollback and a locally built image nothing runs at the
   moment. Drop `--all` to remove only untagged images.
-- Dumps are kept by file time across a whole dump directory, its
-  subdirectories included; the reclaim does not know which dump a release
-  script still names as its rollback.
+- Generic dumps are kept by file time across a whole dump directory, its
+  subdirectories included. Release-script `agent_q-before-*.dump` files are
+  excluded and handled by [protected periodic retention](host-control.md#home-disk-and-pre-deploy-dump-retention)
+  using `reclaim_predeploy_dumps_kept` (default 5), including above disk thresholds.
 
 A worktree's `target` folder is deleted only when all of these hold:
 
