@@ -7,11 +7,13 @@
 //! attempt. That fetch is authorized only for a repository the reply lists for
 //! the same node ([`entitled`]).
 //!
-//! The report is stored per node ([`record`]). Routing reads it: a repository
-//! the node reports as still seeding is not admissible on that node, and a
-//! node that does not report it ready yields to an eligible peer that does
-//! for a bounded time ([`poll_gate`], read by the offer poll). The swarm page
-//! shows it per node.
+//! The report is stored per node ([`record`]), with each repository's seeding
+//! episode (when it started seeding and became ready) derived from successive
+//! reports. Routing reads it: a repository the node reports as still seeding
+//! is not admissible on that node (each such skip is counted on the episode),
+//! and a node that does not report it ready yields to an eligible peer that
+//! does for a bounded time ([`poll_gate`], read by the offer poll). The swarm
+//! page shows it per node.
 use crate::AppState;
 use crate::admin_api::ApiJson;
 use crate::error::{AppError, db};
@@ -132,18 +134,33 @@ async fn seeds(
     }))
 }
 
-/// Whether the store has the seeding table: a database at an older state
-/// format (a fixture profile, or a server mid-upgrade) has no reports, so
-/// routing and the swarm page see none and a report is not stored.
+/// Whether the store has the seeding table with its episode columns: a
+/// database at an older state format (a fixture profile, or a server
+/// mid-upgrade) has no reports, so routing and the swarm page see none and a
+/// report is not stored.
 async fn table_present(conn: &mut PgConnection) -> Result<bool, AppError> {
-    sqlx::query_scalar("SELECT to_regclass('node_repository_seeds') IS NOT NULL")
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(db)
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pg_attribute \
+         WHERE attrelid=to_regclass('node_repository_seeds') \
+         AND attname='last_excluded_at' AND NOT attisdropped)",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db)
 }
 
 /// Replaces the node's stored report with `reported` (the last entry of a
-/// repository named twice wins).
+/// repository named twice wins), keeping each repository's seeding episode:
+/// - first reported seeding: `seeding_started_at` is now, `ready_at` null;
+/// - first reported ready: `ready_at` is now, `seeding_started_at` null
+///   (unknown: it seeded before the server saw it);
+/// - seeding, then ready: `ready_at` is the first ready report;
+/// - ready, then seeding again: a new episode (start now, `ready_at` and the
+///   episode's seeding exclusions cleared);
+/// - the same state again: the times are kept.
+///
+/// A repository the report no longer lists is dropped, so reporting it again
+/// starts a new episode.
 pub async fn record(
     conn: &mut PgConnection,
     node: Uuid,
@@ -167,11 +184,23 @@ pub async fn record(
         .await
         .map_err(db)?;
     sqlx::query(
-        "INSERT INTO node_repository_seeds(node_id,repository_id,state,partial,bytes,reported_at) \
-         SELECT $1,r.id,r.state,r.partial,r.bytes,now() \
+        "INSERT INTO node_repository_seeds AS s(node_id,repository_id,state,partial,bytes,reported_at, \
+         seeding_started_at,ready_at) \
+         SELECT $1,r.id,r.state,r.partial,r.bytes,now(), \
+         CASE WHEN r.state='seeding' THEN now() END, CASE WHEN r.state='ready' THEN now() END \
          FROM unnest($2::uuid[],$3::text[],$4::bool[],$5::bigint[]) AS r(id,state,partial,bytes) \
          ON CONFLICT (node_id,repository_id) DO UPDATE SET state=excluded.state, \
-         partial=excluded.partial, bytes=excluded.bytes, reported_at=excluded.reported_at",
+         partial=excluded.partial, bytes=excluded.bytes, reported_at=excluded.reported_at, \
+         seeding_started_at=CASE WHEN s.state='ready' AND excluded.state='seeding' \
+         THEN excluded.reported_at ELSE s.seeding_started_at END, \
+         ready_at=CASE WHEN s.state=excluded.state THEN s.ready_at \
+         WHEN excluded.state='ready' THEN excluded.reported_at END, \
+         seeding_exclusions=CASE WHEN s.state='ready' AND excluded.state='seeding' \
+         THEN 0 ELSE s.seeding_exclusions END, \
+         first_excluded_at=CASE WHEN s.state='ready' AND excluded.state='seeding' \
+         THEN NULL ELSE s.first_excluded_at END, \
+         last_excluded_at=CASE WHEN s.state='ready' AND excluded.state='seeding' \
+         THEN NULL ELSE s.last_excluded_at END",
     )
     .bind(node)
     .bind(&ids)
@@ -193,6 +222,16 @@ pub struct Readiness {
     pub partial: bool,
     pub bytes: u64,
     pub reported_at_ms: u64,
+    /// The report that first showed the repository seeding in this episode;
+    /// `None` when it was first reported ready (or stored before episodes).
+    pub seeding_started_at_ms: Option<u64>,
+    /// The report that first showed it ready in this episode.
+    pub ready_at_ms: Option<u64>,
+    /// Offer polls routing skipped the repository on the node during this
+    /// episode because it was seeding ([`poll_gate`]), and the first and last.
+    pub seeding_exclusions: u64,
+    pub first_excluded_at_ms: Option<u64>,
+    pub last_excluded_at_ms: Option<u64>,
 }
 
 /// The current (younger than [`REPORT_TTL_SECS`]) reports of `nodes`, or of
@@ -205,9 +244,29 @@ pub async fn current(
     if !table_present(conn).await? {
         return Ok(Vec::new());
     }
-    let rows: Vec<(Uuid, Uuid, String, bool, i64, i64)> = sqlx::query_as(
+    // node, repository, state, partial, bytes, reported_at, then the
+    // episode: seeding_started_at, ready_at, exclusions, first and last.
+    type Row = (
+        Uuid,
+        Uuid,
+        String,
+        bool,
+        i64,
+        i64,
+        Option<i64>,
+        Option<i64>,
+        i64,
+        Option<i64>,
+        Option<i64>,
+    );
+    let ms = |t: Option<i64>| t.and_then(|t| u64::try_from(t).ok());
+    let rows: Vec<Row> = sqlx::query_as(
         "SELECT node_id,repository_id,state,partial,bytes, \
-         (extract(epoch FROM reported_at)*1000)::bigint \
+         (extract(epoch FROM reported_at)*1000)::bigint, \
+         (extract(epoch FROM seeding_started_at)*1000)::bigint, \
+         (extract(epoch FROM ready_at)*1000)::bigint, seeding_exclusions, \
+         (extract(epoch FROM first_excluded_at)*1000)::bigint, \
+         (extract(epoch FROM last_excluded_at)*1000)::bigint \
          FROM node_repository_seeds WHERE node_id=ANY($1) \
          AND ($2::uuid IS NULL OR repository_id=$2) \
          AND reported_at > now() - make_interval(secs => $3) \
@@ -221,20 +280,23 @@ pub async fn current(
     .map_err(db)?;
     Ok(rows
         .into_iter()
-        .map(
-            |(node_id, repository_id, state, partial, bytes, at)| Readiness {
-                node_id,
-                repository_id,
-                state: if state == "ready" {
-                    SeedState::Ready
-                } else {
-                    SeedState::Seeding
-                },
-                partial,
-                bytes: u64::try_from(bytes).unwrap_or(0),
-                reported_at_ms: u64::try_from(at).unwrap_or(0),
+        .map(|r| Readiness {
+            node_id: r.0,
+            repository_id: r.1,
+            state: if r.2 == "ready" {
+                SeedState::Ready
+            } else {
+                SeedState::Seeding
             },
-        )
+            partial: r.3,
+            bytes: u64::try_from(r.4).unwrap_or(0),
+            reported_at_ms: u64::try_from(r.5).unwrap_or(0),
+            seeding_started_at_ms: ms(r.6),
+            ready_at_ms: ms(r.7),
+            seeding_exclusions: u64::try_from(r.8).unwrap_or(0),
+            first_excluded_at_ms: ms(r.9),
+            last_excluded_at_ms: ms(r.10),
+        })
         .collect())
 }
 
@@ -297,7 +359,10 @@ pub async fn poll_gate(
     let reports = current_for_repository(&mut conn, repository).await?;
     let own = reports.iter().find(|r| r.node_id == node).map(|r| r.state);
     match own {
-        Some(SeedState::Seeding) => return Ok(Some("node_repository_seeding")),
+        Some(SeedState::Seeding) => {
+            record_exclusion(&mut conn, node, repository).await?;
+            return Ok(Some("node_repository_seeding"));
+        }
         Some(SeedState::Ready) => {
             preference::clear(node, repository);
             return Ok(None);
@@ -314,6 +379,26 @@ pub async fn poll_gate(
         return Ok(None);
     }
     Ok(preference::hold(node, repository, PREFER_READY_SECS).then_some("repository_ready_on_peer"))
+}
+
+/// Counts one offer poll that skipped `repository` on `node` because the node
+/// reports it seeding, on the node's current seeding episode.
+async fn record_exclusion(
+    conn: &mut PgConnection,
+    node: Uuid,
+    repository: Uuid,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "UPDATE node_repository_seeds SET seeding_exclusions=seeding_exclusions+1, \
+         first_excluded_at=coalesce(first_excluded_at,now()), last_excluded_at=now() \
+         WHERE node_id=$1 AND repository_id=$2 AND state='seeding'",
+    )
+    .bind(node)
+    .bind(repository)
+    .execute(&mut *conn)
+    .await
+    .map_err(db)?;
+    Ok(())
 }
 
 /// The current reports of every node for `repository`.
