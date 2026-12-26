@@ -4069,6 +4069,19 @@
         ],
         "additionalProperties": false
       },
+      "HumanRetainedSource": {
+        "description": "The retained source a replacement or handoff successor selected and could not read (task b56041f3): the predecessor attempt, its exact base `commit`, the `retention_handle` that should hold it, the `recovery_handle` AQ retains that commit again under once the original handle is released, and the predecessor's `task_ref`. Server records only.",
+        "type": "object",
+        "properties": {
+          "predecessor": { "type": "string", "format": "uuid" },
+          "commit": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" },
+          "retention_handle": { "type": "string", "format": "uuid" },
+          "recovery_handle": { "type": "string", "format": "uuid" },
+          "task_ref": { "type": "string", "minLength": 12, "maxLength": 255 }
+        },
+        "required": ["predecessor", "commit", "retention_handle"],
+        "additionalProperties": false
+      },
       "HumanGitRefusal": {
         "description": "The bounded part of an aq-git refusal of the Git operation named next to it: the aq-git error code (only `[a-z0-9_]{1,64}`; absent when Git sent none or another form) and the operation state the response carried (absent when the response omitted it, as aq-git does for a request it refused before journaling it). `retry_after_ms` is when AQ next asks Git for a followed branch it parked after a spent busy budget. Adapter messages and details are never kept.",
         "type": "object",
@@ -4432,6 +4445,9 @@
               },
               "git_refusal": {
                 "$ref": "#/components/schemas/HumanGitRefusal"
+              },
+              "retained_source": {
+                "$ref": "#/components/schemas/HumanRetainedSource"
               },
               "message": {
                 "type": "string",

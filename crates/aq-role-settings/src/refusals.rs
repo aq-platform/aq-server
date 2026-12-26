@@ -61,6 +61,9 @@ pub enum OfferRefusal {
         /// aq-git's bounded refusal of that operation.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         git_refusal: Option<SourceGitRefusal>,
+        /// The exact retained source a replacement's read could not use (task b56041f3).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retained_source: Option<RetainedSource>,
     },
     WorkspaceSourceUnavailable {
         detail: String,
@@ -296,6 +299,75 @@ pub struct SourceGitRefusal {
     pub retry_after_ms: Option<u64>,
 }
 
+/// The retained source a replacement (or handoff successor) selected and could not read
+/// (task b56041f3): the predecessor attempt, its exact base commit, the retention handle that
+/// should hold it, the handle AQ retains that commit again under once the original one lost it,
+/// and the predecessor's task branch. Server records only: ids, a commit id and a branch name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetainedSource {
+    pub predecessor: Uuid,
+    pub commit: String,
+    pub retention_handle: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_handle: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_ref: Option<String>,
+}
+impl RetainedSource {
+    /// A full SHA-1 commit id and a bounded branch name without control characters.
+    pub fn valid(&self) -> bool {
+        let commit = self.commit.len() == 40
+            && self
+                .commit
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        let task_ref = self.task_ref.as_ref().is_none_or(|r| {
+            r.starts_with("refs/heads/") && r.len() <= 255 && !r.chars().any(char::is_control)
+        });
+        commit && task_ref
+    }
+    fn branch(&self) -> &str {
+        self.task_ref
+            .as_deref()
+            .unwrap_or("the predecessor's task branch")
+    }
+    /// What is missing and the recovery AQ supports for `reason`, naming the exact objects.
+    /// None for a reason that is not about the retained source itself.
+    pub fn explain(&self, reason: SourceFailure) -> Option<String> {
+        let (p, c, h, b) = (
+            self.predecessor,
+            &self.commit,
+            self.retention_handle,
+            self.branch(),
+        );
+        let again = match self.recovery_handle {
+            Some(r) => format!("AQ retains it again under handle {r}"),
+            None => "AQ retains it again".to_owned(),
+        };
+        Some(match reason {
+            SourceFailure::RetainedObjectMismatch => format!(
+                "Retention handle {h} does not hold commit {c}, the retained base of attempt {p}. \
+                 Once that handle is released, {again} from central aq-git or {b}; a handle \
+                 holding another commit is never overwritten (see source.exports.show). Not a \
+                 lost base: no fresh=true retry is needed."
+            ),
+            SourceFailure::RetainedSourceUnrecoverable => format!(
+                "Commit {c}, the retained base of attempt {p}, is gone: handle {h} lost it, \
+                 central aq-git lacks it and {b} on the remote does not contain it. Push it to \
+                 {b} and the next poll retains it again; only if that is impossible, \
+                 task.retry with fresh=true starts from the current source."
+            ),
+            SourceFailure::CommitMismatch | SourceFailure::ExportMismatch => format!(
+                "{} Selected commit {c} (retained base of attempt {p}, handle {h}); the work \
+                 stays on {b}.",
+                reason.message()
+            ),
+            _ => return None,
+        })
+    }
+}
+
 /// Bounded source diagnostics. No adapter text or repository data is retained.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -387,6 +459,18 @@ impl SourceFailure {
                 "The replacement's retained base commit can no longer be recovered: its retention handle does not hold it and neither central aq-git nor the predecessor's task branch on the remote has it. AQ holds the task; task.retry with fresh=true starts it from the project's current source."
             }
         }
+    }
+
+    /// A refusal of the retained source itself: the selected commit or the handle that should
+    /// hold it. Such a refusal names that source ([`RetainedSource`]).
+    pub fn about_retained_source(self) -> bool {
+        matches!(
+            self,
+            Self::RetainedObjectMismatch
+                | Self::RetainedSourceUnrecoverable
+                | Self::CommitMismatch
+                | Self::ExportMismatch
+        )
     }
 
     pub fn node_wide(self) -> bool {
@@ -481,7 +565,14 @@ impl OfferRefusal {
                 "AQ is waiting to offer this task because {}.",
                 wait.message()
             ),
-            Self::SourceObservation { reason, .. } => reason.message().into(),
+            Self::SourceObservation {
+                reason,
+                retained_source,
+                ..
+            } => (retained_source.as_ref())
+                .filter(|r| r.valid())
+                .and_then(|r| r.explain(*reason))
+                .unwrap_or_else(|| reason.message().into()),
             Self::WorkspaceSourceUnavailable { detail } => detail.clone(),
             Self::RouteApprovalMissing => "Check that the level allows automatic routing and a candidate is approved for this route's risk and capabilities in Settings.".into(),
             Self::RouteToolUnavailable { tool, message } => message.clone().unwrap_or_else(|| format!(
@@ -1049,12 +1140,95 @@ mod tests {
             stage: None,
             git_operation_id: None,
             git_refusal: None,
+            retained_source: None,
         };
         assert_eq!(busy.shown(7)["reason"], "export_capacity_busy");
         assert!(busy.message().contains("No new reservation"));
         assert_eq!(
             SourceFailure::ExportCapacityBusy.code(),
             "source_export_capacity_busy"
+        );
+    }
+
+    /// Task b56041f3: a refused retained source names the exact commit, handle and task branch
+    /// and the recovery AQ supports, not a fresh start, unless the base is gone everywhere.
+    #[test]
+    fn a_refused_retained_source_names_the_exact_object_and_its_recovery() {
+        use super::{OfferRefusal, RetainedSource, SourceFailure};
+        use uuid::Uuid;
+        let (predecessor, handle, again) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let commit = "18f8fa484f6d4a9509648918f8c05c064b883a9f";
+        let retained = RetainedSource {
+            predecessor,
+            commit: commit.into(),
+            retention_handle: handle,
+            recovery_handle: Some(again),
+            task_ref: Some("refs/heads/aq/27ccd63b".into()),
+        };
+        let refusal = |reason| OfferRefusal::SourceObservation {
+            reason,
+            claim_id: None,
+            stage: Some("initial source read".into()),
+            git_operation_id: None,
+            git_refusal: None,
+            retained_source: Some(retained.clone()),
+        };
+        let mismatch = refusal(SourceFailure::RetainedObjectMismatch).message();
+        for named in [
+            commit,
+            &handle.to_string(),
+            &again.to_string(),
+            &predecessor.to_string(),
+            "refs/heads/aq/27ccd63b",
+        ] {
+            assert!(mismatch.contains(named), "{named}: {mismatch}");
+        }
+        assert!(mismatch.contains("Not a lost base"), "{mismatch}");
+        let gone = refusal(SourceFailure::RetainedSourceUnrecoverable).message();
+        assert!(
+            gone.contains(commit) && gone.contains("Push it to"),
+            "{gone}"
+        );
+        assert!(gone.contains("task.retry with fresh=true"), "{gone}");
+        // The work view bounds a reason's message to 512 characters, with the longest names.
+        let mut longest = retained.clone();
+        longest.task_ref = Some(format!("refs/heads/aq/{}", Uuid::new_v4()));
+        for reason in [
+            SourceFailure::RetainedObjectMismatch,
+            SourceFailure::RetainedSourceUnrecoverable,
+            SourceFailure::CommitMismatch,
+            SourceFailure::ExportMismatch,
+        ] {
+            let text = longest.explain(reason).unwrap();
+            assert!(text.chars().count() <= 512, "{reason:?}: {}", text.len());
+        }
+        // The stored form round-trips; a row without the field still reads.
+        let stored = serde_json::to_value(refusal(SourceFailure::RetainedObjectMismatch)).unwrap();
+        assert_eq!(stored["retained_source"]["commit"], commit);
+        let read: OfferRefusal = serde_json::from_value(stored).unwrap();
+        assert_eq!(read.message(), mismatch);
+        let legacy: OfferRefusal = serde_json::from_value(serde_json::json!({
+            "code":"source_observation", "reason":"retained_object_mismatch"
+        }))
+        .unwrap();
+        assert_eq!(
+            legacy.message(),
+            SourceFailure::RetainedObjectMismatch.message()
+        );
+        // An invalid record falls back to the bounded message.
+        let mut forged = retained.clone();
+        forged.commit = "not a commit".into();
+        let shown = OfferRefusal::SourceObservation {
+            reason: SourceFailure::RetainedObjectMismatch,
+            claim_id: None,
+            stage: None,
+            git_operation_id: None,
+            git_refusal: None,
+            retained_source: Some(forged),
+        };
+        assert_eq!(
+            shown.message(),
+            SourceFailure::RetainedObjectMismatch.message()
         );
     }
 
