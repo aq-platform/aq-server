@@ -128,6 +128,68 @@ pub fn description(code: &str) -> (&'static str, &'static str) {
             "Integrated checks needed",
             "The hold ends when the required integrated checks pass.",
         ),
+        "task_held" | "delivery_admission_held" | "supervisor_hold_followup" => (
+            "Task held for review",
+            "The hold ends when the responsible person resolves the issue.",
+        ),
+        "swarm_concurrency_limit_reached" => (
+            "Worker limit reached",
+            "AQ retries when capacity becomes available.",
+        ),
+        "provider_removed" | "swarm_intelligence_class_unavailable" => (
+            "Required service unavailable",
+            "AQ retries when the required service is available.",
+        ),
+        "harness_unavailable" => (
+            "Execution environment unavailable",
+            "AQ retries when an eligible worker provides the required environment.",
+        ),
+        "delivery_settlement_grant_required" => (
+            "Delivery approval needed",
+            "Delivery resumes when the required approval is granted.",
+        ),
+        "replacement_facts_pending" | "replacement_facts_ready" => (
+            "Preparing a replacement",
+            "The hold ends when AQ completes the replacement decision.",
+        ),
+        "graph_completion_identity_required" | "graph_completion_permission_required" => (
+            "Completion access needed",
+            "AQ retries completion when the required access is restored.",
+        ),
+        "graph_completion_receipt_pending" => (
+            "Checking completion",
+            "The hold ends when AQ reconciles the completion receipt.",
+        ),
+        "aq_merge_gate_withdrawal" => (
+            "Merge needs attention",
+            "Delivery resumes when the merge issue is resolved.",
+        ),
+        "owner_retry_pending" => (
+            "Retry in progress",
+            "The hold ends when AQ completes the retry decision.",
+        ),
+        "owner_retry_evidence_wait_expired" => (
+            "Retry needs attention",
+            "The hold ends when the missing retry evidence is resolved.",
+        ),
+        "owner_question_pending" => (
+            "Waiting for an answer",
+            "Work resumes when the question is answered.",
+        ),
+        "closure_does_not_prove_nonstart"
+        | "closed_launch_settlement_pending"
+        | "stopped_result_recovery_pending" => (
+            "Recovering the previous attempt",
+            "The hold ends when AQ reconciles the previous attempt.",
+        ),
+        "stopped_source_not_found" => (
+            "Saved work was not found",
+            "The hold ends when the saved work is recovered or the task is retried with authorization.",
+        ),
+        "launch_overdue" => (
+            "Attempt did not start",
+            "The hold ends when the attempt starts or its launch is reconciled.",
+        ),
         _ => (
             "Task needs attention",
             "The hold ends when its underlying issue is resolved.",
@@ -151,6 +213,52 @@ pub fn describe(reason: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn schema_hold_codes_have_descriptions() {
+        let schema: Value =
+            serde_json::from_str(include_str!("../../../protocol/human-graph/v1/schema.json"))
+                .unwrap();
+        let definitions = &schema["components"]["schemas"];
+        for name in [
+            "HumanHoldReason",
+            "HumanRoleHoldReason",
+            "HumanLevelHoldReason",
+            "HumanOfferRefusalReason",
+            "HumanAdmissionWait",
+            "HumanHarnessUnavailable",
+            "HumanResultHoldReason",
+            "HumanDeliveryHoldReason",
+            "HumanMergeGateWithdrawalReason",
+            "HumanOwnerRetryWait",
+            "HumanOwnerQuestionWait",
+            "HumanAttemptRecoveryWait",
+            "HumanSupervisorFollowup",
+        ] {
+            let definition = &definitions[name];
+            let mut variants = vec![definition];
+            if let Some(items) = definition["oneOf"].as_array() {
+                variants.extend(items);
+            }
+            for variant in variants {
+                let code = &variant["properties"]["code"];
+                let codes = code["enum"].as_array().cloned().unwrap_or_else(|| {
+                    code["const"]
+                        .as_str()
+                        .map(|s| vec![json!(s)])
+                        .unwrap_or_default()
+                });
+                for code in codes {
+                    let code = code.as_str().unwrap();
+                    let (label, ends) = description(code);
+                    assert_ne!(label, "Task needs attention", "{name}: {code}");
+                    assert!(
+                        !label.is_empty() && !label.contains('_') && ends.ends_with('.'),
+                        "{code}"
+                    );
+                }
+            }
+        }
+    }
     #[test]
     fn hold_codes_have_safe_descriptions() {
         for code in [

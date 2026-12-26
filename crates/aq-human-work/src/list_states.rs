@@ -245,7 +245,7 @@ mod tests {
         assert_eq!(
             reason(&stopped),
             Some(
-                json!({"code":"stopped_source_not_found","label":"Task needs attention","ends_when":"The hold ends when its underlying issue is resolved."})
+                json!({"code":"stopped_source_not_found","label":"Saved work was not found","ends_when":"The hold ends when the saved work is recovered or the task is retried with authorization."})
             )
         );
         stopped["reasons"].as_array_mut().unwrap().pop();
