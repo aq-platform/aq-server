@@ -18,26 +18,115 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 mod artifacts;
+#[cfg(test)]
+mod capacity_tests;
+
+/// Places per lane. Run work (starts, admission retries, drives, recovery,
+/// installs) keeps its two places: this gate is not what bounds how many
+/// runs execute, the engine is. Reads have places of their own, so a page
+/// that reads a deployment or a run never waits on, or uses up, run work
+/// (task 30bce1b4).
+const WORK_PLACES: usize = 2;
+const CONTROL_PLACES: usize = 2;
+const READ_PLACES: usize = 4;
 
 struct Budget {
     work: Semaphore,
     control: Semaphore,
+    read: Semaphore,
+}
+impl Budget {
+    fn new() -> Self {
+        Self {
+            work: Semaphore::new(WORK_PLACES),
+            control: Semaphore::new(CONTROL_PLACES),
+            read: Semaphore::new(READ_PLACES),
+        }
+    }
+}
+/// The lane a refused request waited for, as the `reason` of its
+/// `playbook_capacity_exhausted` answer: `run_capacity` refuses run work,
+/// `read_capacity` a read, `control_capacity` a stop, revoke or cancel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Lane {
+    Run,
+    Read,
+    Control,
+}
+impl Lane {
+    fn of(request: &Request) -> Self {
+        let path = request.uri().path();
+        let control = path.ends_with("/revoke")
+            || path.ends_with("/cancel")
+            || path.ends_with("/stop")
+            || path.ends_with("/deactivate");
+        let read = matches!(
+            *request.method(),
+            axum::http::Method::GET | axum::http::Method::HEAD
+        );
+        match (control, read) {
+            (true, _) => Self::Control,
+            (false, true) => Self::Read,
+            (false, false) => Self::Run,
+        }
+    }
+    pub(super) fn reason(self) -> &'static str {
+        match self {
+            Self::Run => "run_capacity",
+            Self::Read => "read_capacity",
+            Self::Control => "control_capacity",
+        }
+    }
+}
+/// Seconds a refused caller waits before it retries (`Retry-After`).
+const RETRY_AFTER_SECS: &str = "1";
+/// 429 `playbook_capacity_exhausted`, refused before anything was done: the
+/// lane that was full as `reason`, and when to retry as `Retry-After`.
+pub(super) fn capacity_refused(lane: Lane) -> Response {
+    let reason = lane.reason();
+    let message = match lane {
+        Lane::Run => {
+            "Every place for starting or driving playbook runs is taken. Nothing was started; retry after the Retry-After delay."
+        }
+        Lane::Read => {
+            "Every place for reading playbooks is taken. Nothing changed; retry after the Retry-After delay."
+        }
+        Lane::Control => {
+            "Every place for stopping or cancelling playbook work is taken. Nothing changed; retry after the Retry-After delay."
+        }
+    };
+    let body = json!({
+        "code": Error::Overloaded.to_string(),
+        "disposition": "refused",
+        "retryable": true,
+        "reason": reason,
+        "message": message,
+    });
+    let mut response = (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response();
+    response.headers_mut().insert(
+        axum::http::header::RETRY_AFTER,
+        axum::http::HeaderValue::from_static(RETRY_AFTER_SECS),
+    );
+    response
 }
 async fn gate(State(budget): State<Arc<Budget>>, request: Request, next: Next) -> Response {
-    let path = request.uri().path();
-    let control = path.ends_with("/revoke")
-        || path.ends_with("/cancel")
-        || path.ends_with("/stop")
-        || path.ends_with("/deactivate");
-    let budget = if control {
-        &budget.control
-    } else {
-        &budget.work
+    let lane = Lane::of(&request);
+    let places = match lane {
+        Lane::Run => &budget.work,
+        Lane::Read => &budget.read,
+        Lane::Control => &budget.control,
     };
-    let Ok(_permit) = budget.try_acquire() else {
-        return Error::Overloaded.into_response();
+    let Ok(_permit) = places.try_acquire() else {
+        return capacity_refused(lane);
     };
     next.run(request).await
+}
+/// The driver routes behind their per-lane places.
+fn budgeted<S: Clone + Send + Sync + 'static>(routes: Router<S>) -> Router<S> {
+    routes.layer(middleware::from_fn_with_state(
+        Arc::new(Budget::new()),
+        gate,
+    ))
 }
 fn driver_routes() -> Router<AppState> {
     Router::new()
@@ -90,15 +179,7 @@ pub(crate) fn unmounted_routes() -> Router<AppState> {
 }
 
 pub fn routes(driver: Arc<Driver>) -> Router<AppState> {
-    driver_routes()
-        .layer(Extension(driver.clone()))
-        .layer(middleware::from_fn_with_state(
-            Arc::new(Budget {
-                work: Semaphore::new(2),
-                control: Semaphore::new(2),
-            }),
-            gate,
-        ))
+    budgeted(driver_routes().layer(Extension(driver.clone())))
         // Inspection reads have their own queued gate, not the work budget.
         .merge(super::inspection::routes(driver))
 }
