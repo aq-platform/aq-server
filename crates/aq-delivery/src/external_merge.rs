@@ -229,6 +229,33 @@ pub async fn task_branch_merge(
     })
 }
 
+/// Task 20618c9d: whether pull request `number` of the project's repository
+/// is merged into the protected base, read on the forge. It proves nothing
+/// about which change merged; a pause that waits for the merge ends on it.
+/// An unreadable forge is an error, never a verdict.
+pub async fn pull_request_merged(
+    delivery: &Delivery,
+    target: &DeliveryTarget,
+    number: u64,
+) -> Result<bool> {
+    let github = delivery.forge();
+    let protection = github
+        .base_protection(&target.github, &target.default_branch)
+        .await
+        .map_err(forge)?;
+    if !protection.protected {
+        return Ok(false);
+    }
+    let pr = match github.pull_request(&target.github, number).await {
+        Ok(pr) => pr,
+        Err(crate::github::GitHubApiError::NotFound) => return Ok(false),
+        Err(error) => return Err(forge(error)),
+    };
+    Ok(pr.number == number
+        && pr.state == PullRequestState::Merged
+        && pr.base_branch == target.default_branch)
+}
+
 /// Observe the scoped protected merge. Callers must prove which change it delivered.
 pub(crate) async fn find(
     delivery: &Delivery,
