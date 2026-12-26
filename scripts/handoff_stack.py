@@ -42,7 +42,7 @@ import handoff_scenarios as hs
 ROOT = hs.ROOT
 TEMPLATE_TARGET = "handoff-template"
 RUNTIME_TARGET = "checkpoint-runtime"
-TEMPLATE_VERSION = "2.1.318 (deterministic AQ handoff fixture)"
+TEMPLATE_VERSION = "2.1.357 (deterministic AQ handoff fixture)"
 # Programs the nodes run, as the runtime image installs them.
 PROGRAMS = {"aq-worker": "/usr/local/bin/aq-worker", "aq-session-host": "/usr/local/bin/aq-session-host",
             "aq-agent": "/usr/local/bin/aq-agent", "tmux": "/usr/local/bin/tmux", "aq-git": "/usr/local/bin/aq-git"}
