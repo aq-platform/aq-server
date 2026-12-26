@@ -430,7 +430,11 @@ pub(crate) fn workspace_files_with_callables(
     put(draft::RECORD_FILE, pretty(&compiler_record)?);
     put(draft::CATALOG_FILE, pretty(&catalog_for(record, catalog)?)?);
     put(draft::FACTS_FILE, pretty(facts)?);
-    put("GUIDE.md", docs::GUIDE.to_owned());
+    put(
+        "GUIDE.md",
+        format!("{}\n{}", docs::GUIDE, include_str!("carry-cases.md")),
+    );
+    put("carry-cases.py", include_str!("carry-cases.py").to_owned());
     put("LANGUAGE.md", docs::LANGUAGE.to_owned());
     let mut notes = catalog_notes(record, catalog)?;
     if record.id == crate::builtin::ROUTING {
@@ -559,6 +563,8 @@ mod tests {
         for path in ["GUIDE.md", "LANGUAGE.md", "CATALOG.md", "facts.json"] {
             assert!(files.contains_key(path), "{path}");
         }
+        assert!(files["GUIDE.md"].contains("Carry cases across a command contract change"));
+        assert_eq!(files["carry-cases.py"], include_str!("carry-cases.py"));
         assert!(files["CATALOG.md"].contains("work.read"));
         assert!(!files["CATALOG.md"].contains("work.route"));
         assert!(!files.contains_key("FORMAT.md"));
