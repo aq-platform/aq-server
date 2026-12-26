@@ -646,6 +646,41 @@ refusals. If interrupted while creating the PR, replay that operation to
 recover its opening; another operation is refused as
 `pull_request_opening_pending` until the original finishes.
 
+### Delivery opens it by itself after a closed pull request
+
+Task 706e4c5a (live: aq-worker task efdb55e6): AQ closed PR #404 when the
+task restarted, the restarted attempt republished the task branch, and no pull
+request was opened for it. Delivery held the result as `pull_request_closed`
+until the global supervisor ran `result.pull_request.open` (#406).
+
+Now delivery recovers this itself. On every delivery pass
+(`collect_result_ready`), the host looks for results held `pull_request_closed`
+that are still their task's current result. For each one, it runs the same
+opening as `result.pull_request.open`, with these differences:
+
+- The operation ID is fixed for the result and the recorded PR number, and the
+  actor is delivery's own fixed actor. The receipt's request carries
+  `"automatic": true`. Every later pass or replay of the same decision reuses
+  that operation. A crash between the forge create and the database receipt is
+  recovered on the next pass by finding the open PR, so a replay never opens a
+  second PR.
+- A recorded PR that merged is refused as `recorded_pull_request_merged`.
+  Recovering a merged PR needs the manual command.
+- Delivery opens a PR only when the recorded PR closed without merging and
+  the task branch is at the exact retained head, which means it was
+  republished. All of the manual command's refusals still apply:
+  `result_head_already_on_target`, `open_pull_request_exists`,
+  `task_branch_head_differs_from_retained_result`, `result_not_published`
+  and `pull_request_opening_pending`.
+
+When the PR opens, delivery records its number on the task, clears the
+`pull_request_closed` hold and logs `delivery opened a fresh pull request for
+a closed one` under `aq_delivery_dispatch`. The next announcement of the
+result goes on to checks, merge queue admission and settlement. A refusal is
+recorded once as that operation's receipt and is not retried. The hold and the
+supervisor notification stay as before, and `result.pull_request.open` with a
+fresh `operation_id` remains the manual recovery.
+
 ## Record a pull request merged outside delivery
 
 Migration 0228 (task d5ea8d9f). A supervisor or operator sometimes restores

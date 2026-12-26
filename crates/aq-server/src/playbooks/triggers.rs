@@ -202,6 +202,11 @@ impl Service {
         }
         let Ok(now) = self.now() else { return };
         self.settle_recorded_merges(now).await;
+        // Task 706e4c5a: a republished branch whose only PR closed unmerged.
+        match self.settlement.reopen_closed_pull_requests(now).await {
+            Ok(results) => results.iter().for_each(|result| tracing::info!(target: DISPATCH_TARGET, %result, "delivery opened a fresh pull request for a closed one")),
+            Err(error) => tracing::warn!(target: DISPATCH_TARGET, %error, "closed pull requests not reopened"),
+        }
     }
     /// Task a013e310: a result whose merge a still running playbook merge
     /// recorded is settled from that merge, and the operation then closes.

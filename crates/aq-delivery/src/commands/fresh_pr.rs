@@ -15,6 +15,19 @@ impl Delivery {
         id: &Identity,
         number: u64,
     ) -> Result<Option<&'static str>> {
+        self.fresh_refusal(target, id, number, Opening::Manual)
+            .await
+    }
+
+    /// [`Self::fresh_pull_request_refusal`]; an automatic opening also
+    /// refuses a recorded pull request that merged.
+    async fn fresh_refusal(
+        &self,
+        target: &DeliveryTarget,
+        id: &Identity,
+        number: u64,
+        opening: Opening,
+    ) -> Result<Option<&'static str>> {
         let repo = &target.github;
         let old = self
             .github
@@ -23,6 +36,12 @@ impl Delivery {
             .map_err(|e| DeliveryError::forge(&e))?;
         if old.number == number && old.state == PullRequestState::Open {
             return Ok(Some("open_pull_request_exists"));
+        }
+        if opening == Opening::Automatic
+            && old.number == number
+            && old.state == PullRequestState::Merged
+        {
+            return Ok(Some("recorded_pull_request_merged"));
         }
         if old.number != number || !super::finished_elsewhere(&old, &id.head, None) {
             return Ok(Some("recorded_pull_request_not_finished_elsewhere"));
@@ -78,6 +97,113 @@ impl Delivery {
     }
 }
 
+/// Who asked for a fresh pull request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Opening {
+    /// `result.pull_request.open` by an owner or supervisor.
+    Manual,
+    /// Delivery itself, for a result held `pull_request_closed`.
+    Automatic,
+}
+
+/// The fixed actor of delivery's own openings ([`open_after_closed_pull_request`]).
+pub fn automatic_opening_actor() -> Uuid {
+    Uuid::new_v5(
+        &Uuid::NAMESPACE_OID,
+        b"aq.delivery.closed-pull-request.actor",
+    )
+}
+
+/// The one operation delivery uses to replace `previous`, the task's recorded
+/// pull request, for result `report`. Every pass and replay reuses it.
+pub fn automatic_opening_operation(report: Uuid, previous: u64) -> Uuid {
+    Uuid::new_v5(
+        &report,
+        format!("aq.delivery.closed-pull-request/{previous}").as_bytes(),
+    )
+}
+
+/// A result delivery holds `pull_request_closed` that may need a fresh PR.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClosedPullRequestHold {
+    pub project_id: Uuid,
+    pub repository_id: Uuid,
+    pub report_id: Uuid,
+    pub revision: String,
+    pub previous_pull_request: u64,
+}
+
+/// Results held `pull_request_closed` that are their task's current result
+/// and whose recorded pull request has no finished automatic opening yet, in
+/// random order so a result that keeps failing does not starve the others.
+/// An interrupted opening (no response) stays listed so it is recovered.
+pub async fn closed_pull_request_holds(
+    pool: &PgPool,
+    limit: i64,
+) -> Result<Vec<ClosedPullRequestHold>> {
+    let rows: Vec<(Uuid, String, String, String, i64)> = sqlx::query_as(
+        "SELECT d.result_id,r.report_digest,l.execution_spec#>>'{lifecycle,project_id}',
+           l.execution_spec#>>'{source,repository_id}',pr.number
+         FROM delivery_decisions d
+         JOIN delivery_pull_requests pr ON pr.task_id=d.task_id
+         JOIN profiled_result_reports r ON r.report_id=d.result_id
+         JOIN profiled_result_heads h ON h.attempt_id=r.attempt_id AND h.report_id=r.report_id
+         JOIN execution_attempts a ON a.attempt_id=r.attempt_id AND a.task_id=d.task_id AND a.holds_task
+         JOIN profiled_launches l ON l.attempt_id=r.attempt_id
+         WHERE d.decision='held' AND d.reason='pull_request_closed'
+           AND NOT EXISTS(SELECT 1 FROM retained_pull_request_openings o
+             WHERE o.report_id=d.result_id AND o.response IS NOT NULL
+               AND o.request->>'automatic'='true'
+               AND o.prepared->>'previous_pull_request'=pr.number::text)
+         ORDER BY random() LIMIT $1",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(report_id, revision, project, repository, number)| {
+            Some(ClosedPullRequestHold {
+                project_id: Uuid::parse_str(&project).ok()?,
+                repository_id: Uuid::parse_str(&repository).ok()?,
+                report_id,
+                revision,
+                previous_pull_request: u64::try_from(number).ok()?,
+            })
+        })
+        .collect())
+}
+
+/// Delivery's own recovery of a result held `pull_request_closed`: when the
+/// task's only recorded pull request closed without merging and the task
+/// branch was republished at the exact result head, open a fresh pull request
+/// against the protected target, record it on the task and clear the hold, as
+/// [`open_retained_pull_request`] does. It applies the same refusals, plus
+/// `recorded_pull_request_merged`, under one operation per recorded pull
+/// request ([`automatic_opening_operation`]), so a replay or an interrupted
+/// create never opens a second pull request.
+pub async fn open_after_closed_pull_request(
+    pool: &PgPool,
+    delivery: &Delivery,
+    target: &DeliveryTarget,
+    id: &Identity,
+    previous: u64,
+    now_ms: i64,
+) -> Result<Value> {
+    let operation = automatic_opening_operation(id.report_id, previous);
+    let actor = automatic_opening_actor();
+    open(
+        pool,
+        delivery,
+        target,
+        id,
+        (operation, actor),
+        now_ms,
+        Opening::Automatic,
+    )
+    .await
+}
+
 /// Owner/global supervisor/project supervisor recovery. Persist intent before
 /// creating a PR, then recover an interrupted create by finding the open PR.
 /// The admission lock orders this operation against normal delivery and holds.
@@ -89,6 +215,27 @@ pub async fn open_retained_pull_request(
     operation: Uuid,
     actor: Uuid,
     now_ms: i64,
+) -> Result<Value> {
+    open(
+        pool,
+        delivery,
+        target,
+        id,
+        (operation, actor),
+        now_ms,
+        Opening::Manual,
+    )
+    .await
+}
+
+async fn open(
+    pool: &PgPool,
+    delivery: &Delivery,
+    target: &DeliveryTarget,
+    id: &Identity,
+    (operation, actor): (Uuid, Uuid),
+    now_ms: i64,
+    opening: Opening,
 ) -> Result<Value> {
     if operation.is_nil() || actor.is_nil() {
         return Err(DeliveryError::InvalidInput(
@@ -102,7 +249,10 @@ pub async fn open_retained_pull_request(
         project: id.project_id,
         task: id.task_id,
     };
-    let request = json!({"identity":id,"actor_id":actor,"target":target});
+    let mut request = json!({"identity":id,"actor_id":actor,"target":target});
+    if opening == Opening::Automatic {
+        request["automatic"] = json!(true);
+    }
     let mut tx = pool.begin().await?;
     task.lock(&mut tx).await?;
     let stored: Option<(Value, Option<Value>, Value)> = sqlx::query_as(
@@ -135,6 +285,15 @@ pub async fn open_retained_pull_request(
                 "result has another delivery decision",
             ));
         }
+        if opening == Opening::Automatic {
+            let held: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM delivery_decisions WHERE result_id=$1 AND decision='held' AND reason='pull_request_closed')")
+                .bind(id.report_id).fetch_one(&mut *tx).await?;
+            if !held {
+                return Err(DeliveryError::InvalidInput(
+                    "result is not held pull_request_closed",
+                ));
+            }
+        }
         let current = task.revision(&mut tx).await?;
         if current.result_id != Some(id.report_id) {
             return Err(DeliveryError::InvalidInput(
@@ -160,9 +319,7 @@ pub async fn open_retained_pull_request(
         } else if pending {
             Some("pull_request_opening_pending")
         } else if let Some(number) = prior.and_then(|n| u64::try_from(n).ok()) {
-            delivery
-                .fresh_pull_request_refusal(target, id, number)
-                .await?
+            delivery.fresh_refusal(target, id, number, opening).await?
         } else {
             Some("no_recorded_pull_request")
         };
