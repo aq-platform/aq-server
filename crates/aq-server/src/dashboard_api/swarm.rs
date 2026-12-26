@@ -253,6 +253,14 @@ async fn repositories(conn: &mut sqlx::PgConnection, data: &mut Swarm) -> Result
                     partial: r.partial,
                     bytes: r.bytes,
                     reported_at: super::service::timestamp(r.reported_at_ms)?,
+                    seeding_started_at: (r.seeding_started_at_ms)
+                        .map(super::service::timestamp)
+                        .transpose()?,
+                    ready_at: r.ready_at_ms.map(super::service::timestamp).transpose()?,
+                    seeding_exclusions: r.seeding_exclusions,
+                    last_seeding_exclusion_at: (r.last_excluded_at_ms)
+                        .map(super::service::timestamp)
+                        .transpose()?,
                 })
             })
             .collect::<Result<_>>()?;

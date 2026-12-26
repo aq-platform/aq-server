@@ -777,3 +777,77 @@ async fn swarm_lists_every_slot_holding_attempt_with_its_phase() {
     slots.assert_dashboard(&body);
     slots.assert_batch(&mut c).await;
 }
+
+/// dashboard.swarm `nodes[].repositories[]` carries each repository's seeding
+/// episode: `seeding_started_at` and `ready_at` (null when unknown) and the
+/// offer polls routing excluded it on the node while it was seeding.
+#[tokio::test]
+async fn swarm_shows_when_each_repository_started_seeding_and_became_ready() {
+    use aq_server::repository_seeds::{Reported, SeedState, record};
+    let f = common::profiled::fixture().await;
+    let pool = f.db.pool().await;
+    let node = f.node.node_id;
+    let (seeded, already) = (Uuid::new_v4(), Uuid::new_v4());
+    let entry = |repository_id, state| Reported {
+        repository_id,
+        state,
+        partial: true,
+        bytes: 4096,
+    };
+    let mut conn = pool.acquire().await.unwrap();
+    let first = [entry(seeded, SeedState::Seeding)];
+    record(&mut conn, node, &first).await.unwrap();
+    sqlx::query(
+        "UPDATE node_repository_seeds SET seeding_exclusions=3, \
+         first_excluded_at=now(), last_excluded_at=now() WHERE node_id=$1",
+    )
+    .bind(node)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let second = [
+        entry(seeded, SeedState::Ready),
+        entry(already, SeedState::Ready),
+    ];
+    record(&mut conn, node, &second).await.unwrap();
+    let app = aq_server::build_admin_router(f.state.clone());
+    let (status, body) = read(&app, "/api/v1/swarm").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let swarm: aq_dashboard_contract::Swarm =
+        serde_json::from_value(body["data"].clone()).expect("the contract decodes it");
+    let listed = (swarm.machines.iter())
+        .flat_map(|m| &m.nodes)
+        .find(|n| n.node.id == node)
+        .expect("the node is listed");
+    let find = |id| {
+        (listed.repositories.iter())
+            .find(|r| r.repository_id == id)
+            .unwrap_or_else(|| panic!("{id} listed: {body}"))
+    };
+    let seeded = find(seeded);
+    assert!(seeded.seeding_started_at.is_some() && seeded.ready_at.is_some());
+    assert!(seeded.seeding_started_at.as_ref().unwrap().0 <= seeded.ready_at.as_ref().unwrap().0);
+    assert_eq!(seeded.seeding_exclusions, 3);
+    assert!(seeded.last_seeding_exclusion_at.is_some());
+    let already = find(already);
+    assert!(already.seeding_started_at.is_none() && already.ready_at.is_some());
+    assert_eq!(already.seeding_exclusions, 0);
+    assert!(already.last_seeding_exclusion_at.is_none());
+    // Unknown times are published as null, not omitted.
+    let raw = (body["data"]["machines"].as_array().unwrap().iter())
+        .flat_map(|m| m["nodes"].as_array().unwrap())
+        .flat_map(|n| n["repositories"].as_array().unwrap())
+        .find(|r| r["repository_id"] == json!(already.repository_id))
+        .unwrap();
+    assert_eq!(raw["seeding_started_at"], Value::Null, "{raw}");
+    assert!(raw.as_object().unwrap().contains_key("seeding_started_at"));
+
+    // The pinned dashboard-read schema publishes both fields.
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../protocol/dashboard-read/v1/schema.json");
+    let schema: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let properties = &schema["$defs"]["NodeRepository"]["properties"];
+    for field in ["seeding_started_at", "ready_at", "seeding_exclusions"] {
+        assert!(properties.get(field).is_some(), "{field}: {properties}");
+    }
+}

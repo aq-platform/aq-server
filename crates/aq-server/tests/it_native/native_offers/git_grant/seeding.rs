@@ -386,3 +386,186 @@ async fn a_ready_node_is_offered_the_work_beside_a_ready_peer() {
     let (status, body) = poll_offered(&c).await;
     assert_eq!(status, 200, "{body}");
 }
+
+/// The node's stored episode of `repository`: state, seeding_started_at and
+/// ready_at (epoch ms), or `None` when no row is stored.
+type Episode = (String, Option<i64>, Option<i64>);
+async fn episode(c: &Case, repository: Uuid) -> Option<Episode> {
+    sqlx::query_as(
+        "SELECT state,(extract(epoch FROM seeding_started_at)*1000)::bigint, \
+         (extract(epoch FROM ready_at)*1000)::bigint \
+         FROM node_repository_seeds WHERE node_id=$1 AND repository_id=$2",
+    )
+    .bind(c.env.env.node)
+    .bind(repository)
+    .fetch_optional(&c.env.env.pool)
+    .await
+    .unwrap()
+}
+/// Moves the stored episode times of `repository` to fixed past instants, so a
+/// later report visibly keeps or replaces them.
+const STARTED_MS: i64 = 946_684_800_000; // 2000-01-01T00:00:00Z
+const READY_MS: i64 = 946_688_400_000; // an hour later
+async fn backdate(c: &Case, repository: Uuid) {
+    sqlx::query(
+        "UPDATE node_repository_seeds SET \
+         seeding_started_at=CASE WHEN seeding_started_at IS NOT NULL \
+         THEN to_timestamp($3::double precision/1000) END, \
+         ready_at=CASE WHEN ready_at IS NOT NULL THEN to_timestamp($4::double precision/1000) END \
+         WHERE node_id=$1 AND repository_id=$2",
+    )
+    .bind(c.env.env.node)
+    .bind(repository)
+    .bind(STARTED_MS as f64)
+    .bind(READY_MS as f64)
+    .execute(&c.env.env.pool)
+    .await
+    .unwrap();
+}
+fn entries(entries: &[(Uuid, &str)]) -> Value {
+    let list: Vec<Value> = (entries.iter())
+        .map(
+            |(id, state)| json!({"repository_id": id, "state": state, "partial": true, "bytes": 1}),
+        )
+        .collect();
+    Value::Array(list)
+}
+
+#[tokio::test]
+async fn a_seeding_episode_records_when_it_started_and_became_ready() {
+    let c = setup().await;
+    let repo = repository(&c);
+    let credential = c.env.env.credential.clone();
+    // First reported seeding: started now, not ready.
+    assert_eq!(seeds(&c, &credential, report(repo, "seeding")).await.0, 200);
+    let (state, started, ready) = episode(&c, repo).await.unwrap();
+    assert_eq!((state.as_str(), ready), ("seeding", None));
+    assert!(started.is_some());
+    backdate(&c, repo).await;
+    // Still seeding: the start is kept.
+    assert_eq!(seeds(&c, &credential, report(repo, "seeding")).await.0, 200);
+    assert_eq!(
+        episode(&c, repo).await.unwrap(),
+        ("seeding".into(), Some(STARTED_MS), None)
+    );
+    // First reported ready: ready now, the start kept.
+    assert_eq!(seeds(&c, &credential, report(repo, "ready")).await.0, 200);
+    let (state, started, ready) = episode(&c, repo).await.unwrap();
+    assert_eq!((state.as_str(), started), ("ready", Some(STARTED_MS)));
+    assert!(ready.is_some_and(|ready| ready > STARTED_MS), "{ready:?}");
+}
+
+#[tokio::test]
+async fn a_repository_first_reported_ready_has_no_known_start() {
+    let c = setup().await;
+    let repo = repository(&c);
+    let credential = c.env.env.credential.clone();
+    assert_eq!(seeds(&c, &credential, report(repo, "ready")).await.0, 200);
+    let (state, started, ready) = episode(&c, repo).await.unwrap();
+    assert_eq!((state.as_str(), started), ("ready", None));
+    assert!(ready.is_some());
+}
+
+#[tokio::test]
+async fn report_replacement_keeps_the_episode_times() {
+    let c = setup().await;
+    let repo = repository(&c);
+    let other = Uuid::new_v4();
+    let credential = c.env.env.credential.clone();
+    assert_eq!(seeds(&c, &credential, report(repo, "seeding")).await.0, 200);
+    assert_eq!(seeds(&c, &credential, report(repo, "ready")).await.0, 200);
+    backdate(&c, repo).await;
+    // Later reports replace the node's rows (another repository joins, then
+    // leaves, the size changes): the episode of `repo` is kept.
+    let both = entries(&[(other, "seeding"), (repo, "ready")]);
+    assert_eq!(seeds(&c, &credential, both).await.0, 200);
+    assert_eq!(seeds(&c, &credential, report(repo, "ready")).await.0, 200);
+    assert_eq!(
+        episode(&c, repo).await.unwrap(),
+        ("ready".into(), Some(STARTED_MS), Some(READY_MS))
+    );
+    assert_eq!(episode(&c, other).await, None);
+}
+
+#[tokio::test]
+async fn dropping_or_reseeding_a_repository_starts_a_new_episode() {
+    let c = setup().await;
+    let repo = repository(&c);
+    let credential = c.env.env.credential.clone();
+    assert_eq!(seeds(&c, &credential, report(repo, "seeding")).await.0, 200);
+    assert_eq!(seeds(&c, &credential, report(repo, "ready")).await.0, 200);
+    backdate(&c, repo).await;
+    // Ready, then seeding again: a new start, not ready.
+    assert_eq!(seeds(&c, &credential, report(repo, "seeding")).await.0, 200);
+    let (state, started, ready) = episode(&c, repo).await.unwrap();
+    assert_eq!((state.as_str(), ready), ("seeding", None));
+    assert!(started.is_some_and(|s| s > READY_MS), "{started:?}");
+    // Dropped, then seeding again: a new episode as well.
+    assert_eq!(seeds(&c, &credential, report(repo, "ready")).await.0, 200);
+    backdate(&c, repo).await;
+    assert_eq!(seeds(&c, &credential, json!([])).await.0, 200);
+    assert_eq!(episode(&c, repo).await, None);
+    assert_eq!(seeds(&c, &credential, report(repo, "seeding")).await.0, 200);
+    let (state, started, ready) = episode(&c, repo).await.unwrap();
+    assert_eq!((state.as_str(), ready), ("seeding", None));
+    assert!(started.is_some_and(|s| s > READY_MS), "{started:?}");
+}
+
+/// The node's readiness row for `repository`, as the swarm page reads it.
+async fn readiness(c: &Case, repository: Uuid) -> aq_server::repository_seeds::Readiness {
+    let mut conn = c.env.env.pool.acquire().await.unwrap();
+    let node = c.env.env.node;
+    let rows = aq_server::repository_seeds::current(&mut conn, &[node], Some(repository));
+    rows.await.unwrap().pop().unwrap()
+}
+async fn attempts_on_node(c: &Case) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM execution_attempts WHERE node_id=$1")
+        .bind(c.env.env.node)
+        .fetch_one(&c.env.env.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn routing_records_each_poll_it_excludes_a_seeding_repository() {
+    let c = setup().await;
+    let repo = repository(&c);
+    let credential = c.env.env.credential.clone();
+    assert_eq!(seeds(&c, &credential, report(repo, "seeding")).await.0, 200);
+    let fresh = readiness(&c, repo).await;
+    assert_eq!(
+        (fresh.seeding_exclusions, fresh.last_excluded_at_ms),
+        (0, None)
+    );
+    for _ in 0..2 {
+        let (status, body) = poll(&c).await;
+        assert_eq!(status, 200, "{body}");
+        assembled(&c).await;
+        assert_eq!(body["body"]["offers"], json!([]), "{body}");
+    }
+    // Not admitted while seeding, and each exclusion is on the episode.
+    assert_eq!(attempts_on_node(&c).await, 0);
+    let seeding = readiness(&c, repo).await;
+    assert!(seeding.seeding_exclusions >= 2, "{seeding:?}");
+    let (first, last) = (seeding.first_excluded_at_ms, seeding.last_excluded_at_ms);
+    assert!(first.is_some() && first <= last, "{seeding:?}");
+    assert!(first >= seeding.seeding_started_at_ms, "{seeding:?}");
+
+    // Admitted once ready; the exclusions of the episode stay readable and
+    // all precede ready_at.
+    assert_eq!(seeds(&c, &credential, report(repo, "ready")).await.0, 200);
+    let (status, body) = poll_offered(&c).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(attempts_on_node(&c).await, 1);
+    let ready = readiness(&c, repo).await;
+    assert_eq!(
+        (ready.seeding_exclusions, ready.last_excluded_at_ms),
+        (seeding.seeding_exclusions, seeding.last_excluded_at_ms)
+    );
+    assert!(ready.ready_at_ms >= ready.last_excluded_at_ms, "{ready:?}");
+
+    // Seeding again starts a new episode with no exclusions yet.
+    assert_eq!(seeds(&c, &credential, report(repo, "seeding")).await.0, 200);
+    let again = readiness(&c, repo).await;
+    assert_eq!((again.seeding_exclusions, again.ready_at_ms), (0, None));
+}
