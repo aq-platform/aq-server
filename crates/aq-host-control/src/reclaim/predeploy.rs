@@ -128,8 +128,10 @@ mod tests {
             for stamp in 1..=10 {
                 let dump = p.join(format!("backups/agent_q-before-{stamp}.dump"));
                 fs::write(&dump, [0; 32]).unwrap();
-                fs::File::open(dump).unwrap()
-                    .set_modified(UNIX_EPOCH + Duration::from_secs(stamp)).unwrap();
+                fs::File::open(dump)
+                    .unwrap()
+                    .set_modified(UNIX_EPOCH + Duration::from_secs(stamp))
+                    .unwrap();
             }
             fs::write(p.join("backups/manual.dump"), "manual").unwrap();
             let config = p.join("release.toml");

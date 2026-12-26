@@ -708,5 +708,5 @@ needs its backup. Generic `dump_dirs` reclaim excludes these pre-deploy files.
 Without a low Docker disk, periodic retention does not prune images, build
 folders or generic dumps. Their existing `health_disk_free_bytes`,
 `reclaim_old_ms`, and `reclaim_dumps_kept` settings still apply. A
-`reclaim_interval_ms` of 0 disables all server-ordered deletion. The watchdog's
+`reclaim_interval_ms` of 0 disables new server reclaim orders. The watchdog's
 32 GiB floor remains an independent emergency backstop, unchanged.

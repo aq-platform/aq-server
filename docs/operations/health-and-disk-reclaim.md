@@ -20,7 +20,7 @@ command that clears it.
 | unpushed work not retained | A run with an agent turn was settled with its unpushed work given up | `health_lost_work_ms` (1 day, the window read) | Must stay at zero: read `attempt.activity` and `task.work`, file one fix task |
 | run ended with no result report | A started run with a turn stopped without a result report and was not cancelled | `health_lost_work_ms` | The same |
 | disk space low | The server's host or a worker machine has less free space | `health_disk_free_bytes` (64 GiB) | The reclaim below; `host.exec` for more |
-| home disk space low | The host home disk has less free space | `health_home_disk_free_bytes` (64 GiB) | Periodic pre-deploy retention below; `host.exec` for more |
+| disk space low (`central home`) | The host home disk has less free space | `health_home_disk_free_bytes` (64 GiB) | Periodic pre-deploy retention below; `host.exec` for more |
 | question pending on a closed task | A pending question whose task AQ completed after it was asked | none | `question.answer` |
 
 A playbook whose saved text is newer than its active run is the digest finding

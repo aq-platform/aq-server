@@ -679,6 +679,9 @@ mod tests {
         let volume = tempfile::tempdir().unwrap();
         let (root, now) = (volume.path(), SystemTime::now());
         let finished = worktree(&root.join("wt"), "finished", now - 3 * DAY);
+        // Generic retention must never bypass release-journal protection.
+        let predeploy = root.join("backups/agent_q-before-1.dump");
+        fill(&predeploy, 1024, now - 3 * DAY);
         fill(&root.join("backups/a.dump"), 1024, now - 2 * DAY);
         fill(&root.join("backups/b.dump"), 1024, now - DAY);
         let off = files(&config(root), &request(0, 0), now, &Live::default());
@@ -710,6 +713,10 @@ mod tests {
             kept.freed
         );
         assert!(!root.join("backups/a.dump").exists() && root.join("backups/b.dump").exists());
+        assert!(
+            predeploy.exists(),
+            "release-script dumps need protected retention"
+        );
     }
 
     #[tokio::test]
@@ -737,6 +744,8 @@ mod tests {
         reclaim_waiting(&spool, Some(&config), minute)
             .await
             .unwrap();
+        let sample = home_disk(&spool.dir).unwrap();
+        assert!(sample.free_bytes > 0 && sample.observed_at_ms > 0);
         let answer = receipt(&spool.dir, ordered.operation_id).unwrap().unwrap();
         assert!(!finished.join("target").exists() && mounted.join("target").exists());
         assert_eq!(answer.error, None);
