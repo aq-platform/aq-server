@@ -15,4 +15,4 @@ CREATE STATISTICS performance_usage_canonical_statistics
     ON (decision#>>'{supersedes,event_id}') FROM observation_events;
 ANALYZE observation_events;
 
-UPDATE meta SET value='380' WHERE key='state_format_version';
+UPDATE meta SET value='381' WHERE key='state_format_version';
