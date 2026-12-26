@@ -156,7 +156,12 @@ withdraws the hold, and the task continues. `task.resume` and
 merge first: a task whose retained result is already merged is completed from
 the merge and offered to no new attempt. A recorded merge of a retained result
 always keeps that result from a replacement attempt, unless delivery itself
-returned it. A pause or hold without
+returned it, so its stopped attempt is never released to a duplicate offer.
+`result.delivery.merged` is then not needed; when it is still sent for that
+result, it is answered from the merge AQ recorded (`verdict: recorded`)
+rather than refused. `attempt.settle_external` is not needed either: the
+merge has already completed the task and released the attempt's claim. A
+pause or hold without
 `until` ends only on those commands, so name the end whenever there is one.
 A fix is usable once it is deployed: wait for it with `on: "deploy"`, not
 with a dependency on the task that writes it.

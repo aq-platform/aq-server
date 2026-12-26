@@ -189,6 +189,28 @@ impl Case {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap()
     }
+    /// The owner's `result.delivery.merged` for the stopped attempt's retained result.
+    async fn report_merged(&self) -> (StatusCode, Value) {
+        let params = json!({"project_id":self.id.project_id,"report_id":self.id.report_id,
+            "revision":self.id.revision,"repository_id":self.id.repository_id,
+            "operation_id":Uuid::new_v4(),"attempt_id":self.id.attempt_id,
+            "assignment_generation":self.env.report.binding.assignment_generation,
+            "pull_request":OWN});
+        let response = aq_server::build_admin_router(self.env.f.state.clone())
+            .oneshot(
+                axum::http::Request::post("/api/v1/commands/result.delivery.merged")
+                    .header("x-aq-dev-email", "owner@localhost")
+                    .header("x-aq-request", "1")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(json!({"params":params}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
     async fn sweep(&self) -> (u64, u64, u64) {
         aq_server::hold_ends::sweep(&self.env.f.state).await
     }
@@ -267,6 +289,24 @@ async fn a_pause_until_its_own_pull_request_merges_ends_and_completes_the_task_f
     assert_eq!(c.sweep().await, (0, 0, 0), "an ended pause is ended once");
     assert_eq!(c.evidence().await, 1);
     assert_eq!(c.env.writes.load(Ordering::SeqCst), 1);
+
+    // A person who still reports the merge for the stopped attempt is answered from the merge
+    // AQ recorded, with no attempt_not_held refusal, and nothing is recorded or completed again.
+    let (status, answer) = c.report_merged().await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["verdict"], "recorded", "{answer}");
+    assert_eq!(
+        answer["receipt"]["operation_id"],
+        json!(Uuid::new_v5(
+            &c.id.task_id,
+            format!("aq.merge-observed/{}", c.id.report_id).as_bytes()
+        )),
+        "{answer}"
+    );
+    assert_eq!(answer["receipt"]["merged"]["pull_request"], OWN, "{answer}");
+    assert_eq!(c.evidence().await, 1);
+    assert_eq!(c.env.writes.load(Ordering::SeqCst), 1);
+    assert_eq!(c.attempts().await, attempts);
 }
 
 #[tokio::test]
