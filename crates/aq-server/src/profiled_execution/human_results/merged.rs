@@ -7,13 +7,19 @@
 //! can replay the retained receipt. An exact verified merge can supersede stale
 //! delivery holds. A policy-held alternate-branch merge can drive workspace
 //! target acceptance.
+//!
+//! With `review` (task d864d725) a supervisor settles an updated task branch
+//! whose survival proof refused only later edits overlapping the retained
+//! hunks: a verdict and evidence for each refused path, read on the named
+//! synced main head ([`aq_delivery::external_merge::verify_reviewed`]). The
+//! receipt records the reviewer, that head and each path's evidence.
 use super::*;
 use crate::playbooks::host_adapters::{DeliveryOps, ServerDelivery};
 use crate::profiled_execution::results::RecordedResult;
 use crate::profiled_execution::settlement::publication::ancestry::unbound;
 use aq_delivery::{
     commands::{DeliveryTarget, GitTarget},
-    external_merge::{self, CentralLineage, Claim, Verdict},
+    external_merge::{self, CentralLineage, Claim, PathReview, Review, Verdict},
     main_sync::{self, Scope},
     retained_publication::Identity,
 };
@@ -34,6 +40,36 @@ struct Report {
     assignment_generation: u64,
     /// The pull request the caller saw merged; omitted: the one the forge finds.
     pull_request: Option<u64>,
+    /// Per-path review of later edits the survival proof refused.
+    review: Option<ReviewInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewInput {
+    /// The synced main head the reviewer read each path on.
+    synced_main: String,
+    paths: std::collections::BTreeMap<String, PathReview>,
+}
+
+impl ReviewInput {
+    fn validate(&self) -> Result<()> {
+        let hex =
+            |s: &str| s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        let paths = (1..=32).contains(&self.paths.len())
+            && self.paths.iter().all(|(path, review)| {
+                !path.is_empty()
+                    && path.len() <= 4096
+                    && !review.evidence.trim().is_empty()
+                    && review.evidence.len() <= 2048
+            });
+        if !hex(&self.synced_main) || !paths {
+            return Err(AppError::BadRequest(
+                "a review names the synced main commit and 1 to 32 paths, each with a verdict and evidence of at most 2048 bytes".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn routes() -> Router<AppState> {
@@ -73,6 +109,9 @@ async fn record(
         return Err(AppError::BadRequest(
             "a fresh operation ID and a valid pull request number are required".into(),
         ));
+    }
+    if let Some(review) = &q.review {
+        review.validate()?;
     }
     let _permit = budget.try_acquire().map_err(|_| AppError::Busy)?;
     let actor = ActorPin::observe(&s, &user).await?;
@@ -121,15 +160,29 @@ async fn record(
         synced_main: frozen.synced_main.as_deref(),
         pull_request: q.pull_request,
     };
-    let merged = match external_merge::verify(&delivery, &frozen.target, &claim, &lineage)
-        .await
-        .map_err(error)?
-    {
+    let verdict = match &q.review {
+        Some(review) => {
+            let review = Review {
+                reviewer: actor.id(),
+                synced_main: review.synced_main.clone(),
+                paths: review.paths.clone(),
+            };
+            external_merge::verify_reviewed(&delivery, &frozen.target, &claim, &review, &lineage)
+                .await
+        }
+        None => external_merge::verify(&delivery, &frozen.target, &claim, &lineage).await,
+    };
+    let merged = match verdict.map_err(error)? {
         Verdict::Merged(merged) => merged,
         Verdict::Refused { reason, detail } => {
             let next = match reason {
                 external_merge::WRONG_CHANGE | external_merge::NO_MERGED_PULL_REQUEST => {
                     "; when another pull request merged the work, review it with result.delivery.correction.show, or decide from acceptance evidence with result.delivery.independent.show"
+                }
+                external_merge::UNVERIFIABLE
+                    if q.review.is_none() && detail.get("overlapping_paths").is_some() =>
+                {
+                    "; review each overlapping path on synced main and replay with review: {synced_main, paths: {<path>: {verdict: survives, evidence}}}"
                 }
                 _ => "",
             };
