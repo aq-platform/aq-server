@@ -12,6 +12,11 @@ use uuid::Uuid;
 pub mod control_diagnostics;
 
 #[cfg(feature = "test-support")]
+pub async fn recheck_workspace_pins(state: &crate::AppState) {
+    crate::project_bindings::workspace::repin::recheck(state, None).await;
+}
+
+#[cfg(feature = "test-support")]
 pub fn hold_source_bulk(state: &crate::AppState) -> tokio::sync::SemaphorePermit<'_> {
     state
         .source_retention
