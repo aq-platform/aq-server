@@ -867,6 +867,16 @@ fn closed_launch_shows_the_owner_and_the_event_that_can_release_it() {
     let stopped = crate::holds::recovery_reason(attempt, Some("stopped"), None, false).unwrap();
     assert_eq!(stopped["blocker_owner"], "aq_scheduler");
     assert!(crate::holds::recovery_reason(attempt, Some("stopped"), None, true).is_none());
+    // Settled, the attempt only waits for a poll; every wake is a published one.
+    let settled = crate::holds::settled_reason(attempt);
+    assert_eq!(settled["wake_condition"], "worker_poll");
+    let schema: Value =
+        serde_json::from_str(include_str!("../../../protocol/human-graph/v1/schema.json")).unwrap();
+    let wait = &schema["components"]["schemas"]["HumanAttemptRecoveryWait"]["properties"];
+    for reason in [&stopped, &settled] {
+        let wakes = wait["wake_condition"]["enum"].as_array().unwrap();
+        assert!(wakes.contains(&reason["wake_condition"]), "{reason}");
+    }
     // The server's typed outcome hands the lineage to the project supervisor.
     let not_found = crate::holds::source_not_found_reason(attempt);
     assert_eq!(not_found["code"], "stopped_source_not_found");

@@ -22,7 +22,7 @@ impl OverviewRead<'_> {
                     },
                 )
                 .await?;
-            let page_partial = page.next_cursor.is_some() || page.sampled;
+            let page_partial = page.next_cursor.is_some();
             more |= page_partial;
             c.sources.push(source(
                 "reviews",
@@ -32,7 +32,7 @@ impl OverviewRead<'_> {
                     count: page.items.len(),
                     truncated: page_partial || truncated,
                 },
-                Some("sampled_code_review_decisions; decision_transition_time_unavailable"),
+                None,
             )?);
             for item in page.items {
                 n += add_decision(&mut c, &p.label, item)?;
@@ -45,43 +45,52 @@ impl OverviewRead<'_> {
     }
 
     pub(super) async fn results(&self, mounted: bool) -> Result<Contribution> {
-        let (state, _, user) = self.request.parts();
-        let projects = &self.projects;
-        let truncated = self.truncated;
         if !mounted {
             return Err(Error::Unavailable);
         }
+        let mut transaction = tx(&self.request.runtime).await?;
+        // Newest current revisions, as the Results feed lists them; the linked
+        // detail read validates the exact revision.
+        let rows = sqlx::query("SELECT p.report_id,p.report_revision,p.project_id,p.submitted_at_ms,convert_from(r.report_bytes,'UTF8')::jsonb->>'outcome' AS outcome FROM result_revision_pins p JOIN profiled_result_reports r USING(report_id) WHERE p.project_id=ANY($1) AND NOT EXISTS(SELECT 1 FROM profiled_result_reports n WHERE n.supersedes=p.report_id) ORDER BY p.submitted_at_ms DESC,p.report_id DESC LIMIT 26")
+            .bind(&self.ids).fetch_all(&mut *transaction).await?;
+        transaction.commit().await?;
         let mut c = Contribution::default();
-        for p in projects {
-            let page = Box::pin(human_results::read_as(
-                state,
-                user,
-                &human_results::Page {
-                    profile: Some(human_results::ReadProfile::RecordedNativeV2),
-                    project_id: Some(p.label.id),
-                    task_id: None,
-                    after: None,
-                    limit: Some(25),
-                },
-                None,
-            ))
-            .await?;
-            c.sources.push(source(
-                "results",
-                Some(p.label.clone()),
-                SourceSample {
-                    at: page.server_time_ms,
-                    count: page.items.len(),
-                    truncated: page.next_after.is_some() || truncated,
-                },
-                Some("recorded_native_results_only"),
-            )?);
-            for r in page.items {
-                add_result(&mut c, &p.label, r)?;
-            }
+        for row in rows.iter().take(25) {
+            c.outcomes.push(self.result(row)?);
         }
-        self.empty_source(&mut c, "results", Some("recorded_native_results_only"))?;
+        let mut s = source(
+            "results",
+            None,
+            SourceSample {
+                at: stamp(&self.request.state)?,
+                count: c.outcomes.len(),
+                truncated: self.truncated,
+            },
+            None,
+        )?;
+        // Older results are not missing from a list of recent ones; only the count is a sample.
+        s.total = total(c.outcomes.len(), self.truncated || rows.len() > 25);
+        c.sources.push(s);
         Ok(c)
+    }
+
+    fn result(&self, row: &sqlx::postgres::PgRow) -> Result<RecentOutcome> {
+        let at = u64::try_from(row.get::<i64, _>("submitted_at_ms"));
+        Ok(RecentOutcome {
+            subject: TitledRef {
+                kind: "result".into(),
+                id: row.get("report_id"),
+                revision: Some(digest(&row.get::<String, _>("report_revision"))?),
+                title: "Recorded process result".into(),
+            },
+            project: self
+                .labels
+                .get(&row.get::<Uuid, _>("project_id"))
+                .cloned()
+                .ok_or(Error::Unavailable)?,
+            outcome: format!("process_{}", row.get::<String, _>("outcome")),
+            at: timestamp(at.map_err(|_| Error::Unavailable)?)?,
+        })
     }
 
     pub(super) async fn settlements(&self) -> Result<Contribution> {
@@ -165,7 +174,7 @@ impl OverviewRead<'_> {
                 count: c.attention.len(),
                 truncated: truncated || rows.len() > MEMBERS,
             },
-            Some("dashboard_journal_only"),
+            None,
         )?);
         Ok(c)
     }
@@ -196,28 +205,6 @@ fn add_decision(
         },
     ));
     Ok(usize::from(item.eligible_owner))
-}
-
-fn add_result(
-    c: &mut Contribution,
-    project: &ProjectRef,
-    r: aq_dashboard_contract::result_metadata::ResultMetadata,
-) -> Result<()> {
-    require_project(project, r.project_id)?;
-    let revision = digest(&r.revision)?;
-    let at = timestamp(r.recorded_at_ms)?;
-    c.outcomes.push(RecentOutcome {
-        subject: TitledRef {
-            kind: "result".into(),
-            id: r.report_id,
-            revision: Some(revision),
-            title: "Recorded process result".into(),
-        },
-        project: project.clone(),
-        outcome: format!("process_{}", r.process_outcome),
-        at,
-    });
-    Ok(())
 }
 
 fn pending_operation(

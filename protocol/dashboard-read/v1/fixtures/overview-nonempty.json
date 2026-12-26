@@ -62,7 +62,7 @@
     ],
     "counts": {
       "needs_you": {
-        "accuracy": "estimated",
+        "accuracy": "exact",
         "value": 2
       },
       "ready": {
@@ -160,11 +160,10 @@
       },
       {
         "coverage": {
-          "reason": "sampled_code_review_decisions; decision_transition_time_unavailable",
-          "state": "partial"
+          "state": "complete"
         },
         "observation": {
-          "coverage": "partial",
+          "coverage": "complete",
           "fresh_until": "1970-01-01T00:16:45.000Z",
           "observed_at": "1970-01-01T00:16:40.000Z",
           "quality": "reported",
@@ -176,7 +175,7 @@
         },
         "source": "reviews",
         "total": {
-          "accuracy": "estimated",
+          "accuracy": "exact",
           "value": 1
         }
       },
@@ -200,20 +199,16 @@
       },
       {
         "coverage": {
-          "reason": "recorded_native_results_only",
-          "state": "partial"
+          "state": "complete"
         },
         "observation": {
-          "coverage": "partial",
+          "coverage": "complete",
           "fresh_until": "1970-01-01T00:16:45.000Z",
           "observed_at": "1970-01-01T00:16:40.000Z",
           "quality": "reported",
           "source": "results"
         },
-        "project": {
-          "id": "00000000-0000-0000-0000-000000000001",
-          "label": "Synthetic authority fixture"
-        },
+        "project": null,
         "source": "results",
         "total": {
           "accuracy": "exact",
@@ -240,11 +235,10 @@
       },
       {
         "coverage": {
-          "reason": "dashboard_journal_only",
-          "state": "partial"
+          "state": "complete"
         },
         "observation": {
-          "coverage": "partial",
+          "coverage": "complete",
           "fresh_until": "1970-01-01T00:16:45.000Z",
           "observed_at": "1970-01-01T00:16:40.000Z",
           "quality": "reported",

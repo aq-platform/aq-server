@@ -495,6 +495,26 @@ mod tests {
             && s.coverage.reason.as_deref() == Some("question_owner_not_mounted")));
     }
 
+    /// An empty list is an exact 0 unless a source that feeds it was not read.
+    #[test]
+    fn needs_you_is_estimated_only_while_a_source_of_the_list_is_incomplete() {
+        let failed = || overview::Contribution {
+            sources: vec![overview::unavailable("source", "owner_unavailable")],
+            ..Default::default()
+        };
+        let mut unlisted = sources(vec![]);
+        unlisted.results = failed();
+        unlisted.operations = failed();
+        let count = unlisted.overview([], false).counts.needs_you;
+        assert_eq!(count.value, Some(0));
+        assert!(matches!(count.accuracy, crate::Accuracy::Exact));
+        let mut listed = sources(vec![]);
+        listed.questions = failed();
+        let count = listed.overview([], false).counts.needs_you;
+        assert_eq!(count.value, Some(0));
+        assert!(matches!(count.accuracy, crate::Accuracy::Estimated));
+    }
+
     #[test]
     fn clearing_cannot_hide_an_unresolved_decision_or_question() {
         let mut sources = sources(vec![item(AttentionKind::Question, "question:1")]);
