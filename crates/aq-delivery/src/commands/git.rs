@@ -506,6 +506,11 @@ impl RefPublication {
                 }
             }
             Some("rejected") => {
+                // Only aq-git's bounded class leaves the reply, never remote text.
+                let details = match result["rejection_class"].as_str() {
+                    Some(class) => json!({"rejection_class": super::rejection_class(class)}),
+                    None => Value::Null,
+                };
                 return Err(GitFailure {
                     code: "rejected".into(),
                     message: result["reason"]
@@ -515,7 +520,7 @@ impl RefPublication {
                         .take(256)
                         .collect(),
                     transient: false,
-                    details: Value::Null,
+                    details,
                 });
             }
             _ => return Err(GitFailure::protocol()),
@@ -659,10 +664,7 @@ impl SocketGit {
                     && outcome == Some("rejected")
                     && reason == Some("remote_rejected")
             })
-            .map(|s| match s {
-                "non_fast_forward" | "stale_lease" | "hook_declined" => s,
-                _ => "unknown",
-            });
+            .map(super::rejection_class);
         let receipt = if published {
             if outcome == Some("applied") {
                 json!({"outcome":"applied","target":reference,"old":params["expected_old"],"new":source_oid,

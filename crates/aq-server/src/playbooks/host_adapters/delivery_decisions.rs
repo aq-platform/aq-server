@@ -106,10 +106,11 @@ fn repair_return(reason: &str) -> bool {
 
 /// Holds a refused return does not replace: each waits for its own server
 /// condition or command.
-const KEPT_HOLDS: [&str; 5] = [
+const KEPT_HOLDS: [&str; 6] = [
     "supervisor_dequeued",
     decisions::NOT_DELIVERABLE,
     decisions::OWNER_DRAFT,
+    decisions::PR_IN_MERGE_QUEUE,
     decisions::ACTORLESS_LINEAGE,
     aq_delivery::retained_publication::HOST_REFUSAL_HOLD,
 ];

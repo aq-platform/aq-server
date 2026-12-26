@@ -76,6 +76,8 @@ pub async fn waiting(
             store::publication_refusal(&mut db, result).await
         } else if reason == "publication_refused" {
             store::preflight_refusal(&mut db, result).await
+        } else if reason == aq_playbook_domain::delivery_decisions::PR_IN_MERGE_QUEUE {
+            store::queue_hold_detail(&mut db, result).await
         } else {
             store::held_pr_evidence(&mut db, result).await
         }
