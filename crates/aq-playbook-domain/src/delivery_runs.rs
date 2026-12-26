@@ -15,7 +15,11 @@ use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 mod held_merge;
+mod read_closures;
 use held_merge::HeldMerge;
+pub use read_closures::{
+    HOLD_AFTER_RUNS, READ_FAILED_HOLD, ReadClosure, hold_detail, read_answered, step_name,
+};
 
 pub const RESULT_READY: &str = "aq.work.result_ready";
 const BRIDGE: &str = "aq.host.bridge@1";

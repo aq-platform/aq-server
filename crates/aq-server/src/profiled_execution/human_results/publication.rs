@@ -118,7 +118,12 @@ async fn inspect(
             .await
             .map_err(db)?
             .into_iter()
-            .filter(|w| w["result_id"] == serde_json::json!(id.report_id)),
+            .filter(|w| w["result_id"] == serde_json::json!(id.report_id))
+            .map(|mut w| {
+                // The same wording as the task's readiness reasons.
+                aq_human_work::hold_labels::describe(&mut w);
+                w
+            }),
     );
     drop(conn);
     evidence["delivery_holds"] = serde_json::json!(holds);

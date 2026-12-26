@@ -2,6 +2,7 @@
 //! and `work.unroutable`. One final effect row per intent; the pure parts
 //! are `aq_playbook_domain::host9`.
 use super::*;
+use aq_playbook_domain::delivery_runs;
 use aq_playbook_domain::host_rejection::{ReadStep, classify};
 use aq_playbook_domain::host9::{self, Provenance, WorkFacts};
 #[cfg(feature = "project_environments")]
@@ -159,8 +160,67 @@ impl Service {
             self.record_refusal_notice(&mut tx, command.intent, &cause)
                 .await?;
         }
+        // The run ends at this read without an answer (task 171e1ace).
+        self.read_closed(&mut tx, command.intent, &cause).await;
         tx.commit().await?;
         Ok(refusal)
+    }
+
+    /// A delivery `work.read` ended without an answer for `cause`, and its
+    /// run ends at that step (task 171e1ace): counted for the run's result,
+    /// raised once per task and step as a supervisor finding naming the run,
+    /// and on the second consecutive run the result is held as
+    /// [`delivery_runs::READ_FAILED_HOLD`]. Kept in its own savepoint of the
+    /// caller's transaction: a failure here is logged and never loses the
+    /// refusal or closure the caller records.
+    pub(super) async fn read_closed(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        intent: &Intent,
+        cause: &aq_playbook_domain::host_rejection::Rejection,
+    ) {
+        use sqlx::Connection;
+        let root = self.execution_root.as_deref().unwrap_or(&intent.run);
+        let closed = async {
+            let runs = self.delivery_runs()?;
+            let now = self.now()?;
+            let mut savepoint = (**tx).begin().await?;
+            match runs
+                .read_closed(&mut savepoint, intent, root, cause, now)
+                .await
+            {
+                Ok(closure) => {
+                    savepoint.commit().await?;
+                    Ok(closure)
+                }
+                Err(error) => {
+                    let _ = savepoint.rollback().await;
+                    Err(error)
+                }
+            }
+        };
+        match closed.await {
+            Ok(Some(closure)) => tracing::warn!(
+                task = %closure.task,
+                result = %closure.result,
+                run = %root,
+                intent = %intent.id,
+                step = %closure.step,
+                class = cause.class.as_str(),
+                code = cause.code,
+                consecutive_runs = closure.runs,
+                held = closure.held,
+                finding = ?closure.finding,
+                "delivery run ended at its work.read step without an answer"
+            ),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(
+                run = %root,
+                intent = %intent.id,
+                %error,
+                "could not record a delivery run that ended at its work.read step"
+            ),
+        }
     }
 
     pub(super) async fn work_routing(
@@ -264,6 +324,19 @@ impl Service {
         };
         if let Err(error) = read_failures::clear(&self.pool, task).await {
             tracing::warn!(%task, %error, "could not clear the delivery work.read failures");
+        }
+        // Task 171e1ace: the runs that ended at their read are over, and so
+        // is the hold they placed; the run that read decides.
+        let answered = async {
+            let mut db = self.pool.acquire().await?;
+            delivery_runs::read_answered(&mut db, task).await
+        };
+        match answered.await {
+            Ok(true) => tracing::info!(%task, "a delivery work.read answered; its read hold ended"),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(%task, %error, "could not end the delivery work.read closures")
+            }
         }
     }
 

@@ -285,15 +285,37 @@ impl ActionKind for TaskResume {
             Err(outcome) => return outcome,
         };
         let (pool, now) = (&state.store.pool, (state.clock)());
+        // Task 20618c9d: work that merged while the task was paused is recorded before the
+        // pause ends, so the resume settles it and offers it to no new attempt.
+        let merged = if holds::paused(pool, task).await {
+            crate::hold_ends::merged_before_resume(state, p.project_id, task).await
+        } else {
+            None
+        };
         let resumed = async {
             let mut conn = pool.acquire().await?;
             holds::resume(&mut conn, task, now).await
         };
-        match resumed.await {
+        let resumed = resumed.await;
+        let settled = match (&resumed, merged) {
+            (Ok(_), Some(_)) => crate::hold_ends::settle_merged(state, p.project_id, task).await,
+            _ => None,
+        };
+        match resumed {
             Ok(true) => {
                 tracing::info!(%task, "task resumed");
                 let reason = request.reason.as_deref().unwrap_or_default().trim();
-                let body = format!("AQ: {} resumed this task: {reason}", actor(user));
+                let mut body = format!("AQ: {} resumed this task: {reason}", actor(user));
+                if let Some(number) = merged {
+                    body.push_str(&match settled.as_deref() {
+                        Some("completed") => format!(
+                            ". Its retained result was already merged by pull request #{number}: AQ recorded the merge and completed the task from it, with no new attempt"
+                        ),
+                        _ => format!(
+                            ". Its retained result was already merged by pull request #{number}: AQ recorded the merge, and delivery settles the task from it with no new attempt"
+                        ),
+                    });
+                }
                 let id = Uuid::new_v5(
                     &task,
                     format!("aq.task-resume/{}", p.operation_id).as_bytes(),
