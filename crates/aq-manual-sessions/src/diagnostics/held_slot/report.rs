@@ -130,20 +130,6 @@ impl Details {
         {
             return Err(bad("Invalid held-slot recovery history"));
         }
-        if let Some(evidence) = &diagnosis.available_slot {
-            if !available
-                || self.status != ReportStatus::Observed
-                || diagnosis.hold_attempt_id.is_some()
-                || diagnosis.hold_code.is_some()
-                || diagnosis.journal_attempt.is_some()
-            {
-                return Err(conflict("Unexpected available-slot diagnosis"));
-            }
-            return evidence.verify(target, diagnosis.missing_evidence.as_ref());
-        }
-        if available {
-            return Err(bad("Available-slot diagnosis lacks scoped evidence"));
-        }
         if let Some(waits) = &diagnosis.completion_waits {
             if waits.len() > MAX_COMPLETION_WAITS
                 || waits
@@ -159,6 +145,20 @@ impl Details {
             {
                 return Err(conflict("Held-slot completion wait scope changed"));
             }
+        }
+        if let Some(evidence) = &diagnosis.available_slot {
+            if !available
+                || self.status != ReportStatus::Observed
+                || diagnosis.hold_attempt_id.is_some()
+                || diagnosis.hold_code.is_some()
+                || diagnosis.journal_attempt.is_some()
+            {
+                return Err(conflict("Unexpected available-slot diagnosis"));
+            }
+            return evidence.verify(target, diagnosis.missing_evidence.as_ref());
+        }
+        if available {
+            return Err(bad("Available-slot diagnosis lacks scoped evidence"));
         }
         match (self.status, &diagnosis.journal_attempt) {
             (ReportStatus::Observed, Some(journal)) => {
@@ -621,6 +621,12 @@ mod available_tests {
         assert!(verify(unknown.clone(), true).is_err());
         unknown["diagnosis"]["available_slot"]["stop_proof_digest"] = Value::Null;
         assert!(verify(unknown, true).is_ok());
+        for (attempt, ok) in [(t.expected_attempt_id, true), (Uuid::from_u128(4), false)] {
+            let mut waits = receipt(&t);
+            waits["diagnosis"]["completion_waits"] = json!([{"attempt_id":attempt,
+                "wait":"stop_report","state":"completed","observed_at_ms":1}]);
+            assert_eq!(verify(waits, true).is_ok(), ok);
+        }
     }
 }
 
