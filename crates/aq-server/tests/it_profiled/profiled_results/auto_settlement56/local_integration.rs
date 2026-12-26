@@ -2,7 +2,11 @@
 //! synthetic here; aq-delivery's local_integration tests use an actual bare repo.
 use super::*;
 use aq_delivery::local_integration::{Plan, required_check};
-use aq_server::profiled_execution::{human_results, replacement};
+use aq_server::profiled_execution::{
+    human_results,
+    integration_receipts::{self, Caller, Submission},
+    replacement,
+};
 use base64::Engine;
 use tower::ServiceExt;
 
@@ -101,6 +105,16 @@ async fn fresh_retry_preserves_a_recorded_result_with_a_missing_head() {
 }
 
 async fn recovered(human: bool) -> (AutoEnv, AutoEnv, Plan) {
+    let (original, env, plan, _) = Box::pin(recovered_with(human, None)).await;
+    (original, env, plan)
+}
+
+/// [`recovered`], where the integration attempt may first submit its own
+/// receipt (`early`: head and exit code) while it runs, before its result.
+async fn recovered_with(
+    human: bool,
+    early: Option<(String, i32)>,
+) -> (AutoEnv, AutoEnv, Plan, Option<Value>) {
     // Run the original attempt on its own poll stack, as it runs before the recovery attempt.
     let runtime = tokio::runtime::Handle::current();
     let (original, profile, release, fresh) =
@@ -182,6 +196,19 @@ async fn recovered(human: bool) -> (AutoEnv, AutoEnv, Plan) {
         Some((vec![required_check()], human)),
     ))
     .await;
+    let early = match early {
+        None => None,
+        Some((head, exit)) => {
+            bind_integration(&pool, plan.operation, report.binding.attempt_id).await;
+            let caller = attempt_caller(&f, &report);
+            let answer = integration_receipts::submit(&f.state, caller, submission(&head, exit))
+                .await
+                .unwrap();
+            assert_eq!(answer["result_recorded"], false, "{answer}");
+            assert!(answer["settlement"].is_null());
+            Some(answer)
+        }
+    };
     let integrated = if human {
         human_env(f, report).await
     } else {
@@ -195,15 +222,19 @@ async fn recovered(human: bool) -> (AutoEnv, AutoEnv, Plan) {
     };
     super::replacement::seed_agent_binding(&integrated, &profile).await;
     super::replacement::seed_native_offer_clock(&pool, integrated.report.binding.attempt_id).await;
+    bind_integration(&pool, plan.operation, integrated.report.binding.attempt_id).await;
+    (original, integrated, plan, early)
+}
+
+async fn bind_integration(pool: &sqlx::PgPool, operation: Uuid, attempt: Uuid) {
     sqlx::query(
-        "INSERT INTO retained_local_integration_attempts(operation_id,attempt_id) VALUES($1,$2)",
+        "INSERT INTO retained_local_integration_attempts(operation_id,attempt_id) VALUES($1,$2) ON CONFLICT DO NOTHING",
     )
-    .bind(plan.operation)
-    .bind(integrated.report.binding.attempt_id)
-    .execute(&pool)
+    .bind(operation)
+    .bind(attempt)
+    .execute(pool)
     .await
     .unwrap();
-    (original, integrated, plan)
 }
 
 async fn receipt(
@@ -376,4 +407,229 @@ async fn a_changed_task_cannot_silently_complete_after_integration_ci() {
     let s = env.settle().await;
     assert_ne!(s.disposition, AutoDisposition::Confirmed);
     assert!(env.holds_task().await);
+}
+
+/// The integration attempt as its credential binds it (assignment generation 2).
+fn attempt_caller(f: &Fixture, report: &ResultReport) -> Caller {
+    Caller {
+        attempt_id: report.binding.attempt_id,
+        task_id: f.selection.lineage.task_id,
+        project_id: f.selection.lineage.project_id,
+        assignment_generation: report.binding.assignment_generation,
+    }
+}
+
+fn submission(head: &str, exit: i32) -> Submission {
+    serde_json::from_value(json!({"assignment_generation":2,"head":head,
+        "commands":[{"command":"cargo nextest run --workspace","exit_code":0},{"command":"cargo clippy --workspace","exit_code":exit}]}))
+    .unwrap()
+}
+
+async fn refusal(env: &AutoEnv, caller: Caller, q: Submission) -> String {
+    match integration_receipts::submit(&env.f.state, caller, q).await {
+        Err(aq_server::error::AppError::Conflict(reason)) => reason,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+/// Publishes the settled head on fast-forward main as the owner path does.
+async fn publish_and_confirm(env: &AutoEnv, plan: &Plan) {
+    let pool = env.f.db.pool().await;
+    sqlx::query("UPDATE project_execution_bindings SET binding=jsonb_set(binding,'{publication}',$2) WHERE project_id=$1")
+        .bind(plan.project).bind(json!({"mode":"fast_forward","target":"refs/heads/main"})).execute(&pool).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("git.sock");
+    let delivery = aq_delivery::DeliveryService::new(pool.clone(), &socket);
+    let base = admitted(env).await.resolved_object.hex;
+    let candidate = "8".repeat(40);
+    let peer = git_peer(pool.clone(), socket, vec![ready_candidate(&candidate), json!({"ok":true,"result":{"outcome":"applied","target":"refs/heads/main","old":{"algorithm":"sha1","hex":base},"new":{"algorithm":"sha1","hex":candidate},"acknowledged_at":"2026-12-05T00:00:00Z"}})]).await;
+    let settled =
+        settlement::publication::deliver_then_settle(&env.f.state, &delivery, env.report.report_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        settled.disposition,
+        AutoDisposition::Confirmed,
+        "{settled:?}"
+    );
+    let requests = peer.await.unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r["operation"] == "publish")
+            .count(),
+        1
+    );
+    assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+}
+
+/// Task 7fd5e680: the integration attempt records its own exact-head CI
+/// receipt while it runs; its result then settles with no supervisor relay.
+#[tokio::test]
+async fn integration_attempt_receipt_before_its_result_settles_without_a_supervisor() {
+    let head = "4".repeat(40);
+    let (original, env, plan, early) =
+        Box::pin(recovered_with(false, Some((head.clone(), 0)))).await;
+    let early = early.unwrap();
+    assert_eq!(early["verdict"], "passed");
+    assert_eq!(early["receipt"]["head"], head);
+    assert_eq!(env.checkpoint, head);
+    let s = env.settle().await;
+    assert_eq!(
+        s.reason.as_deref(),
+        Some("delivery_evidence_missing"),
+        "{s:?}"
+    );
+    // The evidence names the attempt's receipt; no owner attestation exists.
+    let owner: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM profiled_check_evidence WHERE attempt_id=$1")
+            .bind(env.report.binding.attempt_id)
+            .fetch_one(&env.f.db.pool().await)
+            .await
+            .unwrap();
+    assert_eq!(owner, 0);
+    publish_and_confirm(&env, &plan).await;
+    assert_eq!(
+        original.settle().await.reason.as_deref(),
+        Some("delivery_unpublished")
+    );
+}
+
+/// After its result is recorded the receipt must name the retained head and
+/// the current generation, settles at once, and is immutable per head.
+#[tokio::test]
+async fn integration_attempt_receipt_after_its_result_binds_head_and_generation() {
+    let (_original, env, plan) = Box::pin(recovered(false)).await;
+    assert_eq!(
+        env.settle().await.reason.as_deref(),
+        Some("required_check_evidence_missing")
+    );
+    let caller = attempt_caller(&env.f, &env.report);
+    let other = refusal(&env, caller, submission(&"f".repeat(40), 0)).await;
+    assert!(
+        other.contains("is not the result's retained head"),
+        "{other}"
+    );
+    let mut stale = submission(&env.checkpoint, 0);
+    stale.assignment_generation = 1;
+    let reason = refusal(&env, caller, stale).await;
+    assert!(reason.contains("stale assignment generation 1"), "{reason}");
+    let old = Caller {
+        assignment_generation: 1,
+        ..caller
+    };
+    let mut old_submission = submission(&env.checkpoint, 0);
+    old_submission.assignment_generation = 1;
+    let reason = refusal(&env, old, old_submission).await;
+    assert!(reason.contains("another assignment"), "{reason}");
+    for _ in 0..2 {
+        let answer =
+            integration_receipts::submit(&env.f.state, caller, submission(&env.checkpoint, 0))
+                .await
+                .unwrap();
+        assert_eq!(answer["verdict"], "passed");
+        assert_eq!(answer["result_recorded"], true);
+        assert_eq!(
+            answer["settlement"]["reason"], "delivery_evidence_missing",
+            "{answer}"
+        );
+    }
+    let changed = refusal(&env, caller, submission(&env.checkpoint, 1)).await;
+    assert!(changed.contains("a different receipt"), "{changed}");
+    assert_eq!(env.writes.load(Ordering::SeqCst), 0);
+    publish_and_confirm(&env, &plan).await;
+}
+
+/// Evidence for another head, a stale generation, another task's or a
+/// non-integration attempt is refused or never applied.
+#[tokio::test]
+async fn integration_attempt_receipts_refuse_other_heads_generations_and_attempts() {
+    let (original, env, plan, _) = Box::pin(recovered_with(false, Some(("f".repeat(40), 0)))).await;
+    // Recorded while the attempt ran, but for a head it did not hand in.
+    assert_eq!(
+        env.settle().await.reason.as_deref(),
+        Some("required_check_evidence_missing")
+    );
+    // A receipt of an earlier assignment generation is never applied.
+    let pool = env.f.db.pool().await;
+    sqlx::query("INSERT INTO retained_integration_attempt_receipts(attempt_id,head,assignment_generation,integration_operation,operation_id,verdict,commands,recorded_at_ms) VALUES($1,$2,1,$3,$4,'passed',$5,$6)")
+        .bind(env.report.binding.attempt_id).bind(&env.checkpoint).bind(plan.operation).bind(Uuid::new_v4())
+        .bind(json!([{"command":"repository CI","exit_code":0}])).bind(NOW as i64)
+        .execute(&pool).await.unwrap();
+    assert_eq!(
+        env.settle().await.reason.as_deref(),
+        Some("required_check_evidence_missing")
+    );
+    // The predecessor is not an integration attempt; another task has none.
+    let predecessor = Caller {
+        attempt_id: original.report.binding.attempt_id,
+        assignment_generation: original.report.binding.assignment_generation,
+        ..attempt_caller(&env.f, &env.report)
+    };
+    let mut q = submission(&original.checkpoint, 0);
+    q.assignment_generation = predecessor.assignment_generation;
+    let reason = refusal(&env, predecessor, q).await;
+    assert!(
+        reason.contains("not the current retained integration attempt"),
+        "{reason}"
+    );
+    let foreign = Caller {
+        task_id: Uuid::new_v4(),
+        ..attempt_caller(&env.f, &env.report)
+    };
+    let reason = refusal(&env, foreign, submission(&env.checkpoint, 0)).await;
+    assert!(reason.contains("does not belong to this task"), "{reason}");
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM retained_integration_attempt_receipts WHERE attempt_id=$1",
+    )
+    .bind(original.report.binding.attempt_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, 0);
+    assert_eq!(env.writes.load(Ordering::SeqCst), 0);
+    assert!(env.holds_task().await);
+    assert_eq!(
+        original.settle().await.reason.as_deref(),
+        Some("delivery_unpublished")
+    );
+}
+
+#[tokio::test]
+async fn red_integration_attempt_receipt_stays_scoped_to_that_attempt() {
+    let (original, env, _plan, early) =
+        Box::pin(recovered_with(false, Some(("4".repeat(40), 1)))).await;
+    assert_eq!(early.unwrap()["verdict"], "failed");
+    assert_eq!(
+        env.settle().await.reason.as_deref(),
+        Some("required_check_failed")
+    );
+    assert_eq!(env.writes.load(Ordering::SeqCst), 0);
+    assert!(evidence_rows(&env).await.is_empty());
+    let assessment = replacement::assess_task(&env.f.state, env.f.selection.lineage.task_id, NOW)
+        .await
+        .unwrap();
+    assert_eq!(
+        assessment.blocked(),
+        Some("retained_integration_attempt_exhausted")
+    );
+    assert_eq!(
+        original.settle().await.reason.as_deref(),
+        Some("delivery_unpublished")
+    );
+}
+
+#[tokio::test]
+async fn integration_attempt_receipt_never_approves_a_pending_human_phase() {
+    let (_original, env, _plan) = Box::pin(recovered(true)).await;
+    let caller = attempt_caller(&env.f, &env.report);
+    let answer = integration_receipts::submit(&env.f.state, caller, submission(&env.checkpoint, 0))
+        .await
+        .unwrap();
+    assert_eq!(answer["verdict"], "passed");
+    assert!(answer["settlement"].is_null(), "{answer}");
+    assert!(env.holds_task().await);
+    assert_eq!(env.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(settlement_rows(&env.f, env.report.report_id).await, 0);
 }

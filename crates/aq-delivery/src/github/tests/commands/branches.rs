@@ -171,6 +171,13 @@ async fn branch_publish_reports_a_lost_lease_a_missing_branch_and_an_unreachable
             json!({"error": {"code": "object_unavailable", "message": "no such ref"}})
         }
         Some(old) if old == sha('4') => json!({"outcome":"rejected","reason":"remote_rejected"}),
+        // Task 36719f1d: aq-git's bounded class of the refusal.
+        Some(old) if old == sha('5') => {
+            json!({"outcome":"rejected","reason":"remote_rejected","rejection_class":"protected_branch"})
+        }
+        Some(old) if old == sha('6') => {
+            json!({"outcome":"rejected","reason":"remote_rejected","rejection_class":"remote: GH006 secret text"})
+        }
         _ => {
             json!({"error": {"code": "remote_unreachable", "message": "x", "retry": "safe_same_operation"}})
         }
@@ -196,10 +203,17 @@ async fn branch_publish_reports_a_lost_lease_a_missing_branch_and_an_unreachable
     );
     let rejected = publish(Some(&sha('4'))).await;
     assert_eq!(rejected.diagnostic, Some("remote_rejected"));
+    assert_eq!(rejected.rejection_class, None);
     assert_eq!(
         (rejected.outcome, rejected.output),
         ("refused", json!({"reason":"unreachable"}))
     );
+    let classified = publish(Some(&sha('5'))).await;
+    assert_eq!(classified.diagnostic, Some("remote_rejected"));
+    assert_eq!(classified.rejection_class, Some("protected_branch"));
+    // Anything outside the bounded set is `unknown`, never the remote's text.
+    let unknown = publish(Some(&sha('6'))).await;
+    assert_eq!(unknown.rejection_class, Some("unknown"));
     let c = publish(Some(&sha('3'))).await;
     assert_eq!(c.diagnostic, Some("git_error"));
     assert_eq!(

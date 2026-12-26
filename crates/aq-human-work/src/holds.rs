@@ -227,9 +227,14 @@ pub fn task_hold(attempt_id: Uuid, status: &str, code: &str, phrase: &str) -> Va
 
 /// A delivery hold has a result and reason even after the playbook has ended.
 pub fn delivery_hold(hold: &Hold, result: Uuid, reason: &str, evidence: Option<&str>) -> Value {
-    use aq_playbook_domain::delivery_decisions::{ACTORLESS_LINEAGE, OWNER_DRAFT};
+    use aq_playbook_domain::delivery_decisions::{
+        ACTORLESS_LINEAGE, OWNER_DRAFT, PR_IN_MERGE_QUEUE,
+    };
     let why = match reason {
         OWNER_DRAFT => "the task branch has an owner draft pull request",
+        PR_IN_MERGE_QUEUE => {
+            "the task's pull request is in the merge queue at an older head, and GitHub refuses pushes to a queued pull request's branch"
+        }
         ACTORLESS_LINEAGE => "the attempt is a retry without an owner or supervisor action",
         "returns_exhausted" => "the delivery playbook reached its repair-return limit",
         "publish_conflict" => "the forge branch could not be published under the recorded lease",
@@ -251,6 +256,12 @@ pub fn delivery_hold(hold: &Hold, result: Uuid, reason: &str, evidence: Option<&
         shown["wake_condition"] = json!("pull_request_ready_for_review");
         shown["message"] = json!(format!(
             "Delivery is holding result {result} because {why}. AQ asks GitHub again on its delivery interval and goes on by itself when the pull request is marked ready for review or closed. The project owner or a supervisor can also request publication of this result."
+        ));
+    } else if reason == PR_IN_MERGE_QUEUE {
+        shown["blocker_owner"] = json!("project_supervisor");
+        shown["wake_condition"] = json!("pull_request_left_merge_queue");
+        shown["message"] = json!(format!(
+            "Delivery sent no push for result {result} because {why}. AQ asks GitHub again on its delivery interval and publishes by itself once the pull request leaves the queue. A supervisor can run pull_request.dequeue for the pull request, or result.publication.redispatch for this result to let delivery dequeue the stale head and publish; the normal checks and merge then enqueue the new head."
         ));
     } else if reason == ACTORLESS_LINEAGE {
         shown["blocker_owner"] = json!("project_owner");

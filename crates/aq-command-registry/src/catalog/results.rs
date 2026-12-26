@@ -10,6 +10,10 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "Report what your task consumes from a blocker or a way to start from main"),
         Route::post("/v1/agent/tasks/dependencies/report", Body::Versioned,
         Params::Inline(r#"{"type":"object","additionalProperties":false,"required":["findings"],"properties":{"findings":{"type":"array","minItems":1,"items":{"$ref":"protocol/agent-results/v1/dependency-finding.schema.json"}}}}"#))),
+    agent(mutation("result.integration.submit", op::TASK_READ, TargetRule::AttemptTask,
+        "Record this retained integration attempt's own CI receipt: the commands it ran and their exit codes on the exact head it hands in, at its current assignment generation; settlement applies it to that result only, all exits must be zero before ordinary publication; grants no human phase approval"),
+        post_route("/v1/agent/results/integration/check", &[],
+        r#"{"type":"object","additionalProperties":false,"required":["assignment_generation","head","commands"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"Omitted: AQ chooses one; a replay of the same head and commands answers the recorded receipt"},"assignment_generation":{"type":"integer","minimum":1,"description":"This attempt's assignment generation (whoami's session_generation)"},"head":{"type":"string","pattern":"^[0-9a-f]{40}$","description":"The exact commit this attempt hands in"},"commands":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["command","exit_code"],"properties":{"command":{"type":"string","minLength":1,"maxLength":2048},"exit_code":{"type":"integer","minimum":-2147483648,"maximum":2147483647}}}}}}"#)),
     owner_write(
         "result.integration.check",
         "result.integration.check",
