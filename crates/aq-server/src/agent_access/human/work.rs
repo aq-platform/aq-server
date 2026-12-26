@@ -547,6 +547,13 @@ impl TaskWork<'_> {
         {
             readiness["recovery"] = recovery;
         }
+        if readiness["state"] == "held"
+            && let Some(reasons) = readiness["reasons"].as_array_mut()
+        {
+            for reason in reasons {
+                aq_human_work::hold_labels::describe(reason);
+            }
+        }
         Ok(Assessed {
             raw,
             root,

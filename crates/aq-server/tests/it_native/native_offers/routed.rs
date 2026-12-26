@@ -913,7 +913,10 @@ async fn provider_capacity_wait_ignores_an_excluded_opencode_refusal() {
     }
     let opencode_only = super::holds::work(&c, task).await;
     assert_eq!(opencode_only["state"], "held", "{opencode_only}");
-    assert_eq!(opencode_only["reasons"], json!([stored]));
+    let mut labelled = stored.clone();
+    labelled["label"] = json!("Required tool unavailable");
+    labelled["ends_when"] = json!("AQ retries when a suitable worker provides the required tool.");
+    assert_eq!(opencode_only["reasons"], json!([labelled]));
     *c.metadata.lock().unwrap() = owner_route;
     limits(&c, 1, 1).await;
     c.request.operation_id = Uuid::new_v4();
