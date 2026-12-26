@@ -56,22 +56,31 @@ impl OverviewRead<'_> {
         transaction.commit().await?;
         let mut c = Contribution::default();
         let (state, _, user) = self.request.parts();
-        let reader = state.agent_access.as_ref().map(|_| {
-            crate::agent_access::human::ReadRuntime::with_pool(state.store.pool.clone())
-        });
+        let reader = state
+            .agent_access
+            .as_ref()
+            .map(|_| crate::agent_access::human::ReadRuntime::with_pool(state.store.pool.clone()));
         let outcomes = futures_util::future::join_all(rows.iter().take(25).map(|row| async {
             let mut title: Option<String> = row.get("task_title");
             if title.as_deref().is_none_or(|t| t.trim().is_empty())
                 && let Some(reader) = &reader
             {
                 let read = crate::agent_access::human::task_brief(
-                    state, reader, user, row.get("project_id"), row.get("task_id"),
+                    state,
+                    reader,
+                    user,
+                    row.get("project_id"),
+                    row.get("task_id"),
                 );
                 title = tokio::time::timeout(Duration::from_millis(300), read)
-                    .await.ok().and_then(|r| r.ok()).and_then(|b| b.title);
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .and_then(|b| b.title);
             }
             self.result(row, title)
-        })).await;
+        }))
+        .await;
         for outcome in outcomes {
             c.outcomes.push(outcome?);
         }
@@ -98,7 +107,9 @@ impl OverviewRead<'_> {
                 kind: "result".into(),
                 id: row.get("report_id"),
                 revision: Some(digest(&row.get::<String, _>("report_revision"))?),
-                title: title.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "Task process result".into()),
+                title: title
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| "Task process result".into()),
             },
             project: self
                 .labels
