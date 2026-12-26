@@ -1,0 +1,172 @@
+//! Human-readable descriptions for readiness holds. Codes remain unchanged on the wire.
+use serde_json::{Value, json};
+
+/// Fixed text only: never interpolate a reason, identifier, or diagnostic into a label.
+pub fn description(code: &str) -> (&'static str, &'static str) {
+    match code {
+        "lineage_retry_budget_exhausted"
+        | "replacement_policy_retry_budget_exhausted"
+        | "never_granted_retry_bound_exhausted"
+        | "retained_integration_attempt_exhausted"
+        | "returns_exhausted" => (
+            "Retry limit reached",
+            "The project owner can authorize another retry.",
+        ),
+        "lineage_cost_budget_exhausted" | "replacement_policy_time_budget_exhausted" => (
+            "Work limit reached",
+            "The project owner can authorize another retry.",
+        ),
+        "paused" => ("Task paused", "The hold ends when the task is resumed."),
+        "hosted_workspace_capacity_unavailable" => (
+            "Hosted workspace unavailable",
+            "AQ retries when an eligible worker has workspace capacity.",
+        ),
+        "graph_version_conflict" => (
+            "Task changed during work",
+            "The hold ends when the result and current task version are reconciled.",
+        ),
+        "graph_completion_receipt_conflict" => (
+            "Completion needs review",
+            "The hold ends when the conflicting completion is resolved.",
+        ),
+        "owner_draft" | "owner_draft_pull_request" => (
+            "Pull request is a draft",
+            "Delivery resumes when the pull request is ready for review or closed.",
+        ),
+        "pr_branch_in_merge_queue" | "merge_queued" => (
+            "Waiting in the merge queue",
+            "Delivery continues when the pull request leaves the queue.",
+        ),
+        "awaiting_checks" => (
+            "Waiting for checks",
+            "Delivery continues when the required checks finish.",
+        ),
+        "stall_quarantined" | "harness_silence" => (
+            "Attempt stopped making progress",
+            "An authorized retry can proceed once the attempt has safely stopped and its work is retained.",
+        ),
+        "role_disabled" | "role_missing" => (
+            "Task role unavailable",
+            "The hold ends when the role is enabled or the task uses an available role.",
+        ),
+        "level_missing" => (
+            "Task level unavailable",
+            "The hold ends when the missing level is configured or the task uses an available level.",
+        ),
+        "no_node_has_environment"
+        | "environment_missing_capability"
+        | "environment_workers_ineligible"
+        | "hosted_environment_identity_conflict" => (
+            "No suitable workspace",
+            "AQ retries when an eligible worker and the required environment are available.",
+        ),
+        "slot_resources_short" | "node_not_qualified" | "node_lacks_capability" => (
+            "No suitable worker capacity",
+            "AQ retries when an eligible worker has the required resources.",
+        ),
+        "attempt_finished_stop_unconfirmed" => (
+            "Waiting for attempt to stop",
+            "The hold ends after AQ verifies that the attempt has stopped and releases its claim.",
+        ),
+        "cancelled_attempt_holds_task" | "attempt_stopped_not_released" => (
+            "Previous attempt still holds the task",
+            "The hold ends when its result is settled, the task is retried, or the attempt is abandoned.",
+        ),
+        "result_ready_no_delivery_policy" => (
+            "Delivery policy needed",
+            "Delivery resumes when the project owner activates a delivery policy.",
+        ),
+        "result_ready" | "delivery_settlement_pending" => (
+            "Result awaiting delivery",
+            "The hold ends when delivery settles the result.",
+        ),
+        "publication_stuck" | "publication_refused" | "publish_conflict" => (
+            "Publication needs attention",
+            "The hold ends when the publication issue is resolved and delivery resumes.",
+        ),
+        "startup_over_limit" => (
+            "Startup instructions are too large",
+            "The hold ends when the instructions fit the configured limit.",
+        ),
+        "platform_text_missing" => (
+            "Workspace instructions unavailable",
+            "The hold ends when the required workspace instructions are configured.",
+        ),
+        "route_approval_missing" => (
+            "Route needs approval",
+            "The hold ends when the route is approved.",
+        ),
+        "route_tool_unavailable" | "node_opencode_route_unavailable" => (
+            "Required tool unavailable",
+            "AQ retries when a suitable worker provides the required tool.",
+        ),
+        "source_observation"
+        | "handoff_saved_work_unavailable"
+        | "retained_integration_source_unrecoverable"
+        | "replacement_retained_source_unrecoverable"
+        | "retained_integration_task_ref_unrecoverable" => (
+            "Saved work unavailable",
+            "The hold ends when the saved work is available or an authorized fresh retry starts.",
+        ),
+        "handoff_candidate_not_ready" => (
+            "Previous work is not ready",
+            "AQ retries when the previous work is ready for handoff.",
+        ),
+        "verification_result_unavailable" => (
+            "Verification result unavailable",
+            "AQ retries when the verification result is available.",
+        ),
+        "pull_request_head_unavailable" => (
+            "Pull request update unavailable",
+            "AQ retries when the pull request can be read.",
+        ),
+        "delivery_ancestry_wait" => (
+            "Waiting for delivery history",
+            "AQ retries when the delivery history is available.",
+        ),
+        "workspace_integrated_checks_required" => (
+            "Integrated checks needed",
+            "The hold ends when the required integrated checks pass.",
+        ),
+        _ => (
+            "Task needs attention",
+            "The hold ends when its underlying issue is resolved.",
+        ),
+    }
+}
+
+/// Add fixed user-facing text without changing the machine-readable reason or diagnostics.
+pub fn describe(reason: &mut Value) {
+    let Some(code) = reason["hold_reason"]
+        .as_str()
+        .or_else(|| reason["code"].as_str())
+    else {
+        return;
+    };
+    let (label, ends) = description(code);
+    reason["label"] = json!(label);
+    reason["ends_when"] = json!(ends);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn hold_codes_have_safe_descriptions() {
+        for code in [
+            "lineage_retry_budget_exhausted",
+            "hosted_workspace_capacity_unavailable",
+            "graph_version_conflict",
+            "paused",
+            "role_disabled",
+            "stall_quarantined",
+            "merge_queued",
+            "awaiting_checks",
+        ] {
+            let (label, ends) = description(code);
+            assert_ne!(label, "Task needs attention", "{code}");
+            assert!(!label.contains('_') && !label.is_empty(), "{code}");
+            assert!(ends.ends_with('.'), "{code}");
+        }
+    }
+}
