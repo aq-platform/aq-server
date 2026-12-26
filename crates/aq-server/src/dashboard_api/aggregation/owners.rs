@@ -51,12 +51,29 @@ impl OverviewRead<'_> {
         let mut transaction = tx(&self.request.runtime).await?;
         // Newest current revisions, as the Results feed lists them; the linked
         // detail read validates the exact revision.
-        let rows = sqlx::query("SELECT p.report_id,p.report_revision,p.project_id,p.submitted_at_ms,convert_from(r.report_bytes,'UTF8')::jsonb->>'outcome' AS outcome FROM result_revision_pins p JOIN profiled_result_reports r USING(report_id) WHERE p.project_id=ANY($1) AND NOT EXISTS(SELECT 1 FROM profiled_result_reports n WHERE n.supersedes=p.report_id) ORDER BY p.submitted_at_ms DESC,p.report_id DESC LIMIT 26")
+        let rows = sqlx::query("SELECT p.report_id,p.report_revision,p.project_id,p.task_id,p.submitted_at_ms,t.title AS task_title,convert_from(r.report_bytes,'UTF8')::jsonb->>'outcome' AS outcome FROM result_revision_pins p JOIN profiled_result_reports r USING(report_id) LEFT JOIN result_task_projection t ON t.project_id=p.project_id AND t.task_id=p.task_id WHERE p.project_id=ANY($1) AND NOT EXISTS(SELECT 1 FROM profiled_result_reports n WHERE n.supersedes=p.report_id) ORDER BY p.submitted_at_ms DESC,p.report_id DESC LIMIT 26")
             .bind(&self.ids).fetch_all(&mut *transaction).await?;
         transaction.commit().await?;
         let mut c = Contribution::default();
-        for row in rows.iter().take(25) {
-            c.outcomes.push(self.result(row)?);
+        let (state, _, user) = self.request.parts();
+        let reader = state.agent_access.as_ref().map(|_| {
+            crate::agent_access::human::ReadRuntime::with_pool(state.store.pool.clone())
+        });
+        let outcomes = futures_util::future::join_all(rows.iter().take(25).map(|row| async {
+            let mut title: Option<String> = row.get("task_title");
+            if title.as_deref().is_none_or(|t| t.trim().is_empty())
+                && let Some(reader) = &reader
+            {
+                let read = crate::agent_access::human::task_brief(
+                    state, reader, user, row.get("project_id"), row.get("task_id"),
+                );
+                title = tokio::time::timeout(Duration::from_millis(300), read)
+                    .await.ok().and_then(|r| r.ok()).and_then(|b| b.title);
+            }
+            self.result(row, title)
+        })).await;
+        for outcome in outcomes {
+            c.outcomes.push(outcome?);
         }
         let mut s = source(
             "results",
@@ -74,14 +91,14 @@ impl OverviewRead<'_> {
         Ok(c)
     }
 
-    fn result(&self, row: &sqlx::postgres::PgRow) -> Result<RecentOutcome> {
+    fn result(&self, row: &sqlx::postgres::PgRow, title: Option<String>) -> Result<RecentOutcome> {
         let at = u64::try_from(row.get::<i64, _>("submitted_at_ms"));
         Ok(RecentOutcome {
             subject: TitledRef {
                 kind: "result".into(),
                 id: row.get("report_id"),
                 revision: Some(digest(&row.get::<String, _>("report_revision"))?),
-                title: "Recorded process result".into(),
+                title: title.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "Task process result".into()),
             },
             project: self
                 .labels
