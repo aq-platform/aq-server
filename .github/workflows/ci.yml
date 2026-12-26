@@ -106,6 +106,18 @@ jobs:
           python3 scripts/test-child-pin-replay.py
       - name: LFS custody driver, boundary and real Git LFS channel fixture tests
         run: python3 scripts/test-lfs-custody.py --download-lfs
+      # L11 client and remote evidence (official Git and pinned Git LFS against
+      # the disposable authenticated remote). Not native-worker or image results.
+      - name: LFS delivery remote, driver and official-client scenario tests
+        run: python3 scripts/test-lfs-delivery.py --download-lfs --evidence-dir "$RUNNER_TEMP/lfs-delivery"
+      - name: Retain sanitized LFS delivery scenario evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lfs-delivery-clients
+          path: ${{ runner.temp }}/lfs-delivery
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Verify the pinned dashboard release and server image wiring
         run: |
           python3 scripts/check-dashboard-candidate.py
