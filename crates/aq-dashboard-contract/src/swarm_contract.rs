@@ -250,6 +250,23 @@ pub struct NodeRepository {
     /// Bytes the repository holds on the node.
     pub bytes: u64,
     pub reported_at: Timestamp,
+    /// When a report first showed the repository seeding in this episode.
+    /// Null when unknown: first reported already ready, or reported before
+    /// the server recorded episodes. A repository the node drops, or reports
+    /// seeding again after ready, starts a new episode.
+    pub seeding_started_at: Option<Timestamp>,
+    /// When a report first showed the repository ready in this episode. Null
+    /// while it is seeding, or when it was reported ready before the server
+    /// recorded episodes.
+    pub ready_at: Option<Timestamp>,
+    /// Offer polls in this episode that routing skipped the repository on the
+    /// node because the node reported it seeding: no task of its projects was
+    /// admitted to the node then.
+    #[serde(default)]
+    pub seeding_exclusions: u64,
+    /// The latest of those skips; null when there was none.
+    #[serde(default)]
+    pub last_seeding_exclusion_at: Option<Timestamp>,
 }
 /// `seeding`: not admissible on the node yet; `ready`: preferred by routing.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
