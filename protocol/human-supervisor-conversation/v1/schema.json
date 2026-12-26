@@ -428,7 +428,15 @@
           ]
         },
         "agent_receipt": {
-          "type": "null"
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/AgentReceipt"
+            }
+          ],
+          "description": "Null unless History was read with agent_receipts=true and the supervisor has acknowledged the message."
         },
         "context": {
           "type": "array",
@@ -469,6 +477,27 @@
         "logical_admission",
         "host_delivery",
         "agent_receipt"
+      ],
+      "additionalProperties": false
+    },
+    "AgentReceipt": {
+      "type": "object",
+      "description": "The supervisor's acknowledgement of an owner message (message.ack or a body read). read never regresses to received.",
+      "properties": {
+        "disposition": {
+          "enum": [
+            "received",
+            "read"
+          ]
+        },
+        "acknowledged_at_ms": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "disposition",
+        "acknowledged_at_ms"
       ],
       "additionalProperties": false
     },
