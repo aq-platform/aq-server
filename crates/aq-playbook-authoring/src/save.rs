@@ -9,8 +9,8 @@ use aq_playbooks_simulation::cases::{Case, CaseReport, MAX_CASES, MIN_CASES, run
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(crate) mod family;
 mod carry;
+pub(crate) mod family;
 
 /// Why a save was refused: `owner` is a sentence for the owner, without
 /// identifiers; `detail` is for the log and for whoever debugs the agent.
@@ -72,7 +72,8 @@ pub struct Inputs {
 pub struct Saved {
     pub artifact: Artifact,
     /// `{change, cases: {kept, changed, dropped}}` against the previous
-    /// artifact, and `cases.retired` when an accepted change retired some;
+    /// artifact, `cases.carried_forward` for added fixture facts, and
+    /// `cases.retired` when an accepted change retired some;
     /// `None` without one.
     pub comparison: Option<Value>,
     /// The cases as the owner reads them: `{name, situation, result, passed}`.
@@ -203,13 +204,17 @@ impl CaseChanges {
 /// The question for the owner when cases the previous artifact proved no
 /// longer pass: it names each of them.
 fn regressed(failed: &[&CaseReport], _previous: &[Case], _artifact: &Artifact) -> Refusal {
-    const LISTED: usize = usize::MAX;
-    let mut named: Vec<String> = (failed.iter().take(LISTED))
-        .map(|r| format!("“{}” ({}): {}", r.name, r.situation, r.problems.join(" ")))
+    let named: Vec<String> = failed
+        .iter()
+        .map(|r| {
+            let missing = r.problems.iter().filter(|p| p.contains("missing fact")).cloned().collect::<Vec<_>>();
+            if missing.is_empty() {
+                format!("“{}” ({})", r.name, r.situation)
+            } else {
+                format!("“{}” ({}): {}. Carry this case forward by supplying these return facts and validating again", r.name, r.situation, missing.join("; "))
+            }
+        })
         .collect();
-    if failed.len() > LISTED {
-        named.push(format!("and {} more", failed.len() - LISTED));
-    }
     let owner = format!(
         "The new playbook no longer does what the previous one was shown to do in: {}. Should this change alter that? If so, say what the playbook must do there now; if not, the document must keep it.",
         named.join(", ")
@@ -362,15 +367,29 @@ pub(crate) fn check_cases(
             (previous_cases.iter()).any(|old| old.name == r.name && cases.contains(old))
         });
     if !own.is_empty() {
-        let detail = own.iter().map(|r| format!("case {:?}: {}", r.name, r.problems.join(" "))).collect::<Vec<_>>().join("; ");
-        let failed = own[0];
-        return Err(Refusal::new(
-            &format!(
-                "One of the example situations saved with the playbook does not run as it says: “{}”.",
-                failed.situation
-            ),
-            detail,
-        ));
+        let detail = own
+            .iter()
+            .map(|r| format!("case {:?}: {}", r.name, r.problems.join(" ")))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let mut owner = own
+            .iter()
+            .map(|r| {
+                format!(
+                    "The example situation “{}” (case {:?}) does not run as it says: {}",
+                    r.situation,
+                    r.name,
+                    r.problems.join(" ")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if detail.contains("missing fact") {
+            owner.push_str(
+                " Add missing return facts under the same case names and validate again.",
+            );
+        }
+        return Err(Refusal::new(&owner, detail));
     }
     let changes = CaseChanges::between(previous_cases, cases);
     if changes.dropped.len() > config.regression_cases {
@@ -424,10 +443,19 @@ pub(crate) fn check_cases(
         };
         return Err(refused);
     }
-    let comparison = match &inputs.previous {
+    let mut comparison = match &inputs.previous {
         None => None,
         Some(previous) => Some(compare(previous, &artifact, &changes)?),
     };
+    let carried_forward: Vec<_> = migrated
+        .iter()
+        .zip(&inputs.previous_cases)
+        .filter(|(new, old)| new != old)
+        .map(|(case, _)| &case.name)
+        .collect();
+    if let Some(comparison) = comparison.as_mut().filter(|_| !carried_forward.is_empty()) {
+        comparison["cases"]["carried_forward"] = json!(carried_forward);
+    }
     let cases_view = reports
         .iter()
         .map(|report| {

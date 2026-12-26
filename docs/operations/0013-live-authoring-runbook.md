@@ -782,6 +782,7 @@ Marked in the text. Collected here:
 | 7.3 | Unroutable reasons, supervisor message, attention item | After D3 |
 | 10 | Authoring-run deletion state | After C4 |
 | 11 | DROP list for the restore | After the final migrations |
+
 ## Carry cases across a command contract change
 
 When validation names a case and a missing return fact, supply that fact rather
