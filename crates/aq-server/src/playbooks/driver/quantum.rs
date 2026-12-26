@@ -181,6 +181,13 @@ impl Driver {
                     .await,
             );
         }
+        // Catalog 2.15.0's aq.recovery.failure_signature and aq.recovery.no_progress.
+        partial.defer(
+            "announcing recovery signals",
+            self.service
+                .collect_recovery_signals(&self.runtime, limits.announcements)
+                .await,
+        );
         partial.defer(
             "running delivery operations",
             self.service

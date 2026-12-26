@@ -5,6 +5,8 @@ use aq_playbook_host::model::{ContractRef, EventEnvelope};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
+mod recovery_signals;
+
 pub use aq_playbook_domain::daily_schedules::{DailySchedule, Misfire};
 use aq_playbook_domain::{daily_schedules, route_store};
 
