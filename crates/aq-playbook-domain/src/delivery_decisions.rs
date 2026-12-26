@@ -72,6 +72,12 @@ pub trait DeliverySettlement: Send + Sync {
     async fn repair_holds(&self) -> Result<Vec<Uuid>> {
         Ok(Vec::new())
     }
+    /// Open a fresh pull request for results held `pull_request_closed`
+    /// whose task branch was republished after its only pull request closed
+    /// unmerged; returns the results whose hold that cleared.
+    async fn reopen_closed_pull_requests(&self, _now_ms: i64) -> Result<Vec<Uuid>> {
+        Ok(Vec::new())
+    }
 }
 
 /// Rotate through admitted decisions, including final receipts for which the
