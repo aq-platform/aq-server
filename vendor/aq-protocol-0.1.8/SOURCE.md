@@ -1,0 +1,1 @@
+Copied from aq-platform/aq-worker main ac0bfbc55f2f28a1417212eef0f87ec7cfb4817c crates/aq-protocol (0.1.8: optional `NodeLimits.recovery_pass_limit`). `src/` and `fixtures/` are byte-identical to that tree; `Cargo.toml` resolves the worker workspace's inherited keys (`edition`, `publish`, dependency versions) the same way as the 0.1.7 copy.

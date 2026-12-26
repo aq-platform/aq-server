@@ -3,9 +3,17 @@ use super::*;
 
 pub(super) const COMMANDS: &[CommandSpec] = &[
     agent(mutation("result.present", op::TASK_READ, TargetRule::AttemptTask,
-        "Hand in an executive headline, summary, HTTPS demo URL and requirement-labelled PNG/MP4 files for this attempt"),
+        "Hand in a result presentation or structured dependency findings for this attempt"),
         Route::post("/v1/agent/results/present", Body::Versioned,
-        Params::Inline(r#"{"type":"object","additionalProperties":false,"required":["headline","summary"],"properties":{"attempt_id":{"type":"string","format":"uuid"},"headline":{"type":"string"},"summary":{"type":"string"},"demo_url":{"type":["string","null"]},"files":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["requirement_id","filename","data_base64"],"properties":{"requirement_id":{"type":"string"},"filename":{"type":"string"},"data_base64":{"type":"string"}}}}}}"#))),
+        Params::Inline(r#"{"type":"object","additionalProperties":false,"required":["headline","summary"],"properties":{"attempt_id":{"type":"string","format":"uuid"},"headline":{"type":"string"},"summary":{"type":"string"},"demo_url":{"type":["string","null"]},"files":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["requirement_id","filename","data_base64"],"properties":{"requirement_id":{"type":"string"},"filename":{"type":"string"},"data_base64":{"type":"string"}}}},"dependency_findings":{"type":"array","items":{"$ref":"protocol/agent-results/v1/dependency-finding.schema.json"}}}}"#))),
+    agent(mutation("task.dependency.report", op::TASK_READ, TargetRule::AttemptTask,
+        "Report what your task consumes from a blocker or a way to start from main"),
+        Route::post("/v1/agent/tasks/dependencies/report", Body::Versioned,
+        Params::Inline(r#"{"type":"object","additionalProperties":false,"required":["findings"],"properties":{"findings":{"type":"array","minItems":1,"items":{"$ref":"protocol/agent-results/v1/dependency-finding.schema.json"}}}}"#))),
+    agent(mutation("result.integration.submit", op::TASK_READ, TargetRule::AttemptTask,
+        "Record this retained integration attempt's own CI receipt: the commands it ran and their exit codes on the exact head it hands in, at its current assignment generation; settlement applies it to that result only, all exits must be zero before ordinary publication; grants no human phase approval"),
+        post_route("/v1/agent/results/integration/check", &[],
+        r#"{"type":"object","additionalProperties":false,"required":["assignment_generation","head","commands"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"Omitted: AQ chooses one; a replay of the same head and commands answers the recorded receipt"},"assignment_generation":{"type":"integer","minimum":1,"description":"This attempt's assignment generation (whoami's session_generation)"},"head":{"type":"string","pattern":"^[0-9a-f]{40}$","description":"The exact commit this attempt hands in"},"commands":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["command","exit_code"],"properties":{"command":{"type":"string","minLength":1,"maxLength":2048},"exit_code":{"type":"integer","minimum":-2147483648,"maximum":2147483647}}}}}}"#)),
     owner_write(
         "result.integration.check",
         "result.integration.check",
@@ -122,6 +130,16 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "Queue first publication of an exact retained result or authorize one more push under its recorded lease and lift its publication hold; never forces",
         post_route(
             "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication/redispatch",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","report_id","revision","repository_id","operation_id"],"properties":{"project_id":{"type":"string","format":"uuid"},"report_id":{"type":"string","format":"uuid"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"},"repository_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"}}}"#,
+        ),
+    ),
+    owner_write(
+        "result.publication.re_lease",
+        "result.publication.re_lease",
+        "Owner, global supervisor or project supervisor: for an exact retained result held on publish_conflict, read the forge task branch head, verify in central aq-git that the retained head descends from it, record that head as the new lease and publish the exact commit as a fast-forward of it; refuses with a typed reason naming both commits otherwise; never forces",
+        post_route(
+            "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication/re-lease",
             &[],
             r#"{"type":"object","additionalProperties":false,"required":["project_id","report_id","revision","repository_id","operation_id"],"properties":{"project_id":{"type":"string","format":"uuid"},"report_id":{"type":"string","format":"uuid"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"},"repository_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"}}}"#,
         ),

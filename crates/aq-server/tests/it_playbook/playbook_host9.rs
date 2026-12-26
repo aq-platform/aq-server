@@ -1993,6 +1993,45 @@ mod delivery {
         }
     }
 
+    /// An answer the table refuses blocks its run for good: the effect happened,
+    /// but no receipt of it can be kept (`pull_request.rerun_checks` before 0353).
+    #[tokio::test]
+    async fn every_answer_of_a_served_command_can_be_recorded() {
+        let f = common::profiled::fixture().await;
+        let mut db = f.db.pool().await.acquire().await.unwrap();
+        sqlx::query("CREATE TEMP TABLE recorded (LIKE playbook_effects INCLUDING CONSTRAINTS)")
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        let (_, mut catalog) = vendored_delivery_catalog("2.14.0");
+        // A lookup records nothing.
+        catalog.commands.remove("operation.get").unwrap();
+        for (name, contract) in &catalog.commands {
+            // An asynchronous command records its admission here and its
+            // completion in playbook_host_operations.
+            let answers = contract.outcomes.keys().filter(|answer| {
+                contract.asynchronous.is_none()
+                    || ["accepted", "refused"].contains(&answer.as_str())
+            });
+            for answer in answers {
+                let digest = "0".repeat(64);
+                sqlx::query(
+                    "INSERT INTO recorded(namespace_id,generation,intent_id,run_id,command_name,
+                     request_digest,command_fingerprint,input_digest,grant_id,grant_revision,
+                     operation_id,status,receipt,created_at_ms)
+                     VALUES($1,1,'i','r',$2,$3,$3,$3,$1,1,$1,$4,'{}',1)",
+                )
+                .bind(Uuid::new_v4())
+                .bind(name)
+                .bind(digest)
+                .bind(answer)
+                .execute(&mut *db)
+                .await
+                .unwrap_or_else(|error| panic!("{name} answered {answer}: {error}"));
+            }
+        }
+    }
+
     /// Catalogs 2.6.0 to 2.10.0, vendored and pinned byte for byte.
     fn vendored_delivery_catalog(version: &str) -> (Value, aq_playbook_host::model::Registry) {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3108,6 +3147,10 @@ mod delivery {
             );
             assert_eq!(result.output["project_facts"]["max_returns"], json!(3));
             assert_eq!(result.output["project_facts"]["max_check_runs"], json!(5));
+            assert_eq!(
+                result.output["project_facts"]["longest_check_wait_ms"],
+                json!(3_600_000)
+            );
             // The same namespace/grant serves both projects; a historical
             // read still returns exactly its original output shape.
             assert!(h.read(task).await.output.get("project_facts").is_none());
@@ -3458,6 +3501,8 @@ mod delivery {
         // Task 6e732601: a rejected first read recovers on the timer to one publication.
         mod queue_recovery;
         mod read_recovery;
+        // Task 384d1ac2: a conflicted publication re-leased onto the forge head.
+        mod re_lease;
         mod retired_pr;
 
         fn oid(c: char) -> String {
@@ -3467,6 +3512,8 @@ mod delivery {
         /// Both the central git and the forge, scripted.
         struct Fake {
             disabled: Mutex<bool>,
+            /// The task input the server reads.
+            input: Mutex<Option<String>>,
             log: Mutex<Vec<String>>,
             checks: Mutex<(ChecksState, Vec<String>)>,
             pr_state: Mutex<PullRequestState>,
@@ -3478,6 +3525,9 @@ mod delivery {
             merge_sha: Mutex<String>,
             branch_head: Mutex<String>,
             refresh_refused: Mutex<bool>,
+            /// The head GitHub's branch update makes (`None`: it leaves the
+            /// head as it is). The updated head is clean with pending checks.
+            refresh_to: Mutex<Option<String>>,
             pr_head: Mutex<String>,
             pr_base: Mutex<String>,
             parents: Mutex<Vec<String>>,
@@ -3494,6 +3544,16 @@ mod delivery {
             dependencies_unmet: Mutex<bool>,
             repair_branch: Mutex<Option<String>>,
             queue: Mutex<Option<queue_recovery::Queue>>,
+            /// Central aq-git's `contains` answer (`None`: the ancestor is not there).
+            descends: Mutex<Option<bool>>,
+            /// Task 36719f1d: the pull request is in the merge queue at its head.
+            queued: Mutex<bool>,
+            /// Queue reads that still answer "not queued" (a race with an enqueue).
+            queue_hidden: Mutex<u32>,
+            /// The remote refuses every push (`remote_rejected`).
+            push_rejected: Mutex<bool>,
+            /// A push moves the pull request head to the published head.
+            pr_follows_push: Mutex<bool>,
         }
         #[async_trait::async_trait]
         impl GitPort for Fake {
@@ -3514,6 +3574,40 @@ mod delivery {
                 )
             }
 
+            async fn contains(
+                &self,
+                _: &GitTarget,
+                ancestor: &str,
+                descendant: &str,
+            ) -> std::result::Result<bool, GitFailure> {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("contains {ancestor} {descendant}"));
+                (*self.descends.lock().unwrap()).ok_or_else(|| GitFailure {
+                    code: "object_unavailable".into(),
+                    message: "no such commit".into(),
+                    transient: false,
+                    details: Value::Null,
+                })
+            }
+            async fn publish_fast_forward(
+                &self,
+                _: Uuid,
+                _: &GitTarget,
+                reference: &str,
+                expected_old: &str,
+                expected_source: &str,
+                _: Option<aq_delivery::commands::CheckpointCandidate<'_>>,
+            ) -> std::result::Result<RefPublication, GitFailure> {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("fast-forward {reference} lease {expected_old}"));
+                Ok(RefPublication::Published {
+                    head: expected_source.into(),
+                })
+            }
             async fn retain_ref(
                 &self,
                 _: Uuid,
@@ -3547,7 +3641,18 @@ mod delivery {
                         details: Value::Null,
                     });
                 }
+                if *self.push_rejected.lock().unwrap() {
+                    return Err(GitFailure {
+                        code: "rejected".into(),
+                        message: "remote_rejected".into(),
+                        transient: false,
+                        details: Value::Null,
+                    });
+                }
                 let head = expected_source.map_or_else(|| oid('a'), str::to_owned);
+                if *self.pr_follows_push.lock().unwrap() {
+                    *self.pr_head.lock().unwrap() = head.clone();
+                }
                 Ok(RefPublication::Published { head })
             }
             async fn delete_ref(
@@ -3613,6 +3718,35 @@ mod delivery {
             }
             async fn branch_has_draft(&self, _: &GitHubRepository, _: &str) -> GitHubResult<bool> {
                 Ok(*self.owner_draft.lock().unwrap())
+            }
+            async fn describe(&self, _: &GitHubRepository, pr: u64, _: &str) -> GitHubResult<()> {
+                self.log.lock().unwrap().push(format!("describe {pr}"));
+                Ok(())
+            }
+            async fn queue_membership(
+                &self,
+                _: &GitHubRepository,
+                _: &PullRequest,
+            ) -> GitHubResult<Option<aq_delivery::QueueEntry>> {
+                let mut hidden = self.queue_hidden.lock().unwrap();
+                if *hidden > 0 {
+                    *hidden -= 1;
+                    return Ok(None);
+                }
+                Ok(self
+                    .queued
+                    .lock()
+                    .unwrap()
+                    .then_some(aq_delivery::QueueEntry { position: Some(1) }))
+            }
+            async fn dequeue(&self, _: &GitHubRepository, pr: u64) -> GitHubResult<bool> {
+                self.log.lock().unwrap().push(format!("dequeue {pr}"));
+                Ok(std::mem::take(&mut *self.queued.lock().unwrap()))
+            }
+            async fn ready_for_review(&self, _: &GitHubRepository, pr: u64) -> GitHubResult<()> {
+                *self.owner_draft.lock().unwrap() = false;
+                self.log.lock().unwrap().push(format!("ready {pr}"));
+                Ok(())
             }
 
             async fn open_or_find(
@@ -3808,12 +3942,17 @@ mod delivery {
                     .lock()
                     .unwrap()
                     .push(format!("update-branch {pr} {head}"));
-                match *self.refresh_refused.lock().unwrap() {
-                    true => Err(aq_delivery::github::GitHubApiError::Invalid {
+                if *self.refresh_refused.lock().unwrap() {
+                    return Err(aq_delivery::github::GitHubApiError::Invalid {
                         message: "merge conflict between base and head".into(),
-                    }),
-                    false => Ok(()),
+                    });
                 }
+                if let Some(updated) = self.refresh_to.lock().unwrap().clone() {
+                    *self.pr_head.lock().unwrap() = updated;
+                    *self.mergeability.lock().unwrap() = Mergeability::Clean;
+                    *self.checks.lock().unwrap() = (ChecksState::Pending, vec![]);
+                }
+                Ok(())
             }
             async fn refresh_queue_branch(
                 &self,
@@ -3861,8 +4000,21 @@ mod delivery {
             async fn commands(&self) -> Option<Delivery> {
                 Some(Delivery::new(self.0.clone(), self.0.clone()))
             }
-            async fn pull_request_text(&self, _: Uuid, _: Uuid) -> Result<(String, String)> {
+            async fn pull_request_text(
+                &self,
+                _: Uuid,
+                _: Uuid,
+                _: Option<Uuid>,
+            ) -> Result<(String, String)> {
                 Ok(("Task title".into(), "The report".into()))
+            }
+            async fn task_input(
+                &self,
+                _: &mut sqlx::PgConnection,
+                _: Uuid,
+                _: Uuid,
+            ) -> Result<Option<String>> {
+                Ok(self.0.input.lock().unwrap().clone())
             }
             async fn merge_readiness(
                 &self,
@@ -3911,6 +4063,7 @@ mod delivery {
             let mut h = delivery(false).await;
             let fake = Arc::new(Fake {
                 disabled: Mutex::default(),
+                input: Mutex::new(Some("input".into())),
                 log: Mutex::default(),
                 checks: Mutex::new((ChecksState::Pending, vec![])),
                 pr_state: Mutex::new(PullRequestState::Open),
@@ -3922,6 +4075,7 @@ mod delivery {
                 merge_sha: Mutex::new(oid('d')),
                 branch_head: Mutex::new(oid('b')),
                 refresh_refused: Mutex::new(false),
+                refresh_to: Mutex::default(),
                 pr_head: Mutex::new(oid('a')),
                 pr_base: Mutex::new(oid('b')),
                 // Every head is the merge of result head a and main b.
@@ -3935,6 +4089,11 @@ mod delivery {
                 dependencies_unmet: Mutex::default(),
                 repair_branch: Mutex::default(),
                 queue: Mutex::default(),
+                descends: Mutex::default(),
+                queued: Mutex::default(),
+                queue_hidden: Mutex::default(),
+                push_rejected: Mutex::default(),
+                pr_follows_push: Mutex::default(),
             });
             // By value: the port of a shared (cloned) service is not replaced.
             h.service = h

@@ -46,9 +46,34 @@ pub struct MachineReport {
     pub disk_total_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_free_bytes: Option<u64>,
+    /// The node's storage by category against its launch floor. Absent on older workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_capacity: Option<DiskCapacity>,
     /// Present while the machine cannot admit a sandbox and rechecks automatically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_admission: Option<AdmissionDeferral>,
+}
+
+/// The worker's `aq_machine_load::disk::DiskCapacity`. An unknown measurement is null, not zero.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DiskCapacity {
+    pub free_bytes: u64,
+    pub launch_floor_bytes: Option<u64>,
+    pub reclaim_margin_bytes: u64,
+    pub disk_below_floor: bool,
+    pub usage: DiskUsage,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DiskUsage {
+    pub slot_workspaces: u64,
+    pub slot_archives: u64,
+    pub kept_refs_objects: Option<u64>,
+    pub harness_bundles: u64,
+    pub sandbox_images_caches: Option<u64>,
+    pub logs: u64,
 }
 
 /// Why a machine defers sandbox admission (`sandbox_disk_headroom_unavailable`, ...), since

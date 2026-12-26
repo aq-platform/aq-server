@@ -51,6 +51,68 @@ nonzero exit records a failed check; it cannot publish. The original required
 checks are also retained. Replaying the identical receipt is idempotent; changing
 its bytes conflicts. Keep the UUID and bytes on transport uncertainty.
 
+### The integration attempt records its own CI
+
+The integration attempt can record this receipt itself, so its result does not
+wait on a supervisor relay. This works in projects that have no host CI or
+host exec setting. The attempt runs the applicable repository checks in its
+sandbox on the exact commit it hands in. Then, before it ends, it records the
+commands and their exit codes for its own attempt with
+`result.integration.submit`:
+
+```json
+{
+  "command": "result.integration.submit",
+  "params": {
+    "assignment_generation": 2,
+    "head": "EXACT_COMMIT_THE_ATTEMPT_HANDS_IN",
+    "commands": [{"command": "repository CI command", "exit_code": 0}]
+  }
+}
+```
+
+With the CLI, this is `aq result integration submit --param assignment_generation:=2
+--param head=COMMIT --param 'commands:=[{"command":"…","exit_code":0}]'`.
+Note the `:=`: a plain `=` sends a JSON string. A sandbox without the CLI posts
+the same params object to `/v1/agent/results/integration/check` on its channel.
+`assignment_generation` is the attempt's own generation (`aq whoami` reports it
+as `session_generation`). In an AQ sandbox, record the final tree at the
+workspace commits endpoint first and use the commit it names as `head`. Change
+nothing after that, because the result's retained head must be that commit.
+
+The attempt credential supplies the attempt, task and project, and the body
+cannot name others. AQ refuses a receipt with 409
+`integration check receipt refused: <reason>` and records nothing when:
+
+- the generation is not the attempt's current assignment generation;
+- the task has no current retained integration, or the caller is not that
+  integration's bound attempt (the original attempt and any ordinary task
+  attempt included);
+- the attempt's result is already recorded and the head is not its retained
+  head, or the result belongs to another assignment;
+- a different receipt is already recorded for that head. The first receipt for a
+  head is final. Replaying the identical receipt returns it.
+
+A receipt recorded before the result waits for it. Settlement applies it only
+to that attempt's result, at the same assignment generation and retained head,
+while its integration is still the task's current one. A receipt for any other
+head is never applied. When the result is already recorded, settlement runs at
+once and the answer includes it. A nonzero exit records a failed check. That
+result is reworked as `required_check_failed` and never publishes. The
+integration lineage then holds as `retained_integration_attempt_exhausted`,
+and the original result is untouched. An owner or supervisor
+`result.integration.check` row, when present, takes precedence over the
+attempt's receipt. A receipt is CI evidence only. It approves no human phase
+and bypasses no publication, Graph or owner gate.
+
+The `checks` playbook is not this path. It publishes the task branch and waits
+for its pull request checks, but it records no `retained-integration-ci`
+evidence. Start it with `--param 'input:={"task":"TASK_UUID"}'`. A plain
+`input=` sends the input as a JSON string, which the entry refuses with 400
+`The input does not match this playbook entry`. The playbook ID is `checks`.
+Its binding `aq.checks`, or any playbook the project cannot see, is answered
+404 `No such playbook run in this project`.
+
 After passed checks, the existing delivery owner publishes with the admitted
 main commit as its compare-and-set lease and Git's fast-forward policy. If main
 moves again, publication refuses. A lost acknowledgment remains indeterminate

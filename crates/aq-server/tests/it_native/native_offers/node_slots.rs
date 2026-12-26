@@ -9,6 +9,10 @@ use serde_json::json;
 
 #[path = "node_slots/available_diagnosis.rs"]
 mod available_diagnosis;
+#[path = "node_slots/reboot_stop.rs"]
+mod reboot_stop;
+#[path = "node_slots/recovery_drill.rs"]
+mod recovery_drill;
 #[path = "node_slots/stopped_settlement.rs"]
 mod stopped_settlement;
 
@@ -614,7 +618,7 @@ async fn free_slot_report_flags_cancelling_attempt_without_releasing_it() {
     assert!(!slots.free(8));
 }
 
-fn machine_report(
+pub(super) fn machine_report(
     node: Uuid,
     boot: Uuid,
     now: u64,
@@ -627,6 +631,7 @@ fn machine_report(
     report.observed_at_ms = now;
     report.sandbox_admission = None;
     report.slot_availability = Some(aq_dashboard_contract::SlotAvailabilityReport {
+        recovery_incidents: Vec::new(),
         node_id: node,
         boot_id: boot,
         observed_at_ms: now,
@@ -634,8 +639,9 @@ fn machine_report(
             .into_iter()
             .map(|slot| aq_dashboard_contract::UnavailableSlot {
                 slot,
-                code: "local_recovery".into(),
+                code: "finishing_attempt".into(),
                 since_ms: now - 1_000,
+                identity: None,
             })
             .collect(),
     });

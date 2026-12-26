@@ -53,6 +53,9 @@ struct Fixture {
     /// does: `overloaded`, before the operation is journaled (no state).
     retain_busy: Arc<AtomicUsize>,
     task_heads: Arc<Mutex<BTreeMap<String, String>>>,
+    /// aq-git's answers to `operation.show` (by target operation) and `retention.inspect`
+    /// (by handle) this test sets; an `error` member is answered as aq-git's error.
+    central_records: Arc<Mutex<BTreeMap<String, Value>>>,
     tasks: [JoinHandle<()>; 2],
 }
 
@@ -189,6 +192,12 @@ impl Fixture {
                     json!({"node":node,"nodes":[],"edges":[],"pinned_revisions":[],"truncated":false,"omitted_relationships":{}})
                 } else if uri.path().ends_with("/nodes") {
                     json!({"items":[], "next_cursor":null})
+                } else if uri.path().ends_with("/cross-project-dependencies") {
+                    // No cross-project edges: echo the queried task, as Graph does.
+                    let queried = uri.query().and_then(|q| {
+                        q.split('&').find_map(|kv| kv.strip_prefix("task_id="))
+                    });
+                    json!({"task_id":queried,"version":"1","can_add":true,"items":[],"next_cursor":null})
                 } else {
                     root.clone()
                 };
@@ -238,6 +247,8 @@ impl Fixture {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let task_heads = Arc::new(Mutex::new(BTreeMap::<String, String>::new()));
         let peer_heads = task_heads.clone();
+        let central_records = Arc::new(Mutex::new(BTreeMap::<String, Value>::new()));
+        let peer_records = central_records.clone();
         let retry_patch = Arc::new(Mutex::new(PATCH.to_vec()));
         let peer_patch = retry_patch.clone();
         let unavailable_on_old_base = Arc::new(AtomicBool::new(false));
@@ -275,7 +286,28 @@ impl Fixture {
                 if let Some(operation) = request.get("operation_id") {
                     reply["operation_id"] = operation.clone();
                 }
+                let recorded = params["target_operation_id"]
+                    .as_str()
+                    .or(params["handle_id"].as_str())
+                    .and_then(|id| peer_records.lock().unwrap().get(id).cloned())
+                    .filter(|_| {
+                        matches!(
+                            request["operation"].as_str(),
+                            Some("operation.show" | "retention.inspect")
+                        )
+                    });
+                if let Some(error) = recorded
+                    .as_ref()
+                    .map(|r| &r["error"])
+                    .filter(|e| e.is_object())
+                {
+                    reply["ok"] = json!(false);
+                    reply["error"] = error.clone();
+                    write_reply(stream, &reply).await;
+                    continue;
+                }
                 let result = match request["operation"].as_str().unwrap() {
+                    _ if recorded.is_some() => recorded.unwrap(),
                     "capabilities" => json!({"operations":["diff.patch"],
                         "limits":{"diff_patch_bytes":aq_delivery::diff_patch::MAX_PATCH_BYTES}}),
                     "diff.patch" => {
@@ -457,6 +489,7 @@ impl Fixture {
             retain_resume,
             retain_busy,
             task_heads,
+            central_records,
             tasks: [graph_task, git_task],
         }
     }
@@ -2007,6 +2040,147 @@ async fn quarantined_result_retry(outcome: aq_admission::transport::ProcessOutco
     );
 }
 
+/// Plan task R23. The stall sweep stops a silent attempt below the lineage's replacement
+/// ceiling without a quarantine or a hold. Once the stop is proven and the stopped attempt's
+/// pushed work is retained, the next poll offers the task again from that pushed commit.
+/// Nobody retries it.
+#[tokio::test]
+async fn a_silence_stopped_attempt_is_offered_again_from_its_last_pushed_commit() {
+    use super::handoff::{self, Completion};
+    use aq_admission::transport::ProcessOutcome;
+    use aq_observation_admission::{Operation, Request, VERSION};
+    use aq_server::{
+        observations::transport,
+        profiled_execution::stopped_settlement,
+        stall::{policy::ExecutionPolicy, runtime::Sweep},
+    };
+
+    let (mut f, first) = pushed_result_fixture().await;
+    let grant = handoff::granted(&mut f.case, &first).await;
+    let start = handoff::start(&f.case, &grant).await;
+    let state = f.case.env.env.state.clone();
+    let pool = f.case.env.env.pool.clone();
+    let (node, boot) = (f.case.env.env.node, f.case.request.identity.boot_id);
+    let lineage = f.case.env.lineage.clone();
+    let task = lineage.task_id;
+    let predecessor = first.offered.lifecycle_binding.attempt_id;
+
+    // The worker is in contact and relays the attempt's observations, and nothing has come
+    // from the attempt since it started.
+    let prepare = Request {
+        version: VERSION,
+        operation_id: Uuid::new_v4(),
+        node_id: node,
+        operation: Operation::Prepare {
+            boot_id: boot,
+            store_id: Uuid::new_v4(),
+        },
+    };
+    let prepared = transport::mutate(&state, node, &prepare).await.unwrap();
+    let activate = Request {
+        operation_id: Uuid::new_v4(),
+        operation: Operation::Activate {
+            marker: prepared.current_owner.marker,
+        },
+        ..prepare
+    };
+    transport::mutate(&state, node, &activate).await.unwrap();
+    let policy = ExecutionPolicy {
+        silence_bound_ms: 1,
+        ..ExecutionPolicy::v1()
+    };
+    // The case clock is fixed at the grant: move it past the silence limit.
+    let at = (state.clock)().timestamp_millis() + policy.silence_bound_ms as i64;
+    f.case.env.env.state.clock =
+        Arc::new(move || chrono::DateTime::from_timestamp_millis(at).unwrap());
+    let state = f.case.env.env.state.clone();
+    let now = at as u64;
+    sqlx::query(
+        "UPDATE nodes SET last_seen_at=to_timestamp($2::double precision/1000) WHERE id=$1",
+    )
+    .bind(node)
+    .bind(at)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(policy.replacement_ceiling, 1);
+    for _ in 0..2 {
+        Sweep::default().tick(&state, &policy, now).await.unwrap();
+    }
+    let (stop, rung, quarantines, spent): (String, String, i64, i32) = sqlx::query_as(
+        "SELECT c.reason,e.rung,(SELECT count(*) FROM stall_quarantines),b.replacements
+         FROM profiled_cancellations c JOIN stall_episodes e USING(attempt_id)
+         JOIN stall_lineage_budgets b USING(lineage_id) WHERE c.attempt_id=$1",
+    )
+    .bind(predecessor)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (stop.as_str(), rung.as_str(), quarantines, spent),
+        ("harness_silence", "replaced", 0, 1)
+    );
+    assert!(
+        aq_machine_control::holds::current(&pool, lineage.project_id, task)
+            .await
+            .unwrap()
+            .is_none(),
+        "a silence stop below the ceiling holds nothing"
+    );
+
+    // The worker stops the harness, reports what it pushed, and frees the slot.
+    handoff::record_result_after_start(
+        &f.case,
+        &start,
+        MERGE,
+        Completion::Pushed(ProcessOutcome::Cancelled),
+    )
+    .await;
+    let report = super::node_slots::machine_report(node, boot, now, []);
+    aq_swarm::machine::record(&pool, node, &report, now)
+        .await
+        .unwrap();
+    stopped_settlement::Sweep::default()
+        .tick(&state)
+        .await
+        .unwrap();
+
+    // This fixture's attempts have no phase proposal, so a stop never proves slot 1's compute
+    // free here (as in `node_slots::stopped_settlement`): the task is polled from a second slot.
+    super::node_slots::register(&f.case, 2, None).await;
+    let mut why = aq_server::test_support::scheduling_decisions(&mut f.case.env.env.state);
+    let mut offers = Vec::new();
+    // A poll that does not wait out the offer's assembly is answered by the next one.
+    for _ in 0..3 {
+        offers = super::node_slots::poll_slot(&f.case, 2).await;
+        if !offers.is_empty() {
+            break;
+        }
+        crate::common::native_offer::assembled_in_slot(&f.case, 2).await;
+    }
+    assert_eq!(offers.len(), 1, "not offered again: {:?}", why());
+    let second = offers.remove(0);
+    let successor = &second.offered.offer.binding;
+    assert_ne!(successor.attempt_id, predecessor);
+    assert_eq!(
+        successor.assignment_generation,
+        first.offered.offer.binding.assignment_generation + 1
+    );
+    let (base, lease, update_from_main) = f.grant(&second).await;
+    assert_eq!(base, OLD);
+    assert!(!update_from_main);
+    assert_eq!(
+        lease.as_deref(),
+        Some(MERGE),
+        "the replacement starts at the stopped attempt's last pushed commit"
+    );
+    let mut conn = pool.acquire().await.unwrap();
+    let overrides = aq_machine_control::holds::overrides(&mut conn, task)
+        .await
+        .unwrap();
+    assert!(overrides.is_empty(), "nobody retried it");
+}
+
 #[tokio::test]
 async fn result_ready_is_not_repeated_after_attempt_authority_ends() {
     use aq_server::{
@@ -2133,15 +2307,48 @@ async fn result_ready_is_not_repeated_after_attempt_authority_ends() {
 /// through their real owners with a retained checkpoint and immutable patch.
 #[tokio::test]
 async fn unpublished_fast_forward_sibling_race_can_retry_fresh_without_recreating_task() {
-    Box::pin(retained_binding_recovery(false)).await;
+    Box::pin(retained_binding_recovery(Retained::Resumed)).await;
 }
 
 #[tokio::test]
 async fn conflicting_retained_binding_skips_task_and_offers_other_work_in_the_slot() {
-    Box::pin(retained_binding_recovery(true)).await;
+    Box::pin(retained_binding_recovery(Retained::Conflicting)).await;
 }
 
-async fn retained_binding_recovery(conflicting: bool) {
+/// Task 6dec3963 (live: review-marketplace 1e2a777c after central aq-git was replaced):
+/// the exhausted integration's task ref is deleted after its checkpoint was retained. A
+/// reasoned retry recreates it at the exact retained commit and the replacement resumes there.
+#[tokio::test]
+async fn retained_retry_recreates_a_lost_task_ref_from_its_retained_checkpoint() {
+    Box::pin(retained_binding_recovery(Retained::RefLost {
+        artifact: true,
+    }))
+    .await;
+}
+
+/// Task 6dec3963: neither the task ref nor the retained checkpoint survived. The refusal says
+/// so, and a fresh retry is accepted as an unrecoverable handoff with its own receipt.
+#[tokio::test]
+async fn retained_retry_with_lost_ref_and_artifact_accepts_a_fresh_start() {
+    Box::pin(retained_binding_recovery(Retained::RefLost {
+        artifact: false,
+    }))
+    .await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Retained {
+    /// The exhausted integration resumes its saved task head.
+    Resumed,
+    /// A conflicting earlier binding survives the fresh start.
+    Conflicting,
+    /// Central aq-git lost the exhausted integration's task ref (and, without `artifact`,
+    /// the retained checkpoint too).
+    RefLost { artifact: bool },
+}
+
+async fn retained_binding_recovery(mode: Retained) {
+    let conflicting = mode == Retained::Conflicting;
     use aq_machine_control::fresh::UNPUBLISHED_HOLD;
     use aq_server::profiled_execution::replacement::{self, Assessment};
     let mut f = Fixture::new(true, true).await;
@@ -2325,6 +2532,73 @@ async fn retained_binding_recovery(conflicting: bool) {
         .await
         .unwrap();
         assert_eq!(saved, predecessor);
+        f.task_heads
+            .lock()
+            .unwrap()
+            .insert(format!("refs/heads/aq/{task}"), MERGE.into());
+        let retention = f.case.env.env.state.source_retention.take();
+        let refused = super::holds::supervisor_command(
+            &f.case,
+            &token,
+            "task.retry",
+            &json!({
+                "operation_id":Uuid::new_v4(),"reason":"Retry needs the saved task ref",
+                "params":{"project_id":project,"task_id":task,"expected_version":"1"}
+            }),
+        )
+        .await;
+        assert_eq!(refused["data"]["disposition"], "rejected", "{refused}");
+        assert_eq!(
+            refused["data"]["reason"], "retained_integration_task_ref_unavailable",
+            "{refused}"
+        );
+        let overrides: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM task_limit_overrides WHERE task_id=$1")
+                .bind(task)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(overrides, 0, "refusal changes no retry budget");
+        f.case.env.env.state.source_retention = retention;
+        // No current started attempt remains after the fresh-start boundary.
+        // The retained release proof still permits one owner-authorized offer.
+        let retry = Uuid::new_v4();
+        let request = json!({"operation_id":retry,"reason":"Resume the retained task head after failed admission",
+            "params":{"project_id":project,"task_id":task,"expected_version":"1"}});
+        for _ in 0..2 {
+            let receipt =
+                super::holds::supervisor_command(&f.case, &token, "task.retry", &request).await;
+            assert_eq!(receipt["data"]["disposition"], "confirmed", "{receipt}");
+            assert!(
+                receipt.to_string().contains("replacement_release"),
+                "{receipt}"
+            );
+        }
+        let resumed = super::node_slots::offered(&f.case, 2).await;
+        assert_eq!(resumed.offered.lifecycle_binding.task_id, task);
+        let (_, lease, _) = f.grant(&resumed).await;
+        assert_eq!(lease.as_deref(), Some(MERGE));
+        let text = super::launches::startup_text(&f.case, &resumed).await;
+        assert!(text.contains("resumes from the retained task branch head"));
+        let consumed: Vec<Uuid> = sqlx::query_scalar("SELECT attempt_id FROM retained_local_integration_retry_attempts WHERE operation_id=$1")
+            .bind(retry).fetch_all(&pool).await.unwrap();
+        assert_eq!(consumed, vec![resumed.offered.lifecycle_binding.attempt_id]);
+        let after: Value = reqwest::get(&context_url)
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(after["node"]["version"], 2);
+        let comments = super::holds::system_comments(&f.case, task).await;
+        assert_eq!(
+            comments
+                .iter()
+                .filter(|(_, body)| body
+                    .contains("Resume the retained task head after failed admission"))
+                .count(),
+            1
+        );
         return;
     }
     // Reproduce an already-recorded binding at the insert seam. The duplicate
@@ -2413,6 +2687,421 @@ async fn retained_binding_recovery(conflicting: bool) {
         "old history/export remains alongside new source"
     );
     assert!(bases.contains(&OLD.to_owned()) && bases.contains(&NEW.to_owned()));
+
+    // Regression: a finished integration used its one automatic attempt. A
+    // reasoned owner retry must resume its saved task head, once, rather than
+    // confirm an empty receipt or silently start over on main.
+    let integration_attempt = next.offered.lifecycle_binding.attempt_id;
+    let integration_report = super::handoff::unpublished(&mut f.case, &next, SECOND_MERGE).await;
+    let now = (f.case.env.env.state.clock)().timestamp_millis();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL aq.settlement_owner='aq.settlement-owner.auto.1'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO profiled_auto_settlements(report_id,attempt_id,policy_actor,disposition,reason,evidence,created_at_ms,updated_at_ms) VALUES($1,$2,'aq.settlement.default-policy@1','rework_required','delivery_unpublished','{}',$3,$3)")
+        .bind(integration_report).bind(integration_attempt).bind(now).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    f.task_heads
+        .lock()
+        .unwrap()
+        .insert(format!("refs/heads/aq/{task}"), SECOND_MERGE.into());
+    // Production can reach this hold after the integration already released
+    // its claim. Keep the real stop and immutable release evidence.
+    let Assessment::Replace(stopped) =
+        replacement::fresh_predecessor(&f.case.env.env.state, task, now as u64)
+            .await
+            .unwrap()
+    else {
+        panic!("stopped integration must have complete replacement proof");
+    };
+    let mut tx = pool.begin().await.unwrap();
+    aq_profiled_state::replacement_sql::lock_release(&mut tx, task, integration_attempt)
+        .await
+        .unwrap();
+    aq_profiled_state::replacement_sql::record_release(&mut tx, task, &stopped, now as u64)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        replacement::assess_task(&f.case.env.env.state, task, now as u64)
+            .await
+            .unwrap()
+            .blocked(),
+        Some("retained_integration_attempt_exhausted")
+    );
+    let (status, refused) = super::holds::retry_with(&f.case, Uuid::new_v4(), None, false).await;
+    assert_eq!(status, 422, "{refused}");
+    assert_eq!(
+        refused["error"]["code"]
+            .as_str()
+            .or_else(|| refused["code"].as_str()),
+        Some("retained_integration_attempt_exhausted"),
+        "{refused}"
+    );
+    if let Retained::RefLost { artifact } = mode {
+        return Box::pin(lost_task_ref(&f, &token, integration_attempt, artifact)).await;
+    }
+    let retry_operation = Uuid::new_v4();
+    let retry_request = json!({"operation_id":retry_operation,"reason":"Resume retained integration after internal error",
+        "params":{"project_id":project,"task_id":task,"expected_version":"1"}});
+    for _ in 0..2 {
+        let receipt =
+            super::holds::supervisor_command(&f.case, &token, "task.retry", &retry_request).await;
+        assert_eq!(receipt["data"]["disposition"], "confirmed", "{receipt}");
+        assert!(
+            receipt.to_string().contains("replacement_release"),
+            "{receipt}"
+        );
+    }
+    let overrides: i64 = sqlx::query_scalar("SELECT count(*) FROM task_limit_overrides WHERE operation_id=$1 AND attempt_id=$2 AND hold_code='retained_integration_attempt_exhausted'")
+        .bind(retry_operation).bind(integration_attempt).fetch_one(&pool).await.unwrap();
+    assert_eq!(overrides, 1);
+    let comments = super::holds::system_comments(&f.case, task).await;
+    assert_eq!(
+        comments
+            .iter()
+            .filter(
+                |(_, body)| body.contains("retained_integration_attempt_exhausted")
+                    && body.contains("Resume retained integration")
+            )
+            .count(),
+        1
+    );
+    let current: Value = reqwest::get(&context_url)
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(current["node"]["version"], 2, "{current}");
+    let resumed = f.offer().await;
+    assert_eq!(resumed.offered.lifecycle_binding.task_id, task);
+    let (base, lease, _) = f.grant(&resumed).await;
+    assert_eq!(
+        base, NEW,
+        "the retained admission keeps its original main base"
+    );
+    assert_eq!(
+        lease.as_deref(),
+        Some(SECOND_MERGE),
+        "the checkout resumes the saved task head"
+    );
+    let payload = super::launches::startup_text(&f.case, &resumed).await;
+    assert!(payload.contains("resumes from the retained task branch head"));
+    let consumed: (Uuid, Uuid, Uuid) = sqlx::query_as("SELECT integration_operation,predecessor,attempt_id FROM retained_local_integration_retry_attempts WHERE operation_id=$1")
+        .bind(retry_operation).fetch_one(&pool).await.unwrap();
+    assert_eq!(
+        consumed,
+        (
+            operation,
+            integration_attempt,
+            resumed.offered.lifecycle_binding.attempt_id
+        )
+    );
+    let original_binding: Uuid = sqlx::query_scalar(
+        "SELECT attempt_id FROM retained_local_integration_attempts WHERE operation_id=$1",
+    )
+    .bind(operation)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(original_binding, integration_attempt);
+    let starts =
+        aq_human_work::history::starts(&pool, &[resumed.offered.lifecycle_binding.attempt_id])
+            .await
+            .unwrap();
+    assert_eq!(
+        starts[&resumed.offered.lifecycle_binding.attempt_id].view()["mechanism"],
+        "task_retry"
+    );
+    assert_eq!(
+        starts[&resumed.offered.lifecycle_binding.attempt_id].view()["predecessor_attempt_id"],
+        json!(integration_attempt)
+    );
+
+    let resumed_report = super::handoff::unpublished(&mut f.case, &resumed, SECOND_MERGE).await;
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL aq.settlement_owner='aq.settlement-owner.auto.1'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO profiled_auto_settlements(report_id,attempt_id,policy_actor,disposition,reason,evidence,created_at_ms,updated_at_ms) VALUES($1,$2,'aq.settlement.default-policy@1','rework_required','delivery_unpublished','{}',$3,$3)")
+        .bind(resumed_report).bind(resumed.offered.lifecycle_binding.attempt_id).bind(now).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let replay =
+        super::holds::supervisor_command(&f.case, &token, "task.retry", &retry_request).await;
+    assert_eq!(replay["data"]["disposition"], "confirmed", "{replay}");
+    assert_eq!(
+        replacement::assess_task(&f.case.env.env.state, task, now as u64)
+            .await
+            .unwrap()
+            .blocked(),
+        Some("retained_integration_attempt_exhausted"),
+        "one owner operation authorizes only one replacement"
+    );
+}
+
+/// One receive-pack central Git's HTTP socket received: its grant headers and its one command.
+#[derive(Debug, Clone)]
+struct ReceivedPush {
+    base: String,
+    task_ref: String,
+    attempt: Option<String>,
+    command: String,
+}
+
+/// A git-HTTP socket at `path` that applies a receive-pack creating an absent task ref to the
+/// fixture's central refs (`heads`), as Git's own old-value check would, and records it.
+fn central_git_http(
+    path: &std::path::Path,
+    heads: Arc<Mutex<BTreeMap<String, String>>>,
+) -> (Arc<Mutex<Vec<ReceivedPush>>>, JoinHandle<()>) {
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let seen = received.clone();
+    let receive = axum::routing::post(
+        move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+            let header = |name: &str| {
+                headers
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned)
+            };
+            let length =
+                usize::from_str_radix(std::str::from_utf8(&body[..4]).unwrap(), 16).unwrap();
+            let line = std::str::from_utf8(&body[4..length]).unwrap();
+            let command = line.split('\0').next().unwrap().to_owned();
+            let [old, new, reference] = command.split(' ').collect::<Vec<_>>()[..] else {
+                panic!("{command}")
+            };
+            let mut heads = heads.lock().unwrap();
+            let applied = old == "0".repeat(40) && !heads.contains_key(reference);
+            if applied {
+                heads.insert(reference.to_owned(), new.to_owned());
+            }
+            seen.lock().unwrap().push(ReceivedPush {
+                base: header("aq-base").unwrap(),
+                task_ref: header("aq-task-ref").unwrap(),
+                attempt: header("aq-attempt"),
+                command: command.clone(),
+            });
+            let status = if applied { "ok" } else { "ng" };
+            std::future::ready(format!("unpack ok\n{status} {reference}\n"))
+        },
+    );
+    let app = axum::Router::new().route("/{repository}/git-receive-pack", receive);
+    let listener = tokio::net::UnixListener::bind(path).unwrap();
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (received, task)
+}
+
+async fn lost_task_ref(f: &Fixture, token: &str, integration: Uuid, artifact: bool) {
+    use aq_server::profiled_execution::replacement::{self, Assessment};
+    let pool = &f.case.env.env.pool;
+    let (project, task) = (f.case.env.lineage.project_id, f.case.env.lineage.task_id);
+    let repository = f.case.env.frozen.project.binding.repository_id;
+    let reference = format!("refs/heads/aq/{task}");
+    let (transfer, import, handle, manifest, central): (Uuid, Uuid, Uuid, Value, Value) =
+        sqlx::query_as("SELECT transfer_id,import_operation_id,artifact_id,manifest,central_receipt FROM source_transfers WHERE attempt_id=$1 AND state='retained'")
+            .bind(integration).fetch_one(pool).await.unwrap();
+    assert_eq!(manifest["checkpoint"]["hex"], SECOND_MERGE);
+    // The integration's retained checkpoint was on the task ref; central aq-git lost the ref.
+    assert_eq!(
+        f.task_heads.lock().unwrap().remove(&reference).as_deref(),
+        Some(SECOND_MERGE)
+    );
+    {
+        let mut records = f.central_records.lock().unwrap();
+        if artifact {
+            let mut payload = json!({"operation":"artifact.import","repository_id":repository,
+                "expected_binding_generation":1,"params":{"artifact_handle":handle}});
+            payload.sort_all_objects();
+            use sha2::Digest;
+            let hash = hex::encode(sha2::Sha256::digest(serde_json::to_vec(&payload).unwrap()));
+            records.insert(
+                import.to_string(),
+                json!({"version":1,"id":import,"status":"complete",
+                "phase":"complete","generation":2,"error":null,"payload":payload,"payload_hash":hash,
+                "metadata":{"transfer_id":handle,"manifest_digest":central["manifest_digest"]},
+                "result":central}),
+            );
+            records.insert(
+                handle.to_string(),
+                json!({"version":1,"id":handle,"repository_id":repository,
+                "binding_generation":1,"generation":1,"state":"active","resource":"transfer",
+                "refs":[{"name":format!("refs/aq-git/transfers/{handle}"),"oid":SECOND_MERGE}],
+                "release_operation":null,"release_reason":null}),
+            );
+        } else {
+            // A replaced aq-git has neither the import journal nor the retention.
+            let missing = |code: &str| json!({"error":{"code":code,"message":"not found","details":{},"retry":"never"}});
+            records.insert(import.to_string(), missing("operation_not_found"));
+            records.insert(handle.to_string(), missing("retention_not_found"));
+        }
+    }
+    let retry = |operation: Uuid, fresh: bool| {
+        json!({"operation_id":operation,"reason":"Central aq-git lost the retained task ref",
+            "params":{"project_id":project,"task_id":task,"expected_version":"1","fresh":fresh}})
+    };
+    let overrides = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM task_limit_overrides WHERE task_id=$1 AND attempt_id=$2",
+        )
+        .bind(task)
+        .bind(integration)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    };
+    // No git-HTTP socket answers yet: the artifact is verified but the ref cannot be made.
+    let refused = super::holds::supervisor_command(
+        &f.case,
+        token,
+        "task.retry",
+        &retry(Uuid::new_v4(), false),
+    )
+    .await;
+    assert_eq!(refused["data"]["disposition"], "rejected", "{refused}");
+    let (code, kind) = if artifact {
+        (
+            "retained_integration_task_ref_unavailable",
+            "retained_source_recoverable",
+        )
+    } else {
+        (
+            "retained_integration_task_ref_unrecoverable",
+            "retained_source_unrecoverable",
+        )
+    };
+    assert_eq!(refused["data"]["reason"], code, "{refused}");
+    assert_eq!(
+        refused["data"]["blocking_refs"],
+        json!([{"type":kind,"id":transfer.to_string()}]),
+        "{refused}"
+    );
+    assert_eq!(refused["data"]["settle_command"], "task.retry", "{refused}");
+    assert_eq!(overrides().await, 0, "a refusal changes no retry budget");
+    let http = f
+        .case
+        .env
+        .env
+        .state
+        .config
+        .delivery
+        .as_ref()
+        .unwrap()
+        .git_http_socket
+        .clone()
+        .unwrap();
+    let (pushes, _http) = central_git_http(&http, f.task_heads.clone());
+    let now = (f.case.env.env.state.clock)().timestamp_millis() as u64;
+    if artifact {
+        let operation = Uuid::new_v4();
+        for _ in 0..2 {
+            let receipt = super::holds::supervisor_command(
+                &f.case,
+                token,
+                "task.retry",
+                &retry(operation, false),
+            )
+            .await;
+            assert_eq!(receipt["data"]["disposition"], "confirmed", "{receipt}");
+            assert!(
+                receipt.to_string().contains("replacement_release"),
+                "{receipt}"
+            );
+        }
+        let pushes = pushes.lock().unwrap().clone();
+        assert_eq!(pushes.len(), 1, "{pushes:?}");
+        assert_eq!(
+            pushes[0].command,
+            format!("{} {SECOND_MERGE} {reference}", "0".repeat(40))
+        );
+        assert_eq!(pushes[0].task_ref, reference);
+        assert_eq!(
+            pushes[0].base,
+            manifest["source"]["base"]["hex"].as_str().unwrap()
+        );
+        assert_eq!(
+            pushes[0].attempt, None,
+            "a plain push under the attempt's grant range"
+        );
+        assert_eq!(
+            f.task_heads
+                .lock()
+                .unwrap()
+                .get(&reference)
+                .map(String::as_str),
+            Some(SECOND_MERGE)
+        );
+        assert_eq!(overrides().await, 1);
+        let resumed = f.offer().await;
+        assert_eq!(resumed.offered.lifecycle_binding.task_id, task);
+        let (_, lease, _) = f.grant(&resumed).await;
+        assert_eq!(
+            lease.as_deref(),
+            Some(SECOND_MERGE),
+            "the replacement starts from the restored retained commit"
+        );
+        let payload = super::launches::startup_text(&f.case, &resumed).await;
+        assert!(payload.contains("resumes from the retained task branch head"));
+        let consumed: Uuid = sqlx::query_scalar("SELECT attempt_id FROM retained_local_integration_retry_attempts WHERE operation_id=$1")
+            .bind(operation).fetch_one(pool).await.unwrap();
+        assert_eq!(consumed, resumed.offered.lifecycle_binding.attempt_id);
+        return;
+    }
+    // The task ref stays absent and the artifact unrecoverable: a fresh retry moves the task.
+    let operation = Uuid::new_v4();
+    for _ in 0..2 {
+        let receipt =
+            super::holds::supervisor_command(&f.case, token, "task.retry", &retry(operation, true))
+                .await;
+        assert_eq!(receipt["data"]["disposition"], "confirmed", "{receipt}");
+        assert!(
+            receipt["data"]["receipt_refs"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({"type":"unrecoverable_handoff","id":integration.to_string()})),
+            "{receipt}"
+        );
+    }
+    assert!(pushes.lock().unwrap().is_empty(), "nothing is pushed");
+    let started: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT released_attempt_id,hold_code FROM task_fresh_starts WHERE operation_id=$1",
+    )
+    .bind(operation)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        started,
+        vec![(
+            integration,
+            aq_machine_control::fresh::RETAINED_SOURCE_UNRECOVERABLE.into()
+        )]
+    );
+    assert_eq!(overrides().await, 0, "a fresh start overrides no budget");
+    assert_eq!(
+        replacement::assess_task(&f.case.env.env.state, task, now)
+            .await
+            .unwrap(),
+        Assessment::Fresh
+    );
+    let comments = super::holds::system_comments(&f.case, task).await;
+    assert_eq!(
+        comments
+            .iter()
+            .filter(|(_, body)| body.contains("started this task fresh")
+                && body.contains(aq_machine_control::fresh::RETAINED_SOURCE_UNRECOVERABLE))
+            .count(),
+        1
+    );
+    let next = f.offer().await;
+    assert_eq!(next.offered.lifecycle_binding.task_id, task);
+    let (_, lease, _) = f.grant(&next).await;
+    assert_eq!(lease, None, "no task ref is left to lease");
+    let payload = super::launches::startup_text(&f.case, &next).await;
+    assert!(!payload.contains("resumes from the retained task branch head"));
 }
 
 #[tokio::test]
@@ -2434,6 +3123,7 @@ async fn source_hold_recheck_names_a_bad_commit_then_recovers_the_followed_ref()
             stage: None,
             git_operation_id: None,
             git_refusal: None,
+            retained_source: None,
         },
         now - 30_000,
     )

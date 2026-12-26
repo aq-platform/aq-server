@@ -22,8 +22,10 @@
 //!   and so is a patch this reader cannot parse exactly: unverifiable, never
 //!   delivered.
 
+mod collisions;
 mod renumbered;
 mod text_edits;
+pub use collisions::{MigrationCollision, catalog_collisions, migration_collisions};
 pub use renumbered::Renumbering;
 pub(crate) use renumbered::{MIGRATIONS, migration};
 use std::collections::BTreeMap;

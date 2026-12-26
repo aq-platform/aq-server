@@ -83,6 +83,39 @@ fn replay(
     Ok(receipt)
 }
 
+/// The refusal of an attempt whose stop is not proven. When the attempt's
+/// node rebooted, it names the exact missing evidence and the command that
+/// supplies it ([`aq_machine_control::lost::reboot`]).
+async fn unproven(
+    state: &AppState,
+    tx: &mut sqlx::PgConnection,
+    attempt: Uuid,
+) -> Result<AppError, AppError> {
+    use aq_machine_control::lost::reboot::Evidence;
+    let now = u64::try_from((state.clock)().timestamp_millis()).map_err(|_| AppError::Internal)?;
+    let evidence = aq_machine_control::lost::reboot::evidence(tx, attempt, now)
+        .await
+        .map_err(crate::machine_api::mapped)?;
+    let AppError::Conflict(base) = conflict() else {
+        return Err(AppError::Internal);
+    };
+    Ok(AppError::Conflict(match evidence {
+        Some(Evidence::Missing(gap)) => format!(
+            "{base}; stop_not_proven: missing {} ({}); supplied by {} with {}",
+            gap.missing, gap.detail, gap.owner, gap.command
+        ),
+        Some(Evidence::Proven(proof)) => format!(
+            "{base}; stop_provable: the node rebooted (boot {} -> {}) and slot {} was released by {} operation {}; AQ records the stop on its next reconcile pass, then retry attempt.abandon",
+            proof.old_boot_id,
+            proof.new_boot_id,
+            proof.slot,
+            proof.release.by,
+            proof.release.operation_id
+        ),
+        None => base,
+    }))
+}
+
 /// Uses the same node -> attempt/hot locks as results, cancellation and
 /// settlement. Historical receipts replay exactly, including after restart.
 pub async fn abandon(
@@ -91,6 +124,15 @@ pub async fn abandon(
     attempt: Uuid,
     request: &Request,
 ) -> Result<Receipt, AppError> {
+    // A rebooted node's released slot proves the stop without the old boot:
+    // record that proof first, so the owner's abandonment can cite it.
+    match super::reboot_stop::prove(state, attempt).await {
+        Ok(super::reboot_stop::Outcome::Recorded { receipt_digest }) => {
+            tracing::info!(%attempt, %receipt_digest, "reboot stop proven before abandonment");
+        }
+        Ok(_) => {}
+        Err(error) => tracing::debug!(%attempt, ?error, "reboot stop proof deferred"),
+    }
     // Shared authorization and launch helpers also perform database I/O and can
     // return Internal. Keep their failures within this operation's refusal contract.
     abandon_inner(state, actor, attempt, request, None, None)
@@ -109,7 +151,8 @@ pub async fn abandon(
 
 pub mod source_loss;
 pub(crate) mod source_unavailable;
-pub use source_unavailable::{SOURCE_RECONCILE_MS, expire_unavailable};
+pub use source_unavailable::expire_unavailable;
+pub(crate) use source_unavailable::reconcile_window_ms;
 
 // Facts only: the portable playbook condition owns the ordinary expiry policy.
 pub(crate) const EXPIRY_FACTS: &str = include_str!("disposition_expiry_facts.sql");
@@ -119,7 +162,8 @@ async fn abandon_inner(
     actor: &User,
     attempt: Uuid,
     request: &Request,
-    source_cutoff: Option<i64>,
+    // The cutoff and the Setting's window it was taken from.
+    source_cutoff: Option<(i64, i64)>,
     custody: Option<Uuid>,
 ) -> Result<Receipt, AppError> {
     if attempt.is_nil()
@@ -184,8 +228,11 @@ async fn abandon_inner(
         .bind(attempt).fetch_one(&mut *tx).await.map_err(db)?;
     // A published delivery no longer blocks: a result delivered while its settlement was
     // still held is never settled again, and the owner had no way to release its claim.
-    let stop: Option<String> = sqlx::query_scalar("SELECT encode(sha256(receipt_bytes),'hex') FROM profiled_stopped_receipts WHERE attempt_id=$1")
-        .bind(attempt).fetch_optional(&mut *tx).await.map_err(db)?;
+    // A native Stopped receipt, or a lost-attempt release that names the hot
+    // stop (a node's own, or the server's proof of a rebooted node's stop).
+    let stop: Option<String> = sqlx::query_scalar("SELECT encode(sha256(receipt_bytes),'hex') FROM profiled_stopped_receipts WHERE attempt_id=$1 UNION ALL SELECT receipt_digest FROM lost_attempt_releases WHERE attempt_id=$1 AND $2='aq.lost-attempt-release/'||$1::text")
+        .bind(attempt).bind(hot["stop"]["receipt"]["id"].as_str().unwrap_or_default())
+        .fetch_optional(&mut *tx).await.map_err(db)?;
     let stopped = hot["status"] == "finished"
         && hot["stop"]["kind"] == "stopped"
         && stop.is_some()
@@ -233,7 +280,7 @@ async fn abandon_inner(
                     .to_rfc3339(),
                 aq_machine_control::lapse::REASON
             )),
-            None => conflict(),
+            None => unproven(state, &mut tx, attempt).await?,
         });
     }
     let source_loss = if let Some(custody) = custody {

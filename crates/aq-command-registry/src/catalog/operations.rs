@@ -70,6 +70,21 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         ),
     ),
     owner_write(
+        "worker.capabilities.refresh",
+        "worker.control",
+        "Get a fresh capability inventory from one online worker node on its current boot, without stopping, draining or handing off its running attempts. Refuses with node_offline, boot_mismatch (boot_id names another boot), observation_quota_full or node_not_registered, then waits up to wait_ms for the node's next inventory commit and answers the newer inventory_revision, or no_new_inventory. Give a reason for the audit receipt (worker.capabilities.refresh.show). Retry with the same operation_id (owner or global supervisor)",
+        post_route(
+            "/api/worker-nodes/capabilities/refresh",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["operation_id","node_id","reason"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"Your ID for this refresh; repeat it to retry safely and read the original receipt"},"node_id":{"type":"string","format":"uuid","description":"The worker node (worker.list)"},"boot_id":{"type":"string","format":"uuid","description":"The boot you expect the node to be on; omit for its current boot"},"reason":{"type":"string","minLength":1,"maxLength":2048,"description":"Why; recorded in the audit receipt"},"wait_ms":{"type":"integer","minimum":0,"maximum":35000,"description":"How long to wait for the node's next inventory commit (default 35000)"}}}"#,
+        ),
+    ),
+    read("worker.capabilities.refresh.show", "worker.control", TargetRule::Own, "The audit receipt of one worker.capabilities.refresh by its operation_id: who asked, the node and boot, the reason, the outcome and the inventory revisions (owner or global supervisor)")
+        .with_owner(Some(Route::get(
+            "/api/worker-nodes/capabilities/refreshes/{operation_id}",
+            &[("operation_id", "operation_id")],
+        ))),
+    owner_write(
         "pull_request.close",
         "pull_request.admin",
         "Close a pull request of the project's onboarded GitHub repository without merging it, with AQ's GitHub App; a close also takes it out of the merge queue. Give a reason: it is kept in the audit log and the receipt. An AQ publication the pull request backs is settled: its running pull request waits complete on the delivery driver's next pass and the playbook holds the result. Retry with the same operation_id (owner or global supervisor)",
@@ -94,21 +109,31 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "task.delivery.hold",
         "project.admin",
-        "Hold a task before delivery. Publish mode retains the result without publishing it. Queue mode permits a reviewable pull request and requires separate approval before enqueue.",
+        "Hold a task before delivery. Publish mode retains the result without publishing it. Queue mode permits a reviewable pull request and requires separate approval before enqueue. Set partial_result_id to the exact current result when the hold is for unfinished work. Name what the hold waits for in until (a merge, a deploy or a task) whenever it waits for one: AQ then withdraws the hold by itself when that has happened.",
         post_route(
             "/api/projects/{project_id}/tasks/{task_id}/delivery-holds",
             &[],
-            r#"{"type":"object","additionalProperties":false,"required":["project_id","task_id","operation_id","mode","reason","release_condition"],"properties":{"project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"mode":{"enum":["publish","queue"]},"reason":{"type":"string","minLength":1,"maxLength":2048},"release_condition":{"type":"string","minLength":1,"maxLength":512}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","task_id","operation_id","mode","reason","release_condition"],"properties":{"project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"mode":{"enum":["publish","queue"]},"reason":{"type":"string","minLength":1,"maxLength":2048},"release_condition":{"type":"string","minLength":1,"maxLength":512},"partial_result_id":{"type":"string","format":"uuid","description":"Exact current result held because its work is incomplete; raises the next automatic route by one level."},"until":{"type":"object","additionalProperties":false,"required":["on"],"description":"The merge, deploy or task the hold waits for; AQ withdraws the hold when it has happened. Name exactly one of task_id, pull_request and commit","properties":{"on":{"enum":["merge","deploy","task"]},"project_id":{"type":"string","format":"uuid","description":"The project of the task or pull request; default: this task's project"},"task_id":{"type":"string","format":"uuid"},"pull_request":{"type":"integer","minimum":1,"maximum":1000000000},"commit":{"type":"string","pattern":"^[0-9a-f]{40}$"}}}}}"#,
         ),
     ),
     owner_write(
         "task.delivery.release",
         "project.admin",
-        "Attest that a delivery hold's named condition was met for the exact current result and published pull request head. Give evidence and retry with the same operation ID.",
+        "Attest that a delivery hold's named condition was met for the exact current result and published pull request head. Give evidence and retry with the same operation ID. A hold's retained result, whose attempt task.retry released (task.delivery.show retained_result), is approved by giving the task claim back to that attempt first (custody_reclaimed). Refused with delivery_result_superseded once a newer attempt started, delivery_result_successor_offered while another attempt holds the task, delivery_result_not_held when the hold does not name it or was withdrawn, and delivery_result_already_settled after task.delivery.settle.",
         post_route(
             "/api/projects/{project_id}/tasks/{task_id}/delivery-holds/release",
             &[],
             r#"{"type":"object","additionalProperties":false,"required":["project_id","task_id","operation_id","hold_id","result_id","evidence"],"properties":{"project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"hold_id":{"type":"string","format":"uuid"},"result_id":{"type":"string","format":"uuid"},"pull_request":{"type":"integer","minimum":1,"maximum":1000000000},"published_head":{"type":"string","pattern":"^[0-9a-f]{40}([0-9a-f]{24})?$"},"evidence":{"type":"string","minLength":1,"maxLength":2048}}}"#,
+        ),
+    ),
+    owner_write(
+        "task.delivery.settle",
+        "project.admin",
+        "Settle a delivery hold's retained result as not deliverable: the result whose attempt no longer holds the task (task.delivery.show retained_result, for example after task.retry). Keeps its branch, pull request and retained source. Give evidence and retry with the same operation ID. Before a newer attempt starts, task.delivery.release can deliver it instead. Refuses the current result (delivery_result_current), any other result (delivery_result_not_retained), a merged one (delivery_result_delivered) and a second settlement (delivery_result_already_settled).",
+        post_route(
+            "/api/projects/{project_id}/tasks/{task_id}/delivery-holds/settle",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","task_id","operation_id","hold_id","result_id","evidence"],"properties":{"project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"hold_id":{"type":"string","format":"uuid"},"result_id":{"type":"string","format":"uuid"},"evidence":{"type":"string","minLength":1,"maxLength":2048}}}"#,
         ),
     ),
     owner_write(
@@ -121,7 +146,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             r#"{"type":"object","additionalProperties":false,"required":["project_id","task_id","operation_id","hold_id","reason"],"properties":{"project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"hold_id":{"type":"string","format":"uuid"},"reason":{"type":"string","minLength":1,"maxLength":2048}}}"#,
         ),
     ),
-    read("task.delivery.show", "project.admin", T, "Inspect a task's delivery holds and exact current approval")
+    read("task.delivery.show", "project.admin", T, "Inspect a task's delivery holds and exact current approval. retained_result names a result the holds may name whose attempt no longer holds the task, and its settlement")
         .with_owner(Some(Route::get(
             "/api/projects/{project_id}/tasks/{task_id}/delivery-holds",
             &[("project_id", "project_id"), ("task_id", "task_id")],
@@ -164,6 +189,28 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             "/api/projects/{id}/pause",
             &[("id", "project_id")],
             r#"{"type":"object","additionalProperties":false,"required":["project_id","operation_id","reason"],"properties":{"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"reason":{"type":"string","minLength":1,"maxLength":4096,"description":"Why the project is paused; the owner and the digest show it"}}}"#,
+        ),
+    ),
+    read("project.binding.refs.show", "project.admin", TargetRule::Project("project_id"), "Read the authoritative Home aq-git allowed_refs and allowed_targets")
+        .with_owner(Some(Route::get("/api/projects/{id}/binding/refs", &[("id", "project_id")]))),
+    owner_write(
+        "project.binding.refs.add",
+        "project.admin",
+        "Add an exact Home source branch approval (owner or global supervisor). Preserves allowed_targets. Retry with the same operation_id; expected_revision is from project.show",
+        post_route(
+            "/api/projects/{id}/binding/refs/add",
+            &[("id", "project_id")],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","operation_id","expected_revision","branch"],"properties":{"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"expected_revision":{"type":"integer","minimum":1,"description":"The project's current revision (project.show)"},"branch":{"type":"string","minLength":1,"maxLength":255,"description":"The branch name, such as main or release/v1.4.0, without refs/heads/"}}}"#,
+        ),
+    ),
+    owner_write(
+        "project.binding.refs.remove",
+        "project.admin",
+        "Remove an exact Home source branch approval (owner or global supervisor). Preserves allowed_targets. Retry with the same operation_id; expected_revision is from project.show",
+        post_route(
+            "/api/projects/{id}/binding/refs/remove",
+            &[("id", "project_id")],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","operation_id","expected_revision","branch"],"properties":{"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"expected_revision":{"type":"integer","minimum":1,"description":"The project's current revision (project.show)"},"branch":{"type":"string","minLength":1,"maxLength":255,"description":"The branch name, such as main or release/v1.4.0, without refs/heads/"}}}"#,
         ),
     ),
     owner_write(
@@ -269,13 +316,33 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "server.deploy",
         "server.admin",
-        "Deploy a commit of main and restart the server through the host (global supervisor and owner). Off until the owner turns it on in Settings (supervisor.server_deploy_enabled). The commit must be an ancestor of origin/main; the host builds it, migrates, restarts and rolls back to the previous build if the server is not healthy in time (typed error health_check_failed). server.status shows the deployed commit",
+        "Deploy a commit of main through the host (global supervisor and owner). Off until the owner turns it on in Settings (supervisor.server_deploy_enabled). The commit must be an ancestor of origin/main. A host configured for published images deploys the exact release image with database backup, readiness verification and automatic rollback. server.status shows the deployed commit",
         post_route(
             "/api/server/deploy",
             &[],
             r#"{"type":"object","additionalProperties":false,"required":["operation_id","commit","reason"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"commit":{"type":"string","pattern":"^[0-9a-f]{40}$","description":"A full commit id on main"},"reason":{"type":"string","minLength":1,"maxLength":1024,"description":"Why; recorded in the audit log and told to the owner"}}}"#,
         ),
     ),
+    owner_write(
+        "worker.rollout.start",
+        "server.admin",
+        "Start a worker revision rollout through the host (global supervisor and owner). The named canary node must start and record a successful result with that exact revision before the rollout advances to the other hosted machines. Failed verification restores the preceding revision automatically. Read the retained proof and per-machine outcomes with worker.rollout.show",
+        post_route(
+            "/api/worker-rollouts",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["operation_id","canary_node_id","revision","reason"],"properties":{"operation_id":{"type":"string","format":"uuid"},"canary_node_id":{"type":"string","format":"uuid"},"revision":{"type":"string","pattern":"^[0-9a-f]{40}$"},"reason":{"type":"string","minLength":1,"maxLength":1024}}}"#,
+        ),
+    ),
+    read(
+        "worker.rollout.show",
+        "server.admin",
+        TargetRule::Own,
+        "Read a worker rollout's retained state, canary attempt and result proof, and per-machine updates and rollbacks (global supervisor and owner)",
+    )
+    .with_owner(Some(Route::get(
+        "/api/worker-rollouts/{operation}",
+        &[("operation", "operation_id")],
+    ))),
     owner_write(
         "notification.retry",
         "notification.admin",
@@ -354,6 +421,32 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             "/api/worker-diagnostics/{node}",
             &[("node", "node_id")],
             r#"{"type":"object","additionalProperties":false,"required":["node_id","operation_id","kind","slot"],"properties":{"node_id":{"type":"string","format":"uuid","description":"The worker node, as worker.list shows it"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"kind":{"const":"slot_release_v1"},"slot":{"type":"integer","minimum":1,"maximum":1024,"description":"The held slot's number on that node"}}}"#,
+        ),
+    ),
+    owner(
+        "worker.check.list",
+        "worker.admin",
+        "Owner worker checks queued or running on each node (sandbox startup, receiver update, service restart, slot release): operation_id, kind, requested_by, node_id, boot_id, slot, state, age_ms, the last progress, when it expires (expires_at_ms, expiry_due) and whether it is progressing, plus the latest expiry and cancel receipts. One active check blocks the node's next check, worker.slot.release included; a check with no progress for no_progress_ms, or whose boot is gone, expires by itself (owner or global supervisor)",
+        "/api/worker-checks",
+    ),
+    owner_write(
+        "worker.check.cancel",
+        "worker.admin",
+        "Cancel one owner worker check that blocks its node (worker.check.list), by its operation_id, with a reason kept in the receipt. Refuses a check that is progressing (claimed and its receiver still polling) or that already finished. Repeating it answers the same receipt (owner or global supervisor)",
+        post_route(
+            "/api/worker-checks/{check}/cancel",
+            &[("check", "operation_id")],
+            r#"{"type":"object","additionalProperties":false,"required":["operation_id","reason"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"The check's operation ID, as worker.check.list shows it"},"reason":{"type":"string","minLength":1,"maxLength":2048,"description":"Why; recorded in the cancel receipt"}}}"#,
+        ),
+    ),
+    owner_write(
+        "worker.slot.recover",
+        "worker.admin",
+        "Queue recovery of a retained reconciliation archive when its original slot is idle",
+        post_route(
+            "/api/worker-diagnostics/{node}",
+            &[( "node", "node_id")],
+            r#"{"type":"object","additionalProperties":false,"required":["node_id","operation_id","kind","slot","archive_id"],"properties":{"node_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"kind":{"const":"slot_recover_archive_v1"},"slot":{"type":"integer","minimum":1,"maximum":1024},"archive_id":{"type":"string","format":"uuid"}}}"#,
         ),
     ),
     owner_write(

@@ -32,13 +32,16 @@ use sqlx::{PgPool, Row, postgres::PgRow};
 use std::{sync::OnceLock, time::Duration};
 use uuid::Uuid;
 
+mod logs;
 mod release_checks;
+mod worker_rollout;
+pub(crate) use worker_rollout::repair_reserve;
 
 /// Serializes the guard check and the insert of a request.
 const LOCK: i64 = 215_001;
 const SETTLE_EVERY: Duration = Duration::from_secs(5);
 /// Rows kept: the newest operations, including refusals.
-const KEEP: i64 = 1000;
+pub(crate) const KEEP: i64 = 1000;
 
 /// One run of the server process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,9 +60,11 @@ pub fn boot() -> &'static Boot {
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .merge(worker_rollout::routes())
         .route("/api/server/restart", post(restart))
         .route("/api/server/deploy", post(deploy))
         .route("/api/server/operations", get(operations))
+        .route("/api/server/logs", get(logs::read))
         .route(
             "/api/server/release-checks/{commit}",
             get(release_checks::read),
@@ -232,7 +237,9 @@ async fn operations(
 
 async fn facts(db: impl sqlx::PgExecutor<'_>) -> Result<Facts, sqlx::Error> {
     let (open, last): (Option<Uuid>, Option<i64>) = sqlx::query_as(
-        "SELECT (SELECT operation_id FROM server_operations WHERE state='requested'),(SELECT max(requested_at_ms) FROM server_operations WHERE state<>'refused')",
+        "SELECT COALESCE((SELECT operation_id FROM server_operations WHERE state='requested'),\
+                         (SELECT operation_id FROM worker_rollouts WHERE finished_at_ms IS NULL)),\
+                (SELECT max(requested_at_ms) FROM server_operations WHERE state<>'refused')",
     )
     .fetch_one(db)
     .await?;
@@ -350,6 +357,17 @@ async fn submit(state: &AppState, call: Call) -> Result<(StatusCode, Json<Value>
     if let Err(r) = admit(facts(pool).await.map_err(db)?) {
         return Err(refuse(pool, &call, now_ms, r.code, r.message, r.retry_after_ms).await);
     }
+    // R5: an operation that keeps failing the same way is not repeated until
+    // its fix task lands.
+    if crate::recovery_repairs::supported(state)
+        && let Some(stop) = crate::recovery_repairs::stop(pool, call.kind.as_str(), now_ms)
+            .await
+            .map_err(Failure::App)?
+    {
+        let message = stop.message(call.kind.as_str());
+        let code = ErrorCode::RepeatedFailure;
+        return Err(refuse(pool, &call, now_ms, code, message, None).await);
+    }
     if let (Kind::Deploy, Some(commit)) = (call.kind, call.commit.as_deref()) {
         let Some(repository) = host.repository.as_deref() else {
             let message =
@@ -412,6 +430,7 @@ async fn submit(state: &AppState, call: Call) -> Result<(StatusCode, Json<Value>
         requested_at_ms: now_ms,
         expires_at_ms: deadline,
         reason: reason.to_string(),
+        worker: None,
     };
     tracing::info!(operation = %call.operation_id, kind = call.kind.as_str(), via = call.via, "server operation requested");
     if let Err(error) = Spool::new(&host.spool_dir).write_request(&request) {
@@ -493,6 +512,17 @@ pub async fn settle_open(state: &AppState, boot: &Boot) -> Result<Option<Uuid>, 
         Some(spool) => spool.receipt(operation),
         None => Ok(None),
     };
+    // An expired but claimed operation can still activate or restore a release.
+    // Keep the deployment lock until the host has left a receipt.
+    if late
+        && !matches!(receipt, Ok(Some(_)))
+        && let Some(spool) = &spool
+    {
+        spool.withdraw(operation);
+        if spool.is_claimed(operation)? {
+            return Ok(None);
+        }
+    }
     // After the receipt: the host writes its last phase before the receipt,
     // so a receipt seen here comes with its complete progress.
     if let Some(spool) = &spool {
@@ -721,9 +751,22 @@ pub async fn run(state: AppState, mut stop: tokio::sync::watch::Receiver<bool>) 
         if let Err(error) = settle_open(&state, boot()).await {
             tracing::warn!(%error, "cannot settle a server operation");
         }
+        if let Err(error) = worker_rollout::tick(&state).await {
+            tracing::warn!(%error, "cannot advance the worker deployment playbook");
+        }
         let revision = version_info().source_revision;
         if let Err(error) = reconcile_live(&state, boot(), &revision).await {
             tracing::warn!(%error, "cannot reconcile the last deploy with this boot");
+        }
+        if let Some(host) = &state.config.host_control
+            && let Err(error) = crate::disk_reclaim::tick(
+                &state.store.pool,
+                &host.spool_dir,
+                (state.clock)().timestamp_millis(),
+            )
+            .await
+        {
+            tracing::warn!(%error, "cannot order or settle a disk reclaim");
         }
         if state
             .config

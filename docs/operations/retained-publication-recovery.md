@@ -7,7 +7,7 @@ authorize use of the recovery command after ordinary review and release checks.
 No command in this procedure sends `publish` or `operation.resolve`.
 
 The commands are available in every server build. An owner,
-or a supervisor with the existing owner bridge (`supervisor_full_access`), may
+or a supervisor through the owner bridge, may
 inspect/reconcile. A project supervisor is restricted to its own project path.
 Agent grants are unchanged. The configured `source_retention.git_socket` must
 reach the **original** aq-git installation; a supervisor-host `operation.show`
@@ -333,6 +333,56 @@ project supervisor (`supervisor_hold_waits`) with the redispatch command named.
 Automatic `not_landed` re-dispatches since the last authorized one are bounded
 by the same Setting.
 
+## Re-lease a conflicted publication onto the forge branch head
+
+A result held on `publish_conflict` stays held while its recorded lease names a
+head the forge branch has left. `result.publication.redispatch` pushes again
+only under that recorded lease, and `result.publication.reconcile` cannot prove
+a push that never landed. In task 27ccd63b the lease named 44056beb, the forge
+branch was at 727a9dc7 and the retained head 18f8fa48 existed only in central
+aq-git, so its ancestry could not be checked from outside.
+
+The owner, global supervisor or project supervisor can run
+`result.publication.re_lease` for the exact result (task 384d1ac2):
+
+```sh
+aq run result.publication.re_lease \
+  --param project_id="$project" \
+  --param repository_id="$repository" \
+  --param report_id="$report" \
+  --param revision="$revision" \
+  --param operation_id="$operation" --json
+```
+
+The command reads the forge task branch head, then asks central aq-git
+(`contains`, strict commit ancestry) whether the retained head descends from
+it. When it does, the command records that head as the result's new lease
+(`retained_publication_leases`, committed before Git is called) and publishes
+the exact retained commit as a fast-forward of it. The aq-git request carries
+no `update: replace`, so a remote that moved, or one that is not in the retained
+head's history, is refused. Nothing is forced. The receipt
+(`retained_publication_lease_receipts`) is a publication receipt of the result
+and the task's lease for later publications. The hold stays, and delivery's
+next recheck of the `publish_conflict` hold resumes the result. An open pull
+request of the branch follows the new head.
+
+The command refuses with a typed error code, and the message names the forge
+branch head and the retained head:
+
+- `retained_head_not_descendant`: the retained head does not descend from the
+  forge branch head, or central aq-git does not have that head. Nothing is
+  recorded or pushed.
+- `forge_branch_absent`: the forge has no task branch.
+- `forge_branch_at_result`: the forge branch already has the result; the
+  recheck resumes delivery.
+- `forge_branch_moved` or `not_fast_forward`: the lease was recorded, but the
+  forge branch moved before the push, or the push was refused as not a
+  fast-forward. Run the command again with a new operation ID.
+
+Repeating the operation ID returns the same receipt, or retries the push under
+the lease that operation recorded. Only a result held on `publish_conflict`,
+with no publication in flight and not yet published, is eligible.
+
 ## Recover from a permanent playbook host refusal
 
 Use `result.publication.show` for the exact report and revision. The
@@ -377,6 +427,13 @@ as `publication_stuck`. The supervisor reconciled the latest operation, which
 had no journal. Only an operator's replay of the original aq-git request
 (the same operation UUID, source and target ref, commit and absent-branch lease)
 completed it. Even then no pull request was opened until the operator opened one.
+
+A publication with Git LFS objects uploads them before it dispatches. If that
+upload fails, its journal stays pending at `phase: lfs_range_validated` without
+an error, so the cause comes from the failed reply. The operation then stays
+`running` with `lfs_publication_wait`, and the host sends the same aq-git request
+again every `github_poll_interval_ms` until the upload succeeds. This phase counts
+as a pre-dispatch intent below.
 
 Journal reads now report `phase: "intent"`, and an aq-git `operation_not_found`
 reads as `state: "absent"` instead of `unavailable`. When the selected journal
@@ -501,6 +558,45 @@ first publication again. That publication is frozen afresh, so it retires the
 finished pull request as above. `result.publication.redispatch` takes no
 branch name: delivery always publishes to the task branch `aq/<task>` and opens
 a new pull request for it, so a fresh branch name is not needed.
+
+## A new result while the pull request is in the merge queue
+
+Task 36719f1d (live 2026-12-25, task ab649eb5, PR #1142): the merge queue held
+the pull request at head 618ed1b8 when the task's next result (c75c398d) was
+ready. GitHub refuses every push to a queued pull request's branch, so five
+publications under lease 618ed1b8 were refused as `remote_rejected` /
+`unreachable`, and the queue kept testing the stale head until the global
+supervisor ran `pull_request.dequeue`.
+
+Before it dispatches `branch.publish` for a result whose task has a pull
+request, the host reads that pull request and its merge queue entry:
+
+- **Queued at the head AQ last published for the task** (the lease), or the
+  owner or a supervisor requested this publication with
+  `result.publication.redispatch`: the new result supersedes the queued head.
+  Delivery dequeues it, records the withdrawal (`delivery_queue_withdrawals`,
+  reason `superseded_by_new_result`, a task comment and the
+  `aq_merge_gate_withdrawal` readiness reason) and publishes on its next pass.
+  The new head goes through the normal checks and merge, which enqueue it
+  again. An AQ withdrawal is not an owner or supervisor dequeue: it fences no
+  head and needs no `task.retry` with enqueue.
+- **Queued at any other head**, or GitHub refused AQ's dequeue: no push is
+  sent. The result is held `pr_branch_in_merge_queue`. The hold's detail names
+  the pull request, the queued head and the new head. The hold reaches the
+  project supervisor and then the global supervisor. AQ asks GitHub again on its
+  delivery interval and publishes by itself once the pull request leaves the
+  queue. A supervisor can run `pull_request.dequeue` for the pull request, or
+  `result.publication.redispatch` for the result, which lets delivery dequeue
+  the stale head and publish.
+
+If the forge cannot be read, the push is sent as before. A push the remote
+refuses keeps its `remote_rejected` answer note and records a bounded
+`rejection_class` on the operation, which `result.publication.show` returns:
+aq-git's class when it reports one (`non_fast_forward`, `stale_lease`,
+`hook_declined`, `protected_branch`, `permission`), `merge_queue_locked` when
+the forge shows the pull request queued at another head (the result is then
+held `pr_branch_in_merge_queue` as above), otherwise `unclassified`. Any other
+value is `unknown`. Raw remote text is never recorded.
 
 ## Open a fresh PR for an already published result
 
@@ -666,6 +762,69 @@ changed head with `result.delivery.correction.show`. Verify the review
 conditions and CI on the exact amended revision and synced main. Only an
 explicit, authorized review can accept the correction. A merge elsewhere
 does not prove that the conditions on the old revision were satisfied.
+
+## A held result after task.retry released its attempt
+
+`task.retry` can release the attempt whose result a delivery hold names. The
+result stays retained, but it is no longer the task's current revision:
+`task.delivery.show` reports `current_revision` without a result and adds
+`retained_result` to each hold, with the result and attempt IDs and a
+`state`. `released` means no newer attempt started, and `superseded` means
+one did. `settled_not_deliverable` means this hold settled it.
+
+Delivery acts only on the attempt that holds the task. To deliver the
+result anyway, call `task.delivery.release` for that hold with the retained
+`result_id` and its exact pull request and published head, as for a current
+result. While the result is `released`, the release first gives the task
+claim back to the released attempt and then records the approval, in one
+transaction. Delivery then continues from the hold as before the retry, and
+the scheduler does not release the attempt again for that retry. The response
+and the hold in `task.delivery.show` carry `custody_reclaimed` with the
+attempt and its released `claim_revision`. A later `task.retry` can release
+the attempt again. The release is refused, and nothing changes, with:
+
+- `delivery_result_superseded` once a newer attempt started;
+- `delivery_result_successor_offered` while another attempt (an offer made
+  after the retry) holds the task;
+- `delivery_result_not_held` when the hold did not name the result when it
+  was recorded, or was withdrawn;
+- `delivery_result_already_settled` after the result was settled.
+
+`task.needs.set` refuses with `needs_blocked_by_retained_delivery` and names
+the hold and the result. To drop the result, an owner or authorized
+supervisor calls `task.delivery.settle` with the project and task IDs,
+`hold_id`, the retained `result_id`, a fresh `operation_id` and `evidence`.
+The same operation ID returns the saved settlement. A second settlement of
+the same hold and result is refused with `delivery_result_already_settled`.
+Settling changes no branch, pull request or retained source, so the result's
+branch stays in custody for review.
+
+### The integration attempt after a binding generation change
+
+An integration attempt that `task.retry` (`source_conflict=true` or an owner
+reason) released for a held result starts from the predecessor's retained
+export, and its Git grant leases the task branch, so it resumes from the
+retained task branch head. That export pins the repository binding generation
+it was taken under, and its retention handle belongs to that generation. A
+`project.binding.refs.add` or any other binding update raises the generation.
+The replacement then observes the followed ref's retained main sync, as a
+first offer does, and still leases the task branch (task b56041f3, 27ccd63b).
+Before this change it read the remote's current head and checked it against
+the project policy's own retention handle, which held neither. Every poll was
+refused with `source_retained_object_mismatch` at `initial source read`,
+until `replacement_successor_stuck`.
+
+A retained source that is still refused names the exact object. The
+`source_observation` reason in `task.work` carries
+`retained_source`: the predecessor, the `commit`, the `retention_handle` that
+should hold it, the `recovery_handle` AQ retains it again under, and the
+`task_ref`. Its message names the recovery. When central aq-git no longer
+holds the handle, AQ retains the commit again by itself, from central aq-git
+or after one fetch of the task branch. A handle that still holds another
+commit is never overwritten. Compare it with `source.exports.show`. A
+`replacement_successor_stuck` comment repeats the same text. `task.retry
+fresh=true` is the exit only when the commit is in neither place
+(`replacement_retained_source_unrecoverable`).
 
 ## Review overlapping edits on fast-forward main
 

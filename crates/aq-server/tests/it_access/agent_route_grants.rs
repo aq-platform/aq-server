@@ -15,7 +15,7 @@ mod workspace_targets;
 
 const WORKSPACE_ROUTE: &str = "/v1/agent/workspace/request";
 const WORKSPACE_WITHDRAW_ROUTE: &str = "/v1/agent/workspace/withdraw";
-const ROUTES: [(&str, &str, &str); 18] = [
+const ROUTES: [(&str, &str, &str); 19] = [
     (
         WORKSPACE_WITHDRAW_ROUTE,
         "task.workspace.withdraw",
@@ -51,6 +51,11 @@ const ROUTES: [(&str, &str, &str); 18] = [
     ("/v1/agent/waits/list", "wait.list", "wait.read"),
     ("/v1/agent/waits/show", "wait.show", "wait.read"),
     ("/v1/agent/results/present", "result.present", "task.read"),
+    (
+        "/v1/agent/tasks/dependencies/report",
+        "task.dependency.report",
+        "task.read",
+    ),
     (
         "/v1/agent/results/list",
         "result.review.list",
@@ -249,6 +254,7 @@ fn route_contracts_publish_the_grant_each_route_checks() {
         "task.workspace.targets",
         "task.workspace.withdraw",
         "result.present",
+        "task.dependency.report",
     ] {
         let command = commands["commands"]
             .as_array()
@@ -460,4 +466,63 @@ async fn milestone_present_refuses_another_attempt_through_both_channels() {
         .await,
         StatusCode::FORBIDDEN
     );
+}
+
+/// Task 7fd5e680: `result.integration.submit` takes the attempt, task and
+/// generation from the credential, refuses an attempt of a task with no
+/// current retained integration and a stale generation, and needs task.read.
+#[tokio::test]
+async fn integration_receipt_route_binds_the_callers_attempt_through_both_channels() {
+    let e = setup_with(Some(
+        json!([{"operation":"task.read","scope":"project:self"}]),
+    ))
+    .await;
+    let generation = e.binding["generation"].as_u64().unwrap();
+    let params = |generation: u64| {
+        json!({"assignment_generation":generation,"head":"4".repeat(40),
+            "commands":[{"command":"repository CI","exit_code":0}]})
+    };
+    let (status, body) = structured(
+        &e,
+        "/v1/agent/results/integration/check",
+        &params(generation),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body.to_string().contains("no current retained integration"),
+        "{body}"
+    );
+    let (status, body) = structured(
+        &e,
+        "/api/v1/commands/result.integration.submit",
+        &json!({"params":params(generation + 1)}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body.to_string().contains("stale assignment generation"),
+        "{body}"
+    );
+    let mut foreign = params(generation);
+    foreign["attempt_id"] = json!(Uuid::new_v4());
+    assert!(
+        status_only(&e, "/v1/agent/results/integration/check", &foreign)
+            .await
+            .is_client_error()
+    );
+    let rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM retained_integration_attempt_receipts")
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, 0);
+    let e = setup_with(None).await;
+    let (status, body) = structured(
+        &e,
+        "/v1/agent/results/integration/check",
+        &params(generation),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
 }

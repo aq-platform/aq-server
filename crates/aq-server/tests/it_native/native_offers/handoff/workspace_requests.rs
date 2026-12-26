@@ -6,6 +6,11 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tower::ServiceExt;
 
+#[path = "workspace_requests/binding_edit.rs"]
+mod binding_edit;
+#[path = "workspace_requests/refresh.rs"]
+mod refresh;
+
 pub(super) async fn call(c: &Case, path: &str, token: &str, body: Option<Value>) -> (u16, Value) {
     let request = if body.is_some() {
         Request::post(path)
@@ -36,6 +41,10 @@ struct Fixture {
     token: String,
     target: Uuid,
     repository: Uuid,
+    git_binding: Arc<std::sync::Mutex<(Uuid, i64)>>,
+    /// The sibling's current configured head; the peer retains it as well as
+    /// the original pin, so a test can advance the target past a stored pin.
+    head: Arc<std::sync::Mutex<String>>,
     git: tokio::task::JoinHandle<()>,
 }
 
@@ -111,6 +120,10 @@ async fn setup(share: Option<&str>) -> Fixture {
     let mut retention = old_runtime.config.clone();
     retention.git_socket = c.env.env._dir.path().join("workspace-git.sock");
     let listener = tokio::net::UnixListener::bind(&retention.git_socket).unwrap();
+    let head = Arc::new(std::sync::Mutex::new("a".repeat(40)));
+    let current = head.clone();
+    let git_binding = Arc::new(std::sync::Mutex::new((repository, 1)));
+    let git_current = git_binding.clone();
     let git = tokio::spawn(async move {
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -120,6 +133,7 @@ async fn setup(share: Option<&str>) -> Fixture {
                 .await
                 .unwrap();
             let request: Value = serde_json::from_str(&line).unwrap();
+            let (repository, generation) = *git_current.lock().unwrap();
             if request["repository_id"] != json!(repository) {
                 let mut upstream = tokio::net::UnixStream::connect(&original_socket)
                     .await
@@ -134,12 +148,25 @@ async fn setup(share: Option<&str>) -> Fixture {
                 continue;
             }
             let result = match request["operation"].as_str().unwrap() {
+                // A binding edit of the sibling verifies its repository again.
+                "repo.show" => json!({"repository_id":repository,"binding_generation":generation,
+                    "mode":"central","object_format":"sha1"}),
                 "inspect" => json!({"oid":request["params"]["oid"],
                     "tree":{"algorithm":"sha1","hex":"b".repeat(40)}}),
-                "retention.inspect" => json!({"version":1,"id":request["params"]["handle_id"],
-                    "repository_id":repository,"binding_generation":1,"generation":1,"state":"active",
-                    "refs":[{"name":"refs/aq-git/checkpoints/sibling","oid":"a".repeat(40)}],
-                    "release_operation":null,"release_reason":null}),
+                "retention.inspect" => {
+                    let mut refs = vec![
+                        json!({"name":"refs/aq-git/checkpoints/sibling","oid":"a".repeat(40)}),
+                    ];
+                    let head = current.lock().unwrap().clone();
+                    if head != "a".repeat(40) {
+                        refs.push(
+                            json!({"name":"refs/aq-git/checkpoints/sibling-head","oid":head}),
+                        );
+                    }
+                    json!({"version":1,"id":request["params"]["handle_id"],
+                    "repository_id":repository,"binding_generation":generation,"generation":1,"state":"active",
+                    "refs":refs,"release_operation":null,"release_reason":null})
+                }
                 other => panic!("unexpected sibling Git operation {other}"),
             };
             let reply = json!({"protocol_version":1,"request_id":request["request_id"],"ok":true,"result":result});
@@ -195,6 +222,8 @@ async fn setup(share: Option<&str>) -> Fixture {
         token,
         target,
         repository,
+        git_binding,
+        head,
         git,
     }
 }
@@ -499,7 +528,6 @@ async fn own_agent_withdraws_source_and_service_and_next_tick_offers_task() {
     start(&f.c, &grant).await;
 }
 
-#[cfg(feature = "supervisor_full_access")]
 struct ReapprovalFixture {
     fixture: Fixture,
     machine: axum::Router,
@@ -507,23 +535,36 @@ struct ReapprovalFixture {
     params: Value,
     approval: Value,
     owner: Uuid,
+    revision: i64,
 }
 
-#[cfg(feature = "supervisor_full_access")]
 impl ReapprovalFixture {
     async fn new() -> Self {
-        let fixture = setup(Some("workspace.share.read")).await;
+        Self::with("workspace.share.read", true).await
+    }
+
+    /// `stale` moves the target binding to revision 2 after the request; a
+    /// `workspace.share.request` share leaves the request pending owner review.
+    async fn with(share: &str, stale: bool) -> Self {
+        Self::with_access(share, stale, "read").await
+    }
+
+    async fn with_access(share: &str, stale: bool, access: &str) -> Self {
+        let fixture = setup(Some(share)).await;
         fixture.c.metadata.lock().unwrap()["aq:project_id"] =
             json!(fixture.c.env.lineage.project_id);
-        assert_eq!(request(&fixture, "read").await.0, 200);
+        let (status, body) = request(&fixture, access).await;
+        assert_eq!(status, 200, "{body}");
         let state = &fixture.c.env.env.state;
         let pool = &fixture.c.env.env.pool;
         let home = fixture.c.env.lineage.project_id;
         let task = fixture.c.env.lineage.task_id;
         let workspace: Uuid = sqlx::query_scalar("SELECT (binding->>'graph_workspace_id')::uuid FROM project_execution_bindings WHERE project_id=$1")
             .bind(home).fetch_one(pool).await.unwrap();
-        sqlx::query("UPDATE project_execution_bindings SET revision=2 WHERE project_id=$1")
+        let revision = if stale { 2 } else { 1 };
+        sqlx::query("UPDATE project_execution_bindings SET revision=$2 WHERE project_id=$1")
             .bind(fixture.target)
+            .bind(revision)
             .execute(pool)
             .await
             .unwrap();
@@ -554,6 +595,7 @@ impl ReapprovalFixture {
             params,
             approval,
             owner,
+            revision,
         }
     }
 
@@ -582,7 +624,6 @@ impl ReapprovalFixture {
     }
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn binding_reapproval_applies_exact_owner_answer_and_audits_revision() {
     let f = ReapprovalFixture::new().await;
@@ -614,7 +655,6 @@ async fn binding_reapproval_applies_exact_owner_answer_and_audits_revision() {
     );
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn binding_reapproval_refuses_scope_mismatch() {
     let f = ReapprovalFixture::new().await;
@@ -651,7 +691,6 @@ async fn binding_reapproval_refuses_scope_mismatch() {
     f.unchanged().await;
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn binding_reapproval_refuses_missing_answer() {
     let f = ReapprovalFixture::new().await;
@@ -677,7 +716,6 @@ async fn binding_reapproval_refuses_missing_answer() {
     f.unchanged().await;
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn binding_reapproval_refuses_replacement_repository_and_project_supervisor() {
     let f = ReapprovalFixture::new().await;
@@ -703,4 +741,521 @@ async fn binding_reapproval_refuses_replacement_repository_and_project_superviso
     let (status, response) = f.apply(f.params.clone()).await;
     assert_eq!(status, 409, "{response}");
     f.unchanged().await;
+}
+
+impl ReapprovalFixture {
+    fn question(&self) -> Value {
+        let mut scope = self.approval.clone();
+        scope.as_object_mut().unwrap().remove("action");
+        scope["target_project_revision"] = json!(self.revision);
+        json!({"project_id":self.params["home_project_id"],
+            "task_id":self.params["task_id"],"operation_id":Uuid::new_v4(),
+            "question":"Re-pin this task's read-only source?",
+            "choices":["Approve read-only re-pin", "Keep blocked"],
+            "recommended_choice":"Approve read-only re-pin",
+            "workspace_approval":{"option_id":"c1","scope":scope}})
+    }
+
+    async fn ask(&mut self, question: Value) -> Value {
+        let (status, out) = crate::common::supervisor::supervised(
+            &self.machine,
+            &self.token,
+            "question.ask",
+            question,
+        )
+        .await;
+        assert_eq!(status.as_u16(), 200, "{out}");
+        self.params["decision_id"] = out["decision_id"].clone();
+        out
+    }
+
+    // A synthetic owner's authenticated browser, through the same command
+    // and action adapter as the ordinary owner UI. No answer is seeded by SQL.
+    async fn choose(&self, revision: &str, reply: Value) -> (u16, Value) {
+        let mut params = json!({"decision_id":self.params["decision_id"],
+            "expected_revision":revision});
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(reply.as_object().unwrap().clone());
+        let response = aq_server::build_admin_router(self.fixture.c.env.env.state.clone())
+            .oneshot(
+                Request::post("/api/v1/commands/question.answer")
+                    .header("x-aq-dev-email", "owner@localhost")
+                    .header("x-aq-request", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"operation_id":Uuid::new_v4(),"params":params}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+}
+
+#[tokio::test]
+async fn binding_reapproval_normal_owner_choice_is_scoped_revision_bound_and_idempotent() {
+    let mut f = ReapprovalFixture::new().await;
+    let question_text = "q".repeat(600);
+    let mut question = f.question();
+    question["question"] = json!(format!("{question_text}?"));
+    let (status, out) = crate::common::supervisor::supervised(
+        &f.machine,
+        &f.token,
+        "question.ask",
+        question.clone(),
+    )
+    .await;
+    assert_eq!(status.as_u16(), 400, "{out}");
+    question["question"] = json!(question_text);
+    let scope = question["workspace_approval"]["scope"].clone();
+    let asked = f.ask(question.clone()).await;
+    assert_eq!(asked["decision_revision"], "1");
+    let (status, shown) = crate::common::supervisor::supervised(
+        &f.machine,
+        &f.token,
+        "question.show",
+        json!({"decision_id":f.params["decision_id"]}),
+    )
+    .await;
+    assert_eq!(status.as_u16(), 200, "{shown}");
+    assert_eq!(shown["item"]["options"][0]["workspace_approval"], scope);
+    let (shown_question, shown_scope) = shown["item"]["question"]
+        .as_str()
+        .unwrap()
+        .split_once(" Choice c1 authorizes workspace.binding.reapprove: ")
+        .unwrap();
+    assert_eq!(shown_question, question_text);
+    assert_eq!(serde_json::from_str::<Value>(shown_scope).unwrap(), scope);
+    f.ask(question.clone()).await;
+    // Changing an option's scope under the same operation cannot replace the
+    // authorization the owner was shown.
+    let mut changed = question.clone();
+    changed["workspace_approval"]["option_id"] = json!("c2");
+    let mut removed = question.clone();
+    removed
+        .as_object_mut()
+        .unwrap()
+        .remove("workspace_approval");
+    for retry in [changed, removed] {
+        let (status, out) =
+            crate::common::supervisor::supervised(&f.machine, &f.token, "question.ask", retry)
+                .await;
+        assert_eq!(status.as_u16(), 409, "{out}");
+    }
+    assert_eq!(f.apply(f.params.clone()).await.0, 403);
+    let (_, stale_answer) = f.choose("2", json!({"option_id":"c1"})).await;
+    assert_ne!(
+        stale_answer["data"]["disposition"], "confirmed",
+        "{stale_answer}"
+    );
+    assert_ne!(f.choose("1", json!({"option_id":"unknown"})).await.0, 200);
+    let (status, answer) = f.choose("1", json!({"option_id":"c1"})).await;
+    assert_eq!(status, 200, "{answer}");
+    let episode_open: bool = sqlx::query_scalar(
+        "SELECT open FROM notification_episodes WHERE kind='supervisor.owner_escalation' AND subject=$1",
+    )
+    .bind(format!("{}@1", f.params["decision_id"].as_str().unwrap()))
+    .fetch_one(&f.fixture.c.env.env.pool)
+    .await
+    .unwrap();
+    assert!(!episode_open);
+    let stored: (String, String, i64, Value, Option<Uuid>) = sqlx::query_as(
+        "SELECT answer,selected_option_id,decision_revision,options,task_id FROM question_decisions WHERE decision_id=$1",
+    ).bind(f.params["decision_id"].as_str().unwrap().parse::<Uuid>().unwrap())
+        .fetch_one(&f.fixture.c.env.env.pool).await.unwrap();
+    assert_eq!(stored.0, "Approve read-only re-pin");
+    assert_eq!(stored.1, "c1");
+    assert_eq!(stored.2, 2);
+    assert_eq!(stored.3[0]["workspace_approval"], scope);
+    assert_eq!(json!(stored.4), f.params["task_id"]);
+    let mut stale = f.params.clone();
+    stale["decision_revision"] = json!(1);
+    assert_eq!(f.apply(stale).await.0, 403);
+    let mut widened = f.params.clone();
+    widened["access"] = json!("write");
+    assert_ne!(f.apply(widened).await.0, 200);
+    let (status, out) = f.apply(f.params.clone()).await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out["approval"]["decision_id"], f.params["decision_id"]);
+    assert_eq!(out["approval"]["decision_revision"], 2);
+    assert_eq!(out["approval"]["scope"], f.approval);
+    assert_eq!(out["sources"][0]["project_revision"], 2);
+    assert_eq!(out["sources"][0]["access"], "read");
+    assert_eq!(out["sources"][0]["commit_oid"], "a".repeat(40));
+    let (status, replay) = f.apply(f.params.clone()).await;
+    assert_eq!(status, 200, "{replay}");
+    assert_eq!(replay, out);
+    let audits: Vec<Value> = sqlx::query_scalar(
+        "SELECT target FROM command_audit WHERE command='workspace.binding.reapprove' AND decision='allow' AND target ? 'decision_id'",
+    ).fetch_all(&f.fixture.c.env.env.pool).await.unwrap();
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0]["decision_id"], f.params["decision_id"]);
+    assert_eq!(audits[0]["decision_revision"], 2);
+    assert_eq!(audits[0]["answered_by"], json!(f.owner));
+    // A later target revision needs a new owner question, even with the same
+    // repository and read access.
+    sqlx::query("UPDATE project_execution_bindings SET revision=3 WHERE project_id=$1")
+        .bind(f.fixture.target)
+        .execute(&f.fixture.c.env.env.pool)
+        .await
+        .unwrap();
+    assert_eq!(f.apply(f.params.clone()).await.0, 403);
+}
+
+#[tokio::test]
+async fn binding_reapproval_normal_owner_path_refuses_deny_and_prose() {
+    let mut f = ReapprovalFixture::new().await;
+    let question = f.question();
+    f.ask(question).await;
+    let (status, out) = f.choose("1", json!({"option_id":"c2"})).await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(f.apply(f.params.clone()).await.0, 403);
+    f.unchanged().await;
+    let question = f.question();
+    f.ask(question).await;
+    let (status, out) = f
+        .choose("1", json!({"answer":"Yes, read-only is fine"}))
+        .await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(f.apply(f.params.clone()).await.0, 403);
+    f.unchanged().await;
+    // Reproduce the historical shape: a selected display string on a
+    // supervisor decision with no task or pre-bound structured authorization.
+    let mut question = f.question();
+    question
+        .as_object_mut()
+        .unwrap()
+        .remove("workspace_approval");
+    question.as_object_mut().unwrap().remove("task_id");
+    f.ask(question).await;
+    let (status, out) = f.choose("1", json!({"option_id":"c1"})).await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(f.apply(f.params.clone()).await.0, 403);
+    f.unchanged().await;
+}
+
+#[tokio::test]
+async fn binding_reapproval_question_refuses_mismatched_and_stale_scope() {
+    let f = ReapprovalFixture::new().await;
+    for field in [
+        "home_project_id",
+        "task_id",
+        "workspace_id",
+        "target_project_id",
+        "target_project_revision",
+        "access",
+    ] {
+        let mut question = f.question();
+        question["workspace_approval"]["scope"][field] = match field {
+            "access" => json!("write"),
+            "target_project_revision" => json!(1),
+            _ => json!(Uuid::new_v4()),
+        };
+        let (status, out) =
+            crate::common::supervisor::supervised(&f.machine, &f.token, "question.ask", question)
+                .await;
+        assert_eq!(status.as_u16(), 400, "{field}: {out}");
+        f.unchanged().await;
+    }
+    let mut question = f.question();
+    question.as_object_mut().unwrap().remove("task_id");
+    let (status, out) =
+        crate::common::supervisor::supervised(&f.machine, &f.token, "question.ask", question).await;
+    assert_eq!(status.as_u16(), 400, "{out}");
+    f.unchanged().await;
+}
+
+#[tokio::test]
+async fn binding_reapproval_escalation_shows_stored_scope_even_with_other_display_text() {
+    let f = ReapprovalFixture::new().await;
+    let scope = f.question()["workspace_approval"]["scope"].clone();
+    // An existing scoped decision, before any escalation has been presented.
+    // This also covers an unscoped ask racing the scoped question's insert.
+    let options = json!([
+        {"option_id":"c1","label":"Approve", "workspace_approval":scope},
+        {"option_id":"c2","label":"Deny"}
+    ]);
+    sqlx::query(
+        "UPDATE question_decisions SET options=$2,recommended_option_id='c1' WHERE decision_id=$1",
+    )
+    .bind(
+        f.params["decision_id"]
+            .as_str()
+            .unwrap()
+            .parse::<Uuid>()
+            .unwrap(),
+    )
+    .bind(options)
+    .execute(&f.fixture.c.env.env.pool)
+    .await
+    .unwrap();
+    let decision_text = "d".repeat(600);
+    let mut escalation = json!({
+        "project_id":f.params["home_project_id"],"task_id":f.params["task_id"],
+        "decision_id":f.params["decision_id"],"revision":1,
+        "decision":format!("{decision_text}?"), "choices":["Approve","Deny"],
+        "recommended_choice":"Approve"
+    });
+    let (status, out) = crate::common::supervisor::supervised(
+        &f.machine,
+        &f.token,
+        "supervisor.owner_escalate",
+        escalation.clone(),
+    )
+    .await;
+    assert_eq!(status.as_u16(), 400, "{out}");
+    escalation["decision"] = json!(decision_text);
+    for _ in 0..2 {
+        let (status, out) = crate::common::supervisor::supervised(
+            &f.machine,
+            &f.token,
+            "supervisor.owner_escalate",
+            escalation.clone(),
+        )
+        .await;
+        assert_eq!(status.as_u16(), 200, "{out}");
+    }
+    let content: String = sqlx::query_scalar(
+        "SELECT content FROM owner_decision_escalations WHERE decision_id=$1 AND revision=1",
+    )
+    .bind(
+        f.params["decision_id"]
+            .as_str()
+            .unwrap()
+            .parse::<Uuid>()
+            .unwrap(),
+    )
+    .fetch_one(&f.fixture.c.env.env.pool)
+    .await
+    .unwrap();
+    assert!(content.contains(&decision_text), "{content}");
+    let shown_scope = content
+        .lines()
+        .find_map(|line| line.strip_prefix("Choice c1 authorizes workspace.binding.reapprove: "))
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(shown_scope).unwrap(), scope);
+    let (status, out) = f.choose("1", json!({"option_id":"c1"})).await;
+    assert_eq!(status, 200, "{out}");
+    let (status, out) = f.apply(f.params.clone()).await;
+    assert_eq!(status, 200, "{out}");
+}
+
+impl ReapprovalFixture {
+    async fn pending() -> Self {
+        let f = Self::with("workspace.share.request", false).await;
+        assert_eq!(f.source().await["state"], "pending");
+        assert_eq!(
+            f.blocker().await.as_deref(),
+            Some("workspace_expansion_approval_pending")
+        );
+        f
+    }
+
+    async fn source(&self) -> Value {
+        sqlx::query_scalar(
+            "SELECT to_jsonb(w) FROM task_workspace_sources w WHERE target_project_id=$1",
+        )
+        .bind(self.fixture.target)
+        .fetch_one(&self.fixture.c.env.env.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn blocker(&self) -> Option<String> {
+        let mut conn = self.fixture.c.env.env.pool.acquire().await.unwrap();
+        let scope = aq_playbook_domain::workspace_scope::scope(
+            &mut conn,
+            self.fixture.c.env.lineage.project_id,
+            self.fixture.c.env.lineage.task_id,
+        )
+        .await
+        .unwrap();
+        scope.blocker(true).map(str::to_owned)
+    }
+
+    async fn still_pending(&self) {
+        let source = self.source().await;
+        assert_eq!(source["state"], "pending", "{source}");
+        assert_eq!(source["approved_by"], Value::Null, "{source}");
+        self.unchanged().await;
+    }
+}
+
+#[tokio::test]
+async fn owner_choice_approves_exact_pending_workspace_request_and_wakes_task() {
+    let mut f = ReapprovalFixture::pending().await;
+    let before = f.source().await;
+    let question = f.question();
+    f.ask(question).await;
+    // An unanswered decision does not approve the pending request.
+    assert_eq!(f.apply(f.params.clone()).await.0, 403);
+    f.still_pending().await;
+    let (status, answer) = f.choose("1", json!({"option_id":"c1"})).await;
+    assert_eq!(status, 200, "{answer}");
+    let (status, out) = f.apply(f.params.clone()).await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out["approval"]["decision_id"], f.params["decision_id"]);
+    assert_eq!(out["approval"]["decision_revision"], 2);
+    assert_eq!(out["approval"]["scope"], f.approval);
+    let source = &out["sources"][0];
+    assert_eq!(source["state"], "approved");
+    assert_eq!(source["access"], "read");
+    assert_eq!(source["project_revision"], 1);
+    assert_eq!(source["commit_oid"], before["commit_oid"]);
+    assert_eq!(source["repository_id"], json!(f.fixture.repository));
+    assert_eq!(source["approved_by"], json!(f.owner));
+    // The held task's wake condition, workspace_request_approved, is satisfied.
+    assert_eq!(f.blocker().await, None);
+    let audits: Vec<Value> = sqlx::query_scalar(
+        "SELECT target FROM command_audit WHERE command='workspace.binding.reapprove' AND decision='allow' AND target ? 'decision_id'",
+    ).fetch_all(&f.fixture.c.env.env.pool).await.unwrap();
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0]["decision_id"], f.params["decision_id"]);
+    assert_eq!(audits[0]["decision_revision"], 2);
+    assert_eq!(audits[0]["answered_by"], json!(f.owner));
+    assert_eq!(audits[0]["scope"], f.approval);
+    assert_eq!(audits[0]["previous"]["state"], "pending");
+    // An identical retry replays the result without another audit.
+    let (status, replay) = f.apply(f.params.clone()).await;
+    assert_eq!(status, 200, "{replay}");
+    assert_eq!(replay, out);
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM command_audit WHERE command='workspace.binding.reapprove' AND target ? 'decision_id'",
+    ).fetch_one(&f.fixture.c.env.env.pool).await.unwrap();
+    assert_eq!(count, 1);
+}
+
+/// Self-repair R10: with the Setting on, the global supervisor grants a pending read-only
+/// request itself, with no owner decision; write access still needs one.
+#[tokio::test]
+async fn a_supervisor_grants_a_read_only_request_when_the_setting_allows() {
+    let f = ReapprovalFixture::pending().await;
+    let before = f.source().await;
+    let mut own = f.params.clone();
+    for key in ["decision_id", "decision_revision"] {
+        own.as_object_mut().unwrap().remove(key);
+    }
+    let (status, out) = f.apply(own.clone()).await;
+    assert_eq!(status, 403, "off until the owner turns it on: {out}");
+    f.still_pending().await;
+    sqlx::query("UPDATE role_settings SET supervisor=jsonb_build_object('read_grants_enabled',1)")
+        .execute(&f.fixture.c.env.env.pool)
+        .await
+        .unwrap();
+    let mut write = own.clone();
+    write["access"] = json!("write");
+    let (status, out) = f.apply(write).await;
+    assert!((400..500).contains(&status), "{status} {out}");
+    f.still_pending().await;
+
+    let (status, out) = f.apply(own.clone()).await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out["approval"]["decision_id"], Value::Null);
+    let source = &out["sources"][0];
+    assert_eq!(source["state"], "approved");
+    assert_eq!(source["access"], "read");
+    assert_eq!(source["commit_oid"], before["commit_oid"]);
+    assert_eq!(f.blocker().await, None, "the held task wakes");
+    let audits: Vec<Value> = sqlx::query_scalar(
+        "SELECT target FROM command_audit WHERE command='workspace.binding.reapprove' AND decision='allow' AND target ? 'decision_id'",
+    ).fetch_all(&f.fixture.c.env.env.pool).await.unwrap();
+    assert_eq!(audits.len(), 1, "{audits:?}");
+    assert_eq!(audits[0]["decision_id"], Value::Null);
+    assert_eq!(audits[0]["previous"]["state"], "pending");
+    // An identical retry replays the grant without another audit.
+    let (status, replay) = f.apply(own).await;
+    assert_eq!(status, 200, "{replay}");
+    assert_eq!(replay, out);
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM command_audit WHERE command='workspace.binding.reapprove' AND decision='allow' AND target ? 'decision_id'",
+    ).fetch_one(&f.fixture.c.env.env.pool).await.unwrap();
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn owner_choice_refuses_mismatched_pending_workspace_request() {
+    let mut f = ReapprovalFixture::pending().await;
+    let question = f.question();
+    f.ask(question).await;
+    let (status, answer) = f.choose("1", json!({"option_id":"c1"})).await;
+    assert_eq!(status, 200, "{answer}");
+    // Another task, workspace or target than the answered decision names.
+    for field in ["task_id", "workspace_id", "target_project_id"] {
+        let mut params = f.params.clone();
+        params[field] = json!(Uuid::new_v4());
+        let (status, out) = f.apply(params).await;
+        // The decision lookup is bound to the exact task, workspace and
+        // target; the fixture's Graph peer serves only the home task.
+        assert_ne!(status, 200, "{field}: {out}");
+        f.still_pending().await;
+    }
+    // Wider access than the read-only answer.
+    let mut widened = f.params.clone();
+    widened["access"] = json!("write");
+    let (status, out) = f.apply(widened).await;
+    assert_eq!(status, 403, "{out}");
+    f.still_pending().await;
+    // A pending write request is wider than the approved read scope.
+    let pool = &f.fixture.c.env.env.pool;
+    sqlx::query("UPDATE task_workspace_sources SET access='write' WHERE target_project_id=$1")
+        .bind(f.fixture.target)
+        .execute(pool)
+        .await
+        .unwrap();
+    let (status, out) = f.apply(f.params.clone()).await;
+    assert_eq!(status, 409, "{out}");
+    assert!(
+        out["message"]
+            .as_str()
+            .unwrap()
+            .contains("pending workspace request does not match the approved scope"),
+        "{out}"
+    );
+    let source = f.source().await;
+    assert_eq!(source["state"], "pending", "{source}");
+    assert_eq!(
+        f.blocker().await.as_deref(),
+        Some("workspace_expansion_approval_pending")
+    );
+}
+
+#[tokio::test]
+async fn owner_choice_refuses_stale_pending_workspace_request() {
+    let mut f = ReapprovalFixture::pending().await;
+    // The target binding moved after the request was pinned. An answer for
+    // the current revision cannot approve the request's older pin.
+    sqlx::query("UPDATE project_execution_bindings SET revision=2 WHERE project_id=$1")
+        .bind(f.fixture.target)
+        .execute(&f.fixture.c.env.env.pool)
+        .await
+        .unwrap();
+    f.revision = 2;
+    let question = f.question();
+    f.ask(question).await;
+    let (status, answer) = f.choose("1", json!({"option_id":"c1"})).await;
+    assert_eq!(status, 200, "{answer}");
+    let (status, out) = f.apply(f.params.clone()).await;
+    assert_eq!(status, 409, "{out}");
+    assert!(
+        out["message"]
+            .as_str()
+            .unwrap()
+            .contains("pending workspace request does not match the approved scope"),
+        "{out}"
+    );
+    f.still_pending().await;
+    // A decision answered for an earlier target revision does not apply
+    // after the target moves again.
+    sqlx::query("UPDATE project_execution_bindings SET revision=3 WHERE project_id=$1")
+        .bind(f.fixture.target)
+        .execute(&f.fixture.c.env.env.pool)
+        .await
+        .unwrap();
+    assert_eq!(f.apply(f.params.clone()).await.0, 403);
+    f.still_pending().await;
 }

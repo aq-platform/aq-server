@@ -31,7 +31,9 @@ def _protocol_flags(repository):
     # Only HTTPS remotes are fetched for official pins. Local repositories are
     # accepted for fixture tests; any other transport is refused by Git.
     flags = ['-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always',
-             '-c', 'credential.helper=', '-c', 'core.hooksPath=/dev/null']
+             '-c', 'credential.helper=', '-c', 'core.hooksPath=/dev/null',
+             # Detached maintenance after a fetch races the temporary directory's removal.
+             '-c', 'maintenance.auto=false']
     if not repository.startswith('https://'):
         flags += ['-c', 'protocol.file.allow=always']
     return flags

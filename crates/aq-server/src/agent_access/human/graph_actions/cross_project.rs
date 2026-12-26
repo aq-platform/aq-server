@@ -11,6 +11,9 @@ pub(crate) struct Add {
     pub expected_version: String,
     pub blocker_project_id: Uuid,
     pub blocker_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 4096))]
+    pub why: Option<String>,
     /// Replace a resumable limit hold with a wait on the blocker.
     #[serde(default)]
     pub resume_held: bool,
@@ -34,6 +37,7 @@ impl GraphPayload for Add {
         !self.blocker_id.is_nil()
             && !self.blocker_project_id.is_nil()
             && self.blocker_project_id != self.project_id
+            && aq_human_work::dependency::valid(self.why.as_deref())
     }
     fn cross_dependency(&self) -> Option<Edit> {
         Some(Edit::Add {
@@ -41,6 +45,7 @@ impl GraphPayload for Add {
             expected_version: self.expected_version.clone(),
             blocker_project_id: self.blocker_project_id,
             blocker_id: self.blocker_id,
+            why: self.why.clone(),
         })
     }
     fn resume_held(&self) -> Option<Uuid> {
@@ -86,9 +91,37 @@ fn mapped(error: cross::Error) -> AppError {
     match error {
         cross::Error::Invalid => invalid(),
         cross::Error::Missing => AppError::NotFound(error.to_string()),
-        cross::Error::Conflict => AppError::Conflict(error.to_string()),
+        cross::Error::Conflict
+        | cross::Error::AttemptHoldsTask(_)
+        | cross::Error::Busy
+        | cross::Error::ProjectDisabled(_) => AppError::Conflict(error.to_string()),
         cross::Error::Unavailable => unavailable(),
     }
+}
+
+/// A typed refusal naming what blocks the edit and, when one exists, the command that settles it.
+fn refusal(error: cross::Error, blocker: Option<(Uuid, Uuid)>) -> Result<Outcome> {
+    Ok(match (error, blocker) {
+        // A running attempt holds the task: stopping it settles the refusal.
+        (cross::Error::AttemptHoldsTask(attempt), _) => Outcome::refused("task_held_by_attempt")
+            .blocked_by(
+                vec![existing::entity("execution_attempt", attempt, None)],
+                Some("attempt.cancel"),
+            ),
+        (cross::Error::Missing, Some((project, task))) => Outcome::refused("blocker_not_visible")
+            .blocked_by(
+                vec![
+                    existing::entity("project", project, None),
+                    existing::entity("task", task, None),
+                ],
+                None,
+            ),
+        // Another edit holds the task lock; resubmitting with a new operation may succeed.
+        (cross::Error::Busy, _) => Outcome::refused("busy"),
+        (cross::Error::ProjectDisabled(project), _) => Outcome::refused("project_disabled")
+            .blocked_by(vec![existing::entity("project", project, None)], None),
+        (error, _) => return Err(mapped(error)),
+    })
 }
 
 pub(super) fn valid_intent(raw: &Value, id: Uuid) -> bool {
@@ -126,10 +159,21 @@ pub(super) async fn execute(
     if scope.workspace != workspace {
         return Err(invalid());
     }
-    let dependency = edit
+    let blocker = match &edit {
+        Edit::Add {
+            blocker_project_id,
+            blocker_id,
+            ..
+        } => Some((*blocker_project_id, *blocker_id)),
+        Edit::Remove { .. } => None,
+    };
+    let dependency = match edit
         .body_for_resume(&mut tx, &scope, project, task, resume.is_some())
         .await
-        .map_err(mapped)?;
+    {
+        Ok(body) => body,
+        Err(error) => return refusal(error, blocker),
+    };
     let bytes = serde_json::to_vec(
         &json!({"idempotency_key":format!("aq-dashboard-action:{}",request.operation_id),
         "dependency":dependency,"request":request}),
@@ -143,6 +187,7 @@ pub(super) async fn execute(
             service: &service,
             body: &bytes,
             recovery: None,
+            finding: None,
             workspace: &[],
             #[cfg(feature = "project_environments")]
             needs_task: None,
@@ -161,8 +206,28 @@ pub(super) async fn execute(
     } else {
         send.await?
     };
+    retain_why(&mut tx, &outcome, edit.why()).await?;
     tx.commit().await.map_err(|_| unavailable())?;
     Ok(outcome)
+}
+
+async fn retain_why(
+    tx: &mut sqlx::PgConnection,
+    outcome: &Outcome,
+    why: Option<&str>,
+) -> Result<()> {
+    if outcome.disposition == Disposition::Confirmed
+        && let Some(why) = why
+    {
+        let edge = outcome
+            .affected_entities
+            .iter()
+            .find(|entity| entity.entity_type == "graph_edge")
+            .and_then(|entity| entity.id.parse().ok())
+            .ok_or_else(unavailable)?;
+        Edit::retain_why(tx, edge, why).await.map_err(mapped)?;
+    }
+    Ok(())
 }
 
 async fn post(graph: &Runtime, workspace: Uuid, body: &Value, replay: bool) -> Result<Outcome> {
@@ -240,7 +305,7 @@ pub(super) async fn reconcile(
     let request: ActionRequest =
         serde_json::from_value(raw["request"].clone()).map_err(|_| unavailable())?;
     let send = post(graph, intent.workspace, &raw["dependency"], true);
-    if request.payload["resume_held"] == true {
+    let outcome = if request.payload["resume_held"] == true {
         let task = request.subject.id.parse().map_err(|_| unavailable())?;
         let blocker = request.payload["blocker_id"]
             .as_str()
@@ -251,8 +316,25 @@ pub(super) async fn reconcile(
             (record, intent.workspace, task, blocker),
             send,
         )
-        .await
+        .await?
     } else {
-        send.await
+        send.await?
+    };
+    if request.kind == "task.dependency.cross_project.add" {
+        let mut conn = state
+            .store
+            .pool
+            .acquire()
+            .await
+            .map_err(|_| unavailable())?;
+        retain_why(
+            &mut conn,
+            &outcome,
+            Some(aq_human_work::dependency::stated(
+                request.payload["why"].as_str(),
+            )),
+        )
+        .await?;
     }
+    Ok(outcome)
 }

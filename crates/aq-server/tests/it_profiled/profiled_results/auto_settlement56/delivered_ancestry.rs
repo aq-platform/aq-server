@@ -5,7 +5,6 @@
 //! peer here, serving real `git diff` output), records delivery once and lets
 //! the policy decide.
 use super::*;
-#[cfg(feature = "supervisor_full_access")]
 #[path = "delivered_ancestry/followthrough.rs"]
 mod followthrough;
 use aq_delivery::main_sync::{self, MainSync};
@@ -24,7 +23,6 @@ mod reviewed_correction;
 
 #[path = "delivered_ancestry/alternate_integration.rs"]
 mod alternate_integration;
-#[cfg(feature = "supervisor_full_access")]
 #[path = "delivered_ancestry/independent_delivery.rs"]
 mod independent_delivery;
 
@@ -882,6 +880,26 @@ async fn granted_report(
     graph_profile: Option<Value>,
     no_change: bool,
 ) -> Held {
+    let conclusion =
+        no_change.then_some("Changes: none; Checks: verification passed; Limits: none");
+    Box::pin(granted_report_concluding(
+        f,
+        outcome,
+        graph_profile,
+        conclusion,
+    ))
+    .await
+}
+
+/// A Git-granted report. `unchanged` is the conclusion of a result that
+/// pushed no source change; `None` keeps a changed result.
+async fn granted_report_concluding(
+    f: Fixture,
+    outcome: transport::ProcessOutcome,
+    graph_profile: Option<Value>,
+    unchanged: Option<&str>,
+) -> Held {
+    let no_change = unchanged.is_some();
     let (f, _, mut report) = Box::pin(prepare_on(
         f,
         true,
@@ -893,9 +911,8 @@ async fn granted_report(
     ))
     .await;
     report.outcome = outcome;
-    if no_change {
-        report.conclusion =
-            Label::new("Changes: none; Checks: verification passed; Limits: none").unwrap();
+    if let Some(conclusion) = unchanged {
+        report.conclusion = Label::new(conclusion).unwrap();
     }
     let env = Box::pin(finish_auto_env(
         f,

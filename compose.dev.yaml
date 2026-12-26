@@ -133,6 +133,8 @@ services:
       # with the server like central.sock; the server's vault names it in
       # [delivery] git_http_socket. Empty: aq-git serves no git endpoint.
       AQ_GIT_HTTP_SOCKET: ${AQ_GIT_HTTP_SOCKET:-}
+      # A mounted credential profile file. Empty: credential_profiles.json in the state directory.
+      AQ_GIT_CREDENTIAL_PROFILES: ${AQ_GIT_CREDENTIAL_PROFILES:-}
     volumes: !override
       - ./scripts/dev-git-supervisor.sh:/dev-git-supervisor.sh:ro
       - dev_source:/var/lib/aq

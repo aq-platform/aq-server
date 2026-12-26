@@ -12,6 +12,11 @@ use uuid::Uuid;
 pub mod control_diagnostics;
 
 #[cfg(feature = "test-support")]
+pub async fn recheck_workspace_pins(state: &crate::AppState) {
+    crate::project_bindings::workspace::repin::recheck(state, None).await;
+}
+
+#[cfg(feature = "test-support")]
 pub fn hold_source_bulk(state: &crate::AppState) -> tokio::sync::SemaphorePermit<'_> {
     state
         .source_retention
@@ -184,10 +189,11 @@ pub async fn lfs_publication_wait(
     socket: &std::path::Path,
     target: &aq_delivery::commands::DeliveryTarget,
     frozen: aq_delivery::commands::FrozenCommand<'_>,
+    failure: Option<&str>,
     now_ms: i64,
 ) -> aq_playbook_domain::Result<bool> {
     crate::playbooks::host_adapters::delivery_lfs::retain_wait(
-        pool, socket, target, frozen, now_ms, 5000,
+        pool, socket, target, frozen, failure, now_ms, 5000,
     )
     .await
 }

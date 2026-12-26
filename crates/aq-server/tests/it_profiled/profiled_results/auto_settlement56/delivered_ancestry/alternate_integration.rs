@@ -383,17 +383,14 @@ impl Case {
     }
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[path = "alternate_integration/workspace_target.rs"]
 mod workspace_target;
 
-#[cfg(feature = "supervisor_full_access")]
 #[test]
 fn supervisor_reviews_the_alternate_integration_and_restores_worker_admission() {
     common::on_large_stack(supervisor_recovery);
 }
 
-#[cfg(feature = "supervisor_full_access")]
 async fn supervisor_recovery() {
     use super::followthrough::{
         fill_admission_capacity, ledger, setup_supervisor_worker, start_new_offer, sweep,

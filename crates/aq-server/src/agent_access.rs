@@ -1,10 +1,13 @@
 //! Online attempt credentials, scoped graph reads, durable graph intent and mail.
 mod agent_tasks;
 mod contract;
+pub(crate) mod dependency_findings;
+pub(crate) mod dependency_waits;
 mod draft_tasks;
 pub(crate) mod grant_check;
 mod graph;
 pub mod human;
+mod integration_checks;
 pub(crate) mod messaging;
 pub(crate) mod task_thread;
 pub(crate) mod workspace;
@@ -477,6 +480,8 @@ pub fn machine_routes(state: AppState) -> Router<AppState> {
         .merge(human::comments::machine_routes())
         .merge(results::machine_routes())
         .merge(presentation::routes())
+        .merge(integration_checks::routes())
+        .merge(dependency_findings::routes())
         .merge(agent_tasks::machine_routes())
         .merge(workspace::routes())
         .route("/v1/agent/context", get(context))

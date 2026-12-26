@@ -9,10 +9,16 @@ use crate::executor::Steps;
 use crate::output::{self, Tail};
 use crate::protocol::{self, Mark, PROGRESS_SCHEMA, Progress, Request};
 use crate::rollout::{self, RolloutFailure};
+use crate::scripts::Scripts;
 use crate::spool::Spool;
 use async_trait::async_trait;
 use serde::Deserialize;
-use std::{path::PathBuf, process::ExitStatus, sync::Mutex, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    process::ExitStatus,
+    sync::Mutex,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::Command,
@@ -21,7 +27,7 @@ use tokio::{
 // Drain a pipe to EOF so build tools can keep writing, keeping only a bounded
 // suffix. The tail lives outside the future, so a command that times out
 // still reports what it wrote.
-async fn drain(mut stream: impl AsyncRead + Unpin, tail: &Mutex<Tail>) {
+pub(crate) async fn drain(mut stream: impl AsyncRead + Unpin, tail: &Mutex<Tail>) {
     let mut buffer = [0_u8; 4096];
     while let Ok(count) = stream.read(&mut buffer).await {
         if count == 0 {
@@ -34,7 +40,7 @@ async fn drain(mut stream: impl AsyncRead + Unpin, tail: &Mutex<Tail>) {
 }
 
 /// How a command ended: its exit code, or the signal that stopped it.
-fn ended(status: ExitStatus) -> String {
+pub(crate) fn ended(status: ExitStatus) -> String {
     if let Some(code) = status.code() {
         return format!("exit code {code}");
     }
@@ -43,6 +49,12 @@ fn ended(status: ExitStatus) -> String {
         return format!("stopped by signal {signal}");
     }
     status.to_string()
+}
+
+/// A log path from the host file, `{operation_id}` replaced by the request's UUID.
+fn operation_path(path: &Path, request: &Request) -> PathBuf {
+    let id = request.operation_id.to_string();
+    PathBuf::from(path.to_string_lossy().replace("{operation_id}", &id))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -60,6 +72,11 @@ pub struct HostConfig {
     pub command_timeout_secs: u64,
     /// Builds or fetches `AQ_HOST_COMMIT`; the running build is untouched.
     pub build: Option<Vec<String>>,
+    /// Argument prefix for deploy.py. The host appends either
+    /// `apply --host-request` or `restart`, which share the deployment lock.
+    pub image_deploy: Option<Vec<String>>,
+    /// Runs the published worker image installer via an enrolled receiver.
+    pub worker_update: Option<Vec<String>>,
     /// Optional private build log. `{operation_id}` is replaced by the request
     /// UUID. Only a failed build's fresh log is read, redacted and bounded.
     pub build_log: Option<PathBuf>,
@@ -76,16 +93,30 @@ pub struct HostConfig {
     /// such as the roll-supervisors log. When a step fails and this file was
     /// written while it ran, the receipt keeps its failing `prove_delivery`
     /// probe and its redacted last lines (see [`crate::rollout`]).
+    /// `{operation_id}` is replaced as in `build_log`.
     pub supervisor_rollout_log: Option<PathBuf>,
     /// Prints, for the receipt, what the host knows about the failed
     /// `AQ_HOST_STEP` (a probe result, the tail of a log the step keeps, the
     /// server's log after a failed health check). Optional.
     pub logs: Option<Vec<String>>,
+    /// The release copies of the host's scripts and of this program, with the
+    /// `current` link the commands above go through (see [`crate::scripts`]).
+    pub scripts_dir: Option<PathBuf>,
+    /// After a healthy deploy, puts the live release's copy at
+    /// `scripts_dir/<AQ_HOST_COMMIT>`. It changes no link.
+    pub refresh: Option<Vec<String>>,
     /// Opt in to creating private repositories through the host GitHub CLI,
     /// exclusively under this organization. Separate from the host shell.
     pub private_repository_owner: Option<String>,
     /// Optional local socket for the separately isolated host shell.
     pub exec: Option<crate::exec::Config>,
+    /// The logs `server.logs` may read, and its bounds (see [`crate::logs`]).
+    #[serde(default)]
+    pub server_logs: crate::logs::Config,
+    /// Opt in to disk reclaim orders: what this host may delete (see
+    /// [`crate::reclaim`]). Absent: an order is answered `not_configured`.
+    #[cfg(unix)]
+    pub reclaim: Option<crate::reclaim::Config>,
 }
 fn five() -> u64 {
     5
@@ -99,11 +130,14 @@ impl HostConfig {
         let config: Self = toml::from_str(text).map_err(|e| e.to_string())?;
         for (name, command) in [
             ("build", &config.build),
+            ("image_deploy", &config.image_deploy),
+            ("worker_update", &config.worker_update),
             ("migrate", &config.migrate),
             ("activate", &config.activate),
             ("restart", &config.restart),
             ("rollback", &config.rollback),
             ("logs", &config.logs),
+            ("refresh", &config.refresh),
         ] {
             if command
                 .as_ref()
@@ -115,8 +149,23 @@ impl HostConfig {
         if config.poll_secs == 0 || config.command_timeout_secs == 0 {
             return Err("poll_secs and command_timeout_secs must be above 0".into());
         }
+        config.server_logs.validate()?;
         if config.build_log.as_ref().is_some_and(|p| !p.is_absolute()) {
             return Err("build_log must be an absolute path".into());
+        }
+        if config.scripts_dir.is_some() != config.refresh.is_some() {
+            return Err("scripts_dir and refresh need each other".into());
+        }
+        if config
+            .scripts_dir
+            .as_ref()
+            .is_some_and(|p| !p.is_absolute())
+        {
+            return Err("scripts_dir must be an absolute path".into());
+        }
+        #[cfg(unix)]
+        if let Some(reclaim) = &config.reclaim {
+            reclaim.validate()?;
         }
         Ok(config)
     }
@@ -136,10 +185,7 @@ impl CommandHost {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .build()?;
-        let vars = std::env::vars_os().filter_map(|(name, value)| {
-            Some((name.into_string().ok()?, value.into_string().ok()?))
-        });
-        let secrets = output::secret_values(vars);
+        let secrets = output::env_secrets();
         Ok(Self {
             config,
             http,
@@ -172,6 +218,15 @@ impl CommandHost {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        if let Some(worker) = &request.worker {
+            child
+                .env("AQ_HOST_WORKER_MACHINE", &worker.machine)
+                .env("AQ_HOST_WORKER_NODE", worker.receiver_node_id.to_string())
+                .env(
+                    "AQ_HOST_OPERATION_EXPIRES_AT_MS",
+                    request.expires_at_ms.to_string(),
+                );
+        }
         #[cfg(unix)]
         child.process_group(0);
         let mut child = child
@@ -232,13 +287,7 @@ impl CommandHost {
         let build_log = (name == "build")
             .then_some(self.config.build_log.as_ref())
             .flatten()
-            .and_then(|path| {
-                let path = PathBuf::from(
-                    path.to_string_lossy()
-                        .replace("{operation_id}", &request.operation_id.to_string()),
-                );
-                rollout::read_fresh_log(&path, started)
-            })
+            .and_then(|path| rollout::read_fresh_log(&operation_path(path, request), started))
             .map(|text| output::diagnostic_tail(&text, &self.secrets));
         let mut logs = self.logs(request, name).await;
         if let Some(tail) = build_log.filter(|text| !text.is_empty()) {
@@ -250,7 +299,7 @@ impl CommandHost {
             .config
             .supervisor_rollout_log
             .as_deref()
-            .and_then(|path| rollout::read_fresh_log(path, started));
+            .and_then(|path| rollout::read_fresh_log(&operation_path(path, request), started));
         let failure =
             rollout::from_failure(log.as_deref(), &err.text(), &out.text(), &self.secrets);
         if let Some(failure) = failure {
@@ -263,6 +312,16 @@ impl CommandHost {
         }
         tracing::warn!(operation = %request.operation_id, step = name, %detail, "host command failed");
         Err(detail)
+    }
+
+    /// Runs `refresh` for the commit that just went live.
+    pub(crate) async fn refresh(&self, request: &Request) -> Result<(), String> {
+        if self.config.refresh.is_none() {
+            return Ok(());
+        }
+        let commit = request.commit.as_deref();
+        self.run("refresh", &self.config.refresh, request, commit)
+            .await
     }
 
     /// One readiness probe: `database` is `ok`, and the build is `expect` when
@@ -294,6 +353,37 @@ impl CommandHost {
 
 #[async_trait]
 impl Steps for CommandHost {
+    async fn deploy_image(&self, request: &Request) -> Option<Result<(), String>> {
+        let mut command = self.config.image_deploy.clone()?;
+        command.extend(["apply".into(), "--host-request".into()]);
+        let progress = Mark {
+            phase: protocol::Phase::Activate,
+            at_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_millis() as i64),
+        };
+        self.progress(request, &[progress]);
+        Some(
+            self.run(
+                "image_deploy",
+                &Some(command),
+                request,
+                request.commit.as_deref(),
+            )
+            .await,
+        )
+    }
+
+    async fn update_worker(&self, request: &Request, commit: &str) -> Result<(), String> {
+        self.run(
+            "worker_update",
+            &self.config.worker_update,
+            request,
+            Some(commit),
+        )
+        .await
+    }
+
     async fn build(&self, request: &Request, commit: &str) -> Result<(), String> {
         self.run("build", &self.config.build, request, Some(commit))
             .await
@@ -325,13 +415,27 @@ impl Steps for CommandHost {
         result
     }
     async fn restart(&self, request: &Request) -> Result<(), String> {
+        if let Some(mut command) = self.config.image_deploy.clone() {
+            command.push("restart".into());
+            return self.run("restart", &Some(command), request, None).await;
+        }
         self.run("restart", &self.config.restart, request, None)
             .await
     }
     async fn rollback(&self, request: &Request) -> Result<(), String> {
         let previous = request.previous_commit.as_deref();
-        self.run("rollback", &self.config.rollback, request, previous)
-            .await
+        let rollback = &self.config.rollback;
+        let Err(error) = self.run("rollback", rollback, request, previous).await else {
+            return Ok(());
+        };
+        // The current copy may never have run a rollback; `fallback` last carried a deploy out.
+        let other = (self.config.scripts_dir.as_ref().zip(rollback.as_ref()))
+            .and_then(|(dir, command)| Scripts::new(dir).through_fallback(command));
+        if other.is_none() {
+            return Err(error);
+        }
+        tracing::warn!(operation = %request.operation_id, "rollback failed; once more with the fallback scripts");
+        self.run("rollback", &other, request, previous).await
     }
     async fn healthy(&self, expect: Option<&str>, timeout: Duration) -> Result<(), String> {
         let deadline = tokio::time::Instant::now() + timeout;
@@ -384,10 +488,9 @@ impl Steps for CommandHost {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::protocol::{Kind, REQUEST_SCHEMA};
-    use std::path::Path;
     use uuid::Uuid;
 
     fn request() -> Request {
@@ -401,6 +504,7 @@ mod tests {
             requested_at_ms: 0,
             expires_at_ms: 1,
             reason: String::new(),
+            worker: None,
         }
     }
     /// A host whose spool cannot be created: progress is not written.
@@ -416,7 +520,10 @@ mod tests {
     }
 
     /// A local readiness endpoint whose response follows the simulated switch.
-    async fn ready_host(dir: &Path, extra: &str) -> (CommandHost, tokio::task::JoinHandle<()>) {
+    pub(crate) async fn ready_host(
+        dir: &Path,
+        extra: &str,
+    ) -> (CommandHost, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -523,6 +630,31 @@ mod tests {
         assert!(receipt.well_formed());
         server.abort();
         rollout_server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_failed_rollout_keeps_the_tail_of_its_own_operations_log() {
+        use crate::executor::execute;
+        use crate::settle::from_receipt;
+        let dir = tempfile::tempdir().unwrap();
+        let req = request();
+        let operations = dir.path().join("operations");
+        std::fs::create_dir_all(operations.join(req.operation_id.to_string())).unwrap();
+        let h = host_at(
+            dir.path(),
+            &format!(
+                "build=['true']\nactivate=['sh','-c','echo upgrade: not running before its upgrade > {}/$AQ_HOST_OPERATION_ID/activation.log; exit 1']\nrollback=['true']\nsupervisor_rollout_log={:?}",
+                operations.display(),
+                operations.join("{operation_id}/activation.log"),
+            ),
+        );
+        let mut req = req;
+        req.health_timeout_secs = 0;
+        let receipt = execute(&h, &req, &|| 0).await;
+        assert!(receipt.well_formed());
+        let settled = from_receipt(req.kind, req.commit.as_deref(), &receipt);
+        let rollout = settled.rollout.expect("server_operations.rollout");
+        assert_eq!(rollout.log_tail, "upgrade: not running before its upgrade");
     }
 
     #[test]

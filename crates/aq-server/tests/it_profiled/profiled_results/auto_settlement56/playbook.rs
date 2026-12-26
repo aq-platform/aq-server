@@ -400,8 +400,8 @@ async fn delivery_return_leaves_a_legacy_actorless_result_and_owner_draft_held()
         .unwrap();
     assert_eq!((held, reason.as_deref()), (report, Some(ACTORLESS_LINEAGE)));
 
-    // A held draft still blocks a return after the PR becomes ready or the
-    // forge is unavailable. Only an owner action can clear its protection.
+    // A held draft still blocks a return while the forge is unavailable. It
+    // ends when the forge shows the draft gone.
     sqlx::query("UPDATE delivery_decisions SET reason=$2 WHERE result_id=$1")
         .bind(report)
         .bind(OWNER_DRAFT)
@@ -554,6 +554,54 @@ async fn work_return_reworks_the_result_once_and_leaves_the_claim_to_the_replace
         ("rework_required", Some("delivery_unpublished"))
     );
     assert_eq!(env.writes.load(Ordering::SeqCst), 0);
+}
+
+/// Plan R9: the server refused delivery's return of an owner-retried attempt's
+/// result as `stale_result` (32 times from 2026-12-20 to 24), and each failed
+/// check became a hold. It is returned, and counted against `max_returns`.
+#[tokio::test]
+async fn work_return_reworks_the_result_of_an_owner_retried_attempt() {
+    use aq_playbook_domain::delivery_decisions as decisions;
+    for reason in ["checks_failed", "merge_conflict"] {
+        let env = auto_env("not_required", axum::http::StatusCode::OK).await;
+        let pool = env.f.db.pool().await;
+        let lineage = &env.f.selection.lineage;
+        let (task, attempt) = (lineage.task_id, env.report.binding.attempt_id);
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL session_replication_role=replica")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        crate::common::retry::owner_retry_before(&mut tx, lineage.project_id, task, env.f.actor)
+            .await;
+        tx.commit().await.unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        assert!(
+            aq_machine_control::owner_retry::single_start_lineage(&mut conn, task, attempt)
+                .await
+                .unwrap()
+        );
+        drop(conn);
+        let port = aq_server::playbooks::host_adapters::ServerSettlement(env.f.state.clone());
+        let input = json!({"reason": reason, "update_from_main": false});
+        let answer = decisions::settle(
+            &port,
+            &pool,
+            || Ok(NOW as i64),
+            "work.return",
+            &input,
+            (task, env.report.report_id),
+        );
+        assert_eq!(answer.await.unwrap().outcome, "returned", "{reason}");
+        let (decision, returns): (String, i32) = sqlx::query_as(
+            "SELECT d.decision,t.returns FROM delivery_decisions d JOIN delivery_tasks t USING(task_id) WHERE d.result_id=$1",
+        )
+        .bind(env.report.report_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((decision.as_str(), returns), ("returned", 1));
+    }
 }
 
 #[path = "playbook/enrollment.rs"]

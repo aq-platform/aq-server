@@ -39,6 +39,11 @@ export AQ_TEST_CHILD_REPLAY_EVIDENCE=/tmp/child-pin-replay/evidence
 bash crates/aq-server/tests/check-child-source-custody.sh
 ```
 
+The fixtures come only from `it_native` runs. In CI's `domains` scope the
+script skips the M10 fixture run and the Docker replay, with a message, when
+`it_native` is outside the changed domains (for example an `it_profiled`-only
+change). Whenever `it_native` runs, the replay keeps `--require-all`.
+
 The Python driver independently validates the fixture before creating any
 container. It restores both receivers from bundles, verifies staged pins and
 metadata, materializes the asset from the authenticated object bytes, and

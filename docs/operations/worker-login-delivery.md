@@ -108,7 +108,15 @@ credential profile: `credential` (`id@version`, the value
 `provider.credential.reload` and `report_rejection` take), `id`, `version`,
 `revision`, `enabled`, `provisionable` and `needs_reload`; never login bytes,
 paths or endpoints. Contract `-2` only adds `profiles`; every `-1` field,
-including the `credential_profiles` count, is unchanged. The global supervisor digest has a
+including the `credential_profiles` count, is unchanged. Contract
+`human-provider-accounts-3` (`schema_version` 3) only adds a `sign_in` object
+to each profile and account and a top-level `sign_in_fresh_for_ms`. The
+object is `verified`, `needs_reload` or `unknown` with a `reason`,
+`evidence_at_ms` and `fresh_until_ms`. An account takes its first refused
+enabled profile, else its verified one with the newest evidence, else its
+first profile. See
+[provider-records.md](../implementation/provider-records.md#sign-in-state)
+for the states, the freshness bound and how evidence is collected. The global supervisor digest has a
 "Provider logins needing a reload" finding. Any newer stored version (a reload,
 `import-login`, or a refresh) clears it in the same transaction. The server
 never calls the provider's token endpoint itself. A refusal observed by a
@@ -118,7 +126,8 @@ worker/CLI can also be reported by the owner or global supervisor:
 `credential`, `revision`, the provider's `provider_message` (only those two
 answers are accepted; the text is classified and not stored) and optionally the
 stored `version` it was seen on; a report about a superseded version changes
-nothing. A source rejected by the probe is remembered by digest and is not probed
+nothing. It also marks a login imported with `provider.login.import` that has
+no source file. A newer import clears that mark. A source rejected by the probe is remembered by digest and is not probed
 again until its contents change. Log in again with the CLI on the source host,
 then reload with a new operation ID.
 
@@ -170,6 +179,9 @@ the refresh token.
 Unlike Codex/Claude, no read-only Google validation endpoint is qualified by
 this task. Google reload validates the file locally, without a network probe
 or server-side token refresh; provider acceptance is checked by `agy`.
+A Google login's sign-in state is therefore `unknown` with reason
+`no_live_probe`, unless it was refused (`needs_reload`). A local format check
+is not recorded as sign-in evidence.
 If the refresh token no longer works, sign in again on the host and import or
 reload the new file. Sharing is coordinated through AQ's existing source-file
 rules; it cannot prevent an unrelated host CLI from refreshing concurrently.
@@ -247,18 +259,77 @@ assigned to its original receiver. That receiver can replay a cached
 receipt when the slot clears. If a new hold replaces the old one, inspect
 the receiver's saved receipt and reconcile the original operation before
 requesting any further releases. A changed hold never causes automatic
-completion of a running order.
+completion of a running order. The order expires after its deadline
+instead (see "Stuck checks" below).
+
+A release is refused while an attempt on that slot still holds its task.
+Settle the attempt first.
 
 Roll out the server before submitting releases. Older servers lack these
 dispatch checks. The receiver wire format is unchanged and carries only
 the slot number as the target. The server can compare reported holds up
 to dispatch. It cannot detect a change on the worker after its last report.
 
+### Stuck checks: listing, expiry and cancel
+
+A node runs one owner check at a time. While a check is `queued` or
+`running`, every new check for the node is refused with "A worker check is
+already queued or running" (`manual_session_refused` through the command
+bridge). This includes `worker.slot.release`. Before migration 0359 nothing
+but a receipt closed a check, so any of these blocked the node forever:
+
+- a kind that no receiver on the node advertises (for example the default
+  `sandbox_startup_v1` on a node with only a `local_diagnosis` receiver)
+- a release whose hold changed after a receiver claimed it (the claimant is
+  not handed it again)
+- an order without a target from before migration 0297 whose slot stays held
+- a receiver that restarted and lost its claim
+
+`worker.check.list` (`GET /api/worker-checks`, owner or global supervisor)
+lists every queued or running check on each node: `operation_id`, `kind`,
+`requested_by` (`actor_id`, `caller_kind`, `supervisor_id`), `node_id`,
+`boot_id` (the node's boot at request time) next to `current_boot_id`,
+`slot`, `state`, `age_ms`, `last_progress_at_ms`, `expires_at_ms`,
+`expiry_due` and `progressing`. It also returns the latest 50 closure
+receipts. `platform.diagnostics` returns the same list under
+`worker_checks.active`.
+
+A check expires when one of these holds:
+
+- `no_progress`: 15 minutes (`no_progress_ms`) pass after its request while
+  it is queued, or after its claim while it is running.
+- `boot_gone`: the check is running and the node is on a boot other than
+  the one the check was requested on. A queued check can still go to the
+  new boot's receiver. A queued release is checked against the new boot's
+  report when it is dispatched.
+- `node_revoked`: the node is revoked.
+
+Expiry runs when a check is requested for the node, on the node's receiver
+polls and on the server's minute sweep. The check's status becomes `expired`
+and its result is `{"ok":false,"phase":"expired","error":<reason_code>}`.
+
+`worker.check.cancel` (`POST /api/worker-checks/{operation_id}/cancel` with
+a `reason`, owner or global supervisor) cancels one check. A repeat answers
+the same receipt. A repeat with another reason is a conflict. Cancelling an
+already expired check answers its expiry receipt. The command refuses a
+check that already finished with a receipt (HTTP 409). It also refuses a
+check that is progressing, meaning claimed, within its deadline, and its
+claimant polled in the last two minutes (HTTP 409). Wait for that check's
+receipt or deadline.
+
+Expiry and cancellation each write an immutable receipt to
+`worker_check_closures`: the outcome, `reason_code`, the reason, who closed
+the check (`server`, `owner` or `global_supervisor`), the previous status,
+the receiver and the times. The server refuses a late receipt for a closed
+check with HTTP 404. A claimed release that is closed this way may still
+run on the worker. Check the worker's next slot report before you order
+another release.
+
 ### Receiver polling
 
 The enrolled receiver polls `/v1/worker/diagnostics`, executes its built-in check,
 and returns a bounded typed receipt. A missing/offline receiver leaves the job
-queued. Results include rootless/cgroup settings, image presence, recent-session
+queued until it expires (see below). Results include rootless/cgroup settings, image presence, recent-session
 metadata, and the exact create/start/tmux failure of an isolated probe using the
 agent's Docker API settings. Provider files, node credentials, arbitrary host
 commands and existing agent logs are excluded. The probe's uniquely named
@@ -380,8 +451,11 @@ settlement pass:
 - The report says nothing changed, or the agent took no turn: there is nothing
   to keep.
 - The report says something changed and the branch is still at the lease: the
-  task is held `source_push_owed`. The hold ends by itself when a later read
-  sees the branch move.
+  push is owed. It is recorded on the attempt's grant
+  (`delivery_git_grants.push_owed`), which accepts the push from then on, and
+  the task is held `source_push_owed` unless another hold (a pause, say) is
+  already its current one. The hold ends by itself when a later read sees the
+  branch move.
 
 An aq-git read error changes nothing; the next pass reads again. The worker's
 ordinary recovery resends an undelivered stopped or result report after a

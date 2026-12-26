@@ -923,6 +923,8 @@ async fn qualify_pin_update(mixed: bool, count: usize, joined: bool) {
     let node_auth = auth(&prepared).await;
     let real_report = ResultReport {
         agent_turns: None,
+        provider_limit: None,
+        started_head: None,
         schema_version: 1,
         operation_id: Uuid::new_v4(),
         report_id: Uuid::new_v4(),

@@ -152,7 +152,7 @@ impl Hold {
         } else {
             (
                 "attempt_stopped_not_released",
-                "The attempt has finished and stopped, but it still holds the task until its result is settled, the task is retried or the owner abandons the attempt.",
+                "The attempt has finished and stopped, but it still holds the task until its result is settled, a replacement starts, the task is retried or the owner abandons the attempt.",
             )
         };
         Some(
@@ -213,7 +213,9 @@ pub fn task_hold(attempt_id: Uuid, status: &str, code: &str, phrase: &str) -> Va
         reason["message"] = json!(format!(
             "{message} The project owner can authorize a retry."
         ));
-    } else if code == aq_machine_control::fresh::HANDOFF_HOLD {
+    } else if code == aq_machine_control::fresh::HANDOFF_HOLD
+        || code == aq_machine_control::fresh::SOURCE_HOLD
+    {
         reason["blocker_owner"] = json!("project_owner");
         reason["wake_condition"] = json!("owner_retry_authorized");
         reason["message"] = json!(format!(
@@ -225,9 +227,14 @@ pub fn task_hold(attempt_id: Uuid, status: &str, code: &str, phrase: &str) -> Va
 
 /// A delivery hold has a result and reason even after the playbook has ended.
 pub fn delivery_hold(hold: &Hold, result: Uuid, reason: &str, evidence: Option<&str>) -> Value {
-    use aq_playbook_domain::delivery_decisions::{ACTORLESS_LINEAGE, OWNER_DRAFT};
+    use aq_playbook_domain::delivery_decisions::{
+        ACTORLESS_LINEAGE, OWNER_DRAFT, PR_IN_MERGE_QUEUE,
+    };
     let why = match reason {
         OWNER_DRAFT => "the task branch has an owner draft pull request",
+        PR_IN_MERGE_QUEUE => {
+            "the task's pull request is in the merge queue at an older head, and GitHub refuses pushes to a queued pull request's branch"
+        }
         ACTORLESS_LINEAGE => "the attempt is a retry without an owner or supervisor action",
         "returns_exhausted" => "the delivery playbook reached its repair-return limit",
         "publish_conflict" => "the forge branch could not be published under the recorded lease",
@@ -244,7 +251,19 @@ pub fn delivery_hold(hold: &Hold, result: Uuid, reason: &str, evidence: Option<&
         &format!("{why} for result {result}"),
     );
     shown["result_id"] = json!(result);
-    if matches!(reason, OWNER_DRAFT | ACTORLESS_LINEAGE) {
+    if reason == OWNER_DRAFT {
+        shown["blocker_owner"] = json!("project_owner");
+        shown["wake_condition"] = json!("pull_request_ready_for_review");
+        shown["message"] = json!(format!(
+            "Delivery is holding result {result} because {why}. AQ asks GitHub again on its delivery interval and goes on by itself when the pull request is marked ready for review or closed. The project owner or a supervisor can also request publication of this result."
+        ));
+    } else if reason == PR_IN_MERGE_QUEUE {
+        shown["blocker_owner"] = json!("project_supervisor");
+        shown["wake_condition"] = json!("pull_request_left_merge_queue");
+        shown["message"] = json!(format!(
+            "Delivery sent no push for result {result} because {why}. AQ asks GitHub again on its delivery interval and publishes by itself once the pull request leaves the queue. A supervisor can run pull_request.dequeue for the pull request, or result.publication.redispatch for this result to let delivery dequeue the stale head and publish; the normal checks and merge then enqueue the new head."
+        ));
+    } else if reason == ACTORLESS_LINEAGE {
         shown["blocker_owner"] = json!("project_owner");
         shown["wake_condition"] = json!("owner_retry_authorized");
         shown["message"] = json!(format!(
@@ -272,7 +291,7 @@ pub fn delivery_hold(hold: &Hold, result: Uuid, reason: &str, evidence: Option<&
         shown["blocker_owner"] = json!("repository_maintainer");
         shown["wake_condition"] = json!("forge_branch_matches_result_or_publish_lease");
         shown["message"] = json!(format!(
-            "Delivery is holding result {result} after a branch publication conflict. AQ rechecks the forge branch on its delivery interval and resumes when the result is present or the lease is usable."
+            "Delivery is holding result {result} after a branch publication conflict. AQ rechecks the forge branch on its delivery interval and resumes when the result is present or the lease is usable. When the forge branch moved to a head the retained result descends from, the owner, global supervisor or project supervisor can run result.publication.re_lease for this result to lease on that head and publish the result as a fast-forward; it refuses, naming both commits, when the result does not descend from it."
         ));
     }
     if let Some(evidence) = evidence {
@@ -313,9 +332,13 @@ pub async fn attempt_recovery_wait(pool: &PgPool, h: &Hold) -> Option<Value> {
     if !h.stopped && h.status != "cancelling" {
         return None;
     }
-    let (stop, closure, has_result): (Option<String>, Option<Vec<u8>>, bool) = sqlx::query_as(
+    type Row = (Option<String>, Option<Vec<u8>>, bool, bool, bool);
+    let (stop, closure, has_result, source_not_found, settled): Row = sqlx::query_as(
         "SELECT a.state#>>'{stop,kind}', c.request_bytes,
-            EXISTS(SELECT 1 FROM profiled_result_reports r WHERE r.attempt_id=e.attempt_id)
+            EXISTS(SELECT 1 FROM profiled_result_reports r WHERE r.attempt_id=e.attempt_id),
+            EXISTS(SELECT 1 FROM stopped_attempt_settlements s WHERE s.attempt_id=e.attempt_id
+                     AND s.source_disposition='source_not_found'),
+            COALESCE(a.state#>>'{effects,kind}'='quiescent' AND a.state#>>'{retention,kind}'='retained',false)
          FROM execution_attempts e JOIN profiled_authority_hot a USING(attempt_id)
          LEFT JOIN profiled_launch_closures c USING(attempt_id)
          WHERE e.attempt_id=$1 AND e.holds_task",
@@ -324,6 +347,12 @@ pub async fn attempt_recovery_wait(pool: &PgPool, h: &Hold) -> Option<Value> {
     .fetch_optional(pool)
     .await
     .ok()??;
+    if source_not_found && !has_result && stop.as_deref() == Some("stopped") {
+        return Some(source_not_found_reason(h.attempt_id));
+    }
+    if settled && !has_result && stop.as_deref() == Some("stopped") {
+        return Some(settled_reason(h.attempt_id));
+    }
     let proof = closure.and_then(|bytes| {
         serde_json::from_slice::<aq_admission::granted_closure::Request>(&bytes)
             .ok()
@@ -331,6 +360,24 @@ pub async fn attempt_recovery_wait(pool: &PgPool, h: &Hold) -> Option<Value> {
             .map(|request| request.evidence.proves_never_started())
     });
     recovery_reason(h.attempt_id, stop.as_deref(), proof, has_result)
+}
+
+/// A stopped attempt without a recorded result whose task branch aq-git did not
+/// show within the server's verification bound (`source_not_found`): the
+/// server no longer waits for the slot, and the lineage is the project
+/// supervisor's decision.
+pub(crate) fn source_not_found_reason(attempt: Uuid) -> Value {
+    json!({"code": "stopped_source_not_found", "attempt_id": attempt,
+        "blocker_owner": "project_supervisor", "wake_condition": "owner_lineage_decision",
+        "message": "The attempt stopped without a recorded result and AQ did not find its task branch in aq-git within the verification bound. AQ refuses a late result whose pushed head aq-git cannot confirm, so the worker frees the slot. Read attempt.show, then restore the branch in aq-git (AQ still reads it on each pass), or use task.retry with fresh=true or attempt.abandon."})
+}
+
+/// A stopped attempt without a recorded result whose effects and source the
+/// server has settled: only a worker poll's replacement releases the claim.
+pub(crate) fn settled_reason(attempt: Uuid) -> Value {
+    json!({"code": "stopped_result_recovery_pending", "attempt_id": attempt,
+        "blocker_owner": "aq_scheduler", "wake_condition": "worker_poll",
+        "message": "The attempt stopped without a recorded result and AQ has settled it: its effects are final and its source is kept. AQ can now start a replacement; it checks retry limits and placement on each worker poll."})
 }
 
 pub(crate) fn recovery_reason(

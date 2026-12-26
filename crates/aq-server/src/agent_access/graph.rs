@@ -58,6 +58,9 @@ fn edge(p: &Principal, raw: &Value) -> Result<Option<Value>> {
         return Ok(None);
     }
     let mut e = projection(raw, &["id", "source", "target", "edge_type", "description"]);
+    if raw["edge_type"] == "blocks" {
+        e["description"] = json!(aq_human_work::dependency::why(raw));
+    }
     for k in ["version", "source_revision", "target_revision"] {
         e[k] = if raw[k].is_null() && k != "version" {
             Value::Null

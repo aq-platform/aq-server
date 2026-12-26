@@ -12,6 +12,8 @@ use tower::ServiceExt;
 use uuid::Uuid;
 #[path = "native_offers/ancestry.rs"]
 mod ancestry;
+#[path = "native_offers/conflict_retry.rs"]
+mod conflict_retry;
 #[cfg(feature = "project_environments")]
 #[path = "native_offers/environments.rs"]
 pub(crate) mod environments;
@@ -25,6 +27,8 @@ mod handoff;
 mod hibernation;
 #[path = "native_offers/history_caps.rs"]
 mod history_caps;
+#[path = "native_offers/hold_ends.rs"]
+mod hold_ends;
 #[path = "native_offers/holds.rs"]
 mod holds;
 // Self-repair WS3: holds that end by themselves, and task.pause.
@@ -34,6 +38,11 @@ mod launch_health;
 mod launches;
 #[path = "native_offers/lost.rs"]
 mod lost;
+#[path = "native_offers/migration_conflict_retry.rs"]
+mod migration_conflict_retry;
+#[cfg(feature = "project_environments")]
+#[path = "native_offers/node_check.rs"]
+mod node_check;
 #[path = "native_offers/placement.rs"]
 mod placement;
 #[cfg(feature = "research_loops")]
@@ -41,6 +50,8 @@ mod placement;
 mod project_execution;
 #[path = "native_offers/readoption.rs"]
 mod readoption;
+#[path = "native_offers/retained_source_recovery.rs"]
+mod retained_source_recovery;
 #[path = "native_offers/routed.rs"]
 mod routed;
 #[path = "native_offers/self_clearing.rs"]

@@ -125,7 +125,8 @@ pub struct ResultFacts {
     pub base: String,
     /// The commit main points at now, or `""`.
     pub main_head: String,
-    /// How many times delivery sent the task back to its agent.
+    /// How many times delivery sent the task back to its agent; `work.read`
+    /// tells 0 for a result whose task got new input since its attempt.
     pub returns: u32,
     pub pull_request: Option<PullRequestFacts>,
     /// Catalog 2.13.0: the agent's last `Outcome:` line ([`stated_outcome`]),
@@ -177,17 +178,21 @@ impl ResultFacts {
     /// and checks, the task's input and whether a question waits. A held
     /// result whose digest differs from the one stored with its hold is
     /// announced again. `main_head` is left out: main moving is not news to a
-    /// held result.
-    pub fn hold_digest(&self) -> String {
+    /// held result. A `returns_exhausted` hold is also held under its count:
+    /// `returns_left` once that is under the limit.
+    pub fn hold_digest(&self, returns_left: bool) -> String {
         let pull_request = self
             .pull_request
             .as_ref()
             .and_then(PullRequestFacts::normalized);
-        let value = json!({
+        let mut value = json!({
             "pull_request": pull_request.as_ref().map_or(Value::Null, PullRequestFacts::output_2_8),
             "input_revision": self.input_revision,
             "pending_question": self.pending_question,
         });
+        if returns_left {
+            value["returns_left"] = json!(true);
+        }
         aq_playbook_host::model::digest(&value).unwrap_or_default()
     }
 }
@@ -975,22 +980,23 @@ mod tests {
             main_head: "2".repeat(40),
             ..base.clone()
         };
-        assert_eq!(base.hold_digest(), main.hold_digest());
+        assert_eq!(base.hold_digest(false), main.hold_digest(false));
         let input = ResultFacts {
             input_revision: "b".into(),
             ..base.clone()
         };
-        assert_ne!(base.hold_digest(), input.hold_digest());
+        assert_ne!(base.hold_digest(false), input.hold_digest(false));
         let question = ResultFacts {
             pending_question: true,
             ..base.clone()
         };
-        assert_ne!(base.hold_digest(), question.hold_digest());
+        assert_ne!(base.hold_digest(false), question.hold_digest(false));
         let pr = ResultFacts {
             pull_request: Some(pull_request()),
             ..base.clone()
         };
-        assert_ne!(base.hold_digest(), pr.hold_digest());
+        assert_ne!(base.hold_digest(false), pr.hold_digest(false));
+        assert_ne!(base.hold_digest(false), base.hold_digest(true));
     }
 
     fn vendored(version: &str) -> aq_playbook_host::model::Registry {

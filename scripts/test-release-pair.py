@@ -8,6 +8,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import re
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -18,8 +19,12 @@ release = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(release)
 
 COMMIT = "1" * 40
-PRE_CUTOVER_FEATURES = "project_environments,supervisor_full_access"
+PRE_CUTOVER_FEATURES = "project_environments,scoped_playbooks"
 FEATURES = PRE_CUTOVER_FEATURES + ",provider_records"
+# The label the installed host release adapter requires of both production
+# images, and the one main produced after supervisor_full_access was retired.
+HOST_ADAPTER_FEATURES = "project_environments,supervisor_full_access,provider_records,scoped_playbooks"
+RETIRED_FLAG_FEATURES = "project_environments,provider_records,scoped_playbooks"
 SERVER = "sha256:" + "2" * 64
 BASE = "sha256:" + "3" * 64
 SERVER_ID = "sha256:" + "4" * 64
@@ -177,7 +182,7 @@ class ReleaseTests(unittest.TestCase):
         for case, have_artifact, receipt_fields, error in (
             ("missing", False, {}, "missing or ambiguous release receipt"),
             ("wrong SHA", True, {"commit": "7" * 40}, "receipt identity or feature set"),
-            ("wrong features", True, {"features": "supervisor_full_access"}, "receipt feature set mismatch"),
+            ("wrong features", True, {"features": "scoped_playbooks"}, "receipt feature set mismatch"),
         ):
             with self.subTest(case=case):
                 world = World()
@@ -208,6 +213,22 @@ class ReleaseTests(unittest.TestCase):
                 else:
                     self.assertEqual([call[:3] for call in world.docker_calls],
                                      [("docker", "pull", "--quiet"), ("docker", "image", "inspect")])
+
+    def test_production_label_matches_the_installed_host_adapter(self):
+        workflow = (Path(__file__).resolve().parents[1] / release.WORKFLOW).read_text()
+        self.assertEqual(re.findall(r"^  CARGO_FEATURES: (.*)$", workflow, re.MULTILINE), [HOST_ADAPTER_FEATURES])
+        self.assertEqual(release.PRODUCTION_FEATURES, HOST_ADAPTER_FEATURES)
+        for label, accepted in ((HOST_ADAPTER_FEATURES, True), (RETIRED_FLAG_FEATURES, False)):
+            world = World()
+            for image in (SERVER_ID, BASE_ID):
+                world.images[image]["Config"]["Labels"][release.FEATURES_LABEL] = label
+            for kind, digest, image in (("server", SERVER, SERVER_ID), ("supervisor", BASE, BASE_ID)):
+                with self.subTest(label=label, kind=kind), patch.object(release, "command", world.command):
+                    if accepted:
+                        self.assertEqual(release.pull_image(kind, digest, COMMIT, HOST_ADAPTER_FEATURES), image)
+                    else:
+                        with self.assertRaisesRegex(ValueError, f"{kind} image feature set mismatch"):
+                            release.pull_image(kind, digest, COMMIT, HOST_ADAPTER_FEATURES)
 
     def test_both_images_must_match_the_receipt_and_expected_labels(self):
         for image in (SERVER_ID, BASE_ID):
@@ -261,6 +282,45 @@ class ReleaseTests(unittest.TestCase):
         world.fleet_help += b" changed"
         with patch.object(release, "command", world.command), self.assertRaisesRegex(ValueError, "behavior"):
             release.verify_fleet(BASE_ID, FLEET_ID, NATIVES)
+
+
+class ProductionFeatureTests(unittest.TestCase):
+    WORKFLOW_TEXT = (
+        "env:\n  SERVER_REPO: ghcr.io/aq-platform/aq-server\n"
+        "  CARGO_FEATURES: {features}\n  CARGO_PROFILE: ci-image\n"
+        "jobs:\n  image:\n    steps:\n      - with:\n          build-args: |\n"
+        "            CARGO_FEATURES=${{{{ env.CARGO_FEATURES }}}}\n"
+    )
+
+    def text(self, features):
+        return self.WORKFLOW_TEXT.format(features=features)
+
+    def test_the_checked_in_workflow_builds_the_production_features(self):
+        workflow = Path(__file__).resolve().parent.parent / release.WORKFLOW
+        self.assertEqual(release.check_workflow(workflow.read_text()), release.PRODUCTION_FEATURES)
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            self.assertEqual(release.main(["check-workflow"]), 0)
+        self.assertEqual(stdout.getvalue(), release.PRODUCTION_FEATURES + "\n")
+
+    def test_a_changed_workflow_feature_string_fails_until_the_constant_follows(self):
+        for features in ("project_environments,scoped_playbooks",
+                         release.PRODUCTION_FEATURES + ",supervisor_full_access"):
+            with self.subTest(features=features), self.assertRaisesRegex(ValueError, "Update PRODUCTION_FEATURES"):
+                release.check_workflow(self.text(features))
+        self.assertEqual(release.check_workflow(self.text(f'"{release.PRODUCTION_FEATURES}"')),
+                         release.PRODUCTION_FEATURES)
+
+    def test_missing_or_duplicate_entries_are_refused(self):
+        for text in ("env:\n  CARGO_PROFILE: ci-image\n", self.text("a") + "  CARGO_FEATURES: b\n"):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "one CARGO_FEATURES entry"):
+                release.workflow_features(text)
+
+    def test_features_prints_the_constant(self):
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            self.assertEqual(release.main(["features"]), 0)
+        self.assertEqual(stdout.getvalue(), release.PRODUCTION_FEATURES + "\n")
 
 
 if __name__ == "__main__":

@@ -2,7 +2,9 @@
 //! that carries it (spec 0013 §4.2). Everything here is the server's own
 //! copy; nothing is read back from the agent's directory except its outcome.
 use crate::{Config, Error, Result, SourceRecord};
-use aq_internal_work::{Affected, AgentWork, AnswerShape, Purpose, Request};
+use aq_internal_work::{
+    Affected, AgentWork, AnswerShape, NO_DEADLINE_MS, NO_OUTPUT_LIMIT, Purpose, Request, limit_or,
+};
 use aq_playbooks_compiler::{docs, draft};
 use aq_playbooks_model::{Artifact, Registry};
 use serde_json::{Value, json};
@@ -116,6 +118,17 @@ fn legacy_pinned_catalog(record: &SourceRecord) -> Result<Registry> {
 pub fn catalog_2_3() -> Result<Registry> {
     serde_json::from_str(docs::CATALOG_2_3_REGISTRY)
         .map_err(|_| Error::Invalid("catalog 2.3.0 does not parse".into()))
+}
+
+/// What a Host10 namespace's routing source is authored on: 2.3.0 with the
+/// `work.route` its host runs ([`aq_playbook_host::qualified_route`]).
+pub fn host10_routing_catalog() -> Result<Registry> {
+    let mut registry = catalog_2_3()?;
+    let route = aq_playbook_host::qualified_route::contract();
+    (registry.commands).insert(route.name.clone(), route.clone());
+    #[cfg(feature = "scoped_playbooks")]
+    let registry = aq_playbook_host::project_facts::extend(registry);
+    Ok(registry)
 }
 
 /// Catalog 2.9.0: 2.3.0 with the `work.read` whose facts add the task's
@@ -263,7 +276,7 @@ fn catalog_notes(record: &SourceRecord, _catalog: &Registry) -> Result<String> {
         text.push_str(include_str!("delivery_review_contract.md"));
         return Ok(text);
     }
-    // A Host10 routing namespace authors on catalog 2.3.0 (below), whose
+    // A Host10 routing namespace has its own catalog (below), whose
     // work.route has no environment for 2.5.0's notes to describe.
     #[cfg(feature = "project_environments")]
     if record.id == crate::builtin::ROUTING
@@ -282,16 +295,18 @@ fn catalog_notes(record: &SourceRecord, _catalog: &Registry) -> Result<String> {
     if record.id == crate::builtin::CHECKS {
         return render_notes(record, _catalog, CATALOG_2_14_NOTES);
     }
-    // Routing on a Host10 server: catalog 2.3.0.
+    // Routing on a Host10 server: `host10_routing_catalog`.
     if _catalog
         .commands
         .get("work.read")
         .is_some_and(|c| c.version == "2.3.0")
     {
-        #[cfg(feature = "scoped_playbooks")]
-        return render_notes(record, _catalog, docs::CATALOG_2_3_NOTES);
-        #[cfg(not(feature = "scoped_playbooks"))]
-        return docs::catalog_2_3(&record.commands, &record.events).map_err(Error::Invalid);
+        let mut notes: Value =
+            serde_json::from_str(docs::CATALOG_2_3_NOTES).map_err(|_| Error::Corrupt)?;
+        notes["commands"]["work.route"]["input"]["balancing"] = json!(
+            "What an agent must have to take the task, and how those that may are scored; leave out any field the document does not decide, and the installation's Settings apply. `qualification` is `{risk, locality, capabilities}`, all three together: the assessed `risk`; `locality`, `prefer_local` or `local_only` for local inference, else `balanced`; and `capabilities`, the tools the task requires, at most 12 distinct names of lowercase letters, digits and `_` starting with a letter. Only a model approved for that risk and every capability may take the task. `required_harnesses` and `required_providers` are strict limits, unlike `harnesses`, `providers` and `prefer`. `availability_weight`, `usage_weight`, `hard_ceiling_percent` and `stale_after_ms` replace the scoring Settings."
+        );
+        return render_notes(record, _catalog, &notes.to_string());
     }
     #[cfg(feature = "scoped_playbooks")]
     {
@@ -325,7 +340,7 @@ fn render_notes(record: &SourceRecord, catalog: &Registry, notes: &str) -> Resul
             let observed = &mut text["commands"]["work.read"]["outcomes"]["observed"];
             let prior = observed.as_str().ok_or(Error::Corrupt)?;
             *observed = json!(format!(
-                "{prior} `project_facts` reports the task's project ID, repository, `renumber_migrations`, `required_checks`, and the limits `max_returns` (times delivery may send a result back to its task) and `max_check_runs` (check runs a task may start); a limit of 0 is no limit. The check list is absent when unconfigured or outside the host limits. An empty list explicitly requires no checks. A configured list has up to 64 names of at most 256 bytes each."
+                "{prior} `project_facts` reports the task's project ID, repository, `renumber_migrations`, `required_checks`, and the limits `max_returns` (times delivery may send a result back to its task) and `max_check_runs` (check runs a task may start); a limit of 0 is no limit. `longest_check_wait_ms` is the Setting that bounds every check wait, in the range of `deadline_ms` of `pull_request.await_checks`: the host ends that wait at this limit whatever longer `deadline_ms` it is given. The check list is absent when unconfigured or outside the host limits. An empty list explicitly requires no checks. A configured list has up to 64 names of at most 256 bytes each."
             ));
         }
         if let Some(prepare) = text["commands"].get_mut("branch.renumber_migrations") {
@@ -415,7 +430,11 @@ pub(crate) fn workspace_files_with_callables(
     put(draft::RECORD_FILE, pretty(&compiler_record)?);
     put(draft::CATALOG_FILE, pretty(&catalog_for(record, catalog)?)?);
     put(draft::FACTS_FILE, pretty(facts)?);
-    put("GUIDE.md", docs::GUIDE.to_owned());
+    put(
+        "GUIDE.md",
+        format!("{}\n{}", docs::GUIDE, include_str!("carry-cases.md")),
+    );
+    put("carry-cases.py", include_str!("carry-cases.py").to_owned());
     put("LANGUAGE.md", docs::LANGUAGE.to_owned());
     let mut notes = catalog_notes(record, catalog)?;
     if record.id == crate::builtin::ROUTING {
@@ -475,8 +494,9 @@ pub fn request(record: &SourceRecord, files: BTreeMap<String, String>, config: &
             id: record.id.clone(),
             project_id: None,
         },
-        deadline_ms: config.deadline_ms,
-        max_output_bytes: config.outcome_bytes,
+        // 0 in `global.authoring_limits` is no limit.
+        deadline_ms: limit_or(config.deadline_ms, NO_DEADLINE_MS),
+        max_output_bytes: limit_or(config.outcome_bytes, NO_OUTPUT_LIMIT),
         escalate: true,
         profile_override: None,
         agent: Some(AgentWork {
@@ -543,6 +563,8 @@ mod tests {
         for path in ["GUIDE.md", "LANGUAGE.md", "CATALOG.md", "facts.json"] {
             assert!(files.contains_key(path), "{path}");
         }
+        assert!(files["GUIDE.md"].contains("Carry cases across a command contract change"));
+        assert_eq!(files["carry-cases.py"], include_str!("carry-cases.py"));
         assert!(files["CATALOG.md"].contains("work.read"));
         assert!(!files["CATALOG.md"].contains("work.route"));
         assert!(!files.contains_key("FORMAT.md"));
@@ -617,6 +639,20 @@ mod tests {
         assert_eq!(request.affected.id, "notify-when-ready");
         assert_eq!(request.agent.unwrap().max_turns, 200);
         assert_eq!(Config::default().validate(), Ok(()));
+        // Limits switched off in Settings are still a request internal work
+        // accepts, with no deadline, turn limit or outcome size.
+        let unlimited = Config {
+            deadline_ms: 0,
+            max_turns: 0,
+            outcome_bytes: 0,
+            ..Config::default()
+        };
+        assert_eq!(unlimited.validate(), Ok(()));
+        let request = super::request(&notify(), files(None), &unlimited);
+        request.validate().unwrap();
+        assert_eq!(request.deadline_ms, NO_DEADLINE_MS);
+        assert_eq!(request.max_output_bytes, NO_OUTPUT_LIMIT);
+        assert_eq!(request.agent.unwrap().max_turns, 0);
     }
 }
 

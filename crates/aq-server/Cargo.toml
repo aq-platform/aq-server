@@ -101,6 +101,7 @@ thiserror.workspace = true
 tokio.workspace = true
 toml.workspace = true
 tower.workspace = true
+log.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
@@ -108,15 +109,17 @@ uuid.workspace = true
 [features]
 # Spec 0023: one installation namespace, caller/event project context.
 scoped_playbooks = ["aq-supervisor-control/scoped_playbooks", "aq-command-registry/scoped_playbooks", "aq-agent-grants/scoped_playbooks", "aq-playbook-authoring/scoped_playbooks", "aq-playbook-domain/scoped_playbooks", "aq-playbook-host/scoped_playbooks"]
-default = ["supervisor_full_access"]
 # Spec 0017 (sandbox environments per project and per task), off by default.
 project_environments = ["aq-agent-grants/project_environments", "aq-playbook-authoring/project_environments", "aq-playbook-domain/project_environments", "aq-command-registry/project_environments", "aq-environments/project_environments", "aq-human-work/project_environments", "aq-project-policy/project_environments", "aq-role-settings/project_environments", "aq-profiles/project_environments", "aq-selection/project_environments"]
 # Spec 0022 §2 (provider records and generated definitions), off by default.
 provider_records = ["dep:aq-provider-records", "aq-command-registry/provider_records", "aq-swarm-settings/provider_records"]
 # Epic research-loops (Part B): unattended research loops, off by default.
 research_loops = ["aq-research/research_loops", "aq-command-registry/research_loops", "aq-delivery/research_loops", "aq-manual-sessions/research_loops", "aq-playbook-authoring/research_loops", "aq-playbook-domain/research_loops", "aq-playbook-host/research_loops", "aq-role-settings/research_loops"]
-# Supervisors get full access (owner scope), off by default.
-supervisor_full_access = ["aq-command-registry/supervisor_full_access", "aq-supervisor-control/supervisor_full_access", "aq-internal-work/supervisor_full_access"]
+# Host-adapter compatibility flag only: no code is gated on it (checked by
+# scripts/check-compat-features.py). The installed host release adapter compares
+# the image feature label with a string that still names it; see
+# docs/operations/automated-deploy.md#compatibility-feature-label.
+supervisor_full_access = []
 test-support = ["aq-notifications/test-support", "aq-delivery/test-support", "aq-login-store/test-support"]
 # Instrumented disposable recovery fixture only; absent from release builds.
 recovery-test-support = ["test-support"]

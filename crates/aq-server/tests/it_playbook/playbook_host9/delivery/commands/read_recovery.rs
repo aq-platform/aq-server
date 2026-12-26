@@ -30,6 +30,8 @@ const DRAFT: &str = include_str!("../../../fixtures/delivery_publishes_the_resul
 
 mod calls;
 mod dispatch;
+#[cfg(feature = "scoped_playbooks")]
+mod new_artifact;
 mod published;
 mod refusal;
 mod scheduling;

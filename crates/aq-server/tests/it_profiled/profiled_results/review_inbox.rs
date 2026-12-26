@@ -301,6 +301,7 @@ async fn ask_escalated_question(env: &ReviewEnv) -> Uuid {
         option_id: id.into(),
         label: label.into(),
         checkpoint_action: None,
+        workspace_approval: None,
     };
     let shape = questions::QuestionShape {
         options: Some(vec![
@@ -416,7 +417,7 @@ async fn overview_attention_lists_waiting_decision_and_open_question_not_a_failu
         })
     );
     assert_eq!(body["data"]["counts"]["needs_you"]["value"], items.len());
-    assert_eq!(body["data"]["counts"]["needs_you"]["accuracy"], "estimated");
+    assert_eq!(body["data"]["counts"]["needs_you"]["accuracy"], "exact");
     let retained = Box::pin(aq_server::profiled_execution::human_results::read_as(
         &env.f.state,
         &env.f

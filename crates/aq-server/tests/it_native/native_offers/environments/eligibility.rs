@@ -138,6 +138,7 @@ async fn digest(c: &Case, delivered: usize) -> String {
         },
         false,
         std::collections::BTreeSet::new(),
+        async |_| Vec::new(),
         digest_in,
     )
     .await

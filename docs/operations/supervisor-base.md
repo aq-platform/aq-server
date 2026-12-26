@@ -35,56 +35,13 @@ The PR job has read-only permissions and only the protected publication job
 can sign receipts that AQ accepts. For a failed publication, rerun the failed
 jobs of the protected push.
 
-## Install the host adapter update
+## On the host
 
-The production `release.py` is installed on AQ. Take the helper from the
-qualified protected revision containing this change. `$Q` below is that
-revision's pristine archive, and `$HC` is the installed host-control directory.
-The host-control service needs Docker Buildx and cosign v3.1.3 in its `PATH`.
-Use the [pinned cosign installation](../operations.md#cosign). Sigstore
-verification reads the same `DOCKER_CONFIG` as the adapter's Docker commands.
-
-```sh
-HC=~/.local/share/aq/deploy/host-control
-python3 "$Q/scripts/test-release-images.py"
-cp "$HC/release.py" "$HC/release.py.bak-$(date -u +%Y%m%dT%H%M%SZ)"
-install -m 0644 "$Q/scripts/release-images.py" "$HC/release-images.py"
-```
-
-In `release.py`, replace the Dockerfile cache rewrite and the local base build
-in `prepare_fleet` with this call. Use the full requested `commit` already
-checked against protected main and the `server_image` digest reference the
-adapter selected for that same activation. Use the adapter's existing Docker
-environment when calling the helper.
-
-```python
-supervisor_base_image = sp.check_output(
-    ['python3', '-I', str(Path(__file__).with_name('release-images.py')),
-     'supervisor-base', '--commit', commit, '--server-image', server_image,
-     '--features', 'project_environments,supervisor_full_access,provider_records'],
-    text=True,
-).strip()
-```
-
-For the first provider-records release, make this change while deployment is
-paused and follow the provider-records cutover in the [automated deploy runbook](automated-deploy.md).
-For pre-cutover releases, use the saved adapter with
-`project_environments,supervisor_full_access`.
-
-Pass `supervisor_base_image` as the first base reference in the existing native
-tools composition. For a Claude-only overlay that uses
-`Dockerfile.supervisor-fleet`, it is `SUPERVISOR_BASE_IMAGE`. If the installed
-fleet adds the Codex closure before that overlay, give the Codex layer this
-digest as its `FROM` and pass the resulting image on to the Claude layer as
-before. Keep the native digests and paths, fleet image ID pin, service manager
-preflight, health checks, and saved previous image IDs used for rollback.
-
-Run the helper during preparation before accepting any staged fleet image.
-If the adapter reuses a staged overlay, include the verified base digest in
-its reuse check. A failed helper call fails preparation, before live services
-are changed. There is no automatic local build fallback. The existing rollback
-command uses the saved previous release and its local images. To undo the
-adapter update, restore the saved `release.py`.
+`scripts/release.py` verifies the pair and composes the fleet image during
+`build` ([Release scripts](host-control.md#release-scripts)). The host-control
+service needs Docker Buildx and cosign v3.1.3 in its `PATH`. Use the
+[pinned cosign installation](../operations.md#cosign). A failed verification
+fails the build before live services change. There is no local build fallback.
 
 ## Production qualification
 
@@ -123,7 +80,7 @@ adapter update, restore the saved `release.py`.
    operation ID and successful receipt. Require the server's readiness
    `source_revision` and the live fleet image's OCI revision to equal the
    requested SHA. Compare the fleet image's feature label with the receipt.
-   Run [`verify-fleet`](host-control.md#aq-immutable-image-preparation) using
+   Run [`verify-fleet`](host-control.md#release-scripts) using
    the pulled base and composed image IDs and the approved native manifest.
    Run the existing native preflight, including the Claude digest and version
    and all four Codex closure digests for the configured harnesses. Verify the

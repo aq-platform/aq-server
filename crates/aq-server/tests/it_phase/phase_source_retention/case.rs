@@ -212,6 +212,8 @@ async fn exercise(delegated: bool) {
     let receipt = upload.send(&client).await;
     let report = ResultReport {
         agent_turns: None,
+        provider_limit: None,
+        started_head: None,
         schema_version: 1,
         operation_id: Uuid::new_v4(),
         identity: WorkerIdentity {
@@ -405,6 +407,7 @@ impl StoppedUpload {
             bundle_bytes: bundle.len() as u64,
         };
         let begin = aq_server::source_retention::BeginRequest {
+            checkpoint_sequence: None,
             identity,
             operation_id: Uuid::new_v4(),
             manifest,
