@@ -77,6 +77,8 @@ rollback = ["/usr/local/bin/aq-host-rollback"]   # same, with $AQ_HOST_PREVIOUS_
 # Settings. See docs/operations/health-and-disk-reclaim.md.
 # [reclaim]
 # volume = "/srv/aq"
+# home_volume = "/home"
+# predeploy_config = "/etc/aq/release.toml"
 # worktree_roots = ["/srv/aq/worktrees"]
 # dump_dirs = ["/srv/aq/deploy-backups"]
 # live_paths = ["/usr/local/bin/aq-host-live-paths"]

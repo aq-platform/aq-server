@@ -9,7 +9,8 @@ state_dir = "/var/lib/aq/host-control"
 scripts_dir = "/var/lib/aq/host-control/scripts"
 # Held while the server container changes; share it with other host tools that do that.
 server_lock = "/var/lib/aq/host-control/server.lock"
-# A database dump per deploy, agent_q-before-<unix time>.dump. Rotate them yourself.
+# A database dump per deploy, agent_q-before-<unix time>.dump. Configure
+# reclaim.predeploy_config in the host daemon to retain these automatically.
 backups_dir = "/var/lib/aq/backups"
 # A git mirror with refs/remotes/origin/main.
 repository = "/srv/aq/aq-server.git"
