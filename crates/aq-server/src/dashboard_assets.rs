@@ -40,11 +40,13 @@ fn spa(path: &str) -> bool {
         ["work" | "decisions" | "agents" | "knowledge", id]
         | ["performance", "tasks", id]
         | ["agents", "worker", id] => assets::valid_segment(id, 128),
-        // A run's id is `event-sha256:<hex>`; a browser may send its colon encoded.
+        // A run's id is `run-<hex>`, `sha256:<hex>` or `event-sha256:<hex>`; a browser may send
+        // the colon encoded.
         ["playbooks", "runs", id] => {
-            let id = ["event-sha256:", "event-sha256%3A", "event-sha256%3a"]
+            let plain = id.strip_prefix("event-").unwrap_or(id);
+            let id = ["sha256:", "sha256%3A", "sha256%3a"]
                 .iter()
-                .find_map(|prefix| id.strip_prefix(prefix))
+                .find_map(|prefix| plain.strip_prefix(prefix))
                 .unwrap_or(id);
             assets::valid_segment(id, 128)
         }

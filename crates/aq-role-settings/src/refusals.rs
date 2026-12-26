@@ -427,7 +427,9 @@ impl SourceFailure {
             Self::ReadContention => "Source read capacity is temporarily full.",
             Self::GitServiceUnavailable => "The source Git service is unreachable.",
             Self::GitReadBusy => "Git could not complete the source read within its retry budget.",
-            Self::GitOperationFailed => "Git did not return a valid source operation result.",
+            Self::GitOperationFailed => {
+                "Central Git refused or could not complete the source read this task needs. AQ tries again on each worker poll."
+            }
             Self::GitTransport => "Transport to the source Git service failed or timed out.",
             Self::GitProtocol => {
                 "The source Git service returned an invalid or uncorrelated response."
@@ -441,7 +443,7 @@ impl SourceFailure {
             Self::PolicyChanged => "The configured or installed source policy changed.",
             Self::CommitMismatch => "Git did not verify the exact selected source commit.",
             Self::RetainedObjectMismatch => {
-                "The retention handle does not hold the exact selected source commit."
+                "The commit this task must restart from no longer matches what central Git holds for it. The task cannot start until that is repaired."
             }
             Self::ObservationExpired => "The source observation expired before it could be used.",
             Self::InvalidObservation => "The source observation is inconsistent.",
