@@ -7,8 +7,9 @@
 //!
 //! What is safe:
 //!
-//! - **Database dumps** (`*.dump`, at most two levels under a `dump_dirs`
-//!   entry) beyond the newest `dumps_kept` of that entry.
+//! - **Generic database dumps** (`*.dump`, at most two levels under a `dump_dirs`
+//!   entry) beyond the newest `dumps_kept` of that entry. Release-script dumps
+//!   use separate periodic retention that protects current/fallback journals.
 //! - **Build folders**: `<worktree_roots entry>/<worktree>/target` that cargo
 //!   made (it holds `CACHEDIR.TAG`), when the worktree is finished. A worktree
 //!   is live, and nothing under it is touched, when its build folder was

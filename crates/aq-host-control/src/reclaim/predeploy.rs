@@ -70,7 +70,10 @@ pub(super) fn prune(config: &Path, kept: u64) -> io::Result<Vec<Result<Item, Ite
         {
             let backup = entry.path().join("backup");
             if backup.try_exists()? {
-                protected.push(PathBuf::from(fs::read_to_string(backup)?.trim()));
+                let path = PathBuf::from(fs::read_to_string(backup)?.trim());
+                if path.try_exists()? {
+                    protected.push(fs::canonicalize(path)?);
+                }
             }
         }
     }
@@ -85,7 +88,7 @@ pub(super) fn prune(config: &Path, kept: u64) -> io::Result<Vec<Result<Item, Ite
     Ok(dumps
         .into_iter()
         .skip(usize::try_from(kept.max(1)).unwrap_or(usize::MAX))
-        .filter(|(_, p)| !protected.contains(p))
+        .filter(|(_, p)| fs::canonicalize(p).is_ok_and(|p| !protected.contains(&p)))
         .map(|(_, p)| delete("dump", &p, |p| fs::remove_file(p)))
         .collect())
 }
@@ -123,11 +126,10 @@ mod tests {
                 .unwrap();
             }
             for stamp in 1..=10 {
-                super::super::tests::fill(
-                    &p.join(format!("backups/agent_q-before-{stamp}.dump")),
-                    32,
-                    UNIX_EPOCH + Duration::from_secs(stamp),
-                );
+                let dump = p.join(format!("backups/agent_q-before-{stamp}.dump"));
+                fs::write(&dump, [0; 32]).unwrap();
+                fs::File::open(dump).unwrap()
+                    .set_modified(UNIX_EPOCH + Duration::from_secs(stamp)).unwrap();
             }
             fs::write(p.join("backups/manual.dump"), "manual").unwrap();
             let config = p.join("release.toml");

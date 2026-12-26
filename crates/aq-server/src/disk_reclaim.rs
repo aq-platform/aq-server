@@ -9,6 +9,9 @@
 //!   `reclaim_interval_ms` (0, the default, orders none), and stores the
 //!   host's answer in `disk_reclaims`.
 //!   The standing health check prints that answer with the disk finding.
+//!   With a fresh host home-disk sample, also orders periodic pre-deploy
+//!   retention above disk thresholds. Images, build folders and generic dumps
+//!   still require Docker disk pressure.
 //! - **A worker machine.** A worker holds the stopped sandbox containers and
 //!   the server knows which attempts still hold their task, so the worker
 //!   asks: `POST /v1/worker/storage/reclaimable` with the attempts of its
@@ -22,7 +25,7 @@ use std::path::Path;
 use uuid::Uuid;
 
 /// Settles the open order from the host's answer, then orders a reclaim when
-/// the disk is under the Setting and the last order is old enough.
+/// the Docker disk is low or host pre-deploy retention is due.
 pub async fn tick(pool: &PgPool, spool_dir: &Path, now_ms: i64) -> Result<(), sqlx::Error> {
     let ms = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
     // The sample comes from the host, not the container's /home filesystem.
