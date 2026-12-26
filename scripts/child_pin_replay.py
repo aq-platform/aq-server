@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import uuid
 
 import handoff_scenarios as hs
@@ -132,7 +133,8 @@ def materialize(root, fixture, destination):
 
 
 def build_script(hashes):
-    script = ["set -eu", "cd /aq/work", "test ! -e .git", "mkdir -p out", ": > out/hashes.txt"]
+    script = ["set -eu", "cd /aq/work", "test ! -e .git", "mkdir -p out", ": > out/ready",
+              "while test ! -f out/release; do sleep 0.1; done", ": > out/hashes.txt"]
     for name in sorted(hashes):
         quoted = shlex.quote(name)
         script.extend([f"sha256sum -- {quoted} >> out/hashes.txt",
@@ -215,8 +217,26 @@ class DockerReplay:
             receivers.append((name, primary, work, mounts, hashes))
             ctx.event("cold_receiver", receiver=i, parent=fixture["parent"], mounts=inspected)
         ctx.check(receivers[0][1] != receivers[1][1], "independent concurrent checkouts")
+        # Both builds must be alive together, rather than merely having two
+        # stopped containers. Release the shared phase only after both have
+        # reached their per-receiver barrier; all inputs and outputs stay local
+        # to each receiver. A startup failure is bounded and teardown still runs.
+        for name, *_ in receivers:
+            self.command("docker", "start", name)
+        deadline = time.monotonic() + 30
+        while not all((work / "out/ready").is_file() for _, _, work, _, _ in receivers):
+            if time.monotonic() >= deadline:
+                raise hs.ScenarioError("both builds did not reach the concurrent start barrier")
+            time.sleep(0.1)
+        for name, *_ in receivers:
+            ctx.equal(self.command("docker", "inspect", "--format", "{{.State.Running}}", name),
+                      "true", "both builds run concurrently before release")
+        ctx.event("concurrent_builds_ready", containers=[r[0] for r in receivers])
+        for _, _, work, _, _ in receivers:
+            (work / "out/release").touch()
         for i, (name, primary, work, mounts, hashes) in enumerate(receivers):
-            ctx.check("built" in self.command("docker", "start", "--attach", name), "parent build completed")
+            ctx.equal(self.command("docker", "wait", name), "0", "parent build exited successfully")
+            ctx.check("built" in self.command("docker", "logs", name), "parent build completed")
             archive = self.command("docker", "cp", name + ":/aq/work", "-", binary=True)
             outputs, mounted = parent_outputs(archive, [p for p, _ in mounts])
             expected = "".join(f"{digest}  {path}\n" for path, digest in sorted(hashes.items()))
