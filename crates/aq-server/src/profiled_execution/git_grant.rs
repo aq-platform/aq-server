@@ -121,12 +121,64 @@ async fn proxy(
 ) -> Result<Response, AppError> {
     let node = crate::worker_api::authenticate_context(&state, request.headers()).await?;
     let socket = socket(&state).ok_or_else(|| AppError::NotFound("no git endpoint".into()))?;
+    if request
+        .headers()
+        .contains_key(crate::repository_seeds::SEED_HEADER)
+    {
+        return seed_fetch(&state, socket, node.id(), (repository, &path), request).await;
+    }
     let (pool, route) = (&state.store.pool, (repository, path.as_str()));
     #[cfg(not(feature = "project_environments"))]
     use aq_delivery::git_grant::serve;
     #[cfg(feature = "project_environments")]
     use aq_environments::git::serve;
     serve(pool, socket, node.id(), route, request)
+        .await
+        .map(|response| response.map(axum::body::Body::new).into_response())
+        .map_err(refusal)
+}
+
+/// A node's background seed fetch: `AQ-Node-Seed: <repository_id>` and no
+/// attempt. Only a fetch, and only of a repository the seed reply lists for
+/// this node; forwarded under the fixed read grant.
+async fn seed_fetch(
+    state: &AppState,
+    socket: &std::path::Path,
+    node: Uuid,
+    (repository, path): (Uuid, &str),
+    request: Request,
+) -> Result<Response, AppError> {
+    use crate::repository_seeds::{SEED_HEADER, entitled};
+    let headers = request.headers();
+    if headers.contains_key(aq_delivery::git_grant::ATTEMPT_HEADER)
+        || headers.contains_key("aq-environment-job")
+    {
+        return Err(AppError::BadRequest(
+            "a seed fetch names no attempt or environment job".into(),
+        ));
+    }
+    let named = (headers.get(SEED_HEADER))
+        .and_then(|v| Uuid::try_parse(v.to_str().ok()?).ok())
+        .ok_or_else(|| {
+            AppError::BadRequest("the AQ-Node-Seed header must name the repository".into())
+        })?;
+    if named != repository {
+        return Err(AppError::Forbidden(
+            "the seed names another repository".into(),
+        ));
+    }
+    let query = request.uri().query();
+    if aq_delivery::git_grant::route(request.method(), path, query).map_err(refusal)?
+        || query == Some("service=git-receive-pack")
+    {
+        return Err(AppError::Forbidden("a seed may only fetch".into()));
+    }
+    if !entitled(state, node, repository).await? {
+        return Err(AppError::Forbidden(
+            "repository not seeded for this node".into(),
+        ));
+    }
+    aq_delivery::git_grant::serve_read(&state.store.pool, socket, repository, path, request)
         .await
         .map(|response| response.map(axum::body::Body::new).into_response())
         .map_err(refusal)
