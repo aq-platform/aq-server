@@ -11,4 +11,4 @@ ALTER TABLE delivery_tasks
     ADD COLUMN read_closed_runs INTEGER NOT NULL DEFAULT 0 CHECK (read_closed_runs BETWEEN 0 AND 1000000),
     ADD CHECK ((read_closed_result_id IS NULL) = (read_closed_run IS NULL)
         AND (read_closed_result_id IS NULL) = (read_closed_runs = 0));
-UPDATE meta SET value='383' WHERE key='state_format_version';
+UPDATE meta SET value='384' WHERE key='state_format_version';
