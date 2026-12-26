@@ -708,6 +708,48 @@ decisions and uses `work.complete` to finish the task in Graph, release the
 claim and ready its dependents. A squash or rebase merge of an updated branch
 can still require an owner decision (`delivery_unverifiable`).
 
+### Review later edits that overlap the result's own hunks
+
+Task d864d725. The survival check stays strict: when the updated task branch
+edited the retained result's own lines again (for example conflict
+resolutions while updating with main), `result.delivery.merged` refuses with
+`delivery_unverifiable`. When every such path is a text edit, the refusal
+lists them under `overlapping_paths`. Observed: aq-server PR 1039 (task
+`add07564`) with four delivered files.
+
+A supervisor reads each listed path on the latest synced main and repeats
+the command with a `review`:
+
+```json
+"review": {
+  "synced_main": "<latest synced main SHA>",
+  "paths": {
+    "<each listed path>": {"verdict": "survives",
+      "evidence": "what you read on main, with the merged pull request link"}
+  }
+}
+```
+
+AQ repeats the forge, lineage and survival checks. It records the merge as
+`fit: updated` only when the review names exactly the paths it refused,
+each for an overlapping text edit, and `synced_main` is the latest synced
+head. The receipt's `merged.patches.review` records the reviewer, the synced
+main head, the pull request URL and each path with its verdict, evidence and
+the reason the check refused it. Settlement then proceeds as for any
+verified update. Refusals:
+
+- `review_verdict_missing`: a refused path has no verdict;
+- `review_path_not_refused`: a reviewed path was not refused;
+- `review_main_stale`: `synced_main` is not the latest synced main head;
+- `delivered_change_reverted`: a path, or the result's text on it, is back
+  at its exact pre-change state;
+- `delivery_unverifiable`: any other ambiguity, such as a deleted or moved
+  file, or an unreadable patch;
+- `review_not_required`: the merge is proven without a review (the exact
+  retained head, an alternate branch, or a change that survived);
+- every lineage refusal (`merge_not_in_synced_main`,
+  `retained_head_not_merged` and the others above) is unchanged.
+
 ## The exact held head merged outside AQ
 
 A verified external receipt for the same PR, retained head and delivery

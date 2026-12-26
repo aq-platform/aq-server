@@ -25,6 +25,15 @@
 //! renumbered migrations) and judged the same way; anything that cannot be
 //! read that way is still refused as unverifiable.
 //!
+//! [`verify_reviewed`] (task d864d725) is the reviewed route for an updated
+//! task branch the automatic proof refused only because later edits overlap
+//! the retained result's own hunks (conflict resolutions; aq-server PR 1039).
+//! The strict proof is unchanged. A supervisor names the synced main head and
+//! a verdict with evidence for each refused path; AQ reruns the same lineage
+//! and survival checks, accepts only when exactly those paths are reviewed
+//! on the current synced main, and records the review in the receipt. A
+//! revert, any other ambiguity and every lineage refusal still refuse.
+//!
 //! [`record`] stores the merge once per result in `delivery_merge_evidence`,
 //! the same evidence the playbook's own merge records, with an immutable
 //! receipt. It pushes, merges, settles and approves nothing: the delivery
@@ -33,13 +42,14 @@
 use crate::{
     DeliveryError, PullRequestState,
     commands::{Completion, Delivery, DeliveryTarget, GitTarget, object_id, task_branch},
-    delivered_ancestry::{Survival, survival_renumbered},
+    delivered_ancestry::{Reviewable, Survival, reviewable_survival, survival_renumbered},
     diff_patch::{self, CommitRange, MAX_PATCH_BYTES, Patch, PatchError},
     retained_publication::Identity,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
+use uuid::Uuid;
 
 mod record;
 pub use record::{Exact, Recorded, exact, record, recorded, replay};
@@ -67,6 +77,44 @@ pub const NOT_IN_SYNCED_MAIN: &str = "merge_not_in_synced_main";
 pub const REVERTED: &str = "delivered_change_reverted";
 /// The patches cannot prove that the retained change survived.
 pub const UNVERIFIABLE: &str = "delivery_unverifiable";
+/// A review names another head than the latest synced main.
+pub const REVIEW_MAIN_STALE: &str = "review_main_stale";
+/// A path the survival proof refused for an overlapping later edit has no
+/// reviewer verdict.
+pub const REVIEW_VERDICT_MISSING: &str = "review_verdict_missing";
+/// A reviewed path is not one the survival proof refused.
+pub const REVIEW_PATH_NOT_REFUSED: &str = "review_path_not_refused";
+/// The merge needs no review: it is proven (or refused) without one.
+pub const REVIEW_NOT_REQUIRED: &str = "review_not_required";
+
+/// A supervisor's review of an updated task branch's merge that the survival
+/// proof refused only for later edits overlapping the retained hunks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Review {
+    /// Who reviewed (the recording actor).
+    pub reviewer: Uuid,
+    /// The synced main head each path was reviewed on.
+    pub synced_main: String,
+    /// The verdict and evidence for each refused path, keyed by exact path.
+    pub paths: BTreeMap<String, PathReview>,
+}
+
+/// One reviewed path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathReview {
+    pub verdict: PathVerdict,
+    /// What the reviewer read on synced main, with the merged pull request.
+    pub evidence: String,
+}
+
+/// The reviewer's verdict on one path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PathVerdict {
+    /// The retained result's change on this path survives on synced main.
+    Survives,
+}
 
 /// What the caller asserts: the exact retained result and, optionally, the
 /// pull request it saw merged.
@@ -231,7 +279,47 @@ pub async fn verify(
     if merged.fit == Fit::AlternateBranch {
         return Ok(Verdict::Merged(merged));
     }
-    match survived(lineage, claim, &merged).await? {
+    match survived(lineage, claim, &merged, None).await? {
+        Ok(patches) => {
+            merged.fit = Fit::Updated;
+            merged.patches = Some(patches);
+            Ok(Verdict::Merged(merged))
+        }
+        Err((reason, detail)) => refused(reason, detail),
+    }
+}
+
+/// [`verify`] with a supervisor's per-path [`Review`]: accepted only for the
+/// task branch's pull request at an updated head whose survival proof refused
+/// exactly the reviewed paths, each for a later text edit overlapping the
+/// retained hunks, with the review taken on the current synced main. The
+/// merge is then [`Fit::Updated`] and its patches record the review.
+pub async fn verify_reviewed(
+    delivery: &Delivery,
+    target: &DeliveryTarget,
+    claim: &Claim<'_>,
+    review: &Review,
+    lineage: &dyn Lineage,
+) -> Result<Verdict> {
+    if claim.synced_main != Some(review.synced_main.as_str()) {
+        let detail = json!({"reviewed_main":review.synced_main,"synced_main":claim.synced_main});
+        return refused(REVIEW_MAIN_STALE, detail);
+    }
+    let mut merged = match find(delivery, target, claim.identity, claim.pull_request).await? {
+        Verdict::Merged(found) => found,
+        refusal => return Ok(refusal),
+    };
+    let not_required = |why: &str| refused(REVIEW_NOT_REQUIRED, json!({"why":why}));
+    if merged.fit == Fit::Exact && merged.pull_request_head == claim.identity.head {
+        return not_required("the merged head is the exact retained commit");
+    }
+    if let Err((reason, detail)) = verify_lineage(lineage, claim, &merged).await? {
+        return refused(reason, detail);
+    }
+    if merged.fit == Fit::AlternateBranch {
+        return not_required("an alternate-branch merge is not judged path by path");
+    }
+    match survived(lineage, claim, &merged, Some(review)).await? {
         Ok(patches) => {
             merged.fit = Fit::Updated;
             merged.patches = Some(patches);
@@ -366,11 +454,13 @@ async fn verify_lineage(
     Ok(Ok(()))
 }
 
-/// For an updated task branch, check the retained change against its edits.
+/// For an updated task branch, check the retained change against its edits,
+/// or (with `review`) accept the reviewed overlapping paths.
 async fn survived(
     lineage: &dyn Lineage,
     claim: &Claim<'_>,
     merged: &Merged,
+    review: Option<&Review>,
 ) -> Result<std::result::Result<Value, (&'static str, Value)>> {
     let retained = claim.identity.head.as_str();
     let head = merged.pull_request_head.as_str();
@@ -402,22 +492,99 @@ async fn survived(
         }
         Err(e) => return unverifiable(e),
     };
+    let patches = |renumbered: Vec<crate::delivered_ancestry::Renumbering>| {
+        let mut patches = json!({"original_sha256":original.sha256,
+            "later_sha256":later.sha256,"source_base":base});
+        if let Some(selection) = &selection {
+            patches["original_paths_selection_sha256"] = json!(selection);
+        }
+        if !renumbered.is_empty() {
+            patches["renumbered_migrations"] = json!(renumbered);
+        }
+        patches
+    };
+    if let Some(review) = review {
+        return Ok(reviewed(&original.bytes, &later.bytes, review, merged).map(
+            |(renumbered, paths)| {
+                let mut patches = patches(renumbered);
+                patches["review"] = json!({"reviewer":review.reviewer,
+                    "synced_main":review.synced_main,"pull_request_url":merged.url,
+                    "paths":paths});
+                patches
+            },
+        ));
+    }
     let (survival, renumbered) = survival_renumbered(&original.bytes, &later.bytes);
     Ok(match survival {
-        Survival::Intact => {
-            let mut patches = json!({"original_sha256":original.sha256,
-                "later_sha256":later.sha256,"source_base":base});
-            if let Some(selection) = selection {
-                patches["original_paths_selection_sha256"] = json!(selection);
-            }
-            if !renumbered.is_empty() {
-                patches["renumbered_migrations"] = json!(renumbered);
-            }
-            Ok(patches)
-        }
+        Survival::Intact => Ok(patches(renumbered)),
         Survival::Reverted { path } => Err((REVERTED, json!({"path":path}))),
-        Survival::Unverifiable { path, why } => Err((UNVERIFIABLE, json!({"path":path,"why":why}))),
+        Survival::Unverifiable { path, why } => {
+            let mut detail = json!({"path":path,"why":why});
+            // Name every path a reviewer could clear (task d864d725).
+            if let (Reviewable::Overlaps(overlaps), _) =
+                reviewable_survival(&original.bytes, &later.bytes)
+            {
+                detail["overlapping_paths"] = json!(overlaps);
+            }
+            Err((UNVERIFIABLE, detail))
+        }
     })
+}
+
+/// The reviewed paths, when they are exactly the overlapping later edits the
+/// proof refused: each path's verdict, evidence and why it was refused.
+fn reviewed(
+    original: &[u8],
+    later: &[u8],
+    review: &Review,
+    merged: &Merged,
+) -> std::result::Result<(Vec<crate::delivered_ancestry::Renumbering>, Value), (&'static str, Value)>
+{
+    let (verdict, renumbered) = reviewable_survival(original, later);
+    let overlaps = match verdict {
+        Reviewable::Overlaps(overlaps) => overlaps,
+        Reviewable::Intact => {
+            let why = "the retained change survived without a review";
+            return Err((REVIEW_NOT_REQUIRED, json!({"why":why})));
+        }
+        Reviewable::Reverted { path } => return Err((REVERTED, json!({"path":path}))),
+        Reviewable::Unverifiable { path, why } => {
+            return Err((UNVERIFIABLE, json!({"path":path,"why":why})));
+        }
+    };
+    let missing: Vec<&str> = overlaps
+        .iter()
+        .map(|o| o.path.as_str())
+        .filter(|path| !review.paths.contains_key(*path))
+        .collect();
+    if !missing.is_empty() {
+        return Err((
+            REVIEW_VERDICT_MISSING,
+            json!({"paths":missing,"overlapping_paths":overlaps}),
+        ));
+    }
+    let extra: Vec<&str> = review
+        .paths
+        .keys()
+        .map(String::as_str)
+        .filter(|path| !overlaps.iter().any(|o| o.path == *path))
+        .collect();
+    if !extra.is_empty() {
+        return Err((
+            REVIEW_PATH_NOT_REFUSED,
+            json!({"paths":extra,"overlapping_paths":overlaps}),
+        ));
+    }
+    let paths: serde_json::Map<String, Value> = overlaps
+        .iter()
+        .map(|o| {
+            let r = &review.paths[&o.path];
+            let entry = json!({"verdict":r.verdict,"evidence":r.evidence,"refused":o.reason,
+                "pull_request":merged.pull_request});
+            (o.path.clone(), entry)
+        })
+        .collect();
+    Ok((renumbered, Value::Object(paths)))
 }
 
 /// The later patch from the retained head to `head` over every path the
