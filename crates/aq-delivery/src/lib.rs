@@ -33,6 +33,7 @@ pub mod project_execution;
 mod protocol;
 pub mod publication_evidence;
 pub mod pull_request_interventions;
+pub mod queue_lock;
 pub mod queue_withdrawals;
 mod reconcile;
 pub mod repository_onboarding;

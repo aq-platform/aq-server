@@ -58,7 +58,12 @@ impl DeliveryOps for TestOps {
     async fn commands(&self) -> Option<Delivery> {
         Some(self.delivery.clone())
     }
-    async fn pull_request_text(&self, _: Uuid, _: Uuid) -> HostResult<(String, String)> {
+    async fn pull_request_text(
+        &self,
+        _: Uuid,
+        _: Uuid,
+        _: Option<Uuid>,
+    ) -> HostResult<(String, String)> {
         Ok(("Migration candidate".into(), "Reviewable result".into()))
     }
     async fn merge_readiness(

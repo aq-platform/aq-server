@@ -1679,8 +1679,9 @@ impl aq_playbook_domain::delivery_runs::DeliveryOps for Inputs {
         &self,
         w: Uuid,
         t: Uuid,
+        r: Option<Uuid>,
     ) -> aq_playbook_domain::Result<(String, String)> {
-        self.0.pull_request_text(w, t).await
+        self.0.pull_request_text(w, t, r).await
     }
     async fn task_input(
         &self,

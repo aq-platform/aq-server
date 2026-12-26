@@ -25,6 +25,9 @@ mod released;
 // Task a74ce96e: merging green pull requests without a merge queue.
 mod behind;
 
+// Task 36719f1d: a new result while the pull request is in the merge queue.
+mod queue_lock;
+
 /// Reads the task, publishes its branch, opens its pull request, waits for its
 /// checks, merges it and completes the task.
 const OPENS: &str = include_str!("../../../../fixtures/delivery_opens_the_pull_request.draft.json");
@@ -1177,6 +1180,11 @@ async fn a_result_after_its_agents_check_run_merges_its_pull_request() {
         log,
         r.task_read().await,
     );
+    // Task 312c8c59: the check run's draft described no result. Delivery
+    // describes it by the result it publishes before marking it ready.
+    let at = |line: &str| log.iter().position(|l| l == line);
+    let (described, ready) = (at("describe 7"), at("ready 7"));
+    assert!(described.is_some() && described < ready, "{log:?}");
     r.driver.stop().await.unwrap();
 }
 

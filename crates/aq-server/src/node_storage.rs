@@ -25,6 +25,11 @@ pub struct StorageReport {
     pub disk_used_bytes: u64,
     pub disk_free_bytes: u64,
     pub disk_reserved_bytes: u64,
+    /// Central only: host-side sample from the host-control spool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_disk_free_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_disk_observed_at_ms: Option<i64>,
     #[serde(default)]
     pub preserved_count: u64,
     #[serde(default)]

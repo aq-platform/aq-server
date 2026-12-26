@@ -606,7 +606,7 @@ pub fn wait_reason_view(code: &str, provider: &str, class: &str) -> Value {
     }
     let message = match code {
         CEILING => format!(
-            "Waiting for a {provider} {class} slot. AQ will retry automatically when capacity is available."
+            "Waiting for an available {provider} {class} slot. AQ will retry automatically when capacity is available."
         ),
         PROVIDER_REMOVED => {
             format!("The {provider} provider is unavailable for the {class} route.")
@@ -693,7 +693,7 @@ mod wait_tests {
             view["message"]
                 .as_str()
                 .unwrap()
-                .contains("openai standard-medium slot")
+                .starts_with("Waiting for an available openai standard-medium slot.")
         );
     }
     #[test]

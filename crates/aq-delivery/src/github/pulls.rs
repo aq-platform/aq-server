@@ -523,6 +523,16 @@ impl GitHubAdapter for GitHubApp {
         self.open_pull(repo, branches, text, retired, true).await
     }
 
+    async fn describe(&self, repo: &GitHubRepository, pr: u64, body: &str) -> GitHubResult<()> {
+        let s = Session::new(self, repo).await?;
+        s.call::<Value>(
+            ApiRequest::new(Method::PATCH, &format!("/pulls/{}", pr_number(pr)?))
+                .json(&json!({ "body": body })),
+        )
+        .await
+        .map(drop)
+    }
+
     async fn ready_for_review(&self, repo: &GitHubRepository, pr: u64) -> GitHubResult<()> {
         let s = Session::new(self, repo).await?;
         let pull = s.pull(pr).await?;

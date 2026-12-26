@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 pub const OWNER_DRAFT: &str = "owner_draft";
 pub const ACTORLESS_LINEAGE: &str = "actorless_lineage";
+pub use crate::queue_lock::PR_IN_MERGE_QUEUE;
 
 /// An automatic retry belongs to the exact result that settlement returned.
 /// A playbook return must also have its final delivery decision. An older
@@ -228,6 +229,17 @@ pub async fn hold_if_protected(
             }
         }
         Some(ACTORLESS_LINEAGE) => return Ok(Some(ACTORLESS_LINEAGE)),
+        // Task 36719f1d: no push while the pull request is still queued at
+        // another head; asked of the forge again on every call.
+        Some(PR_IN_MERGE_QUEUE) => {
+            let ended = match forge {
+                Some(forge) => crate::queue_lock::end_hold(db, (task, report), forge).await?,
+                None => false,
+            };
+            if !ended {
+                return Ok(Some(PR_IN_MERGE_QUEUE));
+            }
+        }
         _ => {}
     }
     let draft = match forge {

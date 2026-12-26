@@ -406,10 +406,18 @@ aq --json server logs --source worker-main --lines 100
 ```
 
 A source that cannot be read (not configured, a stopped service manager, a
-machine that is asleep) answers `available: false` with the `reason`. The
-command itself fails only with `not_configured` (no `[host_control]`) or
-`host_unavailable` (no answer from `aq-host-control` in 30 s). Logs are read
-beside the operations, so they answer while a deploy runs.
+machine that is asleep, a command that runs longer than 8 s) answers
+`available: false` with the `reason`. Each request is answered on its own, at
+most four reads at once, so a source that hangs never holds up a listing or
+another source. A listing also returns `unavailable`: the sources whose last
+read failed, with the reason, or whose read has not ended. The command itself
+fails only with `not_configured` (no `[host_control]`), `host_unavailable` (the
+request cannot be written to the spool) or `host_timeout` (no answer from
+`aq-host-control` in 11 s, within the route's 15 s request deadline). The
+`host_timeout` message names the stage: host control did not take the request
+(it is stopped or an older build) or took it and did not answer, and the
+source. Logs are read beside the operations, so they answer while a deploy
+runs.
 
 Add `[server_logs]` only once both the `current` and `fallback` release copies
 know it: an older `aq-host-control` refuses a host file with an unknown section.
@@ -662,3 +670,44 @@ After the fixed revision rolls out, `worker.slot.recover` queues a retained
 reconciliation archive on its original node and slot. Pass the node ID, slot,
 and archive ID from the repair evidence. The worker picks up the archive when
 the slot is idle.
+
+## Home disk and pre-deploy dump retention
+
+The host daemon samples `[reclaim].home_volume` (default `/home`) into
+`status/home-disk.json` in its shared spool. AQ reports it as `central home`
+next to the Docker disk (`central`) in health checks and the supervisor digest.
+`global.supervisor_limits.health_home_disk_free_bytes` is its independent
+threshold (default 64 GiB; 0 disables the finding). The sample is taken on the
+host so a container's `/home` cannot accidentally stand in for the host disk.
+Samples older than two minutes are discarded on the next server reclaim tick.
+
+When `global.supervisor_limits.reclaim_interval_ms > 0`, the host also prunes
+pre-deploy dumps periodically, even when both disks have plenty of space.
+`global.supervisor_limits.reclaim_predeploy_dumps_kept` defaults to **5** and
+accepts 1–1000. The newest N dumps always survive. Dumps referenced by the
+current and previous release survive in addition to that count. Configure the
+host daemon with the same release configuration used by `release.py`:
+
+```toml
+[reclaim]
+volume = "/var/lib/docker"
+home_volume = "/home"
+predeploy_config = "/etc/aq/release.toml"
+```
+
+The release file supplies `backups_dir` (for example `/home/aq/deploy/backups`),
+`state_dir`, `scripts_dir`, and `server_lock`. Only regular files named
+`agent_q-before-<unix seconds>.dump` are candidates. The host takes the same
+lock as `release.py`, reads the `current` and `fallback` script links and
+protects backups named by their operation journals (including retries and
+operations switching from those releases). Missing links, identical current
+and fallback releases, or unreadable journals defer pruning and appear in the
+reclaim receipt. A busy deploy also defers pruning. Keep those journals until
+the corresponding release no longer needs its backup. Generic `dump_dirs`
+reclaim excludes these pre-deploy files.
+
+Without a low Docker disk, periodic retention does not prune images, build
+folders or generic dumps. Their existing `health_disk_free_bytes`,
+`reclaim_old_ms`, and `reclaim_dumps_kept` settings still apply. A
+`reclaim_interval_ms` of 0 disables new server reclaim orders. The watchdog's
+32 GiB floor remains an independent emergency backstop, unchanged.

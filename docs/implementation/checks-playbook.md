@@ -12,11 +12,19 @@ existing one that never had a source with that id.
 From the task sandbox:
 
 ```sh
-aq playbook run start --param playbook_id=checks --param 'input={"task":"<task id>"}'
+aq playbook run start --param playbook_id=checks --param 'input:={"task":"<task id>"}'
 aq playbook run wait --param run_id=<run_id> --param timeout_ms=600000
 ```
 
-Repeat the wait while it answers `"status":"running"`. The run's `outcome` is
+`input:=` passes the input as a JSON object. With `input=`, the CLI sends a
+JSON string, and the start is refused with 400 `The input does not match this
+playbook entry`. A retained integration attempt's `retained-integration-ci` check
+is not recorded by this playbook: see
+[the integration attempt's own receipt](../operations/retained-local-integration.md#the-integration-attempt-records-its-own-ci).
+
+Repeat the wait while it answers `"status":"running"`. The server serves at
+most 10 s per wait request; the `aq` CLI repeats capped waits up to the whole
+`timeout_ms`, so one command can still wait ten minutes. The run's `outcome` is
 one of:
 
 | Outcome | Meaning |
@@ -64,7 +72,20 @@ no result:
   `deadline_ms`.
 
 Any other command from such a run, or one naming another task, is refused
-`unknown_task`. The policy (limit, rerun once, the wait, the answers) is the
+`unknown_task`.
+
+A task with a retained result (any attempt's, a launch failure aside) is that
+result's to deliver, so a check run's `branch.publish` and
+`pull_request.open` are refused `unknown_task` and its `pull_request.await_checks`
+answers `closed`, before any publication, pull request or wait starts
+(typed code `check_run_retained_result`, `aq_delivery::commands::CheckRunRefusal`).
+Task 312c8c59: on 2026-12-25 a running attempt's check run published its head,
+opened draft #1145 described by an older attempt's result, and waited on its
+checks. A check run's draft is described by a fixed note
+(`CHECK_RUN_BODY`), never by a result. When delivery publishes a result over
+such a draft, it first sets the draft's description to that exact result's
+conclusion, then marks it ready. Every delivered pull request is described by
+the result whose head it publishes, never by the task's latest report. The policy (limit, rerun once, the wait, the answers) is the
 playbook's Markdown below; the server only provides the commands and facts.
 
 ## The Markdown
