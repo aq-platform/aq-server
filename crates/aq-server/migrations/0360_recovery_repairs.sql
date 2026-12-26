@@ -34,8 +34,4 @@ ALTER TABLE worker_diagnostic_jobs DROP CONSTRAINT worker_diagnostic_jobs_kind_c
     ADD CONSTRAINT worker_diagnostic_jobs_archive_kind CHECK (
         (kind='slot_recover_archive_v1') = (archive_id IS NOT NULL));
 
-<<<<<<<< HEAD:crates/aq-server/migrations/0348_recovery_repairs.sql
-UPDATE meta SET value='348' WHERE key='state_format_version';
-========
 UPDATE meta SET value='360' WHERE key='state_format_version';
->>>>>>>> refs/remotes/central/main:crates/aq-server/migrations/0360_recovery_repairs.sql

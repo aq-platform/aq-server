@@ -141,7 +141,6 @@ limits! {
     server_deploy_enabled: 0, 0, 1;
     /// 1 lets the global supervisor run `host.exec`. Turning it off cancels active calls.
     host_exec_enabled: 0, 0, 1;
-<<<<<<< HEAD
     /// 1 lets a sealed playbook run `server.deploy` (host catalog 2.15.0);
     /// `server_deploy_enabled` must be on too. Off (0) by default.
     playbook_server_deploy_enabled: 0, 0, 1;
@@ -156,12 +155,10 @@ limits! {
     playbook_slot_recover_enabled: 0, 0, 1;
     /// 1 lets a sealed playbook run `owner.escalate`. Off (0) by default.
     playbook_owner_escalate_enabled: 0, 0, 1;
-=======
     /// 1 lets the global supervisor approve a read-only source request between projects
     /// itself (`workspace.binding.reapprove` with no owner decision), so it is not asked of
     /// the owner. Off (0) by default: the owner opts in.
     read_grants_enabled: 0, 0, 1;
->>>>>>> refs/remotes/central/main
     /// The least time from one `server.restart` or `server.deploy` request to
     /// the next, whatever the first one's outcome; 0 is no cool-down.
     server_control_cooldown_ms: 300_000, 0, DAY_MS;
@@ -395,15 +392,12 @@ mod tests {
             "server_restart_enabled",
             "server_deploy_enabled",
             "host_exec_enabled",
-<<<<<<< HEAD
             "playbook_server_deploy_enabled",
             "playbook_worker_rollout_enabled",
             "playbook_slot_release_enabled",
             "playbook_slot_recover_enabled",
             "playbook_owner_escalate_enabled",
-=======
             "read_grants_enabled",
->>>>>>> refs/remotes/central/main
             "server_control_cooldown_ms",
             "health_build_behind_ms",
             "health_slot_held_ms",
@@ -422,10 +416,7 @@ mod tests {
             .as_object()
             .unwrap()
             .keys()
-<<<<<<< HEAD
             // The numeric limits; github_* and repair_project(s) are not numbers.
-=======
->>>>>>> refs/remotes/central/main
             .filter(|f| whole[f.as_str()].is_u64())
         {
             let mut zero = whole.clone();

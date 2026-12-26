@@ -250,23 +250,6 @@ async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
         "repair_failure_window_ms": 1800000, "repair_no_progress_ms": 1800000,
         "repair_tasks_per_tick": 8, "repair_evidence_rows": 12,
         "github_profile": null, "github_projects_enabled": false});
-<<<<<<< HEAD
-    // The self-healing repair limits and the playbook switches (one literal
-    // would pass json!'s recursion limit).
-    let more = json!({
-        "digest_dependency_wait_ms": 1800000, "repair_failure_count": 2,
-        "repair_failure_window_ms": 1800000, "repair_no_progress_ms": 1800000,
-        "repair_tasks_per_tick": 8, "repair_evidence_rows": 12, "repair_project": null,
-        "repair_workspace_projects": [],
-        "playbook_server_deploy_enabled": 0, "playbook_worker_rollout_enabled": 0,
-        "playbook_slot_release_enabled": 0, "playbook_slot_recover_enabled": 0,
-        "playbook_owner_escalate_enabled": 0});
-    let mut defaults = defaults;
-    defaults
-        .as_object_mut()
-        .unwrap()
-        .extend(more.as_object().unwrap().clone());
-=======
     // A second literal: one with every limit is past the macro recursion limit.
     let health = json!({
         "health_build_behind_ms": 86400000, "health_slot_held_ms": 3600000,
@@ -280,7 +263,16 @@ async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
     defaults["reclaim_predeploy_dumps_kept"] = json!(5);
     defaults["worker_rollout_held_slots"] = json!(1);
     defaults["worker_rollout_repair_slots"] = json!(1);
->>>>>>> refs/remotes/central/main
+    // The playbook switches for the self-healing host commands.
+    for name in [
+        "playbook_server_deploy_enabled",
+        "playbook_worker_rollout_enabled",
+        "playbook_slot_release_enabled",
+        "playbook_slot_recover_enabled",
+        "playbook_owner_escalate_enabled",
+    ] {
+        defaults[name] = json!(0);
+    }
     let (status, body) = f.owner().get(PATH).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body, json!({"limits": defaults, "revision": "0"}));

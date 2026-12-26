@@ -15,7 +15,7 @@ ALTER TABLE playbook_effects ADD CHECK (
         'candidate.prepare','candidate.publish','work.read','work.route','work.unroutable',
         'judgment.assess','work.complete','work.return','work.hold','supervisor.notify',
         'main.sync','branch.publish','pull_request.open','pull_request.await_checks',
-        'pull_request.merge','pull_request.close','work.activate',
+        'pull_request.merge','pull_request.close','pull_request.rerun_checks','work.activate',
         'environment.build','environment.admit','branch.renumber_migrations',
         'research.batch.start','research.round.start','research.loop.stop',
         'research.policy.revise',
@@ -29,6 +29,7 @@ ALTER TABLE playbook_effects ADD CONSTRAINT playbook_effects_status_check CHECK 
     OR (status = 'activated' AND command_name = 'work.activate')
     OR (status = 'started' AND command_name = 'research.round.start')
     OR (status = 'stopped' AND command_name = 'research.loop.stop')
+    OR (status IN ('requested','nothing_to_rerun') AND command_name = 'pull_request.rerun_checks')
     OR (status = 'requested' AND command_name IN (
         'server.deploy','worker.rollout.start','worker.slot.release','worker.slot.recover'))
     OR (status = 'escalated' AND command_name = 'owner.escalate')
@@ -63,4 +64,4 @@ CREATE TABLE playbook_recovery_signals (
     FOREIGN KEY (namespace_id, generation) REFERENCES playbook_namespaces(namespace_id, generation)
 );
 
-UPDATE meta SET value='352' WHERE key='state_format_version';
+UPDATE meta SET value='386' WHERE key='state_format_version';

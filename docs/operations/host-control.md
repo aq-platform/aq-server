@@ -671,7 +671,6 @@ reconciliation archive on its original node and slot. Pass the node ID, slot,
 and archive ID from the repair evidence. The worker picks up the archive when
 the slot is idle.
 
-<<<<<<< HEAD
 ### Sealed playbooks
 
 A sealed playbook can run `server.deploy`, `worker.rollout.start`,
@@ -680,7 +679,7 @@ A sealed playbook can run `server.deploy`, `worker.rollout.start`,
 `aq.recovery.no_progress`. Each command needs its own owner Setting
 (`playbook_*_enabled`, off by default) besides the checks above; see
 [self-healing host commands](self-healing-host-commands.md).
-=======
+
 ## Home disk and pre-deploy dump retention
 
 The host daemon samples `[reclaim].home_volume` (default `/home`) into
@@ -721,4 +720,3 @@ folders or generic dumps. Their existing `health_disk_free_bytes`,
 `reclaim_old_ms`, and `reclaim_dumps_kept` settings still apply. A
 `reclaim_interval_ms` of 0 disables new server reclaim orders. The watchdog's
 32 GiB floor remains an independent emergency backstop, unchanged.
->>>>>>> refs/remotes/central/main
