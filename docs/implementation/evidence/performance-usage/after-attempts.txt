@@ -1,0 +1,68 @@
+BEGIN
+SET
+SET
+PREPARE
+                                                                                                         QUERY PLAN                                                                                                          
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Merge Left Join  (cost=142591.82..160008.34 rows=2049 width=105) (actual time=168.399..241.181 rows=2049 loops=1)
+   Merge Cond: (b.attempt_id = head.attempt_id)
+   Buffers: shared hit=8419 read=6970 written=12
+   CTE bounded
+     ->  Limit  (cost=1.25..142591.81 rows=2049 width=65) (actual time=168.229..201.624 rows=2049 loops=1)
+           Buffers: shared hit=1536 read=3597 written=7
+           ->  Merge Left Join  (cost=1.25..1739759.21 rows=25000 width=65) (actual time=128.189..161.187 rows=2049 loops=1)
+                 Merge Cond: (a.attempt_id = s.attempt_id)
+                 Filter: (COALESCE(((l.graph_task_observation #>> '{native_offer,offered,clock,server_time_ms}'::text[]))::bigint, ((s.selection ->> 'selected_at_ms'::text))::bigint, '0'::bigint) <= '2000000000'::bigint)
+                 Buffers: shared hit=1536 read=3597 written=7
+                 ->  Merge Left Join  (cost=0.83..1383774.32 rows=75000 width=162) (actual time=65.268..81.808 rows=2049 loops=1)
+                       Merge Cond: (a.attempt_id = l.attempt_id)
+                       Buffers: shared hit=424 read=2150 written=3
+                       ->  Index Only Scan using execution_attempts_pkey on execution_attempts a  (cost=0.42..1359894.42 rows=75000 width=16) (actual time=65.219..67.816 rows=2049 loops=1)
+                             Filter: ((ANY (attempt_id = (hashed SubPlan 6).col1)) OR (ANY (attempt_id = (hashed SubPlan 8).col1)))
+                             Heap Fetches: 0
+                             Buffers: shared hit=6 read=506 written=2
+                             SubPlan 6
+                               ->  Index Only Scan using performance_usage_evidence_window on observation_events e_1  (cost=0.42..4.73 rows=15 width=16) (actual time=0.254..21.835 rows=100000 loops=1)
+                                     Index Cond: ((recorded_at_ms >= '1395200000'::bigint) AND (recorded_at_ms <= '2000000000'::bigint))
+                                     Heap Fetches: 0
+                                     Buffers: shared hit=2 read=496 written=2
+                             SubPlan 8
+                               ->  Index Scan using performance_observation_started_at on profiled_started_receipts r_1  (cost=0.29..507.39 rows=9855 width=16) (never executed)
+                                     Index Cond: ((performance_started_at(receipt_bytes) >= '1395200000'::bigint) AND (performance_started_at(receipt_bytes) <= '2000000000'::bigint))
+                       ->  Index Scan using profiled_launches_pkey on profiled_launches l  (cost=0.42..22692.41 rows=100000 width=162) (actual time=0.025..11.972 rows=2049 loops=1)
+                             Buffers: shared hit=418 read=1644 written=1
+                 ->  Index Scan using intelligence_attempt_selections_pkey on intelligence_attempt_selections s  (cost=0.42..14172.39 rows=100000 width=117) (actual time=0.010..9.971 rows=2049 loops=1)
+                       Buffers: shared hit=614 read=1447 written=4
+                 SubPlan 2
+                   ->  Index Only Scan using performance_usage_evidence_window on observation_events e  (cost=0.42..4.73 rows=15 width=16) (actual time=0.214..17.700 rows=100000 loops=1)
+                         Index Cond: ((recorded_at_ms >= '1395200000'::bigint) AND (recorded_at_ms <= '2000000000'::bigint))
+                         Heap Fetches: 0
+                         Buffers: shared hit=498
+                 SubPlan 4
+                   ->  Index Scan using performance_observation_started_at on profiled_started_receipts r  (cost=0.29..507.39 rows=9855 width=16) (never executed)
+                         Index Cond: ((performance_started_at(receipt_bytes) >= '1395200000'::bigint) AND (performance_started_at(receipt_bytes) <= '2000000000'::bigint))
+   ->  CTE Scan on bounded b  (cost=0.00..40.98 rows=2049 width=57) (actual time=168.252..203.490 rows=2049 loops=1)
+         Buffers: shared hit=1536 read=3597 written=7
+   ->  Sort  (cost=0.01..0.02 rows=1 width=48) (actual time=0.027..0.028 rows=0 loops=1)
+         Sort Key: head.attempt_id
+         Sort Method: quicksort  Memory: 25kB
+         ->  Seq Scan on profiled_authority_hot head  (cost=0.00..0.00 rows=1 width=48) (actual time=0.015..0.016 rows=0 loops=1)
+   SubPlan 10
+     ->  Aggregate  (cost=8.46..8.47 rows=1 width=8) (actual time=0.017..0.017 rows=1 loops=2049)
+           Buffers: shared hit=6883 read=3373 written=5
+           ->  Index Scan using performance_observation_task_window on observation_events e_2  (cost=0.43..8.46 rows=1 width=0) (actual time=0.016..0.016 rows=0 loops=2049)
+                 Index Cond: ((attempt_id = b.attempt_id) AND (recorded_at_ms >= '1395200000'::bigint) AND (recorded_at_ms <= '2000000000'::bigint))
+                 Filter: (((decision #>> '{supersedes,event_id}'::text[]) IS NULL) AND (((decision ->> 'kind'::text) = 'unresolved'::text) OR ((record #>> '{body,kind,kind}'::text[]) = 'gap'::text)))
+                 Rows Removed by Filter: 2
+                 Buffers: shared hit=6883 read=3373 written=5
+ Settings: plan_cache_mode = 'force_custom_plan'
+ Planning:
+   Buffers: shared hit=763 read=86
+ Planning Time: 9.598 ms
+ JIT:
+   Functions: 67
+   Options: Inlining false, Optimization false, Expressions true, Deforming true
+   Timing: Generation 3.356 ms (Deform 1.052 ms), Inlining 0.000 ms, Optimization 1.940 ms, Emission 43.301 ms, Total 48.597 ms
+ Execution Time: 279.765 ms
+(60 rows)
+

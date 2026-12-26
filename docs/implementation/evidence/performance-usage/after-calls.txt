@@ -1,0 +1,78 @@
+BEGIN
+SET
+SET
+PREPARE
+                                                                                                                           QUERY PLAN                                                                                                                            
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Nested Loop  (cost=20.14..16267.10 rows=538 width=1128) (actual time=0.607..804.854 rows=8193 loops=1)
+   Buffers: shared hit=255133 read=56336 written=10
+   ->  Limit  (cost=3.07..9311.63 rows=538 width=146) (actual time=0.380..487.898 rows=8193 loops=1)
+         Buffers: shared hit=182997 read=38314 written=9
+         ->  Nested Loop Left Join  (cost=3.07..9311.63 rows=538 width=146) (actual time=0.379..486.401 rows=8193 loops=1)
+               Buffers: shared hit=182997 read=38314 written=9
+               ->  Nested Loop Left Join  (cost=2.65..9008.08 rows=538 width=145) (actual time=0.324..420.393 rows=8193 loops=1)
+                     Buffers: shared hit=154445 read=34094 written=9
+                     ->  Nested Loop Left Join  (cost=2.23..8737.92 rows=538 width=145) (actual time=0.286..360.931 rows=8193 loops=1)
+                           Buffers: shared hit=125710 read=30057 written=9
+                           ->  Nested Loop  (cost=1.81..8389.88 rows=538 width=129) (actual time=0.246..297.088 rows=8193 loops=1)
+                                 Buffers: shared hit=97508 read=25487 written=8
+                                 ->  Nested Loop  (cost=1.40..8153.54 rows=538 width=113) (actual time=0.217..241.838 rows=8193 loops=1)
+                                       Buffers: shared hit=76711 read=21704 written=8
+                                       ->  Nested Loop  (cost=0.85..7792.91 rows=538 width=97) (actual time=0.127..148.571 rows=8193 loops=1)
+                                             Buffers: shared hit=43743 read=13707 written=3
+                                             ->  Index Only Scan using performance_usage_canonical_window on observation_events e  (cost=0.42..44.17 rows=987 width=32) (actual time=0.073..6.833 rows=16385 loops=1)
+                                                   Index Cond: ((recorded_at_ms >= '1395200000'::bigint) AND (recorded_at_ms <= '2000000000'::bigint))
+                                                   Heap Fetches: 0
+                                                   Buffers: shared hit=1 read=101
+                                             ->  Index Scan using observation_facts_pkey on observation_facts f  (cost=0.42..7.85 rows=1 width=81) (actual time=0.008..0.008 rows=1 loops=16385)
+                                                   Index Cond: (event_id = e.event_id)
+                                                   Buffers: shared hit=43742 read=13606 written=3
+                                       ->  Index Scan using observation_call_heads_pkey on observation_call_heads h  (cost=0.55..0.67 rows=1 width=81) (actual time=0.010..0.010 rows=1 loops=8193)
+                                             Index Cond: (call_key = f.call_key)
+                                             Buffers: shared hit=32968 read=7997 written=5
+                                 ->  Index Only Scan using execution_attempts_pkey on execution_attempts a  (cost=0.42..0.44 rows=1 width=16) (actual time=0.006..0.006 rows=1 loops=8193)
+                                       Index Cond: (attempt_id = h.owner_attempt_id)
+                                       Heap Fetches: 0
+                                       Buffers: shared hit=20797 read=3783
+                           ->  Index Scan using profiled_launches_pkey on profiled_launches l  (cost=0.42..0.65 rows=1 width=32) (actual time=0.007..0.007 rows=1 loops=8193)
+                                 Index Cond: (attempt_id = a.attempt_id)
+                                 Buffers: shared hit=28202 read=4570 written=1
+                     ->  Index Scan using admission_source_observations_pkey on admission_source_observations so  (cost=0.42..0.50 rows=1 width=32) (actual time=0.006..0.006 rows=1 loops=8193)
+                           Index Cond: (observation_id = l.source_observation_id)
+                           Buffers: shared hit=28735 read=4037
+               ->  Index Scan using intelligence_attempt_selections_pkey on intelligence_attempt_selections s  (cost=0.42..0.56 rows=1 width=117) (actual time=0.006..0.006 rows=1 loops=8193)
+                     Index Cond: (attempt_id = a.attempt_id)
+                     Buffers: shared hit=28552 read=4220
+   ->  Memoize  (cost=17.07..17.09 rows=1 width=1079) (actual time=0.038..0.038 rows=1 loops=8193)
+         Cache Key: f.call_key
+         Cache Mode: binary
+         Hits: 0  Misses: 8193  Evictions: 1249  Overflows: 0  Memory Usage: 8193kB
+         Buffers: shared hit=72136 read=18022 written=1
+         ->  Subquery Scan on latest  (cost=17.06..17.08 rows=1 width=1079) (actual time=0.033..0.033 rows=1 loops=8193)
+               Buffers: shared hit=72136 read=18022 written=1
+               ->  Limit  (cost=17.06..17.07 rows=1 width=1111) (actual time=0.033..0.033 rows=1 loops=8193)
+                     Buffers: shared hit=72136 read=18022 written=1
+                     ->  Sort  (cost=17.06..17.07 rows=1 width=1111) (actual time=0.032..0.032 rows=1 loops=8193)
+                           Sort Key: e_1.recorded_at_ms DESC, e_1.sequence DESC, e_1.event_id DESC
+                           Sort Method: quicksort  Memory: 27kB
+                           Buffers: shared hit=72136 read=18022 written=1
+                           ->  Nested Loop Left Join  (cost=0.98..17.05 rows=1 width=1111) (actual time=0.025..0.029 rows=1 loops=8193)
+                                 Join Filter: ((src.node_id = e_1.node_id) AND (src.source_id = ((e_1.record #>> '{body,provenance,source_id}'::text[]))::uuid) AND (src.generation = ((e_1.record #>> '{body,provenance,source_generation}'::text[]))::bigint))
+                                 Buffers: shared hit=72130 read=18022 written=1
+                                 ->  Nested Loop  (cost=0.98..17.02 rows=1 width=1224) (actual time=0.021..0.025 rows=1 loops=8193)
+                                       Buffers: shared hit=72130 read=18022 written=1
+                                       ->  Index Scan Backward using performance_observation_facts_call on observation_facts f_1  (cost=0.55..8.57 rows=1 width=1063) (actual time=0.011..0.012 rows=1 loops=8193)
+                                             Index Cond: (call_key = f.call_key)
+                                             Buffers: shared hit=42418 read=8406
+                                       ->  Index Scan using observation_events_pkey on observation_events e_1  (cost=0.43..8.45 rows=1 width=177) (actual time=0.009..0.009 rows=1 loops=9832)
+                                             Index Cond: (event_id = f_1.event_id)
+                                             Filter: (recorded_at_ms <= '2000000000'::bigint)
+                                             Buffers: shared hit=29712 read=9616 written=1
+                                 ->  Seq Scan on observation_sources src  (cost=0.00..0.00 rows=1 width=72) (actual time=0.000..0.000 rows=0 loops=9832)
+ Settings: plan_cache_mode = 'force_custom_plan'
+ Planning:
+   Buffers: shared hit=935 read=155 dirtied=3
+ Planning Time: 18.126 ms
+ Execution Time: 808.854 ms
+(70 rows)
+
