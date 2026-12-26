@@ -391,6 +391,79 @@ async fn owner_mail_is_read_and_acknowledged_through_the_same_scoped_api() {
     assert_eq!(disposition, "read");
 }
 
+/// Owner chat state follows the supervisor: an owner message is queued until
+/// the supervisor's inbox returns it, then delivered, and once acknowledged
+/// (`message.ack` read) History reports the receipt. Without `agent_receipts`
+/// History keeps the fixed values earlier dashboards validate.
+#[tokio::test]
+async fn owner_chat_shows_a_queued_message_as_read_once_the_supervisor_acknowledges_it() {
+    let (f, token) = running(None).await;
+    let owner = f.send().await;
+    let receipts = format!("{}?agent_receipts=true", f.history_path());
+    let item = |history: &Value| {
+        history["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["message_id"] == json!(owner))
+            .cloned()
+            .unwrap()
+    };
+    let state = |item: &Value| {
+        (
+            item["logical_admission"].clone(),
+            item["host_delivery"].clone(),
+            item["agent_receipt"].clone(),
+        )
+    };
+    // Queued: the supervisor has not seen it yet.
+    let (status, history) = f.human("GET", &receipts, None).await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    super::conversation_schema(&history);
+    assert_eq!(
+        state(&item(&history)),
+        (json!("queued"), json!("not_attempted"), Value::Null)
+    );
+    // Delivered by an inbox page but not acknowledged: no receipt yet.
+    let (status, page) = f
+        .post(
+            "/v1/supervisor/inbox",
+            Some(&token),
+            json!({"recipient":mailbox(f.conversation),"after":"0","limit":10}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let (_, history) = f.human("GET", &receipts, None).await;
+    super::conversation_schema(&history);
+    assert_eq!(
+        state(&item(&history)),
+        (json!("queued"), json!("delivered"), Value::Null)
+    );
+    // Acknowledged as read: the next History read reports it.
+    let ack = json!({"operation_id":Uuid::new_v4(),"recipient":mailbox(f.conversation),"message_id":owner,"disposition":"read"});
+    let (status, receipt) = f.post("/v1/supervisor/inbox/ack", Some(&token), ack).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    let (status, history) = f.human("GET", &receipts, None).await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    super::conversation_schema(&history);
+    let acknowledged = item(&history);
+    assert_eq!(acknowledged["host_delivery"], "delivered");
+    assert_eq!(acknowledged["agent_receipt"]["disposition"], "read");
+    assert!(
+        acknowledged["agent_receipt"]["acknowledged_at_ms"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    // The default History is unchanged for clients that do not opt in.
+    let (status, plain) = f.human("GET", &f.history_path(), None).await;
+    assert_eq!(status, StatusCode::OK, "{plain}");
+    assert_eq!(
+        state(&item(&plain)),
+        (json!("queued"), json!("not_attempted"), Value::Null)
+    );
+}
+
 /// The cutover migration (0208) turns each per-turn supervisor reply into a
 /// post, so the owner chat keeps it in order with its attachments.
 #[tokio::test]

@@ -61,8 +61,18 @@ conversation/operation/message/actor/digests before accepting a receipt. A queue
 receipt's cursor points to the actual history message; never infer from body text.
 
 History authors are server-derived owner or supervisor identities. Every message has the stable
-conversation UUID as thread_id. Delivery remains not_attempted and agent receipt
+conversation UUID as thread_id. By default delivery remains not_attempted and agent receipt
 null; no runtime/worker fallback, external notification or provider call occurs.
+
+Acknowledgement state is opt-in: History with `agent_receipts=true` reports, for
+each owner item, `host_delivery: delivered` once the supervisor's inbox page
+returned the message or the supervisor acknowledged it, and `agent_receipt`
+(`$defs/AgentReceipt`: `{disposition: received|read, acknowledged_at_ms}`) once
+it acknowledged it (`message.ack`, or a body read, which counts as `read`). A
+delivered message without an acknowledgement keeps `agent_receipt: null`.
+Supervisor items are unchanged. Without the parameter the response is exactly
+what earlier clients validate, so they keep working; a client that renders
+read/handled state sends the parameter on every History read.
 Conversation and inbox retention rolls under `supervisor.mail_retained_messages`.
 New mail is never refused for want of history capacity.
 
@@ -237,7 +247,7 @@ and owner review process.
 
 ## Supervisor History attachments (additive, for G8)
 
-Published schema digest: `sha256:773c7819ad034b15b48f0682dfb03750f453a010dd115ab116b51782bd3372d4`
+Published schema digest: `sha256:a7b601566af49a86e53fbd7d3b92438dd1cce4994228f5563d325238c16590ba`
 (also in `schema.sha256`; `supervisor_turns` fails if the two diverge). Pin it.
 
 A supervisor `SupervisorItem` may carry `attachments` (0–4 items, schema
