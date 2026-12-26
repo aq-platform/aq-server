@@ -743,10 +743,9 @@ async fn an_unconfirmable_pushed_result_and_its_stopped_settlement_end_within_th
         assert_eq!(refused.to_api_error().error, cause);
     }
     assert_eq!(recorded().await, 0);
-    assert_eq!(
-        recovery_wait(&f, attempt).await.unwrap()["code"],
-        "stopped_result_recovery_pending"
-    );
+    let wait = recovery_wait(&f, attempt).await.unwrap();
+    assert_eq!(wait["code"], "stopped_result_recovery_pending");
+    assert_eq!(wait["wake_condition"], "stopped_result_reconciled");
 
     // The sweep reconciles effects at once and reads the branch once the
     // report is overdue: aq-git still refuses, so the branch is unread.
@@ -841,8 +840,8 @@ async fn an_unconfirmable_pushed_result_and_its_stopped_settlement_end_within_th
         found["stopped_settlement"]["evidence"]["source"]["head"],
         head
     );
-    assert_eq!(
-        recovery_wait(&f, attempt).await.unwrap()["code"],
-        "stopped_result_recovery_pending"
-    );
+    // Settled, the claim only waits for a worker poll to replace the attempt.
+    let wait = recovery_wait(&f, attempt).await.unwrap();
+    assert_eq!(wait["code"], "stopped_result_recovery_pending");
+    assert_eq!(wait["wake_condition"], "worker_poll");
 }

@@ -12,9 +12,15 @@ existing one that never had a source with that id.
 From the task sandbox:
 
 ```sh
-aq playbook run start --param playbook_id=checks --param 'input={"task":"<task id>"}'
+aq playbook run start --param playbook_id=checks --param 'input:={"task":"<task id>"}'
 aq playbook run wait --param run_id=<run_id> --param timeout_ms=600000
 ```
+
+`input:=` passes the input as a JSON object. With `input=`, the CLI sends a
+JSON string, and the start is refused with 400 `The input does not match this
+playbook entry`. A retained integration attempt's `retained-integration-ci` check
+is not recorded by this playbook: see
+[the integration attempt's own receipt](../operations/retained-local-integration.md#the-integration-attempt-records-its-own-ci).
 
 Repeat the wait while it answers `"status":"running"`. The server serves at
 most 10 s per wait request; the `aq` CLI repeats capped waits up to the whole
