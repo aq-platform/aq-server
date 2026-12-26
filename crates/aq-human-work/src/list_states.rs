@@ -53,7 +53,7 @@ pub fn reason(readiness: &Value) -> Option<Value> {
         }
         Some(out)
     };
-    match state(readiness)? {
+    let mut result = match state(readiness)? {
         "waiting" => {
             let unsatisfied = readiness["blocker_counts"]["unsatisfied"]
                 .as_str()
@@ -81,7 +81,13 @@ pub fn reason(readiness: &Value) -> Option<Value> {
         })),
         "held" | "running" => first_reason(),
         _ => None,
+    };
+    if state(readiness) == Some("held")
+        && let Some(reason) = result.as_mut()
+    {
+        crate::hold_labels::describe(reason);
     }
+    result
 }
 
 /// Per-state counts over the open tasks of a filtered set.
@@ -192,7 +198,9 @@ mod tests {
         let mut readiness = json!({"state":"held","reasons":[],"awaiting_checks_until_ms":60000});
         assert_eq!(
             reason(&readiness),
-            Some(json!({"code":"awaiting_checks","valid_until_ms":60000}))
+            Some(
+                json!({"code":"awaiting_checks","valid_until_ms":60000,"label":"Waiting for checks","ends_when":"Delivery continues when the required checks finish."})
+            )
         );
         readiness["merge_queued_until_ms"] = json!(70000);
         assert_eq!(reason(&readiness).unwrap()["code"], "merge_queued");
@@ -227,19 +235,25 @@ mod tests {
             {"code":"task_held","hold_reason":"harness_silence","message":"m"},{"code":"other"}]});
         assert_eq!(
             reason(&held),
-            Some(json!({"code":"task_held","hold_reason":"harness_silence"}))
+            Some(
+                json!({"code":"task_held","hold_reason":"harness_silence","label":"Attempt stopped making progress","ends_when":"An authorized retry can proceed once the attempt has safely stopped and its work is retained."})
+            )
         );
         // The generic stop reason gives way to a specific one, whatever the order.
         let mut stopped = json!({"state":"held","reasons":[
             {"code":"attempt_stopped_not_released"},{"code":"stopped_source_not_found"}]});
         assert_eq!(
             reason(&stopped),
-            Some(json!({"code":"stopped_source_not_found"}))
+            Some(
+                json!({"code":"stopped_source_not_found","label":"Saved work was not found","ends_when":"The hold ends when the saved work is recovered or the task is retried with authorization."})
+            )
         );
         stopped["reasons"].as_array_mut().unwrap().pop();
         assert_eq!(
             reason(&stopped),
-            Some(json!({"code":"attempt_stopped_not_released"}))
+            Some(
+                json!({"code":"attempt_stopped_not_released","label":"Previous attempt still holds the task","ends_when":"The hold ends when its result is settled, the task is retried, or the attempt is abandoned."})
+            )
         );
         for quiet in ["ready", "draft", "completed"] {
             assert_eq!(reason(&json!({"state":quiet,"reasons":[]})), None);

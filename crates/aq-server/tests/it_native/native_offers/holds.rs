@@ -179,6 +179,11 @@ async fn a_task_past_its_policy_max_attempts_is_held_visibly_once_and_other_work
         .find(|r| r["code"] == "task_held")
         .unwrap_or_else(|| panic!("{readiness}"));
     assert_eq!(reason["hold_reason"], "lineage_retry_budget_exhausted");
+    assert_eq!(reason["label"], "Retry limit reached");
+    assert_eq!(
+        reason["ends_when"],
+        "The project owner can authorize another retry."
+    );
     assert_eq!(reason["attempt_id"], serde_json::json!(predecessor));
     assert_eq!(readiness["recovery"]["owner"], "project_supervisor");
     assert_eq!(readiness["recovery"]["action"], "inspect_retry_exhaustion");
