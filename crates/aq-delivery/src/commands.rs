@@ -39,8 +39,9 @@ pub use git::{
     object_id,
 };
 pub use host::{
-    Accepting, DeliveryRuntime, DueOperations, accepted_head, due_operations, frozen_request,
-    onboarded_target, published_head, pull_request_text, run_step,
+    Accepting, CHECK_RUN_BODY, CheckRunRefusal, DeliveryRuntime, DueOperations, accepted_head,
+    check_run_refusal, due_operations, frozen_request, onboarded_target, published_head,
+    pull_request_text, run_step,
 };
 
 use crate::github::GitHubApiError;
