@@ -140,6 +140,11 @@ const DISKS: &str = "
 SELECT 'central' AS subject,(report->>'disk_free_bytes')::bigint AS free_bytes,observed_at_ms
 FROM node_storage_reports WHERE subject='central' AND report?'disk_free_bytes'
 UNION ALL
+SELECT 'central home', (report->>'home_disk_free_bytes')::bigint,
+ (report->>'home_disk_observed_at_ms')::bigint
+FROM node_storage_reports WHERE subject='central' AND report?'home_disk_free_bytes'
+ AND (report->>'home_disk_observed_at_ms')::bigint >= $1
+UNION ALL
 SELECT * FROM (SELECT DISTINCT ON (subject) subject,free_bytes,received_at_ms FROM (
  SELECT 'machine '||COALESCE(r.report#>>'{machine,key}',n.name) AS subject,
   (r.report->>'disk_free_bytes')::bigint AS free_bytes,r.received_at_ms
@@ -430,17 +435,25 @@ pub(super) fn fleet_findings(
         ));
     }
     for d in &health_now.disks {
-        if !on(limits.health_disk_free_bytes) || d.free_bytes >= ms(limits.health_disk_free_bytes) {
+        let (setting, threshold) = if d.subject == "central home" {
+            (
+                "health_home_disk_free_bytes",
+                limits.health_home_disk_free_bytes,
+            )
+        } else {
+            ("health_disk_free_bytes", limits.health_disk_free_bytes)
+        };
+        if !on(threshold) || d.free_bytes >= ms(threshold) {
             continue;
         }
         let clears = match (d.subject.as_str(), &health_now.reclaim) {
-            ("central", _) if limits.reclaim_interval_ms == 0 => {
+            ("central" | "central home", _) if limits.reclaim_interval_ms == 0 => {
                 "AQ orders no reclaim while reclaim_interval_ms is 0".to_owned()
             }
-            ("central", Some(done)) => format!(
+            ("central" | "central home", Some(done)) => format!(
                 "{done}. Free more with host.exec, or change what a reclaim may delete with the reclaim_* Settings"
             ),
-            ("central", None) => "AQ has not ordered a reclaim yet".to_owned(),
+            ("central" | "central home", None) => "AQ has not ordered a reclaim yet".to_owned(),
             _ => "its worker deletes slot data that is confirmed kept by itself; free more on that machine, which host.exec does not reach".to_owned(),
         };
         out.push(health(
@@ -449,10 +462,10 @@ pub(super) fn fleet_findings(
             clean(&d.subject),
             d.observed_at_ms,
             format!(
-                "{}: {} free, under the {} of health_disk_free_bytes (no agent starts below the node limit sandbox_headroom_bytes); {clears}",
+                "{}: {} free, under the {} of {setting} (no agent starts below the node limit sandbox_headroom_bytes); {clears}",
                 clean(&d.subject),
                 gib(d.free_bytes),
-                gib(ms(limits.health_disk_free_bytes))
+                gib(ms(threshold))
             ),
         ));
     }

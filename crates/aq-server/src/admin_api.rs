@@ -141,6 +141,86 @@ struct WorkerView {
     /// the node has never had an observation source.
     #[serde(skip_serializing_if = "Option::is_none")]
     observation_quota: Option<crate::observations::quota::View>,
+    /// Admitted templates whose check on the node is uncertain or failed in
+    /// at least two consecutive environments ready reports; empty when none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    template_checks: Vec<TemplateCheckView>,
+}
+
+/// A persisting uncertain or failed admitted-template check on a node, from
+/// `POST /v1/worker/environments/ready` (`checks`).
+#[derive(Serialize)]
+struct TemplateCheckView {
+    #[serde(skip)]
+    node_id: Uuid,
+    digest: String,
+    state: String,
+    error_category: Option<String>,
+    /// When the node first saw this state (epoch ms): the state holds since.
+    since_ms: i64,
+    last_seen_ms: i64,
+    repeat_count: i64,
+    /// Consecutive reports that carried this state.
+    reports: i64,
+    reported_at: DateTime<Utc>,
+}
+
+/// The nodes' persisting uncertain or failed template checks.
+async fn template_checks(
+    conn: &mut sqlx::PgConnection,
+    nodes: &[Uuid],
+) -> Result<Vec<TemplateCheckView>, AppError> {
+    type Row = (
+        Uuid,
+        String,
+        String,
+        Option<String>,
+        i64,
+        i64,
+        i64,
+        i64,
+        DateTime<Utc>,
+    );
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT node_id,digest,state,error_category,first_seen_ms,last_seen_ms,repeat_count,reports,reported_at \
+         FROM environment_template_checks WHERE node_id=ANY($1) AND state IN ('uncertain','failed') AND reports>=2 \
+         ORDER BY node_id,digest",
+    )
+    .bind(nodes)
+    .fetch_all(conn)
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "reading template checks failed");
+        AppError::Internal
+    })?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(
+                node_id,
+                digest,
+                state,
+                error_category,
+                since_ms,
+                last_seen_ms,
+                repeat_count,
+                reports,
+                reported_at,
+            )| {
+                TemplateCheckView {
+                    node_id,
+                    digest,
+                    state,
+                    error_category,
+                    since_ms,
+                    last_seen_ms,
+                    repeat_count,
+                    reports,
+                    reported_at,
+                }
+            },
+        )
+        .collect())
 }
 
 async fn workers(
@@ -159,6 +239,7 @@ async fn workers(
         .map_err(|_| AppError::Internal)?;
     let mut storage = crate::node_storage::latest(&mut conn, &ids).await?;
     let mut quotas = crate::observations::quota::views(&mut conn, &ids).await?;
+    let mut checks = template_checks(&mut conn, &ids).await?;
     drop(conn);
     Ok(Json(
         nodes
@@ -178,6 +259,13 @@ async fn workers(
                     .and_then(|r| DateTime::from_timestamp_millis(r.3 as i64)),
                 storage: report.map(|r| r.1),
                 observation_quota: quotas.remove(&n.id),
+                template_checks: {
+                    let (mine, rest) = std::mem::take(&mut checks)
+                        .into_iter()
+                        .partition(|c| c.node_id == n.id);
+                    checks = rest;
+                    mine
+                },
                 id: n.id,
                 name: n.name,
                 worker_version: n.worker_version,
