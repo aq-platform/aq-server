@@ -127,9 +127,115 @@ pub fn classify(reason: Option<&str>) -> Rejection {
         "command returned invalid outcome/output; external effect requires reconciliation" => {
             (Permanent, "invalid_output")
         }
-        _ => (Permanent, "unclassified"),
+        other => match ReadStep::of_reason(other) {
+            Some(step) => return step.rejection(),
+            None => (Permanent, "unclassified"),
+        },
     };
     Rejection::new(class, code)
+}
+
+/// What an operator does about a delivery `work.read` that failed at the
+/// same host step on consecutive delivery runs for one task.
+const READ_STEP_ACTION: &str = "the delivery read of this task fails at the named host step on \
+     every run, so waiting does not help: find the server log line 'delivery work.read failed \
+     at a host step' for this task, fix that step's data or service, then let delivery announce \
+     the result again; the supervisor was notified";
+
+/// The step of the server's delivery `work.read` that could not answer
+/// (task 89baa3bb). A step that fails with no known outcome on consecutive
+/// delivery runs of one task is refused with [`ReadStep::reason`], so the
+/// refusal and the supervisor's finding name the step instead of an
+/// `outcome_unknown` that recurs at every repeat interval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadStep {
+    /// Where the task is: its latest result, project and binding.
+    Locate,
+    /// The task's Graph node.
+    GraphNode,
+    /// The task's charged failures and ended attempts.
+    Attempts,
+    /// The task's input: its dependencies and recorded input.
+    Input,
+    /// The facts of the latest result (pull request, checks, report).
+    ResultFacts,
+    /// The latest result's conclusion (its final-message comment).
+    Conclusion,
+    /// The project's environments (catalog 2.5.0).
+    Environments,
+    /// The project facts a scoped playbook asked for.
+    ProjectFacts,
+    /// Retaining the answer as the effect's final row.
+    Receipt,
+}
+
+/// The reason text of a refused read names its step after this prefix.
+const READ_FAILED: &str = "playbook_read_failed:";
+
+impl ReadStep {
+    pub const ALL: [ReadStep; 9] = [
+        Self::Locate,
+        Self::GraphNode,
+        Self::Attempts,
+        Self::Input,
+        Self::ResultFacts,
+        Self::Conclusion,
+        Self::Environments,
+        Self::ProjectFacts,
+        Self::Receipt,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Locate => "locate",
+            Self::GraphNode => "graph_node",
+            Self::Attempts => "attempts",
+            Self::Input => "input",
+            Self::ResultFacts => "result_facts",
+            Self::Conclusion => "conclusion",
+            Self::Environments => "environments",
+            Self::ProjectFacts => "project_facts",
+            Self::Receipt => "receipt",
+        }
+    }
+
+    /// The stable code of a refusal at this step.
+    const fn code(self) -> &'static str {
+        match self {
+            Self::Locate => "read_failed_locate",
+            Self::GraphNode => "read_failed_graph_node",
+            Self::Attempts => "read_failed_attempts",
+            Self::Input => "read_failed_input",
+            Self::ResultFacts => "read_failed_result_facts",
+            Self::Conclusion => "read_failed_conclusion",
+            Self::Environments => "read_failed_environments",
+            Self::ProjectFacts => "read_failed_project_facts",
+            Self::Receipt => "read_failed_receipt",
+        }
+    }
+
+    pub fn of(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|step| step.as_str() == name)
+    }
+
+    fn of_reason(reason: &str) -> Option<Self> {
+        Self::of(reason.strip_prefix(READ_FAILED)?)
+    }
+
+    /// The host's reason for a read refused at this step.
+    pub fn reason(self) -> String {
+        format!("{READ_FAILED}{}", self.as_str())
+    }
+
+    /// Not recoverable by waiting: it already recurred. The supervisor is
+    /// told once per task and step ([`notify_supervisor`]).
+    pub const fn rejection(self) -> Rejection {
+        Rejection {
+            class: FailureClass::Permanent,
+            code: self.code(),
+            required_action: READ_STEP_ACTION,
+        }
+    }
 }
 
 /// The rejection shown with an effect in run inspection.
@@ -637,5 +743,33 @@ mod tests {
         ] {
             assert_eq!(view(&json!({"cause": forged})), None);
         }
+    }
+
+    /// A read refused at a host step (task 89baa3bb) names that step in its
+    /// code and keeps a cause the inspection view and the supervisor's
+    /// finding accept; a step name the host does not know is not one.
+    #[test]
+    fn a_read_refused_at_a_step_names_the_step() {
+        for step in ReadStep::ALL {
+            let rejection = classify(Some(&step.reason()));
+            assert_eq!(rejection, step.rejection());
+            assert_eq!(rejection.class, FailureClass::Permanent);
+            assert!(!rejection.recoverable(), "{step:?}");
+            assert_eq!(rejection.code, format!("read_failed_{}", step.as_str()));
+            assert_eq!(ReadStep::of(step.as_str()), Some(step));
+            let receipt = json!({"cause": rejection.receipt()});
+            assert_eq!(view(&receipt), Some(view_of(&rejection)), "{step:?}");
+            assert_eq!(
+                rejection.supervisor_cause("work.read"),
+                format!(
+                    "playbook_command_refused:work.read:read_failed_{}",
+                    step.as_str()
+                )
+            );
+        }
+        assert_eq!(
+            classify(Some("playbook_read_failed:secret")).code,
+            "unclassified"
+        );
     }
 }
