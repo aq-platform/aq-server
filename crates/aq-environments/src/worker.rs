@@ -178,6 +178,102 @@ async fn admitted<S: Host<E>, E: IntoResponse>(State(host): State<S>, headers: H
 #[serde(deny_unknown_fields)]
 struct Ready {
     ready: Vec<String>,
+    /// The node's latest admitted-template check per digest. Absent (a
+    /// worker that sends only `ready`) is the same as an empty list: the
+    /// node has no check state, so any it reported before is cleared.
+    #[serde(default)]
+    checks: Vec<TemplateCheck>,
+}
+/// At most this many checks in one report (one per admitted digest).
+const MAX_CHECKS: usize = 256;
+/// One admitted template's check on the node, as the worker holds it.
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct TemplateCheck {
+    digest: String,
+    state: CheckState,
+    /// Why the check was not conclusive or failed; `null` for `pulled` and
+    /// `absent`.
+    #[serde(default)]
+    error_category: Option<ErrorCategory>,
+    /// When the node first saw this state for the digest (epoch ms).
+    first_seen_ms: i64,
+    /// When the node last saw it (epoch ms).
+    last_seen_ms: i64,
+    /// How many consecutive checks on the node gave this state.
+    repeat_count: i64,
+}
+#[derive(Debug, Deserialize, PartialEq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum CheckState {
+    Pulled,
+    Absent,
+    Uncertain,
+    Failed,
+}
+impl CheckState {
+    fn as_str(self) -> &'static str {
+        match self {
+            CheckState::Pulled => "pulled",
+            CheckState::Absent => "absent",
+            CheckState::Uncertain => "uncertain",
+            CheckState::Failed => "failed",
+        }
+    }
+}
+#[derive(Debug, Deserialize, PartialEq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum ErrorCategory {
+    BackendFailure,
+    NotFound,
+    Transport,
+    Other,
+}
+impl ErrorCategory {
+    fn as_str(self) -> &'static str {
+        match self {
+            ErrorCategory::BackendFailure => "backend_failure",
+            ErrorCategory::NotFound => "not_found",
+            ErrorCategory::Transport => "transport",
+            ErrorCategory::Other => "other",
+        }
+    }
+}
+fn is_digest(d: &str) -> bool {
+    d.strip_prefix("sha256:").is_some_and(|h| {
+        h.len() == 64
+            && h.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    })
+}
+/// Whether `checks` is a possible report: bounded, one per digest, with
+/// consistent times and an error category exactly for uncertain and failed.
+fn valid_checks(checks: &[TemplateCheck]) -> Result<(), String> {
+    if checks.len() > MAX_CHECKS {
+        return Err(format!("at most {MAX_CHECKS} checks in one report"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for c in checks {
+        if !is_digest(&c.digest) {
+            return Err("a check digest is sha256:<64 hex>".into());
+        }
+        if !seen.insert(c.digest.as_str()) {
+            return Err(format!("{} is checked twice", c.digest));
+        }
+        if c.first_seen_ms <= 0 || c.last_seen_ms < c.first_seen_ms {
+            return Err("a check has 0 < first_seen_ms <= last_seen_ms".into());
+        }
+        if c.repeat_count < 1 {
+            return Err("a check's repeat_count is at least 1".into());
+        }
+        let problem = matches!(c.state, CheckState::Uncertain | CheckState::Failed);
+        if problem != c.error_category.is_some() {
+            return Err(
+                "an uncertain or failed check names its error_category, and only then".into(),
+            );
+        }
+    }
+    Ok(())
 }
 async fn ready<S: Host<E>, E: IntoResponse>(
     State(host): State<S>,
@@ -186,6 +282,9 @@ async fn ready<S: Host<E>, E: IntoResponse>(
 ) -> Reply {
     let node = node(&host, &headers).await?;
     let report: Ready = parse(&body)?;
+    valid_checks(&report.checks).map_err(|e| refused(Error::BadRequest(e)))?;
+    let failed = |e| refused(internal("ready report", node, None, e));
+    let mut tx = host.as_ref().begin().await.map_err(failed)?;
     let kept: Value = sqlx::query_scalar(
         "INSERT INTO environment_ready(node_id,digests,reported_at,boot_id) \
          SELECT $1,COALESCE(jsonb_agg(DISTINCT template_digest ORDER BY template_digest),'[]'),now(), \
@@ -196,10 +295,56 @@ async fn ready<S: Host<E>, E: IntoResponse>(
     )
     .bind(node)
     .bind(&report.ready)
-    .fetch_one(host.as_ref())
+    .fetch_one(&mut *tx)
     .await
-    .map_err(|e| refused(internal("ready report", node, None, e)))?;
+    .map_err(failed)?;
+    checks(&mut tx, node, &report.checks)
+        .await
+        .map_err(failed)?;
+    tx.commit().await.map_err(failed)?;
     Ok(Json(json!({"ready": kept})).into_response())
+}
+/// Replaces the node's check states with `checks`, for admitted digests
+/// only (as `ready`). `reports` counts consecutive reports of the same state.
+async fn checks(
+    tx: &mut sqlx::PgConnection,
+    node: Uuid,
+    checks: &[TemplateCheck],
+) -> sqlx::Result<()> {
+    let digests: Vec<&str> = checks.iter().map(|c| c.digest.as_str()).collect();
+    let states: Vec<&str> = checks.iter().map(|c| c.state.as_str()).collect();
+    let categories: Vec<Option<&str>> = (checks.iter())
+        .map(|c| c.error_category.map(ErrorCategory::as_str))
+        .collect();
+    let first: Vec<i64> = checks.iter().map(|c| c.first_seen_ms).collect();
+    let last: Vec<i64> = checks.iter().map(|c| c.last_seen_ms).collect();
+    let repeats: Vec<i64> = checks.iter().map(|c| c.repeat_count).collect();
+    sqlx::query("DELETE FROM environment_template_checks WHERE node_id=$1 AND NOT digest=ANY($2)")
+        .bind(node)
+        .bind(&digests)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO environment_template_checks AS t\
+         (node_id,digest,state,error_category,first_seen_ms,last_seen_ms,repeat_count,reports,reported_at) \
+         SELECT $1,c.digest,c.state,c.category,c.first,c.last,c.repeats,1,now() \
+         FROM UNNEST($2::text[],$3::text[],$4::text[],$5::bigint[],$6::bigint[],$7::bigint[]) \
+              AS c(digest,state,category,first,last,repeats) \
+         WHERE EXISTS (SELECT 1 FROM environment_versions v WHERE v.template_digest=c.digest) \
+         ON CONFLICT(node_id,digest) DO UPDATE SET state=excluded.state,error_category=excluded.error_category,\
+         first_seen_ms=excluded.first_seen_ms,last_seen_ms=excluded.last_seen_ms,repeat_count=excluded.repeat_count,\
+         reports=CASE WHEN t.state=excluded.state THEN t.reports+1 ELSE 1 END,reported_at=excluded.reported_at",
+    )
+    .bind(node)
+    .bind(&digests)
+    .bind(&states)
+    .bind(&categories)
+    .bind(&first)
+    .bind(&last)
+    .bind(&repeats)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
 }
 
 type Claimed = (
@@ -548,4 +693,82 @@ async fn recorded(
         .map_err(failed)?;
     tx.commit().await.map_err(failed)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn digest(c: char) -> String {
+        format!("sha256:{}", c.to_string().repeat(64))
+    }
+
+    #[test]
+    fn a_report_with_only_ready_parses_with_no_checks() {
+        let body = json!({"ready": [digest('a')]}).to_string();
+        let report: Ready = serde_json::from_str(&body).unwrap();
+        assert_eq!(report.ready, vec![digest('a')]);
+        assert!(report.checks.is_empty());
+    }
+
+    #[test]
+    fn a_report_with_checks_parses_them_typed() {
+        let body = json!({"ready": [digest('a')], "checks": [
+            {"digest": digest('a'), "state": "pulled", "error_category": null,
+             "first_seen_ms": 1, "last_seen_ms": 2, "repeat_count": 1},
+            {"digest": digest('b'), "state": "uncertain", "error_category": "backend_failure",
+             "first_seen_ms": 10, "last_seen_ms": 90, "repeat_count": 11},
+        ]})
+        .to_string();
+        let report: Ready = serde_json::from_str(&body).unwrap();
+        assert_eq!(report.checks.len(), 2);
+        assert_eq!(report.checks[1].state, CheckState::Uncertain);
+        assert_eq!(
+            report.checks[1].error_category,
+            Some(ErrorCategory::BackendFailure)
+        );
+        assert_eq!(valid_checks(&report.checks), Ok(()));
+    }
+
+    #[test]
+    fn an_unknown_state_or_field_is_refused() {
+        let check = |state: &str| {
+            json!({"ready": [], "checks": [{"digest": digest('a'), "state": state,
+                "error_category": "transport", "first_seen_ms": 1, "last_seen_ms": 1, "repeat_count": 1}]})
+            .to_string()
+        };
+        assert!(serde_json::from_str::<Ready>(&check("failed")).is_ok());
+        assert!(serde_json::from_str::<Ready>(&check("broken")).is_err());
+        let extra = json!({"ready": [], "other": 1}).to_string();
+        assert!(serde_json::from_str::<Ready>(&extra).is_err());
+        let extra = json!({"ready": [], "checks": [{"digest": digest('a'), "state": "absent",
+            "first_seen_ms": 1, "last_seen_ms": 1, "repeat_count": 1, "note": "x"}]})
+        .to_string();
+        assert!(serde_json::from_str::<Ready>(&extra).is_err());
+    }
+
+    #[test]
+    fn inconsistent_checks_are_refused() {
+        let check = |state, category, first, last, repeats| TemplateCheck {
+            digest: digest('a'),
+            state,
+            error_category: category,
+            first_seen_ms: first,
+            last_seen_ms: last,
+            repeat_count: repeats,
+        };
+        let failed = Some(ErrorCategory::NotFound);
+        assert!(valid_checks(&[check(CheckState::Failed, None, 1, 1, 1)]).is_err());
+        assert!(valid_checks(&[check(CheckState::Pulled, failed, 1, 1, 1)]).is_err());
+        assert!(valid_checks(&[check(CheckState::Failed, failed, 2, 1, 1)]).is_err());
+        assert!(valid_checks(&[check(CheckState::Failed, failed, 1, 1, 0)]).is_err());
+        let twice = [
+            check(CheckState::Absent, None, 1, 1, 1),
+            check(CheckState::Absent, None, 1, 1, 1),
+        ];
+        assert!(valid_checks(&twice).is_err());
+        let mut bad = check(CheckState::Absent, None, 1, 1, 1);
+        bad.digest = "sha256:ABC".into();
+        assert!(valid_checks(&[bad]).is_err());
+    }
 }
