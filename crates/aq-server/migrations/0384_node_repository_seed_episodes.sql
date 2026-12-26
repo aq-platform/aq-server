@@ -14,4 +14,4 @@ ALTER TABLE node_repository_seeds
  ADD COLUMN seeding_exclusions BIGINT NOT NULL DEFAULT 0 CHECK (seeding_exclusions >= 0),
  ADD COLUMN first_excluded_at TIMESTAMPTZ,
  ADD COLUMN last_excluded_at TIMESTAMPTZ;
-UPDATE meta SET value='383' WHERE key='state_format_version';
+UPDATE meta SET value='384' WHERE key='state_format_version';

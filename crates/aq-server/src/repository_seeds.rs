@@ -11,10 +11,9 @@
 //! episode (when it started seeding and became ready) derived from successive
 //! reports. Routing reads it: a repository the node reports as still seeding
 //! is not admissible on that node (each such skip is counted on the episode),
-//! and a
-//! node that does not report it ready yields to an eligible peer that does
-//! for a bounded time ([`poll_gate`], read by the offer poll). The swarm page
-//! shows it per node.
+//! and a node that does not report it ready yields to an eligible peer that
+//! does for a bounded time ([`poll_gate`], read by the offer poll). The swarm
+//! page shows it per node.
 use crate::AppState;
 use crate::admin_api::ApiJson;
 use crate::error::{AppError, db};

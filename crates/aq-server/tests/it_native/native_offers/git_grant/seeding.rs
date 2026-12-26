@@ -514,8 +514,8 @@ async fn dropping_or_reseeding_a_repository_starts_a_new_episode() {
 /// The node's readiness row for `repository`, as the swarm page reads it.
 async fn readiness(c: &Case, repository: Uuid) -> aq_server::repository_seeds::Readiness {
     let mut conn = c.env.env.pool.acquire().await.unwrap();
-    let node = c.env.env.node;
-    let rows = aq_server::repository_seeds::current(&mut conn, &[node], Some(repository));
+    let nodes = [c.env.env.node];
+    let rows = aq_server::repository_seeds::current(&mut conn, &nodes, Some(repository));
     rows.await.unwrap().pop().unwrap()
 }
 async fn attempts_on_node(c: &Case) -> i64 {
