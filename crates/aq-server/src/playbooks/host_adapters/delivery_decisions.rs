@@ -99,7 +99,74 @@ impl DeliverySettlement for ServerSettlement {
         .fetch_all(&self.0.store.pool)
         .await?)
     }
+    /// Task 706e4c5a: [`aq_delivery::commands::open_after_closed_pull_request`]
+    /// for each held result, at its project's current target. One result's
+    /// failure is logged and does not stop the others; the next pass retries it.
+    async fn reopen_closed_pull_requests(&self, now_ms: i64) -> Result<Vec<Uuid>> {
+        use super::delivery_commands::{DeliveryOps, ServerDelivery};
+        use aq_delivery::commands::{closed_pull_request_holds, open_after_closed_pull_request};
+        let pool = &self.0.store.pool;
+        let holds = closed_pull_request_holds(pool, CLOSED_PULL_REQUEST_BATCH)
+            .await
+            .map_err(|error| {
+                tracing::warn!(?error, "closed pull request holds not read");
+                Error::Unknown
+            })?;
+        if holds.is_empty() {
+            return Ok(Vec::new());
+        }
+        let operations = ServerDelivery::new(self.0.clone());
+        let Some(delivery) = operations.commands().await else {
+            return Ok(Vec::new());
+        };
+        let mut cleared = Vec::new();
+        for hold in holds {
+            let Ok(Some(target)) = operations.target(hold.project_id).await else {
+                continue;
+            };
+            let identity = {
+                let mut conn = pool.acquire().await?;
+                aq_delivery::retained_publication::identity(
+                    &mut conn,
+                    hold.project_id,
+                    hold.report_id,
+                    &hold.revision,
+                    hold.repository_id,
+                )
+                .await
+            };
+            let receipt = match identity {
+                Ok(id) => {
+                    open_after_closed_pull_request(
+                        pool,
+                        &delivery,
+                        &target,
+                        &id,
+                        hold.previous_pull_request,
+                        now_ms,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
+            match receipt {
+                Ok(receipt) if receipt["state"] == "opened" => {
+                    tracing::info!(result = %hold.report_id, previous = hold.previous_pull_request,
+                        number = %receipt["number"], "fresh pull request opened for a closed one");
+                    cleared.push(hold.report_id);
+                }
+                Ok(receipt) => tracing::info!(result = %hold.report_id,
+                    previous = hold.previous_pull_request, reason = %receipt["reason"],
+                    "no fresh pull request for a closed one"),
+                Err(error) => tracing::warn!(result = %hold.report_id, ?error,
+                    "fresh pull request for a closed one deferred"),
+            }
+        }
+        Ok(cleared)
+    }
 }
+/// Held results [`ServerSettlement::reopen_closed_pull_requests`] takes per pass.
+const CLOSED_PULL_REQUEST_BATCH: i64 = 8;
 fn repair_return(reason: &str) -> bool {
     matches!(reason, "checks_failed" | "merge_conflict")
 }

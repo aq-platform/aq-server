@@ -54,6 +54,7 @@ mod requests;
 #[cfg(feature = "research_loops")]
 mod research;
 pub(in crate::playbooks) mod routing;
+mod self_healing;
 mod work;
 pub use delivery_commands::{DeliveryOps, ServerDelivery};
 pub use delivery_decisions::{DeliverySettlement, ServerSettlement};
@@ -356,6 +357,11 @@ impl Service {
                 && aq_playbook_host::research_command(self.registry(), name).is_some() =>
             {
                 self.research_command(owner, command).await
+            }
+            name if aq_playbook_host::SELF_HEALING_COMMANDS.contains(&name)
+                && aq_playbook_host::self_healing_command(self.registry(), name).is_some() =>
+            {
+                self.self_healing_command(owner, command).await
             }
             _ => Err(Error::Invalid),
         }
