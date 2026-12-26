@@ -163,11 +163,33 @@ impl Rerun {
 /// after an earlier `task.retry` reran it; its id is that hold code.
 const DELIVERY_RERUN_REHOLD: &str = "delivery_rerun_rehold";
 
+/// Whether the store records when a retry reran a held result (migration
+/// 0387, task d5ee42e1): a test store at an older format has no such column.
+fn records_retry(_state: &AppState) -> bool {
+    #[cfg(feature = "test-support")]
+    {
+        const RETRY_REFRESH_FORMAT: u32 = 387;
+        if _state
+            .store
+            .fixture_profile
+            .is_some_and(|v| v < RETRY_REFRESH_FORMAT)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// The result of `task` that delivery holds while its attempt keeps the
 /// task, marked to be announced again: its hold digest is cleared, so the
 /// next delivery pass sees its facts as moved (within `decision_repeat_ms`).
-/// The owner's retry starts the task's repair-return count again.
-async fn rerun_held_delivery(state: &AppState, task: Uuid) -> Result<Option<Rerun>> {
+/// The owner's retry starts the task's repair-return count again. It also
+/// records the retry on the hold (`retried_at_ms`): while the result stays
+/// held, its check waits merge the protected target's current head into the
+/// task branch when the recorded required checks failed on a head that lacks
+/// it, and wait for the checks on that new head instead of answering the old
+/// failure again (`aq_delivery::commands::Refresh::retried`).
+async fn rerun_held_delivery(state: &AppState, task: Uuid, now: u64) -> Result<Option<Rerun>> {
     let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
     // Delivery decided again since an earlier retry reran this result (its digest is set
     // again) and holds it for the reason that retry's receipt named.
@@ -195,6 +217,14 @@ async fn rerun_held_delivery(state: &AppState, task: Uuid) -> Result<Option<Reru
         .execute(&mut *tx)
         .await
         .map_err(crate::error::db)?;
+    if records_retry(state) {
+        sqlx::query("UPDATE delivery_decisions SET retried_at_ms=$2 WHERE result_id=$1")
+            .bind(result)
+            .bind(i64::try_from(now).unwrap_or(i64::MAX).max(1))
+            .execute(&mut *tx)
+            .await
+            .map_err(crate::error::db)?;
+    }
     sqlx::query("UPDATE delivery_tasks SET returns=0 WHERE task_id=$1")
         .bind(task)
         .execute(&mut *tx)
@@ -1166,7 +1196,7 @@ async fn execute(
         if !p.fresh
             && !worker_repair
             && !offline_release
-            && let Some(rerun) = rerun_held_delivery(state, task).await?
+            && let Some(rerun) = rerun_held_delivery(state, task, now).await?
         {
             return Ok(rerun.outcome());
         }

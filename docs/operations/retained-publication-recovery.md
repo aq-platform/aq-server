@@ -823,6 +823,62 @@ conditions and CI on the exact amended revision and synced main. Only an
 explicit, authorized review can accept the correction. A merge elsewhere
 does not prove that the conditions on the old revision were satisfied.
 
+## A retry whose recorded checks predate main
+
+Task d5ee42e1 (task 2730928f, PR #1027, result a8412dd4): the result failed
+only the LFS custody smoke test on 23 December. Main fixed that test later,
+but `task.retry` only reran delivery, and the rerun's check wait read the
+same failed checks of the same head again. Without manual Git work, the
+result could never be delivered.
+
+`task.retry` on a held result still starts no agent. It now also records the
+retry on the hold (`delivery_decisions.retried_at_ms`, migration 0387). While
+the result stays held, the host freezes `refresh.retried` into each of its
+check waits (`with_refresh`). The wait
+(`aq_delivery::commands::Delivery::await_checks_step`) decides as follows when
+GitHub reports the required checks **failed** on an open pull request at the
+retained head, or at a head AQ recorded as its refresh:
+
+- **The head lacks the protected target's current head.** GitHub's comparison
+  of the base head with the pull request head is `behind_by > 0`, so the
+  checks ran before main moved. The wait does not answer `failed`. It asks
+  GitHub to update the branch (`update-branch` with `expected_head_sha`).
+  This uses the same branch refresh, refresh slot and record
+  (`delivery_branch_refreshes`) as a green pull request that is behind main.
+  GitHub merges main into the task branch as a new commit. Nothing is
+  force-pushed, and the retained commit is not rewritten. The wait accepts the
+  new head only when its parents are exactly the retained head and the base
+  head, then waits for the required checks on that exact head. Green checks
+  answer `passed`, and the merge is pinned to that head (`pull_request_head`).
+  It goes through the merge queue and settlement like any green result.
+  Failed checks answer `failed`. The hold's evidence in `task.work` and in
+  the supervisor's hold notice names the merged head, main's head and the
+  failed checks. A head that falls behind again is
+  refreshed from itself, at most once for each pair of head and base.
+- **The head already contains main's head** (no change on the target since).
+  The checks are current, and the wait answers them as before.
+- **No retry recorded**, or GitHub's comparison fails with a definite error.
+  The checks decide as before. A transient read error decides nothing, and
+  the wait looks again.
+
+AQ does not resolve a content conflict. When GitHub refuses the branch
+update, the wait answers `conflict` and records the diagnostic
+`stale_checks_conflict`. A scratch `git merge-tree` of the two commits,
+read-only, lists the conflicting paths. The diagnostic's detail names main's
+head, the retained head, the failed checks and the paths (at most 50). The
+delivery document's existing conflict path then returns the task to its
+agent on the same task (`work.return` with `merge_conflict` and
+`update_from_main`). The return posts a system task comment
+(`aq.stale-checks-conflict/<result>`) with the same text. The next attempt
+starts from the retained task branch and merges main itself. The original
+result keeps its retained commit, publication and pull request. The task
+branch stays at the retained head.
+
+To check the state, read `task.work` for the held result. `delivery_branch_refreshes` holds the refresh for the retained head:
+`from_head` is the retained head, `base_head` is main and `merged_head` is
+the new head. The check wait's `answer_note` carries any
+`stale_checks_conflict` detail.
+
 ## A held result after task.retry released its attempt
 
 `task.retry` can release the attempt whose result a delivery hold names. The

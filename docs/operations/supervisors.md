@@ -110,6 +110,21 @@ A `returns_exhausted` hold is also announced once its count is under
 `project.<id>.delivery.max_returns`. `task.retry` on a held result runs delivery again
 without starting an agent.
 
+When the held result's required checks failed on a head that does not
+contain the current head of the protected target (main moved after the
+checks ran, for example to fix a flaky smoke test), the rerun does not read
+those old results again. Its check wait merges current main into the task
+branch as a new commit (GitHub's branch update; no force-push, and the
+retained commit is not rewritten) and waits for the required checks on that
+new head. Green checks go on to the merge queue and settlement like any green
+result. Failed checks hold the result again, and the hold names the new head
+and the failed checks. If main does not merge in, nothing is resolved: the
+wait answers `conflict`, delivery returns the task to its agent with
+`update_from_main`, and a task comment names main's head, the retained commit
+and the conflicting paths. The retained result and its branch are unchanged.
+Checks that ran on a head that already contains main's head are read as
+before. Details: [stale checks after a retry](retained-publication-recovery.md#a-retry-whose-recorded-checks-predate-main).
+
 For longer repairs, link a real prerequisite with `task.dependency.add` in the
 same project or `task.dependency.cross_project.add` for another project. Both
 accept a task held by a stopped or finished attempt, including `result_ready`
