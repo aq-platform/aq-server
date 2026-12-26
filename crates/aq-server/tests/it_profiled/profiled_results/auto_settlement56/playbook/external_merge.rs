@@ -646,6 +646,8 @@ async fn external_merge_supersedes_an_unissued_first_publication() {
     assert_eq!(count, 0);
 }
 
+#[path = "external_merge/paused_merge.rs"]
+mod paused_merge;
 #[path = "external_merge/renumbered.rs"]
 mod renumbered;
 #[path = "external_merge/stuck_merge.rs"]

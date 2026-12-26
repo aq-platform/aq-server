@@ -3,6 +3,9 @@
 //! name a merge, a deploy or a task (`until`); a pending owner question belongs to its task.
 //! [`sweep`] runs on the minute tick beside the supervisor digest: it ends each pause and
 //! withdraws each hold whose event has happened, and closes the questions of closed tasks.
+//! A pause that waits for a merge delivery has not recorded reads the merge on the forge, and
+//! a pause that ends on a merge of the task's own retained result settles the task from it
+//! ([`merged`], task 20618c9d).
 use crate::{
     AppState,
     error::{AppError, db},
@@ -12,6 +15,8 @@ use aq_machine_control::holds;
 use aq_row_retention::TaskState;
 use serde_json::Value;
 use uuid::Uuid;
+
+mod merged;
 
 /// The most pending questions one sweep checks against Graph, oldest first.
 const QUESTIONS: i64 = 256;
@@ -98,11 +103,19 @@ pub async fn sweep(state: &AppState) -> (u64, u64, u64) {
         .unwrap_or_default()
     {
         let ended = async {
-            let Some(happened) = happened(state, &until).await? else {
-                return Ok::<_, AppError>(false);
+            let happened = match happened(state, &until).await? {
+                Some(happened) => happened,
+                None => match merged::observed(state, (project, task), &until).await? {
+                    Some(happened) => happened,
+                    None => return Ok::<_, AppError>(false),
+                },
             };
             let ended = holds::pause_ended(pool, (project, task), &until, &happened, now).await;
-            ended.map_err(|_| AppError::Internal)
+            let ended = ended.map_err(|_| AppError::Internal)?;
+            if ended && let Some(decision) = merged::settle(state, project, task).await {
+                tracing::info!(%task, decision, "the merge a pause waited for settled its result");
+            }
+            Ok(ended)
         };
         match ended.await {
             Ok(ended) => pauses += u64::from(ended),
@@ -135,6 +148,28 @@ pub async fn sweep(state: &AppState) -> (u64, u64, u64) {
         Err(error) => tracing::warn!(?error, "questions of closed tasks not closed"),
     }
     (pauses, delivery_holds, questions)
+}
+
+/// Task 20618c9d: before `task.resume` ends `task`'s pause, the merge of its retained result.
+/// When the forge shows the task branch's pull request merged at exactly the retained head, the
+/// merge is recorded for the result (which then never gets a replacement attempt). Returns the
+/// merged pull request; a forge that cannot be read is logged and leaves the resume as it was.
+pub(crate) async fn merged_before_resume(
+    state: &AppState,
+    project: Uuid,
+    task: Uuid,
+) -> Option<u64> {
+    merged::record(state, project, task, None)
+        .await
+        .inspect_err(|error| tracing::warn!(%task, ?error, "merge of the resumed task not read"))
+        .ok()
+        .flatten()
+}
+
+/// Settles `task`'s retained result from its recorded merge once nothing holds it: the
+/// decision on the result afterwards (`completed` when the task is complete).
+pub(crate) async fn settle_merged(state: &AppState, project: Uuid, task: Uuid) -> Option<String> {
+    merged::settle(state, project, task).await
 }
 
 /// A pending question whose task is closed, retired or deleted in Graph is closed: nobody is
