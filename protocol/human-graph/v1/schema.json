@@ -3542,8 +3542,6 @@
         ],
         "if": {
           "properties": {
-          "label": { "type": "string", "minLength": 1 },
-          "ends_when": { "type": "string", "minLength": 1 },
             "code": {
               "const": "owner_retry_evidence_wait_expired"
             }
@@ -3551,8 +3549,6 @@
         },
         "then": {
           "properties": {
-          "label": { "type": "string", "minLength": 1 },
-          "ends_when": { "type": "string", "minLength": 1 },
             "blocker_owner": {
               "const": "aq_operator"
             },
@@ -3568,8 +3564,6 @@
         },
         "else": {
           "properties": {
-          "label": { "type": "string", "minLength": 1 },
-          "ends_when": { "type": "string", "minLength": 1 },
             "wake_condition": {
               "not": {
                 "const": "original_retry_evidence_reviewed"
