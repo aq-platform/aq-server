@@ -42,4 +42,4 @@ CREATE TABLE deadline_expired_settlements (
 );
 CREATE INDEX deadline_expired_settlements_task ON deadline_expired_settlements(task_id);
 SET LOCAL lock_timeout TO DEFAULT;
-UPDATE meta SET value='382' WHERE key='state_format_version';
+UPDATE meta SET value='383' WHERE key='state_format_version';
