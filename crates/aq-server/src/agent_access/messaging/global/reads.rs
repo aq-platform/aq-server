@@ -44,6 +44,11 @@ pub(super) struct Page {
     before: Option<String>,
     after: Option<String>,
     limit: Option<u8>,
+    /// Opt-in: owner items report the supervisor's acknowledgement in
+    /// `agent_receipt` and `host_delivery`. Without it they keep the original
+    /// fixed `not_attempted`/null values that earlier dashboards validate.
+    #[serde(default)]
+    agent_receipts: bool,
 }
 #[derive(Serialize)]
 struct Human {
@@ -71,7 +76,14 @@ struct Message {
     attachments: Vec<attachments::Descriptor>,
     logical_admission: &'static str,
     host_delivery: &'static str,
-    agent_receipt: Option<Value>,
+    agent_receipt: Option<AgentReceipt>,
+}
+/// The supervisor's acknowledgement of an owner message (`message.ack`, or a
+/// body read, which acknowledges as `read`).
+#[derive(Serialize)]
+struct AgentReceipt {
+    disposition: String,
+    acknowledged_at_ms: u64,
 }
 #[derive(Serialize)]
 struct SupervisorAuthor {
@@ -118,7 +130,7 @@ pub(super) struct History {
     next_cursor: Option<String>,
     has_more: bool,
 }
-fn message(row: sqlx::postgres::PgRow, id: Uuid) -> Result<Message> {
+fn message(row: sqlx::postgres::PgRow, id: Uuid, receipts: bool) -> Result<Message> {
     let sender: Value = row.get("sender");
     let recipient_value: Value = row.get("recipient");
     let thread: Uuid = row.get("thread_id");
@@ -151,6 +163,11 @@ fn message(row: sqlx::postgres::PgRow, id: Uuid) -> Result<Message> {
     {
         return Err(unavailable());
     }
+    let (host_delivery, agent_receipt) = if receipts {
+        delivery(&row)?
+    } else {
+        ("not_attempted", None)
+    };
     Ok(Message {
         message_id,
         thread_id: thread,
@@ -167,9 +184,35 @@ fn message(row: sqlx::postgres::PgRow, id: Uuid) -> Result<Message> {
         context,
         attachments,
         logical_admission: "queued",
-        host_delivery: "not_attempted",
-        agent_receipt: None,
+        host_delivery,
+        agent_receipt,
     })
+}
+/// What the owner sees of an owner message after admission: `delivered` once
+/// the supervisor's inbox page returned it or the supervisor acknowledged it,
+/// with the acknowledgement itself as the agent receipt.
+fn delivery(row: &sqlx::postgres::PgRow) -> Result<(&'static str, Option<AgentReceipt>)> {
+    let disposition: Option<String> = row.get("receipt_disposition");
+    let at: Option<i64> = row.get("receipt_at_ms");
+    let receipt = match (disposition, at) {
+        (Some(disposition), Some(at)) if matches!(disposition.as_str(), "received" | "read") => {
+            Some(AgentReceipt {
+                disposition,
+                acknowledged_at_ms: u64::try_from(at).map_err(|_| unavailable())?,
+            })
+        }
+        (None, None) => None,
+        _ => return Err(unavailable()),
+    };
+    let delivered = receipt.is_some() || row.get::<bool, _>("delivered");
+    Ok((
+        if delivered {
+            "delivered"
+        } else {
+            "not_attempted"
+        },
+        receipt,
+    ))
 }
 /// A position in the merged conversation order. An owner message at mailbox
 /// cursor `c` is `(c, 0)`, rendered `"c"`. A supervisor reply is
@@ -221,6 +264,7 @@ async fn history_items(
     through: i64,
     limit: u8,
     forward: bool,
+    receipts: bool,
 ) -> Result<Vec<(Position, Item)>> {
     let mailbox = key(id)?;
     // Exclusive bound in the merged order; both streams are filtered by the
@@ -229,9 +273,9 @@ async fn history_items(
     // Owner mail only: agent-sent supervisor mail (bold-stone-51) is not yet
     // rendered to humans; it reaches the supervisor through dispatch.
     let human_sql = if forward {
-        "SELECT m.*,c.refs AS context_refs,{descriptors} AS attachment_items FROM mailbox_messages m LEFT JOIN global_supervisor_message_context c ON c.message_id=m.message_id WHERE m.mailbox_key=$1 AND m.sender->>'kind'='owner' AND (m.cursor,0::bigint)>($2,$3) AND m.cursor<=$4 ORDER BY m.cursor LIMIT $5"
+        "SELECT m.*,c.refs AS context_refs,{descriptors} AS attachment_items,r.disposition AS receipt_disposition,r.acknowledged_at_ms AS receipt_at_ms,COALESCE(m.cursor<=s.delivered_cursor,false) AS delivered FROM mailbox_messages m LEFT JOIN global_supervisor_message_context c ON c.message_id=m.message_id LEFT JOIN supervisor_inbox_receipts r ON r.message_id=m.message_id LEFT JOIN supervisor_sessions s ON s.conversation_id=m.thread_id WHERE m.mailbox_key=$1 AND m.sender->>'kind'='owner' AND (m.cursor,0::bigint)>($2,$3) AND m.cursor<=$4 ORDER BY m.cursor LIMIT $5"
     } else {
-        "SELECT m.*,c.refs AS context_refs,{descriptors} AS attachment_items FROM mailbox_messages m LEFT JOIN global_supervisor_message_context c ON c.message_id=m.message_id WHERE m.mailbox_key=$1 AND m.sender->>'kind'='owner' AND (m.cursor,0::bigint)<($2,$3) AND m.cursor<=$4 ORDER BY m.cursor DESC LIMIT $5"
+        "SELECT m.*,c.refs AS context_refs,{descriptors} AS attachment_items,r.disposition AS receipt_disposition,r.acknowledged_at_ms AS receipt_at_ms,COALESCE(m.cursor<=s.delivered_cursor,false) AS delivered FROM mailbox_messages m LEFT JOIN global_supervisor_message_context c ON c.message_id=m.message_id LEFT JOIN supervisor_inbox_receipts r ON r.message_id=m.message_id LEFT JOIN supervisor_sessions s ON s.conversation_id=m.thread_id WHERE m.mailbox_key=$1 AND m.sender->>'kind'='owner' AND (m.cursor,0::bigint)<($2,$3) AND m.cursor<=$4 ORDER BY m.cursor DESC LIMIT $5"
     };
     let fetch = i64::from(limit) + 1;
     let human_sql = human_sql.replace("{descriptors}", attachments::DESCRIPTORS);
@@ -247,7 +291,7 @@ async fn history_items(
         .into_iter()
         .map(|row| {
             let position = (row.get("cursor"), 0);
-            message(row, id).map(|m| (position, m))
+            message(row, id, receipts).map(|m| (position, m))
         })
         .collect::<Result<Vec<_>>>()?;
     let mut humans = humans
@@ -445,7 +489,16 @@ pub(super) async fn history(
                 .map_err(db)?;
         through.max(anchored.unwrap_or(0))
     };
-    let mut merged = history_items(&mut tx, id, bound, through, limit, forward).await?;
+    let mut merged = history_items(
+        &mut tx,
+        id,
+        bound,
+        through,
+        limit,
+        forward,
+        page.agent_receipts,
+    )
+    .await?;
     tx.commit().await.map_err(db)?;
     // Enrichment is optional. Never make durable history depend on Graph,
     // and never resolve against a partial catalog after a failed read.
