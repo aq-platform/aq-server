@@ -33,6 +33,7 @@ mod dispatch;
 #[cfg(feature = "scoped_playbooks")]
 mod new_artifact;
 mod published;
+mod read_closures;
 mod refusal;
 mod scheduling;
 

@@ -846,6 +846,11 @@ async fn disabled_and_missing_roles_hold_their_tasks(x: &Fixture, review: Uuid, 
     assert_eq!(held["readiness"]["state"], "held", "{held}");
     let reason = &held["readiness"]["reasons"][0];
     assert_eq!(reason["code"], "role_disabled");
+    assert_eq!(reason["label"], "Task role unavailable");
+    assert_eq!(
+        reason["ends_when"],
+        "The hold ends when the role is enabled or the task uses an available role."
+    );
     assert_eq!(reason["role"], "reviewer");
     assert_eq!(
         reason["message"],

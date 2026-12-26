@@ -2965,6 +2965,8 @@
         "type": "object",
         "description": "The current Context or ancestry observation is incomplete; unknown readiness always includes this reason.",
         "properties": {
+          "label": { "type": "string", "minLength": 1 },
+          "ends_when": { "type": "string", "minLength": 1 },
           "code": {
             "const": "context_truncated"
           },
@@ -2983,6 +2985,8 @@
         "type": "object",
         "description": "Why a task whose holding attempt no longer runs is still held, or (task_held) why AQ does not offer the task.",
         "properties": {
+          "label": { "type": "string", "minLength": 1 },
+          "ends_when": { "type": "string", "minLength": 1 },
           "code": {
             "enum": [
               "cancelled_attempt_holds_task",
@@ -3405,6 +3409,8 @@
         "type": "object",
         "description": "Why AQ does not offer an active task because of its role (spec 0014 §5.5): the effective role is disabled, or the active roles no longer hold it.",
         "properties": {
+          "label": { "type": "string", "minLength": 1 },
+          "ends_when": { "type": "string", "minLength": 1 },
           "code": {
             "enum": [
               "role_disabled",
@@ -3432,6 +3438,8 @@
         "type": "object",
         "description": "An unanswered owner question that blocks replacement of the task's attempt.",
         "properties": {
+          "label": { "type": "string", "minLength": 1 },
+          "ends_when": { "type": "string", "minLength": 1 },
           "code": {
             "const": "owner_question_pending"
           },
@@ -3463,6 +3471,8 @@
         "type": "object",
         "description": "An original owner retry approval awaiting its automatic check or escalated after verification expired.",
         "properties": {
+          "label": { "type": "string", "minLength": 1 },
+          "ends_when": { "type": "string", "minLength": 1 },
           "code": {
             "enum": [
               "owner_retry_pending",
@@ -3570,6 +3580,8 @@
         "type": "object",
         "description": "The recovery a stopped or closed holding attempt waits for, or a granted attempt whose agent did not start within its launch deadline (launch_overdue: AQ ends it as not started and reoffers the task; node_id is the node it was granted to).",
         "properties": {
+          "label": { "type": "string", "minLength": 1 },
+          "ends_when": { "type": "string", "minLength": 1 },
           "code": {
             "enum": [
               "closure_does_not_prove_nonstart",
@@ -3627,6 +3639,8 @@
         "type": "object",
         "description": "The next supervisor observation of the current hold. AQ evaluates retry authorization independently.",
         "properties": {
+          "label": { "type": "string", "minLength": 1 },
+          "ends_when": { "type": "string", "minLength": 1 },
           "code": {
             "const": "supervisor_hold_followup"
           },
@@ -3839,6 +3853,8 @@
       "HumanDeliveryHoldReason": {
         "type": "object",
         "properties": {
+          "label": { "type": "string", "minLength": 1 },
+          "ends_when": { "type": "string", "minLength": 1 },
           "code": { "const": "delivery_admission_held" },
           "hold_id": { "type": "string", "format": "uuid" },
           "mode": { "enum": ["publish", "queue"] },
@@ -3854,6 +3870,8 @@
         "type": "object",
         "description": "AQ's merge gate withdrew this task's pull request from the merge queue (GitHub reports a manual removal); not an owner or supervisor dequeue.",
         "properties": {
+          "label": { "type": "string", "minLength": 1 },
+          "ends_when": { "type": "string", "minLength": 1 },
           "code": { "const": "aq_merge_gate_withdrawal" },
           "blocker_owner": { "const": "aq_delivery" },
           "hold_code": { "type": "string", "minLength": 1, "maxLength": 128 },
@@ -3879,6 +3897,8 @@
         "type": "object",
         "description": "The next action on a stopped attempt's recorded result, including delivery and Graph settlement.",
         "properties": {
+          "label": { "type": "string", "minLength": 1 },
+          "ends_when": { "type": "string", "minLength": 1 },
           "return_fallback": {
             "$ref": "#/components/schemas/HumanReturnHarnessFallback"
           },
@@ -3981,6 +4001,8 @@
         "type": "object",
         "description": "Why AQ does not offer an active task because of its level (spec 0014 §5.2): no intelligence profile has the id of the class the task was routed to, or of the project's default.",
         "properties": {
+          "label": { "type": "string", "minLength": 1 },
+          "ends_when": { "type": "string", "minLength": 1 },
           "code": {
             "enum": [
               "level_missing"
@@ -4007,6 +4029,8 @@
         "type": "object",
         "description": "A recent scheduler observation for an eligible task waiting for admission.",
         "properties": {
+          "label": { "type": "string", "minLength": 1 },
+          "ends_when": { "type": "string", "minLength": 1 },
           "code": {
             "enum": [
               "swarm_concurrency_limit_reached",
@@ -4039,6 +4063,8 @@
         "type": "object",
         "description": "No enrolled node with a current inventory advertises any of the harnesses required by the task's route.",
         "properties": {
+          "label": { "type": "string", "minLength": 1 },
+          "ends_when": { "type": "string", "minLength": 1 },
           "code": {
             "const": "harness_unavailable"
           },
@@ -4136,6 +4162,8 @@
           {
             "type": "object",
             "properties": {
+              "label": { "type": "string", "minLength": 1 },
+              "ends_when": { "type": "string", "minLength": 1 },
               "code": {
                 "enum": [
                   "startup_over_limit"
@@ -4168,6 +4196,8 @@
                 "items": {
                   "type": "object",
                   "properties": {
+              "label": { "type": "string", "minLength": 1 },
+              "ends_when": { "type": "string", "minLength": 1 },
                     "source": {
                       "type": "string",
                       "minLength": 1,
@@ -4215,6 +4245,8 @@
           {
             "type": "object",
             "properties": {
+              "label": { "type": "string", "minLength": 1 },
+              "ends_when": { "type": "string", "minLength": 1 },
               "code": {
                 "const": "delivery_ancestry_wait"
               },
@@ -4223,6 +4255,8 @@
                   {
                     "type": "object",
                     "properties": {
+              "label": { "type": "string", "minLength": 1 },
+              "ends_when": { "type": "string", "minLength": 1 },
                       "reason": {
                         "enum": [
                           "graph_context_incomplete",
@@ -4240,6 +4274,8 @@
                   {
                     "type": "object",
                     "properties": {
+              "label": { "type": "string", "minLength": 1 },
+              "ends_when": { "type": "string", "minLength": 1 },
                       "reason": {
                         "const": "main_sync_failed"
                       },
@@ -4256,6 +4292,8 @@
                   {
                     "type": "object",
                     "properties": {
+              "label": { "type": "string", "minLength": 1 },
+              "ends_when": { "type": "string", "minLength": 1 },
                       "reason": {
                         "enum": [
                           "prerequisite_incomplete",
@@ -4276,6 +4314,8 @@
                   {
                     "type": "object",
                     "properties": {
+              "label": { "type": "string", "minLength": 1 },
+              "ends_when": { "type": "string", "minLength": 1 },
                       "reason": {
                         "enum": [
                           "ancestry_unavailable",
@@ -4324,6 +4364,8 @@
           {
             "type": "object",
             "properties": {
+              "label": { "type": "string", "minLength": 1 },
+              "ends_when": { "type": "string", "minLength": 1 },
               "code": {
                 "enum": [
                   "platform_text_missing",
@@ -4354,6 +4396,8 @@
           {
             "type": "object",
             "properties": {
+              "label": { "type": "string", "minLength": 1 },
+              "ends_when": { "type": "string", "minLength": 1 },
               "code": {
                 "enum": [
                   "environment_missing_capability"
@@ -4392,6 +4436,8 @@
           {
             "type": "object",
             "properties": {
+              "label": { "type": "string", "minLength": 1 },
+              "ends_when": { "type": "string", "minLength": 1 },
               "code": {
                 "enum": [
                   "no_node_has_environment"
@@ -4421,6 +4467,8 @@
           {
             "type": "object",
             "properties": {
+              "label": { "type": "string", "minLength": 1 },
+              "ends_when": { "type": "string", "minLength": 1 },
               "code": {
                 "const": "source_observation"
               },
@@ -4469,6 +4517,8 @@
           {
             "type": "object",
             "properties": {
+              "label": { "type": "string", "minLength": 1 },
+              "ends_when": { "type": "string", "minLength": 1 },
               "code": { "const": "route_approval_missing" },
               "message": { "type": "string", "maxLength": 512 },
               "recorded_at_ms": { "type": "integer" }
@@ -4479,6 +4529,8 @@
           {
             "type": "object",
             "properties": {
+              "label": { "type": "string", "minLength": 1 },
+              "ends_when": { "type": "string", "minLength": 1 },
               "code": { "const": "route_tool_unavailable" },
               "tool": { "enum": ["checkout_write", "git_history", "postgres_17", "browser"] },
               "message": { "type": "string", "maxLength": 512 },
@@ -4490,6 +4542,8 @@
           {
             "type": "object",
             "properties": {
+              "label": { "type": "string", "minLength": 1 },
+              "ends_when": { "type": "string", "minLength": 1 },
               "code": { "const": "node_opencode_route_unavailable" },
               "node_id": { "type": "string", "format": "uuid" },
               "provider": { "type": "string", "minLength": 1 },
@@ -4504,6 +4558,8 @@
             "type": "object",
             "description": "The hosted workspace needs Git Home and a multi-UID rootless DockerLocal worker with the PostgreSQL 17 template ready on its current boot.",
             "properties": {
+              "label": { "type": "string", "minLength": 1 },
+              "ends_when": { "type": "string", "minLength": 1 },
               "code": {
                 "const": "hosted_workspace_capacity_unavailable"
               },
@@ -4525,6 +4581,8 @@
           {
             "type": "object",
             "properties": {
+              "label": { "type": "string", "minLength": 1 },
+              "ends_when": { "type": "string", "minLength": 1 },
               "code": {
                 "enum": [
                   "environment_workers_ineligible"
@@ -4538,6 +4596,8 @@
               "capacity": {
                 "type": "object",
                 "properties": {
+              "label": { "type": "string", "minLength": 1 },
+              "ends_when": { "type": "string", "minLength": 1 },
                   "reporting_nodes": {
                     "type": "integer",
                     "minimum": 1
@@ -4596,6 +4656,8 @@
           {
             "type": "object",
             "properties": {
+              "label": { "type": "string", "minLength": 1 },
+              "ends_when": { "type": "string", "minLength": 1 },
               "code": {
                 "enum": [
                   "slot_resources_short"
@@ -4633,6 +4695,8 @@
             "type": "object",
             "description": "Node `node_id` has not passed the project's `node_check` Setting for `harness` in the attempt's sandbox setup. Without `output_tail` its first qualification job is queued or running; with it the commands failed there, or could not run, and `output_tail` is the last 4 KiB of their output. Kept until an offer of the task is published.",
             "properties": {
+              "label": { "type": "string", "minLength": 1 },
+              "ends_when": { "type": "string", "minLength": 1 },
               "code": {
                 "const": "node_not_qualified"
               },
@@ -4670,6 +4734,8 @@
             "type": "object",
             "description": "Node `node_id`'s worker does not register `capability`, which the task's start needs (`leased_branch_v1` for a repair task that starts on another task's branch). Other nodes still get the task.",
             "properties": {
+              "label": { "type": "string", "minLength": 1 },
+              "ends_when": { "type": "string", "minLength": 1 },
               "code": {
                 "const": "node_lacks_capability"
               },
@@ -4702,6 +4768,8 @@
             "type": "object",
             "description": "The successor of handed-off attempt `predecessor` is held because the candidate built from its saved work is not ready; no attempt starts from the original base. `reason` is the server reason code, `service` who acts and `action` the next action; `blocker_owner` and `wake_condition` name who clears the hold and the event that clears it; `recorded_at_ms` is the last change. Cleared once the candidate is ready. A terminal reason (`predecessor_ended_without_result`, `saved_source_rejected`, `candidate_conflicted`, `candidate_refused`) moves the task to `task_held` with hold reason `handoff_saved_work_unavailable`, cleared by an owner fresh retry. A proven never-started predecessor inherits an earlier retained result; without one, `predecessor_not_started` names the project owner and `owner_retry_authorized`, and an explicit ordinary owner retry records its settlement.",
             "properties": {
+              "label": { "type": "string", "minLength": 1 },
+              "ends_when": { "type": "string", "minLength": 1 },
               "code": {
                 "const": "handoff_candidate_not_ready"
               },
@@ -4766,6 +4834,8 @@
             "type": "object",
             "description": "The task names retained result `result_id` (`git-result:<id>` label) as its verification input and AQ cannot pin that result's exact head from central aq-git for the attempt's Git history. `reason` is the server reason code and `action` the next action; nothing is published. `recorded_at_ms` is the last change.",
             "properties": {
+              "label": { "type": "string", "minLength": 1 },
+              "ends_when": { "type": "string", "minLength": 1 },
               "code": {
                 "const": "verification_result_unavailable"
               },
@@ -4805,6 +4875,8 @@
             "type": "object",
             "description": "The task is bound to pull request `pull_request` (`git-pr:<number>` label) and AQ cannot pin that pull request's head from central aq-git for the attempt's Git history, so no attempt starts without it. `reason` is the server reason code and `action` the next action. `recorded_at_ms` is the last change.",
             "properties": {
+              "label": { "type": "string", "minLength": 1 },
+              "ends_when": { "type": "string", "minLength": 1 },
               "code": {
                 "const": "pull_request_head_unavailable"
               },
@@ -4879,6 +4951,8 @@
         "type": "object",
         "description": "Current merge queue evidence for a held task or the most important readiness reason of an open task: blockers_unsatisfied (count of unsatisfied prerequisites), a hierarchy code (count of such relationships), or the code of the first readiness reason (plus hold_reason for task_held).",
         "properties": {
+          "label": { "type": "string", "minLength": 1 },
+          "ends_when": { "type": "string", "minLength": 1 },
           "code": {
             "type": "string",
             "minLength": 1,

@@ -28,16 +28,19 @@ max_deferrals: nudges that may be deferred before the owner is notified; 0 means
 notify_grace_secs: how long after the notification the attempt is stopped; 0 means it is never stopped for lack of progress. \
 stop_confirm_secs: a stop not proven within this long holds the task; 0 means it waits for the proof. \
 long_check_secs: an open tool call younger than this explains lack of progress; 0 means one of any age does. \
-report_overdue_secs: how long a stopped attempt's worker has to report before the server settles the attempt itself; 0 means it is never overdue.",
+report_overdue_secs: how long a stopped attempt's worker has to report before the server settles the attempt itself; 0 means it is never overdue. \
+deadline_notice_secs: up to 3600; how long before its execution deadline a live session is mailed a notice to push its work and report its result; 0 means no notice.",
     replaces: None,
 }];
 pub struct Store(pub PgPool);
 
 const WEEK: u64 = 604800;
 /// Every field of the unit: its name, default, and least and greatest value.
-/// The defaults are [`ExecutionPolicy::v1`]. `report_overdue_secs` is no part
-/// of that policy: the stopped-attempt sweep reads it ([`report_overdue_ms`]).
-const FIELDS: [(&str, u64, u64, u64); 11] = [
+/// The defaults are [`ExecutionPolicy::v1`]. `report_overdue_secs` and
+/// `deadline_notice_secs` are no part of that policy: the stopped-attempt sweep
+/// reads the first ([`report_overdue_ms`]), the deadline notice sweep the
+/// second ([`deadline_notice_ms`]).
+const FIELDS: [(&str, u64, u64, u64); 12] = [
     ("harness_silence_secs", DEFAULT_SILENCE_BOUND_SECS, 1, WEEK),
     (
         "replacement_ceiling",
@@ -54,7 +57,21 @@ const FIELDS: [(&str, u64, u64, u64); 11] = [
     ("stop_confirm_secs", 300, 0, WEEK),
     ("long_check_secs", 3600, 0, WEEK),
     ("report_overdue_secs", DEFAULT_REPORT_OVERDUE_SECS, 0, WEEK),
+    (
+        "deadline_notice_secs",
+        DEFAULT_DEADLINE_NOTICE_SECS,
+        0,
+        MAX_DEADLINE_NOTICE_SECS,
+    ),
 ];
+
+/// The default of `deadline_notice_secs`: 15 minutes before the deadline.
+pub const DEFAULT_DEADLINE_NOTICE_SECS: u64 = 900;
+/// The longest lead time of a deadline notice: one hour.
+pub const MAX_DEADLINE_NOTICE_SECS: u64 = 3600;
+/// Fields the stall ladder's policy does not carry.
+#[cfg(test)]
+const NOT_POLICY: [&str; 2] = ["report_overdue_secs", "deadline_notice_secs"];
 
 /// The default of `report_overdue_secs`.
 pub const DEFAULT_REPORT_OVERDUE_SECS: u64 = 1800;
@@ -71,6 +88,23 @@ pub(crate) async fn report_overdue_ms(
     let seconds = (seconds.flatten())
         .and_then(|s| u64::try_from(s).ok())
         .unwrap_or(DEFAULT_REPORT_OVERDUE_SECS);
+    Ok((seconds > 0).then(|| seconds * 1000))
+}
+
+/// `deadline_notice_secs` in milliseconds; `None` when it is off. A value
+/// outside its bounds (or none) reads as the default.
+pub(crate) async fn deadline_notice_ms(
+    conn: &mut sqlx::PgConnection,
+) -> Result<Option<u64>, sqlx::Error> {
+    let seconds: Option<Option<i64>> = sqlx::query_scalar(
+        "SELECT (value->>'deadline_notice_secs')::bigint FROM stall_settings WHERE singleton",
+    )
+    .fetch_optional(conn)
+    .await?;
+    let seconds = (seconds.flatten())
+        .and_then(|s| u64::try_from(s).ok())
+        .filter(|s| *s <= MAX_DEADLINE_NOTICE_SECS)
+        .unwrap_or(DEFAULT_DEADLINE_NOTICE_SECS);
     Ok((seconds > 0).then(|| seconds * 1000))
 }
 
@@ -268,7 +302,7 @@ mod tests {
         let value = defaults(DEFAULT_SILENCE_BOUND_SECS);
         assert_eq!(policy_of(&value), Some(ExecutionPolicy::v1()));
         // Each field moves the policy, and zero is passed on as off.
-        let policy_fields = FIELDS.iter().filter(|f| f.0 != "report_overdue_secs");
+        let policy_fields = FIELDS.iter().filter(|f| !NOT_POLICY.contains(&f.0));
         for (field, _, least, _) in policy_fields {
             let mut changed = value.clone();
             changed[*field] = json!(least);

@@ -3,6 +3,7 @@
 //! `stall::engine` persists each intent before its effect and runs it.
 //! [`followthrough`] is the supervisors' counterpart across tasks and projects:
 //! stalled transitions, their downstream tasks and bounded recovery.
+pub mod deadline;
 pub mod evidence;
 pub mod followthrough;
 pub mod freshness;

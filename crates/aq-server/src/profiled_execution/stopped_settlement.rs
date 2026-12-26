@@ -588,6 +588,42 @@ async fn settle_pass(
         }
         Some(disposition)
     };
+    // A run its execution deadline ended without a report settles with the
+    // typed outcome `deadline_expired` once its source is final (task 40cab3fa).
+    let deadline_ended = reported.is_none()
+        && refused.is_none()
+        && super::deadline_report::ended_by_deadline(hot.execution_deadline_ms, stopped_at);
+    let retained_now = matches!(hot.retention, Retention::Retained { .. });
+    if deadline_ended
+        && source_ready
+        && !needs_branch
+        && let (Some(deadline), Some(disposition)) = (hot.execution_deadline_ms, source_disposition)
+        && super::deadline_report::source_final(retained_now, Some(disposition))
+    {
+        // A source retained before this pass keeps the fact of the pass that
+        // retained it.
+        let fact = match evidence.get("source") {
+            Some(fact) => fact.clone(),
+            None => sqlx::query_scalar::<_, Value>(
+                "SELECT COALESCE(evidence->'source','{}'::jsonb) FROM stopped_attempt_settlements WHERE attempt_id=$1",
+            )
+            .bind(attempt)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db)?
+            .unwrap_or_else(|| json!({})),
+        };
+        let disposition = fact["source_disposition"].as_str().unwrap_or(disposition);
+        let report = super::deadline_report::record_locked(
+            &mut tx,
+            (attempt, task),
+            (deadline, stopped_at),
+            (disposition, &fact),
+            now,
+        )
+        .await?;
+        evidence["deadline_expired"] = serde_json::to_value(&report).map_err(internal)?;
+    }
     if changed {
         hot.validate_against(&binding).map_err(internal)?;
         sqlx::query("UPDATE profiled_authority_hot SET state=$2 WHERE attempt_id=$1")

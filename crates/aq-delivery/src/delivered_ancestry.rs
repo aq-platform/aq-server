@@ -616,7 +616,7 @@ fn judge_patches(original: &[u8], later: &[u8], renumber: bool) -> (Survival, Ve
 }
 
 /// An exact path whose later text edit needs an explicit review.
-#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Overlap {
     pub path: String,
     pub reason: &'static str,
@@ -729,6 +729,104 @@ pub fn later_edits(original: &[u8], later: &[u8]) -> LaterEdits {
         (None, true) => LaterEdits::Intact,
         (None, false) => LaterEdits::Ambiguous { paths: ambiguous },
     }
+}
+
+/// [`survival_renumbered`] for a reviewed settlement (task d864d725): every
+/// later text edit that overlaps the original's own hunks is listed for a
+/// reviewer instead of refused, each with why the proof could not decide it.
+/// An exact revert (of a path, an attribute or the original's text) and every
+/// other ambiguity or unreadable patch still decide alone, as in
+/// [`survival_renumbered`]: a review cannot clear them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reviewable {
+    /// Nothing needs a review: [`Survival::Intact`].
+    Intact,
+    /// A changed path is back at its exact pre-change state.
+    Reverted { path: String },
+    /// Only later text edits overlapping the original's hunks, in path order.
+    Overlaps(Vec<Overlap>),
+    /// Anything else the proof refuses.
+    Unverifiable {
+        path: Option<String>,
+        why: &'static str,
+    },
+}
+
+/// [`Reviewable`] of `original` under `later`, with the renumberings the
+/// proof accepted (empty unless the verdict is `Intact` or `Overlaps`).
+pub fn reviewable_survival(original: &[u8], later: &[u8]) -> (Reviewable, Vec<Renumbering>) {
+    let lossy = |p: &[u8]| String::from_utf8_lossy(p).into_owned();
+    let (original, later) = match (
+        transitions(original, Intermediate::After),
+        transitions(later, Intermediate::Before),
+    ) {
+        (Ok(o), Ok(l)) => (o, l),
+        (Err((why, path)), _) | (_, Err((why, path))) => {
+            let path = path.as_deref().map(lossy);
+            return (Reviewable::Unverifiable { path, why }, Vec::new());
+        }
+    };
+    let mut reverted = None;
+    let mut other = None;
+    let mut overlaps = Vec::new();
+    let mut renumbered = Vec::new();
+    for (path, then) in &original.paths {
+        let Some(after) = later.paths.get(path) else {
+            continue;
+        };
+        let judged = match judge(then, after) {
+            Ok(judged) => judged,
+            Err(why) => {
+                let path = Some(lossy(path));
+                return (Reviewable::Unverifiable { path, why }, Vec::new());
+            }
+        };
+        match judged {
+            Judged::Intact => {}
+            Judged::Reverted => {
+                reverted.get_or_insert_with(|| lossy(path));
+            }
+            Judged::Ambiguous(MOVED_CREATION) => {
+                match renumbered::judge(path, then, after, &later) {
+                    Ok(renumbering) => renumbered.push(renumbering),
+                    Err(why) => {
+                        other.get_or_insert((lossy(path), why));
+                    }
+                }
+            }
+            Judged::Ambiguous(_) if then.text_undone_by(after) => {
+                reverted.get_or_insert_with(|| lossy(path));
+            }
+            Judged::Ambiguous(reason) if then.edits.is_some() && after.edits.is_some() => {
+                match std::str::from_utf8(path) {
+                    Ok(path) => overlaps.push(Overlap {
+                        path: path.into(),
+                        reason,
+                    }),
+                    Err(_) => {
+                        other
+                            .get_or_insert((lossy(path), "an overlapping path is not valid UTF-8"));
+                    }
+                }
+            }
+            Judged::Ambiguous(why) => {
+                other.get_or_insert((lossy(path), why));
+            }
+        }
+    }
+    let verdict = match (reverted, other) {
+        (Some(path), _) => Reviewable::Reverted { path },
+        (None, Some((path, why))) => Reviewable::Unverifiable {
+            path: Some(path),
+            why,
+        },
+        (None, None) if overlaps.is_empty() => Reviewable::Intact,
+        (None, None) => Reviewable::Overlaps(overlaps),
+    };
+    if !matches!(verdict, Reviewable::Intact | Reviewable::Overlaps(_)) {
+        renumbered.clear();
+    }
+    (verdict, renumbered)
 }
 
 #[cfg(test)]

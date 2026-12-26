@@ -154,7 +154,8 @@ async fn the_other_ladder_limits_are_fields_with_zero_for_off() {
         json!({"harness_silence_secs": 3600, "replacement_ceiling": 1,
             "evidence_window_secs": 900, "grace_secs": 300, "nudge_limit": 2,
             "nudge_backoff_secs": 300, "max_deferrals": 3, "notify_grace_secs": 600,
-            "stop_confirm_secs": 300, "long_check_secs": 3600, "report_overdue_secs": 1800})
+            "stop_confirm_secs": 300, "long_check_secs": 3600, "report_overdue_secs": 1800,
+            "deadline_notice_secs": 900})
     );
     assert_eq!(unit["default"], unit["value"]);
     let mut revision = unit["revision"].clone();
@@ -166,6 +167,7 @@ async fn the_other_ladder_limits_are_fields_with_zero_for_off() {
         "notify_grace_secs",
         "stop_confirm_secs",
         "long_check_secs",
+        "deadline_notice_secs",
     ] {
         let key = format!("{UNIT}.{field}");
         let (status, saved) = f
@@ -176,7 +178,12 @@ async fn the_other_ladder_limits_are_fields_with_zero_for_off() {
         revision = saved["revision"].clone();
     }
     // The grace is also the age at which telemetry counts as missing: it has no off value.
-    for (field, invalid) in [("grace_secs", 0), ("nudge_limit", 9)] {
+    // A deadline notice is sent at most an hour ahead.
+    for (field, invalid) in [
+        ("grace_secs", 0),
+        ("nudge_limit", 9),
+        ("deadline_notice_secs", 3601),
+    ] {
         assert_refusal(
             f.command(
                 None,
