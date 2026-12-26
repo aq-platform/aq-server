@@ -53,6 +53,13 @@ pub(crate) async fn result_hold(
            WHEN $2::uuid IS NOT NULL AND EXISTS(SELECT 1 FROM execution_attempts a WHERE a.task_id=$1
              AND a.kind='profiled_v1' AND {generation}>p.generation
              AND (a.holds_task OR NOT profiled_never_granted_valid(a.attempt_id))) THEN 'held'
+           -- Task 20618c9d: a recorded merge of the retained result is its delivery.
+           -- Nothing is left to retry: the merge settles the result, and a resume or
+           -- an override offers the merged work again to no attempt. Only delivery's
+           -- own return of the result still lets a successor start.
+           WHEN EXISTS(SELECT 1 FROM delivery_merge_evidence m
+                       WHERE m.result_id=h.report_id AND m.task_id=$1)
+             AND d.decision IS DISTINCT FROM 'returned' THEN 'held'
            WHEN (NOT {reclaimed} AND (EXISTS(
              SELECT 1 FROM owner_task_retry_intents i
              WHERE i.task_id=$1 AND i.predecessor=p.attempt_id AND i.released_at IS NOT NULL
