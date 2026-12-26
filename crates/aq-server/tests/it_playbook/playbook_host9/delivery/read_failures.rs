@@ -23,57 +23,67 @@ fn catalog_2_14() -> aq_playbook_host::model::Registry {
     .unwrap()
 }
 
-/// A task with long facts and a pull request whose checks failed with a
-/// long log, read under catalog 2.14.0 (the delivery source's): the answer
-/// is observed and retained like any other.
+/// Two tasks with long facts and pull requests whose checks failed with a
+/// long log (as 260ffb23 on #1123 and 312c8c59 on #1149 were), read under
+/// catalog 2.14.0 (the delivery source's): each answer is observed and
+/// retained like any other.
 #[tokio::test]
 async fn a_read_whose_answer_outgrows_16_kib_is_observed_and_retained() {
     let h = delivery(false).await;
     let pool = h.pool().await;
-    let (task, _) = h.stopped(h.scope.project_id, "success");
-    {
-        let mut nodes = h.graph.nodes.lock().unwrap();
-        let node = nodes.get_mut(&task).unwrap();
-        node["body"] = json!("Describe the observed failure and its evidence. ".repeat(200));
-        node["acceptance_criteria"] =
-            json!("1. The named check passes on PostgreSQL 17. ".repeat(200));
-    }
-    let conclusion = format!("Criterion 1: met - {}", "evidence ".repeat(600));
-    (h.port.latest.lock().unwrap().get_mut(&task).unwrap()).conclusion = conclusion;
-    let head = "c".repeat(40);
-    let log = "FAIL [0.010s] it_playbook::delivery::checks\n".repeat(400);
-    sqlx::query("INSERT INTO delivery_pull_requests(task_id,number,url,state,mergeable,checks_state,checks_failed,checks_head,checks_log_head,checks_log_tail,updated_at_ms)
-                 VALUES($1,1123,'https://example.test/pr/1123','open','mergeable','failed','[\"lint\"]',$2,$2,$3,$4)")
-        .bind(task).bind(&head).bind(&log).bind(h.clock())
-        .execute(&pool).await.unwrap();
-    let input = json!({"subject": {"id": task.to_string(), "revision": 1}});
-    let mut intent = h.intent("long-read", "work.read", input);
-    intent.command = catalog_2_14().commands["work.read"].clone();
-
-    // Before the fix: `Err(Error::Unknown)` here, on every read.
-    let read = h.try_run(&intent).await.unwrap();
-    assert_eq!(read.outcome, "observed");
-    intent.command.outcomes["observed"]
-        .validate(&read.output)
-        .unwrap();
-    let facts = &read.output["facts"];
-    for (fact, bytes) in [
-        ("description", 8192),
-        ("acceptance_criteria", 8192),
-        ("conclusion", 4096),
-        ("checks_log", 16384),
-    ] {
-        assert_eq!(facts[fact].as_str().unwrap().len(), bytes, "{fact}");
-    }
-    assert_eq!(facts["failed_checks_head"], head);
-    let bytes = canonical_bytes(&read.output).unwrap().len();
-    assert!(bytes > 16384, "the answer is {bytes} bytes");
-    assert!(bytes <= intent.command.max_payload_bytes, "{bytes}");
-    // Retained as the effect's one final row: a replay gives it back.
     let namespace = &h.service.namespace;
-    let rows = super::super::adapters::effect_rows(&pool, namespace, "long-read");
-    assert_eq!(rows.await, 1);
-    assert_eq!(h.try_run(&intent).await.unwrap(), read);
+    for (number, read_id) in [(1123_i64, "long-read"), (1149, "long-read-second")] {
+        let (task, _) = h.stopped(h.scope.project_id, "success");
+        {
+            let mut nodes = h.graph.nodes.lock().unwrap();
+            let node = nodes.get_mut(&task).unwrap();
+            node["body"] = json!("Describe the observed failure and its evidence. ".repeat(200));
+            node["acceptance_criteria"] =
+                json!("1. The named check passes on PostgreSQL 17. ".repeat(200));
+        }
+        let conclusion = format!("Criterion 1: met - {}", "evidence ".repeat(600));
+        (h.port.latest.lock().unwrap().get_mut(&task).unwrap()).conclusion = conclusion;
+        let head = "c".repeat(40);
+        let log = "FAIL [0.010s] it_playbook::delivery::checks\n".repeat(400);
+        sqlx::query("INSERT INTO delivery_pull_requests(task_id,number,url,state,mergeable,checks_state,checks_failed,checks_head,checks_log_head,checks_log_tail,updated_at_ms)
+                     VALUES($1,$2,$3,'open','mergeable','failed','[\"lint\"]',$4,$4,$5,$6)")
+            .bind(task).bind(number).bind(format!("https://example.test/pr/{number}")).bind(&head).bind(&log).bind(h.clock())
+            .execute(&pool).await.unwrap();
+        let input = json!({"subject": {"id": task.to_string(), "revision": 1}});
+        let mut intent = h.intent(read_id, "work.read", input);
+        intent.command = catalog_2_14().commands["work.read"].clone();
+
+        // Before the fix: `Err(Error::Unknown)` here, on every read.
+        let read = h.try_run(&intent).await.unwrap();
+        assert_eq!(read.outcome, "observed", "#{number}");
+        intent.command.outcomes["observed"]
+            .validate(&read.output)
+            .unwrap();
+        let facts = &read.output["facts"];
+        for (fact, bytes) in [
+            ("description", 8192),
+            ("acceptance_criteria", 8192),
+            ("conclusion", 4096),
+            ("checks_log", 16384),
+        ] {
+            assert_eq!(
+                facts[fact].as_str().unwrap().len(),
+                bytes,
+                "#{number} {fact}"
+            );
+        }
+        assert_eq!(facts["failed_checks_head"], head);
+        let bytes = canonical_bytes(&read.output).unwrap().len();
+        assert!(bytes > 16384, "#{number}: the answer is {bytes} bytes");
+        assert!(
+            bytes <= intent.command.max_payload_bytes,
+            "#{number}: {bytes}"
+        );
+        // Retained as the effect's one final row: a replay gives it back.
+        let rows = super::super::adapters::effect_rows(&pool, namespace, read_id);
+        assert_eq!(rows.await, 1, "#{number}");
+        assert_eq!(h.try_run(&intent).await.unwrap(), read, "#{number}");
+    }
     // Other commands keep their bound.
     let other = sqlx::query(
         "INSERT INTO playbook_effects(namespace_id,generation,intent_id,run_id,command_name,request_digest,command_fingerprint,input_digest,grant_id,grant_revision,operation_id,status,receipt,created_at_ms)
