@@ -837,6 +837,81 @@ async fn question_wait_polls_show_until_answered_within_its_bound() {
     assert!(pending.drain().len() >= 2);
 }
 
+/// `playbook.run.wait` never asks the server for more than it serves in one
+/// request (10 s): a longer `timeout_ms` is sent as repeated capped waits
+/// until the run ends, and a wait that ends running keeps the whole request.
+#[tokio::test]
+async fn playbook_run_wait_repeats_capped_waits_until_the_run_ends() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = calls.clone();
+    let mut fake = fake(move |_, _, body| {
+        let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let applied = body["params"]["timeout_ms"].clone();
+        if n < 2 {
+            (StatusCode::OK, json!({"status":"running","outcome":null,"output":null,
+                "run_status":"waiting","requested_timeout_ms":applied,"applied_timeout_ms":applied,"capped":false}))
+        } else {
+            (StatusCode::OK, json!({"status":"completed","outcome":"passed","output":{"ok":true}}))
+        }
+    })
+    .await;
+    let value = fake
+        .run(&[
+            "run",
+            "playbook.run.wait",
+            "--param",
+            "run_id=run-1",
+            "--param",
+            "timeout_ms=600000",
+        ])
+        .await
+        .unwrap();
+    assert_eq!(
+        value,
+        json!({"status":"completed","outcome":"passed","output":{"ok":true}})
+    );
+    let seen = fake.drain();
+    assert_eq!(seen.len(), 3);
+    for s in &seen {
+        assert_eq!(s.path, "/api/v1/commands/playbook.run.wait");
+        assert_eq!(
+            s.body["params"],
+            json!({"run_id":"run-1","timeout_ms":aqv2::PLAYBOOK_WAIT_SLICE_MS})
+        );
+    }
+
+    // A short wait is sent as asked; ending running reports the whole wait.
+    let mut running = self::fake(|_, _, _| {
+        (
+            StatusCode::OK,
+            json!({"status":"running","outcome":null,"output":null,
+            "run_status":"waiting","requested_timeout_ms":0,"applied_timeout_ms":0,"capped":false}),
+        )
+    })
+    .await;
+    let value = running
+        .run(&[
+            "run",
+            "playbook.run.wait",
+            "--param",
+            "run_id=run-1",
+            "--param",
+            "timeout_ms:=300",
+        ])
+        .await
+        .unwrap();
+    assert_eq!(value["status"], "running");
+    assert_eq!(value["run_status"], "waiting");
+    assert_eq!(value["requested_timeout_ms"], 300);
+    let seen = running.drain();
+    assert!(!seen.is_empty());
+    assert_eq!(seen[0].body["params"]["timeout_ms"], 300);
+    assert!(
+        seen.iter()
+            .all(|s| s.body["params"]["timeout_ms"].as_u64().unwrap() <= 300)
+    );
+}
+
 // ---- human output ----------------------------------------------------------
 
 #[test]
