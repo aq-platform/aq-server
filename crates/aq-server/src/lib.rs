@@ -54,6 +54,7 @@ pub mod milestones;
 pub mod readiness;
 mod recovery_repairs;
 pub mod repository_onboarding;
+pub mod repository_seeds;
 #[cfg(feature = "research_loops")]
 pub mod research;
 pub mod result_media;
@@ -526,6 +527,7 @@ fn build_worker_router_inner(
         .merge(profiled_execution::artifact_api::routes(state.clone()))
         .merge(profiled_execution::source_api::routes(state.clone()))
         .merge(node_storage::routes(state.clone()))
+        .merge(repository_seeds::routes(state.clone()))
         .merge(disk_reclaim::routes(state.clone()))
         .merge(observations::api::routes(state.clone()))
         .merge(observations::api::transport_routes(state.clone()))
