@@ -16,4 +16,4 @@ CREATE TABLE environment_template_checks (
     reported_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (node_id, digest)
 );
-UPDATE meta SET value='379' WHERE key='state_format_version';
+UPDATE meta SET value='380' WHERE key='state_format_version';
