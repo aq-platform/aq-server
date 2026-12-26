@@ -9,4 +9,4 @@ SET LOCAL lock_timeout = '5s';
 ALTER TABLE delivery_decisions
     ADD COLUMN retried_at_ms BIGINT CHECK (retried_at_ms IS NULL OR retried_at_ms > 0);
 SET LOCAL lock_timeout TO DEFAULT;
-UPDATE meta SET value='387' WHERE key='state_format_version';
+UPDATE meta SET value='388' WHERE key='state_format_version';

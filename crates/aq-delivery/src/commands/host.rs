@@ -645,7 +645,7 @@ async fn with_refresh(
              AND (o.queued_at_ms,o.task_id)<(COALESCE(r.queued_at_ms,$5),$1)))
            AND NOT EXISTS(SELECT 1 FROM delivery_decisions d WHERE d.task_id=o.task_id
              AND d.decided_at_ms>=GREATEST(o.seen_at_ms,COALESCE(o.requested_at_ms,0)))),
-         -- Task d5ee42e1: task.retry reran this held result (migration 0387; read
+         -- Task d5ee42e1: task.retry reran this held result (migration 0388; read
          -- through to_jsonb so that an older schema reads no retry).
          EXISTS(SELECT 1 FROM delivery_decisions d WHERE d.result_id=$6 AND d.task_id=$1
            AND d.decision='held' AND to_jsonb(d)->>'retried_at_ms' IS NOT NULL)

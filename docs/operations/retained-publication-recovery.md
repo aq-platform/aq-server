@@ -867,7 +867,7 @@ same failed checks of the same head again. Without manual Git work, the
 result could never be delivered.
 
 `task.retry` on a held result still starts no agent. It now also records the
-retry on the hold (`delivery_decisions.retried_at_ms`, migration 0387). While
+retry on the hold (`delivery_decisions.retried_at_ms`, migration 0388). While
 the result stays held, the host freezes `refresh.retried` into each of its
 check waits (`with_refresh`). The wait
 (`aq_delivery::commands::Delivery::await_checks_step`) decides as follows when

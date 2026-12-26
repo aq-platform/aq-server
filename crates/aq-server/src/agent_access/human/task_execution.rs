@@ -164,11 +164,11 @@ impl Rerun {
 const DELIVERY_RERUN_REHOLD: &str = "delivery_rerun_rehold";
 
 /// Whether the store records when a retry reran a held result (migration
-/// 0387, task d5ee42e1): a test store at an older format has no such column.
+/// 0388, task d5ee42e1): a test store at an older format has no such column.
 fn records_retry(_state: &AppState) -> bool {
     #[cfg(feature = "test-support")]
     {
-        const RETRY_REFRESH_FORMAT: u32 = 387;
+        const RETRY_REFRESH_FORMAT: u32 = 388;
         if _state
             .store
             .fixture_profile
