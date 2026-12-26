@@ -19,7 +19,11 @@
 //! same file or a head without the retained commit is refused. A migration
 //! the retained result created that the update only renumbered (renamed to
 //! follow main's newest, its `state_format_version` stamp the only change) is
-//! a surviving change; the receipt names each such renumbering.
+//! a surviving change; the receipt names each such renumbering. When the
+//! update carried more of main than `diff.patch` serves, the later edits are
+//! read path-scoped over the retained result's own paths (and their
+//! renumbered migrations) and judged the same way; anything that cannot be
+//! read that way is still refused as unverifiable.
 //!
 //! [`record`] stores the merge once per result in `delivery_merge_evidence`,
 //! the same evidence the playbook's own merge records, with an immutable
@@ -89,6 +93,20 @@ pub trait Lineage: Send + Sync {
     ) -> std::result::Result<(Patch, String), PatchError> {
         Err(PatchError::Unsupported)
     }
+    /// Exact patch from `base` to `target` restricted to `paths`, with the
+    /// verified selection digest.
+    async fn paths_patch(
+        &self,
+        _base: &str,
+        _target: &str,
+        _paths: Vec<Vec<u8>>,
+    ) -> std::result::Result<(Patch, String), PatchError> {
+        Err(PatchError::Unsupported)
+    }
+    /// Every migration path `commit` holds ([`diff_patch::migration_catalog`]).
+    async fn migrations(&self, _commit: &str) -> std::result::Result<Vec<String>, PatchError> {
+        Err(PatchError::Unsupported)
+    }
     /// The exact full-index patch from `base` to `target`.
     async fn patch(&self, base: &str, target: &str) -> std::result::Result<Patch, PatchError>;
 }
@@ -119,13 +137,28 @@ impl Lineage for CentralLineage<'_> {
         )
         .await
     }
+    async fn paths_patch(
+        &self,
+        base: &str,
+        target: &str,
+        paths: Vec<Vec<u8>>,
+    ) -> std::result::Result<(Patch, String), PatchError> {
+        diff_patch::paths_patch(self.socket, self.repository(), base, target, paths).await
+    }
+    async fn migrations(&self, commit: &str) -> std::result::Result<Vec<String>, PatchError> {
+        diff_patch::migration_catalog(self.socket, self.repository(), commit).await
+    }
     async fn patch(&self, base: &str, target: &str) -> std::result::Result<Patch, PatchError> {
-        let repository = diff_patch::Repository {
+        let range = CommitRange { base, target };
+        diff_patch::read(self.socket, self.repository(), range, MAX_PATCH_BYTES).await
+    }
+}
+impl CentralLineage<'_> {
+    fn repository(&self) -> diff_patch::Repository {
+        diff_patch::Repository {
             repository_id: self.git.repository_id,
             binding_generation: self.git.binding_generation,
-        };
-        let range = CommitRange { base, target };
-        diff_patch::read(self.socket, repository, range, MAX_PATCH_BYTES).await
+        }
     }
 }
 
@@ -347,22 +380,36 @@ async fn survived(
             json!({"why":"the retained change's base is unknown"}),
         )));
     };
-    let original = lineage.patch(base, retained).await;
-    let later = lineage.patch(retained, head).await;
-    let (original, later) = match (original, later) {
-        (Ok(original), Ok(later)) => (original, later),
-        (Err(PatchError::Unavailable), _) | (_, Err(PatchError::Unavailable)) => {
-            return Err(DeliveryError::Transport);
+    let unverifiable = |e: PatchError| match e {
+        PatchError::Unavailable => Err(DeliveryError::Transport),
+        e => Ok(Err((UNVERIFIABLE, json!({"why":e.to_string()})))),
+    };
+    let original = match lineage.patch(base, retained).await {
+        Ok(original) => original,
+        Err(e) => return unverifiable(e),
+    };
+    // Task f30f1e75: an update with main can carry far more than the patch
+    // limit (aq-server PR 1039: 40 MB of main beside a 0.7 MB result). Every
+    // later edit of the result's own paths, both sides of a move, is then
+    // read path-scoped and judged exactly as the full later patch would be.
+    let (later, selection) = match lineage.patch(retained, head).await {
+        Ok(later) => (later, None),
+        Err(PatchError::LimitExceeded { .. }) if !original.bytes.is_empty() => {
+            match scoped_later(lineage, &original, head).await {
+                Ok((later, selection)) => (later, Some(selection)),
+                Err(e) => return unverifiable(e),
+            }
         }
-        (Err(e), _) | (_, Err(e)) => {
-            return Ok(Err((UNVERIFIABLE, json!({"why":e.to_string()}))));
-        }
+        Err(e) => return unverifiable(e),
     };
     let (survival, renumbered) = survival_renumbered(&original.bytes, &later.bytes);
     Ok(match survival {
         Survival::Intact => {
             let mut patches = json!({"original_sha256":original.sha256,
                 "later_sha256":later.sha256,"source_base":base});
+            if let Some(selection) = selection {
+                patches["original_paths_selection_sha256"] = json!(selection);
+            }
             if !renumbered.is_empty() {
                 patches["renumbered_migrations"] = json!(renumbered);
             }
@@ -371,6 +418,33 @@ async fn survived(
         Survival::Reverted { path } => Err((REVERTED, json!({"path":path}))),
         Survival::Unverifiable { path, why } => Err((UNVERIFIABLE, json!({"path":path,"why":why}))),
     })
+}
+
+/// The later patch from the retained head to `head` over every path the
+/// original changed, plus each migration `head` holds under the description of
+/// a migration the original touched, so a renumbering (a rename to a path the
+/// original never named) is read whole and judged as in the full patch.
+async fn scoped_later(
+    lineage: &dyn Lineage,
+    original: &Patch,
+    head: &str,
+) -> std::result::Result<(Patch, String), PatchError> {
+    use crate::delivered_ancestry::{changed_paths, migration};
+    let mut paths = changed_paths(&original.bytes).map_err(|_| PatchError::Protocol)?;
+    let described: Vec<String> = paths
+        .iter()
+        .filter_map(|path| migration(path).map(|(_, description)| description.to_owned()))
+        .collect();
+    if !described.is_empty() {
+        for path in lineage.migrations(head).await? {
+            let same =
+                migration(path.as_bytes()).is_some_and(|(_, d)| described.iter().any(|x| x == d));
+            if same {
+                paths.push(path.into_bytes());
+            }
+        }
+    }
+    lineage.paths_patch(&original.target, head, paths).await
 }
 
 /// The delivery playbook's answer to `command` for a result whose external

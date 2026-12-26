@@ -234,6 +234,29 @@ pub struct SwarmNode {
     pub slots: NodeSlots,
     pub holding: Vec<HoldReason>,
     pub agents: Vec<SwarmAgent>,
+    /// Repository seeding on the node (`POST /v1/git/seeds`): its current
+    /// report, one entry per repository. Empty when the node reports none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repositories: Vec<NodeRepository>,
+}
+/// One repository a node holds or is seeding in the background.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NodeRepository {
+    pub repository_id: Uuid,
+    pub state: RepositoryReadiness,
+    /// A blob-less (partial) clone.
+    pub partial: bool,
+    /// Bytes the repository holds on the node.
+    pub bytes: u64,
+    pub reported_at: Timestamp,
+}
+/// `seeding`: not admissible on the node yet; `ready`: preferred by routing.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RepositoryReadiness {
+    Seeding,
+    Ready,
 }
 /// The latest authenticated inventory refusal observed by this server.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]

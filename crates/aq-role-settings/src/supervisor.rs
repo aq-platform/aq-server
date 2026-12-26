@@ -166,6 +166,11 @@ limits! {
     /// a reclaim; 0 is off. Keep it well above the node limit
     /// `sandbox_headroom_bytes`, below which no agent starts.
     health_disk_free_bytes: 64 * GIB, 0, i64::MAX as u64;
+    /// Home disk free bytes below which health lists the host; 0 is off.
+    health_home_disk_free_bytes: 64 * GIB, 0, i64::MAX as u64;
+    /// Release-script pre-deploy dumps retained by periodic reclaim. The newest
+    /// dump and dumps referenced by current/previous deploys always survive.
+    reclaim_predeploy_dumps_kept: 5, 1, 1000;
     /// The least time from one disk reclaim order to the next; 0 orders none.
     /// Off (0) by default: AQ deletes nothing on the host until it is switched on.
     reclaim_interval_ms: 0, 0, WEEK_MS;
@@ -374,6 +379,7 @@ mod tests {
             "health_slot_held_ms",
             "health_lost_work_ms",
             "health_disk_free_bytes",
+            "health_home_disk_free_bytes",
             "reclaim_interval_ms",
             "reclaim_dumps_kept",
             "reclaim_old_ms",

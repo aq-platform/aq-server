@@ -253,9 +253,9 @@ async fn read_gate(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    use axum::response::IntoResponse;
     let Some(_permits) = gate.enter().await else {
-        let mut response = Error::Overloaded.into_response();
+        // A read refusal, told apart from a refused run start (task 30bce1b4).
+        let mut response = super::api::capacity_refused(super::api::Lane::Read);
         response.headers_mut().insert(
             axum::http::header::CACHE_CONTROL,
             axum::http::HeaderValue::from_static("no-store"),
@@ -265,7 +265,7 @@ async fn read_gate(
     let mut response = tokio::time::timeout(Duration::from_secs(3), next.run(request))
         .await
         // Busy, not broken: the reader retries (task c7a1e3f0).
-        .unwrap_or_else(|_| Error::Overloaded.into_response());
+        .unwrap_or_else(|_| super::api::capacity_refused(super::api::Lane::Read));
     response.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store"),

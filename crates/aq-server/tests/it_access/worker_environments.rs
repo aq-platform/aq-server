@@ -753,3 +753,115 @@ async fn the_job_grant_refuses_push_other_repositories_other_nodes_and_expired_c
 }
 
 mod qualifications;
+
+/// The node's `template_checks` in worker.list (`/api/workers`).
+async fn listed_checks(h: &Harness) -> Value {
+    let response = aq_server::build_admin_router(h.state.clone())
+        .oneshot(
+            Request::get("/api/workers")
+                .header("x-aq-dev-email", "owner@localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let rows: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    assert_eq!(status, StatusCode::OK, "{rows}");
+    let row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == json!(h.nodes[2]));
+    row.unwrap()
+        .get("template_checks")
+        .cloned()
+        .unwrap_or(json!([]))
+}
+
+#[tokio::test]
+async fn a_persisting_uncertain_template_check_shows_in_worker_list_until_it_clears() {
+    let h = harness().await;
+    sqlx::query("INSERT INTO environment_versions(environment_id,version,project_id,template_digest,image,provides,harnesses,warm) \
+                 VALUES('example.web','1',$1,$2,'registry.example/aq-template@'||$2,'[]','[]','[]')")
+        .bind(h.project).bind(DIGEST).execute(&h.pool).await.unwrap();
+    let report = |body: Value| send(&h, "/v1/worker/environments/ready", NODE, Some(body));
+    let uncertain = |last: i64, repeats: i64| {
+        json!({"ready": [], "checks": [{
+            "digest": DIGEST, "state": "uncertain", "error_category": "backend_failure",
+            "first_seen_ms": 1_000, "last_seen_ms": last, "repeat_count": repeats,
+        }]})
+    };
+
+    // A worker that sends only `ready` is answered as before.
+    let (status, body) = report(json!({"ready": [DIGEST]})).await;
+    assert_eq!((status, body), (StatusCode::OK, json!({"ready": [DIGEST]})));
+    // An unknown state or field is refused.
+    let mut bad = uncertain(1_000, 1);
+    bad["checks"][0]["state"] = json!("broken");
+    assert_eq!(report(bad).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        report(json!({"ready": [], "other": []})).await.0,
+        StatusCode::BAD_REQUEST
+    );
+
+    // One report is not yet a persisting state.
+    let (status, body) = report(uncertain(1_000, 1)).await;
+    assert_eq!((status, body), (StatusCode::OK, json!({"ready": []})));
+    assert_eq!(listed_checks(&h).await, json!([]));
+    // The same state in the next report is: node, digest, state, category, since.
+    report(uncertain(9_000, 2)).await;
+    let listed = listed_checks(&h).await;
+    assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+    let check = &listed[0];
+    assert_eq!(
+        (&check["digest"], &check["state"], &check["error_category"]),
+        (
+            &json!(DIGEST),
+            &json!("uncertain"),
+            &json!("backend_failure")
+        )
+    );
+    assert_eq!(
+        (
+            &check["since_ms"],
+            &check["last_seen_ms"],
+            &check["repeat_count"],
+            &check["reports"]
+        ),
+        (&json!(1_000), &json!(9_000), &json!(2), &json!(2))
+    );
+    assert!(check["reported_at"].is_string(), "{check}");
+    // A digest the server does not admit is not kept.
+    let mut unknown = uncertain(9_000, 2);
+    unknown["checks"][0]["digest"] = json!(format!("sha256:{}", "f".repeat(64)));
+    report(unknown.clone()).await;
+    report(unknown).await;
+    assert_eq!(
+        listed_checks(&h).await,
+        json!([]),
+        "the admitted digest is no longer reported"
+    );
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM environment_template_checks")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, 0);
+
+    // Back again, then pulled: the finding goes away.
+    report(uncertain(10_000, 1)).await;
+    report(uncertain(18_000, 2)).await;
+    assert_eq!(listed_checks(&h).await.as_array().unwrap().len(), 1);
+    let pulled = json!({"ready": [DIGEST], "checks": [{"digest": DIGEST, "state": "pulled",
+        "error_category": null, "first_seen_ms": 20_000, "last_seen_ms": 20_000, "repeat_count": 1}]});
+    report(pulled.clone()).await;
+    report(pulled).await;
+    assert_eq!(listed_checks(&h).await, json!([]));
+    // A report with only `ready` clears the node's checks.
+    report(uncertain(30_000, 3)).await;
+    report(uncertain(38_000, 4)).await;
+    assert_eq!(listed_checks(&h).await.as_array().unwrap().len(), 1);
+    report(json!({"ready": [DIGEST]})).await;
+    assert_eq!(listed_checks(&h).await, json!([]));
+}

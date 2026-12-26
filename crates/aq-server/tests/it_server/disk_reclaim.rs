@@ -121,6 +121,8 @@ async fn a_low_disk_orders_one_reclaim_per_interval_and_the_health_check_reports
     }
     let config = reclaim::Config {
         volume: host.path().into(),
+        home_volume: host.path().into(),
+        predeploy_config: None,
         worktree_roots: vec![],
         dump_dirs: vec![dumps.clone()],
         images: None,
@@ -349,4 +351,97 @@ async fn a_worker_is_told_which_stopped_attempts_no_longer_hold_their_task() {
         json!({"reclaim_below_bytes": 64 * GIB, "released": released}),
         "an attempt that holds its task, another machine's and an unknown one stay"
     );
+}
+
+#[tokio::test]
+async fn home_disk_has_its_own_threshold_and_retention_runs_above_both_thresholds() {
+    let db = TestDb::create().await;
+    let state = server(&db).await;
+    let pool = db.pool().await;
+    let spool = tempfile::tempdir().unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    central_free(&pool, 100 * GIB, now).await;
+    std::fs::create_dir(spool.path().join("status")).unwrap();
+    let sample = |free, observed_at_ms| {
+        std::fs::write(
+            spool.path().join("status/home-disk.json"),
+            serde_json::to_vec(&reclaim::HomeDisk {
+                free_bytes: free,
+                observed_at_ms,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    };
+    sample(40 * GIB, now);
+    disk_reclaim::tick(&pool, spool.path(), now).await.unwrap();
+    assert!(orders(&pool).await.is_empty(), "off means no deletion");
+    let (mut limits, revision) = settings::supervisor_limits(&pool).await.unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    let findings =
+        aq_playbook_domain::supervisor_digest::health::read(&mut conn, now, &limits, now)
+            .await
+            .unwrap();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0]
+            .detail
+            .starts_with("central home: 40.0 GiB free")
+    );
+    assert!(findings[0].detail.contains("health_home_disk_free_bytes"));
+    limits.health_home_disk_free_bytes = 0;
+    assert!(
+        aq_playbook_domain::supervisor_digest::health::read(&mut conn, now, &limits, now)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    drop(conn);
+    let owner: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE email='owner@localhost'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    limits.reclaim_interval_ms = INTERVAL as u64;
+    settings::save_supervisor_limits(
+        settings::Writer::new(&pool, owner, now).edit(revision, Uuid::new_v4()),
+        &limits,
+    )
+    .await
+    .unwrap();
+    sample(100 * GIB, now);
+    disk_reclaim::tick(&pool, spool.path(), now).await.unwrap();
+    let ordered = orders(&pool).await;
+    assert_eq!(
+        ordered.len(),
+        1,
+        "retention runs even above both thresholds"
+    );
+    assert_eq!(ordered[0].1["predeploy_dumps_kept"], 5);
+    assert_eq!(
+        ordered[0].1["dumps_kept"], 0,
+        "generic dumps need Docker pressure"
+    );
+    assert_eq!(
+        ordered[0].1["old_secs"], 0,
+        "images and build folders need Docker pressure"
+    );
+    // A central disk refresh preserves the independent host sample.
+    central_free(&pool, 101 * GIB, now + 1).await;
+    let report: sqlx::types::Json<StorageReport> =
+        sqlx::query_scalar("SELECT report FROM node_storage_reports WHERE subject='central'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(report.home_disk_free_bytes, Some(100 * GIB));
+    // Even while an order is open, stale home samples are removed.
+    disk_reclaim::tick(&pool, spool.path(), now + 120_001)
+        .await
+        .unwrap();
+    let report: Value =
+        sqlx::query_scalar("SELECT report FROM node_storage_reports WHERE subject='central'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(report.get("home_disk_free_bytes").is_none());
+    drop(state);
 }

@@ -259,6 +259,8 @@ async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
         defaults[name] = default.clone();
     }
     // Added outside the literal: it is at `json!`'s recursion limit.
+    defaults["health_home_disk_free_bytes"] = json!(68719476736u64);
+    defaults["reclaim_predeploy_dumps_kept"] = json!(5);
     defaults["worker_rollout_held_slots"] = json!(1);
     defaults["worker_rollout_repair_slots"] = json!(1);
     let (status, body) = f.owner().get(PATH).await;
