@@ -22,7 +22,9 @@ playbook entry`. A retained integration attempt's `retained-integration-ci` chec
 is not recorded by this playbook: see
 [the integration attempt's own receipt](../operations/retained-local-integration.md#the-integration-attempt-records-its-own-ci).
 
-Repeat the wait while it answers `"status":"running"`. The run's `outcome` is
+Repeat the wait while it answers `"status":"running"`. The server serves at
+most 10 s per wait request; the `aq` CLI repeats capped waits up to the whole
+`timeout_ms`, so one command can still wait ten minutes. The run's `outcome` is
 one of:
 
 | Outcome | Meaning |

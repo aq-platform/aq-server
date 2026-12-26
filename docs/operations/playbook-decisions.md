@@ -48,12 +48,14 @@ is insufficient; ask a new question with this explicit approval format when
 an older answer is ambiguous. This avoids interpreting a refusal or a narrower
 approval as permission to expand access.
 
-The command refreshes only the binding revision of an existing approved
-source. It preserves the repository, binding generation, commit and access,
-and rechecks the current sharing policy. A changed repository or access needs
-a new source request and review. The audit records the decision ID, answered
-revision, approved scope and previous source. AQ then rechecks the task's
-`workspace_binding_reapproved` wake condition.
+The command rechecks the current sharing policy and refreshes the revision
+and commit of an approved source within the same repository, binding
+generation, and access. The audit records the decision ID, answered revision,
+approved scope and previous source. AQ rechecks the task's
+`workspace_binding_current` wake condition. AQ handles eligible read pins
+after a generation change automatically. A new request is needed for a
+replacement repository, a change of access, or a write pin at an earlier
+generation. See [Target project policy](task-workspaces.md#target-project-policy).
 
 The same command approves a **pending** source request (a task held on
 `workspace_expansion_approval_pending`) when the answered scope names it
