@@ -146,8 +146,15 @@ pub trait DeliveryOps: Send + Sync {
     async fn repair_pending(&self, _db: &mut PgConnection, _result: Uuid) -> Result<bool> {
         Ok(false)
     }
-    /// The title and body of the task's pull request.
-    async fn pull_request_text(&self, workspace: Uuid, task: Uuid) -> Result<(String, String)>;
+    /// The title and body of `task`'s pull request: the body is the
+    /// conclusion of exactly `result`, the result whose head it publishes, or
+    /// a check run's note without one ([`delivery::pull_request_text`]).
+    async fn pull_request_text(
+        &self,
+        workspace: Uuid,
+        task: Uuid,
+        result: Option<Uuid>,
+    ) -> Result<(String, String)>;
     /// Catalog 2.13.0 `input_revision` of `task`
     /// ([`crate::delivery_input`]), `None` where the Graph cannot be read.
     async fn task_input(
@@ -375,10 +382,12 @@ impl DeliveryRuns<'_> {
         {
             return Err(Error::Conflict);
         }
-        let text = match (name, task) {
-            ("pull_request.open", Some(task)) => Some(
+        // Task 312c8c59: the body describes exactly the result this
+        // operation delivers, never the task's latest report of any attempt.
+        let text = match (name, task, &current) {
+            ("pull_request.open", Some(task), Some(ready)) => Some(
                 self.operations
-                    .pull_request_text(subject.workspace, task)
+                    .pull_request_text(subject.workspace, task, Some(ready.result_id))
                     .await?,
             ),
             _ => None,
@@ -464,7 +473,8 @@ impl DeliveryRuns<'_> {
 
     /// A delivery command of a playbook run the task's own agent started
     /// (P34, `playbook_admissions.started_by_task`): it may name only that
-    /// task, which has no result yet. `branch.publish` publishes the task
+    /// task, which has no result yet; a task that has one refuses it
+    /// ([`delivery::CheckRunRefusal`]). `branch.publish` publishes the task
     /// branch's current head, `pull_request.open` opens a draft and
     /// `pull_request.await_checks` waits for the checks of the pull request
     /// head; an accepted wait counts one check run for the task (`work.read`
@@ -486,9 +496,22 @@ impl DeliveryRuns<'_> {
         {
             return Ok(Err("unknown_task"));
         }
+        // Task 312c8c59: a task with a retained result is that result's to
+        // deliver. A check run of the attempt running after it would publish
+        // that attempt's head, open a pull request under it and wait on its
+        // checks; nothing of it is started.
+        if let Some(refusal) = delivery::check_run_refusal(db, task).await? {
+            tracing::warn!(%task, command = name, code = refusal.code(), ?refusal,
+                "a check run is refused: the task has a retained result");
+            return Ok(Err(refusal.reason()));
+        }
         let (project, workspace) = (self.namespace.project_id, self.namespace.workspace_id);
         let text = match name {
-            "pull_request.open" => Some(self.operations.pull_request_text(workspace, task).await?),
+            "pull_request.open" => Some(
+                self.operations
+                    .pull_request_text(workspace, task, None)
+                    .await?,
+            ),
             _ => None,
         };
         let limits = match name {

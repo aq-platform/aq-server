@@ -3719,6 +3719,10 @@ mod delivery {
             async fn branch_has_draft(&self, _: &GitHubRepository, _: &str) -> GitHubResult<bool> {
                 Ok(*self.owner_draft.lock().unwrap())
             }
+            async fn describe(&self, _: &GitHubRepository, pr: u64, _: &str) -> GitHubResult<()> {
+                self.log.lock().unwrap().push(format!("describe {pr}"));
+                Ok(())
+            }
             async fn queue_membership(
                 &self,
                 _: &GitHubRepository,
@@ -3996,7 +4000,12 @@ mod delivery {
             async fn commands(&self) -> Option<Delivery> {
                 Some(Delivery::new(self.0.clone(), self.0.clone()))
             }
-            async fn pull_request_text(&self, _: Uuid, _: Uuid) -> Result<(String, String)> {
+            async fn pull_request_text(
+                &self,
+                _: Uuid,
+                _: Uuid,
+                _: Option<Uuid>,
+            ) -> Result<(String, String)> {
                 Ok(("Task title".into(), "The report".into()))
             }
             async fn task_input(
