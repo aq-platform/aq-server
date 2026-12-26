@@ -417,6 +417,24 @@ lifts the host-refusal hold and uses the normal publication fence. For a
 result with no previous dispatch, it queues a new result-ready event and
 therefore a new playbook intent.
 
+## A result whose delivery runs end at their read step
+
+A delivery event run whose `work.read` gets no answer ends at that step.
+This happens when the host refuses the read, or when recovery closes it after
+an `unknown` answer and the engine cancels the run. Each such run raises one
+supervisor finding per task and step (`internal_tasks` cause
+`playbook_run_closed:work.read:<step>`). The finding names the task, the
+first run and the cause. The next announcement comes after the decision repeat
+(`delivery-limits.decision_repeat_ms`). If that run also ends at its read,
+`result.publication.show` gives `delivery_decision.reason =
+delivery_read_failed`. The decision's `detail` names the latest run, the step,
+the class and code, and the count of consecutive runs. This hold does not gate
+new attempts. The held-result recheck announces the result again once per
+decision repeat. The first read that answers ends the hold, and the playbook
+decides as usual, with no hand step. When the code is a `read_failed_<step>`
+code, find the server log line `delivery work.read failed at a host step` for
+the task. That line names the server step that fails.
+
 ## Resume a dispatch that stopped at its pre-dispatch intent
 
 Task 118ca164 (live 2026-12, worker task cd1a4561, result 666b3b3d): the

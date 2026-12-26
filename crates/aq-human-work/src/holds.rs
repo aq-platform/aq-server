@@ -230,6 +230,7 @@ pub fn delivery_hold(hold: &Hold, result: Uuid, reason: &str, evidence: Option<&
     use aq_playbook_domain::delivery_decisions::{
         ACTORLESS_LINEAGE, OWNER_DRAFT, PR_IN_MERGE_QUEUE,
     };
+    use aq_playbook_domain::delivery_runs::READ_FAILED_HOLD;
     let why = match reason {
         OWNER_DRAFT => "the task branch has an owner draft pull request",
         PR_IN_MERGE_QUEUE => {
@@ -241,6 +242,9 @@ pub fn delivery_hold(hold: &Hold, result: Uuid, reason: &str, evidence: Option<&
         "publication_stuck" => "the host stopped retrying a publication it could not prove or send",
         "publication_refused" => {
             "the host stopped a publication refused before dispatch the Settings-bounded number of times"
+        }
+        READ_FAILED_HOLD => {
+            "consecutive delivery runs ended at their work.read step without an answer"
         }
         _ => "the delivery playbook held the recorded result",
     };
@@ -286,6 +290,12 @@ pub fn delivery_hold(hold: &Hold, result: Uuid, reason: &str, evidence: Option<&
         shown["wake_condition"] = json!("owner_publication_redispatch");
         shown["message"] = json!(format!(
             "Delivery stopped the publication of result {result}: it was refused before dispatch with the same reason the Settings-bounded number of times (delivery-limits.publication_refusal_limit), and the result is no longer announced. Inspect it with result.publication.show. The owner, global supervisor or project supervisor can run result.publication.redispatch for this result to lift the hold and publish it again."
+        ));
+    } else if reason == READ_FAILED_HOLD {
+        shown["blocker_owner"] = json!("aq_delivery");
+        shown["wake_condition"] = json!("delivery_read_answers");
+        shown["message"] = json!(format!(
+            "Delivery is holding result {result} because {why}. AQ announces the result again on its delivery interval and the delivery playbook decides as soon as a read answers. The supervisor finding for this task names the run and the step; result.publication.show gives the latest run and cause."
         ));
     } else if reason == "publish_conflict" {
         shown["blocker_owner"] = json!("repository_maintainer");
