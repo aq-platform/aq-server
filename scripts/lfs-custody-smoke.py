@@ -162,6 +162,8 @@ def secondary_policy(text, policy):
 
 
 class ImageBackend(stack.ImageBackend):
+    profiled_code = PROFILED_LFS
+
     def __init__(self, crash_point="none", **kwargs):
         super().__init__(**kwargs)
         self.crash_point = crash_point
@@ -176,9 +178,7 @@ class ImageBackend(stack.ImageBackend):
             vault = Path(value["AQ_VAULT_DIR"])
             config = vault / "config.toml"
             previous = config.read_text()
-            updated = previous + ('\n[delivery]\n'
-                                  'git_http_socket = "/run/aq-git/lfs-boundary.sock"\n'
-                                  f'project_allowlist = ["{self.dev.PROJECT}"]\n')
+            updated = previous + self.delivery_config()
             playbooks = vault / "playbooks.toml"
             if playbooks.exists():
                 retained = playbooks.read_text()
@@ -189,6 +189,11 @@ class ImageBackend(stack.ImageBackend):
             return value
 
         self.dev.prepare = configured
+
+    def delivery_config(self):
+        return ('\n[delivery]\n'
+                'git_http_socket = "/run/aq-git/lfs-boundary.sock"\n'
+                f'project_allowlist = ["{self.dev.PROJECT}"]\n')
 
     def stack_env(self):
         return {**super().stack_env(), "AQ_STACK_D1": "0", "AQ_DEV_REPLACE_OPERATOR_SECTION": "1",
@@ -490,7 +495,7 @@ class ImageBackend(stack.ImageBackend):
                       "server independently verifies secondary length and SHA-256 on restore")
 
     def profiled(self, command):
-        raw = self.run([sys.executable, "-c", PROFILED_LFS, str(hs.ROOT / "scripts"), command],
+        raw = self.run([sys.executable, "-c", self.profiled_code, str(hs.ROOT / "scripts"), command],
                        label="profiled-lfs-" + command)
         result = json.loads(raw)
         if command == "configure":
