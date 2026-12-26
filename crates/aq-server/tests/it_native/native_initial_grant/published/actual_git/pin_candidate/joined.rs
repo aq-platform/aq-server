@@ -88,6 +88,8 @@ impl Graph {
                 let value = if path.contains(&workspace.to_string()) {
                     if path.ends_with("/context") { json!({"node":node,"nodes":[],"edges":[],"pinned_revisions":[],"truncated":false,"omitted_relationships":{}}) }
                     else if path.ends_with("/readiness") { json!({"ready":true,"total_blockers":0,"satisfied_blockers":0,"unsatisfied_blocker_ids":[],"unsatisfied_blockers_truncated":false}) }
+                    else if path.ends_with("/cross-project-dependencies") { json!({"task_id":child,"version":"1","can_add":true,"items":[],"next_cursor":null}) }
+                    else if path.ends_with("/relationships") { json!({"total":0,"items":[],"next_cursor":null}) }
                     else if path.contains("/ready") { json!({"items":if node["task_state"] == "active" { vec![node] } else { vec![] },"next_cursor":null}) }
                     else if path.ends_with("/nodes") { json!({"items":[node],"next_cursor":null}) }
                     else { node }
@@ -175,6 +177,7 @@ pub(super) async fn deliver_child(
         .unwrap()
         .insert(graph.child);
     policies::install(&case.env.env.state).await.unwrap();
+    let mut decisions = aq_server::test_support::scheduling_decisions(&mut case.env.env.state);
     // No direct completion write: a native child offer/prepare/start/stop/result.
     let mut offer = None;
     for _ in 0..4 {
@@ -204,7 +207,16 @@ pub(super) async fn deliver_child(
         }
         native_offer::assembled(&case).await;
     }
-    let offer = offer.expect("the actual child task must be offered");
+    let offer = match offer {
+        Some(offer) => offer,
+        None => {
+            let reason = aq_role_settings::refusals::shown(&case.env.env.pool, graph.child).await;
+            panic!(
+                "the actual child task must be offered: refusal={reason:?} decisions={:?}",
+                decisions()
+            );
+        }
+    };
     assert_eq!(offer.offered.lifecycle_binding.task_id, graph.child);
     let mut prepared = setup_from(case, offer).await;
     let granted = grant(&prepared).await.unwrap();
@@ -322,6 +334,8 @@ pub(super) async fn deliver_child(
     );
     let report = ResultReport {
         agent_turns: None,
+        provider_limit: None,
+        started_head: None,
         schema_version: 1,
         operation_id: Uuid::new_v4(),
         report_id: Uuid::new_v4(),
