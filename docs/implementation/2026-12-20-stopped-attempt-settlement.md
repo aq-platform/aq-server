@@ -264,3 +264,92 @@ supplies it and the command:
 attempt. `task.work` recovery shows it in place of `verify_stop` and changes
 the action to `supply_stop_evidence` or `record_reboot_stop`. The refusal from
 `attempt.abandon` includes it too.
+
+## Runs that the execution deadline ended (task 40cab3fa)
+
+### Case
+
+On 2026-12-26 the standing health check "run ended with no result report"
+named attempt `fdf607b4` of aq-server task `20618c9d` (claude, laptop-pg
+node `4674c951`, slot 4). The session started at 04:14:59Z. Its grant reached
+the 4 h execution deadline at 08:14:58Z, and the session stopped at 08:16:07Z.
+It was settled as `execution_deadline_expired`, source `task_branch_pushed`.
+The session events show the agent still running Bash tool calls at
+08:15:02-08:15:06Z, so it was cut off mid-work. Recovery showed nudges 0 and
+stall rung `observing`. The replacement `f352afc0` started from the pushed
+branch with no report of what was done or what was left.
+
+### Cause
+
+- The execution deadline is fixed when the grant is issued
+  (`execution_deadline_ms` in the hot state and on `execution_attempts`). The
+  grant's `expires_at_ms` is never later, `execution_permits` refuses a
+  permit after it, and the agent credential ends with it. The worker stops the
+  session at that point whatever it is doing (aq-worker
+  `runner/sandbox.rs`, `renewal deadline expired`).
+- Nothing on the server looked at the deadline before then. The stall ladder
+  nudges only a session that has made no progress for `evidence_window_secs`.
+  A productive session stays on rung `observing` and gets no nudge, which
+  matches the attempt's nudges 0.
+- After the stop, `stopped_settlement` found no result. At its first due pass
+  no fresh slot report had freed the slot or given a hold code, and the report
+  was not overdue, so the expired deadline made the attempt due
+  (`execution_deadline_expired`). The
+  moved task branch was retained (`task_branch_pushed`). The row is a
+  settlement with no report, so the health check's `LOST` query counted it.
+  The replacement's startup text had nothing from the old run.
+
+### Change
+
+- **Notice.** `profiled_execution::deadline_report::Sweep` runs every 15 s
+  next to the stopped-attempt sweep. A live session (granted, running, holding
+  its task, no result yet) whose deadline is at most
+  `global.stall_limits.deadline_notice_secs` away (default 900, at most 3600,
+  0 for none) gets one session-mail notice from the system component
+  `execution_deadline`. The notice asks it to commit and push now and to
+  report its result, a partial one if the task is unfinished. Each notice is
+  recorded in `execution_deadline_notices` (migration
+  `execution_deadline_reports`), once per attempt and deadline. Its operation
+  ID names both, so later passes send nothing new.
+- **Typed settlement.** A stopped attempt with no result whose stop was
+  recorded at or after its execution deadline settles with the outcome
+  `deadline_expired` once its source disposition is final (retained, or
+  `source_unavailable` / `source_not_found`). `deadline_expired_settlements`
+  holds the typed report: the deadline, the stop time, the retained source
+  (task branch ref and head when the source is the branch), the notice with
+  its node delivery and session receipt, and the run's last progress (newest
+  progress event, newest observation and its kind, progress event count). The
+  same report goes into the settlement evidence (`attempt.show`,
+  `stopped_settlement.evidence.deadline_expired`), and once onto the task
+  thread as a system comment (`deadline_report`). The replacement's startup
+  text carries the task thread, so the replacement receives the report as
+  retained input.
+- **Health.** "run ended with no result report" does not count an attempt
+  with a `deadline_expired_settlements` row. Unpushed work given up is still
+  counted.
+
+Regression tests:
+`native_offers::node_slots::deadline_report::a_live_session_is_mailed_one_notice_before_its_execution_deadline`
+and
+`native_offers::node_slots::deadline_report::an_expiry_after_the_notice_settles_as_deadline_expired_and_the_replacement_reads_it`
+(it_native, on the server's injected clock: paused Tokio time trips the test
+database pool's acquire timeout), the paused-time notice window in
+`aq_stall_ladder::deadline`, and the health fixture in
+`it_playbook::supervisor_digest`.
+
+### Not covered here
+
+- The pinned aq-worker (0.5.1) checks each mail poll batch against aq-agent-api
+  0.1.0, whose `MessageSender` has only owner and session senders (plus the
+  pinned supervisor branch). It refuses the whole batch when any message has a
+  system sender. So the server keeps deadline notices out of the node poll:
+  they stay in the session inbox (`message.inbox`) and are not injected into
+  the harness. Stall nudges are system mail too and hit the same refusal.
+  Getting the notice into the agent needs an aq-worker change: accept system
+  senders (`execution_deadline`, `stall_ladder`) in mail batches and hand a
+  deadline notice to the harness at its next safe boundary. Once a worker does
+  that, lift the filter in `agent_access::messaging::injectable`.
+- An attempt settled before this change gets no typed result. The sweep
+  writes the typed result only in the pass that makes the source final.
+- The production rows of `fdf607b4` could not be read from the task sandbox.
+  The case above is the evidence recorded in the task, read against the code.

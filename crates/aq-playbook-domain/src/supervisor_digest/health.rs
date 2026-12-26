@@ -117,7 +117,9 @@ ORDER BY since_ms,n.id,slot LIMIT $2";
 
 /// Settled since `$1`. A stop that states no turn count may have had one;
 /// only a stated zero is a run without a turn. A cancelled run owes no report,
-/// and a run that still holds its task may still send one.
+/// and a run that still holds its task may still send one. A run its execution
+/// deadline ended has the typed result `deadline_expired` in place of a report
+/// (`deadline_expired_settlements`).
 const LOST: &str = "
 SELECT (l.execution_spec#>>'{lifecycle,project_id}')::uuid AS project_id,x.task_id,x.attempt_id,a.node_id,
  x.trigger||', source '||COALESCE(x.source_disposition,'unknown') AS trigger,
@@ -132,7 +134,8 @@ WHERE x.recorded_at_ms>$1 AND l.execution_spec#>>'{lifecycle,project_id}' IS NOT
  AND (x.source_disposition='unpushed_work_not_retained'
   OR (NOT a.holds_task
    AND NOT EXISTS(SELECT 1 FROM profiled_result_reports r WHERE r.attempt_id=x.attempt_id)
-   AND NOT EXISTS(SELECT 1 FROM profiled_cancellations c WHERE c.attempt_id=x.attempt_id)))
+   AND NOT EXISTS(SELECT 1 FROM profiled_cancellations c WHERE c.attempt_id=x.attempt_id)
+   AND NOT EXISTS(SELECT 1 FROM deadline_expired_settlements d WHERE d.attempt_id=x.attempt_id)))
 ORDER BY x.recorded_at_ms,x.attempt_id LIMIT $2";
 
 /// The server's host, and each worker machine once (its nodes share a disk).

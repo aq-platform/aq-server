@@ -10,3 +10,6 @@ aq-accounting = { path = "../aq-accounting", version = "=0.1.0" }
 serde.workspace = true
 serde_json.workspace = true
 uuid = { workspace = true, features = ["v5"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
