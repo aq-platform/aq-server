@@ -429,3 +429,77 @@ fn assert_cost(usage: &serde_json::Value, expected_microunits: u64) {
         "{usage}"
     );
 }
+
+#[tokio::test]
+async fn default_window_returns_usage_with_corrections_and_old_history() {
+    let mut f = fixture().await;
+    let week = 7 * 24 * 60 * MINUTE;
+    let source = prepare_source(&mut f, CLAIM - week - MINUTE).await;
+    let old_at = CUTOFF - week - 1;
+    let old = event(&source, 1, "cheap-model", 100_000, None, old_at);
+    f.time.store(old_at, Ordering::SeqCst);
+    observations::ingest(&f.state, f.node.node_id, &packet(&f, vec![old.clone()]))
+        .await
+        .unwrap();
+    let first = event(&source, 2, "additional-call-model", 50_000, None, CLAIM);
+    f.time.store(CLAIM, Ordering::SeqCst);
+    observations::ingest(&f.state, f.node.node_id, &packet(&f, vec![first.clone()]))
+        .await
+        .unwrap();
+    f.time.store(COMPLETE, Ordering::SeqCst);
+    let corrections = vec![
+        event(
+            &source,
+            3,
+            "cheap-model",
+            200_000,
+            Some(EventRef {
+                event_id: old.event_id,
+                digest: old.body_digest,
+            }),
+            COMPLETE,
+        ),
+        event(
+            &source,
+            4,
+            "additional-call-model",
+            70_000,
+            Some(EventRef {
+                event_id: first.event_id,
+                digest: first.body_digest,
+            }),
+            COMPLETE,
+        ),
+    ];
+    observations::ingest(&f.state, f.node.node_id, &packet(&f, corrections))
+        .await
+        .unwrap();
+    // Exercise a pool whose default would otherwise select a generic plan.
+    // This changes only this test's disposable database, not process state.
+    let options = f.db.options();
+    let database = options.get_database().unwrap();
+    sqlx::query(&format!(
+        "ALTER DATABASE \"{database}\" SET plan_cache_mode=force_generic_plan"
+    ))
+    .execute(&f.db.pool().await)
+    .await
+    .unwrap();
+    f.state.store = f.db.store().await;
+    f.time.store(CUTOFF, Ordering::SeqCst);
+    let app = aq_server::build_admin_router(f.state.clone());
+    // Omit both cutoff_ms and project_id, as the Performance page does.
+    let (status, body) = super::read(
+        &app,
+        &format!("{}/summary", super::BASE),
+        Some(super::OWNER),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    let usage = &body["data"]["usage"];
+    assert_eq!(usage["status"], "observed", "{body}");
+    assert_eq!(usage["coverage"]["canonical_calls"], 1, "{usage}");
+    assert_eq!(usage["coverage"]["priced_calls"], 1, "{usage}");
+    assert_eq!(usage["window_start_ms"], CUTOFF - week);
+    assert_eq!(usage["costs"][0]["microunits"], 70_000);
+    assert_eq!(usage["models"][0]["model"], "additional-call-model");
+}
