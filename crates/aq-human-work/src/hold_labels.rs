@@ -190,6 +190,79 @@ pub fn description(code: &str) -> (&'static str, &'static str) {
             "Attempt did not start",
             "The hold ends when the attempt starts or its launch is reconciled.",
         ),
+        "independent_delivery_pending"
+        | "replacement_delivery_effects_pending"
+        | "replacement_publication_redispatch_pending" => (
+            "Delivery is finishing",
+            "The hold ends when the pending delivery operation completes.",
+        ),
+        "replacement_project_revision_changed"
+        | "replacement_after_unpublished_delivery_needs_new_source" => (
+            "Project source changed",
+            "An owner can authorize a fresh retry using the current project source.",
+        ),
+        "replacement_lineage_history_unknown" => (
+            "Attempt history unavailable",
+            "AQ can proceed when the attempt history is available.",
+        ),
+        "replacement_prior_execution_uncertain" | "retry_holder_node_offline_stop_not_proven" => (
+            "Previous attempt may still be running",
+            "The hold ends when AQ verifies that the previous attempt has stopped.",
+        ),
+        "replacement_effects_unreconciled" => (
+            "Previous work is still settling",
+            "The hold ends when the previous attempt's effects are reconciled.",
+        ),
+        "replacement_source_retention_unknown" => (
+            "Saved work needs verification",
+            "The hold ends when AQ verifies that the saved work is retained.",
+        ),
+        "replacement_predecessor_not_failed" => (
+            "Previous attempt has not failed",
+            "The hold ends when the previous attempt is settled or released.",
+        ),
+        "task_already_settled_accepted" => (
+            "Result already accepted",
+            "The hold ends when the task's claim is released.",
+        ),
+        "source_conflict_integration"
+        | "source_conflict_unverifiable"
+        | "source_conflict_not_found" => (
+            "Source conflict needs review",
+            "The hold ends when the source conflict is resolved or the result is reconciled.",
+        ),
+        "source_push_owed" => (
+            "Saved changes need to be published",
+            "The hold ends when the saved changes reach the task branch.",
+        ),
+        "lost_attempt_release_not_admitted" => (
+            "Retry needs review",
+            "The hold ends when the previous attempt can be safely released.",
+        ),
+        "retained_integration_task_ref_unavailable" => (
+            "Saved work temporarily unavailable",
+            "AQ can retry when the saved work is available.",
+        ),
+        "handoff_successor_stuck" | "replacement_successor_stuck" => (
+            "Replacement cannot start yet",
+            "AQ keeps trying until the replacement can start or the task is retired.",
+        ),
+        "route_class_unassigned" => (
+            "Task route needs a profile",
+            "The hold ends when a suitable profile is assigned or the task is routed again.",
+        ),
+        "delivery_policy_held" | "delivery_result_held" => (
+            "Delivery needs review",
+            "The hold ends when the delivery decision is resolved or a retry is authorized.",
+        ),
+        "replacement_publication_unreachable" => (
+            "Publication service unavailable",
+            "The hold ends when publication can be reached and delivery resumes.",
+        ),
+        "actorless_lineage" => (
+            "Retry needs authorization",
+            "An owner or supervisor can authorize a retry or request publication.",
+        ),
         _ => (
             "Task needs attention",
             "The hold ends when its underlying issue is resolved.",
@@ -263,6 +336,36 @@ mod tests {
     fn hold_codes_have_safe_descriptions() {
         for code in [
             "lineage_retry_budget_exhausted",
+            "independent_delivery_pending",
+            "replacement_project_revision_changed",
+            "replacement_after_unpublished_delivery_needs_new_source",
+            "replacement_lineage_history_unknown",
+            "replacement_prior_execution_uncertain",
+            "replacement_effects_unreconciled",
+            "replacement_source_retention_unknown",
+            "replacement_predecessor_not_failed",
+            "task_already_settled_accepted",
+            "source_conflict_integration",
+            "source_conflict_unverifiable",
+            "source_conflict_not_found",
+            "source_push_owed",
+            "lost_attempt_release_not_admitted",
+            "retained_integration_source_unrecoverable",
+            "retained_integration_task_ref_unavailable",
+            "retained_integration_task_ref_unrecoverable",
+            "handoff_saved_work_unavailable",
+            "handoff_successor_stuck",
+            "replacement_successor_stuck",
+            "replacement_retained_source_unrecoverable",
+            "route_class_unassigned",
+            "retry_holder_node_offline_stop_not_proven",
+            "delivery_policy_held",
+            "delivery_result_held",
+            "replacement_delivery_effects_pending",
+            "replacement_publication_redispatch_pending",
+            "replacement_publication_unreachable",
+            "actorless_lineage",
+            "pr_branch_in_merge_queue",
             "hosted_workspace_capacity_unavailable",
             "graph_version_conflict",
             "paused",
