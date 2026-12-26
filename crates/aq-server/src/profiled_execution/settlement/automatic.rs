@@ -608,8 +608,14 @@ async fn replacement_facts(
         // These proofs are mutually exclusive. A launch failure never reaches
         // delivery: this settlement alone lets its task be offered again.
         let retry = if launch_failed {
-            let evidence = json!({"policy_actor":ACTOR,"decided_by":"launch_failed","report":r.receipt_artifact});
-            Some((aq_machine_control::launch_failure::REASON, evidence))
+            use aq_machine_control::launch_failure::{PROVIDER_LIMITED, REASON};
+            let reason = match r.report.provider_limit {
+                Some(_) => PROVIDER_LIMITED,
+                None => REASON,
+            };
+            let evidence =
+                json!({"policy_actor":ACTOR,"decided_by":reason,"report":r.receipt_artifact});
+            Some((reason, evidence))
         } else if let Some(evidence) = publication_retry {
             Some((publication_retry::REASON, evidence))
         } else {
@@ -681,9 +687,10 @@ async fn retain_replacement_source_locked(
         };
         return Ok(true);
     }
-    // A launch failure changed nothing: its own input export is its source, as
-    // for a launch that never started.
-    if r.launch_failed {
+    // A launch failure without a turn changed nothing: its own input export is its
+    // source, as for a launch that never started. A provider limit after a turn
+    // never takes this path: its work is the pushed head or receipt above.
+    if r.launch_failed && r.report.agent_turns == Some(0) {
         use crate::profiled_execution::closure::settlement::source_receipt_locked;
         if let Ok(receipt) = source_receipt_locked(tx, attempt).await {
             hot.retention = Retention::Retained { receipt };
@@ -731,9 +738,16 @@ async fn branch_custody(
     else {
         return Ok(false);
     };
+    let repository_id = row.get("repository_id");
     let target = GitTarget {
-        repository_id: row.get("repository_id"),
-        binding_generation: generation,
+        repository_id,
+        binding_generation: aq_delivery::binding_refs::current(
+            &mut **tx,
+            repository_id,
+            generation,
+        )
+        .await
+        .map_err(db)?,
     };
     let head = match git.show_ref(&target, &task_ref).await {
         Ok(head) => head,
@@ -1720,17 +1734,6 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
         .as_ref()
         .is_none_or(|s| s.disposition == AutoDisposition::Held);
     let reworked = existing.is_some_and(|s| s.disposition == AutoDisposition::ReworkRequired);
-    if !reworked
-        && aq_machine_control::owner_retry::single_start_lineage(
-            &mut tx,
-            r.spec.task.task_id,
-            r.report.binding.attempt_id,
-        )
-        .await
-        .map_err(db)?
-    {
-        return Ok(Settled::Stale);
-    }
     if !reworked && (!held || !fenced) {
         tx.commit().await.map_err(db)?;
         return Ok(Settled::Stale);

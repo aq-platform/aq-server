@@ -37,6 +37,15 @@ jobs:
           persist-credentials: false
           # The command contract check compares HEAD with the pull request base.
           fetch-depth: 0
+      # A migration has no final number until it lands: delivery numbers it
+      # after main's newest, and the merge queue and main check that result.
+      # A pull request is checked as it would land, so main taking the same
+      # number in the meantime fails nothing. Its HEAD is the merge of the
+      # base (the first parent) and the branch, so the checkout needs both.
+      - &land-migrations
+        name: Number this branch's migrations after the base's newest
+        if: github.event_name == 'pull_request'
+        run: python3 scripts/renumber-migrations.py --base 'HEAD^1'
       - name: Check integrated workflow YAML for duplicate keys
         run: |
           /usr/bin/python3 -c 'import yaml' || sudo apt-get install -y python3-yaml
@@ -53,10 +62,12 @@ jobs:
         run: |
           changed=$(git diff --name-only "$BASE_SHA" HEAD -- crates/aq-command-registry protocol/commands .github/workflows/ci.yml)
           if [[ -n "$changed" ]]; then
-            cargo test --locked -p aq-command-registry --lib --features supervisor_full_access
+            cargo test --locked -p aq-command-registry --lib
           fi
       - name: Verify Cargo discovers integration test entry points
         run: python3 scripts/check-test-targets.py
+      - name: Refuse assertions on how long something took
+        run: python3 scripts/test-timing-assertions.py
       - name: Verify migration numbering and parallel additions
         run: |
           python3 scripts/test-migration-catalog.py
@@ -106,7 +117,12 @@ jobs:
           python3 scripts/test-content-mtimes.py
           python3 scripts/test-supervisor-release-cache.py
       - name: Verify host release failure diagnostics
-        run: python3 scripts/test-log-build.py
+        run: |
+          python3 scripts/test-log-build.py
+          python3 scripts/test-release.py
+          python3 scripts/test-watchdog.py
+      - name: Verify the production feature string is recorded
+        run: python3 -I scripts/release-pair.py check-workflow
       - name: Verify the pinned playbook source closure
         run: python3 scripts/check-playbook-source.py
       - name: Verify the pinned independent lifecycle contract
@@ -364,6 +380,8 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+          # Both parents of a pull request's merge commit, for land-migrations.
+          fetch-depth: 2
       - &feature-toolchain
         name: Install the pinned Rust toolchain
         run: |
@@ -435,6 +453,7 @@ jobs:
     env: *feature-test-env
     steps:
       - *feature-checkout
+      - *land-migrations
       - *feature-toolchain
       - *feature-cache
       - *feature-nextest
@@ -444,6 +463,22 @@ jobs:
           cargo nextest run --locked --no-fail-fast --profile ci -p aq-server
           --features project_environments,supervisor_full_access,provider_records,scoped_playbooks
           --test it_native -E 'test(/^delegated_permit_runtime::/)'
+      # Pull requests run the static route/command audit (it_server
+      # `commands::`, spec 0006) before merge queue admission. The audit's
+      # mounted-route scan is feature-gated, so it runs with the published
+      # image features (reusing this job's aq-server build) and with default
+      # features. The merge group covers both in the step below and the shards.
+      - name: Route and command audit with published image features (pull request)
+        if: github.event_name == 'pull_request' && needs.postgres-only.outputs.scope != 'docs'
+        run: >-
+          python3 scripts/ci-feature-run.py cargo nextest run --locked --no-fail-fast --profile ci -p aq-server
+          --features project_environments,supervisor_full_access,provider_records,scoped_playbooks
+          --test it_server -E 'test(/^commands::/)'
+      - name: Route and command audit with default features (pull request)
+        if: github.event_name == 'pull_request' && needs.postgres-only.outputs.scope != 'docs'
+        run: >-
+          python3 scripts/ci-feature-run.py cargo nextest run --locked --no-fail-fast --profile ci -p aq-server
+          --test it_server -E 'test(/^commands::/)'
       # Use the same feature combination as server-image.yml and build each
       # affected domain binary once for commands, supervisor turns and cutover.
       - name: Published image features in server commands, supervisor turns and provider cutover
@@ -559,6 +594,8 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+          fetch-depth: 2
+      - *land-migrations
       - name: Read the release worker arguments and verify committed vendor inputs
         id: worker
         run: |
@@ -772,6 +809,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - *land-migrations
       - id: select
         name: Select suites for the combined change
         env:
@@ -882,10 +920,10 @@ jobs:
 
   # CI-only two-worker recovery test (Git workspaces X7): a disposable
   # PostgreSQL, Graph, central aq-git and server stack with two run-native
-  # service nodes built from the X7a runtime. Qualify the graceful handoff
-  # before enabling the fault matrix (docs/operations/two-worker-recovery.md).
+  # service nodes built from the X7a runtime. Share the images built in parallel
+  # for LFS custody; keep every X7 case required on one disposable stack.
   checkpoint-handoff:
-    needs: postgres-only
+    needs: [postgres-only, lfs-custody-images]
     name: two-worker recovery
     if: github.event_name != 'pull_request' && (needs.postgres-only.outputs.scope == 'full' || needs.postgres-only.outputs.images == 'true')
     runs-on: ubuntu-latest
@@ -896,8 +934,14 @@ jobs:
           persist-credentials: false
       - name: Start the dedicated rootless sandbox daemon
         run: scripts/ci-sandbox-socket
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: lfs-custody-images-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/images
       - name: scripts/handoff-smoke --require-all
         env:
+          AQ_HANDOFF_IMAGES_DIR: ${{ runner.temp }}/images
           AQ_HANDOFF_EVIDENCE_DIR: ${{ runner.temp }}/two-worker-recovery
         run: scripts/handoff-smoke --require-all
       - name: Retain two-worker recovery evidence

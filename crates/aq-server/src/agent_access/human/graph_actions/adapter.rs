@@ -116,6 +116,25 @@ impl<P: GraphPayload> ActionKind for GraphAction<P> {
             return Err(ApiError::invalid());
         }
         self.verify_task_scope(state, user, payload).await?;
+        // Task aaa2b304: name the delivery hold and retained result that keep
+        // the successor's needs unwritable, before a refusal without detail.
+        #[cfg(feature = "project_environments")]
+        if P::KIND == needs::ACTION
+            && !actions::journal::admitted(&state.store.pool, payload.operation_id()).await?
+        {
+            let task = request
+                .subject
+                .id
+                .parse()
+                .map_err(|_| ApiError::invalid())?;
+            let key = (payload.project_id(), task, user.id);
+            if let Some(refusal) = needs::retained_delivery(state, key, !self.machine())
+                .await
+                .map_err(ApiError::from)?
+            {
+                return Err(refusal);
+            }
+        }
         Ok(Scope::Project {
             project_id: payload.project_id(),
         })

@@ -379,6 +379,13 @@ impl Service {
         let (reply, closed) = match stage {
             Some(Stage::Retained(result)) => (Some(result), false),
             None if self.profile.is_delivery() => {
+                if let Some(answer) = self.decided(&mut tx, intent).await? {
+                    let receipt = EffectReceipt::new(&answer.outcome, &answer.output);
+                    self.record(&mut tx, command.retained(&identity), receipt)
+                        .await?;
+                    tx.commit().await?;
+                    return Ok(Some(answer));
+                }
                 let closed = aq_playbook_domain::host_operations::close_unadmitted_delivery(
                     &mut tx,
                     &self.namespace,
@@ -398,6 +405,11 @@ impl Service {
             closed.then(|| aq_playbook_domain::host_rejection::classify(intent.reason.as_deref()));
         if let Some(cause) = cause.filter(|cause| !cause.recoverable()) {
             self.record_refusal_notice(&mut tx, intent, &cause).await?;
+        }
+        // Recovery closed a delivery read that never answered: the engine
+        // cancels its run at that step (task 171e1ace).
+        if let Some(cause) = cause.filter(|_| intent.command.name == "work.read") {
+            self.read_closed(&mut tx, intent, &cause).await;
         }
         tx.commit().await?;
         if let Some(cause) = cause {

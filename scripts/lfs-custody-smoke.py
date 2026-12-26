@@ -86,6 +86,55 @@ def reap_fixture_processes(roots, retained=()):
     return {"forced_fixture_processes": killed, "remaining": 0}
 
 
+def state_scope_holders(state_root):
+    """Each process with a descriptor open on a slot's `current` directory (the
+    native state scope the worker flocks), and whether that descriptor's file has a
+    flock. When a slot's recovery reports "native state scope already owned", this
+    names the process that holds the scope."""
+    root = Path(state_root)
+    scopes = {}
+    for path in sorted([*root.glob("slots/*/current"), *root.glob("nodes/*/slots/*/current")]):
+        try:
+            found = path.stat()
+        except OSError:
+            continue
+        scopes[(found.st_dev, found.st_ino)] = str(path)
+    holders = {path: [] for path in scopes.values()}
+    if not scopes:
+        return holders
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            descriptors = list((entry / "fd").iterdir())
+        except OSError:
+            continue
+        for fd in descriptors:
+            try:
+                found = os.stat(fd)
+                scope = scopes.get((found.st_dev, found.st_ino))
+                if scope is None:
+                    continue
+                info = (entry / "fdinfo" / fd.name).read_text()
+                fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+                command = (entry / "cmdline").read_bytes().decode(errors="replace").split("\0")
+            except OSError:
+                continue
+            holders[scope].append({"pid": int(entry.name), "ppid": int(fields[1]), "fd": int(fd.name),
+                                   "flock": any(line.startswith("lock:") and " FLOCK " in line
+                                                for line in info.splitlines()),
+                                   "command": [part for part in command if part][:4]})
+    return holders
+
+
+def recovery_events(log_text, limit=40):
+    """The first slot attempt/recovery failures in a node log. The diagnostics tail
+    keeps only the last bytes, after the first failure has scrolled away."""
+    marks = ("attempt failed", "recovery failed", "slot held", "already owned", "could not stay up",
+             "stopped submission", "salvage")
+    return [line[:600] for line in log_text.splitlines() if any(mark in line for mark in marks)][:limit]
+
+
 def native_config(document, runtime, repositories):
     """Explicit worktree publication; the vendored managed driver omits node_git."""
     if document.get("node_git") is not None:
@@ -153,6 +202,13 @@ class ImageBackend(stack.ImageBackend):
     def diagnostics(self, case):
         found = super().diagnostics(case)
         found["process_loss"] = self.crash_evidence
+        found["state_scope_holders"] = {name: state_scope_holders(node.state_root)
+                                        for name, node in self.nodes.items()}
+        found["recovery_events"] = {}
+        for name in self.nodes:
+            log = self.logs / f"node-{name}.log"
+            if log.exists():
+                found["recovery_events"][name] = recovery_events(log.read_text(errors="replace"))
         for name in ("peer_control", "worker_control"):
             control = getattr(self, name, None)
             if control:

@@ -91,6 +91,7 @@ impl Gh for Mutex<Remote> {
                 .map(|(name, sha)| json!({"ref":format!("refs/heads/{name}"),"object":{"sha":sha,"type":"commit"}}))
                 .collect::<Vec<_>>())
         } else if path.contains("/compare/") {
+            assert!(path.ends_with("?per_page=1&page=2"), "{path}");
             let (candidate, head) = path
                 .split("/compare/")
                 .nth(1)
@@ -534,6 +535,7 @@ mod recorded {
         old_scrub: bool,
         large: bool,
         malformed_last_page: bool,
+        large_comparison: bool,
         cancelled: Mutex<bool>,
         calls: Mutex<Vec<String>>,
     }
@@ -545,6 +547,7 @@ mod recorded {
                 old_scrub,
                 large: false,
                 malformed_last_page: false,
+                large_comparison: false,
                 cancelled: Mutex::new(false),
                 calls: Mutex::new(Vec::new()),
             }
@@ -600,11 +603,39 @@ mod recorded {
                     .insert(0, obsolete_in_progress());
                 page["total_count"] = json!(2);
                 (200, page.to_string())
-            } else if path == format!("repos/{REPO}/compare/{CANDIDATE}...{QUEUE_HEAD}?per_page=1")
-            {
-                (200, COMPARE_QUEUE.into())
-            } else if path == format!("repos/{REPO}/compare/{CANDIDATE}...{MAIN_HEAD}?per_page=1") {
-                (200, COMPARE_MAIN.into())
+            } else if path.contains("/compare/") {
+                let recorded = if path.contains(QUEUE_HEAD) {
+                    COMPARE_QUEUE
+                } else {
+                    assert!(path.contains(MAIN_HEAD), "{path}");
+                    COMPARE_MAIN
+                };
+                let mut comparison: Value = serde_json::from_str(recorded).unwrap();
+                if self.large_comparison {
+                    comparison["files"] = json!([{
+                        "filename": "large.patch", "patch": "x".repeat(110_000),
+                    }]);
+                    assert!(comparison.to_string().len() > 100_000);
+                }
+                if path.ends_with("&page=2") {
+                    // GitHub sends files only on page one. Metadata is present
+                    // even if this comparison has no second commit page.
+                    comparison.as_object_mut().unwrap().remove("files");
+                    comparison["commits"] = json!([]);
+                    let body = comparison.to_string();
+                    assert!(body.len() < 100_000);
+                    (200, body)
+                } else {
+                    assert!(path.ends_with("?per_page=1"), "{path}");
+                    // Preserve formatting for the historical scrubber fixture.
+                    let mut body = if self.large_comparison {
+                        comparison.to_string()
+                    } else {
+                        recorded.to_owned()
+                    };
+                    body.truncate(body.floor_char_boundary(100_001));
+                    (200, body)
+                }
             } else if path == format!("{runs}/{OBSOLETE}/cancel") {
                 assert_eq!(method, "POST");
                 *self.cancelled.lock().unwrap() = true;
@@ -664,6 +695,21 @@ mod recorded {
         }
     }
 
+    async fn first_comparison(forge: &Forge<Recorded>) -> forge::Http {
+        let args = [
+            "api".to_owned(),
+            "--hostname".into(),
+            "github.com".into(),
+            "--include".into(),
+            "--method".into(),
+            "GET".into(),
+            "--header".into(),
+            "Cache-Control: no-cache".into(),
+            format!("repos/{REPO}/compare/{CANDIDATE}...{QUEUE_HEAD}?per_page=1"),
+        ];
+        forge::Http::from_reply(forge.gh.call(args.into()).await.unwrap()).unwrap()
+    }
+
     #[tokio::test]
     async fn recorded_obsolete_merge_group_run_is_cancelled() {
         let forge = forge(false);
@@ -679,7 +725,7 @@ mod recorded {
         assert_eq!(runs[1]["state"], "advertised_ref");
         let calls = forge.gh.calls.lock().unwrap();
         assert!(calls.contains(&format!(
-            "GET repos/{REPO}/compare/{CANDIDATE}...{QUEUE_HEAD}?per_page=1"
+            "GET repos/{REPO}/compare/{CANDIDATE}...{QUEUE_HEAD}?per_page=1&page=2"
         )));
         assert_eq!(
             calls
@@ -693,6 +739,25 @@ mod recorded {
             row["normal_evidence"]["absent_branch"],
             obsolete_in_progress()["head_branch"]
         );
+    }
+
+    #[tokio::test]
+    async fn large_comparison_omits_files_and_returns_cancellation_receipt() {
+        let mut forge = forge(false);
+        forge.gh.large_comparison = true;
+        // Reproduce the proxy cap on page one, before exercising cleanup.
+        let first = first_comparison(&forge).await;
+        let error = first.decode::<Value>("comparison").unwrap_err().to_string();
+        assert!(error.contains("truncated JSON"), "{error}");
+
+        let journal = History::default();
+        let result = scan(&forge, &journal, false).await.unwrap();
+        let run = &result["runs"][0];
+        assert_eq!(run["run_id"], OBSOLETE);
+        assert_eq!(run["cancellation"]["receipt"]["status"], 202);
+        assert_eq!(run["conclusion"], "cancelled");
+        let row = journal.0.lock().unwrap().values().next().unwrap().clone();
+        assert_eq!(row["normal"]["status"], 202);
     }
 
     #[tokio::test]
@@ -773,13 +838,14 @@ mod recorded {
     // invalid JSON. The refusal now names the response and the field.
     #[tokio::test]
     async fn scrubbed_recorded_comparison_was_the_malformed_inventory() {
-        let error = scan(&forge(true), &History::default(), false)
+        let error = first_comparison(&forge(true))
             .await
+            .decode::<Value>(&format!("comparison {CANDIDATE}...{QUEUE_HEAD}"))
             .unwrap_err()
             .to_string();
         assert!(
             error.starts_with(&format!(
-                "malformed GitHub comparison {CANDIDATE}...{QUEUE_HEAD}: invalid JSON at `files` (line 420, column 2055)"
+                "malformed GitHub comparison {CANDIDATE}...{QUEUE_HEAD}: invalid JSON at `files"
             )),
             "{error}"
         );

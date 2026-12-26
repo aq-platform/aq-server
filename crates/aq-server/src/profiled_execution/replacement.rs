@@ -26,6 +26,30 @@ pub async fn limits(conn: &mut sqlx::PgConnection, priors: &[Prior]) -> Result<L
     Ok(Limits::of(pinned.as_ref(), &settings))
 }
 
+/// Whether `task`'s current retry-budget hold ends by its limit: its charged attempts are under
+/// the current Setting `max_attempts`. Not when they already were under the value the hold was
+/// recorded at: that hold is by a lower limit (an intelligence profile's own), which would
+/// refuse the task again on every poll.
+pub async fn under_retry_limit(pool: &sqlx::PgPool, task: Uuid) -> Result<bool, AppError> {
+    let mut conn = pool.acquire().await.map_err(internal)?;
+    let held_at = aq_machine_control::holds::retry_limit_held_at(&mut conn, task).await;
+    let Some(held_at) = held_at.map_err(internal)? else {
+        return Ok(false);
+    };
+    let counts = super::no_grant::attempt_counts_locked(&mut conn, task).await?;
+    let priors = load(&mut conn, task, counts.started).await;
+    let Some(priors) = priors.map_err(internal)? else {
+        return Ok(false);
+    };
+    let charged = charged(&priors, &limits(&mut conn, &priors).await?).0;
+    let settings = aq_role_settings::selection_defaults(&mut conn).await;
+    let now = settings.map_err(internal)?.max_attempts;
+    let held_at = held_at.unwrap_or_else(|| {
+        i64::from(aq_profiles::roles::SelectionDefaults::default().max_attempts)
+    });
+    Ok(charged < now && i64::from(charged) >= held_at)
+}
+
 pub async fn assess_task(state: &AppState, task: Uuid, now: u64) -> Result<Assessment, AppError> {
     let mut conn = state
         .store
@@ -97,7 +121,66 @@ pub(crate) async fn assess_checkpoint_continuation(
     {
         return Ok(Assessment::Blocked(aq_machine_control::fresh::HANDOFF_HOLD));
     }
+    // Task be0615fc: a replacement whose retained base is in neither central aq-git nor the
+    // remote is an owner hold, never refused on every poll.
+    if let Assessment::Replace(_) = &assessment
+        && retained_source_unrecoverable(conn, task).await?
+    {
+        return Ok(Assessment::Blocked(aq_machine_control::fresh::SOURCE_HOLD));
+    }
     Ok(assessment)
+}
+
+/// The offer path's last refusal of `task`'s replacement said its retained base can never be
+/// recovered (`source_observation` with reason `retained_source_unrecoverable`): the base is not
+/// held by its retention handle and neither central aq-git nor the predecessor's task branch on
+/// the remote has it. The refusal is kept until an offer of the task is published, or an owner
+/// fresh start removes it ([`clear_unrecoverable_source_in`]).
+pub(crate) async fn retained_source_unrecoverable(
+    conn: &mut sqlx::PgConnection,
+    task: Uuid,
+) -> Result<bool, AppError> {
+    // task_offer_refusals arrived with migration 0134.
+    let version: String =
+        sqlx::query_scalar("SELECT value FROM meta WHERE key='state_format_version'")
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(internal)?;
+    if version.parse::<u32>().map_err(internal)? < 134 {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM task_offer_refusals WHERE task_id=$1
+           AND refusal->>'code'='source_observation' AND refusal->>'reason'=$2)",
+    )
+    .bind(task)
+    .bind(UNRECOVERABLE_SOURCE)
+    .fetch_one(conn)
+    .await
+    .map_err(internal)
+}
+/// The serialized [`aq_role_settings::refusals::SourceFailure::RetainedSourceUnrecoverable`].
+const UNRECOVERABLE_SOURCE: &str = "retained_source_unrecoverable";
+/// The receipt type of an owner fresh start that ended an unrecoverable retained source; its id
+/// is the released predecessor.
+pub const UNRECOVERABLE_SOURCE_RECEIPT: &str = "unrecoverable_source";
+
+/// An owner's fresh start ends the unrecoverable source refusal: the next attempt is a first
+/// attempt from the project's current source.
+async fn clear_unrecoverable_source_in(
+    conn: &mut sqlx::PgConnection,
+    task: Uuid,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "DELETE FROM task_offer_refusals WHERE task_id=$1
+           AND refusal->>'code'='source_observation' AND refusal->>'reason'=$2",
+    )
+    .bind(task)
+    .bind(UNRECOVERABLE_SOURCE)
+    .execute(conn)
+    .await
+    .map_err(internal)?;
+    Ok(())
 }
 
 /// The hold of a task whose independent delivery decision has a Graph
@@ -162,6 +245,7 @@ async fn assess_on(
         && sql::delivery_unpublished(conn, task)
             .await
             .map_err(internal)?
+        && !super::local_integration::owner_retry_ready(conn, task).await?
     {
         return Ok(Assessment::Blocked(
             "replacement_after_unpublished_delivery_needs_new_source",
@@ -236,9 +320,10 @@ pub async fn override_budget(
     {
         return Err(AppError::Conflict("project_revision_changed".into()));
     }
-    let known = (holds::is_budget_hold(code) || code == "stall_quarantined")
-        && holds::has_overrides(&mut tx).await.map_err(internal)?;
     let anchored = !o.attempt_id.is_nil();
+    let known = (code != super::local_integration::ATTEMPT_CONFLICT || anchored)
+        && holds::overridable(code)
+        && holds::has_overrides(&mut tx).await.map_err(internal)?;
     let latest = if anchored {
         aq_machine_control::owner_retry::predecessor(&mut tx, task).await
     } else {
@@ -440,6 +525,13 @@ async fn release_in(
     {
         return Err(AppError::Conflict("handoff hold changed".into()));
     }
+    if fresh.is_some_and(|f| f.hold_code == aq_machine_control::fresh::SOURCE_HOLD)
+        && !retained_source_unrecoverable(&mut tx, task).await?
+    {
+        return Err(AppError::Conflict(
+            "unrecoverable retained source hold changed".into(),
+        ));
+    }
     if locked.predecessor != replacement.predecessor
         || (owner_operation.is_some()
             && aq_machine_control::owner_retry::predecessor(&mut tx, task)
@@ -495,6 +587,9 @@ async fn release_in(
         if f.hold_code == aq_machine_control::fresh::HANDOFF_HOLD {
             super::handoff::clear_hold_in(&mut tx, task).await?;
         }
+        if f.hold_code == aq_machine_control::fresh::SOURCE_HOLD {
+            clear_unrecoverable_source_in(&mut tx, task).await?;
+        }
     }
     let created = if let Some(operation) = owner_operation {
         crate::agent_access::human::task_execution::record_retry_release(
@@ -515,7 +610,8 @@ async fn release_in(
 
 /// Whether a replacement of `predecessor` observes the project's moving ref, as a new offer
 /// does, instead of the predecessor's retained base: the predecessor was returned to update from
-/// main or produced no changes, or its base lacks the recorded merge of a satisfied
+/// main or produced no changes, its retained export is of an earlier repository binding
+/// generation ([`retained_binding_moved`]), or its base lacks the recorded merge of a satisfied
 /// same-repository blocker of `context` (the task's Graph context). Otherwise the retained base,
 /// and the work on it, is kept. An ancestry that cannot be read keeps it too, and so does a
 /// project whose configured source is a fixed commit (no moving ref).
@@ -528,6 +624,13 @@ pub async fn fresh_base(
     use aq_delivery::main_sync::{MainFollower, OfferAncestry};
     use aq_role_settings::refusals::DeliveryAncestryWait;
     let pool = &state.store.pool;
+    // A reasoned retained-integration retry resumes the retained task head.
+    // It must not turn an unchanged result into a fresh-source admission.
+    let mut conn = pool.acquire().await.map_err(internal)?;
+    if super::local_integration::owner_retry_ready(&mut conn, task).await? {
+        return Ok(false);
+    }
+    drop(conn);
     let row: Option<(bool, Vec<u8>)> = sqlx::query_as(
         "SELECT EXISTS(SELECT 1 FROM profiled_result_heads h JOIN delivery_decisions d ON d.result_id=h.report_id
            WHERE h.attempt_id=x.attempt_id AND d.decision='returned' AND d.update_from_main)
@@ -554,6 +657,9 @@ pub async fn fresh_base(
     if !moving || returned_or_unchanged {
         return Ok(moving);
     }
+    if retained_binding_moved(state, &request).await? {
+        return Ok(true);
+    }
     let repository = aq_delivery::commands::GitTarget {
         repository_id: request.repository_id,
         binding_generation: request.binding_generation,
@@ -569,6 +675,29 @@ pub async fn fresh_base(
         Err(DeliveryAncestryWait::MergeMissingFromBase { .. }
             | DeliveryAncestryWait::PrerequisiteNotDelivered { .. })
     ))
+}
+
+/// Task b56041f3 (27ccd63b, PR #784): whether the predecessor's retained export was taken under
+/// another repository or binding generation than the project's current binding. Its retention
+/// handle belongs to that generation, so the retained base cannot be re-pinned under the current
+/// one. An enrolled replacement then observes the moving ref exactly as a first offer does (the
+/// followed ref's retained main sync and its handle), and its Git grant leases the task branch,
+/// so it still resumes from the retained task branch head. Before this, the offer path fell back
+/// to an unenrolled observation of the configured ref (`source::observe_retained`): the remote's
+/// current head checked against the project policy's static retention handle, which holds
+/// neither, refused as `source_retained_object_mismatch` on every poll. A `refs.add` approval
+/// raises the generation without changing anything else, so this is common.
+async fn retained_binding_moved(
+    state: &AppState,
+    request: &aq_profiled_state::source_export::Request,
+) -> Result<bool, AppError> {
+    let binding = crate::project_bindings::current(state, request.project_id)
+        .await?
+        .binding;
+    Ok(
+        (binding.repository_id, binding.repository_binding_generation)
+            != (request.repository_id, request.binding_generation),
+    )
 }
 
 /// Read the immutable release receipt before selecting the predecessor's owned
@@ -620,6 +749,11 @@ pub async fn retained_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_unrecoverable_source_refusal_reads_as_its_serialized_reason() {
+        let reason = aq_role_settings::refusals::SourceFailure::RetainedSourceUnrecoverable;
+        assert_eq!(serde_json::json!(reason), UNRECOVERABLE_SOURCE);
+    }
     #[tokio::test]
     async fn replacement_sql_matches_migrated_schema() {
         let db = crate::test_support::TestDb::create().await;

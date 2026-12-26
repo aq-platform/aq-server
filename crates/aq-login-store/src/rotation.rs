@@ -16,6 +16,9 @@
 //! - [`mark_needs_reload`] records that the provider refused the stored
 //!   login (`refresh_token_reused`, `invalid_grant`): the credential then
 //!   shows `needs_reload` and is not selected until a newer version is stored.
+//!   This includes logins imported without a source file
+//!   (`provider.login.import`), which have nothing to reload from: a newer
+//!   import clears the mark.
 //!
 //! Reload probes the provider's usage endpoint before adoption, without
 //! rotating the shared refresh token. Nothing here logs, returns or
@@ -46,6 +49,14 @@ impl Rejection {
         match self {
             Self::RefreshTokenReused => "refresh_token_reused",
             Self::InvalidGrant => "invalid_grant",
+        }
+    }
+    /// The rejection a stored [`Self::code`] names.
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "refresh_token_reused" => Some(Self::RefreshTokenReused),
+            "invalid_grant" => Some(Self::InvalidGrant),
+            _ => None,
         }
     }
 }
@@ -89,6 +100,17 @@ fn reloadable(loaded: &LoadedRegistry, index: usize) -> Option<&String> {
     loaded.fingerprints.get(index)?.as_ref()
 }
 
+/// A login the provider can refuse: an enabled subscription login with a
+/// login to serve, from a source file ([`reloadable`]) or one imported
+/// without a file (`provider.login.import`). Returns its base digest.
+pub(crate) fn markable(loaded: &LoadedRegistry, index: usize) -> Option<&String> {
+    let configured = loaded.config.credentials.get(index)?;
+    if configured.stored_login() && loaded.credentials.get(index)?.enabled {
+        return loaded.fingerprints.get(index)?.as_ref();
+    }
+    reloadable(loaded, index)
+}
+
 /// Records that the provider refused the lineage's login (`needs_reload`).
 /// `seen_version` is the version the refusal was seen on; a report about a
 /// version that is no longer the newest changes nothing, because the
@@ -109,7 +131,7 @@ pub async fn mark_needs_reload(
     else {
         return Ok(false);
     };
-    let Some(base) = reloadable(loaded, index) else {
+    let Some(base) = markable(loaded, index) else {
         return Ok(false);
     };
     let c = &loaded.credentials[index];
@@ -132,7 +154,7 @@ pub async fn mark_needs_reload(
     Ok(true)
 }
 
-async fn mark_locked(
+pub(crate) async fn mark_locked(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     lineage: &crate::Lineage,
     credential: &aq_selection::AuthorizedCredential,
@@ -194,11 +216,8 @@ pub async fn needs_reload(
             row.get("credential_revision"),
             row.get("base_digest"),
         );
-        let reason = match row.get::<String, _>("reason").as_str() {
-            "refresh_token_reused" => Rejection::RefreshTokenReused,
-            "invalid_grant" => Rejection::InvalidGrant,
-            _ => return Err(Error::Store),
-        };
+        let reason =
+            Rejection::from_code(row.get::<String, _>("reason").as_str()).ok_or(Error::Store)?;
         let found = loaded.credentials.iter().enumerate().find(|(i, c)| {
             c.revision as i64 == revision
                 && identity(&c.profile) == name
@@ -444,7 +463,8 @@ pub async fn reload_in(
     if let Decision::Refuse(error) = decision {
         return Err(error);
     }
-    if let Err(error) = probe::validate(provider, &source).await {
+    let checked = probe::validate(provider, &source).await;
+    if let Err(error) = checked {
         if let ReloadError::NeedsReload(reason) = error {
             mark_locked(
                 tx,
@@ -462,29 +482,18 @@ pub async fn reload_in(
     if aq_admission::Digest::of(&read_source(path).await?) != file_digest {
         return Err(ReloadError::SourceNotNewer);
     }
-    sqlx::query(
-        "INSERT INTO credential_login_validations
-         (credential_identity,credential_revision,base_digest,validated_at_ms)
-         VALUES($1,$2,$3,$4)
-         ON CONFLICT (credential_identity) DO UPDATE
-         SET credential_revision=excluded.credential_revision,base_digest=excluded.base_digest,
-             validated_at_ms=excluded.validated_at_ms
-         WHERE credential_login_validations.credential_revision < excluded.credential_revision
-            OR (credential_login_validations.credential_revision = excluded.credential_revision
-                AND credential_login_validations.validated_at_ms < excluded.validated_at_ms)",
-    )
-    .bind(credential)
-    .bind(revision as i64)
-    .bind(base)
-    .bind(now_ms)
-    .execute(&mut **tx)
-    .await
-    .map_err(Error::from)?;
+    // Only a provider's acceptance is sign-in evidence, not a format check.
+    let live = matches!(checked, Ok(probe::Checked::Live));
     match decision {
-        Decision::Unchanged => Ok(Report {
-            status: Status::Unchanged,
-            version: head_version(&lineage),
-        }),
+        Decision::Unchanged => {
+            if live {
+                record_validation(tx, &lineage, now_ms).await?;
+            }
+            Ok(Report {
+                status: Status::Unchanged,
+                version: head_version(&lineage),
+            })
+        }
         Decision::Refuse(error) => Err(error),
         Decision::Adopt => {
             let (version, _) = append_locked(
@@ -499,12 +508,44 @@ pub async fn reload_in(
                 },
             )
             .await?;
+            // After the append, which resets the evidence of an older login.
+            if live {
+                record_validation(tx, &lineage, now_ms).await?;
+            }
             Ok(Report {
                 status: Status::Reloaded,
                 version,
             })
         }
     }
+}
+
+/// Records that the provider accepted the lineage's newest login at `now_ms`
+/// (sign-in evidence; see [`crate::sign_in`]). The caller holds the lineage
+/// lock. An older observation never replaces a newer one.
+pub(crate) async fn record_validation(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    lineage: &crate::Lineage,
+    now_ms: i64,
+) -> Result<(), Error> {
+    sqlx::query(
+        "INSERT INTO credential_login_validations
+         (credential_identity,credential_revision,base_digest,validated_at_ms)
+         VALUES($1,$2,$3,$4)
+         ON CONFLICT (credential_identity) DO UPDATE
+         SET credential_revision=excluded.credential_revision,base_digest=excluded.base_digest,
+             validated_at_ms=excluded.validated_at_ms
+         WHERE credential_login_validations.credential_revision < excluded.credential_revision
+            OR (credential_login_validations.credential_revision = excluded.credential_revision
+                AND credential_login_validations.validated_at_ms < excluded.validated_at_ms)",
+    )
+    .bind(&lineage.identity)
+    .bind(lineage.revision as i64)
+    .bind(&lineage.base)
+    .bind(now_ms)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// [`reload`] for every configured Codex or Google login that has a source, as the

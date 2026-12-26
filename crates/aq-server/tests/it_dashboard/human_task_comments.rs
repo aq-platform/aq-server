@@ -282,6 +282,23 @@ async fn add_replays_its_receipt_and_conflicts_when_changed(x: &Fixture, op: Uui
     assert_eq!(replay["data"], body["data"]);
     let (status, _) = x.act(&add(op, p, t, "Changed body")).await;
     assert_eq!(status, StatusCode::CONFLICT);
+    let mut note = request.clone();
+    note["payload"]["input"] = json!(false);
+    let (status, _) = x.act(&note).await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "the flag is part of the request"
+    );
+    let input: bool = sqlx::query_scalar("SELECT input FROM task_comments WHERE comment_id=$1")
+        .bind(op)
+        .fetch_one(&x.f.db.pool().await)
+        .await
+        .unwrap();
+    assert!(
+        input,
+        "a person's comment is input unless it says otherwise"
+    );
     body
 }
 
@@ -363,7 +380,7 @@ async fn thread_pages_newest_first_with_tombstones_and_bounds() {
         project_id: x.project(),
         expected_revision: "1".into(),
     };
-    comments::apply(pool, &delete, ids[54], &x.owner(), now)
+    comments::apply(pool, &delete, ids[54], &x.owner(), true, now)
         .await
         .unwrap();
     // Other threads never leak into this one.

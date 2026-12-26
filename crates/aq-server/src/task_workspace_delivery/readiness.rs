@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 pub(super) const CODE: &str = "workspace_integrated_checks_required";
 
 /// While delivery's `pull_request.merge` for the holding attempt's current
-/// result waits on the owner's integrated-checks attestation, say so instead
+/// result waits on the integrated-checks attestation, say so instead
 /// of leaving a silently running operation. The read is optional: when it
 /// cannot be computed the task read still succeeds without it.
 pub(crate) async fn merge_wait(
@@ -79,8 +79,9 @@ pub(super) async fn reason(
     );
     let message = format!(
         "Delivery's pull_request.merge for result {report} waits for the integrated_checks attestation: \
-         a sibling workspace changed, so checks must run on the exact checkout set. The human owner \
-         runs them and records the outcome with action integrated_checks on POST {route}."
+         a sibling workspace changed, so checks must run on the exact checkout set. The global \
+         supervisor (task.workspace.delivery.attest) or the owner (POST {route}) records the outcome \
+         of a run at exactly those heads."
     );
     Ok(Some(json!({
         "code": CODE,

@@ -1,8 +1,36 @@
 //! Wire allowlist from the worker's held_slot_diagnosis_v1 receiver.
 use super::{Target, bad, conflict};
 use crate::Result;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
+
+/// Optional receipt sections this server reads; sent on every dispatched job.
+pub(super) const ACCEPTED_SECTIONS: [&str; 1] = ["post_stop_v1"];
+const MAX_COMPLETION_WAITS: usize = 7;
+
+// An optional field that may be absent but never JSON null.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+// Absent stays None; JSON null is kept as Some(None) so replays compare bytes.
+fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> std::result::Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(d).map(Some)
+}
+
+fn canonical_uuid<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Uuid, D::Error> {
+    let text = String::deserialize(d)?;
+    match Uuid::parse_str(&text) {
+        Ok(id) if !id.is_nil() && id.hyphenated().to_string() == text => Ok(id),
+        _ => Err(serde::de::Error::custom(
+            "expected a canonical lowercase UUID",
+        )),
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,6 +47,8 @@ pub(in crate::diagnostics) struct Report {
 pub(super) struct Details {
     pub(super) status: ReportStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
+    expected_identity: Option<aq_dashboard_contract::HeldSlotIdentity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     diagnosis: Option<Diagnosis>,
     #[serde(skip_serializing_if = "Option::is_none")]
     missing_evidence: Option<UnavailableReason>,
@@ -32,6 +62,7 @@ pub(super) enum ReportStatus {
     StaleBoot,
     StaleAttempt,
     WrongGeneration,
+    AssignmentMismatch,
     Unavailable,
     Unsupported,
     InvalidScope,
@@ -47,6 +78,16 @@ impl Details {
     ) -> Result<()> {
         if ok != (self.status == ReportStatus::Observed) {
             return Err(bad("Inconsistent held-slot diagnostic status"));
+        }
+        if self.status == ReportStatus::AssignmentMismatch {
+            let Some(expected) = &self.expected_identity else {
+                return Err(bad("Assignment mismatch lacks expected identity"));
+            };
+            if !expected.validate() {
+                return Err(bad("Invalid held-slot expected identity"));
+            }
+        } else if self.expected_identity.is_some() {
+            return Err(bad("Unexpected held-slot expected identity"));
         }
         if let Some(reason) = &self.missing_evidence {
             if self.status != ReportStatus::Unavailable {
@@ -88,6 +129,22 @@ impl Details {
                 ))
         {
             return Err(bad("Invalid held-slot recovery history"));
+        }
+        if let Some(waits) = &diagnosis.completion_waits {
+            if waits.len() > MAX_COMPLETION_WAITS
+                || waits
+                    .iter()
+                    .enumerate()
+                    .any(|(i, w)| waits[..i].iter().any(|seen| seen.wait == w.wait))
+            {
+                return Err(bad("Invalid held-slot completion waits"));
+            }
+            if waits
+                .iter()
+                .any(|w| w.attempt_id != target.expected_attempt_id)
+            {
+                return Err(conflict("Held-slot completion wait scope changed"));
+            }
         }
         if let Some(evidence) = &diagnosis.available_slot {
             if !available
@@ -182,6 +239,57 @@ struct Diagnosis {
     recovery_owner: RecoveryOwner,
     #[serde(skip_serializing_if = "Option::is_none")]
     recovery_failures: Option<RecoveryFailures>,
+    // post_stop_v1: latest attempt-scoped receipt per completion wait.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    completion_waits: Option<Vec<CompletionWait>>,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CompletionWait {
+    #[serde(deserialize_with = "canonical_uuid")]
+    attempt_id: Uuid,
+    wait: WaitStage,
+    state: WaitState,
+    observed_at_ms: u64,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum WaitStage {
+    Notify,
+    CopyBack,
+    OutcomeClaim,
+    SourceRetention,
+    StopReport,
+    ReconcileNative,
+    NativeUpload,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum WaitState {
+    Started,
+    Completed,
+    BoundExceeded,
+    Failed,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ResultFailure {
+    OwnerUnavailable,
+    ExecutionUnavailable,
+    StorageUncertain,
+    StopUnknown,
+    SourceRetentionUnknown,
+    ReportUnknown,
+    ReportUploadPending,
+    ScopeChanged,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -294,6 +402,19 @@ struct JournalAttempt {
     stopped_receipt_digest: Option<String>,
     result_scope_recorded: bool,
     result_receipt_recorded: bool,
+    // post_stop_v1 fields; older workers omit them.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    report_intent_recorded: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    result_failure: Option<Option<ResultFailure>>,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -405,6 +526,54 @@ mod available_tests {
     }
 
     #[test]
+    fn assignment_mismatch_requires_typed_identity_and_cannot_supply_stop_evidence() {
+        for identity in [
+            json!({"status":"known","attempt_id":Uuid::from_u128(99),
+                "assignment_generation":u64::MAX,"boot_id":Uuid::from_u128(98)}),
+            json!({"status":"unknown","missing_evidence":"hold_unreadable"}),
+        ] {
+            let raw = json!({"status":"assignment_mismatch","expected_identity":identity});
+            let details: Details = serde_json::from_value(raw.clone()).unwrap();
+            assert!(details.verify(false, &target(), Uuid::nil(), false).is_ok());
+            assert!(details.verify(true, &target(), Uuid::nil(), false).is_err());
+            assert!(!details.proves_stop());
+            assert_eq!(json!(details), raw);
+            let mut with_diagnosis = raw.clone();
+            with_diagnosis["diagnosis"] = receipt(&target())["diagnosis"].clone();
+            let details: Details = serde_json::from_value(with_diagnosis).unwrap();
+            assert!(
+                details
+                    .verify(false, &target(), Uuid::nil(), false)
+                    .is_err()
+            );
+        }
+        let missing: Details =
+            serde_json::from_value(json!({"status":"assignment_mismatch"})).unwrap();
+        assert!(
+            missing
+                .verify(false, &target(), Uuid::nil(), false)
+                .is_err()
+        );
+        let invalid: Details = serde_json::from_value(json!({"status":"assignment_mismatch",
+            "expected_identity":{"status":"known","attempt_id":Uuid::nil(),
+                "assignment_generation":1,"boot_id":Uuid::from_u128(2)}}))
+        .unwrap();
+        assert!(
+            invalid
+                .verify(false, &target(), Uuid::nil(), false)
+                .is_err()
+        );
+        let unexpected: Details = serde_json::from_value(json!({"status":"unavailable",
+            "expected_identity":{"status":"unknown","missing_evidence":"hold_absent"}}))
+        .unwrap();
+        assert!(
+            unexpected
+                .verify(false, &target(), Uuid::nil(), false)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn an_unavailable_receiver_can_report_a_reason_without_journal_evidence() {
         let raw = json!({"status":"unavailable","missing_evidence":"diagnosis_command_timed_out"});
         let details: Details = serde_json::from_value(raw.clone()).unwrap();
@@ -452,5 +621,167 @@ mod available_tests {
         assert!(verify(unknown.clone(), true).is_err());
         unknown["diagnosis"]["available_slot"]["stop_proof_digest"] = Value::Null;
         assert!(verify(unknown, true).is_ok());
+        for (attempt, ok) in [(t.expected_attempt_id, true), (Uuid::from_u128(4), false)] {
+            let mut waits = receipt(&t);
+            waits["diagnosis"]["completion_waits"] = json!([{"attempt_id":attempt,
+                "wait":"stop_report","state":"completed","observed_at_ms":1}]);
+            assert_eq!(verify(waits, true).is_ok(), ok);
+        }
+    }
+}
+
+#[cfg(test)]
+mod post_stop_tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    const TASK: Uuid = Uuid::from_u128(5);
+
+    fn target() -> Target {
+        Target {
+            machine_id: "laptop".into(),
+            node_id: Uuid::from_u128(1),
+            boot_id: Uuid::from_u128(2),
+            slot: 8,
+            expected_attempt_id: Uuid::from_u128(0xabc3),
+            expected_generation: 2,
+        }
+    }
+
+    fn legacy() -> Value {
+        let t = target();
+        json!({"status":"observed","diagnosis":{
+            "schema_version":1,"node_id":t.node_id,"slot":8,"observed_at_ms":1,
+            "expected_attempt_id":t.expected_attempt_id,"expected_generation":2,
+            "hold_code":"recovery_exhausted","hold_attempt_id":t.expected_attempt_id,
+            "missing_evidence":null,"recovery_owner":"aq_owner",
+            "journal_attempt":{"boot_id":t.boot_id,"journal_revision":4,
+                "attempt_id":t.expected_attempt_id,"generation":2,"task_id":TASK,
+                "physical_stop_recorded":true,"stopped_receipt_digest":null,
+                "result_scope_recorded":true,"result_receipt_recorded":false}
+        }})
+    }
+
+    fn post_stop() -> Value {
+        let mut v = legacy();
+        let attempt = target().expected_attempt_id;
+        v["diagnosis"]["completion_waits"] = json!([
+            {"attempt_id":attempt,"wait":"source_retention","state":"bound_exceeded",
+             "observed_at_ms":1_798_280_400_000u64},
+            {"attempt_id":attempt,"wait":"notify","state":"completed","observed_at_ms":u64::MAX},
+        ]);
+        let journal = &mut v["diagnosis"]["journal_attempt"];
+        journal["report_intent_recorded"] = json!(true);
+        journal["result_failure"] = json!("report_upload_pending");
+        v
+    }
+
+    fn parse(v: &Value) -> serde_json::Result<Details> {
+        serde_json::from_value(v.clone())
+    }
+
+    fn verify(v: &Value) -> bool {
+        parse(v).is_ok_and(|d| d.verify(true, &target(), TASK, false).is_ok())
+    }
+
+    #[test]
+    fn legacy_and_post_stop_receipts_verify_and_round_trip_exactly() {
+        let mut null_failure = post_stop();
+        null_failure["diagnosis"]["journal_attempt"]["result_failure"] = Value::Null;
+        null_failure["diagnosis"]["journal_attempt"]["report_intent_recorded"] = json!(false);
+        let mut empty = legacy();
+        empty["diagnosis"]["completion_waits"] = json!([]);
+        for raw in [legacy(), post_stop(), null_failure, empty] {
+            assert!(verify(&raw), "{raw}");
+            assert_eq!(json!(parse(&raw).unwrap()), raw);
+        }
+        // Absent and null result_failure stay distinct receipts.
+        let mut absent = post_stop();
+        absent["diagnosis"]["journal_attempt"]
+            .as_object_mut()
+            .unwrap()
+            .remove("result_failure");
+        let mut null = post_stop();
+        null["diagnosis"]["journal_attempt"]["result_failure"] = Value::Null;
+        assert!(!parse(&absent).unwrap().replays(parse(&null).unwrap()));
+    }
+
+    #[test]
+    fn malformed_or_out_of_scope_stage_evidence_is_refused() {
+        let wait = |field: &str, value: Value| {
+            let mut v = post_stop();
+            v["diagnosis"]["completion_waits"][0][field] = value;
+            v
+        };
+        let journal = |field: &str, value: Value| {
+            let mut v = post_stop();
+            v["diagnosis"]["journal_attempt"][field] = value;
+            v
+        };
+        let attempt = target().expected_attempt_id;
+        let mut cases = vec![
+            wait("attempt_id", json!(Uuid::from_u128(9))),
+            wait("attempt_id", json!(attempt.to_string().to_uppercase())),
+            wait("attempt_id", json!(attempt.simple().to_string())),
+            wait("attempt_id", json!(Uuid::nil())),
+            wait("wait", json!("transcript")),
+            wait("state", json!("pending")),
+            wait("observed_at_ms", json!(true)),
+            wait("observed_at_ms", json!(-1)),
+            wait("observed_at_ms", json!(1.5)),
+            wait("path", json!("/fixture/local")),
+            journal("report_intent_recorded", Value::Null),
+            journal("report_intent_recorded", json!("yes")),
+            journal("result_failure", json!("disk_full")),
+            journal("result_failure_text", json!("fixture free text")),
+        ];
+        let mut null_waits = post_stop();
+        null_waits["diagnosis"]["completion_waits"] = Value::Null;
+        cases.push(null_waits);
+        let mut duplicate = post_stop();
+        duplicate["diagnosis"]["completion_waits"][1]["wait"] = json!("source_retention");
+        cases.push(duplicate);
+        let mut too_many = post_stop();
+        too_many["diagnosis"]["completion_waits"] = json!(
+            [
+                "notify",
+                "copy_back",
+                "outcome_claim",
+                "source_retention",
+                "stop_report",
+                "reconcile_native",
+                "native_upload",
+                "notify"
+            ]
+            .map(|w| json!({"attempt_id":attempt,"wait":w,"state":"started","observed_at_ms":1}))
+        );
+        cases.push(too_many);
+        for raw in cases {
+            assert!(!verify(&raw), "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_replay_with_changed_stage_evidence_is_not_a_replay() {
+        let stored = || parse(&post_stop()).unwrap();
+        assert!(parse(&post_stop()).unwrap().replays(stored()));
+        for change in [
+            ("/diagnosis/completion_waits/0", "state", json!("completed")),
+            (
+                "/diagnosis/journal_attempt",
+                "report_intent_recorded",
+                json!(false),
+            ),
+            (
+                "/diagnosis/journal_attempt",
+                "result_failure",
+                json!("scope_changed"),
+            ),
+        ] {
+            let mut changed = post_stop();
+            changed.pointer_mut(change.0).unwrap()[change.1] = change.2;
+            assert!(!parse(&changed).unwrap().replays(stored()), "{}", change.1);
+        }
+        assert!(!parse(&legacy()).unwrap().replays(stored()));
     }
 }

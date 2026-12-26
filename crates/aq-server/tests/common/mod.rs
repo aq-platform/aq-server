@@ -264,3 +264,29 @@ pub async fn until_lock_wait(pool: &sqlx::PgPool) {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
 }
+
+/// Spec 0017 §6.4: the deploy example of the Setting value
+/// `global.environments.base`, the shape server-image.yml emits.
+#[cfg(feature = "project_environments")]
+pub const ENVIRONMENT_BASE_EXAMPLE: &str =
+    include_str!("../../../../deploy/environment-base.example.json");
+
+/// Sets `global.environments.<field>` as the owner does: `settings.set` on
+/// the admin app of `state`, at the revision `settings.get` answers.
+#[cfg(feature = "project_environments")]
+pub async fn set_environments(
+    state: &aq_server::AppState,
+    field: &str,
+    value: Value,
+) -> (axum::http::StatusCode, Value) {
+    let admin = aq_server::build_admin_router(state.clone());
+    let key = format!("global.environments.{field}");
+    let owner = "owner@localhost";
+    let get = json!({"params": {"key": key}});
+    let (status, read) =
+        selection::call(&admin, "/api/v1/commands/settings.get", Some(get), owner).await;
+    assert_eq!(status, 200, "{read}");
+    let set = json!({"params": {"key": key, "value": value, "expected_revision": read["revision"]},
+        "operation_id": uuid::Uuid::new_v4(), "reason": "test"});
+    selection::call(&admin, "/api/v1/commands/settings.set", Some(set), owner).await
+}

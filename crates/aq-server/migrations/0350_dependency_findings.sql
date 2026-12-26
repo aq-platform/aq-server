@@ -29,4 +29,8 @@ CREATE TABLE cross_project_dependency_reasons (
     why TEXT NOT NULL CHECK (length(trim(why)) > 0)
 );
 
+<<<<<<<< HEAD:crates/aq-server/migrations/0350_dependency_findings.sql
 UPDATE meta SET value='350' WHERE key='state_format_version';
+========
+UPDATE meta SET value='362' WHERE key='state_format_version';
+>>>>>>>> refs/remotes/central/main:crates/aq-server/migrations/0362_dependency_findings.sql

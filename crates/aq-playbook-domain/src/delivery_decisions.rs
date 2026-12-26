@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 mod deliverable;
 mod recorded_merge;
-pub use aq_delivery::result_guard::{ACTORLESS_LINEAGE, OWNER_DRAFT};
+pub use aq_delivery::result_guard::{ACTORLESS_LINEAGE, OWNER_DRAFT, PR_IN_MERGE_QUEUE};
 pub use deliverable::*;
 pub use recorded_merge::*;
 
@@ -190,9 +190,11 @@ pub async fn settle(
             };
         }
         "work.complete" => port.complete(result).await?,
-        // A paused task gets no result back until task.resume.
+        // A paused task gets no result back until task.resume, which has the
+        // held result announced again. No catalog has a reason for a pause.
         "work.return" if aq_machine_control::holds::paused(pool, task).await => {
-            return Ok(refused("task_paused"));
+            tracing::info!(%task, %result, "work.return refused: the task is paused");
+            return Ok(refused("stale_result"));
         }
         "work.return" => {
             port.send_back(result, reason.ok_or(Error::Invalid)?)

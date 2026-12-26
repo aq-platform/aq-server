@@ -117,8 +117,9 @@ pub async fn anchor(pool: &PgPool, operation: Uuid) -> Result<Option<Anchor>, sq
     .await
 }
 
-/// An owner retry grants one start. Delivery must not turn the result of that
-/// start into another approval. Never-granted offers do not consume the start;
+/// An owner retry grants one start: a failure of that start is not another
+/// approval. Delivery's recorded return of its result is one, and its playbook
+/// bounds those (`max_returns`). Never-granted offers do not consume the start;
 /// a fresh start or disposition ends the earlier lineage's restriction.
 pub async fn single_start_lineage(
     conn: &mut PgConnection,

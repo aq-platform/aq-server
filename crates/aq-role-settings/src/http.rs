@@ -8,16 +8,14 @@
 //! | `/selection-defaults` | the selection defaults | replace | |
 //! | `/profiles/limits` | this store's limits, including the playbook driver's per-quantum bounds (`driver`) | replace | |
 //! | `/profiles/snapshot` | the active digest and store revision | | |
-//! | `/routing-document` | the routing document: `{markdown, revision}` | replace | |
 //! | `/observation-limits` | the node observation limits: `{limits, revision}` | replace | |
 //! | `/node-limits` | the node limits (headroom, build-cache keys, deferral attention): `{limits, revision}` | replace | |
 //! | `/authoring-limits` | the playbook authoring limits (deadlines, turns, sizes, cases, runs kept): `{limits, revision}` | replace | |
 //! | `/source-retention-limits` | the source-retention limits (`max_staging_bytes`, `max_bundle_bytes`, `gc_socket_deadline_ms`): `{limits, revision}` | replace | |
-//! | `/supervisor-document` | the project supervisor's role text: `{markdown, revision}`; empty means the compiled text | replace | |
-//! | `/delivery-document` | the delivery document: `{markdown, revision}` | replace | |
+//! | `/supervisor-document` | the additions to the project supervisor's shipped role text: `{markdown, revision}` | replace | |
 //! | `/delivery-limits` | the delivery limits: `{limits, revision}` | replace | |
 //! | `/supervisor-limits` | the `supervisor` limits group: `{limits, revision}` ; a field a replace leaves out keeps its stored value | replace | |
-//! | `/global-supervisor-document` | the global supervisor's role text: `{markdown, revision}` ; empty means the compiled text | replace | |
+//! | `/global-supervisor-document` | the additions to the global supervisor's shipped role text: `{markdown, revision}` | replace | |
 //!
 //! Revisions travel as decimal strings, as in the other Settings routes.
 use crate::{Change, Document, Error, Mutation, Result, invalid, store};
@@ -60,16 +58,13 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
         .route("/api/settings/execution-profiles/{id}", one)
         .route("/api/settings/selection-defaults", value.clone())
         .route("/api/settings/profiles/limits", value.clone())
-        .route("/api/settings/routing-document", value.clone())
         .route("/api/settings/observation-limits", value.clone())
         .route("/api/settings/node-limits", value.clone())
         .route("/api/settings/authoring-limits", value.clone())
         .route("/api/settings/source-retention-limits", value.clone())
         .route("/api/settings/supervisor-document", value.clone())
         .route("/api/settings/profiles/snapshot", read);
-    let router = router
-        .route("/api/settings/delivery-document", value.clone())
-        .route("/api/settings/delivery-limits", value.clone());
+    let router = router.route("/api/settings/delivery-limits", value.clone());
 
     let router = router
         .route("/api/settings/supervisor-limits", value.clone())
@@ -83,13 +78,11 @@ enum Target {
     SelectionDefaults,
     Limits,
     Snapshot,
-    RoutingDocument,
     ObservationLimits,
     NodeLimits,
     AuthoringLimits,
     SourceRetentionLimits,
     SupervisorDocument,
-    DeliveryDocument,
     DeliveryLimits,
 
     SupervisorLimits,
@@ -108,13 +101,11 @@ fn target(path: &str) -> Result<Target> {
     };
     match (first, id) {
         ("selection-defaults", None) => Ok(Target::SelectionDefaults),
-        ("routing-document", None) => Ok(Target::RoutingDocument),
         ("observation-limits", None) => Ok(Target::ObservationLimits),
         ("node-limits", None) => Ok(Target::NodeLimits),
         ("authoring-limits", None) => Ok(Target::AuthoringLimits),
         ("source-retention-limits", None) => Ok(Target::SourceRetentionLimits),
         ("supervisor-document", None) => Ok(Target::SupervisorDocument),
-        ("delivery-document", None) => Ok(Target::DeliveryDocument),
         ("delivery-limits", None) => Ok(Target::DeliveryLimits),
 
         ("supervisor-limits", None) => Ok(Target::SupervisorLimits),
@@ -195,6 +186,7 @@ pub async fn read(pool: &PgPool, path: &str) -> Result<Value> {
             defaults["launch_failure_streak_limit"] = json!(d.launch_failure_streak_limit);
             defaults["offer_window_ms"] = json!(d.offer_window_ms);
             defaults["preparation_window_ms"] = json!(d.preparation_window_ms);
+            defaults["provider_limit_recheck_ms"] = json!(d.provider_limit_recheck_ms);
             Ok(json!({
                 "revision": settings.selection_defaults_revision.to_string(),
                 "selection_defaults": defaults,
@@ -213,10 +205,6 @@ pub async fn read(pool: &PgPool, path: &str) -> Result<Value> {
                 "revision": settings.revision.to_string(),
                 "active_digest": settings.active_digest,
             }))
-        }
-        Target::RoutingDocument => {
-            let (markdown, revision) = store::routing_document(pool).await?;
-            Ok(json!({"markdown": markdown, "revision": revision.to_string()}))
         }
         Target::ObservationLimits => {
             let (limits, revision) = store::observation_limits(&mut *pool.acquire().await?).await?;
@@ -238,10 +226,6 @@ pub async fn read(pool: &PgPool, path: &str) -> Result<Value> {
         Target::SupervisorDocument => {
             let (markdown, revision) =
                 store::supervisor_document(&mut *pool.acquire().await?).await?;
-            Ok(json!({"markdown": markdown, "revision": revision.to_string()}))
-        }
-        Target::DeliveryDocument => {
-            let (markdown, revision) = store::delivery_document(pool).await?;
             Ok(json!({"markdown": markdown, "revision": revision.to_string()}))
         }
         Target::DeliveryLimits => {
@@ -283,9 +267,7 @@ impl Target {
     fn value_field(&self) -> Option<&'static str> {
         match self {
             Target::Document(..)
-            | Target::RoutingDocument
             | Target::SupervisorDocument
-            | Target::DeliveryDocument
             | Target::GlobalSupervisorDocument => Some("markdown"),
             Target::SelectionDefaults => Some("selection_defaults"),
             Target::Limits
@@ -406,7 +388,6 @@ pub async fn write(writer: crate::Writer<'_>, path: &str, body: Value) -> Result
         (Target::Document(kind, id), Some(markdown), None, None) => {
             Change::Save { kind, id, markdown }
         }
-        (Target::RoutingDocument, Some(markdown), None, None) => Change::RoutingDocument(markdown),
         (Target::SupervisorDocument, Some(markdown), None, None) => {
             Change::SupervisorDocument(markdown)
         }
@@ -421,9 +402,6 @@ pub async fn write(writer: crate::Writer<'_>, path: &str, body: Value) -> Result
         }
         (Target::SourceRetentionLimits, None, None, Some(value)) => {
             Change::SourceRetentionLimits(serde_json::from_value(value).map_err(limits)?)
-        }
-        (Target::DeliveryDocument, Some(markdown), None, None) => {
-            Change::DeliveryDocument(markdown)
         }
         (Target::DeliveryLimits, None, None, Some(value)) => Change::DeliveryLimits(
             crate::delivery::DeliveryLimitsChange::from_request(value).map_err(limits)?,
@@ -540,7 +518,7 @@ mod tests {
             "{message}"
         );
         let message = refusal(
-            "/api/settings/routing-document",
+            "/api/settings/supervisor-document",
             json!({"limits": {}, "expected_revision": "0", "operation_id": id}),
         );
         assert!(
@@ -581,7 +559,7 @@ mod tests {
         );
         assert!(message.contains("`operation_id`"), "{message}");
         let message = refusal(
-            "/api/settings/routing-document",
+            "/api/settings/supervisor-document",
             json!({"markdown": 1, "expected_revision": "0", "operation_id": id}),
         );
         assert!(message.contains("`markdown`"), "{message}");

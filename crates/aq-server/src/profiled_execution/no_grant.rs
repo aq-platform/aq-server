@@ -115,11 +115,46 @@ pub async fn close_expired(
         .ok_or_else(|| AppError::NotFound("node not found".into()))?;
     let result = close_locked(state, &mut tx, node, attempt, None).await?;
     tx.commit().await.map_err(|_| AppError::Internal)?;
+    if result.as_ref().is_some_and(|closure| closure.changed) {
+        last_report(state, attempt).await;
+    }
     Ok(result)
 }
 
+/// A window ran out on `attempt`: keeps how far its worker had come, for the
+/// closure's detail in `task.work`. Best effort; the closure stands without it.
+async fn last_report(state: &AppState, attempt: Uuid) {
+    if !super::provider_limit::supported(state) {
+        return;
+    }
+    const AT: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'";
+    let sql = format!(
+        "INSERT INTO profiled_launch_errors(attempt_id,detail,reported_at_ms)
+         SELECT a.attempt_id,COALESCE(
+           (SELECT 'the server could not grant the prepared launch ('||(f.failure->>'stage')||': '||(f.failure->>'cause')||')'
+              FROM profiled_phase_prepare_failures f WHERE f.attempt_id=a.attempt_id LIMIT 1),
+           (SELECT 'the worker accepted the offer at '||to_char(to_timestamp(c.issued_at_ms/1000.0) AT TIME ZONE 'UTC',{AT})
+                   ||' and reported nothing about its preparation after that'
+              FROM profiled_v2_accepts c WHERE c.attempt_id=a.attempt_id LIMIT 1),
+           'the worker never accepted the offer')
+           ||'; the server last heard from its node at '
+           ||COALESCE(to_char(n.last_seen_at AT TIME ZONE 'UTC',{AT}),'no time'),$2
+           FROM execution_attempts a JOIN nodes n ON n.id=a.node_id WHERE a.attempt_id=$1
+         ON CONFLICT(attempt_id) DO NOTHING"
+    );
+    let recorded = sqlx::query(&sql)
+        .bind(attempt)
+        .bind((state.clock)().timestamp_millis().max(1))
+        .execute(&state.store.pool)
+        .await;
+    if let Err(error) = recorded {
+        tracing::warn!(%attempt, ?error, "expired window's last worker report not recorded");
+    }
+}
+
 /// `POST /v2/worker/launch-failure`: the node holding an offered or preparing
-/// attempt will not launch it, and says at which stage and why.
+/// attempt will not launch it, and says at which stage and why. For a granted
+/// launch that did not start it is the worker's error only ([`launch_error`]).
 #[derive(Debug, Clone, serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Decline {
@@ -148,6 +183,95 @@ fn legacy_admission_race(stage: &str, error: &str) -> bool {
         })
 }
 
+/// The stages of the worker's own admission-race path (aq-worker #375): it
+/// declines with one of them and sends no reason field.
+fn race_stage(stage: &str) -> bool {
+    matches!(stage, ADMISSION_RACE_REASON | "admission_race_exhausted")
+}
+
+/// A decline that says nothing about the node's harness, so it adds nothing to the
+/// pair's launch failure streak: the node could not reach the server, or its sandbox
+/// disk was below the headroom. Whole error-chain components, as the worker writes them.
+fn outside_the_harness(error: &str) -> bool {
+    error.split(": ").any(|part| {
+        let part = part.trim();
+        part.ends_with("transport failed")
+            || part.contains("transport failed; ")
+            || part == "sandbox_disk_headroom_unavailable"
+    })
+}
+
+/// The worker's text for a 409 answer of a native endpoint. The control
+/// failure on the wire is redacted to `conflict`, so the worker cannot name
+/// the server's reason itself.
+const NATIVE_CONFLICT: &str = "native endpoint returned 409 Conflict";
+
+/// A preparation decline whose error chain holds the server's own 409.
+fn server_refused_preparation(stage: &str, error: &str) -> bool {
+    stage == "preparation" && error.split(": ").any(|part| part.trim() == NATIVE_CONFLICT)
+}
+
+/// The 409 a node got while preparing `attempt` came from the server's admission
+/// fence when that fence still refuses the attempt: its frozen selection expired
+/// or its inputs changed. The proposal (`/v1/worker/profiled-v2/proposal`), the
+/// acceptance and the grant all run this fence first, and nothing was launched.
+/// Such a refusal is an admission race, not a launch failure of the node and
+/// harness. Read only: the transaction is rolled back. A fence that admits the
+/// attempt, or an error other than a conflict, keeps the decline counted.
+async fn admission_refuses(state: &AppState, node: Uuid, attempt: Uuid) -> bool {
+    match fence_preparation(state, node, attempt).await {
+        Ok(()) => false,
+        Err(AppError::Conflict(reason)) => {
+            tracing::info!(%attempt, node_id = %node, %reason,
+                "declined preparation was refused by admission; not a launch failure");
+            true
+        }
+        Err(error) => {
+            tracing::warn!(%attempt, node_id = %node, ?error,
+                "admission of a declined preparation not checked; counted as a launch failure");
+            false
+        }
+    }
+}
+
+async fn fence_preparation(state: &AppState, node: Uuid, attempt: Uuid) -> Result<(), AppError> {
+    let db = crate::error::db;
+    let mut tx = state.store.pool.begin().await.map_err(db)?;
+    for sql in [
+        "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+        "SET LOCAL lock_timeout='2s'",
+        "SET LOCAL statement_timeout='3s'",
+    ] {
+        sqlx::query(sql).execute(&mut *tx).await.map_err(db)?;
+    }
+    let row: Option<(Uuid, serde_json::Value, serde_json::Value)> = sqlx::query_as(
+        "SELECT a.node_id,l.launch_binding,d.decision FROM execution_attempts a
+           JOIN profiled_launches l USING(attempt_id)
+           JOIN intelligence_decisions d ON d.decision_id=l.decision_id
+          WHERE a.attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db)?;
+    let Some((holder, binding, decision)) = row else {
+        return Err(AppError::NotFound("attempt not found".into()));
+    };
+    if holder != node {
+        return Err(AppError::Forbidden(
+            "attempt is held by another node".into(),
+        ));
+    }
+    let binding: LaunchBinding = serde_json::from_value(binding).map_err(|_| AppError::Internal)?;
+    let decision: crate::intelligence::resolver::Decision =
+        serde_json::from_value(decision).map_err(|_| AppError::Internal)?;
+    let fenced =
+        crate::intelligence::resolver::fence_for_preparation(state, &mut tx, &decision, &binding)
+            .await;
+    tx.rollback().await.map_err(db)?;
+    fenced
+}
+
 /// Closes a declined attempt at once through [`close_locked`], with
 /// `"<stage>: <error>"` as the closure's detail, prefixed by the optional
 /// typed reason. Only the holding node may
@@ -158,32 +282,26 @@ pub async fn decline(
     node: &crate::worker_api::AuthenticatedNode,
     request: &Decline,
 ) -> Result<Closure, AppError> {
-    let (stage, error) = (request.stage.trim(), request.error.trim());
-    if stage.is_empty()
-        || stage.len() > MAX_DECLINE_STAGE_BYTES
-        || error.is_empty()
-        || request.error.len() > MAX_DECLINE_ERROR_BYTES
-        || request.reason.as_ref().is_some_and(|reason| {
-            reason.trim().is_empty() || reason.len() > MAX_DECLINE_STAGE_BYTES
-        })
-    {
-        return Err(AppError::BadRequest(
-            "decline needs a stage/reason of at most 64 bytes and an error of at most 1024 bytes"
-                .into(),
-        ));
-    }
+    let (stage, error) = request.checked()?;
+    // Checked before the closure below: the closed attempt is no longer admissible.
     let admission_race = request.reason.as_deref() == Some(ADMISSION_RACE_REASON)
-        || legacy_admission_race(stage, error);
-    let mut detail = match &request.reason {
+        || race_stage(stage)
+        || legacy_admission_race(stage, error)
+        || (request.reason.is_none()
+            && server_refused_preparation(stage, error)
+            && admission_refuses(state, node.id(), request.attempt_id).await);
+    // Every decline classified as an admission race carries the typed prefix, also a
+    // legacy or fence-checked untyped one: the never-granted retry bound
+    // (`aq_machine_control::attempts::counts`) reads it from the closure's detail, so
+    // a race does not exhaust the task's bound while a real launch failure still does.
+    let detail = match &request.reason {
         Some(reason) => format!("{reason}: {stage}: {error}"),
+        None if admission_race && stage != ADMISSION_RACE_REASON => {
+            format!("{ADMISSION_RACE_REASON}: {stage}: {error}")
+        }
         None => format!("{stage}: {error}"),
     };
-    // The optional reason must still fit the existing closure-detail byte bound.
-    let mut end = detail.len().min(1100);
-    while !detail.is_char_boundary(end) {
-        end -= 1;
-    }
-    detail.truncate(end);
+    let detail = bounded_detail(detail);
     let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
     for sql in [
         "SET LOCAL lock_timeout='2s'",
@@ -225,11 +343,101 @@ pub async fn decline(
     tx.commit().await.map_err(crate::error::db)?;
     if closure.changed {
         tracing::warn!(attempt_id = %request.attempt_id, node_id = %node.id(), %stage, %error, admission_race, "worker declined the launch");
-        if !admission_race {
+        if !admission_race && !outside_the_harness(error) {
             super::launch_health::failed(state, request.attempt_id, &detail).await;
         }
     }
     Ok(closure)
+}
+
+impl Decline {
+    /// The trimmed stage and error of a well-formed report.
+    fn checked(&self) -> Result<(&str, &str), AppError> {
+        let (stage, error) = (self.stage.trim(), self.error.trim());
+        if stage.is_empty()
+            || stage.len() > MAX_DECLINE_STAGE_BYTES
+            || error.is_empty()
+            || self.error.len() > MAX_DECLINE_ERROR_BYTES
+            || self.reason.as_ref().is_some_and(|reason| {
+                reason.trim().is_empty() || reason.len() > MAX_DECLINE_STAGE_BYTES
+            })
+        {
+            return Err(AppError::BadRequest(
+                "decline needs a stage/reason of at most 64 bytes and an error of at most 1024 bytes"
+                    .into(),
+            ));
+        }
+        Ok((stage, error))
+    }
+}
+
+/// The closure-detail byte bound, cut on a character boundary.
+fn bounded_detail(mut detail: String) -> String {
+    let mut end = detail.len().min(1100);
+    while !detail.is_char_boundary(end) {
+        end -= 1;
+    }
+    detail.truncate(end);
+    detail
+}
+
+/// The same report for a launch that already has its grant and whose agent has not
+/// started: the launch is closed by its own owner (the worker's launch closure, or
+/// the launch deadline), so this only keeps the worker's error for that closure and
+/// for `task.work`. `Some(changed)` when the attempt is such a launch of this node;
+/// None leaves the report to [`decline`].
+pub async fn launch_error(
+    state: &AppState,
+    node: &crate::worker_api::AuthenticatedNode,
+    request: &Decline,
+) -> Result<Option<bool>, AppError> {
+    let (stage, error) = request.checked()?;
+    if !super::provider_limit::supported(state) {
+        return Ok(None);
+    }
+    let db = crate::error::db;
+    let granted: Option<bool> = sqlx::query_scalar(
+        "SELECT COALESCE(jsonb_typeof(h.state->'grant')='object',FALSE)
+            AND NOT EXISTS(SELECT 1 FROM profiled_started_receipts s WHERE s.attempt_id=a.attempt_id)
+           FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id)
+          WHERE a.attempt_id=$1 AND a.node_id=$2 AND a.kind='profiled_v1'",
+    )
+    .bind(request.attempt_id)
+    .bind(node.id())
+    .fetch_optional(&state.store.pool)
+    .await
+    .map_err(db)?;
+    if granted != Some(true) {
+        return Ok(None);
+    }
+    let recorded = sqlx::query(
+        "INSERT INTO profiled_launch_errors(attempt_id,detail,reported_at_ms) VALUES($1,$2,$3)
+         ON CONFLICT(attempt_id) DO NOTHING",
+    )
+    .bind(request.attempt_id)
+    .bind(bounded_detail(format!("{stage}: {error}")))
+    .bind((state.clock)().timestamp_millis().max(1))
+    .execute(&state.store.pool)
+    .await
+    .map_err(db)?;
+    tracing::warn!(attempt_id = %request.attempt_id, node_id = %node.id(), %stage, %error,
+        "worker reported the error of a granted launch that did not start");
+    Ok(Some(recorded.rows_affected() > 0))
+}
+
+/// The worker's error for the granted launch `attempt`, if it reported one.
+pub(crate) async fn reported_launch_error(
+    state: &AppState,
+    attempt: Uuid,
+) -> Result<Option<String>, AppError> {
+    if !super::provider_limit::supported(state) {
+        return Ok(None);
+    }
+    sqlx::query_scalar("SELECT detail FROM profiled_launch_errors WHERE attempt_id=$1")
+        .bind(attempt)
+        .fetch_optional(&state.store.pool)
+        .await
+        .map_err(crate::error::db)
 }
 
 pub fn routes(state: AppState) -> axum::Router<AppState> {
@@ -247,6 +455,13 @@ async fn decline_route(
     crate::admin_api::ApiJson(request): crate::admin_api::ApiJson<Decline>,
 ) -> Result<axum::Json<serde_json::Value>, AppError> {
     let node = crate::worker_api::authenticate_context(&state, &headers).await?;
+    if let Some(changed) = launch_error(&state, &node, &request).await? {
+        return Ok(axum::Json(serde_json::json!({
+            "attempt_id": request.attempt_id,
+            "reason": "launch_error",
+            "changed": changed,
+        })));
+    }
     let closure = decline(&state, &node, &request).await?;
     Ok(axum::Json(serde_json::json!({
         "attempt_id": request.attempt_id,
@@ -436,4 +651,64 @@ pub async fn next_generation(pool: &sqlx::PgPool, task: Uuid) -> Result<u64, App
         .checked_add(1)
         .and_then(|value| u64::try_from(value).ok())
         .ok_or_else(|| AppError::Conflict("assignment generation exhausted".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_race_prefix_is_the_one_the_never_granted_bound_reads() {
+        assert_eq!(
+            format!("{ADMISSION_RACE_REASON}: "),
+            aq_machine_control::attempts::ADMISSION_RACE_DETAIL
+        );
+    }
+
+    #[test]
+    fn the_workers_race_stages_are_admission_races() {
+        assert!(race_stage("admission_race") && race_stage("admission_race_exhausted"));
+        assert!(!race_stage("preparation") && !race_stage("admission_race_other"));
+    }
+
+    #[test]
+    fn transport_errors_and_low_sandbox_disk_say_nothing_about_the_harness() {
+        for error in [
+            "phase transport failed; disposition unknown",
+            "native request transport failed; disposition unknown",
+            "reserve: native endpoint transport failed: connection reset",
+            "native grant withheld: sandbox_disk_headroom_unavailable: 34008973312 available, 34359738368 required",
+        ] {
+            assert!(outside_the_harness(error), "{error}");
+        }
+        for error in [
+            "guardian exited before identity",
+            "docker image pull failed",
+            "the agent said its transport failed today",
+            "sandbox_disk_headroom_unavailable_elsewhere",
+        ] {
+            assert!(!outside_the_harness(error), "{error}");
+        }
+    }
+
+    #[test]
+    fn only_a_preparation_decline_carrying_the_servers_409_is_checked_against_admission() {
+        for error in [
+            "native endpoint returned 409 Conflict",
+            "reserve_with_workspaces: native endpoint returned 409 Conflict",
+        ] {
+            assert!(server_refused_preparation("preparation", error), "{error}");
+            assert!(
+                !server_refused_preparation("harness_bundle", error),
+                "{error}"
+            );
+        }
+        for error in [
+            "docker image pull failed",
+            "native endpoint returned 409 Conflict while pulling",
+            "native endpoint returned 500 Internal Server Error",
+        ] {
+            assert!(!server_refused_preparation("preparation", error), "{error}");
+        }
+    }
 }

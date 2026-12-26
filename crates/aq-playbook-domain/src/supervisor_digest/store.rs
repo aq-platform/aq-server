@@ -8,7 +8,7 @@ use sqlx::{Acquire, PgPool, Postgres, Row, Transaction, postgres::PgRow};
 use std::fmt::Debug;
 
 /// Rows read per source, oldest or largest first.
-const ROWS: i64 = 256;
+pub(super) const ROWS: i64 = 256;
 /// A playbook operation status that is a failure of its step.
 const FAILED: [&str; 6] = [
     "failed",
@@ -103,6 +103,15 @@ LEFT JOIN result_revision_pins p ON w.reason='policy' AND p.report_id=r.report_i
  AND p.task_id=w.task_id AND p.project_id=w.project_id AND p.report_revision=r.report_digest
 WHERE w.project_id IS NOT NULL
 ORDER BY since_ms,task_id LIMIT $1";
+
+/// Playbooks whose saved text is not the text of their active run (`edited`
+/// in the playbook library). A child has no text of its own.
+const STALE_SOURCES: &str = "
+SELECT s.id,s.project_id,s.updated_at_ms
+FROM playbook_sources s JOIN playbook_authoring_runs r ON r.source_id=s.id AND r.active
+WHERE s.deleted_at_ms IS NULL AND s.parent_source_id IS NULL AND r.source_digest<>
+ 'sha256:'||encode(sha256(convert_to(COALESCE(s.description_markdown,s.markdown),'UTF8')),'hex')
+ORDER BY s.updated_at_ms,s.id LIMIT $1";
 
 /// Attempts whose offer expired by `$1` without a start or a launch closure.
 const UNSTARTED: &str = "
@@ -458,6 +467,17 @@ pub async fn gather(
         })
         .fetch_all(&mut *db)
         .await?;
+    let stale_sources = sqlx::query(STALE_SOURCES)
+        .bind(ROWS)
+        .try_map(|row: PgRow| {
+            Ok(StaleSource {
+                id: row.try_get("id")?,
+                project: row.try_get("project_id")?,
+                edited_at_ms: row.try_get("updated_at_ms")?,
+            })
+        })
+        .fetch_all(&mut *db)
+        .await?;
     let nodes: Vec<Uuid> =
         sqlx::query_scalar("SELECT id FROM nodes WHERE revoked_at IS NULL ORDER BY id LIMIT $1")
             .bind(ROWS)
@@ -499,8 +519,12 @@ pub async fn gather(
             }
         }
     }
+    let running_since_ms =
+        now.saturating_sub(bound(worker_scope.offline_after_secs.saturating_mul(1000)));
+    let health = health::gather(db, now, limits, running_since_ms).await?;
     tx.commit().await?;
     Ok(Sources {
+        health,
         escalated,
         worker_slots,
         default_branch_checks,
@@ -522,6 +546,7 @@ pub async fn gather(
         supervisors,
         retries,
         credentials,
+        stale_sources,
     })
 }
 

@@ -17,7 +17,7 @@ pub const USE_WORKSPACE_DEFAULTS: &str = "aq:use_workspace_defaults";
 pub struct ProjectConfig {
     pub worker_groups: BTreeMap<String, Vec<Uuid>>,
     pub hosted_git_postgres_projects: Vec<Uuid>,
-    /// Retired: nodes now qualify themselves (`project.<id>.sandbox_check`).
+    /// Retired: nodes now qualify themselves (`project.<id>.node_check`).
     /// A config that still has the section loads and ignores it.
     #[serde(rename = "hosted_git_postgres_nodes", skip_serializing)]
     pub retired_hosted_git_postgres_nodes: serde::de::IgnoredAny,

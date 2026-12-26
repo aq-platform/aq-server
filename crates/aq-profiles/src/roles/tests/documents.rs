@@ -301,6 +301,7 @@ fn launch_streak_and_window_settings_default_in_older_snapshots() {
         "launch_failure_streak_limit",
         "offer_window_ms",
         "preparation_window_ms",
+        "provider_limit_recheck_ms",
     ] {
         assert!(content["selection_defaults"].get(key).is_none(), "{key}");
     }
@@ -314,12 +315,15 @@ fn launch_streak_and_window_settings_default_in_older_snapshots() {
         ),
         (3, 30_000, 120_000)
     );
+    assert_eq!(selection.provider_limit_recheck_ms, 900_000);
+    selection.provider_limit_recheck_ms = 0;
     selection.launch_failure_streak_limit = 0;
     selection.offer_window_ms = 10_000;
     selection.preparation_window_ms = 60_000;
     assert!(selection.check().is_ok());
     let saved = serde_json::to_value(&selection).unwrap();
     assert_eq!(saved["launch_failure_streak_limit"], 0);
+    assert_eq!(saved["provider_limit_recheck_ms"], 0);
     assert_eq!(saved["offer_window_ms"], 10_000);
     assert_eq!(saved["preparation_window_ms"], 60_000);
     for (offer, preparation) in [

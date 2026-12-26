@@ -186,6 +186,7 @@ The selection policy has one set of defaults for all profiles
 | `max_never_granted_offers` | `8`: offers of a task that may expire without ever being granted before the task is held (defaults only) |
 | `launch_retry_backoff` | `{"initial_delay_ms": 30000, "max_delay_ms": 300000}`: spacing of the offers to a node and harness past `launch_failure_streak_limit` (defaults only, current Settings apply) |
 | `launch_failure_streak_limit` | `3`: launch failures in a row on one node and harness after which the pair gets one offer at a time; `0` is off (defaults only, current Settings apply) |
+| `provider_limit_recheck_ms` | `900000`: how long a provider account is not offered after a typed provider-limit stop that names no reset time (one that names a reset waits for it); `0` is off (defaults only, current Settings apply) |
 | `offer_window_ms` | `30000`: how long an offer waits for its node; 1 ms to 30 s, the freshness of the reads an offer rests on (defaults only, current Settings apply) |
 | `preparation_window_ms` | `120000`: how long a node may prepare an accepted offer before its grant; 1 ms to 120 s, the worker protocol's ceiling (defaults only, current Settings apply) |
 | `source_export_orphan_age_ms` | `3600000`: pending source reservations without a live attempt or operation are released after this age (1 ms–7 days, current Settings apply) |
@@ -201,8 +202,10 @@ never-granted count and the cost budget included. A task never waits for its
 own launch failures: a failed launch is ready again at once. Launch health
 belongs to the node and harness instead (`node_harness_launch_health`): a
 worker's launch-failure report, a stop before the agent's first turn and a
-verified nonstart each add one to the pair's streak, and a result with an agent
-turn, a new worker boot or a new worker build ends it. At
+verified nonstart each add one to the pair's streak (an admission race, a
+transport error, low sandbox disk and a provider limit do not), and the first
+agent turn the server observes on the pair, a new worker boot or a new worker
+build ends it. At
 `launch_failure_streak_limit` the pair gets one offer at a time, the first
 `initial_delay_ms` after its latest failure and each further one double that,
 up to `max_delay_ms` (both positive, the maximum at least the initial delay);

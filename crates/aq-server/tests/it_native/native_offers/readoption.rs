@@ -73,13 +73,16 @@ async fn readopt(c: &Case, previous: Uuid, current: Uuid, hosts: &[&Host]) -> (u
 }
 /// The worker reopens the agent's channel under `boot`.
 async fn agent_session(c: &Case, host: &Host, boot: Uuid) -> (u16, Value) {
+    agent_session_version(c, host, boot, 0).await
+}
+async fn agent_session_version(c: &Case, host: &Host, boot: Uuid, version: u64) -> (u16, Value) {
     let aq_session_protocol::SessionIdentity::Remote { session_id, .. } = host.session else {
         panic!("remote session")
     };
     let body = json!({"identity": {"node_id": c.env.env.node, "boot_id": boot},
         "attempt": {"attempt_id": host.attempt, "session_id": session_id,
             "generation": host.generation},
-        "expected_credential_version": 0});
+        "expected_credential_version": version});
     let response = native_offer::post(
         &c.env.env.state,
         &c.env.env.credential,
@@ -221,4 +224,101 @@ async fn a_cancelled_or_unknown_attempt_is_refused_and_not_recorded() {
         .await
         .unwrap();
     assert_eq!(recorded, 0);
+}
+
+/// A re-adopted channel can still lose a renewal answer and hit id_conflict
+/// when retrying from the old version. No agent command/final result reaches AQ.
+/// The verified stop must reconcile without that channel recovering first.
+#[tokio::test]
+async fn lost_channel_commands_after_readoption_do_not_hold_stopped_settlement() {
+    use aq_server::profiled_execution::{
+        stopped,
+        stopped_settlement::{self, Settlement},
+    };
+    let (mut c, offer) = native_offer::published().await;
+    let start = super::lost::running_started(&mut c, &offer).await;
+    let host = Host {
+        attempt: start.binding.attempt_id,
+        grant: start.grant_id,
+        launch: start.launch_id,
+        generation: start.binding.assignment_generation,
+        session: start.binding.session.clone(),
+    };
+    let old = c.request.identity.boot_id;
+    assert_eq!(agent_session(&c, &host, old).await.0, 200);
+    let new = Uuid::new_v4();
+    super::node_slots::register(&c, 1, Some(new)).await;
+    let (status, rebound) = readopt(&c, old, new, &[&host]).await;
+    assert_eq!(status, 200, "{rebound}");
+    assert_eq!(results(&rebound)[0]["kind"], "rebound");
+    assert_eq!(agent_session(&c, &host, new).await.0, 200);
+    // PR1059 repairs the first version-zero issuance on the new boot. Lose a
+    // subsequent renewal answer: replaying its old version still conflicts, so
+    // settlement must not depend on commands recovering on that channel.
+    assert_eq!(agent_session_version(&c, &host, new, 1).await.0, 200);
+    let (_, conflict) = agent_session_version(&c, &host, new, 1).await;
+    assert!(conflict.to_string().contains("id_conflict"), "{conflict}");
+    let state = &c.env.env.state;
+    stopped::record(
+        state,
+        &auth(&c).await,
+        &crate::common::native_started::stop_request(&start),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        stopped_settlement::settle(state, host.attempt)
+            .await
+            .unwrap(),
+        Settlement::Partial
+    );
+    let pool = &c.env.env.pool;
+    let evidence: Value =
+        sqlx::query_scalar("SELECT evidence FROM stopped_attempt_settlements WHERE attempt_id=$1")
+            .bind(host.attempt)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        evidence["source"]["blocker"],
+        "stopped_source_recovery_required"
+    );
+    assert_eq!(
+        evidence["source"]["next_action"]["command"],
+        "aq-worker reconcile-native"
+    );
+    let reports: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM profiled_result_reports WHERE attempt_id=$1")
+            .bind(host.attempt)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(reports, 0);
+    // Worker recovery eventually frees the slot. Neither a recovered channel nor
+    // a final message is needed for the next disposable sweep to finish.
+    let now = (state.clock)().timestamp_millis() as u64;
+    aq_swarm::machine::record(
+        pool,
+        c.env.env.node,
+        &super::node_slots::machine_report(c.env.env.node, new, now, []),
+        now,
+    )
+    .await
+    .unwrap();
+    let progress = stopped_settlement::Sweep::default()
+        .tick(state)
+        .await
+        .unwrap();
+    assert_eq!(
+        (progress.inspected, progress.closed, progress.refused),
+        (1, 1, 0)
+    );
+    let hot: Value =
+        sqlx::query_scalar("SELECT state FROM profiled_authority_hot WHERE attempt_id=$1")
+            .bind(host.attempt)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(hot["effects"]["kind"], "quiescent", "{hot}");
+    assert_eq!(hot["retention"]["kind"], "retained", "{hot}");
 }

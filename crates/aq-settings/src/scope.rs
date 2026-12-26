@@ -49,11 +49,15 @@ pub const OWNER_WRITE_KEYS: &[&str] = &[
     "global.supervisor_limits.server_restart_enabled",
     "global.supervisor_limits.server_deploy_enabled",
     "global.supervisor_limits.host_exec_enabled",
+<<<<<<< HEAD
     "global.supervisor_limits.playbook_server_deploy_enabled",
     "global.supervisor_limits.playbook_worker_rollout_enabled",
     "global.supervisor_limits.playbook_slot_release_enabled",
     "global.supervisor_limits.playbook_slot_recover_enabled",
     "global.supervisor_limits.playbook_owner_escalate_enabled",
+=======
+    "global.supervisor_limits.read_grants_enabled",
+>>>>>>> refs/remotes/central/main
     "global.supervisor_limits.server_control_cooldown_ms",
     "global.supervisor_limits.server_control_health_timeout_ms",
     "global.supervisor_limits.server_control_timeout_ms",

@@ -16,6 +16,12 @@ async fn fence_credentials(
         .map_err(db)?;
     #[cfg(feature = "provider_records")]
     crate::provider_records::mask(tx, &mut credentials, frozen.is_some()).await?;
+    // A reserved attempt keeps the pool it was admitted with (the frozen membership
+    // above restores it); a new offer is fenced on the limits of its decision's instant.
+    if frozen.is_none() {
+        use crate::profiled_execution::provider_limit;
+        provider_limit::mask(state, tx, &mut credentials, decision.inputs.now_ms).await?;
+    }
     let decided = decision.inputs.now_ms as i64;
     aq_login_store::mask_stale(
         tx,

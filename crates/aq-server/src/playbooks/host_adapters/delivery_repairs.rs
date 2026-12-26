@@ -150,7 +150,15 @@ impl Service {
                 tracing::warn!(?error, "delivery repair will be rechecked");
             }
         }
-        let direct: Vec<Json<Candidate>> = sqlx::query_scalar(include_str!("delivery_repairs.sql"))
+        let sql = include_str!("delivery_repairs.sql").replace(
+            "{same_binding}",
+            &aq_delivery::binding_refs::refs_only_sql(
+                "g.repository_id",
+                "(l.execution_spec#>>'{source,repository_binding_generation}')::bigint",
+                "(b.binding->>'repository_binding_generation')::bigint",
+            ),
+        );
+        let direct: Vec<Json<Candidate>> = sqlx::query_scalar(&sql)
             .bind(project)
             .bind(now.saturating_sub(limits.github_poll_interval_ms as i64))
             .fetch_all(&self.pool)
@@ -228,8 +236,12 @@ impl Service {
         {
             return Ok(false);
         }
-        let Some(target) =
-            target(host, c.project_id, c.repository_id, c.repository_generation).await?
+        let Some(target) = target(
+            host,
+            &mut tx,
+            (c.project_id, c.repository_id, c.repository_generation),
+        )
+        .await?
         else {
             return Ok(false);
         };
@@ -334,8 +346,12 @@ impl Service {
         if !repair_allowed(&mut tx, task, r.original_result, r.pull_request, head).await? {
             return Ok(());
         }
-        let Some(target) =
-            target(host, r.project_id, r.repository_id, r.repository_generation).await?
+        let Some(target) = target(
+            host,
+            &mut tx,
+            (r.project_id, r.repository_id, r.repository_generation),
+        )
+        .await?
         else {
             return Ok(());
         };
@@ -700,9 +716,9 @@ pub(super) async fn replay(
     let Some((pr, repository, generation, original_head)) = row else {
         return Ok(None);
     };
+    let generation = current_generation(tx, repository, generation).await?;
     let Some(target) = ops.target(origin.project_id).await?.filter(|t| {
-        t.git.repository_id == repository
-            && Some(t.git.binding_generation) == u64::try_from(generation).ok()
+        t.git.repository_id == repository && Some(t.git.binding_generation) == generation
     }) else {
         return Ok(Some(delivery::Completion::refused("unreachable")));
     };
@@ -811,10 +827,20 @@ pub(crate) async fn grant(
     let available: bool = sqlx::query_scalar(
         "SELECT linked AND NOT escalated AND repair_result IS NULL FROM delivery_repairs WHERE repair_task=$1",
     ).bind(task).fetch_one(&mut *tx).await.map_err(db)?;
+    let recorded = current_generation(&mut tx, r.repository_id, r.repository_generation)
+        .await
+        .map_err(db)?;
+    let launched = aq_delivery::binding_refs::current(
+        &mut *tx,
+        source.repository_id,
+        source.repository_binding_generation,
+    )
+    .await
+    .map_err(db)?;
     if !available
         || source.project_id != r.project_id
         || source.repository_id != r.repository_id
-        || Some(source.repository_binding_generation) != u64::try_from(r.repository_generation).ok()
+        || Some(launched) != recorded
         || !repair_allowed(
             &mut tx,
             original,
@@ -833,9 +859,7 @@ pub(crate) async fn grant(
         .await
         .map_err(|_| conflict())?
         .ok_or_else(conflict)?;
-    if target.git.repository_id != r.repository_id
-        || target.git.binding_generation != source.repository_binding_generation
-    {
+    if target.git.repository_id != r.repository_id || target.git.binding_generation != launched {
         return Err(conflict());
     }
     let commands = ops.commands().await.ok_or_else(conflict)?;
@@ -896,14 +920,27 @@ pub(crate) async fn grant(
 
 async fn target(
     host: &HostPorts,
-    project: Uuid,
+    tx: &mut Transaction<'_, Postgres>,
+    (project, repository, generation): (Uuid, Uuid, i64),
+) -> Result<Option<DeliveryTarget>> {
+    let generation = current_generation(tx, repository, generation).await?;
+    Ok(host.delivery_ops.target(project).await?.filter(|t| {
+        t.git.repository_id == repository && Some(t.git.binding_generation) == generation
+    }))
+}
+
+/// The generation the recorded `generation` stands for now (`binding_refs`).
+async fn current_generation(
+    tx: &mut Transaction<'_, Postgres>,
     repository: Uuid,
     generation: i64,
-) -> Result<Option<DeliveryTarget>> {
-    Ok(host.delivery_ops.target(project).await?.filter(|t| {
-        t.git.repository_id == repository
-            && Some(t.git.binding_generation) == u64::try_from(generation).ok()
-    }))
+) -> sqlx::Result<Option<u64>> {
+    let Ok(generation) = u64::try_from(generation) else {
+        return Ok(None);
+    };
+    aq_delivery::binding_refs::current(&mut **tx, repository, generation)
+        .await
+        .map(Some)
 }
 
 async fn repair_allowed(

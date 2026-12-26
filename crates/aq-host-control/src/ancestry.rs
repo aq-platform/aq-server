@@ -4,24 +4,22 @@ use crate::protocol::{ErrorCode, valid_commit};
 use std::path::Path;
 use tokio::process::Command;
 
-/// Whether `commit` is at or behind the freshly fetched `origin` branch.
-pub async fn is_on_main(repository: &Path, main_ref: &str, commit: &str) -> Result<(), ErrorCode> {
-    if !valid_commit(commit) {
-        return Err(ErrorCode::InvalidCommit);
-    }
-    let git = |args: &[&str]| {
-        let mut command = Command::new("git");
-        command
-            .arg("-C")
-            .arg(repository)
-            .args(args)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true);
-        command
-    };
+fn git(repository: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(repository)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    command
+}
+
+/// Refreshes the `origin` branch `main_ref` names and answers its tracking ref.
+async fn fetch(repository: &Path, main_ref: &str) -> Result<String, ErrorCode> {
     let branch = main_ref
         .strip_prefix("refs/remotes/origin/")
         .or_else(|| main_ref.strip_prefix("origin/"))
@@ -31,31 +29,66 @@ pub async fn is_on_main(repository: &Path, main_ref: &str, commit: &str) -> Resu
     let refspec = format!("+refs/heads/{branch}:{tracking_ref}");
     // Specify both refs so a narrow or mirror clone's fetch mapping cannot
     // leave the ancestry check pointed at a stale ref.
-    let fetched = git(&[
-        "fetch",
-        "--quiet",
-        "--no-tags",
-        "--no-write-fetch-head",
-        "--refmap=",
-        "origin",
-        &refspec,
-    ])
+    let fetched = git(
+        repository,
+        &[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--refmap=",
+            "origin",
+            &refspec,
+        ],
+    )
     .status()
     .await
     .map_err(|_| ErrorCode::FetchFailed)?;
     if !fetched.success() {
         return Err(ErrorCode::FetchFailed);
     }
+    Ok(tracking_ref)
+}
+
+/// Whether `commit` is at or behind the freshly fetched `origin` branch.
+pub async fn is_on_main(repository: &Path, main_ref: &str, commit: &str) -> Result<(), ErrorCode> {
+    if !valid_commit(commit) {
+        return Err(ErrorCode::InvalidCommit);
+    }
+    let tracking_ref = fetch(repository, main_ref).await?;
     let known = format!("{commit}^{{commit}}");
-    let on_main = git(&["merge-base", "--is-ancestor", &known, &tracking_ref])
-        .status()
-        .await
-        .map_err(|_| ErrorCode::NotOnMain)?;
+    let on_main = git(
+        repository,
+        &["merge-base", "--is-ancestor", &known, &tracking_ref],
+    )
+    .status()
+    .await
+    .map_err(|_| ErrorCode::NotOnMain)?;
     if on_main.success() {
         Ok(())
     } else {
         Err(ErrorCode::NotOnMain)
     }
+}
+
+/// Whether the deployed commit `live` is `commit` or descends from it: the change runs. The
+/// branch is fetched only when the repository lacks `live`. False when it cannot be told.
+pub async fn runs(repository: &Path, main_ref: &str, live: &str, commit: &str) -> bool {
+    if !valid_commit(live) || !valid_commit(commit) {
+        return false;
+    }
+    if live == commit {
+        return true;
+    }
+    let (live, commit) = (format!("{live}^{{commit}}"), format!("{commit}^{{commit}}"));
+    let succeeds = |args: &[&str]| {
+        let mut command = git(repository, args);
+        async move { command.status().await.is_ok_and(|s| s.success()) }
+    };
+    if !succeeds(&["cat-file", "-e", &live]).await && fetch(repository, main_ref).await.is_err() {
+        return false;
+    }
+    succeeds(&["merge-base", "--is-ancestor", &commit, &live]).await
 }
 
 #[cfg(test)]
@@ -145,5 +178,35 @@ mod tests {
             is_on_main(path, "origin/main", &one).await,
             Err(ErrorCode::FetchFailed)
         );
+    }
+
+    #[tokio::test]
+    async fn a_commit_runs_once_the_deployed_commit_descends_from_it() {
+        let forge = tempfile::tempdir().unwrap();
+        let upstream = forge.path();
+        git(upstream, &["init", "--quiet", "-b", "main"]);
+        let commit = |message: &str| {
+            git(
+                upstream,
+                &["commit", "--quiet", "--allow-empty", "-m", message],
+            );
+            git(upstream, &["rev-parse", "HEAD"])
+        };
+        let (old, fix) = (commit("old"), commit("fix"));
+        let checkout = tempfile::tempdir().unwrap();
+        let path = checkout.path();
+        git(path, &["clone", "--quiet", upstream.to_str().unwrap(), "."]);
+        let later = commit("later");
+
+        assert!(runs(path, "main", &fix, &fix).await);
+        assert!(runs(path, "main", &fix, &old).await);
+        assert!(
+            !runs(path, "main", &old, &fix).await,
+            "deployed before the fix"
+        );
+        // The checkout has not seen the deployed commit yet: it is fetched.
+        assert!(runs(path, "main", &later, &fix).await);
+        assert!(!runs(path, "main", &later, &"0".repeat(40)).await);
+        assert!(!runs(path, "main", "main", &fix).await);
     }
 }

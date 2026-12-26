@@ -55,7 +55,10 @@ pub(super) async fn list<S: Server, O, E: From<Error>>(
          'by',COALESCE(started_by,jsonb_build_object('kind','agent','name','Earlier compile')),
          'edited_by',(SELECT e.edited_by FROM playbook_library_edits e WHERE e.source_id=r.source_id AND e.revision=r.source_revision), 'artifact',artifact_digest,
          'active',active,'abilities_changed',COALESCE(comparison->>'change'='abilities',false),
-         'message',COALESCE(refusal,question->>'question',unable->>'reason'),
+         'message',COALESCE(refusal,question->>'question',unable->>'reason',
+          (SELECT count(*) || ' earlier example situation(s) could not run against the new playbook and were retired at the owner''s answer.'
+           FROM playbook_authoring_runs m, jsonb_array_elements(m.comparison#>'{cases,retired}')
+           WHERE m.id=r.id OR m.parent_run_id=r.id HAVING count(*)>0)),
          'differences',differences)
          FROM playbook_authoring_runs r WHERE source_id=$1 AND parent_run_id IS NULL ORDER BY created_at_ms DESC,id DESC",
     ).bind(id).fetch_all(s.as_ref()).await.map_err(Error::from)?;

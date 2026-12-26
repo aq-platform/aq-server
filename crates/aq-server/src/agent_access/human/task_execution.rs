@@ -1,5 +1,7 @@
 //! Explicit retry over the B4 replacement owner.
 pub(crate) mod recovery_notice;
+mod retained_revision;
+mod source_conflict;
 use super::graph_actions::{Claim, OwnerRead, current};
 use super::*;
 use crate::dashboard_api::{
@@ -30,6 +32,26 @@ fn explicit_reason(request: &ActionRequest) -> bool {
         let reason = reason.trim();
         !reason.is_empty() && reason.chars().count() <= holds::REASON_MAX
     })
+}
+
+// Publication can refuse an exhausted integration even when no successor
+// started. Classify that fresh scheduling state only for the explicit retry.
+async fn retry_assessment(
+    state: &AppState,
+    task: Uuid,
+    now: u64,
+    revision: u64,
+) -> Result<replacement::Assessment> {
+    let assessment = replacement::assess_task_for_revision(state, task, now, revision).await?;
+    if matches!(assessment, replacement::Assessment::Fresh) {
+        let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
+        if crate::profiled_execution::local_integration::exhausted(&mut conn, task).await? {
+            return Ok(replacement::Assessment::Blocked(
+                "retained_integration_attempt_exhausted",
+            ));
+        }
+    }
+    Ok(assessment)
 }
 
 async fn authorize(
@@ -63,9 +85,7 @@ async fn authorize(
             .parse()
             .map_err(|_| ApiError::invalid())?;
         let revision = crate::project_bindings::current(state, p.project_id).await?;
-        let assessment =
-            replacement::assess_task_for_revision(state, task, now(state)?, revision.revision)
-                .await?;
+        let assessment = retry_assessment(state, task, now(state)?, revision.revision).await?;
         if assessment.blocked() == Some(replacement::OWNER_QUESTION_PENDING) {
             return Err(ApiError::new(
                 axum::http::StatusCode::UNPROCESSABLE_ENTITY,
@@ -75,14 +95,30 @@ async fn authorize(
             .with_message("Answer the pending owner question before retrying this task."));
         }
         let held = assessment.blocked().filter(|code| holds::is_hold(code));
-        if held == Some("stall_quarantined") && !explicit_reason(request) {
+        if matches!(
+            held,
+            Some("stall_quarantined" | "retained_integration_attempt_exhausted")
+        ) && !explicit_reason(request)
+        {
             return Err(ApiError::new(
                 axum::http::StatusCode::UNPROCESSABLE_ENTITY,
-                "stall_quarantined",
+                held.unwrap(),
                 "",
             )
-            .with_message(&holds::retry_refusal("stall_quarantined")));
+            .with_message(&holds::retry_refusal(held.unwrap())));
         }
+        // Neither the task ref nor its retained checkpoint can resume an exhausted retained
+        // integration: a fresh retry is then accepted as an unrecoverable handoff.
+        let held = match held {
+            Some(code @ "retained_integration_attempt_exhausted") if p.fresh => {
+                if retained_revision::unrecoverable(state, p.project_id, task).await? {
+                    Some(aq_machine_control::fresh::RETAINED_SOURCE_UNRECOVERABLE)
+                } else {
+                    Some(code)
+                }
+            }
+            held => held,
+        };
         let abandoned = if p.fresh && matches!(assessment, replacement::Assessment::Fresh) {
             let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
             let latest = holds::latest_attempt(&mut conn, task)
@@ -208,22 +244,113 @@ async fn held_conflict_needs_worker(state: &AppState, task: Uuid) -> Result<bool
     else {
         return Ok(false);
     };
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM playbook_host_operations o
-         JOIN delivery_pushed_results p ON p.report_id=$2
-         JOIN profiled_result_heads h ON h.report_id=p.report_id
-         WHERE o.subject_id=$1::uuid::text
-           AND o.request#>>'{result_ready,result_id}'=p.report_id::text
-           AND o.request#>>'{result_ready,attempt_id}'=h.attempt_id::text
-           AND COALESCE(o.request->>'result_head',o.request->>'expected_head_sha')=p.head
-           AND o.command_name IN ('pull_request.await_checks','pull_request.merge')
-           AND o.status='conflict')",
+    aq_delivery::git_grant::source_conflict(&mut *conn, task, result)
+        .await
+        .map_err(crate::error::db)
+}
+
+/// The source conflict of `task`'s held result that this retry verified: a pull request
+/// conflict delivery recorded on its retained head whatever it held the result for
+/// ([`Found::Recorded`]), or a migration number the latest synced main already took
+/// (`Ok(None)`: none, or none checked). Or the refusal of a retry whose payload asserted a
+/// source conflict (`source_conflict`) that the comparison could not verify or disproved; an
+/// unverifiable one names each missing piece of evidence as a blocking reference. Only an
+/// asserted conflict or an owner reason starts the comparison: a rerunnable hold without
+/// either keeps its delivery rerun.
+async fn held_source_conflict(
+    state: &AppState,
+    request: &ActionRequest,
+    p: &Retry,
+    task: Uuid,
+) -> Result<std::result::Result<Option<Found>, Outcome>> {
+    if !p.source_conflict && !explicit_reason(request) {
+        return Ok(Ok(None));
+    }
+    Ok(
+        match source_conflict::verify(state, p.project_id, task).await? {
+            source_conflict::Verified::Recorded(recorded) => Ok(Some(Found::Recorded(recorded))),
+            source_conflict::Verified::Conflict(conflict) => Ok(Some(Found::Migration(conflict))),
+            source_conflict::Verified::Absent if p.source_conflict => {
+                let code = source_conflict::NOT_FOUND;
+                tracing::info!(%task, code, why = "no conflict on the latest synced main",
+                    "task.retry refused an asserted source conflict");
+                Err(Outcome::refused(code))
+            }
+            source_conflict::Verified::Unverifiable(missing, why) if p.source_conflict => {
+                let code = source_conflict::UNVERIFIABLE;
+                let named: Vec<&str> = missing.iter().map(|m| m.code()).collect();
+                tracing::info!(%task, code, why, missing = ?named,
+                    "task.retry refused an asserted source conflict");
+                let refs = (named.iter())
+                    .map(|id| existing::entity(source_conflict::MISSING_EVIDENCE, id, None))
+                    .collect();
+                Err(Outcome::refused(code).blocked_by(refs, None))
+            }
+            _ => Ok(None),
+        },
     )
-    .bind(task)
-    .bind(result)
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(crate::error::db)
+}
+
+/// A source conflict `task.retry` found for the held result.
+enum Found {
+    /// Delivery recorded a pull request conflict on the retained head.
+    Recorded(source_conflict::Recorded),
+    /// A migration number the latest synced main already took.
+    Migration(source_conflict::Conflict),
+}
+
+/// The owner's reason with the verified conflict appended, within the recorded bound.
+fn conflict_reason(reason: &str, conflict: &str) -> String {
+    let full = format!("{reason} (verified source conflict: {conflict})");
+    full.chars().take(holds::REASON_MAX).collect()
+}
+
+/// The receipt type naming one verified migration-number conflict of the released result: its
+/// id is the migration path on the retained head.
+const SOURCE_CONFLICT_RECEIPT: &str = "source_conflict";
+/// The receipt naming the migration main already holds under that number.
+const SOURCE_CONFLICT_MAIN_RECEIPT: &str = "source_conflict_main";
+/// The held result (`held_result`), its retained head (`retained_head`, the commit) and the
+/// latest synced main it was compared with (`synced_main`, the commit), then each conflict.
+/// Receipt revisions are versions, so commits are ids of their own receipts.
+fn conflict_receipts(c: &source_conflict::Conflict) -> Vec<actions::EntityRef> {
+    let mut receipts = vec![
+        existing::entity("held_result", c.result, None),
+        existing::entity("retained_head", &c.head, None),
+        existing::entity("synced_main", &c.main, None),
+    ];
+    for collision in &c.collisions {
+        receipts.push(existing::entity(
+            SOURCE_CONFLICT_RECEIPT,
+            &collision.head_path,
+            None,
+        ));
+        receipts.push(existing::entity(
+            SOURCE_CONFLICT_MAIN_RECEIPT,
+            &collision.main_path,
+            None,
+        ));
+    }
+    receipts
+}
+
+/// The receipt id of [`SOURCE_CONFLICT_RECEIPT`] for a pull request conflict delivery recorded.
+const RECORDED_PULL_REQUEST_CONFLICT: &str = "pull_request_conflict";
+/// The receipt naming the delivery operation that recorded the pull request conflict.
+const SOURCE_CONFLICT_OPERATION_RECEIPT: &str = "source_conflict_operation";
+/// The held result, its retained head, the recorded pull request conflict and the delivery
+/// operation that recorded it (task a0e401db).
+fn recorded_receipts(r: &source_conflict::Recorded) -> Vec<actions::EntityRef> {
+    vec![
+        existing::entity("held_result", r.result, None),
+        existing::entity("retained_head", &r.head, None),
+        existing::entity(
+            SOURCE_CONFLICT_RECEIPT,
+            RECORDED_PULL_REQUEST_CONFLICT,
+            None,
+        ),
+        existing::entity(SOURCE_CONFLICT_OPERATION_RECEIPT, r.operation, None),
+    ]
 }
 
 /// A disposition ends the lineage. The boolean identifies an expired result
@@ -367,7 +494,118 @@ async fn fresh_start(
         (state.clock)(),
     )
     .await;
-    Ok(released(r.predecessor, created))
+    let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
+    released_by(&mut conn, p.operation_id, r.predecessor, created).await
+}
+
+/// The receipt of a fresh retry accepted as an unrecoverable handoff: the exhausted retained
+/// integration's task ref and retained checkpoint were both gone. Its id is the attempt whose
+/// work could not be resumed.
+const UNRECOVERABLE_HANDOFF: &str = "unrecoverable_handoff";
+
+/// A fresh retry of a task held as `retained_integration_attempt_exhausted` whose task ref is
+/// absent from central aq-git and whose retained checkpoint cannot recreate it. It is recorded
+/// as a fresh start ([`aq_machine_control::fresh::RETAINED_SOURCE_UNRECOVERABLE`]): the
+/// task's next attempt is a first attempt from the project's current source, with the same
+/// stop, retention and effect checks as any fresh start. A predecessor that still holds the
+/// task is released as for a replacement; one already released (or a lineage an abandonment
+/// ended) is only recorded. Its results stay retained.
+async fn unrecoverable_start(
+    state: &AppState,
+    user: &User,
+    request: &ActionRequest,
+    p: &Retry,
+    (task, revision): (Uuid, u64),
+    anchor: Option<&owner_retry::Anchor>,
+) -> Result<Outcome> {
+    use aq_machine_control::fresh;
+    let now = now(state)?;
+    let reason = request.reason.as_deref().map(str::trim);
+    let f = fresh::FreshStart {
+        operation_id: p.operation_id,
+        hold_code: fresh::RETAINED_SOURCE_UNRECOVERABLE.into(),
+        reason: reason.filter(|r| !r.is_empty()).unwrap_or(NO_REASON).into(),
+        actor: user.email.clone(),
+        recorded_at_ms: i64::try_from(now).map_err(|_| AppError::Internal)?,
+        project_revision: revision,
+    };
+    let (predecessor, mut outcome) = match replacement::fresh_predecessor(state, task, now).await? {
+        replacement::Assessment::Replace(r) => {
+            if anchor.is_some_and(|a| a.predecessor != Some(r.predecessor)) {
+                return Ok(Outcome::conflict(Default::default()));
+            }
+            // The intent marks a release this retry makes; a predecessor that already
+            // released its claim leaves only the fresh start, whose receipt this returns.
+            let owner_operation = anchor.filter(|_| r.needs_release).map(|_| p.operation_id);
+            let created =
+                replacement::release_counted(state, task, &r, Some(&f), owner_operation).await?;
+            (r.predecessor, released(r.predecessor, created))
+        }
+        replacement::Assessment::Fresh => {
+            let Some(predecessor) = record_unrecoverable(state, task, &f, now, anchor).await?
+            else {
+                return Ok(Outcome::conflict(Default::default()));
+            };
+            (predecessor, Outcome::confirmed(vec![], vec![]))
+        }
+        replacement::Assessment::Blocked(code) => return Ok(Outcome::refused(code)),
+    };
+    let receipt = existing::entity(UNRECOVERABLE_HANDOFF, predecessor, None);
+    outcome.receipt_refs.push(receipt);
+    fresh::post(
+        &state.store.pool,
+        aq_task_comments::Thread {
+            project_id: p.project_id,
+            task_id: task,
+        },
+        &f,
+        (state.clock)(),
+    )
+    .await;
+    tracing::info!(%task, %predecessor, operation = %p.operation_id,
+        "owner fresh retry accepted as an unrecoverable handoff of a retained integration");
+    Ok(outcome)
+}
+
+/// Records `f` over the task's attempts when no current lineage remains to release (its
+/// predecessor already released its claim or an abandonment ended it), under the release
+/// lock of the latest attempt. `None` when the task moved since the retry assessed it.
+async fn record_unrecoverable(
+    state: &AppState,
+    task: Uuid,
+    f: &aq_machine_control::fresh::FreshStart,
+    now: u64,
+    anchor: Option<&owner_retry::Anchor>,
+) -> Result<Option<Uuid>> {
+    let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
+    let latest = owner_retry::predecessor(&mut tx, task)
+        .await
+        .map_err(|_| AppError::Internal)?;
+    let Some(latest) = latest else {
+        return Ok(None);
+    };
+    if anchor.is_some_and(|a| a.predecessor.is_some_and(|p| p != latest)) {
+        return Ok(None);
+    }
+    sql::lock_release(&mut tx, task, latest)
+        .await
+        .map_err(crate::error::db)?;
+    let still = matches!(
+        replacement::assess_task_in(&mut tx, task, now).await?,
+        replacement::Assessment::Fresh
+    ) && crate::profiled_execution::local_integration::exhausted(&mut tx, task).await?;
+    if !still {
+        return Ok(None);
+    }
+    let released = aq_machine_control::fresh::ReleasedAttempt {
+        task,
+        released: latest,
+    };
+    aq_machine_control::fresh::record(&mut tx, released, f, (state.clock)())
+        .await
+        .map_err(|_| AppError::Internal)?;
+    tx.commit().await.map_err(crate::error::db)?;
+    Ok(Some(latest))
 }
 
 /// A retry authorizes release, not creation of an execution attempt. A second
@@ -388,7 +626,8 @@ fn released(predecessor: Uuid, created: bool) -> Outcome {
 }
 
 /// [`released`], also naming the never-started handoff predecessor that
-/// `operation` settled, if it did.
+/// `operation` settled, if it did, and the predecessor whose retained base was unrecoverable
+/// when `operation` started the task fresh for it (task be0615fc).
 async fn released_by(
     conn: &mut sqlx::PgConnection,
     operation: Uuid,
@@ -400,6 +639,66 @@ async fn released_by(
     if handoff::settled_by(conn, predecessor, operation).await? {
         let settlement = existing::entity(handoff::NONSTART_SETTLEMENT, predecessor, None);
         outcome.receipt_refs.push(settlement);
+    }
+    if unrecoverable_source_started(conn, operation, predecessor).await? {
+        let receipt = replacement::UNRECOVERABLE_SOURCE_RECEIPT;
+        outcome
+            .receipt_refs
+            .push(existing::entity(receipt, predecessor, None));
+    }
+    Ok(outcome)
+}
+
+/// Whether `operation` recorded a fresh start of `predecessor`'s task because its retained base
+/// was unrecoverable ([`aq_machine_control::fresh::SOURCE_HOLD`]).
+async fn unrecoverable_source_started(
+    conn: &mut sqlx::PgConnection,
+    operation: Uuid,
+    predecessor: Uuid,
+) -> Result<bool> {
+    use aq_machine_control::fresh;
+    if !fresh::has_fresh_starts(conn)
+        .await
+        .map_err(|_| AppError::Internal)?
+    {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM task_fresh_starts
+           WHERE operation_id=$1 AND released_attempt_id=$2 AND hold_code=$3)",
+    )
+    .bind(operation)
+    .bind(predecessor)
+    .bind(fresh::SOURCE_HOLD)
+    .fetch_one(conn)
+    .await
+    .map_err(crate::error::db)
+}
+
+/// The receipt of a retry whose released predecessor's next attempt waits on admission: its
+/// id is the wait's reason code (for example `swarm_concurrency_limit_reached`). The
+/// scheduler starts that attempt by itself when the wait ends; a further retry adds nothing.
+const ADMISSION_WAIT: &str = "admission_wait";
+
+/// `outcome` with the [`ADMISSION_WAIT`] receipt when the scheduler recorded one for `task`,
+/// which no attempt holds.
+async fn with_admission_wait(
+    conn: &mut sqlx::PgConnection,
+    task: Uuid,
+    now: chrono::DateTime<chrono::Utc>,
+    mut outcome: Outcome,
+) -> Result<Outcome> {
+    let now = now.timestamp_millis();
+    let wait = aq_swarm_settings::admission::task_wait(conn, task, now)
+        .await
+        .map_err(crate::error::db)?;
+    if let Some(code) = wait
+        .as_ref()
+        .and_then(|w| w.view()["code"].as_str().map(str::to_owned))
+    {
+        outcome
+            .receipt_refs
+            .push(existing::entity(ADMISSION_WAIT, code, None));
     }
     Ok(outcome)
 }
@@ -415,6 +714,12 @@ pub(crate) async fn record_retry_release(
     created: bool,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<bool> {
+    // A retained-integration override creates a new bounded release even if
+    // the exhausted predecessor already lost its claim. Keep its operation
+    // unresolved until the Graph revision receipt is recorded too.
+    let retained: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM task_limit_overrides WHERE operation_id=$1 AND hold_code='retained_integration_attempt_exhausted')")
+        .bind(operation).fetch_one(&mut **tx).await.map_err(crate::error::db)?;
+    let created = created || retained;
     let existing = if created {
         None
     } else {
@@ -425,6 +730,7 @@ pub(crate) async fn record_retry_release(
         .map_err(crate::error::db)?;
     if let Some(original) = existing.filter(|_| newly_marked) {
         let outcome = released_by(tx, operation, predecessor, false).await?;
+        let outcome = with_admission_wait(tx, task, now, outcome).await?;
         finish_retry(tx, &original, outcome, now).await?;
         return Ok(false);
     }
@@ -638,14 +944,32 @@ async fn settle(
     .fetch_optional(&state.store.pool)
     .await
     .map_err(crate::error::db)?;
-    Ok(match receipt {
+    let outcome = match receipt {
         None => None,
         Some((true, Some(predecessor), _)) => Some(released(predecessor, true)),
         Some((_, _, true)) => Some(override_confirmed(task)),
         Some(_) => Some(Outcome::conflict(
             [("task".to_string(), live.to_string())].into(),
         )),
-    })
+    };
+    let Some(outcome) = outcome else {
+        return Ok(None);
+    };
+    if !retained_revision::applies(state, op.operation_id).await? {
+        return Ok(Some(outcome));
+    }
+    let request: Value =
+        sqlx::query_scalar("SELECT request FROM owner_task_retry_intents WHERE operation_id=$1")
+            .bind(op.operation_id)
+            .fetch_one(&state.store.pool)
+            .await
+            .map_err(crate::error::db)?;
+    let request: ActionRequest = serde_json::from_value(request).map_err(|_| AppError::Internal)?;
+    let p: Retry =
+        serde_json::from_value(request.payload.clone()).map_err(|_| AppError::Internal)?;
+    Ok(Some(
+        retained_revision::record(state, &request, &p, outcome).await?,
+    ))
 }
 
 /// `task.dependency.add` with `resume_held`: the subject's limit hold is checked before `edge`
@@ -778,18 +1102,54 @@ async fn execute(
         }
         // Conflicts need a worker; rerunnable holds stay with delivery.
         let now = now(state)?;
-        let mut assessment =
-            replacement::assess_task_for_revision(state, task, now, revision).await?;
+        let mut assessment = retry_assessment(state, task, now, revision).await?;
         let exhausted = if explicit_reason(request) {
             holds::current(&state.store.pool, p.project_id, task)
                 .await
                 .map_err(|_| AppError::Internal)?
-                .is_some_and(|h| h.reason == "lineage_retry_budget_exhausted")
+                .is_some_and(|h| {
+                    matches!(
+                        h.reason.as_str(),
+                        "lineage_retry_budget_exhausted" | "retained_integration_attempt_exhausted"
+                    )
+                })
                 || assessment.blocked() == Some("lineage_retry_budget_exhausted")
         } else {
             false
         };
-        let worker_repair = held_conflict_needs_worker(state, task).await? || exhausted;
+        let retained = assessment.blocked() == Some("retained_integration_attempt_exhausted");
+        if retained && !explicit_reason(request) {
+            return Ok(Outcome::refused("retained_integration_attempt_exhausted"));
+        }
+        if p.fresh
+            && retained
+            && retained_revision::unrecoverable(state, p.project_id, task).await?
+        {
+            return unrecoverable_start(
+                state,
+                user,
+                request,
+                &p,
+                (task, revision),
+                anchor.as_ref(),
+            )
+            .await;
+        }
+        let recorded_conflict = held_conflict_needs_worker(state, task).await?;
+        let found = if p.fresh || recorded_conflict {
+            None
+        } else {
+            match held_source_conflict(state, request, &p, task).await? {
+                Ok(found) => found,
+                Err(refusal) => return Ok(refusal),
+            }
+        };
+        let source_conflict = recorded_conflict || found.is_some();
+        let conflict = match &found {
+            Some(Found::Migration(conflict)) => Some(conflict),
+            _ => None,
+        };
+        let worker_repair = source_conflict || exhausted || retained;
         // A held result whose attempt sits on a node with no fresh slot report: no worker
         // reports or settles it again, so a delivery rerun alone would only hold it again.
         let offline = if !p.fresh && !worker_repair && held_delivery(state, task).await? {
@@ -853,7 +1213,7 @@ async fn execute(
                 ),
             )
             .await?;
-            assessment = replacement::assess_task_for_revision(state, task, now, revision).await?;
+            assessment = retry_assessment(state, task, now, revision).await?;
         }
         if fresh {
             return fresh_start(
@@ -877,16 +1237,50 @@ async fn execute(
             Some("delivery_result_held") if offline_release && limit.is_none() => {
                 Some("delivery_policy_held")
             }
+            // A verified source conflict needs one integration attempt from the retained head,
+            // whatever delivery held the result for. Its override keeps the return count.
+            Some("returns_exhausted" | "delivery_policy_held" | "delivery_result_held")
+                if source_conflict =>
+            {
+                Some(holds::SOURCE_CONFLICT_INTEGRATION)
+            }
             _ => limit,
         };
         if let Some(code) = limit {
+            if code == "retained_integration_attempt_exhausted" {
+                if !explicit_reason(request) {
+                    return Ok(Outcome::refused(code));
+                }
+                if let Some(refused) =
+                    retained_revision::refusal(state, p.project_id, task, &raw).await?
+                {
+                    return Ok(refused);
+                }
+            }
             let reason = request.reason.as_deref().map(str::trim);
             let reason = reason.filter(|r| !r.is_empty()).unwrap_or(NO_REASON);
+            let reason = match (code, &conflict) {
+                (holds::SOURCE_CONFLICT_INTEGRATION, Some(c)) => {
+                    conflict_reason(reason, &c.summary())
+                }
+                (holds::SOURCE_CONFLICT_INTEGRATION, None) => conflict_reason(
+                    reason,
+                    "delivery recorded a pull request conflict on the retained head",
+                ),
+                _ => reason.to_owned(),
+            };
             let predecessor = anchor.as_ref().and_then(|a| a.predecessor);
-            let o = (p.operation_id, predecessor.unwrap_or_default(), reason, now);
+            let o = (
+                p.operation_id,
+                predecessor.unwrap_or_default(),
+                reason.as_str(),
+                now,
+            );
             let at = (p.project_id, workspace, task, revision);
             assessment = Box::pin(override_limit(state, user, o, at, code)).await?;
         }
+        let retained_override = limit == Some("retained_integration_attempt_exhausted")
+            || (prior_override && retained_revision::applies(state, p.operation_id).await?);
         // Startup text can exceed its limit before the first attempt or after
         // a delivery return adds comments. Override it whenever retry is allowed.
         let startup = matches!(
@@ -913,6 +1307,27 @@ async fn execute(
                         Outcome::refused(code)
                     },
                 );
+            }
+            // Fresh scheduling already proved that no current execution needs
+            // replacement. Record the renewed integration permission itself.
+            replacement::Assessment::Fresh if retained_override => {
+                let Some(predecessor) = predecessor else {
+                    return Ok(Outcome::refused(
+                        "retained_integration_predecessor_unavailable",
+                    ));
+                };
+                let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
+                let created = record_retry_release(
+                    &mut tx,
+                    p.operation_id,
+                    task,
+                    predecessor,
+                    false,
+                    (state.clock)(),
+                )
+                .await?;
+                tx.commit().await.map_err(crate::error::db)?;
+                return Ok(released(predecessor, created));
             }
             replacement::Assessment::Fresh if limit.is_some() || prior_override || startup => {
                 return Ok(override_confirmed(task));
@@ -961,9 +1376,24 @@ async fn execute(
         .await?;
         let created = replacement::release_counted(state, task, r, None, owner_operation).await?;
         let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
-        released_by(&mut conn, p.operation_id, r.predecessor, created).await
+        let mut outcome = released_by(&mut conn, p.operation_id, r.predecessor, created).await?;
+        match found.as_ref().filter(|_| created) {
+            Some(Found::Migration(conflict)) => {
+                outcome.receipt_refs.extend(conflict_receipts(conflict));
+            }
+            Some(Found::Recorded(recorded)) => {
+                outcome.receipt_refs.extend(recorded_receipts(recorded));
+            }
+            None => {}
+        }
+        with_admission_wait(&mut conn, task, (state.clock)(), outcome).await
     };
-    run.await.unwrap_or_else(|error| {
+    let outcome = async {
+        let outcome = run.await?;
+        retained_revision::record(state, request, &p, outcome).await
+    }
+    .await;
+    outcome.unwrap_or_else(|error| {
         if let AppError::Conflict(reason) = &error
             && reason == replacement::OWNER_QUESTION_PENDING
         {

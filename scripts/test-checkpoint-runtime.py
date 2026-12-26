@@ -84,7 +84,7 @@ class Inputs(unittest.TestCase):
         result = driver.verify_inputs(self.root)
         self.assertEqual(result["source_revision"], REVISION)
         self.assertEqual(sorted(result["members"]), sorted(driver.REQUIRED_MEMBERS))
-        self.assertEqual(result["aq_git"]["source_revision"], "71a9f7bd3edf807403d548492361b75c4c70a89e")
+        self.assertEqual(result["aq_git"]["source_revision"], "1b13a48ca41847a02314bad6d500d61cda753e0d")
 
     def test_bad_input_hash_refuses(self):
         data = bytearray((self.root / driver.ARCHIVE).read_bytes())

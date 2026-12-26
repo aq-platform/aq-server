@@ -73,6 +73,15 @@ pub struct DeliveryLimits {
     /// Unset allows only merges of the protected base.
     #[serde(default)]
     pub pr_head_owner_id: Option<u64>,
+    /// How long after its report a cancelled or node-interrupted run may lack
+    /// a source receipt before its partial work is given up
+    /// (`source_unavailable`) and the task is free again; 0 never gives it up.
+    /// Settings stored before this field existed read as the default.
+    #[serde(default = "source_reconcile_ms")]
+    pub source_reconcile_ms: u64,
+}
+fn source_reconcile_ms() -> u64 {
+    300 * SECOND_MS
 }
 fn require_landed_results() -> bool {
     true
@@ -120,6 +129,7 @@ impl Default for DeliveryLimits {
             publication_refusal_limit: publication_refusal_limit(),
             repair_attempt_limit: repair_attempt_limit(),
             pr_head_owner_id: None,
+            source_reconcile_ms: source_reconcile_ms(),
         }
     }
 }
@@ -135,7 +145,7 @@ impl DeliveryLimits {
                     .into(),
             );
         }
-        let fields: [(&str, u64, u64, u64); 11] = [
+        let fields: [(&str, u64, u64, u64); 12] = [
             (
                 "main_sync_interval_ms",
                 self.main_sync_interval_ms,
@@ -197,6 +207,7 @@ impl DeliveryLimits {
                 PUBLICATION_REFUSAL_LIMIT_CEILING,
             ),
             ("repair_attempt_limit", self.repair_attempt_limit, 1, 1000),
+            ("source_reconcile_ms", self.source_reconcile_ms, 0, WEEK_MS),
         ];
         for (name, value, least, most) in fields {
             if !(least..=most).contains(&value) {
@@ -211,12 +222,13 @@ impl DeliveryLimits {
 
 /// Fields added after clients that send the whole limits existed: a request
 /// without one keeps the stored value instead of resetting it.
-const KEPT_WHEN_ABSENT: [&str; 5] = [
+const KEPT_WHEN_ABSENT: [&str; 6] = [
     "longest_merge_queue_wait_ms",
     "github_poll_interval_ms",
     "publication_refusal_limit",
     "pr_head_owner_id",
     "repair_attempt_limit",
+    "source_reconcile_ms",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -258,6 +270,9 @@ impl DeliveryLimitsChange {
         }
         if self.kept[4] {
             limits.repair_attempt_limit = stored.repair_attempt_limit;
+        }
+        if self.kept[5] {
+            limits.source_reconcile_ms = stored.source_reconcile_ms;
         }
         limits
     }
@@ -473,6 +488,32 @@ mod tests {
         };
         assert_eq!(change.resolve(owner).repair_attempt_limit, 3);
         assert_eq!(serde_json::to_value(&change).unwrap(), stored);
+    }
+    #[test]
+    fn the_source_reconcile_window_defaults_to_five_minutes_and_zero_is_off() {
+        let mut stored = serde_json::to_value(DeliveryLimits::default()).unwrap();
+        stored
+            .as_object_mut()
+            .unwrap()
+            .remove("source_reconcile_ms");
+        let limits: DeliveryLimits = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(limits.source_reconcile_ms, 300_000);
+        let change = DeliveryLimitsChange::from_request(stored).unwrap();
+        let off = DeliveryLimits {
+            source_reconcile_ms: 0,
+            ..limits
+        };
+        assert_eq!(off.validate(), Ok(()));
+        assert_eq!(change.resolve(off).source_reconcile_ms, 0);
+        let long = DeliveryLimits {
+            source_reconcile_ms: WEEK_MS + 1,
+            ..limits
+        };
+        assert!(
+            long.validate()
+                .unwrap_err()
+                .starts_with("source_reconcile_ms")
+        );
     }
     /// Settings stored while the hold timer existed still load; the
     /// retired fields are dropped and never written back.

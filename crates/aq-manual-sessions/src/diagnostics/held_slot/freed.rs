@@ -138,6 +138,11 @@ impl Facts {
                 "attempt.show",
                 "The attempt's task branch is missing in aq-git and no merge into main or open pull request records its head. The server reads aq-git again on each pass; restore the branch or decide on the lineage.",
             )
+        } else if source == Some("source_not_found") {
+            (
+                "attempt.show",
+                "The server did not find the attempt's task branch in aq-git within its verification bound (source_not_found). It still reads aq-git on each pass; restore the branch, or decide the lineage with task.retry fresh=true or attempt.abandon.",
+            )
         } else if source == Some("source_unavailable") {
             (
                 "attempt.abandon",

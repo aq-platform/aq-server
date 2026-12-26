@@ -6,11 +6,14 @@ Every input is selected by an exact protected identity:
 
 | Input | Pin | Where |
 | --- | --- | --- |
-| aq-worker source | `a14e90613a43fd0da76ed7a18aea721ff64c935c` on aq-worker `main`, archive `c56b9f55…` | `vendor/worker-candidate.json`, vendored archive |
-| aq-git source | `71a9f7bd3edf807403d548492361b75c4c70a89e` on aq-git `main`, archive `711d850f…` | `vendor/git-candidate.json`, fetched in the build |
+| aq-worker source | `ac0bfbc55f2f28a1417212eef0f87ec7cfb4817c` on aq-worker `main`, archive `3fac90fe…` | `vendor/worker-candidate.json`, vendored archive |
+| aq-git source | `1b13a48ca41847a02314bad6d500d61cda753e0d` on aq-git `main`, archive `13ea6cd9…` | `vendor/git-candidate.json`, fetched in the build |
 | aq-git executable | built per image from that source; identity in its attestation | `/usr/share/agent-q/aq-git-build.json` |
 | Git | 2.56.0 source release `26c56c29…` | vendored `vendor/aq-git-0.2.0/git-2.56.0.tar.xz` |
 | Git LFS | official 3.8.1 linux-amd64 release `e72cf723…` | `vendor/git-candidate.json`, fetched in the build |
+
+The worker pin is worker `main` without the harness CLI update, which aq-worker
+#396 took out of `main` until the server can run it.
 
 The worker source pins the same aq-git source, Git and Git LFS in its own
 `packaging/native-runtime/pins.json`. `check-git-candidate.py` compares the two
@@ -20,8 +23,7 @@ pin is current. The worker image carries that file as
 again.
 
 The protected checks behind each pin are listed under `protected_checks` in
-the manifests: aq-git correctness run 50299512293, aq-worker tests and packaged
-native Git workspaces run 51277164398, and build/publish run 51277164478. Worker
+the manifests: aq-git correctness run 51736795282 and aq-worker check run 51850482796. Worker
 CI proves the worker's own image. Product qualification still needs the
 product image checks below.
 
@@ -80,6 +82,20 @@ deployed images, select the previous release's digests from its
 `git-runtime-qualification.json` (below). Those images carry their own
 candidates and attestations. Follow the worker's rollback procedure for state:
 stop admission, keep the state volume, and reconcile before offering work.
+
+## Admission limits of the central aq-git
+
+The seven admission limits of aq-git (`max_child_waiters`, `max_connections`,
+`max_admitted_requests`, `max_read_requests`, `max_sync_requests`,
+`max_mutation_requests`, `max_heavy_operations`; 0 means no limit) are the
+Setting `global.git_admission_limits`. Its defaults are aq-git's own. aq-git
+keeps them in memory only, so the server sends the whole set with
+`service.limits` when it starts, when the Setting changes, and whenever
+`capabilities.limits.admission` differs from the Setting, which it checks once a
+minute (a restarted aq-git is back on its defaults). An aq-git from before
+`service.limits` answers `unsupported_feature` and keeps the limits of its
+`git_limits.json`; that is not an error. The process limits of aq-git
+(`max_children`, memory, output, `timeout`) stay in `git_limits.json`.
 
 ## Image checks
 

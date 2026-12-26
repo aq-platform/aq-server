@@ -1,0 +1,38 @@
+[
+  {
+    "body": {
+      "default": null,
+      "generated": "",
+      "identity": "",
+      "notnull": false,
+      "type": "bigint"
+    },
+    "kind": "column",
+    "name": "source_transfers.checkpoint_sequence"
+  },
+  {
+    "body": {
+      "deferrable": false,
+      "deferred": false,
+      "definition": "CHECK ((checkpoint_sequence > 0))",
+      "kind": "c",
+      "validated": true
+    },
+    "kind": "constraint",
+    "name": "source_transfers.source_transfers_checkpoint_sequence_check"
+  },
+  {
+    "body": {
+      "definition": "CREATE UNIQUE INDEX source_transfers_checkpoint_sequence ON public.source_transfers USING btree (attempt_id, checkpoint_sequence) WHERE (checkpoint_sequence IS NOT NULL)",
+      "immediate": true,
+      "live": true,
+      "nulls_not_distinct": false,
+      "primary": false,
+      "ready": true,
+      "unique": true,
+      "valid": true
+    },
+    "kind": "index",
+    "name": "source_transfers_checkpoint_sequence"
+  }
+]

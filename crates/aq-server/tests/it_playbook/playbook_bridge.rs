@@ -47,7 +47,6 @@ async fn setup() -> Env {
     setup_with(false).await
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn supervisors_inspect_only_the_requested_projects_admission_metadata() {
     use axum::http::StatusCode;
@@ -130,7 +129,6 @@ async fn supervisors_inspect_only_the_requested_projects_admission_metadata() {
 /// project. Each answer is scoped to that project: the engine's held events
 /// and global recovery stay with the owner and the global supervisor, and
 /// another project's runs are refused.
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn project_supervisors_run_playbook_status_recovery_and_runs_for_their_own_project() {
     use axum::http::StatusCode;
@@ -1227,6 +1225,9 @@ async fn actual_http_renew_cancel_progress_while_real_mail_host_exhausts_bridge_
         .unwrap()
     });
     wait_locks(&pool, 2).await;
+    // The held drive takes a run place and the held admission read a read
+    // place. Reads have their own places (task 30bce1b4), so the status read
+    // still answers while the mail host holds the bridge work permits.
     assert_eq!(
         client
             .get(format!("http://{a}/api/playbooks/status"))
@@ -1234,7 +1235,7 @@ async fn actual_http_renew_cancel_progress_while_real_mail_host_exhausts_bridge_
             .await
             .unwrap()
             .status(),
-        429
+        200
     );
     let renewed = client
         .post(format!("http://{w}/v2/worker/renew"))

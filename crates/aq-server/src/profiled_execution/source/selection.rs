@@ -4,6 +4,7 @@ pub(super) struct Selected {
     observed: u64,
     retention_handle: Uuid,
     evidence: BTreeMap<&'static str, Value>,
+    recovery: Option<super::recovery::Recovery>,
 }
 impl Selected {
     pub(super) fn new(policy: &ProjectPolicyRecord, fixed: Option<Fixed>, observed: u64) -> Self {
@@ -35,6 +36,7 @@ impl Selected {
             observed,
             retention_handle,
             evidence,
+            recovery: fixed.and_then(|f| f.recovery),
         }
     }
     pub(super) async fn resolve(
@@ -125,6 +127,19 @@ impl Selected {
         reader: Observer<'_>,
         object: &ObjectId,
     ) -> Result<(), AppError> {
+        if let Some(recovery) = self.recovery {
+            let inspected =
+                super::recovery::inspect(reader, recovery, self.retention_handle, &object.hex)
+                    .await?;
+            self.retention_handle = inspected.handle;
+            self.evidence.insert("commit_inspection", inspected.commit);
+            self.evidence
+                .insert("retention_inspection", inspected.retention);
+            if let Some(recovered) = inspected.recovered {
+                self.evidence.insert("retention_recovery", recovered);
+            }
+            return Ok(());
+        }
         let repository = reader.repository();
         reader.waiting_for("inspect");
         let inspected = read(
@@ -175,6 +190,7 @@ impl Selected {
             selection,
             retention_handle,
             evidence,
+            recovery: _,
         } = self;
         let Observer {
             state: _,
@@ -329,6 +345,7 @@ pub(super) async fn research_base(
         hex,
         retention_handle,
         evidence: Some(("research_base", json!(base.origin))),
+        recovery: None,
     }))
 }
 

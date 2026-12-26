@@ -23,7 +23,7 @@
     },
     {
       "path": "artifacts/control.compatibility-sha256.json",
-      "sha256": "d68f3978aa6ae111440f730930070896fdf546912a0db02a8f4ee01afa716c06",
+      "sha256": "15ac547b99a6eaaa990950d0f0cbe8b471be64d7d2ee53e52cb87542117fa8af",
       "bytes": 6252,
       "prefix_only": false
     },
@@ -287,8 +287,8 @@
     },
     {
       "path": "src/transport.rs",
-      "sha256": "f75d5efedd44067ce7e6240f9ad21e9eafd595d46e536efe07a82d197c4259c9",
-      "bytes": 35590,
+      "sha256": "677241a92df5427ff1a83f09de97a6b0af0472f09c205e8b4fed100053700fd1",
+      "bytes": 36551,
       "prefix_only": false
     },
     {

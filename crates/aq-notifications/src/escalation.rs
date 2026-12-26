@@ -5,6 +5,7 @@
 use crate::policy::{Event, Kind, Origin, derived_id};
 use aq_lifecycle_api::Scope;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use uuid::Uuid;
 
 pub const MAX_DECISION_CHARS: usize = 600;
@@ -130,6 +131,23 @@ impl OwnerEscalation {
     /// the creator's choices, the recommendation and the AQ link. The reply
     /// line names the decision and revision so a reply can be correlated.
     pub fn render(&self, context: &Context<'_>) -> crate::Result<String> {
+        self.render_with_detail(context, None)
+    }
+
+    fn decision_text(&self, detail: Option<&str>) -> Cow<'_, str> {
+        match detail {
+            Some(detail) if !self.decision.ends_with(detail) => {
+                Cow::Owned(format!("{} {detail}", self.decision))
+            }
+            _ => Cow::Borrowed(&self.decision),
+        }
+    }
+
+    fn render_with_detail(
+        &self,
+        context: &Context<'_>,
+        decision_detail: Option<&str>,
+    ) -> crate::Result<String> {
         let mut text = String::from("AQ owner decision needed\n");
         let name = cut(&flat(context.project_name), MAX_PROJECT_NAME_CHARS);
         let name = if name.is_empty() { "unnamed" } else { &name };
@@ -141,7 +159,9 @@ impl OwnerEscalation {
         }
         text.push_str(&format!(
             "Decision {} revision {}: {}\nChoices:\n",
-            self.decision_id, self.revision, self.decision
+            self.decision_id,
+            self.revision,
+            self.decision_text(decision_detail)
         ));
         let list_start = text.len();
         for (i, choice) in self.choices.iter().enumerate() {
@@ -158,8 +178,13 @@ impl OwnerEscalation {
         ));
         // Large choice sets are shown in full on the linked decision. Preserve
         // the question, exact revision, recommendation and link in the notice.
-        if (self.choices.len() > 6 || self.choices.iter().any(|s| s.chars().count() > 80))
-            && (text.len() > MAX_SUMMARY_BYTES || text.encode_utf16().count() > MAX_SUMMARY_UTF16)
+        let fits = |text: &str| {
+            text.len() <= MAX_SUMMARY_BYTES && text.encode_utf16().count() <= MAX_SUMMARY_UTF16
+        };
+        if (decision_detail.is_some()
+            || self.choices.len() > 6
+            || self.choices.iter().any(|s| s.chars().count() > 80))
+            && !fits(&text)
         {
             text.replace_range(
                 list_start..list_end,
@@ -169,9 +194,15 @@ impl OwnerEscalation {
                 ),
             );
         }
-        crate::require(
-            text.len() <= MAX_SUMMARY_BYTES && text.encode_utf16().count() <= MAX_SUMMARY_UTF16,
-        )?;
+        if !fits(&text)
+            && let Some(detail) = decision_detail
+        {
+            text = format!(
+                "AQ owner decision needed\nDecision {} revision {}\n{detail}\nRead the full question and answer in AQ: {}",
+                self.decision_id, self.revision, context.link
+            );
+        }
+        crate::require(fits(&text))?;
         Ok(text)
     }
     /// The policy event for this escalation. The source identity derives from
@@ -179,6 +210,16 @@ impl OwnerEscalation {
     /// its first outcome and a changed payload under the same revision
     /// conflicts instead of notifying twice.
     pub fn event(&self, context: &Context<'_>) -> crate::Result<Event> {
+        self.event_with_detail(context, None)
+    }
+
+    /// Adds server-rendered decision scope to the presentation after validating
+    /// the caller's question against its existing bounds.
+    pub fn event_with_detail(
+        &self,
+        context: &Context<'_>,
+        decision_detail: Option<&str>,
+    ) -> crate::Result<Event> {
         self.validate()?;
         let scope = Scope {
             project_id: self.project_id,
@@ -191,9 +232,9 @@ impl OwnerEscalation {
         ]);
         let mut event =
             Origin::new(source, scope).event(Kind::OwnerEscalation, self.subject(), !self.resolved);
-        event.title = cut(&self.decision, 200);
+        event.title = cut(&self.decision_text(decision_detail), 200);
         if !self.resolved {
-            event.detail = Some(self.render(context)?);
+            event.detail = Some(self.render_with_detail(context, decision_detail)?);
         }
         Ok(event)
     }
@@ -337,5 +378,24 @@ mod tests {
         e.task_title = None;
         e.choices.truncate(3);
         assert!(e.render(&context()).is_ok());
+    }
+
+    #[test]
+    fn bounded_notification_directs_the_owner_to_the_full_question_with_its_scope() {
+        let mut e = escalation();
+        e.decision = "🗂".repeat(MAX_DECISION_CHARS);
+        e.rationale = Some("r".repeat(MAX_RATIONALE_CHARS));
+        let scope = format!("Choice c1 authorizes {}", "s".repeat(300));
+        let context = context();
+        let summary = e
+            .event_with_detail(&context, Some(&scope))
+            .unwrap()
+            .detail
+            .unwrap();
+        assert!(summary.contains(&scope));
+        assert!(summary.contains(context.link));
+        assert!(summary.contains("Read the full question"));
+        e.decision.push('x');
+        assert!(e.event_with_detail(&context, Some(&scope)).is_err());
     }
 }

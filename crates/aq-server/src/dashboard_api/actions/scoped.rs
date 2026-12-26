@@ -111,6 +111,7 @@ impl ScopedActions<'_> {
         )
         .await
         .unwrap_or_else(|_| Outcome::unknown());
+        let outcome = dependency::explain(&request.kind, outcome);
         let completed = finish(state, user, original, outcome).await?;
         if !legacy {
             tokio::time::timeout(

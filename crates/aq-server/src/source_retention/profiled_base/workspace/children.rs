@@ -618,9 +618,10 @@ pub(crate) async fn load<'a>(db: impl sqlx::PgExecutor<'a>, handle: Uuid) -> Res
 /// The live retention handle of the task's unpublished `parent.commit`: a
 /// retained source transfer, or the transfer of an accepted Git LFS checkpoint
 /// import. A delivery grant pushes its result to the task ref through that
-/// import and records no source transfer.
+/// import and records no source transfer. A lease neither records (AQ's own
+/// merge of main into a returned branch) gets a handle of its own.
 pub(crate) async fn parent_handle(state: &AppState, parent: Parent<'_>) -> Result<Uuid> {
-    let handle: Uuid = sqlx::query_scalar(
+    let recorded: Option<Uuid> = sqlx::query_scalar(
         "SELECT handle FROM (
            SELECT t.artifact_id AS handle,t.created_at FROM source_transfers t
              JOIN execution_attempts a USING(attempt_id)
@@ -640,8 +641,11 @@ pub(crate) async fn parent_handle(state: &AppState, parent: Parent<'_>) -> Resul
     .bind(parent.commit)
     .fetch_optional(&state.store.pool)
     .await
-    .map_err(crate::error::db)?
-    .ok_or_else(refused)?;
+    .map_err(crate::error::db)?;
+    let handle = match recorded {
+        Some(handle) => handle,
+        None => release::hold_lease(state, parent).await?,
+    };
     let rt = runtime(state)?;
     let inspected = inspect_handle(&rt, parent.repository, handle).await?;
     if !retention_holds(&inspected, handle, parent.repository, parent.commit) {

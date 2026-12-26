@@ -95,9 +95,7 @@ pub async fn open_retained_pull_request(
             "opening a pull request needs an operation and actor",
         ));
     }
-    if target.git.repository_id != id.repository_id
-        || target.git.binding_generation != id.binding_generation
-    {
+    if !id.accepts(&mut *pool.acquire().await?, target).await? {
         return Err(DeliveryError::InvalidInput("retained target differs"));
     }
     let task = Task {
@@ -168,7 +166,7 @@ pub async fn open_retained_pull_request(
         } else {
             Some("no_recorded_pull_request")
         };
-        let (title, body) = pull_request_text(pool, id.task_id, None).await?;
+        let (title, body) = pull_request_text(pool, id.task_id, Some(id.report_id), None).await?;
         let prepared = json!({"previous_pull_request":prior,"title":title,"body":body});
         let response = reason
             .map(|reason| json!({"operation_id":operation,"state":"refused","reason":reason}));

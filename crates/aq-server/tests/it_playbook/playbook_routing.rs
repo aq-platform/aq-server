@@ -1,5 +1,5 @@
 //! Routing on the authoring path, end to end (spec 0013 §7; plan task D2):
-//! the routing document saved in Settings is authored into a playbook, the
+//! the saved text of the routing source is authored into a playbook, the
 //! playbook is activated on `aq.routing` under the routing source's grant,
 //! the switch turns on, and a new task is routed by a run of that playbook
 //! and placed on the routed level's document.
@@ -46,18 +46,15 @@ async fn on_the_router(c: &mut Case) {
     c.env.snapshot = roles::active(pool).await;
 }
 
-/// The owner's Settings: the routing document.
+/// The saved text of the routing source.
 async fn save_structure(pool: &sqlx::PgPool, markdown: &str) {
-    let actor: uuid::Uuid = sqlx::query_scalar("SELECT id FROM users ORDER BY created_at LIMIT 1")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    let (_, revision) = aq_role_settings::routing_document(pool).await.unwrap();
-    let id = uuid::Uuid::new_v4();
-    aq_role_settings::save_routing_document(
-        aq_role_settings::Writer::new(pool, actor, 1).edit(revision, id),
-        markdown,
+    routing::ensure_source(pool).await.unwrap();
+    sqlx::query(
+        "UPDATE playbook_sources SET description_markdown=$2,revision=revision+1 WHERE id=$1",
     )
+    .bind(routing::ROUTING_SOURCE)
+    .bind(markdown)
+    .execute(pool)
     .await
     .unwrap();
 }

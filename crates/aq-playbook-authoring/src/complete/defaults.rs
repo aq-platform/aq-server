@@ -164,7 +164,6 @@ pub async fn install(pool: &PgPool) -> Result<bool> {
     let (_gate, mut tx) = calls::lock(pool).await?;
     let untouched: bool = sqlx::query_scalar(
         "SELECT revision=0 AND active_digest IS NULL
-            AND routing_markdown IS NULL AND delivery_markdown IS NULL
             AND NOT EXISTS (SELECT FROM role_default_installs)
             AND NOT EXISTS (SELECT FROM playbook_sources)
          FROM role_settings WHERE singleton FOR UPDATE",
@@ -288,6 +287,69 @@ mod tests {
                 );
                 member.checked(&record, document.markdown).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn checks_and_delivery_land_cases_survive_required_wait_fact() {
+        // Checks now performs publication/check waiting directly; delivery's
+        // land child performs check waiting and merging. Keep both paths covered.
+        for (document, member_name) in [
+            (checks(), "parent"),
+            (shipped().into_iter().next().unwrap(), "land"),
+        ] {
+            let members: Vec<Member> = serde_json::from_str(document.family).unwrap();
+            let member = members.into_iter().find(|m| m.name == member_name).unwrap();
+            let mut inputs = crate::save::tests::inputs();
+            inputs.record = document.record;
+            inputs.previous = Some(member.artifact.clone());
+            inputs.previous_cases = member.cases.clone();
+            let mut affected = vec![];
+            for case in &mut inputs.previous_cases {
+                for answer in case.returns.get_mut("work.read").into_iter().flatten() {
+                    if let aq_playbooks_simulation::cases::CaseReturn::Answer { output, .. } =
+                        answer
+                        && let Some(facts) = output["project_facts"].as_object_mut()
+                        && facts.remove("longest_check_wait_ms").is_some()
+                    {
+                        affected.push(case.name.clone());
+                    }
+                }
+            }
+            assert!(!affected.is_empty());
+            let config = crate::Config::default();
+            let refused = save::check_cases(
+                member.artifact.clone(),
+                &[],
+                &inputs.previous_cases,
+                &inputs,
+                &config,
+            )
+            .unwrap_err();
+            for name in affected {
+                assert!(
+                    refused.detail.contains(&format!("case {name:?}")),
+                    "{}",
+                    refused.detail
+                );
+            }
+            assert!(
+                refused
+                    .detail
+                    .contains("output.project_facts.longest_check_wait_ms")
+            );
+            let saved = save::check_cases(member.artifact, &[], &member.cases, &inputs, &config)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+            assert_eq!(saved.case_files, member.cases);
+            assert!(
+                saved
+                    .cases
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|r| r["passed"] == true)
+            );
+            assert!(saved.comparison.unwrap()["cases"]["retired"].is_null());
         }
     }
 

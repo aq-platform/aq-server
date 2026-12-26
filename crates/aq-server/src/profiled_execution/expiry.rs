@@ -245,6 +245,7 @@ pub async fn run(state: AppState, stop: watch::Receiver<bool>) {
             return std::future::pending::<()>().await;
         }
         let mut sweep = super::stopped_settlement::Sweep::default();
+        let mut reboots = super::reboot_stop::Sweep::default();
         let mut ticks = tokio::time::interval_at(
             tokio::time::Instant::now() + STOPPED_SWEEP_EVERY,
             STOPPED_SWEEP_EVERY,
@@ -252,6 +253,16 @@ pub async fn run(state: AppState, stop: watch::Receiver<bool>) {
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticks.tick().await;
+            // A rebooted node's released slot proves its old attempts stopped;
+            // the settlement page below then settles their effects and source.
+            match reboots.tick(&stopped_state).await {
+                Ok(progress) if progress.closed > 0 => tracing::info!(
+                    proven = progress.closed,
+                    "reboot stops proven for attempts of rebooted nodes"
+                ),
+                Ok(_) => {}
+                Err(error) => tracing::warn!(?error, "reboot stop sweep deferred"),
+            }
             match sweep.tick(&stopped_state).await {
                 Ok(progress) => tracing::debug!(
                     inspected = progress.inspected,
@@ -263,7 +274,25 @@ pub async fn run(state: AppState, stop: watch::Receiver<bool>) {
             }
         }
     };
+    // A live session is mailed a notice before its execution deadline
+    // (task 40cab3fa); before, the deadline cut it off without a warning.
+    let notice_state = state.clone();
+    let notify_deadlines = async {
+        if notice_state.config.profiled_execution.is_none() {
+            return std::future::pending::<()>().await;
+        }
+        let mut sweep = super::deadline_report::Sweep::default();
+        let mut ticks = tokio::time::interval(STOPPED_SWEEP_EVERY);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticks.tick().await;
+            if let Err(error) = sweep.tick(&notice_state).await {
+                tracing::warn!(?error, "execution deadline notice sweep deferred");
+            }
+        }
+    };
     tokio::select! {
+        _ = notify_deadlines => {},
         _ = settle_stopped => {},
         _ = evaluate_checkpoints => {},
         _ = refresh_offer_waits => {},

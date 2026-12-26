@@ -3,15 +3,26 @@ use super::*;
 use crate::profiled_execution::{results, settlement};
 use sqlx::{Postgres, Transaction};
 
-pub const SOURCE_RECONCILE_MS: i64 = 300_000;
 const REASON: &str = "source_unavailable";
+
+/// The Setting `global.delivery_limits.source_reconcile_ms`: how long after
+/// its report an interrupted run may lack a source receipt before its partial
+/// work is given up. `None` when it is 0: the work is never given up this way.
+pub(crate) async fn reconcile_window_ms(state: &AppState) -> Result<Option<i64>, AppError> {
+    let (limits, _) = aq_role_settings::delivery_limits(&state.store.pool)
+        .await
+        .map_err(|_| AppError::Internal)?;
+    let window = i64::try_from(limits.source_reconcile_ms).unwrap_or(i64::MAX);
+    Ok((window != 0).then_some(window))
+}
 
 /// Driven by the installed delivery owner, including when no delivery decision
 /// has reached the result. Report receipt time survives worker/server restarts.
 pub async fn expire_unavailable(state: &AppState, owner: Uuid) -> Result<Vec<Uuid>, AppError> {
-    let cutoff = (state.clock)()
-        .timestamp_millis()
-        .saturating_sub(SOURCE_RECONCILE_MS);
+    let Some(window) = reconcile_window_ms(state).await? else {
+        return Ok(Vec::new());
+    };
+    let cutoff = (state.clock)().timestamp_millis().saturating_sub(window);
     let owner = state
         .store
         .find_user(owner)
@@ -53,7 +64,8 @@ pub async fn expire_unavailable(state: &AppState, owner: Uuid) -> Result<Vec<Uui
                 operation_id: Uuid::new_v5(&attempt, b"aq.source-unavailable.abandon"),
                 reason: REASON.into(),
             };
-            match abandon_inner(state, &owner, attempt, &request, Some(cutoff), None).await {
+            let source = Some((cutoff, window));
+            match abandon_inner(state, &owner, attempt, &request, source, None).await {
                 Ok(receipt) => released.push(receipt.task_id),
                 Err(error) => tracing::debug!(%attempt, ?error, "source custody still protected"),
             }
@@ -66,7 +78,7 @@ pub(super) async fn record_locked(
     state: &AppState,
     tx: &mut Transaction<'_, Postgres>,
     attempt: Uuid,
-    cutoff: i64,
+    (cutoff, window): (i64, i64),
 ) -> Result<(), AppError> {
     let report: Uuid =
         sqlx::query_scalar("SELECT report_id FROM profiled_result_heads WHERE attempt_id=$1")
@@ -116,8 +128,8 @@ pub(super) async fn record_locked(
         return Err(conflict());
     }
     let evidence = json!({"report":r.receipt_artifact,"stopped":r.receipt.stopped_receipt,
-        "source_disposition":REASON,"reconcile_window_ms":SOURCE_RECONCILE_MS,
-        "source_deadline_ms":r.receipt.recorded_at_ms.saturating_add(SOURCE_RECONCILE_MS as u64),
+        "source_disposition":REASON,"reconcile_window_ms":window,
+        "source_deadline_ms":r.receipt.recorded_at_ms.saturating_add(window as u64),
         "detail":"No source receipt established by the reconcile deadline; partial work is unavailable for continuation."});
     // This runs in the disposition owner's transaction, rather than the
     // automatic settlement entry point. Authorize its guarded evidence write

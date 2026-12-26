@@ -57,6 +57,29 @@ impl BlockerSummary {
                 unsatisfied_truncated: truncated,
             })
     }
+    /// Folds in the task's cross-project blockers that Graph's aggregate left
+    /// out. Any unsatisfied one makes the task not ready. One the aggregate did
+    /// not name is added to its counts; when the aggregate's list is truncated
+    /// or the blocker is unnamed, the list becomes truncated instead.
+    pub fn with_cross_project(mut self, edges: &[crate::cross_project::Incoming]) -> Self {
+        for edge in edges.iter().filter(|e| !e.satisfied) {
+            self.ready = false;
+            match edge.blocker_id {
+                Some(id) if self.unsatisfied.contains(&id) => {}
+                Some(id) if !self.unsatisfied_truncated => {
+                    self.total += 1;
+                    self.unsatisfied.push(id);
+                }
+                Some(_) => {}
+                None => {
+                    self.total += 1;
+                    self.unsatisfied_truncated = true;
+                }
+            }
+        }
+        self.unsatisfied.sort();
+        self
+    }
     /// Blockers that are not satisfied, named or not.
     pub fn unsatisfied_count(&self) -> u64 {
         self.total - self.satisfied

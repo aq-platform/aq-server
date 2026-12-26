@@ -8,15 +8,19 @@ pub mod config;
 pub mod dashboard_api;
 pub mod dashboard_assets;
 pub mod delegated_permits;
+pub mod disk_reclaim;
 mod host_exec;
 mod plugin_assets;
 mod scheduling_diagnostics;
 mod task_workspace_resume;
 pub use aq_delivery as delivery;
+#[cfg(feature = "project_environments")]
+mod environment_settings;
 pub mod error;
 pub mod execution;
 pub mod execution_permits;
 pub mod hibernation;
+pub mod hold_ends;
 pub mod identity;
 pub mod intelligence;
 mod internal_work;
@@ -33,6 +37,7 @@ pub mod observations;
 mod owner_gates;
 pub mod panic_guard;
 
+mod capability_refresh;
 mod credential_reload;
 mod delivery_holds;
 pub mod platform_diagnostics;
@@ -49,6 +54,7 @@ pub mod milestones;
 pub mod readiness;
 mod recovery_repairs;
 pub mod repository_onboarding;
+pub mod repository_seeds;
 #[cfg(feature = "research_loops")]
 pub mod research;
 pub mod result_media;
@@ -355,6 +361,7 @@ pub fn build_admin_router_with_optional_owners(
         .merge(provider_accounts::routes())
         .merge(machine_cli::routes())
         .merge(credential_reload::routes())
+        .merge(capability_refresh::routes())
         .merge(provider_record_routes())
         .merge(pull_request_interventions::routes())
         .merge(delivery_holds::routes())
@@ -444,7 +451,6 @@ pub fn build_worker_router(state: AppState) -> Router {
     build_worker_router_inner(state, None, None)
 }
 /// Machine routes plus the owner bridge, which forwards to `owner_app`.
-#[cfg(feature = "supervisor_full_access")]
 pub fn build_worker_router_with_owner_app(state: AppState, owner_app: Router) -> Router {
     build_worker_router_inner(state, None, Some(owner_app))
 }
@@ -477,7 +483,6 @@ fn build_worker_router_inner(
     let closure = closure.merge(profiled_execution::project_execution::machine_routes());
     #[cfg(feature = "project_environments")]
     let closure = closure.merge(aq_environments::worker::routes_with_worker_state(
-        &state.config.projects,
         state.control_view(),
     ));
 
@@ -522,6 +527,8 @@ fn build_worker_router_inner(
         .merge(profiled_execution::artifact_api::routes(state.clone()))
         .merge(profiled_execution::source_api::routes(state.clone()))
         .merge(node_storage::routes(state.clone()))
+        .merge(repository_seeds::routes(state.clone()))
+        .merge(disk_reclaim::routes(state.clone()))
         .merge(observations::api::routes(state.clone()))
         .merge(observations::api::transport_routes(state.clone()))
         .merge(intelligence::worker_routes())
@@ -638,6 +645,7 @@ async fn run_with_listeners_and_dashboard(
         tokio::spawn(checkpoint_feedback::run(state.clone(), rx.clone()));
     let expiry_task = tokio::spawn(profiled_execution::expiry::run(state.clone(), rx.clone()));
     let source_gc_task = tokio::spawn(source_retention::gc::run(state.clone(), rx.clone()));
+    tokio::spawn(source_retention::admission::run(state.clone(), rx.clone()));
     let login_sync_task = tokio::spawn(credential_reload::run(state.clone(), rx.clone()));
     tokio::spawn(aq_delivery::repository_onboarding::app::rotate(
         state.store.pool.clone(),
@@ -686,7 +694,6 @@ async fn run_with_listeners_and_dashboard(
         }
         .open_later(state.clone(), failed, build),
     };
-    #[cfg(feature = "supervisor_full_access")]
     let followthrough_task = tokio::spawn(stall::followthrough::run(
         state.clone(),
         admin_app.clone(),
@@ -731,11 +738,8 @@ async fn run_with_listeners_and_dashboard(
     let _ = login_sync_task.await;
     expiry_task.abort();
     let _ = expiry_task.await;
-    #[cfg(feature = "supervisor_full_access")]
-    {
-        followthrough_task.abort();
-        let _ = followthrough_task.await;
-    }
+    followthrough_task.abort();
+    let _ = followthrough_task.await;
     stall_task.abort();
     let _ = stall_task.await;
     internal_work_task.abort();

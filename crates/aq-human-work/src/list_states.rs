@@ -37,18 +37,23 @@ pub fn is_readiness_filter(filter: &str) -> bool {
 /// `waiting` names the unsatisfied prerequisites first
 /// (`blockers_unsatisfied`), then the hierarchy code, then the first
 /// readiness reason (such as a swarm or harness wait). `held` and `running` name the first readiness reason; a `task_held` hold also carries
-/// its `hold_reason`. Fresh queue/checks observations take precedence on held rows,
+/// its `hold_reason`. `attempt_stopped_not_released` only says that a stopped attempt
+/// still holds the task, so any other reason is named before it. Fresh queue/checks observations take precedence on held rows,
 /// with queue membership ahead of awaiting checks.
 pub fn reason(readiness: &Value) -> Option<Value> {
     let first_reason = || {
-        let r = readiness["reasons"].as_array()?.first()?;
+        let reasons = readiness["reasons"].as_array()?;
+        let r = reasons
+            .iter()
+            .find(|r| r["code"] != "attempt_stopped_not_released")
+            .or(reasons.first())?;
         let mut out = json!({"code": r["code"].as_str()?});
         if let Some(hold) = r["hold_reason"].as_str() {
             out["hold_reason"] = json!(hold);
         }
         Some(out)
     };
-    match state(readiness)? {
+    let mut result = match state(readiness)? {
         "waiting" => {
             let unsatisfied = readiness["blocker_counts"]["unsatisfied"]
                 .as_str()
@@ -76,7 +81,13 @@ pub fn reason(readiness: &Value) -> Option<Value> {
         })),
         "held" | "running" => first_reason(),
         _ => None,
+    };
+    if state(readiness) == Some("held")
+        && let Some(reason) = result.as_mut()
+    {
+        crate::hold_labels::describe(reason);
     }
+    result
 }
 
 /// Per-state counts over the open tasks of a filtered set.
@@ -187,7 +198,9 @@ mod tests {
         let mut readiness = json!({"state":"held","reasons":[],"awaiting_checks_until_ms":60000});
         assert_eq!(
             reason(&readiness),
-            Some(json!({"code":"awaiting_checks","valid_until_ms":60000}))
+            Some(
+                json!({"code":"awaiting_checks","valid_until_ms":60000,"label":"Waiting for checks","ends_when":"Delivery continues when the required checks finish."})
+            )
         );
         readiness["merge_queued_until_ms"] = json!(70000);
         assert_eq!(reason(&readiness).unwrap()["code"], "merge_queued");
@@ -222,7 +235,25 @@ mod tests {
             {"code":"task_held","hold_reason":"harness_silence","message":"m"},{"code":"other"}]});
         assert_eq!(
             reason(&held),
-            Some(json!({"code":"task_held","hold_reason":"harness_silence"}))
+            Some(
+                json!({"code":"task_held","hold_reason":"harness_silence","label":"Attempt stopped making progress","ends_when":"An authorized retry can proceed once the attempt has safely stopped and its work is retained."})
+            )
+        );
+        // The generic stop reason gives way to a specific one, whatever the order.
+        let mut stopped = json!({"state":"held","reasons":[
+            {"code":"attempt_stopped_not_released"},{"code":"stopped_source_not_found"}]});
+        assert_eq!(
+            reason(&stopped),
+            Some(
+                json!({"code":"stopped_source_not_found","label":"Saved work was not found","ends_when":"The hold ends when the saved work is recovered or the task is retried with authorization."})
+            )
+        );
+        stopped["reasons"].as_array_mut().unwrap().pop();
+        assert_eq!(
+            reason(&stopped),
+            Some(
+                json!({"code":"attempt_stopped_not_released","label":"Previous attempt still holds the task","ends_when":"The hold ends when its result is settled, the task is retried, or the attempt is abandoned."})
+            )
         );
         for quiet in ["ready", "draft", "completed"] {
             assert_eq!(reason(&json!({"state":quiet,"reasons":[]})), None);

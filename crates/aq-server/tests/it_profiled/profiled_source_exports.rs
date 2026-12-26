@@ -541,13 +541,10 @@ async fn save_staging_cap_and_reserve(supervisor: bool) {
     ));
     let (app, request) = if supervisor {
         let token = common::supervisor::supervisor_token(&f.state, &pool, None).await;
-        #[cfg(feature = "supervisor_full_access")]
         let app = aq_server::build_worker_router_with_owner_app(
             f.state.clone(),
             aq_server::build_admin_router(f.state.clone()),
         );
-        #[cfg(not(feature = "supervisor_full_access"))]
-        let app = aq_server::build_worker_router(f.state.clone());
         (
             app,
             Request::post("/api/v1/commands/settings.set")

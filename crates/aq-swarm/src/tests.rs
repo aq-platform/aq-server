@@ -126,6 +126,7 @@ fn extra(n: u128, measurement: Option<HoldCode>) -> NodeExtra {
         id: uid(n),
         worker_version: "0.5.1".into(),
         sandbox_templates: Vec::new(),
+        sandbox_template_inventory: Default::default(),
         measurement,
         machine_key: None,
     }

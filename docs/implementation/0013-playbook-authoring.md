@@ -34,9 +34,11 @@ model has authored a playbook.
   language reference, the rendered catalog, the examples and, when one exists,
   the playbook in effect with its cases. The Settings value
   `authoring-limits` (`/api/settings/authoring-limits`, owner only, read at
-  every run, no restart) holds the agent deadline, turns, outcome size, case
-  budgets, the deadline of the server's own check of a save (default 600000 ms;
-  the check re-runs every sealed case) and the number of finished runs kept.
+  every run, no restart) holds the agent deadline, turns, outcome size, the
+  files and bytes its workspace may start with (`workspace_files`,
+  `workspace_bytes`; 0 is no limit), case budgets, the deadline of the
+  server's own check of a save (default 600000 ms; the check re-runs every
+  sealed case) and the number of finished runs kept.
   The `[playbook_authoring]` section of the server file is no longer read, and
   a file that still has it is refused at start.
 - **Save-time re-seal and case re-run.** Only the draft and the cases are
@@ -199,8 +201,7 @@ limits):
 - 15 minutes a run that read a task holds back a new ask
   (`host9::ROUTE_RUN_BOUND_MS`); also the 30 s and 5 min freshness windows of
   `route_needed` beside it.
-- Agent files 4 MiB (`aq_internal_work::AGENT_FILES_BYTES`) and the agent
-  outcome limit (`AGENT_MAX_OUTPUT_BYTES`, at most 4,194,304 bytes).
+- The agent outcome limit (`AGENT_MAX_OUTPUT_BYTES`, at most 4,194,304 bytes).
 - The Codex sandbox probe's 10 s.
 - The 6 MiB HTTP body limit of the sources API.
 

@@ -498,11 +498,13 @@ mod choice_tests {
                 option_id: "ok".into(),
                 label: "Approve".into(),
                 checkpoint_action: None,
+                workspace_approval: None,
             },
             ChoiceOption {
                 option_id: "publish".into(),
                 label: "Approve and publish".into(),
                 checkpoint_action: None,
+                workspace_approval: None,
             },
         ];
         assert_eq!(

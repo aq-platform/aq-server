@@ -80,6 +80,20 @@ pub struct ChoiceOption {
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_action: Option<CheckpointAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_approval: Option<WorkspaceApproval>,
+}
+
+/// Exact scope attached before a supervisor presents an owner choice.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceApproval {
+    pub home_project_id: Uuid,
+    pub task_id: Uuid,
+    pub workspace_id: Uuid,
+    pub target_project_id: Uuid,
+    pub target_project_revision: u64,
+    pub access: String,
 }
 
 /// A creator's declaration of what choosing a checkpoint button means.
@@ -159,6 +173,11 @@ impl QuestionShape {
                     .iter()
                     .flatten()
                     .all(|o| o.checkpoint_action.is_none()))
+            && self
+                .options
+                .iter()
+                .flatten()
+                .all(|o| o.workspace_approval.is_none())
     }
 }
 /// The owner's reply: free text for a legacy question, or one option ID.
@@ -344,8 +363,28 @@ mod tests {
                 option_id: (*id).into(),
                 label: (*label).into(),
                 checkpoint_action: None,
+                workspace_approval: None,
             })
             .collect()
+    }
+
+    #[test]
+    fn workspace_approval_is_not_an_agent_question_capability() {
+        let mut choices = options(&[("approve", "Approve"), ("deny", "Deny")]);
+        choices[0].workspace_approval = Some(WorkspaceApproval {
+            home_project_id: Uuid::from_u128(1),
+            task_id: Uuid::from_u128(2),
+            workspace_id: Uuid::from_u128(3),
+            target_project_id: Uuid::from_u128(4),
+            target_project_revision: 2,
+            access: "read".into(),
+        });
+        let shape = QuestionShape {
+            options: Some(choices),
+            result: None,
+        };
+        assert!(shape.valid());
+        assert!(!shape.valid_for(None));
     }
 
     #[test]

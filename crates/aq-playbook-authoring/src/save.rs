@@ -9,6 +9,7 @@ use aq_playbooks_simulation::cases::{Case, CaseReport, MAX_CASES, MIN_CASES, run
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod carry;
 pub(crate) mod family;
 
 /// Why a save was refused: `owner` is a sentence for the owner, without
@@ -71,7 +72,9 @@ pub struct Inputs {
 pub struct Saved {
     pub artifact: Artifact,
     /// `{change, cases: {kept, changed, dropped}}` against the previous
-    /// artifact; `None` without one.
+    /// artifact, `cases.carried_forward` for added fixture facts, and
+    /// `cases.retired` when an accepted change retired some;
+    /// `None` without one.
     pub comparison: Option<Value>,
     /// The cases as the owner reads them: `{name, situation, result, passed}`.
     /// The previous artifact's cases the run did not write again come last.
@@ -97,7 +100,7 @@ pub(crate) fn workspace(
         )
     })?;
     let engine_record = {
-        calls.verify_callees(record)?;
+        calls.verify_callees(record, draft)?;
         request::record_for_compiler(record, &inputs.facts_version, calls.callables.clone())
     };
     Ok(draft::Workspace {
@@ -201,13 +204,17 @@ impl CaseChanges {
 /// The question for the owner when cases the previous artifact proved no
 /// longer pass: it names each of them.
 fn regressed(failed: &[&CaseReport], _previous: &[Case], _artifact: &Artifact) -> Refusal {
-    const LISTED: usize = 10;
-    let mut named: Vec<String> = (failed.iter().take(LISTED))
-        .map(|r| format!("“{}” ({})", r.name, r.situation))
+    let named: Vec<String> = failed
+        .iter()
+        .map(|r| {
+            let missing = r.problems.iter().filter(|p| p.contains("missing fact")).cloned().collect::<Vec<_>>();
+            if missing.is_empty() {
+                format!("“{}” ({})", r.name, r.situation)
+            } else {
+                format!("“{}” ({}): {}. Carry this case forward by supplying these return facts and validating again", r.name, r.situation, missing.join("; "))
+            }
+        })
         .collect();
-    if failed.len() > LISTED {
-        named.push(format!("and {} more", failed.len() - LISTED));
-    }
     let owner = format!(
         "The new playbook no longer does what the previous one was shown to do in: {}. Should this change alter that? If so, say what the playbook must do there now; if not, the document must keep it.",
         named.join(", ")
@@ -267,7 +274,14 @@ fn run_dropped(
         let ran = run_cases(artifact, &cases, config.case_transitions)
             .map_err(|e| not_run(format!("{e:#}")))?;
         let mut left = config.case_transitions;
-        for (case, report) in batch.iter().zip(ran) {
+        for (case, mut report) in batch.iter().zip(ran) {
+            let missing = carry::problems(artifact, children, std::slice::from_ref(case));
+            if !missing.is_empty() {
+                report.passed = false;
+                report.problems.extend(missing);
+                reports.push(report);
+                continue;
+            }
             if report.passed || children.is_empty() || !case.calls.is_empty() {
                 reports.push(report);
                 continue;
@@ -327,16 +341,24 @@ pub(crate) fn check_cases(
     inputs: &Inputs,
     config: &Config,
 ) -> Result<Saved, Refusal> {
+    let migrated = carry::forward(&inputs.previous_cases, cases);
     let previous_cases: &[Case] = match &inputs.previous {
-        Some(_) => &inputs.previous_cases,
+        Some(_) => &migrated,
         None => &[],
     };
-    let reports = run_cases(&artifact, cases, config.case_transitions).map_err(|e| {
+    let mut reports = run_cases(&artifact, cases, config.case_transitions).map_err(|e| {
         Refusal::new(
             "The example situations saved with the playbook could not be run.",
             format!("{e:#}"),
         )
     })?;
+    for (case, report) in cases.iter().zip(&mut reports) {
+        let missing = carry::problems(&artifact, children, std::slice::from_ref(case));
+        if !missing.is_empty() {
+            report.passed = false;
+            report.problems.extend(missing);
+        }
+    }
     let failed: Vec<&CaseReport> = reports.iter().filter(|r| !r.passed).collect();
     // A case the previous artifact proved, written again unchanged, is a
     // regression; a case the run wrote anew is the agent's claim to correct.
@@ -344,14 +366,30 @@ pub(crate) fn check_cases(
         failed.into_iter().partition(|r| {
             (previous_cases.iter()).any(|old| old.name == r.name && cases.contains(old))
         });
-    if let Some(failed) = own.first() {
-        return Err(Refusal::new(
-            &format!(
-                "One of the example situations saved with the playbook does not run as it says: “{}”.",
-                failed.situation
-            ),
-            format!("case {:?}: {}", failed.name, failed.problems.join(" ")),
-        ));
+    if !own.is_empty() {
+        let detail = own
+            .iter()
+            .map(|r| format!("case {:?}: {}", r.name, r.problems.join(" ")))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let mut owner = own
+            .iter()
+            .map(|r| {
+                format!(
+                    "The example situation “{}” (case {:?}) does not run as it says: {}",
+                    r.situation,
+                    r.name,
+                    r.problems.join(" ")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if detail.contains("missing fact") {
+            owner.push_str(
+                " Add missing return facts under the same case names and validate again.",
+            );
+        }
+        return Err(Refusal::new(&owner, detail));
     }
     let changes = CaseChanges::between(previous_cases, cases);
     if changes.dropped.len() > config.regression_cases {
@@ -405,10 +443,19 @@ pub(crate) fn check_cases(
         };
         return Err(refused);
     }
-    let comparison = match &inputs.previous {
+    let mut comparison = match &inputs.previous {
         None => None,
         Some(previous) => Some(compare(previous, &artifact, &changes)?),
     };
+    let carried_forward: Vec<_> = migrated
+        .iter()
+        .zip(&inputs.previous_cases)
+        .filter(|(new, old)| new != old)
+        .map(|(case, _)| &case.name)
+        .collect();
+    if let Some(comparison) = comparison.as_mut().filter(|_| !carried_forward.is_empty()) {
+        comparison["cases"]["carried_forward"] = json!(carried_forward);
+    }
     let cases_view = reports
         .iter()
         .map(|report| {
@@ -531,15 +578,17 @@ pub(crate) fn case_view(report: &CaseReport) -> Value {
 
 /// Replace only the cases named in an accepted feedback report, using the
 /// server's replay. Other proven situations retain their exact expectations.
+/// A named case that does not finish on the new playbook proves nothing about
+/// it: it is retired from the cases, and its name is returned.
 #[cfg(feature = "scoped_playbooks")]
 pub(crate) fn accept_cases(
     artifact: &Artifact,
     children: &[Artifact],
-    cases: &mut [Case],
+    cases: &mut Vec<Case>,
     inputs: &mut Inputs,
     config: &Config,
     accepted: &[Value],
-) -> Result<(), Refusal> {
+) -> Result<Vec<String>, Refusal> {
     use aq_playbooks_simulation::cases::ExpectedCall;
     let named: Vec<_> = inputs
         .previous_cases
@@ -571,12 +620,14 @@ pub(crate) fn accept_cases(
         })
         .collect();
     let reports = run_dropped(artifact, children, &replay, cases, config, &mut vec![])?;
+    let mut retired = vec![];
     for ((old, observed), report) in named.iter().zip(&replay).zip(reports) {
         let Some(outcome) = report.outcome else {
-            return Err(Refusal::new(
-                DOES_NOT_CHECK,
-                "an accepted case did not finish",
-            ));
+            // Only the old case: one the agent wrote anew is still checked.
+            cases.retain(|case| case != old);
+            inputs.previous_cases.retain(|case| case != old);
+            retired.push(old.name.clone());
+            continue;
         };
         let mut replacement = observed.clone();
         replacement.expect.outcome = outcome;
@@ -594,7 +645,23 @@ pub(crate) fn accept_cases(
             }
         }
     }
-    Ok(())
+    if !retired.is_empty() {
+        tracing::info!(
+            source = %inputs.record.id,
+            count = retired.len(),
+            "retiring accepted cases that cannot run on the new playbook"
+        );
+    }
+    Ok(retired)
+}
+
+/// Lists the cases [`accept_cases`] retired in the comparison, as
+/// `cases.retired`; absent when there are none.
+#[cfg(feature = "scoped_playbooks")]
+pub(crate) fn note_retired(saved: &mut Saved, retired: Vec<String>) {
+    if let Some(comparison) = saved.comparison.as_mut().filter(|_| !retired.is_empty()) {
+        comparison["cases"]["retired"] = json!(retired);
+    }
 }
 
 #[cfg(feature = "scoped_playbooks")]
@@ -747,6 +814,30 @@ pub(crate) mod tests {
         .unwrap_err();
         assert!(refused.code.unwrap().contains("task-gone"));
         assert_eq!(results.last().unwrap().1["passed"], false);
+    }
+
+    /// A library source is offered every active playbook: one that needs a
+    /// command outside this source's catalog refuses only a draft that calls it.
+    #[test]
+    fn only_a_called_callee_must_fit_the_sources_capabilities() {
+        let sealed = check_saved(&draft(), &cases(), &inputs(), &Config::default()).unwrap();
+        let mut callee = draft::callable(&sealed.artifact);
+        callee.capabilities = BTreeSet::from(["pull_request.rerun_checks".to_owned()]);
+        let mut inputs = inputs();
+        inputs.record.callees = vec!["aq.checks".into(), "aq.gone".into()];
+        let mut calls = crate::calls::Context::default();
+        calls.callables.insert("aq.checks".into(), callee);
+        let check =
+            |draft: &Value| check_saved_inner(draft, &cases(), &inputs, &Config::default(), &calls);
+        check(&draft()).unwrap();
+        for (binding, code) in [
+            ("aq.checks", "callee_capabilities"),
+            ("aq.gone", "callee_not_active"),
+        ] {
+            let mut calling = draft();
+            calling["steps"]["read"]["op"] = json!({"kind": "call", "dependency": binding});
+            assert_eq!(check(&calling).unwrap_err().code.as_deref(), Some(code));
+        }
     }
 
     #[test]

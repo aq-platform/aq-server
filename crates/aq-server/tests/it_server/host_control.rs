@@ -455,6 +455,62 @@ async fn the_cool_down_counts_from_the_last_request_whatever_its_outcome() {
     );
 }
 
+/// R5: with the fix task of a repeated deploy failure open, the next deploy
+/// is refused with the task's ID. A restart is another operation and still
+/// runs; the deploy runs again once the fix has merged.
+#[tokio::test]
+async fn a_deploy_that_keeps_failing_the_same_way_is_refused_with_its_fix_task() {
+    let f = started().await;
+    f.settings(true, true, 0).await;
+    let (mut limits, revision) = settings::supervisor_limits(&f.pool).await.unwrap();
+    limits.repair_project = Some(Uuid::new_v4());
+    settings::save_supervisor_limits(
+        settings::Writer::new(&f.pool, f.owner, T0).edit(revision, Uuid::new_v4()),
+        &limits,
+    )
+    .await
+    .unwrap();
+    let task = Uuid::new_v4();
+    sqlx::query(
+        "WITH repair AS (
+           INSERT INTO recovery_repairs(signature,task_id,project_id,workspace_id,graph_body,created_at_ms)
+           VALUES('deploy build_failed: host',$1,$1,$1,'{}',$2) RETURNING task_id,signature)
+         INSERT INTO recovery_failure_evidence(episode,signature,code,cause,first_seen_ms,last_seen_ms,repair_task_id)
+         SELECT 'operation:'||n,signature,'deploy_failed','host',$2,$2,task_id
+         FROM repair, generate_series(1,2) n",
+    )
+    .bind(task)
+    .bind(T0)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let refused = Uuid::new_v4();
+    let (status, body) = f.deploy(refused, &f.main).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "repeated_failure");
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains(&task.to_string()), "{message}");
+    assert_eq!(f.row(refused).await["state"], "refused");
+    assert!(f.spool().pending().unwrap().is_empty());
+    let restart = Uuid::new_v4();
+    assert_eq!(f.restart(restart, "other").await.0, StatusCode::ACCEPTED);
+    f.host_answers(restart, Outcome::Succeeded, None, None, &restarted())
+        .await;
+
+    sqlx::query(
+        "INSERT INTO delivery_merge_evidence(operation_id,project_id,task_id,pull_request,target,
+            target_ref,expected_head_sha,merge_sha,observed_at_ms)
+         VALUES($1,$1,$1,7,'{}','refs/heads/main',repeat('a',40),repeat('f',40),1)",
+    )
+    .bind(task)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let (status, body) = f.deploy(Uuid::new_v4(), &f.main).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+}
+
 #[tokio::test]
 async fn only_one_of_two_simultaneous_requests_is_admitted() {
     let f = started().await;
@@ -1144,6 +1200,38 @@ async fn release_checks_need_a_full_commit_and_their_configuration() {
     assert_eq!(body["error"], "not_configured");
     // Nothing was requested of the host.
     assert!(f.spool().pending().unwrap().is_empty());
+    let (_, all) = f.call("GET", "/api/server/operations", None).await;
+    assert!(all["operations"].as_array().unwrap().is_empty());
+}
+
+/// `server.logs` through the real host side: a bounded tail with a credential
+/// removed, the list of sources, and no operation recorded for either.
+#[tokio::test]
+async fn a_host_log_is_read_bounded_and_redacted_through_the_command() {
+    use aq_host_control::logs;
+    let f = started().await;
+    let log = f.forge.path().join("worker.log");
+    let secret = ["ghs", "_", "A1b2C3d4E5f6G7h8I9j0"].concat();
+    let text = format!("older\nguardian exited\nfetch with {secret}\n");
+    std::fs::write(&log, text).unwrap();
+    let config: logs::Config = toml::from_str(&format!(
+        "max_lines=2\n[sources]\nworker=['tail','-n','{{lines}}',{log:?}]"
+    ))
+    .unwrap();
+    let read = async {
+        let one = f
+            .call("GET", "/api/server/logs?source=worker&lines=50", None)
+            .await;
+        (one, f.call("GET", "/api/server/logs", None).await)
+    };
+    let ((status, body), (_, list)) = tokio::select! {
+        read = read => read,
+        () = logs::serve(f.spool(), config, Vec::new()) => unreachable!(),
+    };
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["available"], true, "{body}");
+    assert_eq!(body["text"], "guardian exited\nfetch with [redacted]");
+    assert_eq!(list["sources"], json!(["worker"]));
     let (_, all) = f.call("GET", "/api/server/operations", None).await;
     assert!(all["operations"].as_array().unwrap().is_empty());
 }

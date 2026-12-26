@@ -2,6 +2,7 @@
 mod manual;
 use super::*;
 use aq_playbook_authoring::scoped_activations::{self as scoped, Catalog};
+use aq_playbook_domain::delivery_runs::RESULT_READY;
 use std::collections::BTreeMap;
 
 impl Driver {
@@ -86,6 +87,7 @@ impl Driver {
         let mut origins = BTreeMap::new();
         let mut activations = BTreeMap::new();
         let mut bindings = BTreeMap::new();
+        let mut delivery = Vec::new();
         for assignment in assignments {
             let Some(root) = catalog.active.get(&assignment.binding) else {
                 continue;
@@ -136,6 +138,10 @@ impl Driver {
             for original in active {
                 let artifact = &derived[&original];
                 let binding = artifact.content.playbook.id.clone();
+                let triggers = &artifact.content.playbook.triggers;
+                if triggers.iter().any(|t| t.event.name == RESULT_READY) {
+                    delivery.push((assignment.project, binding.clone(), artifact.digest.clone()));
+                }
                 bindings.insert(binding.clone(), artifact.digest.clone());
                 activations.insert(
                     binding,
@@ -179,6 +185,19 @@ impl Driver {
             .await
             .map_err(host_error)?;
         let mut projection = pool.begin().await?;
+        let namespace = &self.service.namespace;
+        let marked = aq_playbook_domain::delivery_store::reannounce_holds(
+            &mut projection,
+            (namespace.namespace_id, namespace.generation),
+            &delivery,
+        )
+        .await?;
+        if marked > 0 {
+            tracing::info!(
+                marked,
+                "held results are announced once to the new delivery playbook"
+            );
+        }
         sqlx::query("DELETE FROM playbook_engine_bindings WHERE namespace_id=$1 AND generation=$2 AND (binding LIKE 'project.%' OR binding=ANY($3))")
             .bind(self.service.namespace.namespace_id).bind(self.service.namespace.generation).bind(legacy).execute(&mut *projection).await?;
         let (names, digests): (Vec<_>, Vec<_>) = bindings.into_iter().unzip();

@@ -26,7 +26,9 @@ pub(super) fn rank(
         .unwrap_or(policy);
     let locality = policy.qualification.as_ref().map(|q| q.locality);
     let prefer_local = policy.qualification.as_ref().is_some_and(|q| {
-        q.risk == aq_routing::Risk::Low && q.locality == aq_routing::Locality::PreferLocal
+        // The route assessment opts narrow, tested work into local preference.
+        // Candidate approval still bounds its risk and capabilities before ranking.
+        q.risk <= aq_routing::Risk::Medium && q.locality == aq_routing::Locality::PreferLocal
     });
     let local = |row: &EvaluatedRow| {
         prefer_local

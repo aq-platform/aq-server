@@ -36,6 +36,15 @@ pub(super) async fn is_handoff(
     if let Some(p) = predecessor("retained") {
         return Ok(aq_profiled_state::replacement_sql::repins_retained(tx, p, request).await?);
     }
+    if let Some(p) = predecessor("managed_checkpoint") {
+        return Ok(crate::source_retention::lost_checkpoint(tx, p)
+            .await?
+            .is_some_and(|checkpoint| {
+                checkpoint.matches_export(request)
+                    && value["evidence"]["managed_checkpoint"]["import_operation_id"]
+                        == serde_json::json!(checkpoint.receipt.receipt_id)
+            }));
+    }
     let scope = (
         request.project_id,
         request.repository_id,

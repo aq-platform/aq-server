@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the AQ watchdog each minute
+
+[Timer]
+# `interval_secs` in the watchdog's file makes checks rarer.
+OnCalendar=minutely
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

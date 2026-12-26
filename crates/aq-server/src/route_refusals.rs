@@ -13,8 +13,9 @@
 //! - `upgrade_required` (426): the same path, from a node whose registered
 //!   worker version is below the path's minimum.
 //! - `route_not_found` (404): any other unmatched path under [`MACHINE_PREFIXES`].
-//!   The status stays 404: aq-worker reads a 404 on an optional route (such as
-//!   `POST /v1/git/seeds`) as "this server has no such route".
+//!   The status stays 404: aq-worker reads a 404 on an optional route as "this
+//!   server has no such route". (`POST /v1/git/seeds` was one until the server
+//!   served it; see `repository_seeds`.)
 
 use crate::AppState;
 use axum::Json;

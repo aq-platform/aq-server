@@ -71,9 +71,7 @@ impl SourceRecord {
 
 /// What the host server knows about a source that this crate does not keep.
 pub trait Host: AsRef<PgPool> + Clone + Send + Sync + 'static {
-    /// The source's Markdown now and its revision. For `routing` that is the
-    /// structure document's routing text and revision; for a registered
-    /// source it is [`crate::stored_markdown`].
+    /// The source's Markdown now and its revision ([`crate::stored_markdown`]).
     fn markdown(&self, source: &SourceRecord)
     -> impl Future<Output = Result<(String, u64)>> + Send;
     /// The facts the agent is shown now, by provider name.
@@ -83,8 +81,7 @@ pub trait Host: AsRef<PgPool> + Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<BTreeMap<String, Value>>> + Send;
 }
 
-/// Scoped builds own every description on the record. The host's legacy
-/// Settings document adapter remains unchanged when the feature is disabled.
+/// Scoped builds own every description on the record.
 pub(crate) async fn markdown<H: Host>(host: &H, source: &SourceRecord) -> Result<(String, u64)> {
     #[cfg(feature = "scoped_playbooks")]
     {

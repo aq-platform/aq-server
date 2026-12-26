@@ -12,7 +12,7 @@ mod escalation;
 mod question;
 mod startup;
 
-pub(crate) use ask::{ask, too_few_choices};
+pub(crate) use ask::{approval_text, ask, too_few_choices};
 pub(crate) use chat::routes;
 pub(crate) use escalation::escalate;
 pub(crate) use startup::{StartupGate, resolve_startup};

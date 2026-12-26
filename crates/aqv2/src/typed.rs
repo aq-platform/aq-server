@@ -360,6 +360,11 @@ pub enum Comment {
         task: Option<Uuid>,
         #[arg(long)]
         project: Option<Uuid>,
+        /// Whether the comment is input the task's next attempt can act on (it ends holds that
+        /// wait for input) or a status note. Omitted: input from a person, a note from a
+        /// supervisor.
+        #[arg(long)]
+        input: Option<bool>,
     },
     /// A task's comment thread, newest first (in a sandbox, your own task's
     /// unless `--task` names another you may read).
@@ -427,7 +432,8 @@ pub fn comment_invocation(mode: Mode, c: &Comment) -> Result<Option<Invocation>>
             body,
             task,
             project,
-        } => add_comment(mode, body, *task, *project)?,
+            input,
+        } => add_comment(mode, body, *task, *project, *input)?,
         Comment::List {
             task,
             project,
@@ -485,20 +491,22 @@ fn add_comment(
     body: &str,
     task: Option<Uuid>,
     project: Option<Uuid>,
+    is_input: Option<bool>,
 ) -> Result<Invocation> {
     let body = input::text(body)?;
     Ok(match mode {
         Mode::Channel => {
-            if task.is_some() || project.is_some() {
+            if task.is_some() || project.is_some() || is_input.is_some() {
                 return Err(invalid(
-                    "In a sandbox a comment goes on your own task; drop --task and --project",
+                    "In a sandbox a comment goes on your own task and is never input to it; drop --task, --project and --input",
                 ));
             }
             Invocation::mutation("task.comment.add", obj(json!({"body":body})), true)
         }
         Mode::Owner => {
             let task = need(task, "--task")?;
-            let p = obj(json!({"project_id":need(project, "--project")?,"body":body}));
+            let mut p = obj(json!({"project_id":need(project, "--project")?,"body":body}));
+            put(&mut p, "input", is_input);
             Invocation::mutation("task.comment.add", p, true).subject("task", task, None)
         }
     })

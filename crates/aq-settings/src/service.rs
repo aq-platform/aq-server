@@ -596,6 +596,14 @@ impl<'a> Service<'a> {
         {
             return Err(Error::Request("reason must be between 1 and 1024 bytes."));
         }
+        if matches!(
+            set.key.as_str(),
+            "global.documents.delivery" | "global.documents.routing"
+        ) {
+            return Err(Error::Request(
+                "The delivery and routing texts are library playbooks, not Settings. Change the text with playbook.library.edit, then put it in force with playbook.library.compile.",
+            ));
+        }
         let (backend, member) = self
             .member(&set.key)
             .ok_or_else(|| Error::Unknown(set.key.clone()))?;

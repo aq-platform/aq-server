@@ -369,7 +369,7 @@ async fn a_playbook_source_record_is_read_only_and_names_the_register_command() 
         );
         assert_eq!(refused["use"], "playbook.source.register");
     }
-    // The built-in source's document is the server's (global.documents.routing).
+    // The built-in source's text changes in the playbook library.
     assert_refusal(
         f.command(
             None,

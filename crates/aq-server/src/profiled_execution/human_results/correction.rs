@@ -567,6 +567,21 @@ async fn safe_first_publication(
     .map_err(db)
 }
 
+/// `id` at the binding generation aq-git accepts for it now: to read and
+/// compare with, never to record (the retained identity keeps its launch's).
+async fn at_current_binding(tx: &mut Transaction<'_, Postgres>, id: &Identity) -> Result<Identity> {
+    Ok(Identity {
+        binding_generation: aq_delivery::binding_refs::current(
+            &mut **tx,
+            id.repository_id,
+            id.binding_generation,
+        )
+        .await
+        .map_err(db)?,
+        ..id.clone()
+    })
+}
+
 async fn freeze(
     state: &AppState,
     tx: &mut Transaction<'_, Postgres>,
@@ -577,6 +592,7 @@ async fn freeze(
 ) -> Result<Frozen> {
     let project = crate::project_bindings::current_locked(tx, id.project_id).await?;
     let binding = project.binding;
+    let id = &at_current_binding(tx, id).await?;
     if !binding.enabled
         || binding.repository_id != id.repository_id
         || binding.repository_binding_generation != id.binding_generation
@@ -706,6 +722,11 @@ async fn observe(
     };
     let mut basis = json!({"identity":id,"target":f.target,"project_revision":f.project_revision,
         "assignment_generation":f.assignment_generation,"main_retention_handle":f.retention_handle});
+    // The frozen target proved that only refs changed since this launch.
+    let id = &Identity {
+        binding_generation: f.target.git().binding_generation,
+        ..id.clone()
+    };
     let candidate = if let Some(digest) = &f.criteria_digest {
         let task = super::super::settlement::observe_reviewed_overlap_task(state, r).await?;
         basis["task"] = json!(task);

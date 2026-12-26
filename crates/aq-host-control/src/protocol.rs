@@ -44,6 +44,8 @@ pub enum ErrorCode {
     InProgress,
     /// The last operation was too recent.
     CoolingDown,
+    /// The operation failed the same way repeatedly; its fix task has not landed.
+    RepeatedFailure,
     /// The commit is not a full 40-digit hexadecimal object name.
     InvalidCommit,
     /// The commit is not an ancestor of `origin/main` (or is not known).
@@ -72,6 +74,7 @@ impl ErrorCode {
             Self::NotConfigured => "not_configured",
             Self::InProgress => "in_progress",
             Self::CoolingDown => "cooling_down",
+            Self::RepeatedFailure => "repeated_failure",
             Self::InvalidCommit => "invalid_commit",
             Self::NotOnMain => "not_on_main",
             Self::FetchFailed => "fetch_failed",
@@ -91,6 +94,7 @@ impl ErrorCode {
             NotConfigured,
             InProgress,
             CoolingDown,
+            RepeatedFailure,
             InvalidCommit,
             NotOnMain,
             FetchFailed,
@@ -110,7 +114,7 @@ impl ErrorCode {
         match self {
             Self::InvalidCommit => 400,
             Self::Disabled | Self::NotOnMain => 403,
-            Self::InProgress | Self::CoolingDown => 409,
+            Self::InProgress | Self::CoolingDown | Self::RepeatedFailure => 409,
             _ => 503,
         }
     }

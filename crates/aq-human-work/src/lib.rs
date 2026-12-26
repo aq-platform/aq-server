@@ -10,6 +10,7 @@ pub mod dependency;
 pub mod epic_retirement;
 pub mod graph_page;
 pub mod history;
+pub mod hold_labels;
 pub mod hold_observation;
 pub mod knowledge_actions;
 pub mod label_durations;
@@ -180,7 +181,8 @@ mod tests;
 
 mod execution;
 pub use execution::{
-    Execution, TaskActivate, TaskActivateSubtree, TaskComplete, TaskDelete, TaskReopen, TaskRetry,
+    Execution, TaskActivate, TaskActivateSubtree, TaskComplete, TaskDelete, TaskPause, TaskReopen,
+    TaskRetry, Until, UntilEvent,
 };
 
 mod downstream;

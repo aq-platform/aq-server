@@ -496,6 +496,34 @@ async fn lfs_checkpoint_range_is_staged_verified_pushed_and_restored_offline() {
         .await
         .unwrap();
 
+    // A lease that no transfer or import records, as AQ's own merge of main
+    // into a returned branch: it gets one handle, the same on every offer.
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        held.push(
+            aq_server::test_support::lfs_parent_handle(
+                &state,
+                lineage.project_id,
+                lineage.task_id,
+                repository,
+                &intermediate,
+            )
+            .await
+            .expect("an unrecorded lease is retained"),
+        );
+    }
+    assert_eq!(held[0], held[1]);
+    aq_server::test_support::lfs_prepare(
+        &state,
+        (f.repo, 1),
+        &intermediate,
+        held[0],
+        Uuid::new_v4(),
+        None,
+    )
+    .await
+    .unwrap();
+
     // A clean second client restores both revisions with the upstream and
     // the worker gone: Git history through the node's endpoint, the asset
     // bytes of each revision from central custody under the transfer.
@@ -642,6 +670,20 @@ async fn lfs_checkpoint_range_is_staged_verified_pushed_and_restored_offline() {
     assert_eq!(f.owner(&release, json!({})).await.0, 200);
     let (status, refused) = f.owner(&restore, json!({})).await;
     assert_eq!(status, 404, "{refused}");
+
+    // The lease's own handle, long unused, stays while an attempt holds the
+    // task and is released once none does.
+    for (owner, state_name) in [(task, "active"), (Uuid::new_v4(), "released")] {
+        sqlx::query("UPDATE task_lease_handles SET used_at_ms=0,task_id=$1")
+            .bind(owner)
+            .execute(&pool)
+            .await
+            .unwrap();
+        aq_server::test_support::release_settled_child_receipts(&state, task)
+            .await
+            .unwrap();
+        assert_eq!(f.handle_state(held[0]).await, state_name);
+    }
 
     f.stop_git().await;
     println!(

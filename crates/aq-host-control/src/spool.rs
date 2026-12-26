@@ -35,6 +35,19 @@ pub(crate) fn read_bounded(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Writes `value` to `path` as a whole: a reader never sees half a file.
+pub(crate) fn write_new(path: &Path, value: &impl serde::Serialize) -> io::Result<()> {
+    let bytes = serde_json::to_vec(value)?;
+    let temp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    f.write_all(&bytes)?;
+    f.sync_all()?;
+    fs::rename(temp, path)
+}
+
 impl Spool {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self { dir: dir.into() }

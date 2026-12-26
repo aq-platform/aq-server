@@ -44,15 +44,22 @@ pub async fn load<'e>(
     repository: &GitTarget,
     task: Uuid,
 ) -> sqlx::Result<Option<Base>> {
-    let row: Option<(Uuid, Option<String>, Option<String>)> =
-        sqlx::query_as(include_str!("base.sql"))
-            .bind(task)
-            .bind(project)
-            .bind(repository.repository_id)
-            .bind(TASK_BRANCH_PREFIX)
-            .bind(repository.binding_generation.to_string())
-            .fetch_optional(executor)
-            .await?;
+    let sql = include_str!("base.sql").replace(
+        "{same_binding}",
+        &aq_delivery::binding_refs::refs_only_sql(
+            "$3::uuid",
+            "(l.execution_spec#>>'{source,repository_binding_generation}')::bigint",
+            "$5::bigint",
+        ),
+    );
+    let row: Option<(Uuid, Option<String>, Option<String>)> = sqlx::query_as(&sql)
+        .bind(task)
+        .bind(project)
+        .bind(repository.repository_id)
+        .bind(TASK_BRANCH_PREFIX)
+        .bind(i64::try_from(repository.binding_generation).unwrap_or(-1))
+        .fetch_optional(executor)
+        .await?;
     Ok(row.map(|(base, pushed, start)| Base {
         origin: Origin {
             task,

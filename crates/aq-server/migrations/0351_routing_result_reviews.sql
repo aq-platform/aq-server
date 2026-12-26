@@ -10,4 +10,8 @@ CREATE INDEX routing_result_reviews_window ON routing_result_reviews(recorded_at
 CREATE INDEX delivery_decisions_routing_scores ON delivery_decisions(decided_at_ms)
     WHERE decision='completed';
 ALTER TABLE delivery_admission_holds ADD COLUMN partial_result_id UUID;
+<<<<<<<< HEAD:crates/aq-server/migrations/0351_routing_result_reviews.sql
 UPDATE meta SET value='351' WHERE key='state_format_version';
+========
+UPDATE meta SET value='363' WHERE key='state_format_version';
+>>>>>>>> refs/remotes/central/main:crates/aq-server/migrations/0363_routing_result_reviews.sql

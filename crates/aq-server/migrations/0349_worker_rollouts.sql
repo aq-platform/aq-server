@@ -17,4 +17,8 @@ CREATE TABLE worker_rollouts (
 );
 CREATE UNIQUE INDEX worker_rollouts_one_open ON worker_rollouts ((TRUE)) WHERE finished_at_ms IS NULL;
 
+<<<<<<<< HEAD:crates/aq-server/migrations/0349_worker_rollouts.sql
 UPDATE meta SET value='349' WHERE key='state_format_version';
+========
+UPDATE meta SET value='361' WHERE key='state_format_version';
+>>>>>>>> refs/remotes/central/main:crates/aq-server/migrations/0361_worker_rollouts.sql

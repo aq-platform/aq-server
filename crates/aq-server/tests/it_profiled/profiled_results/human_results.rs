@@ -305,9 +305,6 @@ async fn a_supervisor_reads_only_the_results_its_scope_covers() {
     .execute(&f.db.pool().await)
     .await
     .unwrap();
-    #[cfg(not(feature = "supervisor_full_access"))]
-    let machine = aq_server::build_worker_router(f.state.clone());
-    #[cfg(feature = "supervisor_full_access")]
     let machine = aq_server::build_worker_router_with_owner_app(
         f.state.clone(),
         aq_server::build_admin_router(f.state.clone()),
@@ -391,9 +388,6 @@ async fn a_supervisor_lists_a_delivery_held_result_by_its_task() {
     .execute(&pool)
     .await
     .unwrap();
-    #[cfg(not(feature = "supervisor_full_access"))]
-    let machine = aq_server::build_worker_router(f.state.clone());
-    #[cfg(feature = "supervisor_full_access")]
     let machine = aq_server::build_worker_router_with_owner_app(
         f.state.clone(),
         aq_server::build_admin_router(f.state.clone()),
@@ -444,9 +438,6 @@ async fn a_project_supervisor_lists_its_results_while_a_report_load_is_slow() {
     .execute(&f.db.pool().await)
     .await
     .unwrap();
-    #[cfg(not(feature = "supervisor_full_access"))]
-    let machine = aq_server::build_worker_router(f.state.clone());
-    #[cfg(feature = "supervisor_full_access")]
     let machine = aq_server::build_worker_router_with_owner_app(
         f.state.clone(),
         aq_server::build_admin_router(f.state.clone()),

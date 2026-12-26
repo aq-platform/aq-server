@@ -13,6 +13,9 @@
 //! - Edit and delete target an exact `expected_revision`; a stale one is
 //!   [`Error::Conflict`] with the current revision and changes nothing. Only
 //!   the author may edit or delete ([`Error::NotAuthor`]).
+//! - An added comment says whether it is input to its task: something its next
+//!   attempt can act on. Only input ends a hold or reopens a delivery decision;
+//!   an owner's comment is input unless it says otherwise, any other is not.
 //! - Delete is a tombstone: the body is cleared, the row and its position stay.
 //! - Threads list newest first (insertion order), at most [`MAX_LIMIT`] a page.
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -214,6 +217,9 @@ pub trait Command: Clone + DeserializeOwned + JsonSchema + Send + Sync + 'static
     fn body(&self) -> Option<&str> {
         None
     }
+    fn input(&self) -> Option<bool> {
+        None
+    }
 }
 /// `task.comment.add`: the subject is `{type:"task",id}` with no revision.
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
@@ -224,6 +230,12 @@ pub struct AddComment {
     /// Markdown, at most 16 KiB.
     #[schemars(length(min = 1, max = 16384))]
     pub body: String,
+    /// Whether the comment is input: something new the task's next attempt can
+    /// act on. It ends the holds that wait for input and lets delivery decide
+    /// again; a status note does neither. Omitted, a person's comment is input
+    /// and a supervisor's is not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<bool>,
 }
 /// `task.comment.edit`: the subject is `{type:"task_comment",id,revision}`.
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
@@ -261,6 +273,9 @@ macro_rules! command {
             fn body(&self) -> Option<&str> {
                 self.text()
             }
+            fn input(&self) -> Option<bool> {
+                self.input_flag()
+            }
         }
     };
 }
@@ -271,6 +286,9 @@ impl AddComment {
     fn text(&self) -> Option<&str> {
         Some(&self.body)
     }
+    fn input_flag(&self) -> Option<bool> {
+        self.input
+    }
 }
 impl EditComment {
     fn expected(&self) -> Option<&str> {
@@ -279,12 +297,18 @@ impl EditComment {
     fn text(&self) -> Option<&str> {
         Some(&self.body)
     }
+    fn input_flag(&self) -> Option<bool> {
+        None
+    }
 }
 impl DeleteComment {
     fn expected(&self) -> Option<&str> {
         Some(&self.expected_revision)
     }
     fn text(&self) -> Option<&str> {
+        None
+    }
+    fn input_flag(&self) -> Option<bool> {
         None
     }
 }
@@ -390,11 +414,13 @@ pub async fn list(
 
 /// Apply one action. `target` is the task for `task.comment.add` and the
 /// comment for edit and delete; the comment must be in `cmd.project_id()`.
+/// `input` is what an added comment is when the command does not say.
 pub async fn apply<C: Command>(
     pool: &PgPool,
     cmd: &C,
     target: Uuid,
     actor: &Author,
+    input: bool,
     now: DateTime<Utc>,
 ) -> Result<Applied> {
     let expected = match cmd.expected_revision() {
@@ -408,6 +434,7 @@ pub async fn apply<C: Command>(
         target,
         expected,
         body: cmd.body(),
+        input: cmd.input().unwrap_or(input),
     }
     .apply(pool, actor, now)
     .await
@@ -421,7 +448,7 @@ pub async fn add(
     body: &str,
     now: DateTime<Utc>,
 ) -> Result<Applied> {
-    Mutation::add(operation_id, thread, body)
+    Mutation::add(operation_id, thread, author, body)
         .apply(pool, author, now)
         .await
 }
@@ -435,7 +462,7 @@ pub async fn add_in_tx(
     body: &str,
     now: DateTime<Utc>,
 ) -> Result<Applied> {
-    Mutation::add(operation_id, thread, body)
+    Mutation::add(operation_id, thread, author, body)
         .apply_in_tx(tx, author, now)
         .await
 }
@@ -533,6 +560,7 @@ pub async fn agent_change(
         target: b.comment_id,
         expected: Some(expected),
         body: b.body.as_deref(),
+        input: false,
     }
     .apply(pool, author, now)
     .await

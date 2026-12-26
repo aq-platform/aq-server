@@ -375,6 +375,7 @@ pub async fn request(
         Hold::Missing(reason) => (None, None, Some(reason)),
     };
     if reason.is_none() {
+        super::checks::expire(conn, Some(node), at).await?;
         let legacy_active: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM worker_diagnostic_jobs
              WHERE node_id=$1 AND status IN ('queued','running'))",
@@ -499,6 +500,7 @@ pub(super) async fn dispatch(
         "operation_id": id, "kind": KIND, "node_id": node, "boot_id": job.target.boot_id,
         "slot": job.target.slot, "expected_attempt_id":job.target.expected_attempt_id,
         "expected_generation":job.target.expected_generation,
+        "accepted_sections": report::ACCEPTED_SECTIONS,
     })))
 }
 
