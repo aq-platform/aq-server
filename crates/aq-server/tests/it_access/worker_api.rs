@@ -1246,7 +1246,7 @@ async fn an_unknown_machine_api_path_gets_a_typed_route_not_found_refusal() {
         ("POST", "/v1/agent/workspace/no-such-route"),
         ("GET", "/v1/worker/no-such-route"),
         ("POST", "/v2/worker/no-such-route"),
-        ("POST", "/v1/git/seeds"),
+        ("POST", "/v1/git/no-such-route"),
     ] {
         let (s, v) = send(&h.worker, method, path, None, Some(json!({}))).await;
         assert_eq!(s, StatusCode::NOT_FOUND, "{path}: {v}");
@@ -1258,6 +1258,24 @@ async fn an_unknown_machine_api_path_gets_a_typed_route_not_found_refusal() {
     assert_eq!(s, StatusCode::NOT_FOUND);
     assert_eq!(v["error"], "not_found", "{v}");
     assert!(v.get("effect").is_none(), "{v}");
+}
+
+/// aq-worker repository seeding: `POST /v1/git/seeds` is served (it used to
+/// be an unmatched optional route). The reply contract is tested with project
+/// bindings in `it_native` (`native_offers::git_grant::seeding`).
+#[tokio::test]
+async fn the_repository_seed_route_is_served() {
+    let h = harness().await;
+    let path = "/v1/git/seeds";
+    let body = json!({"schema_version": 1, "repositories": []});
+    let (s, v) = send(&h.worker, "POST", path, None, Some(body.clone())).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{v}");
+    let r = enroll(&h).await;
+    let (s, v) = send(&h.worker, "POST", path, Some(&r.credential), Some(body)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["schema_version"], 1, "{v}");
+    assert_eq!(v["repositories"], json!([]), "no project is routable: {v}");
+    assert!(v["retention_secs"].as_u64().is_some(), "{v}");
 }
 
 #[tokio::test]

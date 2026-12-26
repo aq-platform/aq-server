@@ -57,13 +57,16 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 /// Client headers that describe the request. Every other client header,
 /// `AQ-*` grant headers and the node credential included, stays here.
-const FORWARDED: [header::HeaderName; 6] = [
+/// `Git-Protocol` selects the wire protocol (version 2 serves partial clones
+/// and their lazy blob fetches without unadvertised-object settings).
+const FORWARDED: [header::HeaderName; 7] = [
     header::ACCEPT,
     header::ACCEPT_ENCODING,
     header::CONTENT_ENCODING,
     header::CONTENT_LENGTH,
     header::CONTENT_TYPE,
     header::USER_AGENT,
+    header::HeaderName::from_static("git-protocol"),
 ];
 /// Response headers passed back to the client; framing is the server's own.
 const RETURNED: [header::HeaderName; 5] = [

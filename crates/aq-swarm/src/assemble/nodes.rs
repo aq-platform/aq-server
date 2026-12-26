@@ -46,6 +46,7 @@ impl SwarmInput {
             slots: n.slots.clone(),
             holding: node_holds(n, extra, service, &self.history),
             agents,
+            repositories: Vec::new(),
         };
         Ok(Built { key, facts, node })
     }
