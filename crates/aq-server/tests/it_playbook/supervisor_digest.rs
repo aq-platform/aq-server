@@ -850,7 +850,8 @@ async fn the_standing_health_check_reads_each_item_and_names_what_clears_it() {
     let (project, conversation) = supervised(&pool).await;
     let global = enable_supervisor(&pool, None).await;
     let (node, platform) = (Uuid::new_v4(), Uuid::new_v4());
-    let [lost, silent, cancelled, turnless, finishing, asked] = [(); 6].map(|()| Uuid::new_v4());
+    let [lost, silent, cancelled, turnless, finishing, expired, asked] =
+        [(); 7].map(|()| Uuid::new_v4());
     let (old, head) = ("a".repeat(40), "b".repeat(40));
     let mut tx = pool.begin().await.unwrap();
     // Fixture construction only: rows stand in for workers, runs and the owner.
@@ -911,16 +912,18 @@ async fn the_standing_health_check_reads_each_item_and_names_what_clears_it() {
         .bind(json!({"disk_free_bytes": 40 * GIB})).bind(NOW)
         .execute(&mut *tx).await.unwrap();
 
-    // Five started runs settled after their stop. Only two lost something:
+    // Six started runs settled after their stop. Only two lost something:
     // one gave up unpushed work, one had a turn and sent no result report.
-    // A cancelled run owes no report, a run without a turn had no work, and
-    // a run that still holds its task may still report.
+    // A cancelled run owes no report, a run without a turn had no work, a
+    // run that still holds its task may still report, and a run its execution
+    // deadline ended has the typed result `deadline_expired` (task 40cab3fa).
     for (attempt, disposition, turns) in [
         (lost, "unpushed_work_not_retained", None),
         (silent, "no_source", Some(3)),
         (cancelled, "no_source", Some(3)),
         (turnless, "unpushed_work_not_retained", Some(0)),
         (finishing, "worker_report_pending", Some(3)),
+        (expired, "task_branch_pushed", Some(3)),
     ] {
         let task = Uuid::new_v4();
         sqlx::query("INSERT INTO execution_attempts(attempt_id,task_id,node_id,offer_id,session_id,holds_task,state) VALUES($1,$2,$3,$4,$5,$6,'{}')")
@@ -940,6 +943,11 @@ async fn the_standing_health_check_reads_each_item_and_names_what_clears_it() {
         sqlx::query("INSERT INTO stopped_attempt_settlements(attempt_id,task_id,trigger,source_disposition,evidence,recorded_at_ms,updated_at_ms) VALUES($1,$2,'slot_freed',$3,'{}',$4,$4)")
             .bind(attempt).bind(task).bind(disposition).bind(NOW - 30 * MINUTE)
             .execute(&mut *tx).await.unwrap();
+        if attempt == expired {
+            sqlx::query("INSERT INTO deadline_expired_settlements(attempt_id,task_id,deadline_ms,stopped_at_ms,source_disposition,report,recorded_at_ms,updated_at_ms) VALUES($1,$2,$3,$3,$4,'{\"outcome\":\"deadline_expired\"}',$3,$3)")
+                .bind(attempt).bind(task).bind(NOW - 30 * MINUTE).bind(disposition)
+                .execute(&mut *tx).await.unwrap();
+        }
     }
     sqlx::query("INSERT INTO profiled_cancellations(attempt_id,cancellation_id,binding,reason,authority_revision,recorded_at_ms) VALUES($1,$2,$3,'owner',1,1)")
         .bind(cancelled).bind(Uuid::new_v4()).bind(json!({"attempt_id": cancelled}))

@@ -437,6 +437,23 @@ pub(crate) async fn system_send_in_tx(
     .await
     .map_err(send_error)
 }
+/// Execution deadline notices from AQ itself (`profiled_execution::deadline_report`):
+/// session mail from the fixed system component, never a caller-supplied
+/// principal. The notice's operation ID names the attempt and its deadline.
+pub(crate) async fn deadline_send_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    request: Send,
+    at: u64,
+) -> std::result::Result<Value, OwnerSendError> {
+    send(
+        tx,
+        request,
+        json!({"kind":"system","component":crate::profiled_execution::deadline_report::NOTICE_COMPONENT}),
+        at,
+    )
+    .await
+    .map_err(send_error)
+}
 /// F5 owner answers for an asking attempt that already ended. Sent by the fixed
 /// system component to the task mailbox; the owner's answer operation is the
 /// mailbox operation ID.
@@ -457,7 +474,11 @@ pub(crate) async fn question_send_in_tx(
 /// Mail the node may hand to the harness now, oldest first. H3: a stall nudge
 /// stored inbox-only, or any stall nudge while the attempt's terminal input is
 /// unknown or a human controller holds the pane, stays readable in the inbox
-/// but is never injected.
+/// but is never injected. An execution deadline notice stays in the inbox too.
+// shortcut: the pinned aq-worker validates each poll batch against aq-agent-api
+// 0.1.0, whose `MessageSender` has no system branch, and refuses the whole
+// batch for one system sender. Hand deadline notices to the node once the
+// worker accepts the `execution_deadline` system sender (aq-worker task).
 async fn injectable(
     tx: &mut Transaction<'_, Postgres>,
     attempt: Uuid,
@@ -466,7 +487,7 @@ async fn injectable(
     limit: i64,
 ) -> Result<Vec<sqlx::postgres::PgRow>> {
     let sql = format!(
-        "SELECT m.*,d.delivery_id,d.disposition FROM mailbox_messages m LEFT JOIN mailbox_deliveries d ON d.message_id=m.message_id AND d.attempt_id=$1 WHERE m.mailbox_key IN ($2,$3) AND (d.disposition IS NULL OR d.disposition IN ('pending','received_by_node')) AND NOT EXISTS(SELECT 1 FROM mailbox_receipts a WHERE a.message_id=m.message_id) AND NOT EXISTS(SELECT 1 FROM mailbox_deliveries previous WHERE previous.message_id=m.message_id AND (previous.disposition IN ('handed_to_harness','delivery_unknown') OR (previous.attempt_id<>$1 AND previous.disposition IN ('pending','received_by_node')))) AND NOT EXISTS(SELECT 1 FROM stall_nudges n WHERE n.message_id=m.message_id AND (n.inbox_only OR {} OR {})) ORDER BY m.created_at_ms,m.mailbox_key,m.cursor LIMIT $4",
+        "SELECT m.*,d.delivery_id,d.disposition FROM mailbox_messages m LEFT JOIN mailbox_deliveries d ON d.message_id=m.message_id AND d.attempt_id=$1 WHERE m.mailbox_key IN ($2,$3) AND (d.disposition IS NULL OR d.disposition IN ('pending','received_by_node')) AND NOT EXISTS(SELECT 1 FROM mailbox_receipts a WHERE a.message_id=m.message_id) AND NOT EXISTS(SELECT 1 FROM mailbox_deliveries previous WHERE previous.message_id=m.message_id AND (previous.disposition IN ('handed_to_harness','delivery_unknown') OR (previous.attempt_id<>$1 AND previous.disposition IN ('pending','received_by_node')))) AND NOT EXISTS(SELECT 1 FROM stall_nudges n WHERE n.message_id=m.message_id AND (n.inbox_only OR {} OR {})) AND NOT EXISTS(SELECT 1 FROM execution_deadline_notices dn WHERE dn.message_id=m.message_id) ORDER BY m.created_at_ms,m.mailbox_key,m.cursor LIMIT $4",
         crate::stall::ports::HUMAN_CONTROL_SQL,
         crate::stall::ports::INPUT_UNKNOWN_SQL
     );

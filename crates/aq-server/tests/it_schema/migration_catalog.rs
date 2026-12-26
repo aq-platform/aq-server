@@ -315,6 +315,30 @@ async fn stopped_attempt_report_limit_upgrade_adds_the_default_and_keeps_the_oth
 }
 
 #[tokio::test]
+async fn execution_deadline_reports_upgrade_adds_the_notice_default_and_keeps_the_other_limits() {
+    use aq_server::test_support::{TestDb, migrate_profile, migration};
+    let reports = migration("execution_deadline_reports");
+    let db = TestDb::create().await;
+    let pool = db.pool().await;
+    migrate_profile(&pool, reports - 1).await.unwrap();
+    sqlx::query("INSERT INTO stall_settings(singleton,value) VALUES(true,'{\"harness_silence_secs\":21600,\"report_overdue_secs\":0}')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    migrate_profile(&pool, reports).await.unwrap();
+    let value: serde_json::Value =
+        sqlx::query_scalar("SELECT value FROM stall_settings WHERE singleton")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({"harness_silence_secs": 21600, "report_overdue_secs": 0,
+            "deadline_notice_secs": 900})
+    );
+}
+
+#[tokio::test]
 async fn stall_ladder_limits_upgrade_adds_the_defaults_and_keeps_stored_fields() {
     use aq_server::test_support::{TestDb, migrate_profile, migration};
     let limits = migration("stall_ladder_limits");
