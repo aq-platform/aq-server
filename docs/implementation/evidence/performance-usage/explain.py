@@ -36,7 +36,8 @@ def main():
             input=sql, text=True, capture_output=True,
         )
         path = args.output_dir / f"{name}.txt"
-        path.write_text(result.stdout + result.stderr)
+        output = result.stdout + result.stderr
+        path.write_text("\n".join(line.rstrip() for line in output.splitlines()).rstrip() + "\n")
         print(f"{name}: psql exit {result.returncode}; {path}")
         failed |= result.returncode != 0
     return int(failed)

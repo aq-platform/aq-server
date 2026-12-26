@@ -92,8 +92,7 @@ python3 "$E/explain.py" --query-dir /tmp/usage-before --output-dir /tmp/usage-be
   --plan-mode force_generic_plan --statement-timeout-ms 3000
 # Reinstall this fix's migration on this disposable database only.
 psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f crates/aq-server/migrations/*_performance_usage_windows.sql
-ANALYZE_SQL='ANALYZE observation_events'
-psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c "$ANALYZE_SQL"
+psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'ANALYZE observation_events'
 python3 "$E/explain.py" --query-dir "$Q" --output-dir /tmp/usage-after-plans \
   --plan-mode force_custom_plan --statement-timeout-ms 3000
 ```

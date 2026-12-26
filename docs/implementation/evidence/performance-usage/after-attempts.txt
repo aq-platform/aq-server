@@ -2,7 +2,7 @@ BEGIN
 SET
 SET
 PREPARE
-                                                                                                         QUERY PLAN                                                                                                          
+                                                                                                         QUERY PLAN
 -----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Merge Left Join  (cost=142591.82..160008.34 rows=2049 width=105) (actual time=168.399..241.181 rows=2049 loops=1)
    Merge Cond: (b.attempt_id = head.attempt_id)
@@ -65,4 +65,3 @@ PREPARE
    Timing: Generation 3.356 ms (Deform 1.052 ms), Inlining 0.000 ms, Optimization 1.940 ms, Emission 43.301 ms, Total 48.597 ms
  Execution Time: 279.765 ms
 (60 rows)
-
