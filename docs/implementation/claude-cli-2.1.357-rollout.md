@@ -30,3 +30,12 @@ Operator rollout of matching server/worker bundles stays with worker task
 retained Definitions only. Image/template publication, helper installation,
 live configuration/Definitions installation, node restart and canary checks
 remain with that worker task under the harness CLI update runbook.
+
+Per the owner's coordinated cutover requirement, publish this companion together
+with the OpenCode and Codex companions (#1114 and #1121) and the shared LFS
+fixture fix (#1145, task `67a9f4c8-03c1-48dc-b2de-c3cd955b6d1b`). The cutover
+must reconcile the official worker candidate's Claude 2.1.318 recipe with this
+catalog's 2.1.357 recipe. Until then, the LFS custody smoke's unsupported result
+opt-in failure remains unresolved; this companion does not replace the worker
+candidate or incorporate the shared fixture fix. Protected CI must pass on the
+combined cutover before delivery.
