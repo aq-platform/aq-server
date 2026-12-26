@@ -39,4 +39,4 @@ ALTER TABLE delivery_tasks
     ADD CHECK ((read_failure_step IS NULL) = (read_failure_run IS NULL)
         AND (read_failure_step IS NULL) = (read_failed_at_ms IS NULL)
         AND (read_failure_step IS NULL) = (read_failure_runs = 0));
-UPDATE meta SET value='379' WHERE key='state_format_version';
+UPDATE meta SET value='380' WHERE key='state_format_version';
