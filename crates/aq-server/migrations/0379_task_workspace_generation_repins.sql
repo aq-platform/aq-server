@@ -13,4 +13,4 @@ CREATE TABLE task_workspace_generation_repins (
     commit_oid text NOT NULL
 );
 
-UPDATE meta SET value='378' WHERE key='state_format_version';
+UPDATE meta SET value='379' WHERE key='state_format_version';
