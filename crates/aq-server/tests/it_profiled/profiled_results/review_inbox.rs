@@ -340,6 +340,13 @@ async fn ask_escalated_question(env: &ReviewEnv) -> Uuid {
 #[tokio::test]
 async fn overview_attention_lists_waiting_decision_and_open_question_not_a_failure() {
     let env = Box::pin(review_env_for_outcome(1, None, false, true)).await;
+    let lineage = &env.f.selection.lineage;
+    sqlx::query("INSERT INTO result_task_projection(project_id,task_id,title,task_state,live,graph_version,observed_at_ms) VALUES($1,$2,'Repair the dashboard','completed',true,1,1000)")
+        .bind(lineage.project_id)
+        .bind(lineage.task_id)
+        .execute(&env.f.db.pool().await)
+        .await
+        .unwrap();
     let request = admit_decision(&env).await;
     let question = ask_escalated_question(&env).await;
     let app = aq_server::build_admin_router_with_policy_owners(
@@ -441,6 +448,8 @@ async fn overview_attention_lists_waiting_decision_and_open_question_not_a_failu
         .find(|v| v["subject"]["id"] == json!(env.report.report_id))
         .unwrap();
     assert_eq!(outcome["subject"]["revision"], digest);
+    assert_eq!(outcome["subject"]["title"], "Repair the dashboard");
+    assert_eq!(outcome["project"]["id"], json!(project));
     assert_eq!(outcome["outcome"], "process_failed");
     // The dashboard links `sha256:<hex>` references to the results detail route
     // using the bare hex revision; every Overview result link must resolve there.
