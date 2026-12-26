@@ -231,7 +231,12 @@ impl DeliveryOps for ServerDelivery {
         super::delivery_repairs::unfinished(db, result).await
     }
 
-    async fn pull_request_text(&self, workspace: Uuid, task: Uuid) -> Result<(String, String)> {
+    async fn pull_request_text(
+        &self,
+        workspace: Uuid,
+        task: Uuid,
+        result: Option<Uuid>,
+    ) -> Result<(String, String)> {
         let node = match &self.state.agent_access {
             Some(runtime) => crate::agent_access::settlement_node(runtime, workspace, task)
                 .await
@@ -239,7 +244,7 @@ impl DeliveryOps for ServerDelivery {
             None => None,
         };
         let title = node.as_ref().and_then(|n| n["title"].as_str());
-        Ok(delivery::pull_request_text(&self.state.store.pool, task, title).await?)
+        Ok(delivery::pull_request_text(&self.state.store.pool, task, result, title).await?)
     }
 }
 

@@ -85,24 +85,37 @@ pub async fn onboarded_target(
     }))
 }
 
+/// The body of a draft a task agent's check run (P34) opens. It describes no
+/// result: the run has none, and a result an earlier attempt retained never
+/// describes the head a running attempt pushed (task 312c8c59).
+pub const CHECK_RUN_BODY: &str = "Draft opened by a check run of this task's agent. \
+It runs the project's required checks on the task branch as the agent left it; \
+it is not a delivered result.";
+
 /// The title and the body of a task's pull request: the task's own title
-/// (`AQ task <id>` without one) and its latest report's conclusion, bounded.
+/// (`AQ task <id>` without one) and, bounded, the conclusion of exactly
+/// `result`, the result whose head the pull request publishes. A report of
+/// another attempt or an older report of this one is never used (task
+/// 312c8c59); `None` (a check run's draft) is [`CHECK_RUN_BODY`].
 pub async fn pull_request_text(
     pool: &PgPool,
     task: Uuid,
+    result: Option<Uuid>,
     title: Option<&str>,
 ) -> Result<(String, String), sqlx::Error> {
-    let conclusion: Option<String> = sqlx::query_scalar(
-        "SELECT convert_from(r.report_bytes,'UTF8')::jsonb->>'conclusion' \
-         FROM execution_attempts a JOIN profiled_result_heads h ON h.attempt_id=a.attempt_id \
-         JOIN profiled_result_reports r ON r.report_id=h.report_id \
-         WHERE a.task_id=$1 \
-         ORDER BY (convert_from(r.receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::bigint DESC,r.report_id DESC LIMIT 1",
-    )
-    .bind(task)
-    .fetch_optional(pool)
-    .await?
-    .flatten();
+    let conclusion: Option<String> = match result {
+        Some(result) => sqlx::query_scalar(
+            "SELECT convert_from(r.report_bytes,'UTF8')::jsonb->>'conclusion' \
+             FROM execution_attempts a JOIN profiled_result_reports r ON r.attempt_id=a.attempt_id \
+             WHERE a.task_id=$1 AND r.report_id=$2",
+        )
+        .bind(task)
+        .bind(result)
+        .fetch_optional(pool)
+        .await?
+        .flatten(),
+        None => Some(CHECK_RUN_BODY.to_owned()),
+    };
     let title = title
         .filter(|t| !t.trim().is_empty())
         .map_or_else(|| format!("AQ task {task}"), str::to_owned);
@@ -110,6 +123,49 @@ pub async fn pull_request_text(
         bounded_text(&title, TITLE_BYTES).replace(['\n', '\r'], " "),
         bounded_text(conclusion.as_deref().unwrap_or(""), BODY_BYTES).to_owned(),
     ))
+}
+
+/// Why a task agent's check run (P34) is refused before it publishes, opens
+/// or waits on anything (task 312c8c59).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckRunRefusal {
+    /// The task has a result an attempt retained. The task's branch, pull
+    /// request and lease belong to that result's delivery; a running
+    /// attempt's push must not be opened, checked or merged under it.
+    RetainedResult { attempt: Uuid, result: Uuid },
+}
+impl CheckRunRefusal {
+    /// The typed code supervisors read (`platform.diagnostics`).
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::RetainedResult { .. } => "check_run_retained_result",
+        }
+    }
+    /// The catalog refusal the command answers: like any other command a
+    /// check run is not served, `unknown_task`.
+    pub fn reason(&self) -> &'static str {
+        "unknown_task"
+    }
+}
+
+/// [`CheckRunRefusal::RetainedResult`] when any attempt of `task` retained a
+/// result (a launch failure, which never ran, is none).
+pub async fn check_run_refusal(
+    db: &mut PgConnection,
+    task: Uuid,
+) -> Result<Option<CheckRunRefusal>, sqlx::Error> {
+    let retained: Option<(Uuid, Uuid)> = sqlx::query_as(concat!(
+        "SELECT h.attempt_id,h.report_id FROM execution_attempts a ",
+        "JOIN profiled_result_heads h ON h.attempt_id=a.attempt_id ",
+        "JOIN profiled_result_reports r ON (r.attempt_id,r.report_id)=(h.attempt_id,h.report_id) ",
+        "WHERE a.task_id=$1 AND NOT ",
+        aq_machine_control::launch_failure_sql!("r"),
+        " ORDER BY h.report_id LIMIT 1",
+    ))
+    .bind(task)
+    .fetch_optional(&mut *db)
+    .await?;
+    Ok(retained.map(|(attempt, result)| CheckRunRefusal::RetainedResult { attempt, result }))
 }
 
 /// Whom an accepted command is about, as the host resolved it.
@@ -323,12 +379,15 @@ async fn checks_run_request(
 
 /// Mark the draft pull request a task agent's check run opened ready for
 /// review before delivery publishes a result over it; `false` while GitHub
-/// has not done so (the step waits).
+/// has not done so (the step waits). Its description becomes the conclusion
+/// of exactly `result`, the result this publication delivers: the draft's
+/// own text described no result (task 312c8c59).
 async fn ready_checks_draft(
+    pool: &PgPool,
     db: &mut PgConnection,
-    delivery: &Delivery,
-    target: &DeliveryTarget,
+    (delivery, target): (&Delivery, &DeliveryTarget),
     task: Uuid,
+    result: Option<Uuid>,
 ) -> Result<bool, DeliveryError> {
     let draft: Option<i64> = sqlx::query_scalar(
         "SELECT number FROM delivery_pull_requests WHERE task_id=$1 AND checks_draft",
@@ -339,6 +398,18 @@ async fn ready_checks_draft(
     let Some(number) = draft.and_then(|n| u64::try_from(n).ok()) else {
         return Ok(true);
     };
+    if let Some(result) = result {
+        let (_, body) = pull_request_text(pool, task, Some(result), None).await?;
+        if let Err(error) = delivery
+            .forge()
+            .describe(&target.github, number, &body)
+            .await
+        {
+            tracing::warn!(%task, pull_request = number, %error,
+                "could not describe the check run's draft pull request by its result");
+            return Ok(false);
+        }
+    }
     if let Err(error) = delivery
         .forge()
         .ready_for_review(&target.github, number)
@@ -703,7 +774,14 @@ pub async fn run_step(
             if command == "branch.publish"
                 && !checks_run
                 && let Some(task) = task
-                && !ready_checks_draft(db, delivery, target, task).await?
+                && !ready_checks_draft(
+                    pool,
+                    db,
+                    (delivery, target),
+                    task,
+                    request_uuid(&request["result_ready"], "result_id"),
+                )
+                .await?
             {
                 return Ok(None);
             }

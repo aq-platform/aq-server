@@ -166,7 +166,7 @@ pub async fn open_retained_pull_request(
         } else {
             Some("no_recorded_pull_request")
         };
-        let (title, body) = pull_request_text(pool, id.task_id, None).await?;
+        let (title, body) = pull_request_text(pool, id.task_id, Some(id.report_id), None).await?;
         let prepared = json!({"previous_pull_request":prior,"title":title,"body":body});
         let response = reason
             .map(|reason| json!({"operation_id":operation,"state":"refused","reason":reason}));

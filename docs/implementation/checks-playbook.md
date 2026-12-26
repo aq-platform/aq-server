@@ -70,7 +70,20 @@ no result:
   `deadline_ms`.
 
 Any other command from such a run, or one naming another task, is refused
-`unknown_task`. The policy (limit, rerun once, the wait, the answers) is the
+`unknown_task`.
+
+A task with a retained result (any attempt's, a launch failure aside) is that
+result's to deliver, so a check run's `branch.publish` and
+`pull_request.open` are refused `unknown_task` and its `pull_request.await_checks`
+answers `closed`, before any publication, pull request or wait starts
+(typed code `check_run_retained_result`, `aq_delivery::commands::CheckRunRefusal`).
+Task 312c8c59: on 2026-12-25 a running attempt's check run published its head,
+opened draft #1145 described by an older attempt's result, and waited on its
+checks. A check run's draft is described by a fixed note
+(`CHECK_RUN_BODY`), never by a result. When delivery publishes a result over
+such a draft, it first sets the draft's description to that exact result's
+conclusion, then marks it ready. Every delivered pull request is described by
+the result whose head it publishes, never by the task's latest report. The policy (limit, rerun once, the wait, the answers) is the
 playbook's Markdown below; the server only provides the commands and facts.
 
 ## The Markdown

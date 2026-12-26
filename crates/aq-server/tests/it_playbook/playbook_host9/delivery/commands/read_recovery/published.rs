@@ -1180,6 +1180,11 @@ async fn a_result_after_its_agents_check_run_merges_its_pull_request() {
         log,
         r.task_read().await,
     );
+    // Task 312c8c59: the check run's draft described no result. Delivery
+    // describes it by the result it publishes before marking it ready.
+    let at = |line: &str| log.iter().position(|l| l == line);
+    let (described, ready) = (at("describe 7"), at("ready 7"));
+    assert!(described.is_some() && described < ready, "{log:?}");
     r.driver.stop().await.unwrap();
 }
 
