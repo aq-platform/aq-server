@@ -15,5 +15,5 @@
     "distribution": "Immutable local integration source candidate; not a published or hosted release. Builds require no sibling source checkout."
   },
   "dockerfile": "recovery-smoke-legacy-worker.Dockerfile",
-  "dockerfile_sha256": "c513788cfbd6b29eaa9c6f18774f3b556cbe5f1a2901c422b8b3dff33fbee3ee"
+  "dockerfile_sha256": "e6115b427d0c1c54b721e03b4a159cbc08a74d7bb7ab73f34eb17fc49e43707b"
 }
