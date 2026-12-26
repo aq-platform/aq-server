@@ -22,6 +22,7 @@ mod identity;
 mod manual_agents;
 mod pull_request_interventions;
 mod readiness;
+mod self_healing;
 mod settings_commands;
 mod settings_deprecation;
 mod updates;
