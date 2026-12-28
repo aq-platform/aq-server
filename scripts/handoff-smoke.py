@@ -11,10 +11,19 @@ asserts on what the server and the two isolated worker stores report:
                             successor_base builds from that result, with the
                             same edits; one settlement, then the dependent is
                             picked up
-  interrupted-publication   the disposable upstream refuses pushes during
-                            protected delivery; after it is restored the
-                            existing result.publication.reconcile command
-                            settles exactly once and unblocks the dependent
+  unlanded-publication      production publication (X7d): the fake forge is
+                            offline while delivery pushes the result, so the
+                            push never lands; once it is back, the host's
+                            automatic re-send (or the owner's
+                            result.publication.redispatch) publishes it, the
+                            pull request merges, the parent settles exactly
+                            once and the dependent is picked up
+  lost-publication-reply    production publication (X7d): the forge accepts
+                            the push but its reply is lost; the owner's
+                            result.publication.reconcile records it as
+                            published without a second push, the parent
+                            settles exactly once and the dependent is picked
+                            up
   wrong-grant               GET /v1/git/grants/{attempt} with another node's
                             credential, or for another attempt, is refused
                             with diagnostic evidence and no extra attempt
@@ -33,8 +42,9 @@ salvage, and any new publication-interrupt API. No case uses a server fault
 hook; there is none.
 
 `--list` prints the cases. Without `--case` the run selects every required
-case; `interrupted-publication` is optional: it is a known product gap, split
-out of X7 by the owner (see BLOCKED_PUBLICATION in scripts/handoff_stack.py). `--require-all`
+case. The publication cases need the fake forge (scripts/handoff_forge.py,
+scripts/handoff_publication.py); the image backend starts it only when a
+selected case names the `forge` fixture. `--require-all`
 refuses a selection that skips a required case. Missing fixtures, an empty selection, a case without assertions
 and failed teardown all fail the run. Evidence (release identities, outcomes,
 sanitized timelines, transfer counts, measured storage, memory and timing, and
@@ -120,32 +130,88 @@ def checkpoint_handoff(ctx):
     record_costs(ctx, b, parent, (first, second))
 
 
-def interrupted_publication(ctx):
+def unlanded_publication(ctx):
+    """X7d, a push that never landed: recovered by automatic re-send or result.publication.redispatch."""
     b = ctx.backend
-    repo = b.repository("settled")
+    repo = b.repository("published")
     worker = b.worker("worker-two")
-    parent = b.task(repo, title="Interrupted publication")
-    dependent = b.task(repo, title="Dependent of the interrupted publication", blocked_by=parent)
-    b.block_upstream()
-    ctx.defer("restore upstream", b.restore_upstream)
+    parent = b.task(repo, title="Publication that never landed")
+    dependent = b.task(repo, title="Dependent of the publication that never landed", blocked_by=parent)
     b.start(worker)
     ctx.defer("stop worker-two", lambda: b.stop(worker))
     attempt = b.wait_running(parent, worker)
+    ctx.event("running", task=parent, attempt=attempt["attempt_id"], node=worker["node_id"], base=attempt["base"])
+    ctx.equal(attempt["base"], repo.commits["base"], "the parent starts from the forge's main")
+    # Offline before the result is delivered: the attempt already holds its source.
+    b.upstream_mode("offline")
+    ctx.defer("bring the forge back online", lambda: b.upstream_mode("online"))
     b.finish(attempt, published=False)
-    ctx.event("publication_blocked", attempt=attempt["attempt_id"])
-    ctx.equal(b.settlements(parent), [], "no settlement while the upstream refuses pushes")
-    ctx.equal(b.eligible(dependent), False, "the dependent waits for the interrupted publication")
-    b.restore_upstream()
-    b.reconcile_publication(attempt)
-    ctx.event("publication_reconciled")
-    settlements = b.settlements(parent)
-    ctx.equal(len(settlements), 1, "reconciliation settles exactly once")
-    b.reconcile_publication(attempt)
-    ctx.equal(len(b.settlements(parent)), 1, "a repeated reconciliation adds no settlement")
-    ctx.equal(b.attempts(parent), [attempt["attempt_id"]], "no duplicate attempt")
+    blocked = b.wait_publication_attempted(parent, attempt)
+    ctx.event("publication_blocked", attempt=attempt["attempt_id"], dropped=blocked["dropped_push_requests"],
+              operations=blocked["operations"], show_status=blocked["show_status"])
+    ctx.equal(blocked["landed"], [], "no push lands while the forge is offline")
+    ctx.equal(blocked["branch"], None, "the forge has no task branch")
+    ctx.equal(b.settled(parent), [], "no settlement while the forge is offline")
+    ctx.equal(b.eligible(dependent), False, "the dependent waits for the publication")
+    b.upstream_mode("online")
+    recovered = b.recover_unlanded(parent, attempt)
+    ctx.event("publication_recovered", path=recovered["path"], receipt=recovered.get("receipt"),
+              landed=recovered["state"]["landed"])
+    ctx.check(recovered["path"] in ("automatic", "redispatch"), "recovered by re-send or redispatch")
+    settled_and_delivered(ctx, b, repo, parent, dependent, attempt, worker, recovered["path"])
+
+
+def lost_publication_reply(ctx):
+    """X7d, a push that landed but whose reply was lost: recovered by result.publication.reconcile."""
+    b = ctx.backend
+    repo = b.repository("published")
+    worker = b.worker("worker-two")
+    parent = b.task(repo, title="Publication whose reply was lost")
+    dependent = b.task(repo, title="Dependent of the publication whose reply was lost", blocked_by=parent)
+    b.start(worker)
+    ctx.defer("stop worker-two", lambda: b.stop(worker))
+    attempt = b.wait_running(parent, worker)
+    ctx.event("running", task=parent, attempt=attempt["attempt_id"], node=worker["node_id"], base=attempt["base"])
+    ctx.equal(attempt["base"], repo.commits["base"], "the parent starts from the forge's main")
+    # The first push lands; the forge closes the connection before its reply, then serves normally.
+    b.upstream_mode("lost_reply", once=True)
+    ctx.defer("bring the forge back online", lambda: b.upstream_mode("online"))
+    b.finish(attempt, published=False)
+    landed = b.wait_landed(parent, attempt)
+    ctx.event("push_landed_reply_lost", attempt=attempt["attempt_id"], landed=landed["landed"],
+              operations=landed["operations"], settled_before_reconcile=bool(b.settled(parent)))
+    ctx.equal([push["mode"] for push in landed["landed"]], ["lost_reply"], "the push landed and lost its reply")
+    reconciled = b.reconcile_publication(parent, attempt)
+    observation = (reconciled["receipt"] or {}).get("observation") or {}
+    ctx.event("publication_reconciled", operation=reconciled["operation_id"],
+              publication_operation=reconciled["publication_operation_id"], state=observation.get("state"),
+              receipt_kind=observation.get("receipt"))
+    ctx.equal(observation.get("state"), "published", "reconcile records the landed push as published")
+    again = b.reconcile_publication(parent, attempt, reconciled["operation_id"])
+    ctx.equal(again["receipt"], reconciled["receipt"], "repeating the reconcile operation returns its receipt")
+    settled_and_delivered(ctx, b, repo, parent, dependent, attempt, worker, "reconcile")
+
+
+def settled_and_delivered(ctx, b, repo, parent, dependent, attempt, worker, path):
+    """One push, one merged pull request, one settlement, then the dependent from the merged main."""
+    settlements = b.wait_settled(parent)
+    state = b.publication_state(parent, attempt)
+    merged = [pull for pull in state["pulls"] if pull["merged"]]
+    ctx.event("settled", path=path, settlement=settlements, landed=state["landed"], pulls=state["pulls"],
+              main=state["main"])
+    ctx.equal(len(settlements), 1, "exactly one settlement")
+    ctx.equal(settlements[0]["attempt_id"], attempt["attempt_id"], "the attempt owns the settlement")
+    ctx.equal(len(state["landed"]), 1, "the result was pushed to the forge exactly once")
+    ctx.equal(len(merged), 1, "exactly one pull request merged")
+    ctx.equal(merged[0]["head"], state["landed"][0]["head"], "the merged pull request is the landed push")
     picked = b.wait_running(dependent, worker)
-    ctx.equal(picked["base"], settlements[0]["oid"], "the dependent starts from the published result")
-    b.finish(picked)
+    ctx.event("dependent_picked_up", attempt=picked["attempt_id"], node=worker["node_id"], base=picked["base"],
+              merged=merged[0]["merge_commit_sha"])
+    ctx.equal(picked["base"], merged[0]["merge_commit_sha"], "the dependent starts from the merged result")
+    b.finish(picked, published=False)
+    b.wait_settled(dependent)
+    ctx.equal(b.settled(parent), settlements, "the parent settlement remains unique after the dependent runs")
+    ctx.equal(b.attempts(parent), [attempt["attempt_id"]], "no duplicate attempt")
     record_costs(ctx, b, parent, (worker,))
 
 
@@ -236,15 +302,17 @@ def record_costs(ctx, backend, task, workers):
 CASES = [
     hs.Case("checkpoint-handoff", checkpoint_handoff, fixtures=("git", "plain-parent"),
             description="owner stop, recorded handoff, worker two continues from the successor candidate"),
-    # Blocked on the product (see BLOCKED_PUBLICATION in scripts/handoff_stack.py): optional, so the
-    # CI selection excludes it and the evidence never reports it as a pass.
-    hs.Case("interrupted-publication", interrupted_publication, required=False, fixtures=("git", "plain-parent"),
-            description="blocked upstream, result.publication.reconcile settles once, dependent picked up "
-                        "(BLOCKED: reconcile does not apply to D1 fast-forward delivery)"),
     hs.Case("wrong-grant", refused_grant("wrong"), fixtures=("git", "plain-parent")),
     hs.Case("revoked-grant", refused_grant("revoked"), fixtures=("git", "plain-parent")),
     hs.Case("failed-handoff", failed_handoff, fixtures=("git", "plain-parent"),
             description="candidate not ready: held with the X7b reason, then one successor from the candidate"),
+    # X7d: the production publication path against the disposable fake forge, last so that the
+    # X7 cases above run before any forge project exists.
+    hs.Case("unlanded-publication", unlanded_publication, fixtures=("git", "forge"),
+            description="forge offline during delivery: automatic re-send or redispatch, one settlement, "
+                        "dependent picked up"),
+    hs.Case("lost-publication-reply", lost_publication_reply, fixtures=("git", "forge"),
+            description="push landed, reply lost: result.publication.reconcile, one settlement, dependent picked up"),
 ]
 
 
@@ -254,6 +322,7 @@ def common_fixtures():
     return {
         "git": hs.Fixture("git", lambda: None if shutil.which("git") else "git is not on PATH"),
         "plain-parent": hs.Fixture("plain-parent", lambda: None),
+        "forge": hs.Fixture("forge", lambda: None if shutil.which("openssl") else "openssl is not on PATH"),
     }
 
 
@@ -347,7 +416,9 @@ def main(argv=None, backend=None, fixtures=None, cases=None, evidence_argv=None)
     evidence = args.evidence_dir or Path(tempfile.mkdtemp(prefix="aq-handoff-evidence-"))
     if backend is None:
         import handoff_stack
-        backend = handoff_stack.ImageBackend(evidence_dir=evidence)
+        chosen = args.case or [case.name for case in cases if case.required]
+        forge = any("forge" in case.fixtures for case in cases if case.name in chosen)
+        backend = handoff_stack.ImageBackend(evidence_dir=evidence, publication=forge)
         registered = {**common_fixtures(), **image_fixtures(os.environ)}
         cases = [hs.Case(c.name, c.run, c.required, (*IMAGE_FIXTURE_NAMES, *c.fixtures), c.description) for c in cases]
     else:

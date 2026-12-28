@@ -20,6 +20,7 @@ import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import handoff_forge as forge_module  # noqa: E402
+import handoff_publication as hp  # noqa: E402
 
 OWNER, NAME = "aq-fixture", "handoff"
 
@@ -193,6 +194,69 @@ class ForgeTest(unittest.TestCase):
         self.assertTrue(answer["token"] and answer["expires_at"].endswith("Z"))
         self.assertIn(self.base, self.git("ls-remote", self.remote, token=answer["token"]).stdout)
         self.call(f"{self.api}/app/installations/4242/access_tokens", {"repository_ids": [999]}, expect=422)
+
+
+class PublicationConfigTest(unittest.TestCase):
+    """The stack wiring scripts/handoff_publication.py generates for the fake forge."""
+
+    def test_vault_tables_parse_on_the_dev_template(self):
+        import tomllib
+        template = (Path(__file__).resolve().parents[1] / "vault.example/config.toml").read_text()
+        publication = hp.Publication(backend=None)
+        text = publication.vault(template)
+        self.assertEqual(publication.vault(text), text, "appended once")
+        config = tomllib.loads(text)
+        self.assertEqual(config["onboarding"]["github_api_url"], config["delivery"]["github"]["api_base"])
+        self.assertEqual(config["onboarding"]["github_app_token_dir"], hp.GRANTS)
+        self.assertNotIn("credential_profiles", config["onboarding"], "aq-github-app must not be shadowed")
+        self.assertEqual(config["delivery"]["git_http_socket"], "/run/aq-git/git-http.sock")
+        self.assertEqual(config["delivery"]["github"]["installations"],
+                         [{"owner": hp.FORGE_OWNER, "installation_id": hp.FORGE_INSTALLATION}])
+        self.assertNotIn("project_allowlist", config["delivery"], "the dashboard registration enrolls the project")
+
+    def test_credential_map_names_the_app_profile(self):
+        self.assertEqual(json.loads(hp.credential_profiles()),
+                         {"aq-github-app": {"kind": "github_app", "token_dir": hp.GRANTS}})
+
+    def test_overlay_aliases_github_and_shares_the_grants(self):
+        text = hp.overlay("server:candidate", Path("/w/forge"), Path("/src/scripts/handoff_forge.py"))
+        self.assertIn("aliases: [github.com]", text)
+        self.assertIn(f"/w/forge/ca-bundle.crt:{hp.CA_BUNDLE}:ro", text)
+        self.assertIn(f"forge_grants:{hp.GRANTS}:ro", text)
+        self.assertIn(f"forge_grants:{hp.GRANTS}\n", text)
+        self.assertIn(f"/w/forge/app.pem:{hp.APP_KEY}:ro", text)
+        self.assertIn("--api-base http://forge:8080/api/v3", text)
+
+    def test_derived_ids_are_version_4(self):
+        operation = "6b1f6f0e-5d0c-4c1e-9a43-7d2f0b1c8a11"
+        ids = {hp.derived(operation, purpose) for purpose in ("project", "repository", "workspace")}
+        self.assertEqual(len(ids), 3)
+        for value in ids:
+            self.assertEqual(value[14], "4")
+            self.assertIn(value[19], "89ab")
+        self.assertEqual(hp.derived(operation, "project"), hp.derived(operation, "project"))
+
+    @unittest.skipUnless(shutil.which("openssl"), "needs openssl")
+    def test_prepared_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            system = Path(directory) / "system.crt"
+            system.write_text("-----BEGIN CERTIFICATE-----\nsystem\n-----END CERTIFICATE-----")
+            hp.prepare_files(Path(directory) / "forge", system_bundle=system)
+            bundle = (Path(directory) / "forge/ca-bundle.crt").read_text()
+            self.assertTrue(bundle.startswith(system.read_text() + "\n"))
+            self.assertTrue(bundle.endswith((Path(directory) / "forge/certs/ca.pem").read_text()))
+            self.assertIn("PRIVATE KEY", (Path(directory) / "forge/app.pem").read_text())
+            self.assertFalse((Path(directory) / "forge/certs/ca.key").exists(), "the CA key is not kept")
+
+    def test_landed_pushes_and_operations(self):
+        ref = "refs/heads/aq/t"
+        events = [{"event": "push", "repository": f"{hp.FORGE_OWNER}/r", "mode": "lost_reply", "refs": {ref: "a" * 40}},
+                  {"event": "push", "repository": f"{hp.FORGE_OWNER}/r", "mode": "online", "refs": {ref: "a" * 40}},
+                  {"event": "push", "repository": f"{hp.FORGE_OWNER}/other", "mode": "online", "refs": {ref: "b" * 40}}]
+        self.assertEqual([p["mode"] for p in hp.landed_pushes(events, "r", ref)], ["lost_reply"])
+        operation = "6b1f6f0e-5d0c-4c1e-9a43-7d2f0b1c8a11"
+        self.assertEqual(hp.publication_operations({"operations": [{"publication_operation_id": operation},
+                                                                   {"operation_id": operation}]}), [operation])
 
 
 if __name__ == "__main__":
