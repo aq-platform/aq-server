@@ -79,6 +79,18 @@ class UpdaterFixture(unittest.TestCase):
                 self.assertEqual(project["source"]["object"]["hex"], child["head"])
                 self.assertEqual(project["retention_handle"], child["repository"])
 
+    def test_hosted_partitions_require_every_live_stage(self):
+        import git_rollout_live as live
+        import re
+        workflow = (live.hs.ROOT / ".github/workflows/ci.yml").read_text().split("  git-rollout-live:", 1)[1]
+        selected = re.search(r"case: \[(.*?)\]", workflow)[1].split(", ")
+        self.assertCountEqual(selected, [case.name for case in live.CASES + live.PARTITIONS
+                                         if case.name != "staged-rollout"])
+        self.assertEqual([case.name for case in live.PARTITIONS],
+                         ["staged-readers", "staged-pins", "staged-mixed"])
+        for name in selected:
+            self.assertEqual(live.hs.select(live.CASES + live.PARTITIONS, [name], require_all=False)[0].name, name)
+
     def test_legacy_profile_claims_only_its_remaining_features(self):
         import git_rollout_live
         from types import SimpleNamespace

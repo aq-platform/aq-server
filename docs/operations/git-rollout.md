@@ -258,6 +258,13 @@ The server rules this drill models are covered by Rust tests that run in the
 python3 scripts/git-rollout.py drill --backend images --case cold-restore --evidence-dir /tmp/rollout-live
 ```
 
+The full image command with `--case staged-rollout` runs every stage on one
+stack. To stay within 15 minutes per job, hosted CI requires all three parts
+on separate stacks. `staged-readers` covers ordinary work and the LFS hold
+until a capable reader starts. `staged-pins` moves from one to six children.
+`staged-mixed` verifies the LFS parent and child together. Each name works
+with `--backend images --case`.
+
 Hosted CI loads the worker, server and Graph images from the LFS custody build
 jobs. Each case gets its own PostgreSQL database and two enrolled workers, and
 uploads its evidence under `git-rollout-<case>`. For the upgrade and cold

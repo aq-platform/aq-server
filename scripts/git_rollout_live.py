@@ -462,7 +462,7 @@ def probe(ctx, task, worker, files, stage, *, lfs_source=False, finish=True):
     return attempt
 
 
-def staged_rollout(ctx):
+def staged_rollout(ctx, *, readers_only=False):
     b = ctx.backend
     repo = b.repository("plain")
     first, second = nodes(ctx, legacy=True)
@@ -476,18 +476,33 @@ def staged_rollout(ctx):
     ctx.event("worker_registered", node=second["node_id"], capabilities=b.features(second, lfs_enabled=True))
     probe(ctx, feature, second, {}, "lfs", lfs_source=True)
     b.quiesce(first)
-    children = b.children(6)
+    if not readers_only:
+        staged_children(ctx, second, repo=repo, pins=True, mixed=True)
+
+
+def staged_children(ctx, worker=None, *, repo=None, pins, mixed):
+    b = ctx.backend
+    if repo is None:
+        repo = b.repository("plain")
+    if worker is None:
+        worker, _ = nodes(ctx)
+    stages = []
+    if pins:
+        children = b.children(6)
+        stages.extend([("single_child", children[:1]), ("six_children", children)])
     source = b.secondary
     lfs_child = dict(name="lfs", project=source["project_id"], repository=source["repository_id"],
                      remote=source["upstream"], head=source["head"], file=asset.SECONDARY_PATH,
                      digest=source["sha256"])
-    for stage, entries in (("single_child", children[:1]), ("six_children", children), ("mixed", [lfs_child])):
+    if mixed:
+        stages.append(("mixed", [lfs_child]))
+    for stage, entries in stages:
         head, files = b.parent_with_children(entries, primary_lfs=stage == "mixed")
         b.map_children(entries)
         _, checks = b.http(f"{b.server}/api/projects/{b.dev.PROJECT}/submodules/check", {"commit": head})
         ctx.event("checked_child_pins", stage=stage, commit=head, check=checks)
         task = b.task(repo, f"Rollout {stage}")
-        attempt = probe(ctx, task, second, files, stage)
+        attempt = probe(ctx, task, worker, files, stage)
         ctx.equal(attempt["base"], head, "assigned the exact rolled-out parent revision")
 
 
@@ -598,10 +613,19 @@ CASES = [
 ]
 
 
+# Explicit hosted partitions of staged-rollout. The default and the full
+# staged-rollout command still exercise every transition on one stack.
+PARTITIONS = [
+    hs.Case("staged-readers", lambda ctx: staged_rollout(ctx, readers_only=True)),
+    hs.Case("staged-pins", lambda ctx: staged_children(ctx, pins=True, mixed=False)),
+    hs.Case("staged-mixed", lambda ctx: staged_children(ctx, pins=False, mixed=True)),
+]
+
+
 def run(requested, evidence, argv):
     # Each case has its own project, database, credentials and worker caches.
     # Hosted CI runs these in parallel from the same verified image artifacts.
-    cases = hs.select(CASES, requested, require_all=False)
+    cases = hs.select(CASES + PARTITIONS if requested else CASES, requested, require_all=False)
     status = 0
     for case in cases:
         path = evidence if len(cases) == 1 else evidence / case.name
