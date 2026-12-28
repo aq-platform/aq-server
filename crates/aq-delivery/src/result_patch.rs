@@ -92,7 +92,9 @@ pub async fn retained_patch(
         })),
         Err(PatchError::ObjectUnavailable) => Ok(unserved("object_unavailable")),
         Err(PatchError::BindingMoved) => Ok(unserved("binding_moved")),
-        Err(PatchError::Protocol) => Ok(unserved("unverified")),
+        Err(PatchError::Protocol(_) | PatchError::Refused { .. } | PatchError::Incomplete(_)) => {
+            Ok(unserved("unverified"))
+        }
         Err(PatchError::Unavailable) => Err(Unavailable),
     }
 }

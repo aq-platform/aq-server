@@ -173,9 +173,17 @@ and the reason (`delivered_change_reverted`, `published_head_ci_failed`,
 returned and kept as `ancestry_observation` beside the indeterminate evidence.
 Repeating the request after delivery changes nothing and sends nothing. A result
 under a human review policy records the delivery fact only; its approval stays
-with the owner. Limits: work built on later in the same file is held as
-unverifiable, never delivered, until an owner decides; and a later patch above
-aq-git's `diff.patch` bound (4 MiB) leaves the result held as unverifiable.
+with the owner. When the later patch is more than aq-git serves in one read
+(above the `diff.patch` bound of 4 MiB, or refused with a Git limit of aq-git's
+own), AQ reads the later edits only for the paths the original changed
+(`diff.patch.paths`, recorded as `later_paths_selection_sha256`) and judges
+them the same way. An aq-git without `diff.patch.paths` falls back to comparing
+the exact tree entries of at most 128 original paths. A refusal names the path,
+or the read (`original`, `later`, `later_paths`, `original_paths`), its commits
+and the exact failure, for example a contract check aq-git's answer broke or
+`the path proof is incomplete: the original change lists more than 128 paths`.
+Limit: work built on later in the same file is held as unverifiable, never
+delivered, until an owner decides.
 
 ## Record external delivery of a Git-granted result
 

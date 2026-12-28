@@ -207,6 +207,9 @@ fn same_file_holds() -> impl Iterator<Item = (History, &'static str, Value)> {
 
 /// Patch bytes by (base, target) commit.
 type Patches = HashMap<(String, String), Vec<u8>>;
+/// Path-scoped patches by (base, target) commit: the exact path selection
+/// `diff.patch.paths` must name, and the bytes it serves for it.
+type PathPatches = HashMap<(String, String), (Vec<String>, Vec<u8>)>;
 
 /// Scripted central aq-git: reads only. Every request is kept, so a test can
 /// prove nothing was published.
@@ -217,6 +220,8 @@ struct Git {
     ancestry: Arc<Mutex<HashMap<(String, String), bool>>>,
     patches: Arc<Mutex<Patches>>,
     patch_refusals: Arc<Mutex<HashMap<(String, String), &'static str>>>,
+    /// Served only while not empty; `capabilities` then lists `diff.patch.paths`.
+    path_patches: Arc<Mutex<PathPatches>>,
     path_reads: Arc<Mutex<HashMap<(String, String), Value>>>,
     /// `inspect` answers for fixture commits outside a scratch repository:
     /// each commit's ordered parents (task 2c5918f3).
@@ -280,6 +285,7 @@ impl Git {
             ancestry: Arc::default(),
             patches: Arc::default(),
             patch_refusals: Arc::default(),
+            path_patches: Arc::default(),
             path_reads: Arc::default(),
             parents: Arc::default(),
             scoped: Arc::default(),
@@ -296,6 +302,7 @@ impl Git {
         let parents = git.parents.clone();
         let scoped = git.scoped.clone();
         let patch_refusals = git.patch_refusals.clone();
+        let path_patches = git.path_patches.clone();
         let retained_heads = git.retained_heads.clone();
         let repo = git.repo.clone();
         let followed = git.followed.clone();
@@ -366,7 +373,10 @@ impl Git {
                         json!({"ref":scope.reference,"head":{"algorithm":"sha1","hex":head},
                             "retention_handle":handle,"synced_at_ms":time.load(Ordering::SeqCst)})
                     }
-                    "capabilities" if scoped.lock().unwrap().is_some() => {
+                    "capabilities"
+                        if scoped.lock().unwrap().is_some()
+                            || !path_patches.lock().unwrap().is_empty() =>
+                    {
                         json!({"operations":["contains","diff.patch","diff.patch.paths","diff","tree"],
                             "limits":{"diff_patch_bytes":4194304,"diff_patch_max_paths":4096,"diff_patch_path_bytes":1048576}})
                     }
@@ -397,6 +407,35 @@ impl Git {
                             })
                             .collect();
                         json!({"truncated":false,"entries":entries})
+                    }
+                    "diff.patch.paths"
+                        if path_patches.lock().unwrap().contains_key(&(
+                            p["base"]["hex"].as_str().unwrap().to_owned(),
+                            p["target"]["hex"].as_str().unwrap().to_owned(),
+                        )) =>
+                    {
+                        let key = (
+                            p["base"]["hex"].as_str().unwrap().to_owned(),
+                            p["target"]["hex"].as_str().unwrap().to_owned(),
+                        );
+                        let named: Vec<String> = p["paths"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|path| {
+                                assert_eq!(path["encoding"], "hex");
+                                let raw = hex::decode(path["value"].as_str().unwrap()).unwrap();
+                                String::from_utf8(raw).unwrap()
+                            })
+                            .collect();
+                        let (expected, bytes) = path_patches.lock().unwrap()[&key].clone();
+                        assert_eq!(named, expected, "the exact original path selection");
+                        json!({"format":"git_diff_binary_full_index_v1","base":p["base"],"target":p["target"],
+                            "repository_id":req["repository_id"],
+                            "binding_generation":req["expected_binding_generation"],
+                            "selection_sha256":p["selection_sha256"],
+                            "size":bytes.len(),"sha256":Digest::of(&bytes).as_str(),
+                            "patch":{"encoding":"base64","value":base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes)}})
                     }
                     "diff.patch.paths" => {
                         let bytes = {
@@ -1525,6 +1564,8 @@ async fn external_merge_keeps_the_admitted_first_push_fence_after_an_uncertain_a
 
 #[path = "delivered_ancestry/external_settlement.rs"]
 mod external_settlement;
+#[path = "delivered_ancestry/later_paths.rs"]
+mod later_paths;
 #[path = "delivered_ancestry/path_proof.rs"]
 mod path_proof;
 #[path = "delivered_ancestry/squash.rs"]
