@@ -50,6 +50,9 @@ use std::sync::{
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "hibernation/acknowledgment.rs"]
+mod acknowledgment;
+
 async fn auth(c: &Case) -> AuthenticatedNode {
     let mut headers = axum::http::HeaderMap::new();
     let bearer = format!("Bearer {}", c.env.env.credential);
@@ -789,6 +792,7 @@ async fn verify_retained_parking_handoff(wait_deadline_reached: bool) {
             .continuation
             .is_none()
     );
+    acknowledgment::before_attachment(&p.c, &successor, p.continuation()).await;
     let request = ContinuationRequest {
         continuation_id: found.continuation_id.unwrap(),
         successor: discovery.successor,
@@ -854,6 +858,10 @@ async fn verify_retained_parking_handoff(wait_deadline_reached: bool) {
     assert_eq!(shown["state"], "answered");
     assert_eq!(shown["answer"], "Use the disposable schema");
     assert_eq!(preserved(p.pool(), report.report_id).await, before);
+
+    // The bound successor worker reads AQ's agent acknowledgment receipt and
+    // sends the exact BootstrapAck.
+    acknowledgment::verify(&p, &successor, attachment).await;
 }
 
 async fn verify_question_readiness(p: &Parked, decision: Uuid) {

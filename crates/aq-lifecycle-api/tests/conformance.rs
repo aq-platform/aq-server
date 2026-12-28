@@ -25,6 +25,36 @@ fn continuation_lookup_requires_an_explicit_identity() {
 }
 
 #[test]
+fn continuation_acknowledgment_is_explicit_and_bound_to_the_attachment() {
+    use aq_lifecycle_api::server::{AcknowledgmentQuery, ContinuationAcknowledgment};
+
+    let fixtures = support::server::fixtures();
+    let attachment: ContinuationAttachment =
+        serde_json::from_str(include_str!("../artifacts/public-continuation.json")).unwrap();
+    let query: AcknowledgmentQuery =
+        serde_json::from_value(fixtures["acknowledgment_query"].clone()).unwrap();
+    query.validate().unwrap();
+    assert_eq!(query.continuation, attachment.continuation);
+    assert_eq!(query.successor, attachment.successor);
+
+    let recorded: ContinuationAcknowledgment =
+        serde_json::from_value(fixtures["continuation_acknowledgment"].clone()).unwrap();
+    assert!(recorded.acknowledgment_receipt.is_some());
+    let pending: ContinuationAcknowledgment =
+        serde_json::from_value(fixtures["continuation_acknowledgment_pending"].clone()).unwrap();
+    assert_eq!(pending.acknowledgment_receipt, None);
+    assert_eq!(
+        serde_json::to_value(&pending).unwrap(),
+        serde_json::json!({"acknowledgment_receipt": null})
+    );
+    // An absent field is not an implicit "not yet": the null is required.
+    assert!(serde_json::from_str::<ContinuationAcknowledgment>("{}").is_err());
+    let mut extra = fixtures["acknowledgment_query"].clone();
+    extra["admission_id"] = serde_json::json!(attachment.admission_id);
+    assert!(serde_json::from_value::<AcknowledgmentQuery>(extra).is_err());
+}
+
+#[test]
 fn server_input_fence_and_fixture_conformance() {
     use aq_lifecycle_api::{
         server::{EffectsRequest, EffectsResponse},

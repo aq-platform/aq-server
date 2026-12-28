@@ -73,6 +73,27 @@ record!(ContinuationRequest {
     successor: Binding,
     fresh_offer_digest: Digest
 });
+// The bound successor worker asks for AQ's agent acknowledgment receipt of
+// the continuation attachment it was issued (worker-lifecycle/v1).
+record!(AcknowledgmentQuery {
+    continuation: ContinuationRef,
+    successor: Binding
+});
+impl Validate for AcknowledgmentQuery {
+    fn validate(&self) -> Result<(), ContractError> {
+        self.continuation.validate()?;
+        self.successor.validate()
+    }
+}
+/// AQ's recorded `ContinuationAcknowledged.acknowledgment_receipt`, or an
+/// explicit null until the successor agent has acknowledged the attachment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(extend("required" = ["acknowledgment_receipt"]))]
+pub struct ContinuationAcknowledgment {
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub acknowledgment_receipt: Option<ArtifactRef>,
+}
 record!(Directives {
     suspend: Option<lc::Packet>,
     disk_release: Option<ArtifactRef>,
@@ -118,6 +139,8 @@ pub fn schemas() -> serde_json::Value {
         "continuation_lookup": schemars::schema_for!(ContinuationLookup),
         "continuation_identity": schemars::schema_for!(ContinuationIdentity),
         "continuation_request": schemars::schema_for!(ContinuationRequest),
+        "acknowledgment_query": schemars::schema_for!(AcknowledgmentQuery),
+        "continuation_acknowledgment": schemars::schema_for!(ContinuationAcknowledgment),
         "directives": schemars::schema_for!(Directives),
         "fetch_query": schemars::schema_for!(FetchQuery),
         "retention_receipt": schemars::schema_for!(lc::RetentionReceipt),

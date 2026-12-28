@@ -40,6 +40,7 @@ authority. Worker calls require the ordinary `X-AQ-Request: 1` header.
 | POST `/v1/worker/lifecycle/effects` | Observe | `effects_request` | `effects_response` |
 | POST `/v1/worker/lifecycle/continuation/lookup` | FetchExecutionMaterial | `continuation_lookup` | `continuation_identity` |
 | POST `/v1/worker/lifecycle/continuation` | FetchExecutionMaterial | `continuation_request` | sealed Continuation `packet` |
+| POST `/v1/worker/lifecycle/continuation/acknowledgment` | Observe | `acknowledgment_query` | `continuation_acknowledgment` |
 | POST `/v1/execution/permits` | FetchExecutionMaterial | `permit_request` | `permit_issued` |
 | POST `/api/v1/commands/wait.suspend` | owner / attempt.control | `{params:{wait_id}}` | sealed Suspend `packet` |
 | POST `/api/v1/commands/question.answer` | owner / question.answer | `{operation_id,params:{operation_id,decision_id,expected_revision,answer}}` | dashboard action outcome |
@@ -217,6 +218,30 @@ exact BootstrapAck on `/packets`. The existing AQ acknowledgment receipt is
 required; neither acknowledgment settles the original task or result. Any
 settlement of the predecessor's result stays a `suspended` hold.
 
+### Read the agent acknowledgment receipt
+
+The agent talks to AQ directly, so the worker obtains AQ's receipt from
+POST `/v1/worker/lifecycle/continuation/acknowledgment`. The request is the
+exact `continuation` ContinuationRef and the `successor` Binding from the
+attachment (`acknowledgment_query`). The response (`continuation_acknowledgment`)
+is `{"acknowledgment_receipt": ArtifactRef}`, the `acknowledgment_receipt` of
+the `continuation_acknowledged` response AQ recorded on `/v1/agent/waits/ack`
+for that attachment's admission UUID and continuation, or an explicit
+`{"acknowledgment_receipt": null}` while the agent has not acknowledged (also
+for the handoff successor before attachment). Put the returned receipt
+unchanged in the BootstrapAck's `acknowledgment_receipt`; poll again while it
+is null. The read changes nothing and is safe to repeat, including after the
+BootstrapAck has been recorded.
+
+Only the node holding the successor attempt may read, with the node credential
+or a delegated permit for that attempt and session (RunnerOperation Observe).
+The Binding must equal the current authority binding, and the continuation
+must be attached to exactly that Binding (or, before attachment, handed off to
+that attempt). A foreign node, a stale or different Binding (including the
+predecessor's) is 403; an unknown continuation is 404; a ContinuationRef whose
+generation or wait differs from the suspension is 409. A refusal never carries
+a receipt.
+
 `/v1/execution/permits` is the deployed equivalent backing
 `SuccessorCredentials::issue`. The request uses the successor's native attempt,
 exact manifest digest, machine boot UUID and local boot-clock milliseconds.
@@ -237,8 +262,8 @@ query/JSON extraction may use its ordinary 4xx rejection body. Retry uncertain
 mutations with identical identifiers and bytes; never interpret an error or
 transport timeout as a successful receipt. Packets are bounded by the existing
 65536-byte lifecycle limit, effects/permits by 16384 bytes. Successful lifecycle
-packet, directive, continuation lookup, attachment and retained fetch responses
-use `Cache-Control: no-store`.
+packet, directive, continuation lookup, attachment, acknowledgment receipt and
+retained fetch responses use `Cache-Control: no-store`.
 
 Focused runtime fixtures:
 
@@ -257,7 +282,12 @@ Focused runtime fixtures:
   successor that looks up the continuation UUID before attaching. The fixture
   also covers lookup on an ordinary admitted launch and refusals for ungranted,
   unknown and mismatched bindings. Separate cases cover retained parking
-  without a stop and a stop without retained parking.
+  without a stop and a stop without retained parking. Its
+  `hibernation/acknowledgment.rs` reads the acknowledgment receipt as null
+  before attachment and before the agent's `/v1/agent/waits/ack`, then reads
+  the recorded receipt and sends the exact BootstrapAck on `/packets`; a
+  foreign node, stale continuation and binding generations, an unknown
+  continuation and the predecessor's binding are refused.
 * `crates/aq-server/tests/it_profiled/profiled_results/waits.rs`: sealed
   checkpoint/parking/continuation/BootstrapAck replay and stale-generation
   rejection. These older fixtures use synthetic retention and successor
@@ -278,3 +308,15 @@ fence when reconciling effects.
   their v1 formats. The existing attachment route remains the owner of
   attachment creation. This change unblocks aq-worker task
   `3f537b16-95e8-5fd3-93b9-fc70fff3a266`.
+- **Agent acknowledgment receipt read (2026-12-28).** Added POST
+  `/v1/worker/lifecycle/continuation/acknowledgment` with the new
+  `acknowledgment_query` and `continuation_acknowledgment` messages, so the
+  bound successor worker can obtain AQ's `/v1/agent/waits/ack` receipt and
+  send the exact BootstrapAck. A separate read route keyed by the continuation
+  was chosen over a `bootstrap_ack` field on `directives`: every v1 message
+  denies unknown fields, so a new directives field would break consumers that
+  decode the published `directives` schema strictly, while a new route leaves
+  all existing payloads unchanged. Keying it by the exact ContinuationRef and
+  successor Binding also lets the route refuse stale generations and other
+  bindings explicitly, as attachment does. Additive and backward compatible;
+  the aq-worker consumer is a separate task.
