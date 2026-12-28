@@ -38,6 +38,13 @@ enum Command {
         #[arg(long, env = "AQ_VAULT_DIR")]
         vault: Option<PathBuf>,
     },
+    /// Capture and verify the host updater's pre-upgrade LFS references.
+    CaptureUpgradeSources {
+        #[arg(long, env = "AQ_VAULT_DIR")]
+        vault: PathBuf,
+        #[arg(long)]
+        backup: uuid::Uuid,
+    },
     /// Onboard a GitHub repository (D2): central aq-git binding, retained
     /// default-branch base, profile pre-check and project binding. The request
     /// JSON is the `POST /api/repositories/onboard` body; re-running the same
@@ -161,6 +168,9 @@ async fn main() {
         Command::Readiness { vault } => std::process::exit(readiness(vault).await),
         Command::DependencyReadiness { vault } => {
             std::process::exit(readiness_at(vault, "/dependency-readyz").await)
+        }
+        Command::CaptureUpgradeSources { vault, backup } => {
+            capture_upgrade_sources(vault, backup).await
         }
         Command::OnboardRepository {
             vault,
@@ -422,11 +432,31 @@ async fn connect(vault: &std::path::Path) -> anyhow::Result<(aq_server::config::
     connect_as(vault, false).await
 }
 
-/// `read_only`: connect without migrating, in read-only sessions.
 async fn connect_as(
     vault: &std::path::Path,
     read_only: bool,
 ) -> anyhow::Result<(aq_server::config::Config, Store)> {
+    let (config, opts) = connection(vault)?;
+    let store = if read_only {
+        Store::connect_read_only(opts).await
+    } else {
+        Store::connect_with(opts).await
+    }
+    .context("cannot connect to the database")?;
+    Ok((config, store))
+}
+
+async fn capture_upgrade_sources(vault: PathBuf, backup: uuid::Uuid) -> anyhow::Result<()> {
+    let (config, opts) = connection(&vault)?;
+    let store = Store::connect_for_source_backup(opts).await?;
+    aq_server::source_retention::capture_upgrade_backup(config, store, backup)
+        .await
+        .context("upgrade LFS backup error")
+}
+
+fn connection(
+    vault: &std::path::Path,
+) -> anyhow::Result<(aq_server::config::Config, PgConnectOptions)> {
     let config = load_config(vault)?;
     aq_machine_control::limits::configure(config.workers.limits);
     // Checked before touching the database so a misconfigured production
@@ -444,13 +474,7 @@ async fn connect_as(
         "connecting to database"
     );
     // sqlx connection errors do not include the password.
-    let store = if read_only {
-        Store::connect_read_only(opts).await
-    } else {
-        Store::connect_with(opts).await
-    }
-    .context("cannot connect to the database")?;
-    Ok((config, store))
+    Ok((config, opts))
 }
 
 impl Manifest {

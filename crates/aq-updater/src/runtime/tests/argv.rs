@@ -63,19 +63,6 @@ fn assert_service_argv(c: &DockerCli) {
 
 fn assert_database_argv(c: &DockerCli) {
     assert_eq!(
-        strs(&c.backup_argv()),
-        with_prefix(&[
-            "exec",
-            "-T",
-            "postgres",
-            "pg_dump",
-            "-U",
-            "agent_q",
-            "-Fc",
-            "aq_server"
-        ])
-    );
-    assert_eq!(
         strs(&c.state_format_argv()),
         with_prefix(&[
             "exec",
@@ -146,7 +133,6 @@ fn assert_no_image_in_argv(c: &DockerCli) {
         c.provision_database_argv(),
         c.stop_server_argv(),
         c.readiness_argv(),
-        c.backup_argv(),
         c.state_format_argv(),
     ] {
         assert!(

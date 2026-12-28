@@ -518,14 +518,14 @@ async fn lfs_backups_keep_exact_bytes_until_the_final_reference_across_restart()
     assert_eq!(receipt.1, descriptor["manifest_sha256"].as_str().unwrap());
     assert_eq!(receipt.2, 1);
 
-    // Two independent backups share the object; each holds its own handle.
+    // Owner and updater backups share the object through independent handles.
     let now = (state.clock)().timestamp_millis();
     let capture = |backup: Uuid, operation: Uuid| {
         json!({"operation_id":operation,
         "backup_id":backup,"task_id":task,"expires_at_ms":now + 3_600_000})
     };
     let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
-    let (first_op, second_op) = (Uuid::new_v4(), Uuid::new_v4());
+    let first_op = Uuid::new_v4();
     let backups = "/api/source-retention/lfs-backups";
     let (status, captured) = f.owner(backups, capture(first, first_op)).await;
     assert_eq!(status, 200, "{captured}");
@@ -535,8 +535,11 @@ async fn lfs_backups_keep_exact_bytes_until_the_final_reference_across_restart()
     );
     let (status, replay) = f.owner(backups, capture(first, first_op)).await;
     assert_eq!((status, &replay), (200, &captured));
-    let (status, captured) = f.owner(backups, capture(second, second_op)).await;
-    assert_eq!(status, 200, "{captured}");
+    let mut config = (*state.config).clone();
+    config.source_retention = Some(state.source_retention.as_ref().unwrap().config.clone());
+    aq_server::source_retention::capture_upgrade_backup(config, state.store.clone(), second)
+        .await
+        .unwrap();
     let pins: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT backup_id,pin_handle FROM lfs_backup_references WHERE task_id=$1 ORDER BY captured_at_ms,backup_id",
     )

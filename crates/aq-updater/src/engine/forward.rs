@@ -62,7 +62,7 @@ impl<R: Runtime, V: ReleaseVerifier> Engine<R, V> {
             tokio::time::sleep(self.settings.maintenance_drain).await;
         }
 
-        if let Err(detail) = self.back_up_update(&mut cur, &dir).await? {
+        if let Err(detail) = self.back_up_update(&mut cur, &dir, mode).await? {
             return self.conclude(self.op_entry(&cur, Outcome::Aborted, detail), true);
         }
 

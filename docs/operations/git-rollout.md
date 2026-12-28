@@ -4,8 +4,8 @@ Git workspaces X9. This runbook turns on Git LFS and direct child mounts
 (submodules) one stage at a time for one exact candidate. It covers the
 monitoring signals, how to roll back without losing work, and how to restore
 and clean up afterwards. `scripts/git-rollout.py` automates the decisions and
-the drill, and `scripts/test-git-rollout.py` tests it. Both run in the CI job
-`git rollout drill (fixtures)`.
+the drill. CI runs the fixture driver tests and runs each case separately
+against the two-worker image stack.
 
 No new global launch gate exists. Each stage is enabled through mechanisms
 that already exist: worker releases that advertise a capability, aq-git
@@ -18,7 +18,8 @@ gated.
 | --- | --- | --- |
 | X8 report `<report-dir>/sha256-<hex>.json` with `mode: trusted` and the exact candidate digest | real | Yes. Only `pass` passes. |
 | X8 report with `mode: fixture` (the CI fixture run) | synthetic | Never. `gate` lists it under `synthetic`. |
-| `git-rollout.py drill` and its `evidence.json` | synthetic (`mode: fixture`) | Never. It proves the procedure and the driver, not a candidate. |
+| `git-rollout.py drill --backend fixture` | synthetic (`mode: fixture`) | Never. It exercises the procedure and the driver. |
+| `git-rollout.py drill --backend images` | real (`mode: real`, `backend: images`) | Evidence for the server and worker images in the drill. The X8 gate still requires trusted qualification for the candidate. |
 | `handoff-smoke` evidence with `backend: images` (X7 two-worker job) | real for that image build | Only as telemetry in `summary`. |
 | `/api/platform/diagnostics` from a running server | real | Only as telemetry in `summary`. |
 
@@ -171,27 +172,23 @@ finish or be restored stays in place:
 
 ## Upgrade backup
 
-A database dump alone cannot recover an unpublished Git object. Back up the
-database and the sources together:
+The updater captures LFS source references while the installed server is in
+maintenance. It uses the server operations behind
+`POST /api/source-retention/lfs-backups` and
+`POST /api/source-retention/lfs-backups/{backup}/restore` to retain and verify
+the current receipts, including unpublished checkpoints and read-only and
+pinned-child sources. The UUID in the dump name identifies those references.
 
-1. The updater takes its pre-upgrade `pg_dump` as usual
-   ([automated-deploy.md](automated-deploy.md), step 4).
-2. For every task with live LFS custody (in-flight checkpoints, read-only and
-   pinned-child sources), capture source references under the same backup
-   identity, with an expiry no earlier than the dump's retention:
-   `POST /api/source-retention/lfs-backups`
-   `{"operation_id","backup_id","task_id","expires_at_ms"}`. Each reference
-   holds its own retention handle on the exact revision
-   (`source_retention/lfs/backup.rs`).
-3. Verify before upgrading:
-   `POST /api/source-retention/lfs-backups/{backup}/restore` rechecks each
-   exact source and reads every object back with its size and SHA-256. A
-   failure names the repository and the object.
-4. Upgrade only after step 3 succeeds. Retention policy does not change.
+A PostgreSQL snapshot check requires a verified reference for every live
+receipt in the dump. If custody is unavailable or a new live receipt arrived
+during capture, the updater abandons the upgrade before replacing the server.
+Retry the update when custody is available. An updater-managed dump retains
+its LFS references until the updater discards it.
 
-The updater does not capture source references itself (see Pending below).
-The drill's `upgrade-backup-restore` case refuses an upgrade on a dump-only
-backup and names the unpublished head it could not cover.
+Restoring the dump restores its reference rows automatically. Keep the
+installation's central aq-git storage available to serve the referenced
+objects. To inspect a restored backup, call the owner restore route with the
+UUID from the dump name.
 
 ## Restore and final-consumer cleanup
 
@@ -255,14 +252,31 @@ The server rules this drill models are covered by Rust tests that run in the
 - `source_retention::child_pins::parent_restore_requires_exact_child_receipt_and_asset_after_restart`,
   which needs the protected aq-git and is `#[ignore]` in CI
 
-## Pending (not proven here)
+## Image drill
 
-- Live qualification of every stage for a real candidate. This needs X8's
-  trusted environment (App installation, grants, central LFS URL, the M10
-  checkpoint scenario and a Docker Desktop runner). Until then `gate` returns
-  `pending` for every feature stage.
-- An image-level drill of LFS and child mounts on the two-worker stack. The
-  stack serves plain repositories only, and its job is over its time budget.
-  Child-first delivery (M10) and LFS editing (L11) are landing separately.
-- The updater does not capture or verify LFS source references in its
-  pre-upgrade step. Today this is the operator step in Upgrade backup.
+```sh
+python3 scripts/git-rollout.py drill --backend images --case cold-restore --evidence-dir /tmp/rollout-live
+```
+
+The full image command with `--case staged-rollout` runs every stage on one
+stack. To stay within 15 minutes per job, hosted CI requires all three parts
+on separate stacks. `staged-readers` covers ordinary work and the LFS hold
+until a capable reader starts. `staged-pins` moves from one to six children.
+`staged-mixed` verifies the LFS parent and child together. Each name works
+with `--backend images --case`.
+
+Hosted CI loads the worker, server and Graph images from the LFS custody build
+jobs. Each case gets its own PostgreSQL database and two enrolled workers, and
+uploads its evidence under `git-rollout-<case>`. For the upgrade and cold
+restore cases, set `AQ_ROLLOUT_UPDATER` to the executable built with
+`cargo build --locked -p aq-updater --features test-verifier`. The updater
+verifies a manifest signed with a disposable key and installs the image
+served by the local registry. The cold restore reinstates the database dump
+before starting a worker with empty
+caches and with the original worker and upstream offline.
+
+The image drill uses worker registrations, actual grants and checkpoints,
+child mapping changes, a server restart, and the server's backup expiry
+sweep. The fixture suite also exercises accelerated retry schedules and
+injected fault cases. Live GitHub App access and Docker Desktop qualification
+still come from X8's trusted environment.

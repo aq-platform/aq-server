@@ -3,6 +3,7 @@
 //! `DockerCli` implements it with the `docker` CLI.
 
 mod diagnostics;
+mod lfs_backup;
 mod process;
 mod release_env;
 mod release_image;
@@ -54,8 +55,11 @@ pub trait Runtime: Send + Sync {
     async fn pull(&self, image: &str) -> RuntimeResult<()>;
     async fn image_labels(&self, image: &str) -> RuntimeResult<HashMap<String, String>>;
     async fn free_bytes(&self, path: &Path) -> RuntimeResult<u64>;
-    /// Write a consistent database backup to `dest`; returns its size.
-    async fn backup(&self, dest: &Path) -> RuntimeResult<u64>;
+    /// Write a consistent database backup with source custody to `dest`.
+    async fn backup(&self, dest: &Path, helper_image: &str) -> RuntimeResult<u64>;
+    async fn release_backup_sources(&self, _path: &Path) -> RuntimeResult<()> {
+        Ok(())
+    }
     /// Replace the database with `src`. Only called with the server stopped.
     async fn restore(&self, src: &Path) -> RuntimeResult<()>;
     /// Start (or replace) the server container with `image`. Also records
@@ -268,18 +272,6 @@ impl DockerCli {
             sql,
         ])
     }
-    pub fn backup_argv(&self) -> Vec<OsString> {
-        self.compose_argv(&[
-            "exec",
-            "-T",
-            SERVICE_POSTGRES,
-            "pg_dump",
-            "-U",
-            DB_ADMIN,
-            "-Fc",
-            SERVER_DB,
-        ])
-    }
     /// Drop, create, then `pg_restore` (fed the dump on stdin).
     pub fn restore_argvs(&self) -> [Vec<OsString>; 3] {
         [
@@ -377,6 +369,58 @@ impl DockerCli {
     }
     pub fn rm_argv(&self, name: &str) -> RuntimeResult<Vec<OsString>> {
         Ok(os(&["rm", "-f", fetch_container(name)?]))
+    }
+
+    async fn provision_backup_database(&self) -> RuntimeResult<()> {
+        // Before the dump: on a fresh host the server's database does not
+        // exist until it is provisioned.
+        self.compose(
+            "docker compose run server-db-init",
+            self.provision_database_argv(),
+            CMD_TIMEOUT,
+        )
+        .await
+        .map(drop)
+    }
+
+    async fn dump(&self, dest: &Path, argv: Vec<OsString>) -> RuntimeResult<u64> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use tokio::io::AsyncWriteExt;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dest)
+            .map_err(|e| failed(format!("cannot create backup {}: {e}", dest.display())))?;
+        let result = async {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| failed(format!("cannot set the mode of {}: {e}", dest.display())))?;
+            let mut out = tokio::fs::File::from_std(file);
+            let (status, stderr, n) = self
+                .exec_into(
+                    Invocation::new("pg_dump", argv, BACKUP_TIMEOUT),
+                    &mut out,
+                    None,
+                )
+                .await?;
+            if !status.success() {
+                return Err(failed(failure_text("pg_dump", &status, &stderr, true)));
+            }
+            if n == 0 {
+                return Err(failed("pg_dump produced no output"));
+            }
+            let sync = |e: std::io::Error| failed(format!("cannot sync {}: {e}", dest.display()));
+            out.flush().await.map_err(sync)?;
+            out.sync_all().await.map_err(sync)?;
+            fsync_parent(dest).map_err(sync)?;
+            Ok(n)
+        }
+        .await;
+        if result.is_err() {
+            // This call created the file (create_new): remove the partial dump.
+            let _ = std::fs::remove_file(dest);
+        }
+        result
     }
 
     // --------------------------------------------------------- execution
@@ -495,52 +539,13 @@ impl Runtime for DockerCli {
         Ok((st.blocks_available() as u64).saturating_mul(st.fragment_size() as u64))
     }
 
-    async fn backup(&self, dest: &Path) -> RuntimeResult<u64> {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        use tokio::io::AsyncWriteExt;
-        // Before the dump: on a fresh host the server's database does not
-        // exist until it is provisioned.
-        self.compose(
-            "docker compose run server-db-init",
-            self.provision_database_argv(),
-            CMD_TIMEOUT,
-        )
-        .await?;
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(dest)
-            .map_err(|e| failed(format!("cannot create backup {}: {e}", dest.display())))?;
-        let result = async {
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| failed(format!("cannot set the mode of {}: {e}", dest.display())))?;
-            let mut out = tokio::fs::File::from_std(file);
-            let (status, stderr, n) = self
-                .exec_into(
-                    Invocation::new("pg_dump", self.backup_argv(), BACKUP_TIMEOUT),
-                    &mut out,
-                    None,
-                )
-                .await?;
-            if !status.success() {
-                return Err(failed(failure_text("pg_dump", &status, &stderr, true)));
-            }
-            if n == 0 {
-                return Err(failed("pg_dump produced no output"));
-            }
-            let sync = |e: std::io::Error| failed(format!("cannot sync {}: {e}", dest.display()));
-            out.flush().await.map_err(sync)?;
-            out.sync_all().await.map_err(sync)?;
-            fsync_parent(dest).map_err(sync)?;
-            Ok(n)
-        }
-        .await;
-        if result.is_err() {
-            // This call created the file (create_new): remove the partial dump.
-            let _ = std::fs::remove_file(dest);
-        }
-        result
+    async fn backup(&self, dest: &Path, helper_image: &str) -> RuntimeResult<u64> {
+        self.provision_backup_database().await?;
+        self.back_up_database_and_sources(dest, helper_image).await
+    }
+
+    async fn release_backup_sources(&self, path: &Path) -> RuntimeResult<()> {
+        self.release_lfs_backup(path).await
     }
 
     async fn restore(&self, src: &Path) -> RuntimeResult<()> {

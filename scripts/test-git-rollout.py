@@ -58,6 +58,98 @@ def decisions(doc):
     return {s["stage"]: s["decision"] for s in doc["stages"]}
 
 
+class UpdaterFixture(unittest.TestCase):
+    def test_child_binding_shares_custody_without_scheduling_parent_tasks(self):
+        import git_rollout_live as live
+        from types import SimpleNamespace
+        backend = live.Backend("staged-pins")
+        backend.server = "http://localhost"
+        backend.dev = SimpleNamespace(PROJECT="parent")
+        calls = []
+        def http(url, body=None):
+            calls.append((url, body))
+            return 200, {"binding": {"ceilings": {"permissions": []}}}
+        backend.http = http
+        backend.bind_child("repo", "child", "source")
+        self.assertEqual(calls[1][1]["binding"]["ceilings"]["permissions"],
+                         [{"operation": "workspace.share.read", "scope_reference": "project:parent"}])
+        self.assertEqual([url for url, _ in calls if url.endswith("/pause")],
+                         ["http://localhost/api/projects/child/pause"])
+
+    def test_child_policies_keep_the_pinned_handle_after_main_advances(self):
+        import git_rollout_live
+        import tomllib
+        with tempfile.TemporaryDirectory() as work:
+            backend = git_rollout_live.Backend("cold-restore")
+            backend.base = Path(work)
+            policy = backend.base / "intelligence.toml"
+            policy.write_text("[profiled_execution]\nrevision = 1\nprojects = []\n")
+            backend.compose = lambda *args, **kwargs: "a" * 40
+            backend.git_rpc = lambda *args, **kwargs: None
+            backend.bind_child = lambda *args: None
+            backend.retain_main = lambda repository: ("a" * 40, repository)
+            children = backend.children(2)
+            projects = tomllib.loads(policy.read_text())["profiled_execution"]["projects"]
+            self.assertEqual(len(projects), 2)
+            for child, project in zip(children, projects):
+                self.assertEqual(project["project_id"], child["project"])
+                self.assertEqual(project["source"]["object"]["hex"], child["head"])
+                self.assertEqual(project["retention_handle"], child["repository"])
+
+    def test_hosted_partitions_require_every_live_stage(self):
+        import git_rollout_live as live
+        import re
+        workflow = (live.hs.ROOT / ".github/workflows/ci.yml").read_text().split("  git-rollout-live:", 1)[1]
+        selected = re.search(r"case: \[(.*?)\]", workflow)[1].split(", ")
+        self.assertCountEqual(selected, [case.name for case in live.CASES + live.PARTITIONS
+                                         if case.name != "staged-rollout"])
+        self.assertEqual([case.name for case in live.PARTITIONS],
+                         ["staged-readers", "staged-pins", "staged-mixed"])
+        for name in selected:
+            self.assertEqual(live.hs.select(live.CASES + live.PARTITIONS, [name], require_all=False)[0].name, name)
+
+    def test_legacy_profile_claims_only_its_remaining_features(self):
+        import git_rollout_live
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as work:
+            backend = git_rollout_live.Backend("staged-rollout")
+            backend.base = Path(work)
+            backend.nodes["one"] = SimpleNamespace(home=Path(work), config_dir=Path(work))
+            path = Path(work) / "native.json"
+            caps = [{"id": name, "version": 1} for name in ("submodule_v1", "lfs_v1")]
+            path.write_text(json.dumps({"capabilities": caps, "node_git": {}}))
+            backend.runtime_profile({"name": "one"}, lfs_enabled=False)
+            native = json.loads(path.read_text())
+            self.assertEqual(native["capabilities"], caps[:1])
+            self.assertTrue(native["node_git"]["git"].endswith("git-without-lfs"))
+
+    def test_login_import_targets_the_serving_database(self):
+        import git_rollout_live
+        for case, database, secret in [
+            ("cold-restore", "aq_server", "server_database_password"),
+            ("upgrade-backup-restore", "aq_server", "server_database_password"),
+            ("final-backup-expiry", "agent_q", "postgres_password"),
+        ]:
+            backend = git_rollout_live.Backend(case)
+            calls = {}
+            backend.compose = lambda *args, label, **kwargs: calls.update({label: args[-1]})
+            backend.import_login()
+            self.assertIn(f"postgres://{database}@postgres:5432/{database};", calls["login-import"])
+            self.assertIn(f"/run/secrets/{secret})", calls["login-import"])
+
+    def test_engine_uses_the_updater_database_with_distinct_roles(self):
+        import git_rollout_live
+        with tempfile.TemporaryDirectory() as work:
+            git_rollout_live.updater_playbooks(Path(work))
+            engine = (Path(work) / "updater-engine.sh").read_text()
+            volumes = (Path(work) / "updater-volumes.sh").read_text()
+            self.assertIn("-U agent_q -d aq_server", engine)
+            self.assertIn("-U aq_playbook -d aq_server", engine)
+            self.assertIn("GRANT CONNECT, CREATE ON DATABASE aq_server TO aq_playbook", engine)
+            self.assertNotIn("-d agent_q", engine)
+            self.assertIn("user=aq_playbook dbname=aq_server ", volumes)
+
+
 class Gate(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()

@@ -135,6 +135,21 @@ def conclude(conclusion):
         time.sleep(10)
 
 
+def rollout_probe(socket, work, spec):
+    read = inventory(work, spec)
+    (work / "rollout-result.txt").write_text("Verified rollout workspace.\n")
+    commit = record(socket, "Verify the rollout workspace")
+    observe("rollout", files=read, checkpoint=commit)
+    while not Path("/tmp/aq-rollout-finish").exists():
+        time.sleep(1)
+    conclude("Outcome: done\nChanges: rollout-result.txt")
+
+
+def inventory(work, spec):
+    return {path: hashlib.sha256((work / path).read_bytes()).hexdigest()
+            for path in json.loads(spec.read_text())}
+
+
 def main():
     if sys.argv[1:] == ["--version"]:
         print(VERSION)
@@ -148,6 +163,9 @@ def main():
     import child_pin_fixture as pins
     if (work / pins.MANIFEST).exists():
         child_pin(socket, work, pins)
+    probe = work / "notes/rollout-probe.json"
+    if probe.is_file():
+        rollout_probe(socket, work, probe)
     # A sibling CI case starts with this marker and a plain, asset-free base.
     # Leave X7's plain handoff protocol unchanged.
     from lfs_custody_fixture import (MARKER as LFS_MARKER, PATH as LFS_PATH, PUBLICATION_MARKER, facts, history,
@@ -155,15 +173,17 @@ def main():
     if (work / PUBLICATION_MARKER).exists():
         publication(work, lambda message: record(socket, message), observe, conclude)
     if (work / LFS_MARKER).exists():
+        pins = work / "notes/rollout-pins.json"
+        children = {"children": inventory(work, pins)} if pins.is_file() else {}
         if (work / LFS_PATH).exists():
             expected = facts(versions()[0])
             actual = facts((work / LFS_PATH).read_bytes())
             if actual != expected:
                 raise RuntimeError("cold worker did not materialize the retained asset")
-            observe("lfs-successor", materialized=actual)
+            observe("lfs-successor", materialized=actual, **children)
         else:
             saved = history(work, lambda message: record(socket, message))
-            observe("lfs-first", **saved)
+            observe("lfs-first", **saved, **children)
         while True:
             time.sleep(10)
     if not (work / MARKER).exists():

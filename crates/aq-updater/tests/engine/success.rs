@@ -47,7 +47,7 @@ async fn successful_update_a_to_b() {
     assert!(name.ends_with(&format!("-{A}-{B}.dump")), "{name}");
     assert_eq!(
         name.len(),
-        "20261030T120000Z".len() + format!("-{A}-{B}.dump").len(),
+        "20261030T120000Z-lfs-".len() + 32 + format!("-{A}-{B}.dump").len(),
         "{name}"
     );
     assert_eq!(h.dumps().len(), 2, "first-install backup plus this one");

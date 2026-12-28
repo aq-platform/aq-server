@@ -186,7 +186,7 @@ class Selection(unittest.TestCase):
 
         self.assertEqual(check(jobs).returncode, 0)
         for job in ("lfs-custody", "lfs-publication", "child-pin-custody", "lint-features", "checkpoint-handoff",
-                    "git-qualification", "git-rollout"):
+                    "git-qualification", "git-rollout", "git-rollout-live"):
             for state in ("failure", "skipped", "cancelled", None):
                 with self.subTest(job=job, state=state):
                     changed = {name: dict(value) for name, value in jobs.items()}
@@ -208,7 +208,7 @@ class Selection(unittest.TestCase):
                 if scope != "docs":
                     selected.update({"lint-features", "git-qualification", "git-rollout", "worker-image"})
                 if scope == "full" or images == "true":
-                    selected.update({"lfs-custody", "lfs-publication", "child-pin-custody"})
+                    selected.update({"lfs-custody", "lfs-publication", "child-pin-custody", "git-rollout-live"})
                 states = {name: {"result": "success" if name in selected else "skipped", "outputs": {}}
                           for name in needs}
                 states["postgres-only"]["outputs"] = {"scope": scope, "images": images}

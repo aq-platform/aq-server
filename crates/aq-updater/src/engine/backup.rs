@@ -1,6 +1,6 @@
 //! Backup space checks and retention.
 
-use super::{Check, Engine, rt};
+use super::{Check, Engine, Mode, rt};
 use crate::journal::InFlight;
 use crate::runtime::Runtime;
 use crate::verify::ReleaseVerifier;
@@ -99,11 +99,11 @@ fn create_backup_dir(dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("cannot create {}: {e}", dir.display()))
 }
 
-async fn take_backup<R: Runtime>(runtime: &R, dir: &Path, dest: &Path) -> Check<u64> {
+async fn take_backup<R: Runtime>(runtime: &R, dir: &Path, dest: &Path, helper: &str) -> Check<u64> {
     if let Err(e) = create_backup_dir(dir) {
         return Ok(Err(e));
     }
-    rt(runtime.backup(dest).await)
+    rt(runtime.backup(dest, helper).await)
 }
 
 pub(super) async fn initial_space_check<R: Runtime>(
@@ -136,14 +136,20 @@ pub(super) async fn post_pull_space_check<R: Runtime>(runtime: &R, dir: &Path) -
 }
 
 impl<R: Runtime, V: ReleaseVerifier> Engine<R, V> {
-    pub(super) async fn back_up_update(&mut self, cur: &mut InFlight, dir: &Path) -> Check {
+    pub(super) async fn back_up_update(
+        &mut self,
+        cur: &mut InFlight,
+        dir: &Path,
+        mode: Mode,
+    ) -> Check {
         // BackedUp: the path is persisted before the dump starts.
         let from = self
             .active_version()
             .map_or_else(|| "none".to_string(), |v| v.to_string());
         let dest = dir.join(format!(
-            "{}-{from}-{}.dump",
+            "{}-lfs-{}-{from}-{}.dump",
             next_stamp(dir),
+            cur.request_id.simple(),
             cur.target.version
         ));
         // Checked before the path is journaled: the in-flight backup (which
@@ -157,8 +163,12 @@ impl<R: Runtime, V: ReleaseVerifier> Engine<R, V> {
         }
         cur.backup = Some(dest.clone());
         self.set_step(cur, Step::BackedUp)?;
-        if let Err(e) = take_backup(&self.runtime, dir, &dest).await? {
-            self.remove_backup(Some(&dest));
+        let helper = match (mode, &self.journal.state().active) {
+            (Mode::RestorePrevious, Some(active)) => &active.images.server,
+            _ => &cur.target.images.server,
+        };
+        if let Err(e) = take_backup(&self.runtime, dir, &dest, helper).await? {
+            self.remove_backup(Some(&dest)).await;
             let detail = format!(
                 "backup failed, update abandoned before replacement{}: {e}",
                 self.active_version()
@@ -166,38 +176,77 @@ impl<R: Runtime, V: ReleaseVerifier> Engine<R, V> {
             );
             return Ok(Err(detail));
         }
-        self.prune_backups(&dest);
+        self.prune_backups(&dest).await;
         Ok(Ok(()))
     }
 
-    pub(super) fn remove_backup(&self, path: Option<&Path>) {
+    pub(super) async fn remove_backup(&mut self, path: Option<&Path>) {
         let Some(p) = path else { return };
         if self.journal.state().active_backup.as_deref() == Some(p) {
             return;
         }
-        match std::fs::remove_file(p) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                tracing::warn!(path = %p.display(), error = %e, "cannot remove partial backup")
+        // Make the dump unavailable before dropping its pins. Keep a marker
+        // until the release commits so a failed cleanup can be retried.
+        let discarded = p.with_extension("discarded");
+        let retired = match std::fs::rename(p, &discarded) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Capture can fail before the dump exists.
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&discarded)
+                    .map(drop)
             }
+            Err(e) => Err(e),
+        };
+        match retired {
+            Ok(()) => {}
+            Err(e) => {
+                tracing::warn!(path = %p.display(), error = %e, "cannot remove backup");
+                return;
+            }
+        }
+        self.release_discarded(&discarded).await;
+    }
+
+    async fn release_discarded(&mut self, path: &Path) {
+        let result = async {
+            if let Some(parent) = path.parent() {
+                std::fs::File::open(parent)?.sync_all()?;
+            }
+            self.runtime
+                .release_backup_sources(&path.with_extension("dump"))
+                .await?;
+            std::fs::remove_file(path)?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        }
+        .await;
+        if let Err(e) = result {
+            tracing::warn!(path = %path.display(), error = %e, "backup cleanup deferred");
         }
     }
 
     /// Keep the newest `backups_keep` dumps; never delete `active_backup` or
     /// the in-flight backup.
-    fn prune_backups(&self, in_flight: &Path) {
-        let protected = self.journal.state().active_backup.as_deref();
+    async fn prune_backups(&mut self, in_flight: &Path) {
+        let protected = self.journal.state().active_backup.clone();
+        if let Ok(entries) = std::fs::read_dir(&self.settings.backup_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() && path.extension().is_some_and(|ext| ext == "discarded") {
+                    self.release_discarded(&path).await;
+                }
+            }
+        }
         for p in dumps(&self.settings.backup_dir)
             .into_iter()
             .skip(self.settings.backups_keep)
         {
-            if p == in_flight || Some(p.as_path()) == protected {
+            if p == in_flight || Some(p.as_path()) == protected.as_deref() {
                 continue;
             }
-            if let Err(e) = std::fs::remove_file(&p) {
-                tracing::warn!(path = %p.display(), error = %e, "cannot prune backup");
-            }
+            self.remove_backup(Some(&p)).await;
         }
     }
 }

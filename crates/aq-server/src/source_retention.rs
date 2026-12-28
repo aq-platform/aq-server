@@ -159,6 +159,22 @@ pub fn admin_routes() -> Router<AppState> {
         )
         .layer(DefaultBodyLimit::max(16384))
 }
+
+/// Docker host control uses the same capture and restore operations as the
+/// owner routes. It already has database and Git socket access and needs no
+/// human login or exception to the server's maintenance gate.
+pub async fn capture_upgrade_backup(
+    mut config: crate::config::Config,
+    store: crate::store::Store,
+    backup: Uuid,
+) -> anyhow::Result<()> {
+    config.agent_access = None;
+    config.internal_work = None;
+    let state = crate::assemble_state(config, store, reqwest::Client::new(), false).await?;
+    lfs::backup::capture_upgrade(&state, backup)
+        .await
+        .map_err(|error| anyhow::anyhow!("{}", error.to_api_error().message))
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BeginRequest {

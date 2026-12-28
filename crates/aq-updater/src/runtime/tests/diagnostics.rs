@@ -74,7 +74,7 @@ echo 'CONTEXT:  COPY users, line 1: \"alice@example.com\"' >&2\nexit 1\n",
         c.restore(&dump).await.unwrap_err().to_string(),
         c.stop_server().await.unwrap_err().to_string(),
         c.server_state_format().await.unwrap_err().to_string(),
-        c.backup(&t.path().join("b.dump"))
+        c.backup(&t.path().join("b.dump"), IMAGE)
             .await
             .unwrap_err()
             .to_string(),

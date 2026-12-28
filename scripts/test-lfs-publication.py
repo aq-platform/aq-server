@@ -96,6 +96,18 @@ class ConflictingReturnTests(unittest.TestCase):
 
 
 class ForgeTests(unittest.TestCase):
+    def test_forge_is_in_the_compose_stack_before_startup(self):
+        from unittest.mock import patch
+        backend = driver.ImageBackend()
+        with tempfile.TemporaryDirectory() as directory:
+            backend.work = Path(directory)
+            parent = type(backend).__bases__[0]
+            with patch.object(parent, "start_stack") as start:
+                backend.start_stack()
+                start.assert_called_once()
+            backend.compose_overrides.append(backend.work / "logging.yml")
+            self.assertIn(backend.work / "compose.lfs-forge.yaml", backend.compose_overrides)
+
     git_lfs = None
 
     def setUp(self):
