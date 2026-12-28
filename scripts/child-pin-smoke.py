@@ -20,8 +20,8 @@ custody can supply the pins. Cases (all required):
                      successor on worker two from central custody only
   mixed-retained-c   the parent moves the mixed child's pin to C: C's bytes
                      under the child's own read grant, no substitution of A,
-                     revoked share and a missing C object block only that read
-                     and recover on the same assignment
+                     missing C repaired in place, revoked share fenced until
+                     a fresh assignment receives the restored revision
   pins-6-concurrent  six distinct children at A: two attempts build at once on
                      two workers from independent per-attempt snapshots;
                      unchanged pins, parent-only results
@@ -409,20 +409,18 @@ class ImageBackend(lfs.ImageBackend):
     def wait_running(self, task, worker):
         return self.explained(task, lambda: super(ImageBackend, self).wait_running(task, worker))
 
-    def wait_running_any(self, task):
-        return self.explained(task, lambda: self.running_any(task))
+    def refresh_sources(self):
+        # The launch proposal must reference the observation at offer time.
+        # Hydrating six repositories can cross the normal refresh interval.
+        if self.configured and time.monotonic() - self.last_sync >= stack.SYNC_EVERY_S:
+            if self.query("SELECT EXISTS (SELECT 1 FROM execution_attempts a WHERE a.holds_task "
+                          "AND NOT EXISTS (SELECT 1 FROM profiled_phase_execution_grants g "
+                          "WHERE g.attempt_id = a.attempt_id))", label="child-preparing") == "t":
+                return
+        super().refresh_sources()
 
-    def running_any(self, task):
-        def running():
-            rows = self.rows("SELECT json_build_object('attempt_id', a.attempt_id, 'node', a.node_id, "
-                             "'task', a.task_id, 'base', coalesce(g.lease,g.base)) "
-                             "FROM execution_attempts a JOIN delivery_git_grants g USING(attempt_id) "
-                             "JOIN profiled_phase_execution_grants p USING(attempt_id) "
-                             "WHERE a.task_id=:'p0' ORDER BY a.attempt_id", task, label="child-running")
-            if rows:
-                return rows[-1]
-            raise hs.ScenarioError(f"admission: {json.dumps(self.admission(task))[:1500]}")
-        return self.wait(f"task {task} running on any worker", running, stack.RUNNING_S)
+    def drain(self, worker):
+        self.machine_action(worker, "worker.drain")
 
     def started_attempts(self, task):
         """Every attempt that received an execution grant, in order."""
@@ -737,7 +735,8 @@ def mixed_retained_c(ctx):
     b.offline_children()
     ctx.defer("restore child upstreams", b.online_children)
     task = b.task(None, "Mixed child at C: retained bytes, revocation and repair")
-    ctx.defer("retire task", lambda: b.retire_task(task))
+    retired = False
+    ctx.defer("retire task", lambda: None if retired else b.retire_task(task))
     ctx.defer("stop worker-two", lambda: b.quiesce(second))
     b.start(second)
     attempt = b.wait_running(task, second)
@@ -748,13 +747,6 @@ def mixed_retained_c(ctx):
     ctx.equal(b.child_read(second, attempt, 0, "C"), (200, objects["C"]), "C's bytes under the child's own grant")
     ctx.check(b.child_read(second, attempt, 0, "A")[0] in REFUSED_READ, "A cannot be substituted for this assignment")
     ctx.equal(b.retained_read(0, "A"), objects["A"], "A stays in central custody under its own handle")
-    b.set_share(0, False)
-    ctx.defer("restore the child share", lambda: b.set_share(0, True))
-    refused = b.wait_read(second, attempt, 0, "C", want_ok=False)
-    ctx.check(refused["status"] in REFUSED_READ, "a revoked share refuses the child read")
-    b.set_share(0, True)
-    ctx.equal(b.wait_read(second, attempt, 0, "C", want_ok=True)["facts"], objects["C"],
-              "restoring the share recovers the same assignment's read")
     hidden = b.hide_object(0, "C")
     ctx.defer("restore the C object", lambda: b.restore_object(hidden))
     ctx.check(b.child_read(second, attempt, 0, "C")[0] != 200, "a missing C object refuses only that read")
@@ -763,10 +755,33 @@ def mixed_retained_c(ctx):
     for _ in range(2):
         ctx.equal(b.child_read(second, attempt, 0, "C"), (200, objects["C"]), "repair restores C's exact bytes")
     ctx.equal(b.started_attempts(task), [attempt["attempt_id"]], "repair reuses the assignment, no other pickup")
-    handoff = b.graceful_stop(second, attempt)
+    b.set_share(0, False)
+    ctx.defer("restore the child share", lambda: b.set_share(0, True))
+    refused = b.wait_read(second, attempt, 0, "C", want_ok=False)
+    ctx.check(refused["status"] in REFUSED_READ, "a revoked share refuses the child read")
+    b.set_share(0, True)
+    # live.sql fences a grant to its approved project revision. Restoring
+    # permissions is another revision, never a resurrection of old authority.
+    ctx.check(b.child_read(second, attempt, 0, "C")[0] in REFUSED_READ,
+              "restoring permissions cannot revive an obsolete grant")
+    b.quiesce(second)
+    b.retire_task(task)
+    retired = True
+    renewed = b.task(None, "Mixed child at C: restored share under a fresh grant")
+    ctx.defer("retire restored task", lambda: b.retire_task(renewed))
+    # Keep the revoked worker offline. Its stale checkpoint is fenced too.
+    first = b.worker("worker-one")
+    ctx.defer("stop worker-one", lambda: b.quiesce(first))
+    b.start(first)
+    fresh = b.wait_running(renewed, first)
+    check_build(ctx, b.observation(first, "child-first"), parent, first)
+    ctx.equal(b.child_read(first, fresh, 0, "C"), (200, objects["C"]), "fresh grant restores exact C bytes")
+    ctx.equal(b.started_attempts(renewed), [fresh["attempt_id"]], "one pickup after share repair")
+    handoff = b.graceful_stop(first, fresh)
     check_result(ctx, b, handoff["checkpoint_oid"], parent, "C-pinned result")
-    ctx.event("retained_c", attempt=attempt["attempt_id"], read_refused=refused["status"], digest=seen["digest"])
-    record_costs(ctx, b, (second,))
+    ctx.event("retained_c", attempt=attempt["attempt_id"], renewed=fresh["attempt_id"],
+               read_refused=refused["status"], digest=seen["digest"])
+    record_costs(ctx, b, (first, second))
 
 
 def pins_6_concurrent(ctx):
@@ -782,14 +797,18 @@ def pins_6_concurrent(ctx):
     ctx.defer("restore child upstreams", b.online_children)
     for worker in (first, second):
         ctx.equal(b.clear_cache(worker), 0, f"{worker['name']} starts with a cold Git cache")
-    tasks = [b.task(None, f"Six read-only children: concurrent build {n}") for n in (1, 2)]
-    for task in tasks:
+    # One enrolled node may run multiple slots. Leave the first sandbox
+    # running, but close admission there before offering the second build.
+    tasks, attempts = [], []
+    for n, worker in enumerate((first, second), 1):
+        task = b.task(None, f"Six read-only children: concurrent build {n}")
+        tasks.append(task)
         ctx.defer("retire task", lambda task=task: b.retire_task(task))
-    ctx.defer("stop worker-one", lambda: b.quiesce(first))
-    ctx.defer("stop worker-two", lambda: b.quiesce(second))
-    b.start(first)
-    b.start(second)
-    attempts = [b.wait_running_any(task) for task in tasks]
+        ctx.defer("stop " + worker["name"], lambda worker=worker: b.quiesce(worker))
+        b.start(worker)
+        attempts.append(b.wait_running(task, worker))
+        if n == 1:
+            b.drain(worker)
     ctx.equal(len({a["node"] for a in attempts}), 2, "the two builds run on two workers")
     sources = []
     for attempt in attempts:
@@ -854,12 +873,12 @@ def child_refusals(ctx):
 CASES = [
     hs.Case("pins-1-handoff", pins_1_handoff, fixtures=(*smoke.IMAGE_FIXTURE_NAMES, "git", "plain-parent"),
             description="one mixed child at A: build, owner-stop handoff, server restart, cold successor"),
-    hs.Case("mixed-retained-c", mixed_retained_c, fixtures=(*smoke.IMAGE_FIXTURE_NAMES, "git", "plain-parent"),
-            description="mixed child at C: own read grant, no A substitution, revoked share and missing object repair"),
     hs.Case("pins-6-concurrent", pins_6_concurrent, fixtures=(*smoke.IMAGE_FIXTURE_NAMES, "git", "plain-parent"),
             description="six distinct children: concurrent independent builds on two workers"),
     hs.Case("child-refusals", child_refusals, fixtures=(*smoke.IMAGE_FIXTURE_NAMES, "git", "plain-parent"),
             description="unmapped, revoked and tampered children refused before an attempt; one pickup each"),
+    hs.Case("mixed-retained-c", mixed_retained_c, fixtures=(*smoke.IMAGE_FIXTURE_NAMES, "git", "plain-parent"),
+            description="mixed child at C: own read grant, no A substitution, revoked share and missing object repair"),
 ]
 
 

@@ -60,6 +60,7 @@ class Recorded:
             child["main"] = child["pins"]["B"]
         self.mapped = {c["path"] for c in self.children}
         self.shared = set(range(driver.CHILDREN))
+        self.revoked = set()
         self.hidden = set()
         self.online = True
         self.nodes = {}
@@ -162,6 +163,8 @@ class Recorded:
         self.mapped.add(fx.child_path(index))
 
     def set_share(self, index, enabled):
+        if not enabled:
+            self.revoked.update((key, index) for key in self.running)
         (self.shared.add if enabled else self.shared.discard)(index)
 
     def offline_children(self):
@@ -220,10 +223,8 @@ class Recorded:
             self.finish(attempt)
         return attempt
 
-    def wait_running_any(self, task):
-        busy = {a["node"] for a in self.running.values()}
-        worker = next(w for w in self.nodes.values() if w["node_id"] not in busy)
-        return self.wait_running(task, worker)
+    def drain(self, worker):
+        self.calls.append("drain " + worker["name"])
 
     def started_attempts(self, task):
         return list(self.tasks[task]["attempts"])
@@ -284,6 +285,8 @@ class Recorded:
         if not pinned and "substitute" not in self.faults:
             return 403, None
         if index not in self.shared and "open-after-revoke" not in self.faults:
+            return 403, None
+        if index in self.shared and (attempt["attempt_id"], index) in self.revoked and "revived" not in self.faults:
             return 403, None
         if (index, label) in self.hidden and "open-after-missing" not in self.faults:
             return 404, None
@@ -360,16 +363,28 @@ def run(faults=(), args=("--require-all",)):
 
 
 class DriverTests(unittest.TestCase):
+    def test_slow_preparation_preserves_the_offer_observation(self):
+        backend = object.__new__(driver.ImageBackend)
+        backend.configured = True
+        backend.last_sync = -100
+        with patch.object(backend, "query", side_effect=["t", "f"]), patch.object(backend, "profiled") as observe:
+            backend.refresh_sources()
+            observe.assert_not_called()
+            backend.refresh_sources()
+            observe.assert_called_once_with("observe")
+
+
     def test_every_required_case_passes_with_assertions_and_summary(self):
         status, record, output, backend = run()
         self.assertEqual(status, 0, output)
         self.assertEqual([c["id"] for c in record["cases"]],
-                         ["pins-1-handoff", "mixed-retained-c", "pins-6-concurrent", "child-refusals"])
+                         ["pins-1-handoff", "pins-6-concurrent", "child-refusals", "mixed-retained-c"])
         self.assertTrue(all(c["status"] == "passed" and c["assertions"] > 5 for c in record["cases"]))
         self.assertIn("M10B_RUN outcome=passed cases=4", output)
         self.assertEqual(record["backend_identities"]["scenario"], "child-pin/v1")
         self.assertIn("online", backend.calls, "child upstreams are restored by teardown")
         self.assertIn("teardown", backend.calls)
+        self.assertIn("drain worker-one", backend.calls)
 
     def assertFails(self, fault, case, message):
         status, record, output, _ = run({fault})
@@ -419,6 +434,9 @@ class DriverTests(unittest.TestCase):
 
     def test_a_read_open_after_object_loss_fails(self):
         self.assertFails("open-after-missing", "mixed-retained-c", "missing C object")
+
+    def test_restoration_cannot_revive_an_old_grant(self):
+        self.assertFails("revived", "mixed-retained-c", "obsolete grant")
 
     def test_shared_snapshots_fail(self):
         self.assertFails("shared-snapshot", "pins-6-concurrent", "its own read-only snapshot")
