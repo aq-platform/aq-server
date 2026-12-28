@@ -563,6 +563,11 @@ class ImageBackend(stack.ImageBackend):
         # The worker advertises workspace expansion (needed for the read-only
         # secondary) only when its state maps onto the sandbox daemon. Run-native
         # workers share the host with the rootless daemon: an identity mapping.
+        # Registration canonicalizes git_root before the first checkout. A copied
+        # template can still point outside this worker's mapping or at a missing directory.
+        git_root = node.home / "git"
+        git_root.mkdir(mode=0o700, exist_ok=True)
+        document["git_root"] = str(git_root)
         docker = document["executor"]["settings"]["host"]["docker_local"]
         docker["workspace_bind_paths"] = {"worker_root": str(node.home), "daemon_root": str(node.home)}
         path.write_text(json.dumps(document))
