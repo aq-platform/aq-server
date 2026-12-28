@@ -592,7 +592,7 @@ class ImageBackendTest(unittest.TestCase):
 
     def test_images_of_an_earlier_job_are_loaded_only_when_they_are_that_exact_build(self):
         (self.root / "graph.json").write_text(json.dumps({"tag": "built:graph", "image_id": "sha256:one", "inputs": {
-            "revision": "a" * 40, "cargo_profile": "ci-image"}}))
+            "revision": "a" * 40, "cargo_profile": "ci-image", "cargo_features": ""}}))
 
         def load(revision="a" * 40, loaded="sha256:one", directory=str(self.root)):
             backend = stack.ImageBackend({"AQ_HANDOFF_IMAGES_DIR": directory} if directory else {})
