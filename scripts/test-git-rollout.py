@@ -58,6 +58,20 @@ def decisions(doc):
     return {s["stage"]: s["decision"] for s in doc["stages"]}
 
 
+class UpdaterFixture(unittest.TestCase):
+    def test_engine_uses_the_updater_database_with_distinct_roles(self):
+        import git_rollout_live
+        with tempfile.TemporaryDirectory() as work:
+            git_rollout_live.updater_playbooks(Path(work))
+            engine = (Path(work) / "updater-engine.sh").read_text()
+            volumes = (Path(work) / "updater-volumes.sh").read_text()
+            self.assertIn("-U agent_q -d aq_server", engine)
+            self.assertIn("-U aq_playbook -d aq_server", engine)
+            self.assertIn("GRANT CONNECT, CREATE ON DATABASE aq_server TO aq_playbook", engine)
+            self.assertNotIn("-d agent_q", engine)
+            self.assertIn("user=aq_playbook dbname=aq_server ", volumes)
+
+
 class Gate(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()

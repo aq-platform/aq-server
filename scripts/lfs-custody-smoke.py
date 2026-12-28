@@ -568,7 +568,10 @@ class ImageBackend(stack.ImageBackend):
         # workers share the host with the rootless daemon: an identity mapping.
         # Registration canonicalizes git_root before the first checkout. A copied
         # template can still point outside this worker's mapping or at a missing directory.
-        git_root = node.home / "git"
+        state_dir = node.home / "template-state"
+        state_dir.mkdir(mode=0o700, exist_ok=True)
+        document["state_dir"] = str(state_dir)
+        git_root = state_dir / "git"
         git_root.mkdir(mode=0o700, exist_ok=True)
         document["git_root"] = str(git_root)
         docker = document["executor"]["settings"]["host"]["docker_local"]

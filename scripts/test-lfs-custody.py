@@ -559,7 +559,9 @@ class DriverTests(unittest.TestCase):
                 home = str(backend.nodes[worker["name"]].home)
                 root = Path(document["git_root"]).resolve(strict=True)
                 self.assertTrue(root.is_dir())
-                self.assertEqual(root.parent, Path(home).resolve())
+                self.assertEqual(root.parent, Path(document["state_dir"]).resolve(strict=True))
+                self.assertEqual(root.parent.parent, Path(home).resolve())
+                self.assertEqual(root.parent.stat().st_mode & 0o777, 0o700)
                 self.assertNotEqual(str(root), worker["repositories"])
                 self.assertEqual(document["executor"]["settings"]["host"]["docker_local"]["workspace_bind_paths"],
                                  {"worker_root": home, "daemon_root": home})

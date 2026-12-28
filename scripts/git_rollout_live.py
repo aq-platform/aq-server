@@ -21,6 +21,18 @@ CUSTODY_CASES = UPDATER_CASES | {"final-backup-expiry"}
 BACKUPS = "/api/source-retention/lfs-backups"
 
 
+def updater_playbooks(directory):
+    # The engine and AQ share a database. Preserve separate roles and the
+    # default dev stack by overriding only the disposable updater mounts.
+    scripts = hs.ROOT / "scripts"
+    init = (scripts / "dev-playbook-db.sh").read_text()
+    init = init.replace("-d agent_q", "-d aq_server").replace(
+        "GRANT CREATE ON DATABASE agent_q", "GRANT CONNECT, CREATE ON DATABASE aq_server")
+    volumes = (scripts / "dev-init-volumes.sh").read_text().replace("dbname=agent_q ", "dbname=aq_server ")
+    (directory / "updater-engine.sh").write_text(init)
+    (directory / "updater-volumes.sh").write_text(volumes)
+
+
 class Backend(lfs.ImageBackend):
     profiled_code = lfs.profiled_with_capabilities("lfs_v1", "submodule_v1")
 
@@ -66,6 +78,7 @@ class Backend(lfs.ImageBackend):
             path.mkdir(parents=True, mode=0o755)
         # Parent directories are host-only. Only these non-secret spool
         # directories are mounted in the fixture container.
+        updater_playbooks(self.work)
         self.updater_overlay = self.work / "compose.updater.yaml"
         self.updater_overlay.write_text(f"""
 services:
@@ -74,6 +87,14 @@ services:
       POSTGRES_INITDB_ARGS: --auth-local=trust
   server-db-init:
     profiles: !reset []
+  playbook-db-init:
+    depends_on:
+      server-db-init: {{condition: service_completed_successfully}}
+    volumes:
+      - {self.work}/updater-engine.sh:/dev-playbook-db.sh:ro
+  dev-state-init:
+    volumes:
+      - {self.work}/updater-volumes.sh:/dev-init-volumes.sh:ro
   server:
     depends_on:
       server-db-init: {{condition: service_completed_successfully}}
