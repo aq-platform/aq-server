@@ -59,6 +59,26 @@ def decisions(doc):
 
 
 class UpdaterFixture(unittest.TestCase):
+    def test_child_policies_keep_the_pinned_handle_after_main_advances(self):
+        import git_rollout_live
+        import tomllib
+        with tempfile.TemporaryDirectory() as work:
+            backend = git_rollout_live.Backend("cold-restore")
+            backend.base = Path(work)
+            policy = backend.base / "intelligence.toml"
+            policy.write_text("[profiled_execution]\nrevision = 1\nprojects = []\n")
+            backend.compose = lambda *args, **kwargs: "a" * 40
+            backend.git_rpc = lambda *args, **kwargs: None
+            backend.bind_child = lambda *args: None
+            backend.retain_main = lambda repository: ("a" * 40, repository)
+            children = backend.children(2)
+            projects = tomllib.loads(policy.read_text())["profiled_execution"]["projects"]
+            self.assertEqual(len(projects), 2)
+            for child, project in zip(children, projects):
+                self.assertEqual(project["project_id"], child["project"])
+                self.assertEqual(project["source"]["object"]["hex"], child["head"])
+                self.assertEqual(project["retention_handle"], child["repository"])
+
     def test_legacy_profile_claims_only_its_remaining_features(self):
         import git_rollout_live
         from types import SimpleNamespace

@@ -234,7 +234,16 @@ services:
                 "identity": "rollout-" + repository, "mode": "central", "remote_url": remote,
                 "allow_file_transport": True, "allowed_refs": ["refs/heads/main"],
                 "feature_profile": "no_attributes_v1"}}, mutate=True)
-            self.retain_main(repository)
+            pinned, handle = self.retain_main(repository)
+            if pinned != head:
+                raise hs.ScenarioError("retained child differs from the parent pin")
+            # historical() resolves custody from a server sync or the child's
+            # policy. A central Git checkpoint alone is invisible to the server.
+            policy = self.base / "intelligence.toml"
+            policy.write_text(lfs.secondary_policy(policy.read_text(), {
+                "project_id": project, "enabled": True, "priority": 0,
+                "source": {"kind": "immutable", "object": {"format": "sha1", "hex": pinned}},
+                "retention_handle": handle}))
             later = stack.base_script({"pin.txt": f"child {i}: current revision B\n"}, "Child revision B")
             self.compose("exec", "-T", "aq-git", "sh", "-s", input=later.replace(stack.UPSTREAM, remote),
                          label="advance-child-B")
