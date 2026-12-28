@@ -143,7 +143,7 @@ async fn abandoned(c: &Case, attempt: Uuid) -> bool {
 
 /// The owner's task.retry replaces the settled attempt: confirmed, and the
 /// predecessor's claim is released through B4 rather than abandoned.
-async fn retried(c: &Case, attempt: Uuid) {
+pub(super) async fn retried(c: &Case, attempt: Uuid) {
     let task = c.env.lineage.task_id;
     let now = (c.env.env.state.clock)().timestamp_millis() as u64;
     let assessed =
@@ -535,6 +535,8 @@ async fn an_expired_execution_deadline_settles_a_handed_off_stopped_attempt() {
     assert_eq!(settled["trigger"], "execution_deadline_expired", "{view}");
     assert_eq!(settled["effects_disposition"], "reconciled", "{view}");
     assert_eq!(settled["source_disposition"], "input_export", "{view}");
+    // It stopped before its deadline: no typed `deadline_expired` result.
+    assert!(settled["evidence"]["deadline_expired"].is_null(), "{view}");
     assert_eq!(
         stopped_settlement::settle(&state, attempt).await.unwrap(),
         Settlement::Unchanged

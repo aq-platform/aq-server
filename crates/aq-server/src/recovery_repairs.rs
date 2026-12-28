@@ -623,7 +623,17 @@ async fn dispatch(
     .await
     .map_err(db)?
     .rows_affected();
-    if updated == 1 {
+    // A repair stages a workspace creation only for its sibling projects
+    // (`repair_workspace_projects`); with none there is nothing to finish.
+    let staged: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM task_workspace_creations WHERE home_project_id=$1 AND task_id=$2)",
+    )
+    .bind(project)
+    .bind(task_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db)?;
+    if updated == 1 && staged {
         creation::finish(&mut tx, project, task_id, true, creation::Journal::Human).await?;
     }
     tx.commit().await.map_err(db)?;

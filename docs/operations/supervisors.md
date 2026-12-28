@@ -110,6 +110,21 @@ A `returns_exhausted` hold is also announced once its count is under
 `project.<id>.delivery.max_returns`. `task.retry` on a held result runs delivery again
 without starting an agent.
 
+When the held result's required checks failed on a head that does not
+contain the current head of the protected target (main moved after the
+checks ran, for example to fix a flaky smoke test), the rerun does not read
+those old results again. Its check wait merges current main into the task
+branch as a new commit (GitHub's branch update; no force-push, and the
+retained commit is not rewritten) and waits for the required checks on that
+new head. Green checks go on to the merge queue and settlement like any green
+result. Failed checks hold the result again, and the hold names the new head
+and the failed checks. If main does not merge in, nothing is resolved: the
+wait answers `conflict`, delivery returns the task to its agent with
+`update_from_main`, and a task comment names main's head, the retained commit
+and the conflicting paths. The retained result and its branch are unchanged.
+Checks that ran on a head that already contains main's head are read as
+before. Details: [stale checks after a retry](retained-publication-recovery.md#a-retry-whose-recorded-checks-predate-main).
+
 For longer repairs, link a real prerequisite with `task.dependency.add` in the
 same project or `task.dependency.cross_project.add` for another project. Both
 accept a task held by a stopped or finished attempt, including `result_ready`
@@ -139,7 +154,12 @@ thing the pause or hold waits for:
 AQ checks each waiting pause and hold:
 
 - `merge`: delivery has recorded the merge of that pull request, or of that
-  task's pull request.
+  task's pull request. For a pause, when delivery has recorded none, AQ reads
+  the forge: a named pull request merged into the protected base ends the
+  pause. When the paused task's own pull request merged at exactly its
+  retained head, AQ first records that merge for the result (as
+  `result.delivery.merged` would), and the task completes from it once the
+  pause has ended.
 - `deploy`: that merge commit, or the named commit, is the deployed server
   commit or one of its ancestors. This covers the server's own repository
   (`[host_control].repository`); a worker or central Git rollout is not seen.
@@ -147,7 +167,16 @@ AQ checks each waiting pause and hold:
 
 When it has happened AQ ends the pause (with a comment on the task) or
 withdraws the hold, and the task continues. `task.resume` and
-`task.delivery.withdraw` still end one earlier. A pause or hold without
+`task.delivery.withdraw` still end one earlier. `task.resume` reads the same
+merge first: a task whose retained result is already merged is completed from
+the merge and offered to no new attempt. A recorded merge of a retained result
+always keeps that result from a replacement attempt, unless delivery itself
+returned it, so its stopped attempt is never released to a duplicate offer.
+`result.delivery.merged` is then not needed; when it is still sent for that
+result, it is answered from the merge AQ recorded (`verdict: recorded`)
+rather than refused. `attempt.settle_external` is not needed either: the
+merge has already completed the task and released the attempt's claim. A
+pause or hold without
 `until` ends only on those commands, so name the end whenever there is one.
 A fix is usable once it is deployed: wait for it with `on: "deploy"`, not
 with a dependency on the task that writes it.

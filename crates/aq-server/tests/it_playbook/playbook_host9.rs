@@ -295,6 +295,9 @@ mod adapters {
         /// While set, the attempt-count read inside a command does not answer
         /// (the transient `playbook_capacity_exhausted` of a busy store).
         pub unavailable: Mutex<bool>,
+        /// While set, the attempt-count read inside a command has no known
+        /// outcome (a store that does not answer in time, task 171e1ace).
+        pub unknown: std::sync::atomic::AtomicBool,
     }
     impl FakeRouting {
         /// The host's reads take `ms` of its clock from now on.
@@ -316,6 +319,9 @@ mod adapters {
             }
             if *self.unavailable.lock().unwrap() {
                 return Err(Error::Overloaded);
+            }
+            if self.unknown.load(Ordering::SeqCst) {
+                return Err(Error::Unknown);
             }
             Ok(*self.attempts.lock().unwrap())
         }
@@ -434,6 +440,7 @@ mod adapters {
             environments: Mutex::default(),
             read_cost: Mutex::default(),
             unavailable: Mutex::default(),
+            unknown: Default::default(),
         });
         let service = Service::new_host2(
             &f.state,
@@ -2275,6 +2282,7 @@ mod delivery {
             environments: Mutex::default(),
             read_cost: Mutex::default(),
             unavailable: Mutex::default(),
+            unknown: Default::default(),
         });
         let port = Arc::new(Port::default());
         let settle = Arc::new(Settle::default());
@@ -2759,6 +2767,7 @@ mod delivery {
     mod decisions;
     mod judgment;
     mod publication_fixture;
+    mod read_failures;
     mod retention_stall;
 
     #[tokio::test]
@@ -3504,6 +3513,8 @@ mod delivery {
         // Task 384d1ac2: a conflicted publication re-leased onto the forge head.
         mod re_lease;
         mod retired_pr;
+        // Task d5ee42e1: a retry merges current main under stale failed checks.
+        mod stale_check_retry;
 
         fn oid(c: char) -> String {
             c.to_string().repeat(40)
@@ -3533,6 +3544,9 @@ mod delivery {
             parents: Mutex<Vec<String>>,
             /// The git remote `branch.renumber_migrations` fetches and pushes.
             remote: Mutex<Option<aq_delivery::migration_renumber::ForgeRemote>>,
+            /// A real repository that answers comparisons, parents and branch
+            /// updates instead of the scripted answers (task d5ee42e1).
+            real: Mutex<Option<Arc<stale_check_retry::Forge>>>,
             /// How many times the checks were read.
             check_reads: Mutex<u32>,
             /// The operation runner cannot step a running operation (its
@@ -3886,6 +3900,10 @@ mod delivery {
                     ComparedCommitMetadata,
                 };
                 *self.comparisons.lock().unwrap() += 1;
+                let real = self.real.lock().unwrap().clone();
+                if let Some(real) = real {
+                    return Ok(real.compare(base, head));
+                }
                 if self.previous_pr.lock().unwrap().is_some()
                     && base == oid('e')
                     && head == oid('a')
@@ -3947,6 +3965,17 @@ mod delivery {
                         message: "merge conflict between base and head".into(),
                     });
                 }
+                let real = self.real.lock().unwrap().clone();
+                if let Some(real) = real {
+                    // GitHub merges the base into the branch as a new commit, or refuses.
+                    let updated = real.update_branch(head).map_err(|message| {
+                        aq_delivery::github::GitHubApiError::Invalid { message }
+                    })?;
+                    *self.pr_head.lock().unwrap() = updated;
+                    *self.mergeability.lock().unwrap() = Mergeability::Clean;
+                    *self.checks.lock().unwrap() = (ChecksState::Pending, vec![]);
+                    return Ok(());
+                }
                 if let Some(updated) = self.refresh_to.lock().unwrap().clone() {
                     *self.pr_head.lock().unwrap() = updated;
                     *self.mergeability.lock().unwrap() = Mergeability::Clean;
@@ -3979,8 +4008,12 @@ mod delivery {
             async fn commit_parents(
                 &self,
                 _: &GitHubRepository,
-                _: &str,
+                sha: &str,
             ) -> GitHubResult<Vec<String>> {
+                let real = self.real.lock().unwrap().clone();
+                if let Some(real) = real {
+                    return Ok(real.parents(sha));
+                }
                 Ok(self.parents.lock().unwrap().clone())
             }
             async fn git_remote(
@@ -4081,6 +4114,7 @@ mod delivery {
                 // Every head is the merge of result head a and main b.
                 parents: Mutex::new(vec![oid('a'), oid('b')]),
                 remote: Mutex::new(None),
+                real: Mutex::default(),
                 check_reads: Mutex::default(),
                 stalled: Mutex::default(),
                 publication_transport_lost: Mutex::default(),

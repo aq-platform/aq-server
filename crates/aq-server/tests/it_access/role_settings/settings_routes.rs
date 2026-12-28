@@ -259,8 +259,20 @@ async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
         defaults[name] = default.clone();
     }
     // Added outside the literal: it is at `json!`'s recursion limit.
+    defaults["health_home_disk_free_bytes"] = json!(68719476736u64);
+    defaults["reclaim_predeploy_dumps_kept"] = json!(5);
     defaults["worker_rollout_held_slots"] = json!(1);
     defaults["worker_rollout_repair_slots"] = json!(1);
+    // The playbook switches for the self-healing host commands.
+    for name in [
+        "playbook_server_deploy_enabled",
+        "playbook_worker_rollout_enabled",
+        "playbook_slot_release_enabled",
+        "playbook_slot_recover_enabled",
+        "playbook_owner_escalate_enabled",
+    ] {
+        defaults[name] = json!(0);
+    }
     let (status, body) = f.owner().get(PATH).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body, json!({"limits": defaults, "revision": "0"}));

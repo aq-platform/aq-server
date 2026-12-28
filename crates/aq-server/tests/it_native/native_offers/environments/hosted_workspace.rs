@@ -393,7 +393,10 @@ async fn ineligible_hosted_polls_preserve_missing_capability_until_review() {
         assert!(decisions().contains(&decision));
         let persisted = refusals::shown(&pool, task).await;
         assert_eq!(persisted.as_ref(), Some(&original));
-        assert_eq!(reason, original);
+        // The task page adds the plain-language label to the stored refusal.
+        let mut labelled = original.clone();
+        aq_human_work::hold_labels::describe(&mut labelled);
+        assert_eq!(reason, labelled);
         sweep.tick(&c.env.env.state).await.unwrap();
     }
 

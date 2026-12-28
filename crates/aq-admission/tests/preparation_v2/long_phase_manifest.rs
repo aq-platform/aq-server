@@ -21,7 +21,7 @@ fn long() -> PhasePolicy {
 fn claude(capabilities: &[&str]) -> LaunchManifest {
     let mut m = manifest();
     m.harness.harness = Text::new("claude").unwrap();
-    m.harness.cli_version = Text::new("2.1.318").unwrap();
+    m.harness.cli_version = Text::new(aq_harness_catalog::CLAUDE_CLI_VERSION).unwrap();
     m.harness.adapter.id = Text::new("aq.claude-result-local-adapter").unwrap();
     m.terminal.input_enabled = false;
     m.harness.required_capabilities = capabilities
@@ -131,7 +131,7 @@ fn long_phase_docker_local_codex_manifest_requires_exact_adapter_and_container_c
 fn long_phase_opencode_manifest_requires_container_confinement_without_terminal_input() {
     let mut manifest = claude(&[aq_session_protocol::CONTAINER_CONFINEMENT_CAPABILITY]);
     manifest.harness.harness = Text::new("opencode").unwrap();
-    manifest.harness.cli_version = Text::new("1.18.35").unwrap();
+    manifest.harness.cli_version = Text::new(aq_harness_catalog::OPENCODE_CLI_VERSION).unwrap();
     manifest.harness.adapter.id = Text::new("aq.opencode-result-local-adapter").unwrap();
     assert!(long().validate_for_manifest(&manifest).is_ok());
 
@@ -179,7 +179,7 @@ fn published_rollout_policy_uses_the_pinned_catalog_version() {
     let mut m = codex_sandbox(&[]);
     m.terminal.input_enabled = true;
     m.harness.adapter.id = Text::new("aq.codex-result-local-adapter").unwrap();
-    m.harness.cli_version = Text::new("0.177.3").unwrap();
+    m.harness.cli_version = Text::new(aq_harness_catalog::CODEX_CLI_VERSION).unwrap();
     let policy = aq_admission_rollout::preparation_v2::PhasePolicy {
         schema_version: 3,
         maximum_preparation_ms: 30000,

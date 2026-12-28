@@ -54,6 +54,7 @@ mod requests;
 #[cfg(feature = "research_loops")]
 mod research;
 pub(in crate::playbooks) mod routing;
+mod self_healing;
 mod work;
 pub use delivery_commands::{DeliveryOps, ServerDelivery};
 pub use delivery_decisions::{DeliverySettlement, ServerSettlement};
@@ -357,6 +358,11 @@ impl Service {
             {
                 self.research_command(owner, command).await
             }
+            name if aq_playbook_host::SELF_HEALING_COMMANDS.contains(&name)
+                && aq_playbook_host::self_healing_command(self.registry(), name).is_some() =>
+            {
+                self.self_healing_command(owner, command).await
+            }
             _ => Err(Error::Invalid),
         }
     }
@@ -399,6 +405,11 @@ impl Service {
             closed.then(|| aq_playbook_domain::host_rejection::classify(intent.reason.as_deref()));
         if let Some(cause) = cause.filter(|cause| !cause.recoverable()) {
             self.record_refusal_notice(&mut tx, intent, &cause).await?;
+        }
+        // Recovery closed a delivery read that never answered: the engine
+        // cancels its run at that step (task 171e1ace).
+        if let Some(cause) = cause.filter(|_| intent.command.name == "work.read") {
+            self.read_closed(&mut tx, intent, &cause).await;
         }
         tx.commit().await?;
         if let Some(cause) = cause {

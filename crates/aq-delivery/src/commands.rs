@@ -16,7 +16,7 @@ mod head_ancestry;
 pub mod default_branch_checks;
 mod run;
 use checks::Refresh;
-pub use checks::{CheckRequest, HeldHead, Refreshed};
+pub use checks::{CheckRequest, HeldHead, Refreshed, STALE_CHECKS_CONFLICT};
 pub use head_ancestry::{HeadEvidence, PR_HEAD_HOLD};
 pub use run::FrozenCommand;
 mod git;
@@ -29,7 +29,10 @@ pub use work_observation::record_queue;
 mod fresh_pr;
 mod requeue;
 mod retired;
-pub use fresh_pr::open_retained_pull_request;
+pub use fresh_pr::{
+    ClosedPullRequestHold, automatic_opening_actor, automatic_opening_operation,
+    closed_pull_request_holds, open_after_closed_pull_request, open_retained_pull_request,
+};
 pub use retired::{REFUSAL_HOLD, RetiredPullRequest, finished_elsewhere, retirement};
 
 pub(crate) use git::empty_push;

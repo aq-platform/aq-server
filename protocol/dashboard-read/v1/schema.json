@@ -2581,6 +2581,81 @@
       ],
       "type": "object"
     },
+    "NodeRepository": {
+      "additionalProperties": false,
+      "description": "One repository a node holds or is seeding in the background.",
+      "properties": {
+        "bytes": {
+          "description": "Bytes the repository holds on the node.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "last_seeding_exclusion_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The latest of those skips; null when there was none."
+        },
+        "partial": {
+          "description": "A blob-less (partial) clone.",
+          "type": "boolean"
+        },
+        "ready_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When a report first showed the repository ready in this episode. Null\nwhile it is seeding, or when it was reported ready before the server\nrecorded episodes."
+        },
+        "reported_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "repository_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "seeding_exclusions": {
+          "default": 0,
+          "description": "Offer polls in this episode that routing skipped the repository on the\nnode because the node reported it seeding: no task of its projects was\nadmitted to the node then.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "seeding_started_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When a report first showed the repository seeding in this episode.\nNull when unknown: first reported already ready, or reported before\nthe server recorded episodes. A repository the node drops, or reports\nseeding again after ready, starts a new episode."
+        },
+        "state": {
+          "$ref": "#/$defs/RepositoryReadiness"
+        }
+      },
+      "required": [
+        "repository_id",
+        "state",
+        "partial",
+        "bytes",
+        "reported_at"
+      ],
+      "type": "object"
+    },
     "NodeSlots": {
       "additionalProperties": false,
       "description": "A node's slots: `total`/`idle` are null when no backend advertises them.",
@@ -4046,6 +4121,14 @@
         "ready",
         "unavailable",
         "unreported"
+      ],
+      "type": "string"
+    },
+    "RepositoryReadiness": {
+      "description": "`seeding`: not admissible on the node yet; `ready`: preferred by routing.",
+      "enum": [
+        "seeding",
+        "ready"
       ],
       "type": "string"
     },
@@ -6037,6 +6120,13 @@
         "node": {
           "$ref": "#/$defs/EntityRef",
           "description": "Entity type `worker`."
+        },
+        "repositories": {
+          "description": "Repository seeding on the node (`POST /v1/git/seeds`): its current\nreport, one entry per repository. Empty when the node reports none.",
+          "items": {
+            "$ref": "#/$defs/NodeRepository"
+          },
+          "type": "array"
         },
         "sandbox_template_inventory": {
           "$ref": "#/$defs/SandboxTemplateInventory",

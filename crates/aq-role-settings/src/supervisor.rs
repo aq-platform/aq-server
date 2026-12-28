@@ -141,6 +141,20 @@ limits! {
     server_deploy_enabled: 0, 0, 1;
     /// 1 lets the global supervisor run `host.exec`. Turning it off cancels active calls.
     host_exec_enabled: 0, 0, 1;
+    /// 1 lets a sealed playbook run `server.deploy` (host catalog 2.15.0);
+    /// `server_deploy_enabled` must be on too. Off (0) by default.
+    playbook_server_deploy_enabled: 0, 0, 1;
+    /// 1 lets a sealed playbook run `worker.rollout.start`;
+    /// `server_deploy_enabled` must be on too. Off (0) by default.
+    playbook_worker_rollout_enabled: 0, 0, 1;
+    /// 1 lets a sealed playbook run `worker.slot.release`, which archives a
+    /// held slot's state and frees the slot. Off (0) by default.
+    playbook_slot_release_enabled: 0, 0, 1;
+    /// 1 lets a sealed playbook run `worker.slot.recover` from a
+    /// reconciliation archive. Off (0) by default.
+    playbook_slot_recover_enabled: 0, 0, 1;
+    /// 1 lets a sealed playbook run `owner.escalate`. Off (0) by default.
+    playbook_owner_escalate_enabled: 0, 0, 1;
     /// 1 lets the global supervisor approve a read-only source request between projects
     /// itself (`workspace.binding.reapprove` with no owner decision), so it is not asked of
     /// the owner. Off (0) by default: the owner opts in.
@@ -166,6 +180,11 @@ limits! {
     /// a reclaim; 0 is off. Keep it well above the node limit
     /// `sandbox_headroom_bytes`, below which no agent starts.
     health_disk_free_bytes: 64 * GIB, 0, i64::MAX as u64;
+    /// Home disk free bytes below which health lists the host; 0 is off.
+    health_home_disk_free_bytes: 64 * GIB, 0, i64::MAX as u64;
+    /// Release-script pre-deploy dumps retained by periodic reclaim. The newest
+    /// dump and dumps referenced by current/previous deploys always survive.
+    reclaim_predeploy_dumps_kept: 5, 1, 1000;
     /// The least time from one disk reclaim order to the next; 0 orders none.
     /// Off (0) by default: AQ deletes nothing on the host until it is switched on.
     reclaim_interval_ms: 0, 0, WEEK_MS;
@@ -341,14 +360,19 @@ mod tests {
                 d.server_restart_enabled,
                 d.server_deploy_enabled,
                 d.host_exec_enabled,
+                d.playbook_server_deploy_enabled,
+                d.playbook_worker_rollout_enabled,
+                d.playbook_slot_release_enabled,
+                d.playbook_slot_recover_enabled,
+                d.playbook_owner_escalate_enabled,
                 d.server_control_cooldown_ms,
                 d.server_control_health_timeout_ms,
                 d.server_control_timeout_ms,
             ],
             [
                 600_000, 600_000, 1_800_000, 5, 900_000, 21_600_000, 50, 3_600_000, 3, 30, 2, 3,
-                150_000, 3_600_000, 120_000, 65_536, 50, 100, 16_384, 200, 200, 5000, 0, 0, 0,
-                300_000, 120_000, 1_800_000
+                150_000, 3_600_000, 120_000, 65_536, 50, 100, 16_384, 200, 200, 5000, 0, 0, 0, 0,
+                0, 0, 0, 0, 300_000, 120_000, 1_800_000
             ]
         );
         assert_eq!(d.document_max_bytes, 16_384);
@@ -368,12 +392,18 @@ mod tests {
             "server_restart_enabled",
             "server_deploy_enabled",
             "host_exec_enabled",
+            "playbook_server_deploy_enabled",
+            "playbook_worker_rollout_enabled",
+            "playbook_slot_release_enabled",
+            "playbook_slot_recover_enabled",
+            "playbook_owner_escalate_enabled",
             "read_grants_enabled",
             "server_control_cooldown_ms",
             "health_build_behind_ms",
             "health_slot_held_ms",
             "health_lost_work_ms",
             "health_disk_free_bytes",
+            "health_home_disk_free_bytes",
             "reclaim_interval_ms",
             "reclaim_dumps_kept",
             "reclaim_old_ms",
@@ -386,6 +416,7 @@ mod tests {
             .as_object()
             .unwrap()
             .keys()
+            // The numeric limits; github_* and repair_project(s) are not numbers.
             .filter(|f| whole[f.as_str()].is_u64())
         {
             let mut zero = whole.clone();

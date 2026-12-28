@@ -117,7 +117,9 @@ ORDER BY since_ms,n.id,slot LIMIT $2";
 
 /// Settled since `$1`. A stop that states no turn count may have had one;
 /// only a stated zero is a run without a turn. A cancelled run owes no report,
-/// and a run that still holds its task may still send one.
+/// and a run that still holds its task may still send one. A run its execution
+/// deadline ended has the typed result `deadline_expired` in place of a report
+/// (`deadline_expired_settlements`).
 const LOST: &str = "
 SELECT (l.execution_spec#>>'{lifecycle,project_id}')::uuid AS project_id,x.task_id,x.attempt_id,a.node_id,
  x.trigger||', source '||COALESCE(x.source_disposition,'unknown') AS trigger,
@@ -132,13 +134,19 @@ WHERE x.recorded_at_ms>$1 AND l.execution_spec#>>'{lifecycle,project_id}' IS NOT
  AND (x.source_disposition='unpushed_work_not_retained'
   OR (NOT a.holds_task
    AND NOT EXISTS(SELECT 1 FROM profiled_result_reports r WHERE r.attempt_id=x.attempt_id)
-   AND NOT EXISTS(SELECT 1 FROM profiled_cancellations c WHERE c.attempt_id=x.attempt_id)))
+   AND NOT EXISTS(SELECT 1 FROM profiled_cancellations c WHERE c.attempt_id=x.attempt_id)
+   AND NOT EXISTS(SELECT 1 FROM deadline_expired_settlements d WHERE d.attempt_id=x.attempt_id)))
 ORDER BY x.recorded_at_ms,x.attempt_id LIMIT $2";
 
 /// The server's host, and each worker machine once (its nodes share a disk).
 const DISKS: &str = "
 SELECT 'central' AS subject,(report->>'disk_free_bytes')::bigint AS free_bytes,observed_at_ms
 FROM node_storage_reports WHERE subject='central' AND report?'disk_free_bytes'
+UNION ALL
+SELECT 'central home', (report->>'home_disk_free_bytes')::bigint,
+ (report->>'home_disk_observed_at_ms')::bigint
+FROM node_storage_reports WHERE subject='central' AND report?'home_disk_free_bytes'
+ AND (report->>'home_disk_observed_at_ms')::bigint >= $1
 UNION ALL
 SELECT * FROM (SELECT DISTINCT ON (subject) subject,free_bytes,received_at_ms FROM (
  SELECT 'machine '||COALESCE(r.report#>>'{machine,key}',n.name) AS subject,
@@ -430,17 +438,25 @@ pub(super) fn fleet_findings(
         ));
     }
     for d in &health_now.disks {
-        if !on(limits.health_disk_free_bytes) || d.free_bytes >= ms(limits.health_disk_free_bytes) {
+        let (setting, threshold) = if d.subject == "central home" {
+            (
+                "health_home_disk_free_bytes",
+                limits.health_home_disk_free_bytes,
+            )
+        } else {
+            ("health_disk_free_bytes", limits.health_disk_free_bytes)
+        };
+        if !on(threshold) || d.free_bytes >= ms(threshold) {
             continue;
         }
         let clears = match (d.subject.as_str(), &health_now.reclaim) {
-            ("central", _) if limits.reclaim_interval_ms == 0 => {
+            ("central" | "central home", _) if limits.reclaim_interval_ms == 0 => {
                 "AQ orders no reclaim while reclaim_interval_ms is 0".to_owned()
             }
-            ("central", Some(done)) => format!(
+            ("central" | "central home", Some(done)) => format!(
                 "{done}. Free more with host.exec, or change what a reclaim may delete with the reclaim_* Settings"
             ),
-            ("central", None) => "AQ has not ordered a reclaim yet".to_owned(),
+            ("central" | "central home", None) => "AQ has not ordered a reclaim yet".to_owned(),
             _ => "its worker deletes slot data that is confirmed kept by itself; free more on that machine, which host.exec does not reach".to_owned(),
         };
         out.push(health(
@@ -449,10 +465,10 @@ pub(super) fn fleet_findings(
             clean(&d.subject),
             d.observed_at_ms,
             format!(
-                "{}: {} free, under the {} of health_disk_free_bytes (no agent starts below the node limit sandbox_headroom_bytes); {clears}",
+                "{}: {} free, under the {} of {setting} (no agent starts below the node limit sandbox_headroom_bytes); {clears}",
                 clean(&d.subject),
                 gib(d.free_bytes),
-                gib(ms(limits.health_disk_free_bytes))
+                gib(ms(threshold))
             ),
         ));
     }

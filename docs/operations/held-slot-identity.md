@@ -31,3 +31,15 @@ and its nested identities. `worker.hold_diagnosis.show` projects a mismatched
 receiver receipt under `result.status` and `result.expected_identity`; its outer
 status is `unavailable`. A mismatch supplies no physical stop proof. Replaying
 an operation preserves the original receipt, including the identity.
+
+## Post-stop stage receipts
+
+Every dispatched `held_slot_diagnosis_v1` job carries
+`accepted_sections: ["post_stop_v1"]`. A worker that sees it may add
+`diagnosis.completion_waits` (0 to 7 entries, one per wait stage, each scoped to
+the expected attempt) and `journal_attempt.report_intent_recorded` and
+`journal_attempt.result_failure`. Each field is optional, typed and
+allowlisted. A wrong attempt is a conflict. Any other invalid value refuses the
+receipt. A receipt without these fields is stored and replayed exactly as
+before. `worker.hold_diagnosis.show` projects the stored fields to the owning
+project's scope, and a replay that changes them is a conflict.

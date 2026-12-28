@@ -99,6 +99,11 @@ impl CatalogProfile {
         if self.is_host() {
             allowed.extend(RESEARCH_CAPABILITIES.iter().map(|c| c.to_string()));
         }
+        // Catalog 2.15.0's self-healing commands, on every namespace that takes
+        // them: each catalog 2.x namespace has operation.get.
+        if self.is_host2() {
+            allowed.extend(SELF_HEALING_CAPABILITIES.iter().map(|c| c.to_string()));
+        }
         allowed
     }
     pub fn authority(
