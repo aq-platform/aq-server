@@ -8,6 +8,8 @@ use tower::ServiceExt;
 
 #[path = "workspace_requests/binding_edit.rs"]
 mod binding_edit;
+#[path = "workspace_requests/dependency.rs"]
+mod dependency;
 #[path = "workspace_requests/refresh.rs"]
 mod refresh;
 
@@ -55,6 +57,12 @@ impl Drop for Fixture {
 }
 
 async fn setup(share: Option<&str>) -> Fixture {
+    setup_target(share, false).await
+}
+
+/// `remote` makes the sibling the project the synthetic Graph names for the
+/// task's cross-project prerequisites ([`Case::cross_edges`]).
+async fn setup_target(share: Option<&str>, remote: bool) -> Fixture {
     let mut c = native_offer::setup().await;
     // Seal only the attempt-scoped workspace grant, without project-wide authority.
     let config = Arc::make_mut(&mut c.env.env.state.config);
@@ -67,7 +75,11 @@ async fn setup(share: Option<&str>) -> Fixture {
             ..Default::default()
         });
 
-    let target = Uuid::new_v4();
+    let target = if remote {
+        Uuid::new_v5(&c.env.lineage.task_id, b"aq.test.remote-project")
+    } else {
+        Uuid::new_v4()
+    };
     let repository = Uuid::new_v4();
     let mut target_binding = c.env.env.body.clone();
     target_binding["project_id"] = json!(target);
@@ -550,7 +562,11 @@ impl ReapprovalFixture {
     }
 
     async fn with_access(share: &str, stale: bool, access: &str) -> Self {
-        let fixture = setup(Some(share)).await;
+        Self::with_target(share, stale, access, false).await
+    }
+
+    async fn with_target(share: &str, stale: bool, access: &str, remote: bool) -> Self {
+        let fixture = setup_target(Some(share), remote).await;
         fixture.c.metadata.lock().unwrap()["aq:project_id"] =
             json!(fixture.c.env.lineage.project_id);
         let (status, body) = request(&fixture, access).await;

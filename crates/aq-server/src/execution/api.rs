@@ -328,6 +328,7 @@ async fn inspect(
     };
     view["node_id"] = serde_json::json!(node_id);
     view["worker_build"] = serde_json::json!(worker_build);
+    view["workspace_sources"] = workspace_sources(&mut conn, id).await?;
     if scope.is_none() {
         let task = serde_json::from_value(view["task_id"].clone()).unwrap_or_default();
         let assess = crate::profiled_execution::replacement::assess_task_in;
@@ -335,6 +336,34 @@ async fn inspect(
     }
     conn.commit().await.map_err(crate::error::db)?;
     Ok(Json(view).into_response())
+}
+/// The sibling read and write checkouts the attempt was offered with: each
+/// target project and the exact commit its checkout pins, as sealed in the
+/// attempt's workspace offer fence. Empty for an attempt with no sibling source.
+async fn workspace_sources(
+    conn: &mut sqlx::PgConnection,
+    attempt: Uuid,
+) -> Result<serde_json::Value, AppError> {
+    if !aq_playbook_domain::workspace_scope::supported(&mut *conn)
+        .await
+        .map_err(crate::error::db)?
+    {
+        return Ok(serde_json::json!([]));
+    }
+    sqlx::query_scalar(
+        "SELECT COALESCE(jsonb_agg(jsonb_build_object(
+             'target_project_id',s->'target_project_id','project_revision',s->'project_revision',
+             'repository_id',s->'repository_id','binding_generation',s->'binding_generation',
+             'commit_oid',s->'commit_oid','access',s->'access')
+             ORDER BY s->>'target_project_id'),'[]'::jsonb)
+         FROM task_workspace_offer_fences f,
+              jsonb_array_elements(COALESCE(f.scope->'sources','[]'::jsonb)) s
+         WHERE f.attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(crate::error::db)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

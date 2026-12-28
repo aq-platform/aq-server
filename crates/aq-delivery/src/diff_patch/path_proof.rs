@@ -253,6 +253,78 @@ pub async fn migration_catalog(
         .map_err(|_| PatchError::Unavailable)?
 }
 
+/// The most paths one complete changed-path listing may hold.
+pub const MAX_LISTED_PATHS: usize = 1024;
+
+/// Every path changed from `range.base` to `range.target`, from aq-git's
+/// complete name-status `diff` (task 2c5918f3): what a patch over the
+/// `diff.patch` limit changed, without reading it whole. `Ok(None)`: aq-git
+/// listed only part of them, which proves nothing.
+pub async fn changed_listing(
+    socket: &Path,
+    repo: Repository,
+    range: CommitRange<'_>,
+) -> Result<Option<Vec<Vec<u8>>>, PatchError> {
+    if !range.is_valid() {
+        return Err(PatchError::Protocol);
+    }
+    let reply = call(
+        socket,
+        Some(repo),
+        "diff",
+        json!({"base":typed(range.base),"target":typed(range.target),"limit":MAX_LISTED_PATHS}),
+    )
+    .await?;
+    listed_paths(&reply)
+}
+
+fn listed_paths(reply: &Value) -> Result<Option<Vec<Vec<u8>>>, PatchError> {
+    if reply["truncated"] == true {
+        return Ok(None);
+    }
+    let mut paths = Vec::new();
+    for row in entries(reply, MAX_LISTED_PATHS)? {
+        if !matches!(row["status"].as_str(), Some("A" | "M" | "T" | "D")) {
+            return Err(PatchError::Protocol);
+        }
+        paths.push(path_bytes(row)?);
+    }
+    paths.sort_unstable();
+    let listed = paths.len();
+    paths.dedup();
+    if paths.len() != listed {
+        return Err(PatchError::Protocol);
+    }
+    Ok(Some(paths))
+}
+
+/// The ordered parents of `commit`, from aq-git's `inspect` (task 2c5918f3).
+pub async fn parents(
+    socket: &Path,
+    repo: Repository,
+    commit: &str,
+) -> Result<Vec<String>, PatchError> {
+    if !hex40(commit) {
+        return Err(PatchError::Protocol);
+    }
+    let reply = call(socket, Some(repo), "inspect", json!({"oid":typed(commit)})).await?;
+    commit_parents(&reply, commit)
+}
+
+fn commit_parents(reply: &Value, commit: &str) -> Result<Vec<String>, PatchError> {
+    if !crate::source_checks::commit_matches(reply, commit) {
+        return Err(PatchError::Protocol);
+    }
+    let parents = reply["parents"].as_array().ok_or(PatchError::Protocol)?;
+    parents
+        .iter()
+        .map(|parent| match oid_hex(parent) {
+            Some(hex) if hex40(hex) && *parent == typed(hex) => Ok(hex.to_owned()),
+            _ => Err(PatchError::Protocol),
+        })
+        .collect()
+}
+
 /// A complete, nonempty name-status diff identifies every path to compare.
 /// An incomplete listing or a later edit cannot establish preservation.
 pub async fn unchanged_paths(
@@ -346,6 +418,43 @@ mod tests {
             (Some("61"), Some("62"))
         );
         assert_eq!(digest, hex::encode(Sha256::digest(b"a\0b\0")));
+    }
+
+    #[test]
+    fn commit_parents_are_the_inspected_commits_own() {
+        let (commit, one, two) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        let reply = json!({"oid":typed(&commit),"tree":typed(&"d".repeat(40)),
+            "parents":[typed(&one),typed(&two)]});
+        assert_eq!(
+            commit_parents(&reply, &commit).unwrap(),
+            vec![one.clone(), two]
+        );
+        assert_eq!(commit_parents(&reply, &one), Err(PatchError::Protocol));
+        for parents in [json!(null), json!([one.clone()]), json!([typed("b")])] {
+            let mut bad = reply.clone();
+            bad["parents"] = parents;
+            assert_eq!(commit_parents(&bad, &commit), Err(PatchError::Protocol));
+        }
+    }
+
+    #[test]
+    fn a_changed_path_listing_is_complete_and_exact() {
+        let row = |status: &str, hex: &str| json!({"status":status,"path":{"encoding":"hex","value":hex}});
+        let reply =
+            json!({"truncated":false,"entries":[row("M","62"),row("A","61"),row("D","ff2a")]});
+        assert_eq!(
+            listed_paths(&reply).unwrap(),
+            Some(vec![b"a".to_vec(), b"b".to_vec(), vec![255, b'*']])
+        );
+        assert_eq!(listed_paths(&json!({"truncated":true})).unwrap(), None);
+        for bad in [
+            json!({"entries":[row("M","61")]}),
+            json!({"truncated":false,"entries":[row("R","61")]}),
+            json!({"truncated":false,"entries":[row("M","61"),row("A","61")]}),
+            json!({"truncated":false,"entries":[row("M","2e2e")]}),
+        ] {
+            assert_eq!(listed_paths(&bad), Err(PatchError::Protocol), "{bad}");
+        }
     }
 
     #[test]

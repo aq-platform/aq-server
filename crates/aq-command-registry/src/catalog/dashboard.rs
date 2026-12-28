@@ -281,7 +281,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "attempt.show",
         "dashboard.read",
         TargetRule::Own,
-        "One execution attempt's state, including worker_build: the node's registered worker_version captured when offered and worker_commit (the 8-40 hex commit suffix after +, or null when unavailable); null for attempts predating build capture",
+        "One execution attempt's state, including worker_build: the node's registered worker_version captured when offered and worker_commit (the 8-40 hex commit suffix after +, or null when unavailable); null for attempts predating build capture; workspace_sources lists each sibling project checkout the attempt was offered with and its pinned commit_oid",
     )
     .with_owner(Some(Route::get(
         "/api/execution/attempts/{id}",
