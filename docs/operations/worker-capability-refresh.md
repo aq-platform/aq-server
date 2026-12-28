@@ -34,20 +34,44 @@ wait.
    - `observation_quota_full`: the node's observation quota is exhausted
      (`observation_quota` names the resource, its use and its limit). Free the
      quota first, as in [observation transport recovery](observation-transport-recovery.md).
-2. It waits for the node's next inventory commit on that boot and answers
+2. It asks the node to report now. When one of the node's receivers lists
+   `capabilities_refresh_v1` in `X-AQ-Receiver-Features`, the server queues a
+   `capabilities_refresh_v1` receiver job, `{kind, operation_id}` with the
+   refresh's operation ID. The receiver leaves that ID in each polling slot.
+   The slot's next idle poll checks the environment requirements again (see
+   aq-worker's `docs/operations/environment-requirements.md`) and sends a
+   fresh inventory. A receiver that does not list the feature gets no new job
+   or field, and the worker reports on its own schedule as before.
+3. It waits for the node's next inventory commit on that boot and answers
    `outcome: refreshed` with `previous_inventory_revision` and the newer
    `inventory_revision`. If nothing is committed in time, it answers
    `no_new_inventory`. In that case read the node's inventory diagnostics in
    `worker.list`, because the worker is not getting its reports accepted.
 
-The worker sends its inventory on its own schedule: about every half of its
-TTL (at most 30 s) while it is idle, and close to expiry while its slots are
-busy. On every commit the server derives again what the node lists, including
-admitted environments, from current state. The server never writes a node's
-inventory itself, because running attempts' material-presence reports are bound
-to the worker's own report. The current worker has no signal that makes it
-report earlier, so the command forces nothing to happen sooner. It confirms that
-a fresh inventory was committed on this boot.
+`receiver_job` in the answer and the receipt says whether the job was queued:
+`{"kind": "capabilities_refresh_v1", "queued": true, "reason_code": null}`, or
+`queued: false` with one of these reason codes:
+
+- `receiver_unsupported`: no receiver of the node advertises the feature.
+- `worker_check_active`: another worker check is queued or running on the node.
+  A node runs one check at a time (`worker.check.list`).
+- `node_not_enrolled`: the node is not an enrolled worker.
+- `operation_in_use`: another worker request already uses this operation ID.
+- `not_queued`: the job could not be stored.
+- `not_attempted`: the refresh was refused before it reached the node.
+
+A queued job is an ordinary worker check. It shows in `worker.check.list` and
+completes with the receiver's report. The report's `details.admission_deferral`
+is the node's admission deferral code after the reprobe, or `null` when the
+node admits. While the job is open it blocks the node's other worker checks.
+A job that no slot acts on expires like any other check.
+
+Without the job, the worker sends its inventory on its own schedule: about
+every half of its TTL (at most 30 s) while it is idle, and close to expiry
+while its slots are busy. On every commit the server derives again what the
+node lists, including admitted environments, from current state. The server
+never writes a node's inventory itself, because running attempts'
+material-presence reports are bound to the worker's own report.
 
 If the fresh revision still leaves an environment out, a refresh is not the
 fix. Look at the node's environment readiness (`environment_ready`), the

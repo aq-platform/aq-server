@@ -6,7 +6,9 @@ mod conversation;
 mod diagnostics;
 pub use diagnostics::checks as worker_checks;
 pub use diagnostics::held_slot as held_slot_diagnostics;
-pub use diagnostics::{WorkerJob, order_worker_job};
+pub use diagnostics::{
+    CapabilitiesRefreshJob, WorkerJob, order_capabilities_refresh, order_worker_job,
+};
 mod history;
 mod host;
 pub mod intelligence;

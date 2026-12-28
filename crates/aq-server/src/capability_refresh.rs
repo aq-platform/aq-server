@@ -13,11 +13,20 @@
 //! running attempts' presence reports are bound to the worker's own report.
 //! No new commit within the bound is the outcome `no_new_inventory`.
 //!
+//! Before it waits, the command queues a `capabilities_refresh_v1` receiver
+//! job (`{kind, operation_id}`, the refresh's operation ID) when one of the
+//! node's receivers advertises that kind in `X-AQ-Receiver-Features`: the
+//! receiver leaves the order in each polling slot, whose next idle poll
+//! reprobes the environment requirements and commits a fresh inventory at
+//! once. A receiver without the feature is sent nothing new. The receipt's
+//! `receiver_job` says whether the job was queued, and why not.
+//!
 //! Every outcome after validation is kept in `worker_capability_refreshes`
 //! (the audit receipt), readable with `worker.capabilities.refresh.show`. A
 //! retry with the same operation ID and content replays the receipt; other
 //! content under that ID is a conflict.
 use crate::{AppState, authz::RequireOwner, error::AppError, error::db};
+use aq_manual_sessions::CapabilitiesRefreshJob;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::{Json, Router, routing::get, routing::post};
@@ -26,6 +35,9 @@ use serde_json::{Value, json};
 use sqlx::Row;
 use std::time::Duration;
 use uuid::Uuid;
+
+/// The receiver job kind a refresh queues (aq-worker's receiver helper, `CAPABILITIES_REFRESH`).
+const RECEIVER_JOB: &str = "capabilities_refresh_v1";
 
 const REASON_CHARS: usize = 2048;
 /// The longest a request waits for the node's next inventory commit: one
@@ -67,6 +79,8 @@ struct Ended {
     previous: Option<i64>,
     revision: Option<i64>,
     extra: Value,
+    /// The `capabilities_refresh_v1` job; `None`: refused before it was ordered.
+    job: Option<CapabilitiesRefreshJob>,
 }
 impl Ended {
     fn refused(status: StatusCode, code: &'static str, message: String) -> Self {
@@ -78,6 +92,7 @@ impl Ended {
             previous: None,
             revision: None,
             extra: json!({}),
+            job: None,
         }
     }
 }
@@ -87,7 +102,7 @@ async fn refresh(
     RequireOwner(owner): RequireOwner,
     Json(request): Json<Request>,
 ) -> Result<(StatusCode, Json<Value>), AppError> {
-    let caller = match aq_supervisor_control::read::acting_supervisor() {
+    let (caller, supervisor) = match aq_supervisor_control::read::acting_supervisor() {
         // The owner bridge refuses a project supervisor first; this keeps the rule.
         Some(s) if s.project_id.is_some() => {
             return Err(AppError::Forbidden(
@@ -95,8 +110,8 @@ async fn refresh(
                     .into(),
             ));
         }
-        Some(s) => ("global_supervisor", s.actor_id),
-        None => ("owner", owner.id),
+        Some(s) => (("global_supervisor", s.actor_id), Some(s.actor_id)),
+        None => (("owner", owner.id), None),
     };
     let reason = request.reason.trim();
     if request.operation_id.is_nil()
@@ -118,7 +133,7 @@ async fn refresh(
     }
     let requested = now_ms(&state);
     let wait = Duration::from_millis(request.wait_ms.unwrap_or(MAX_WAIT_MS));
-    let ended = run(&state, &request, wait).await?;
+    let ended = run(&state, &request, wait, (owner.id, supervisor)).await?;
     let completed = now_ms(&state).max(requested);
     let outcome = if ended.code.is_none() {
         "refreshed"
@@ -139,6 +154,7 @@ async fn refresh(
         "requested_at_ms": requested,
         "completed_at_ms": completed,
         "attempts_affected": false,
+        "receiver_job": receiver_job(ended.job),
     });
     if let (Some(response), Value::Object(extra)) = (response.as_object_mut(), ended.extra) {
         response.extend(extra);
@@ -220,6 +236,37 @@ async fn show(
         .ok_or_else(|| AppError::NotFound("no capability refresh with this operation ID".into()))
 }
 
+/// Whether the refresh queued its `capabilities_refresh_v1` receiver job, and why not.
+fn receiver_job(job: Option<CapabilitiesRefreshJob>) -> Value {
+    let code = match job {
+        None => Some("not_attempted"),
+        Some(job) => job.reason_code(),
+    };
+    json!({"kind": RECEIVER_JOB, "queued": code.is_none(), "reason_code": code})
+}
+
+/// Queues the node's `capabilities_refresh_v1` job; a storage failure leaves it unqueued.
+async fn order_job(
+    state: &AppState,
+    request: &Request,
+    (owner, supervisor): (Uuid, Option<Uuid>),
+) -> CapabilitiesRefreshJob {
+    let (node, operation) = (request.node_id, request.operation_id);
+    aq_manual_sessions::order_capabilities_refresh(
+        &state.store.pool,
+        owner,
+        supervisor,
+        node,
+        operation,
+    )
+    .await
+    .unwrap_or_else(|error| {
+        tracing::warn!(node_id = %node, operation_id = %operation, error = error.1,
+            "could not queue the capabilities refresh job");
+        CapabilitiesRefreshJob::NotQueued
+    })
+}
+
 fn now_ms(state: &AppState) -> i64 {
     (state.clock)().timestamp_millis().max(1)
 }
@@ -233,7 +280,12 @@ async fn inventory(state: &AppState, node: Uuid) -> Result<Option<(Uuid, i64)>, 
         .map_err(db)
 }
 
-async fn run(state: &AppState, request: &Request, wait: Duration) -> Result<Ended, AppError> {
+async fn run(
+    state: &AppState,
+    request: &Request,
+    wait: Duration,
+    actor: (Uuid, Option<Uuid>),
+) -> Result<Ended, AppError> {
     let node = request.node_id;
     let Some(found) = state.store.find_node_by_id(node).await? else {
         return Ok(Ended::refused(
@@ -302,6 +354,7 @@ async fn run(state: &AppState, request: &Request, wait: Duration) -> Result<Ende
         .await?
         .filter(|(b, _)| *b == boot)
         .map(|(_, r)| r);
+    let job = Some(order_job(state, request, actor).await);
     let deadline = tokio::time::Instant::now() + wait;
     loop {
         let inventories = aq_swarm::template_inventory::load(
@@ -322,6 +375,7 @@ async fn run(state: &AppState, request: &Request, wait: Duration) -> Result<Ende
             ended.boot = Some(boot);
             ended.previous = previous;
             ended.extra = json!({"current_boot_id": b});
+            ended.job = job;
             return Ok(ended);
         }
         if let Some((b, revision)) = current.and_then(|i| i.boot_id.zip(i.inventory_revision))
@@ -337,6 +391,7 @@ async fn run(state: &AppState, request: &Request, wait: Duration) -> Result<Ende
                 previous,
                 revision: Some(revision),
                 extra: json!({"sandbox_template_inventory": current}),
+                job,
             });
         }
         if tokio::time::Instant::now() >= deadline {
@@ -350,6 +405,7 @@ async fn run(state: &AppState, request: &Request, wait: Duration) -> Result<Ende
             );
             ended.boot = Some(boot);
             ended.previous = previous;
+            ended.job = job;
             return Ok(ended);
         }
         tokio::time::sleep(POLL_EVERY.min(deadline - tokio::time::Instant::now())).await;
