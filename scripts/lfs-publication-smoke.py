@@ -470,6 +470,11 @@ def publication(ctx):
     ctx.measure("upstream_objects", b.forge()["assets"])
 
 
+def slot_identity(attempt):
+    # Each enrolled node numbers its own slots, even on the same worker service.
+    return attempt["node"], attempt["slot"]
+
+
 def concurrent_and_returned(ctx, first, tasks, no_transfer):
     """Two warm attempts at once; then both return, one of them with an asset conflict."""
     b = ctx.backend
@@ -477,7 +482,7 @@ def concurrent_and_returned(ctx, first, tasks, no_transfer):
     coder, editor = b.running(code, first), b.running(edit, first)
     for attempt in (coder, editor):
         ctx.equal(b.observed(attempt, 0)["asset"], asset.facts(asset.revision(1)), "warm attempt holds exact bytes")
-    ctx.check(coder["slot"] != editor["slot"] and b.sandbox(coder) and b.sandbox(editor),
+    ctx.check(slot_identity(coder) != slot_identity(editor) and b.sandbox(coder) and b.sandbox(editor),
               "the two attempts run at once in separate slots")
     no_transfer()
     reads = len(b.object_reads())
