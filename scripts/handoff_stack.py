@@ -771,7 +771,7 @@ class ImageBackend:
         # Preparation fences the provider observation until the launch grant.
         # Replacing it during a slow checkout makes the worker decline every
         # offer. Retry refresh on the next poll once preparation has ended.
-        if self.publication and self.publication.projects and self.query(
+        if self.publication and self.query(
                 "SELECT EXISTS (SELECT 1 FROM execution_attempts a WHERE a.holds_task "
                 "AND NOT EXISTS (SELECT 1 FROM profiled_phase_execution_grants g "
                 "WHERE g.attempt_id = a.attempt_id))", label="publication-preparing") == "t":

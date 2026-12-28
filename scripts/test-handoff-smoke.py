@@ -592,13 +592,13 @@ class ImageBackendTest(unittest.TestCase):
     def test_publication_refresh_waits_for_launch_grant(self):
         backend = stack.ImageBackend(publication=True)
         backend.configured = True
-        backend.publication.projects["repo"] = {}
         calls = []
         backend.profiled = calls.append
         backend.publication.sync = lambda project: calls.append("forge")
         with patch.object(backend, "query", side_effect=["t", "f"]), patch.object(stack.time, "monotonic", return_value=100):
             backend.refresh_sources()
             self.assertEqual(calls, [])
+            backend.publication.projects["repo"] = {}
             backend.refresh_sources()
             self.assertEqual(calls, ["sync", "observe", "forge"])
 
