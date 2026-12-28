@@ -31,6 +31,7 @@ mod cutover;
 mod sign_in;
 pub(crate) use cutover::LegacySections;
 pub use cutover::initialize;
+pub(crate) use cutover::initialize_read_only;
 
 /// The live view, shared by every clone of the configuration.
 #[derive(Clone, Default)]

@@ -18,6 +18,7 @@ pub mod hosted;
 pub use harnesses::{Running, boot_adapter, listed};
 pub mod commands;
 pub mod git;
+pub mod prebuilt;
 pub mod qualify;
 mod store;
 pub use store::admitted_definition;

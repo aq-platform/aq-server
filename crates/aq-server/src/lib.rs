@@ -42,6 +42,8 @@ mod credential_reload;
 mod delivery_holds;
 pub mod platform_diagnostics;
 pub mod playbooks;
+#[cfg(feature = "project_environments")]
+mod prebuilt_environments;
 pub mod profiled_execution;
 pub mod project_bindings;
 pub mod protected_storage;
@@ -383,6 +385,13 @@ pub fn build_admin_router_with_optional_owners(
         .merge(agent_access::admin_routes(state.clone()))
         .merge(hibernation::admin_routes())
         .merge(source_retention::admin_routes())
+        .merge({
+            #[cfg(feature = "project_environments")]
+            let routes = prebuilt_environments::routes();
+            #[cfg(not(feature = "project_environments"))]
+            let routes = Router::new();
+            routes
+        })
         .merge(profiled_execution::source_exports::orphans::routes())
         .merge(profiled_execution::source_exports::pressure::routes())
         .merge(execution::api::admin_routes(state.clone()))
@@ -787,11 +796,31 @@ pub async fn build_state(
 ) -> anyhow::Result<AppState> {
     #[cfg(feature = "provider_records")]
     let config = provider_records::initialize(config, &store).await?;
-    let agent_access = match &config.agent_access {
+    assemble_state(config, store, http, false).await
+}
+
+/// Builds state for a one-shot observation report on a read-only Store.
+pub async fn build_state_read_only(
+    config: Config,
+    store: Store,
+    http: reqwest::Client,
+) -> anyhow::Result<AppState> {
+    #[cfg(feature = "provider_records")]
+    let config = provider_records::initialize_read_only(config, &store).await?;
+    assemble_state(config, store, http, true).await
+}
+
+async fn assemble_state(
+    config: Config,
+    store: Store,
+    http: reqwest::Client,
+    read_only: bool,
+) -> anyhow::Result<AppState> {
+    let agent_access = match config.agent_access.as_ref().filter(|_| !read_only) {
         Some(settings) => Some(Arc::new(agent_access::Runtime::new(settings).await?)),
         None => None,
     };
-    let source_retention = match &config.source_retention {
+    let source_retention = match config.source_retention.as_ref().filter(|_| !read_only) {
         Some(settings) => Some(Arc::new(source_retention::Runtime::new(settings.clone())?)),
         None => None,
     };

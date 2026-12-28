@@ -223,6 +223,17 @@
                     "oneOf": [
                       {
                         "type": "object",
+                        "additionalProperties": false,
+                        "required": ["code", "hold_reason", "message", "ends_on"],
+                        "properties": {
+                          "code": { "const": "task_held" },
+                          "hold_reason": { "type": "string" },
+                          "message": { "type": "string" },
+                          "ends_on": { "type": "string" }
+                        }
+                      },
+                      {
+                        "type": "object",
                         "properties": {
                           "code": {
                             "enum": [
@@ -786,9 +797,23 @@
           "supersedes"
         ]
       },
+      "HumanAdmissionHold": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["hold_reason", "message", "ends_on"],
+        "properties": {
+          "hold_reason": { "type": "string" },
+          "message": { "type": "string", "description": "Recorded audit explanation, including the responsible actor and reason for a task pause." },
+          "ends_on": { "type": "string", "description": "What ends this admission hold." }
+        }
+      },
       "HumanNode": {
         "type": "object",
         "properties": {
+          "admission_hold": {
+            "$ref": "#/components/schemas/HumanAdmissionHold",
+            "description": "Current task admission hold; omitted when no hold is active."
+          },
           "id": {
             "type": "string",
             "format": "uuid"

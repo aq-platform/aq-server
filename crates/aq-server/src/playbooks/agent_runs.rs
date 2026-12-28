@@ -286,9 +286,23 @@ async fn read_run(driver: &Driver, project: Uuid, run: &str) -> Result<Value> {
     let task: Option<Uuid> = sqlx::query_scalar::<_, Option<Uuid>>("SELECT started_by_task FROM playbook_admissions WHERE namespace_id=$1 AND generation=$2 AND receipt->>'run_id'=$3")
         .bind(driver.service.namespace.namespace_id).bind(driver.service.namespace.generation).bind(root)
         .fetch_optional(&driver.service.pool).await.map_err(unavailable)?.flatten();
-    Ok(
-        json!({"run_id":run,"status":item["status"],"outcome":item["outcome"],"output":item["output"],"started_by_task":task}),
-    )
+    let mut answer = json!({"run_id":run,"status":item["status"],"outcome":item["outcome"],"output":item["output"],"started_by_task":task});
+    if without_verdict(&answer) {
+        let cause = driver.run_cause(run).await.map_err(unavailable)?;
+        answer["cause"] = serde_json::to_value(cause).map_err(|_| AppError::Internal)?;
+    }
+    Ok(answer)
+}
+/// A finished run that gave no verdict: it failed, was cancelled, or took
+/// the playbook's own `failed` outcome (a command's `on_error`). Its answer
+/// carries `cause`, the typed cause of the last command it could not
+/// complete (task 8b2822d4), null when none is recorded. A `checks` run
+/// whose `work.read` timed out used to answer only `failed` and no output.
+fn without_verdict(value: &Value) -> bool {
+    terminal(value)
+        && (value["status"] != "completed"
+            || value["outcome"].is_null()
+            || value["outcome"] == "failed")
 }
 fn terminal(value: &Value) -> bool {
     matches!(
@@ -385,6 +399,18 @@ where
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn only_a_finished_run_without_a_verdict_carries_a_cause() {
+        let run = |status: &str, outcome: Value| json!({"status": status, "outcome": outcome});
+        assert!(without_verdict(&run("completed", json!("failed"))));
+        assert!(without_verdict(&run("completed", Value::Null)));
+        assert!(without_verdict(&run("failed", Value::Null)));
+        assert!(without_verdict(&run("cancelled", Value::Null)));
+        assert!(!without_verdict(&run("completed", json!("passed"))));
+        assert!(!without_verdict(&run("completed", json!("checks_failed"))));
+        assert!(!without_verdict(&run("waiting", Value::Null)));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn wait_returns_terminal_output_or_running_at_deadline() {

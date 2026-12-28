@@ -26,10 +26,12 @@ const MAX_BYTES: usize = catalog::MAX_BYTES;
 /// Pages of runs examined by one ranged runs request.
 const RANGE_SCAN_PAGES: usize = 8;
 pub use aq_playbook_domain::inspection::{
-    AdmissionView, EffectView, NamespaceView, Page, PageQuery, ReceiptView, RunDetail, RunView,
-    RunsQuery, VERSION,
+    AdmissionView, EffectView, NamespaceView, Page, PageQuery, ReceiptView, RunCause, RunDetail,
+    RunView, RunsQuery, VERSION,
 };
-use aq_playbook_domain::inspection::{effect, newest_runs, project_page, receipt, run, run_items};
+use aq_playbook_domain::inspection::{
+    effect, newest_runs, project_page, receipt, run, run_cause, run_items,
+};
 fn bounded<T: Serialize>(v: T) -> Result<Json<T>> {
     bounded_to(v, MAX_BYTES)
 }
@@ -193,6 +195,53 @@ impl Driver {
     }
 }
 impl Driver {
+    /// The typed cause of run `run`'s last command that it could not
+    /// complete, or `None` when every command completed (task 8b2822d4).
+    /// Read from the stored engine rows like the runs page, so a busy owner
+    /// does not delay it. Only the classified cause is given, never the host's
+    /// reason text.
+    pub async fn run_cause(&self, run: &str) -> Result<Option<RunCause>> {
+        const PAGE: usize = 256;
+        let namespace = &self.service.namespace;
+        let query = |kind, after| InspectionQuery {
+            kind,
+            run: Some(run.into()),
+            after,
+            limit: PAGE,
+        };
+        let mut tx = self.service.tx().await?;
+        let page = run_items(&mut tx, namespace, &query(InspectionKind::Effects, None)).await?;
+        let mut failed = (page.items.into_iter().map(effect))
+            .filter(|e| match e {
+                Ok(e) => matches!(e.status.as_str(), "rejected" | "unknown"),
+                Err(_) => true,
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if failed.is_empty() {
+            tx.commit().await?;
+            return Ok(None);
+        }
+        // A run has few receipts; four pages bound a pathological one.
+        let (mut receipts, mut after) = (Vec::new(), None);
+        for _ in 0..4 {
+            let page =
+                run_items(&mut tx, namespace, &query(InspectionKind::Receipts, after)).await?;
+            receipts.extend(
+                page.items
+                    .into_iter()
+                    .map(receipt)
+                    .collect::<Result<Vec<_>>>()?,
+            );
+            after = page.next;
+            if after.is_none() {
+                break;
+            }
+        }
+        tx.commit().await?;
+        self.effect_rejections(&mut failed).await?;
+        Ok(run_cause(&failed, &receipts))
+    }
+
     /// The host's classified cause of a refusal or recovery closure.
     async fn effect_rejections(&self, effects: &mut [EffectView]) -> Result<()> {
         let rejected: Vec<String> = (effects.iter())
