@@ -351,7 +351,7 @@ services:
         (release / "manifest.json").write_text(manifest)
         keys = self.work / "signing"
         self.updater("test-keygen", str(keys), label="rollout-keygen")
-        signature = self.updater("test-sign", "--key", str(keys / "secret.hex"), "--manifest",
+        signature = self.updater("test-sign", "--key", str(keys / "secret.hex"),
                                  str(release / "manifest.json"), label="sign-rollout-release")
         (release / "manifest.sigstore.json").write_text(signature)
         tag = port + "/release:" + version
