@@ -1452,13 +1452,17 @@ async fn a_check_run_waits_for_a_deliverable_result_and_runs_after_a_send_back()
     // 3. That operation completed. The returned result can no longer be
     // delivered, so the replacement's check run proceeds: nothing names the
     // earlier result, and its decision, settlement and retained head stay.
-    sqlx::query("UPDATE playbook_host_operations SET status='passed',completed_at_ms=$2 WHERE operation_id=$1")
-        .bind(waiting)
-        .bind(NOW)
-        .execute(&f.pool)
-        .await
-        .unwrap();
     let mut conn = f.pool.acquire().await.unwrap();
+    let passed = HostResult {
+        outcome: "passed".into(),
+        output: json!({}),
+    };
+    assert!(
+        Operations(&f.namespace)
+            .complete(&mut conn, waiting, &passed, NOW, None)
+            .await
+            .unwrap()
+    );
     assert_eq!(
         aq_delivery::commands::check_run_refusal(&mut conn, f.task)
             .await

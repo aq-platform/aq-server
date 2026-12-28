@@ -506,11 +506,13 @@ jobs:
           python3 scripts/ci-feature-run.py cargo nextest run --locked --no-fail-fast --profile ci -p aq-server
           --features project_environments,supervisor_full_access,provider_records,scoped_playbooks
           --test it_server -E 'test(/^commands::/)'
-      - name: Route and command audit with default features (pull request)
+      # Exercise real PostgreSQL transitions before queueing, using the
+      # it_server binary and database already built for this audit.
+      - name: Route and command audit and PR interventions with default features (pull request)
         if: github.event_name == 'pull_request' && needs.postgres-only.outputs.scope != 'docs'
         run: >-
           python3 scripts/ci-feature-run.py cargo nextest run --locked --no-fail-fast --profile ci -p aq-server
-          --test it_server -E 'test(/^commands::/)'
+          --test it_server -E 'test(/^commands::/) | test(/^pull_request_interventions::/)'
       # Use the same feature combination as server-image.yml and build each
       # affected domain binary once for commands, supervisor turns and cutover.
       - name: Published image features in server commands, supervisor turns and provider cutover
