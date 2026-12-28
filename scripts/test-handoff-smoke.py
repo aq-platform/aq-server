@@ -704,7 +704,7 @@ class ImageBackendTest(unittest.TestCase):
 
     def test_images_of_an_earlier_job_are_loaded_only_when_they_are_that_exact_build(self):
         (self.root / "graph.json").write_text(json.dumps({"tag": "built:graph", "image_id": "sha256:one", "inputs": {
-            "revision": "a" * 40, "cargo_profile": "ci-image"}}))
+            "revision": "a" * 40, "cargo_profile": "ci-image", "cargo_features": ""}}))
 
         def load(revision="a" * 40, loaded="sha256:one", directory=str(self.root)):
             backend = stack.ImageBackend({"AQ_HANDOFF_IMAGES_DIR": directory} if directory else {})
@@ -938,6 +938,12 @@ class ImageBackendTest(unittest.TestCase):
         self.assertIn("name: recovery-images-server-production", job)
         images = workflow.split("\n  lfs-custody-images:\n", 1)[1].split("\n  lfs-custody:\n", 1)[0]
         self.assertIn("'recovery-images-server-production'", images)
+        shared = images.split("AQ_IMAGE_CARGO_FEATURES: ", 1)[1].splitlines()[0]
+        self.assertIn(f"AQ_IMAGE_CARGO_FEATURES: {shared}\n", job)
+        backend = stack.ImageBackend({"AQ_IMAGE_CARGO_FEATURES": shared})
+        backend.run = lambda *args, **kwargs: "a" * 40
+        self.assertEqual(backend.image_inputs("server")["cargo_features"], shared)
+        self.assertEqual(backend.image_inputs("server-production")["cargo_features"], stack.PRODUCTION_FEATURES)
         release = (ROOT / "scripts/release-pair.py").read_text()
         self.assertIn(f'PRODUCTION_FEATURES = "{stack.PRODUCTION_FEATURES}"', release)
         self.assertEqual(stack.ImageBackend({}, publication=True).server_name, "server-production")
