@@ -17,7 +17,9 @@
 //! Bytes are returned only after the format, both OIDs, the size bound, the
 //! decoded length and the digest were checked against what was asked for.
 mod path_proof;
-pub use path_proof::{migration_catalog, unchanged_paths};
+pub use path_proof::{
+    MAX_LISTED_PATHS, changed_listing, migration_catalog, parents, unchanged_paths,
+};
 pub(crate) use path_proof::{paths_patch, selected_patch};
 
 use crate::protocol::{MAX_RESPONSE, exchange_within};
