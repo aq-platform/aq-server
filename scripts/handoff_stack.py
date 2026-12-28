@@ -187,15 +187,15 @@ GRAPH_CONTEXT = re.compile(r"(?m)^\s+context: (https://github\.com/[A-Za-z0-9_.-
 
 
 def graph_source(dev_compose, manifest):
-    """The aq-graph repository compose.dev.yaml builds from, at the revision the server's retained
-    upstream contract names. compose.dev.yaml's default (the manifest's older fixture revision) and
-    the released image compose.yaml pins both answer Context without `omitted_relationships`, which
-    that contract requires, so every offer was refused at "Graph task context read" (CI runs
-    50830312841, 50836506442 and 50842280645)."""
+    """Use the Graph pin with both full Context and workspace provisioning.
+    Only override the known contract revision that predates aq-graph #20.
+    """
     found = GRAPH_CONTEXT.findall(dev_compose)
     revision = str(manifest.get("source_revision", ""))
     if len(found) != 1 or manifest.get("repository") != "aq-graph" or not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise hs.ScenarioError("no single aq-graph source and retained contract revision to build the Graph from")
+    if revision == "8f53acb3272d9d64cd23b935a1252eb82568575a":
+        return "https://github.com/aq-platform/aq-graph.git", "188f2a2548c16756507c814f8aa5eb11a43ba767"
     return found[0], revision
 
 

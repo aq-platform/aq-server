@@ -612,11 +612,13 @@ class ImageBackendTest(unittest.TestCase):
         with self.assertRaisesRegex(hs.ScenarioError, "not the built"):
             load(loaded="sha256:two")
 
-    def test_stack_builds_the_graph_the_server_contract_names(self):
+    def test_stack_builds_graph_with_project_provisioning(self):
         manifest = json.loads((ROOT / stack.GRAPH_MANIFEST).read_text())
         source, revision = stack.graph_source((ROOT / "compose.dev.yaml").read_text(), manifest)
         self.assertRegex(source, r"^https://github\.com/.+/aq-graph\.git$")
-        self.assertEqual(revision, manifest["source_revision"])
+        self.assertEqual(revision, "188f2a2548c16756507c814f8aa5eb11a43ba767")
+        updated = {**manifest, "source_revision": "a" * 40}
+        self.assertEqual(stack.graph_source((ROOT / "compose.dev.yaml").read_text(), updated)[1], "a" * 40)
         with self.assertRaisesRegex(hs.ScenarioError, "no single aq-graph source"):
             stack.graph_source("services: {}\n", manifest)
         with self.assertRaisesRegex(hs.ScenarioError, "no single aq-graph source"):

@@ -145,6 +145,14 @@ class ImageBackend(lfs.ImageBackend):
         # Machines an owner stop left stopped; the next start lets them take work again.
         self.stopped = set()
 
+    def delivery_config(self):
+        return super().delivery_config().replace("lfs-boundary.sock", "git-http.sock")
+
+    def start_stack(self):
+        # These cases never inject a lost reply. Use the real worker and Git
+        # endpoints directly, without the two LFS interruption proxies.
+        stack.ImageBackend.start_stack(self)
+
     def graceful_stop(self, worker, attempt):
         found = super().graceful_stop(worker, attempt)
         self.stopped.add(worker["name"])
@@ -197,6 +205,13 @@ class ImageBackend(lfs.ImageBackend):
         self.current_parent = self.write_parent(1, {0: "A"}, "handoff", commit=self.seed_base)
         self.parent_key = (1, (("0", "A"),), "handoff", None)
         self.map_children()
+        # The disposable server defaults to two slots per enrolled node.
+        # Assign one before enrollment so neither node can take both builds.
+        url = self.server + "/api/worker-management"
+        _, settings = self.http(url)
+        self.http(url + "/default/node-slots", {
+            "operation_id": str(uuid.uuid4()), "expected_revision": settings["node_slot_default"]["revision"],
+            "max_agents": 1})
 
     def profiled(self, command):
         raw = self.run([sys.executable, "-c", PROFILED_FEATURES, str(hs.ROOT / "scripts"), command],
@@ -229,6 +244,11 @@ class ImageBackend(lfs.ImageBackend):
         _, parent = self.http(self.server + "/api/projects/" + self.dev.PROJECT)
         binding = json.loads(json.dumps(parent["binding"]))
         binding.update(project_id=child["project_id"], repository_id=repository, name=f"Child pin fixture {index}")
+        # Child projects supply checkouts only. Sharing the parent Graph
+        # workspace makes each child poll for the parent's build tasks.
+        workspace = str(uuid.uuid4())
+        self.http(f"{self.graph}/v1/workspaces/{workspace}/provision", method="POST", token=self.graph_token())
+        binding["graph_workspace_id"] = workspace
         binding.pop("publication", None)
         binding["ceilings"]["permissions"].append(self.share())
         self.http(self.server + "/api/projects/" + child["project_id"], {
@@ -419,8 +439,20 @@ class ImageBackend(lfs.ImageBackend):
                 return
         super().refresh_sources()
 
-    def drain(self, worker):
-        self.machine_action(worker, "worker.drain")
+    def wait_running_any(self, task):
+        return self.explained(task, lambda: self.running_any(task))
+
+    def running_any(self, task):
+        def running():
+            rows = self.rows("SELECT json_build_object('attempt_id', a.attempt_id, 'node', a.node_id, "
+                             "'task', a.task_id, 'base', coalesce(g.lease,g.base)) "
+                             "FROM execution_attempts a JOIN delivery_git_grants g USING(attempt_id) "
+                             "JOIN profiled_phase_execution_grants p USING(attempt_id) "
+                             "WHERE a.task_id=:'p0' ORDER BY a.attempt_id", task, label="child-running")
+            if rows:
+                return rows[-1]
+            raise hs.ScenarioError(f"admission: {json.dumps(self.admission(task))[:1500]}")
+        return self.wait(f"task {task} running on any worker", running, stack.RUNNING_S)
 
     def started_attempts(self, task):
         """Every attempt that received an execution grant, in order."""
@@ -797,18 +829,13 @@ def pins_6_concurrent(ctx):
     ctx.defer("restore child upstreams", b.online_children)
     for worker in (first, second):
         ctx.equal(b.clear_cache(worker), 0, f"{worker['name']} starts with a cold Git cache")
-    # One enrolled node may run multiple slots. Leave the first sandbox
-    # running, but close admission there before offering the second build.
-    tasks, attempts = [], []
-    for n, worker in enumerate((first, second), 1):
-        task = b.task(None, f"Six read-only children: concurrent build {n}")
-        tasks.append(task)
+    tasks = [b.task(None, f"Six read-only children: concurrent build {n}") for n in (1, 2)]
+    for task in tasks:
         ctx.defer("retire task", lambda task=task: b.retire_task(task))
+    for worker in (first, second):
         ctx.defer("stop " + worker["name"], lambda worker=worker: b.quiesce(worker))
         b.start(worker)
-        attempts.append(b.wait_running(task, worker))
-        if n == 1:
-            b.drain(worker)
+    attempts = [b.wait_running_any(task) for task in tasks]
     ctx.equal(len({a["node"] for a in attempts}), 2, "the two builds run on two workers")
     sources = []
     for attempt in attempts:

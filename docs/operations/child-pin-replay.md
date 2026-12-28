@@ -135,6 +135,11 @@ The protected `child-pin-custody` job runs it with `--require-all` and keeps
 the `child-pin-custody` artifact (evidence.json and logs). It uses the same
 images as the LFS matrix and the same selection (full scope or image inputs).
 
+Each child has its own empty Graph workspace so only the parent schedules
+builds. Each test node gets one slot before enrollment. The two workers talk
+directly to the server, without the interruption proxies used by the LFS
+checkpoint fault cases.
+
 Six child projects are registered with distinct repositories through aq-git
 `repo.register` and the owner project API. Each child binding grants
 `workspace.share.read` to the parent. The owner check

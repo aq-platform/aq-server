@@ -223,8 +223,10 @@ class Recorded:
             self.finish(attempt)
         return attempt
 
-    def drain(self, worker):
-        self.calls.append("drain " + worker["name"])
+    def wait_running_any(self, task):
+        busy = {a["node"] for a in self.running.values()}
+        worker = next(w for w in self.nodes.values() if w["node_id"] not in busy)
+        return self.wait_running(task, worker)
 
     def started_attempts(self, task):
         return list(self.tasks[task]["attempts"])
@@ -384,7 +386,6 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(record["backend_identities"]["scenario"], "child-pin/v1")
         self.assertIn("online", backend.calls, "child upstreams are restored by teardown")
         self.assertIn("teardown", backend.calls)
-        self.assertIn("drain worker-one", backend.calls)
 
     def assertFails(self, fault, case, message):
         status, record, output, _ = run({fault})
