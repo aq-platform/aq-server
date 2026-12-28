@@ -16,6 +16,8 @@ use tower::ServiceExt;
 
 #[path = "delivered_ancestry/managed_overlap.rs"]
 mod managed_overlap;
+#[path = "delivered_ancestry/over_limit.rs"]
+mod over_limit;
 #[path = "delivered_ancestry/retained.rs"]
 mod retained;
 #[path = "delivered_ancestry/reviewed_correction.rs"]
@@ -205,6 +207,9 @@ fn same_file_holds() -> impl Iterator<Item = (History, &'static str, Value)> {
 
 /// Patch bytes by (base, target) commit.
 type Patches = HashMap<(String, String), Vec<u8>>;
+/// Path-scoped patches by (base, target) commit: the exact path selection
+/// `diff.patch.paths` must name, and the bytes it serves for it.
+type PathPatches = HashMap<(String, String), (Vec<String>, Vec<u8>)>;
 
 /// Scripted central aq-git: reads only. Every request is kept, so a test can
 /// prove nothing was published.
@@ -215,10 +220,47 @@ struct Git {
     ancestry: Arc<Mutex<HashMap<(String, String), bool>>>,
     patches: Arc<Mutex<Patches>>,
     patch_refusals: Arc<Mutex<HashMap<(String, String), &'static str>>>,
+    /// Served only while not empty; `capabilities` then lists `diff.patch.paths`.
+    path_patches: Arc<Mutex<PathPatches>>,
     path_reads: Arc<Mutex<HashMap<(String, String), Value>>>,
+    /// `inspect` answers for fixture commits outside a scratch repository:
+    /// each commit's ordered parents (task 2c5918f3).
+    parents: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    /// When set, `diff` lists and `diff.patch.paths` serves path-scoped
+    /// patches from a scratch repository (task 2c5918f3).
+    scoped: Arc<Mutex<Option<Scoped>>>,
     retained_heads: Arc<Mutex<HashMap<Uuid, String>>>,
     requests: Arc<Mutex<Vec<Value>>>,
     pause_contains: Arc<Mutex<Option<Arc<GitPause>>>>,
+}
+/// A scratch repository standing in for central aq-git's path-scoped reads:
+/// `commits` maps each fixture object ID to the scratch commit it stands for.
+struct Scoped {
+    repo: Repo,
+    commits: HashMap<String, String>,
+}
+impl Scoped {
+    fn diff(&self, p: &Value, extra: &[&str]) -> Vec<u8> {
+        let commit = |key: &str| self.commits[p[key]["hex"].as_str().unwrap()].clone();
+        let (base, target) = (commit("base"), commit("target"));
+        let mut args = vec!["--literal-pathspecs", "diff"];
+        args.extend_from_slice(extra);
+        args.extend([base.as_str(), target.as_str(), "--"]);
+        let paths: Vec<String> = p["paths"]
+            .as_array()
+            .map(|paths| {
+                paths
+                    .iter()
+                    .map(|path| {
+                        let bytes = hex::decode(path["value"].as_str().unwrap()).unwrap();
+                        String::from_utf8(bytes).unwrap()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        args.extend(paths.iter().map(String::as_str));
+        self.repo.git(&args)
+    }
 }
 struct Followed {
     scope: main_sync::Scope,
@@ -243,7 +285,10 @@ impl Git {
             ancestry: Arc::default(),
             patches: Arc::default(),
             patch_refusals: Arc::default(),
+            path_patches: Arc::default(),
             path_reads: Arc::default(),
+            parents: Arc::default(),
+            scoped: Arc::default(),
             retained_heads: Arc::default(),
             requests: Arc::default(),
             pause_contains: Arc::default(),
@@ -254,7 +299,10 @@ impl Git {
             git.requests.clone(),
         );
         let path_reads = git.path_reads.clone();
+        let parents = git.parents.clone();
+        let scoped = git.scoped.clone();
         let patch_refusals = git.patch_refusals.clone();
+        let path_patches = git.path_patches.clone();
         let retained_heads = git.retained_heads.clone();
         let repo = git.repo.clone();
         let followed = git.followed.clone();
@@ -325,8 +373,92 @@ impl Git {
                         json!({"ref":scope.reference,"head":{"algorithm":"sha1","hex":head},
                             "retention_handle":handle,"synced_at_ms":time.load(Ordering::SeqCst)})
                     }
+                    "capabilities"
+                        if scoped.lock().unwrap().is_some()
+                            || !path_patches.lock().unwrap().is_empty() =>
+                    {
+                        json!({"operations":["contains","diff.patch","diff.patch.paths","diff","tree"],
+                            "limits":{"diff_patch_bytes":4194304,"diff_patch_max_paths":4096,"diff_patch_path_bytes":1048576}})
+                    }
                     "capabilities" => {
                         json!({"operations":["contains","diff.patch","diff","tree"],"limits":{"diff_patch_bytes":4194304}})
+                    }
+                    "diff"
+                        if scoped.lock().unwrap().is_some()
+                            && !path_reads
+                                .lock()
+                                .unwrap()
+                                .contains_key(&(op.to_string(), p.to_string())) =>
+                    {
+                        let scoped = scoped.lock().unwrap();
+                        let listed = scoped
+                            .as_ref()
+                            .unwrap()
+                            .diff(p, &["--no-renames", "--name-status", "-z"]);
+                        let fields: Vec<&[u8]> = listed
+                            .split(|b| *b == 0)
+                            .filter(|f| !f.is_empty())
+                            .collect();
+                        let entries: Vec<Value> = fields
+                            .chunks(2)
+                            .map(|row| {
+                                json!({"status":String::from_utf8_lossy(row[0]),
+                                "path":{"encoding":"hex","value":hex::encode(row[1])}})
+                            })
+                            .collect();
+                        json!({"truncated":false,"entries":entries})
+                    }
+                    "diff.patch.paths"
+                        if path_patches.lock().unwrap().contains_key(&(
+                            p["base"]["hex"].as_str().unwrap().to_owned(),
+                            p["target"]["hex"].as_str().unwrap().to_owned(),
+                        )) =>
+                    {
+                        let key = (
+                            p["base"]["hex"].as_str().unwrap().to_owned(),
+                            p["target"]["hex"].as_str().unwrap().to_owned(),
+                        );
+                        let named: Vec<String> = p["paths"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|path| {
+                                assert_eq!(path["encoding"], "hex");
+                                let raw = hex::decode(path["value"].as_str().unwrap()).unwrap();
+                                String::from_utf8(raw).unwrap()
+                            })
+                            .collect();
+                        let (expected, bytes) = path_patches.lock().unwrap()[&key].clone();
+                        assert_eq!(named, expected, "the exact original path selection");
+                        json!({"format":"git_diff_binary_full_index_v1","base":p["base"],"target":p["target"],
+                            "repository_id":req["repository_id"],
+                            "binding_generation":req["expected_binding_generation"],
+                            "selection_sha256":p["selection_sha256"],
+                            "size":bytes.len(),"sha256":Digest::of(&bytes).as_str(),
+                            "patch":{"encoding":"base64","value":base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes)}})
+                    }
+                    "diff.patch.paths" => {
+                        let bytes = {
+                            let scoped = scoped.lock().unwrap();
+                            scoped
+                                .as_ref()
+                                .unwrap()
+                                .diff(p, &["--binary", "--full-index"])
+                        };
+                        if bytes.len() > 4194304 {
+                            let reply = json!({"protocol_version":1,"request_id":req["request_id"],"ok":false,"error":{"code":"limit_exceeded","details":{"limit":4194304}}});
+                            reader
+                                .get_mut()
+                                .write_all(format!("{reply}\n").as_bytes())
+                                .await
+                                .unwrap();
+                            continue;
+                        }
+                        json!({"format":"git_diff_binary_full_index_v1","base":p["base"],"target":p["target"],
+                            "size":bytes.len(),"sha256":Digest::of(&bytes).as_str(),
+                            "repository_id":req["repository_id"],"binding_generation":req["expected_binding_generation"],
+                            "selection_sha256":p["selection_sha256"],
+                            "patch":{"encoding":"base64","value":base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes)}})
                     }
                     "contains" => {
                         let pause = pause_contains.lock().unwrap().take();
@@ -372,6 +504,17 @@ impl Git {
                         json!({"version":1,"id":handle,"repository_id":req["repository_id"],
                             "binding_generation":req["expected_binding_generation"],"generation":1,
                             "state":"active","refs":refs,"release_operation":null,"release_reason":null})
+                    }
+                    "inspect"
+                        if parents
+                            .lock()
+                            .unwrap()
+                            .contains_key(p["oid"]["hex"].as_str().unwrap()) =>
+                    {
+                        let typed = |hex: &str| json!({"algorithm":"sha1","hex":hex});
+                        let of = parents.lock().unwrap()[p["oid"]["hex"].as_str().unwrap()].clone();
+                        let of: Vec<Value> = of.iter().map(|hex| typed(hex)).collect();
+                        json!({"oid":p["oid"],"tree":typed(&"7".repeat(40)),"parents":of})
                     }
                     "inspect" => {
                         let repo = repo.lock().unwrap();
@@ -1421,6 +1564,8 @@ async fn external_merge_keeps_the_admitted_first_push_fence_after_an_uncertain_a
 
 #[path = "delivered_ancestry/external_settlement.rs"]
 mod external_settlement;
+#[path = "delivered_ancestry/later_paths.rs"]
+mod later_paths;
 #[path = "delivered_ancestry/path_proof.rs"]
 mod path_proof;
 #[path = "delivered_ancestry/squash.rs"]

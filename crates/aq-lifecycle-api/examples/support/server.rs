@@ -79,6 +79,13 @@ pub fn fixtures() -> serde_json::Value {
     let continuation_identity = ContinuationIdentity {
         continuation_id: Some(continuation_request.continuation_id),
     };
+    let acknowledgment_query = AcknowledgmentQuery {
+        continuation: attachment.continuation.clone(),
+        successor: attachment.successor.clone(),
+    };
+    let continuation_acknowledgment = ContinuationAcknowledgment {
+        acknowledgment_receipt: Some(artifact_ref("aq-wait-ack")),
+    };
     let continuation_packet =
         lc::Packet::seal(id(44), lc::Message::Continuation(Box::new(attachment))).unwrap();
     serde_json::json!({
@@ -89,6 +96,9 @@ pub fn fixtures() -> serde_json::Value {
         "continuation_identity": continuation_identity,
         "continuation_identity_without_handoff": ContinuationIdentity { continuation_id: None },
         "continuation_request": continuation_request, "continuation_packet": continuation_packet,
+        "acknowledgment_query": acknowledgment_query,
+        "continuation_acknowledgment": continuation_acknowledgment,
+        "continuation_acknowledgment_pending": ContinuationAcknowledgment { acknowledgment_receipt: None },
         "fetch_query": FetchQuery { attempt_id: id(4), offset: 0, limit: fetch_limit() },
         "permit_request": PermitRequest { operation_id: id(60), attempt_id: id(4), manifest_digest: Digest::of(b"manifest"), machine_boot_id: id(6), now_boot_ms: 100, span_ms: 1000 },
         "permit_issued": PermitIssued { permit_id: id(61), permit: ExecutionPermit { session: binding.session, manifest_digest: Digest::of(b"manifest"), sequence: 1, issued_boot_ms: 100, expires_boot_ms: 1100 } }

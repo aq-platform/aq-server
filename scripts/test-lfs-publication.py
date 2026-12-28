@@ -67,6 +67,13 @@ class StepTests(unittest.TestCase):
 class ConflictingReturnTests(unittest.TestCase):
     """What the driver does while the server cannot launch a conflicting return."""
 
+    def test_publication_tasks_use_the_default_workspace(self):
+        backend = driver.stack.ImageBackend()
+        backend.mutate = lambda *args, workspace: self.assertIsNone(workspace)
+        task = backend.task(None, "Publish the brand asset")
+        self.assertIsNone(backend.task_workspaces[task])
+        self.assertIsNone(backend.task_projects[task])
+
     def test_slot_numbers_are_local_to_the_registered_node(self):
         slot = driver.slot_identity
         first = {"node": "node-one", "slot": 2, "attempt_id": "a"}

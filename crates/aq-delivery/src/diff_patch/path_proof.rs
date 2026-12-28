@@ -16,8 +16,27 @@ pub(crate) async fn selected_patch(
     original: &Patch,
     published: &str,
 ) -> Result<(Patch, String), PatchError> {
-    let paths = changed_paths(&original.bytes).map_err(|_| PatchError::Protocol)?;
-    paths_patch(socket, repo, &original.target, published, paths).await
+    let later = CommitRange {
+        base: &original.target,
+        target: published,
+    };
+    later_on_original_paths(socket, repo, original, later).await
+}
+
+/// The exact later patch `later` restricted to every path the `original`
+/// patch changed, both sides of a move included, with the verified selection
+/// digest (task e0930d7f). Judged like the full later patch: a later change
+/// can only matter to the original where it touches one of its paths, so
+/// main history far over the patch bound needs no full read.
+pub async fn later_on_original_paths(
+    socket: &Path,
+    repo: Repository,
+    original: &Patch,
+    later: CommitRange<'_>,
+) -> Result<(Patch, String), PatchError> {
+    let paths = changed_paths(&original.bytes)
+        .map_err(|_| PatchError::Incomplete("the original patch's paths cannot be read exactly"))?;
+    paths_patch(socket, repo, later.base, later.target, paths).await
 }
 
 /// The exact patch from `base` to `published` restricted to `paths`, with the
@@ -31,7 +50,7 @@ pub(crate) async fn paths_patch(
 ) -> Result<(Patch, String), PatchError> {
     const OP: &str = "diff.patch.paths";
     if !hex40(base) || !hex40(published) {
-        return Err(PatchError::Protocol);
+        return Err(PatchError::Protocol("the request names an invalid commit"));
     }
     let capabilities = call(socket, None, "capabilities", json!({})).await?;
     let limit = supported_limit(&capabilities)?;
@@ -73,7 +92,9 @@ fn verify_selection(result: &Value, repo: Repository, selection: &str) -> Result
         || result["binding_generation"] != repo.binding_generation
         || result["selection_sha256"] != selection
     {
-        return Err(PatchError::Protocol);
+        return Err(PatchError::Protocol(
+            "the path-scoped patch names another repository, binding or path selection",
+        ));
     }
     Ok(())
 }
@@ -86,8 +107,13 @@ fn path_selection(
     paths.sort_unstable();
     paths.dedup();
     let path_bytes = paths.iter().map(|p| p.len() as u64 + 1).sum::<u64>();
-    if paths.is_empty() || paths.len() as u64 > max_paths || path_bytes > max_bytes {
-        return Err(PatchError::Protocol);
+    if paths.is_empty() {
+        return Err(PatchError::Incomplete("the original change names no path"));
+    }
+    if paths.len() as u64 > max_paths || path_bytes > max_bytes {
+        return Err(PatchError::Incomplete(
+            "the original change names more paths than aq-git's diff.patch.paths serves",
+        ));
     }
     let mut digest = Sha256::new();
     let mut wire = Vec::with_capacity(paths.len());
@@ -100,22 +126,36 @@ fn path_selection(
     Ok((wire, hex::encode(digest.finalize())))
 }
 
-fn entries(reply: &Value, max: usize) -> Result<&Vec<Value>, PatchError> {
-    reply["entries"]
-        .as_array()
-        .filter(|v| reply["truncated"] == false && v.len() <= max)
-        .ok_or(PatchError::Protocol)
+/// A complete listing of at most `max` entries. `over` names the bound when
+/// aq-git truncated it or listed more.
+fn entries<'a>(
+    reply: &'a Value,
+    max: usize,
+    over: &'static str,
+) -> Result<&'a Vec<Value>, PatchError> {
+    let (Some(rows), Some(truncated)) = (reply["entries"].as_array(), reply["truncated"].as_bool())
+    else {
+        return Err(PatchError::Protocol(
+            "a listing has no entries or truncation flag",
+        ));
+    };
+    if truncated || rows.len() > max {
+        return Err(PatchError::Incomplete(over));
+    }
+    Ok(rows)
 }
 
 fn path_bytes(entry: &Value) -> Result<Vec<u8>, PatchError> {
+    let malformed = PatchError::Protocol("a listed path is not utf8 or hex encoded");
     let path = &entry["path"];
-    let value = path["value"].as_str().ok_or(PatchError::Protocol)?;
+    let value = path["value"].as_str().ok_or(malformed.clone())?;
     let bytes = match path["encoding"].as_str() {
         Some("utf8") => value.as_bytes().to_vec(),
-        Some("hex") => hex::decode(value).map_err(|_| PatchError::Protocol)?,
-        _ => return Err(PatchError::Protocol),
+        Some("hex") => hex::decode(value).map_err(|_| malformed)?,
+        _ => return Err(malformed),
     };
-    validate_path(&bytes)?;
+    validate_path(&bytes)
+        .map_err(|_| PatchError::Protocol("a listed path is not a literal relative path"))?;
     Ok(bytes)
 }
 
@@ -126,7 +166,9 @@ fn validate_path(bytes: &[u8]) -> Result<(), PatchError> {
             .split(|b| *b == b'/')
             .any(|s| s.is_empty() || s == b"." || s == b"..")
     {
-        return Err(PatchError::Protocol);
+        return Err(PatchError::Incomplete(
+            "a changed path is not a literal relative path",
+        ));
     }
     Ok(())
 }
@@ -137,10 +179,17 @@ struct Entry {
     oid: String,
 }
 fn selected_entry(reply: &Value, name: &[u8]) -> Result<Option<Entry>, PatchError> {
-    let Some(row) = entries(reply, 1)?.first() else {
+    let Some(row) = entries(
+        reply,
+        1,
+        "an exact tree entry read listed more than one entry",
+    )?
+    .first() else {
         return Ok(None);
     };
-    let mode = row["mode"].as_str().ok_or(PatchError::Protocol)?;
+    let mode = row["mode"]
+        .as_str()
+        .ok_or(PatchError::Protocol("a tree entry has no mode"))?;
     if path_bytes(row)? != name
         || !matches!(
             (mode, row["type"].as_str()),
@@ -149,11 +198,15 @@ fn selected_entry(reply: &Value, name: &[u8]) -> Result<Option<Entry>, PatchErro
                 | ("100644" | "100755" | "120000", Some("blob"))
         )
     {
-        return Err(PatchError::Protocol);
+        return Err(PatchError::Protocol(
+            "a tree entry is not the requested name or has an unknown mode or type",
+        ));
     }
     let oid = oid_hex(&row["oid"])
         .filter(|v| hex40(v))
-        .ok_or(PatchError::Protocol)?;
+        .ok_or(PatchError::Protocol(
+            "a tree entry has no commit or object ID",
+        ))?;
     Ok(Some(Entry {
         mode: mode.to_owned(),
         oid: oid.to_owned(),
@@ -173,7 +226,9 @@ impl Trees<'_> {
             let key = (oid.clone(), name.to_vec());
             if !self.cache.contains_key(&key) {
                 if self.cache.len() >= MAX_TREE_READS {
-                    return Err(PatchError::Protocol);
+                    return Err(PatchError::Incomplete(
+                        "the original paths need more than 256 tree reads",
+                    ));
                 }
                 let reply = call(self.socket, Some(self.repo), "tree", json!({
                     "oid":typed(&oid),"entry":{"encoding":"hex","value":hex::encode(name)},"limit":1
@@ -192,7 +247,7 @@ impl Trees<'_> {
             }
             oid = entry.oid.clone();
         }
-        Err(PatchError::Protocol)
+        Err(PatchError::Incomplete("a changed path is empty"))
     }
 }
 
@@ -212,7 +267,7 @@ pub async fn migration_catalog(
 ) -> Result<Vec<String>, PatchError> {
     use crate::delivered_ancestry::MIGRATIONS;
     if !hex40(commit) {
-        return Err(PatchError::Protocol);
+        return Err(PatchError::Protocol("the request names an invalid commit"));
     }
     let read = async {
         let mut trees = Trees {
@@ -235,12 +290,16 @@ pub async fn migration_catalog(
         )
         .await?;
         let mut paths = Vec::new();
-        for row in entries(&reply, MAX_CATALOG_ENTRIES)? {
+        let over = "the migration directory lists more than 1000 entries";
+        for row in entries(&reply, MAX_CATALOG_ENTRIES, over)? {
             let path = path_bytes(row)?;
             let name = path.strip_prefix(MIGRATIONS.as_bytes()).unwrap_or(&path);
-            let name = std::str::from_utf8(name).map_err(|_| PatchError::Protocol)?;
+            let name = std::str::from_utf8(name)
+                .map_err(|_| PatchError::Protocol("a migration name is not utf8"))?;
             if name.contains('/') {
-                return Err(PatchError::Protocol);
+                return Err(PatchError::Protocol(
+                    "a migration listing names a nested path",
+                ));
             }
             if row["type"] == "blob" {
                 paths.push(format!("{MIGRATIONS}{name}"));
@@ -253,6 +312,97 @@ pub async fn migration_catalog(
         .map_err(|_| PatchError::Unavailable)?
 }
 
+/// What exact tree entries prove about the original paths on published main.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathProof {
+    /// Every original path holds the original head's exact entry; the
+    /// recorded proof.
+    Unchanged(Value),
+    /// The first original path (lossy UTF-8) whose entry differs on
+    /// published main.
+    Changed { path: String },
+}
+
+/// The most paths one complete changed-path listing may hold.
+pub const MAX_LISTED_PATHS: usize = 1024;
+
+/// Every path changed from `range.base` to `range.target`, from aq-git's
+/// complete name-status `diff` (task 2c5918f3): what a patch over the
+/// `diff.patch` limit changed, without reading it whole. `Ok(None)`: aq-git
+/// listed only part of them, which proves nothing.
+pub async fn changed_listing(
+    socket: &Path,
+    repo: Repository,
+    range: CommitRange<'_>,
+) -> Result<Option<Vec<Vec<u8>>>, PatchError> {
+    if !range.is_valid() {
+        return Err(PatchError::Protocol("the request names an invalid commit"));
+    }
+    let reply = call(
+        socket,
+        Some(repo),
+        "diff",
+        json!({"base":typed(range.base),"target":typed(range.target),"limit":MAX_LISTED_PATHS}),
+    )
+    .await?;
+    listed_paths(&reply)
+}
+
+fn listed_paths(reply: &Value) -> Result<Option<Vec<Vec<u8>>>, PatchError> {
+    if reply["truncated"] == true {
+        return Ok(None);
+    }
+    let mut paths = Vec::new();
+    let over = "aq-git listed more than 1024 changed paths";
+    for row in entries(reply, MAX_LISTED_PATHS, over)? {
+        if !matches!(row["status"].as_str(), Some("A" | "M" | "T" | "D")) {
+            return Err(PatchError::Protocol(
+                "a changed path has a status other than A, D, M or T",
+            ));
+        }
+        paths.push(path_bytes(row)?);
+    }
+    paths.sort_unstable();
+    let listed = paths.len();
+    paths.dedup();
+    if paths.len() != listed {
+        return Err(PatchError::Protocol(
+            "the changed-path listing repeats a path",
+        ));
+    }
+    Ok(Some(paths))
+}
+
+/// The ordered parents of `commit`, from aq-git's `inspect` (task 2c5918f3).
+pub async fn parents(
+    socket: &Path,
+    repo: Repository,
+    commit: &str,
+) -> Result<Vec<String>, PatchError> {
+    if !hex40(commit) {
+        return Err(PatchError::Protocol("the request names an invalid commit"));
+    }
+    let reply = call(socket, Some(repo), "inspect", json!({"oid":typed(commit)})).await?;
+    commit_parents(&reply, commit)
+}
+
+fn commit_parents(reply: &Value, commit: &str) -> Result<Vec<String>, PatchError> {
+    if !crate::source_checks::commit_matches(reply, commit) {
+        return Err(PatchError::Protocol(
+            "the inspected commit is not the requested one",
+        ));
+    }
+    let malformed = PatchError::Protocol("the commit's parents are not typed commit IDs");
+    let parents = reply["parents"].as_array().ok_or(malformed.clone())?;
+    parents
+        .iter()
+        .map(|parent| match oid_hex(parent) {
+            Some(hex) if hex40(hex) && *parent == typed(hex) => Ok(hex.to_owned()),
+            _ => Err(malformed.clone()),
+        })
+        .collect()
+}
+
 /// A complete, nonempty name-status diff identifies every path to compare.
 /// An incomplete listing or a later edit cannot establish preservation.
 pub async fn unchanged_paths(
@@ -260,9 +410,9 @@ pub async fn unchanged_paths(
     repo: Repository,
     original: CommitRange<'_>,
     published: &str,
-) -> Result<Option<Value>, PatchError> {
+) -> Result<PathProof, PatchError> {
     if !original.is_valid() || !hex40(published) {
-        return Err(PatchError::Protocol);
+        return Err(PatchError::Protocol("the request names an invalid commit"));
     }
     let verify = async {
         let reply = call(
@@ -278,12 +428,17 @@ pub async fn unchanged_paths(
             cache: BTreeMap::new(),
         };
         let mut paths = BTreeMap::new();
-        for row in entries(&reply, MAX_PATHS)? {
+        let over = "the original change lists more than 128 paths";
+        for row in entries(&reply, MAX_PATHS, over)? {
             let path = path_bytes(row)?;
             let deleted = match row["status"].as_str() {
                 Some("D") => true,
                 Some("A" | "M" | "T") => false,
-                _ => return Err(PatchError::Protocol),
+                _ => {
+                    return Err(PatchError::Protocol(
+                        "a changed path has a status other than A, D, M or T",
+                    ));
+                }
             };
             let original_entry = trees.lookup(original.target, &path).await?;
             // A file-to-directory transition is represented as a deleted file
@@ -292,19 +447,24 @@ pub async fn unchanged_paths(
             if deleted && original_entry.as_ref().is_some_and(|e| e.mode != "040000")
                 || !deleted && original_entry.is_none()
             {
-                return Err(PatchError::Protocol);
+                return Err(PatchError::Protocol(
+                    "a changed path's status disagrees with the original head's tree",
+                ));
             }
             if original_entry != trees.lookup(published, &path).await? {
-                return Ok(None);
+                let path = String::from_utf8_lossy(&path).into_owned();
+                return Ok(PathProof::Changed { path });
             }
             if paths.insert(hex::encode(path), original_entry).is_some() {
-                return Err(PatchError::Protocol);
+                return Err(PatchError::Protocol(
+                    "the changed-path listing repeats a path",
+                ));
             }
         }
         if paths.is_empty() {
-            return Err(PatchError::Protocol);
+            return Err(PatchError::Protocol("the changed-path listing is empty"));
         }
-        Ok(Some(
+        Ok(PathProof::Unchanged(
             json!({"kind":"original_paths_v1","repository_id":repo.repository_id,"binding_generation":repo.binding_generation,"base":original.base,"original_head":original.target,"published_head":published,"path_encoding":"hex","entries":paths}),
         ))
     };
@@ -326,7 +486,7 @@ mod tests {
         let original =
             b"diff --git \"a/\\377\" b/a\nsimilarity index 100%\nrename from \"\\377\"\nrename to a\n";
         let select = |patch: &[u8], max_paths, max_bytes| {
-            let paths = changed_paths(patch).map_err(|_| PatchError::Protocol)?;
+            let paths = changed_paths(patch).map_err(|_| PatchError::Incomplete("unparsed"))?;
             path_selection(paths, max_paths, max_bytes)
         };
         let (wire, digest) = select(original, 2, 4).unwrap();
@@ -349,6 +509,56 @@ mod tests {
     }
 
     #[test]
+    fn commit_parents_are_the_inspected_commits_own() {
+        let (commit, one, two) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        let reply = json!({"oid":typed(&commit),"tree":typed(&"d".repeat(40)),
+            "parents":[typed(&one),typed(&two)]});
+        assert_eq!(
+            commit_parents(&reply, &commit).unwrap(),
+            vec![one.clone(), two]
+        );
+        assert_eq!(
+            commit_parents(&reply, &one),
+            Err(PatchError::Protocol(
+                "the inspected commit is not the requested one"
+            ))
+        );
+        for parents in [json!(null), json!([one.clone()]), json!([typed("b")])] {
+            let mut bad = reply.clone();
+            bad["parents"] = parents;
+            assert_eq!(
+                commit_parents(&bad, &commit),
+                Err(PatchError::Protocol(
+                    "the commit's parents are not typed commit IDs"
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn a_changed_path_listing_is_complete_and_exact() {
+        let row = |status: &str, hex: &str| json!({"status":status,"path":{"encoding":"hex","value":hex}});
+        let reply =
+            json!({"truncated":false,"entries":[row("M","62"),row("A","61"),row("D","ff2a")]});
+        assert_eq!(
+            listed_paths(&reply).unwrap(),
+            Some(vec![b"a".to_vec(), b"b".to_vec(), vec![255, b'*']])
+        );
+        assert_eq!(listed_paths(&json!({"truncated":true})).unwrap(), None);
+        for bad in [
+            json!({"entries":[row("M","61")]}),
+            json!({"truncated":false,"entries":[row("R","61")]}),
+            json!({"truncated":false,"entries":[row("M","61"),row("A","61")]}),
+            json!({"truncated":false,"entries":[row("M","2e2e")]}),
+        ] {
+            assert!(
+                matches!(listed_paths(&bad), Err(PatchError::Protocol(_))),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
     fn patch_response_must_match_repository_generation_and_selection() {
         let repo = Repository {
             repository_id: Uuid::from_u128(17),
@@ -366,9 +576,44 @@ mod tests {
             bad[key] = wrong;
             assert_eq!(
                 verify_selection(&bad, repo, &digest),
-                Err(PatchError::Protocol)
+                Err(PatchError::Protocol(
+                    "the path-scoped patch names another repository, binding or path selection"
+                ))
             );
         }
+    }
+
+    /// Task e0930d7f: a listing aq-git truncated at the requested bound is a
+    /// well-formed answer that proves nothing, named by its bound; a reply
+    /// without the listing is the contract violation.
+    #[test]
+    fn a_truncated_listing_names_its_bound_not_a_contract_violation() {
+        let over = "the original change lists more than 128 paths";
+        let row = json!({"status":"M","path":{"encoding":"utf8","value":"f"}});
+        let truncated = json!({"truncated":true,"entries":vec![row.clone(); 128]});
+        assert_eq!(
+            entries(&truncated, MAX_PATHS, over),
+            Err(PatchError::Incomplete(over))
+        );
+        let longer = json!({"truncated":false,"entries":vec![row.clone(); 129]});
+        assert_eq!(
+            entries(&longer, MAX_PATHS, over),
+            Err(PatchError::Incomplete(over))
+        );
+        assert_eq!(
+            PatchError::Incomplete(over).to_string(),
+            "the path proof is incomplete: the original change lists more than 128 paths"
+        );
+        for broken in [json!({"truncated":false}), json!({"entries":[row.clone()]})] {
+            assert_eq!(
+                entries(&broken, MAX_PATHS, over),
+                Err(PatchError::Protocol(
+                    "a listing has no entries or truncation flag"
+                ))
+            );
+        }
+        let complete = json!({"truncated":false,"entries":[row]});
+        assert_eq!(entries(&complete, MAX_PATHS, over).unwrap().len(), 1);
     }
 
     #[test]

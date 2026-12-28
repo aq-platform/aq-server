@@ -16,8 +16,14 @@
 //!
 //! Bytes are returned only after the format, both OIDs, the size bound, the
 //! decoded length and the digest were checked against what was asked for.
+//! Every refusal names what failed (task e0930d7f): a contract violation
+//! names the exact check, an aq-git refusal outside the contract keeps its
+//! error code and a path proof that does not fit its bounds says which bound.
 mod path_proof;
-pub use path_proof::{migration_catalog, unchanged_paths};
+pub use path_proof::{
+    MAX_LISTED_PATHS, PathProof, changed_listing, later_on_original_paths, migration_catalog,
+    parents, unchanged_paths,
+};
 pub(crate) use path_proof::{paths_patch, selected_patch};
 
 use crate::protocol::{MAX_RESPONSE, exchange_within};
@@ -90,9 +96,19 @@ pub enum PatchError {
     /// aq-git did not answer in time or was unreachable.
     #[error("aq-git did not answer")]
     Unavailable,
-    /// The answer broke the contract: wrong format, OIDs, size or digest.
-    #[error("aq-git answered outside the diff.patch contract")]
-    Protocol,
+    /// aq-git refused the read with an error code the contract does not name
+    /// (for example a Git process output limit). The code is kept as sent
+    /// when it is a plain identifier.
+    #[error("aq-git refused the read with error code {code}")]
+    Refused { code: String },
+    /// A path-scoped proof does not fit its bounds (a truncated listing, more
+    /// paths or tree reads than allowed). The answers were well formed; they
+    /// prove nothing.
+    #[error("the path proof is incomplete: {0}")]
+    Incomplete(&'static str),
+    /// The answer broke the contract; the text names the exact check.
+    #[error("aq-git answered outside the diff.patch contract: {0}")]
+    Protocol(&'static str),
 }
 
 fn typed(hex: &str) -> Value {
@@ -128,12 +144,15 @@ async fn call(
         request["repository_id"] = json!(repository.repository_id);
         request["expected_binding_generation"] = json!(repository.binding_generation);
     }
-    let mut bytes = serde_json::to_vec(&request).map_err(|_| PatchError::Protocol)?;
+    let mut bytes = serde_json::to_vec(&request)
+        .map_err(|_| PatchError::Protocol("the request cannot be encoded"))?;
     bytes.push(b'\n');
     let raw = exchange_within(socket, &bytes, WAIT + Duration::from_secs(2))
         .await
         .map_err(|e| match e {
-            crate::DeliveryError::Protocol => PatchError::Protocol,
+            crate::DeliveryError::Protocol => {
+                PatchError::Protocol("the response is over 8 MiB or not one line")
+            }
             _ => PatchError::Unavailable,
         })?;
     decode_reply(&raw, id)
@@ -141,18 +160,23 @@ async fn call(
 
 fn decode_reply(raw: &[u8], id: Uuid) -> Result<Value, PatchError> {
     if raw.len() > MAX_RESPONSE {
-        return Err(PatchError::Protocol);
+        return Err(PatchError::Protocol("the response is over 8 MiB"));
     }
-    let v: Value = serde_json::from_slice(raw).map_err(|_| PatchError::Protocol)?;
+    let v: Value = serde_json::from_slice(raw)
+        .map_err(|_| PatchError::Protocol("the response is not JSON"))?;
     if v["protocol_version"] != 1 || v["request_id"] != id.to_string() {
-        return Err(PatchError::Protocol);
+        return Err(PatchError::Protocol(
+            "the response names another protocol version or request",
+        ));
     }
     match v["ok"].as_bool() {
         Some(true) if v["result"].is_object() && v.get("error").is_none() => {
             Ok(v["result"].clone())
         }
         Some(false) if v.get("result").is_none() => Err(refusal(&v["error"])),
-        _ => Err(PatchError::Protocol),
+        _ => Err(PatchError::Protocol(
+            "the response is neither one result nor one error",
+        )),
     }
 }
 
@@ -172,8 +196,19 @@ fn refusal(error: &Value) -> PatchError {
             PatchError::Unsupported
         }
         "overloaded" | "io_error" | "state_busy" => PatchError::Unavailable,
-        _ => PatchError::Protocol,
+        code => PatchError::Refused {
+            code: refusal_code(code),
+        },
     }
+}
+/// The code aq-git sent, when it is a plain identifier of at most 64 bytes.
+fn refusal_code(code: &str) -> String {
+    let plain = !code.is_empty()
+        && code.len() <= 64
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'.');
+    if plain { code } else { "unrecognized" }.to_owned()
 }
 
 /// aq-git's advertised `limits.diff_patch_bytes`, or [`PatchError::Unsupported`]
@@ -202,7 +237,9 @@ pub async fn read(
     max_bytes: u64,
 ) -> Result<Patch, PatchError> {
     if !range.is_valid() || max_bytes == 0 {
-        return Err(PatchError::Protocol);
+        return Err(PatchError::Protocol(
+            "the request names an invalid commit or bound",
+        ));
     }
     let limit = capability(socket).await?.min(max_bytes);
     let params =
@@ -217,23 +254,31 @@ pub async fn read(
 
 /// Checks one success result against the request before any byte is exposed.
 fn verify(result: &Value, range: CommitRange<'_>, limit: u64) -> Result<Patch, PatchError> {
-    let size = result["size"].as_u64().ok_or(PatchError::Protocol)?;
-    let sha256 = result["sha256"].as_str().ok_or(PatchError::Protocol)?;
-    let format_matches = result["format"] == FORMAT && result["patch"]["encoding"] == "base64";
-    if ![
-        format_matches,
-        range.matches(result),
-        lowercase_hex(sha256, 64),
-    ]
-    .into_iter()
-    .all(|valid| valid)
-    {
-        return Err(PatchError::Protocol);
+    let size = result["size"]
+        .as_u64()
+        .ok_or(PatchError::Protocol("the patch has no size"))?;
+    let sha256 = result["sha256"]
+        .as_str()
+        .ok_or(PatchError::Protocol("the patch has no sha256"))?;
+    if result["format"] != FORMAT || result["patch"]["encoding"] != "base64" {
+        return Err(PatchError::Protocol(
+            "the patch format or encoding is not the contract's",
+        ));
+    }
+    if !range.matches(result) {
+        return Err(PatchError::Protocol(
+            "the patch names other base or target commits",
+        ));
+    }
+    if !lowercase_hex(sha256, 64) {
+        return Err(PatchError::Protocol(
+            "the patch sha256 is not lowercase hex",
+        ));
     }
     // An oversized success violates the protocol. Only an explicit refusal
     // can establish an overflow and permit a bounded fallback.
     if size > limit {
-        return Err(PatchError::Protocol);
+        return Err(PatchError::Protocol("the patch is larger than the bound"));
     }
     let bytes = decode_patch(&result["patch"], size, sha256)?;
     Ok(Patch {
@@ -246,14 +291,27 @@ fn verify(result: &Value, range: CommitRange<'_>, limit: u64) -> Result<Patch, P
 }
 
 fn decode_patch(patch: &Value, size: u64, sha256: &str) -> Result<Vec<u8>, PatchError> {
-    let text = patch["value"].as_str().ok_or(PatchError::Protocol)?;
+    let text = patch["value"]
+        .as_str()
+        .ok_or(PatchError::Protocol("the patch has no value"))?;
     // Padded base64 of `size` bytes has exactly this many characters.
     if text.len() as u64 != size.div_ceil(3) * 4 {
-        return Err(PatchError::Protocol);
+        return Err(PatchError::Protocol(
+            "the patch value length does not match its size",
+        ));
     }
-    let bytes = STANDARD.decode(text).map_err(|_| PatchError::Protocol)?;
-    if bytes.len() as u64 != size || hex::encode(Sha256::digest(&bytes)) != sha256 {
-        return Err(PatchError::Protocol);
+    let bytes = STANDARD
+        .decode(text)
+        .map_err(|_| PatchError::Protocol("the patch value is not padded base64"))?;
+    if bytes.len() as u64 != size {
+        return Err(PatchError::Protocol(
+            "the decoded patch length does not match its size",
+        ));
+    }
+    if hex::encode(Sha256::digest(&bytes)) != sha256 {
+        return Err(PatchError::Protocol(
+            "the decoded patch does not match its sha256",
+        ));
     }
     Ok(bytes)
 }
@@ -296,56 +354,76 @@ mod tests {
         };
         assert_eq!(
             with(&|v| v["format"] = json!("other")),
-            Err(PatchError::Protocol)
+            Err(PatchError::Protocol(
+                "the patch format or encoding is not the contract's"
+            ))
         );
         assert_eq!(
             with(&|v| v["target"] = typed(BASE)),
-            Err(PatchError::Protocol)
+            Err(PatchError::Protocol(
+                "the patch names other base or target commits"
+            ))
         );
         assert_eq!(
             with(&|v| v["base"] = typed(HEAD)),
-            Err(PatchError::Protocol)
+            Err(PatchError::Protocol(
+                "the patch names other base or target commits"
+            ))
         );
         assert_eq!(
             with(&|v| v["sha256"] = json!("0".repeat(64))),
-            Err(PatchError::Protocol)
+            Err(PatchError::Protocol(
+                "the decoded patch does not match its sha256"
+            ))
         );
         assert_eq!(
             with(&|v| v["sha256"] = json!(v["sha256"].as_str().unwrap().to_uppercase())),
-            Err(PatchError::Protocol)
+            Err(PatchError::Protocol(
+                "the patch sha256 is not lowercase hex"
+            ))
         );
         assert_eq!(
             with(&|v| v["size"] = json!(PATCH.len() + 1)),
-            Err(PatchError::Protocol)
+            Err(PatchError::Protocol(
+                "the decoded patch length does not match its size"
+            ))
         );
         assert_eq!(
             with(&|v| v["patch"]["encoding"] = json!("hex")),
-            Err(PatchError::Protocol)
+            Err(PatchError::Protocol(
+                "the patch format or encoding is not the contract's"
+            ))
         );
         // Altered bytes with the original digest and size.
         let mut altered = PATCH.to_vec();
         altered[0] ^= 1;
         assert_eq!(
             with(&|v| v["patch"]["value"] = json!(STANDARD.encode(&altered))),
-            Err(PatchError::Protocol)
+            Err(PatchError::Protocol(
+                "the decoded patch does not match its sha256"
+            ))
         );
         // Unpadded base64 is not the contract's encoding.
         assert_eq!(
             with(&|v| v["patch"]["value"] = json!(STANDARD.encode(PATCH).trim_end_matches('='))),
-            Err(PatchError::Protocol)
+            Err(PatchError::Protocol(
+                "the patch value length does not match its size"
+            ))
         );
         assert_eq!(
             with(&|v| {
                 v.as_object_mut().unwrap().remove("patch");
             }),
-            Err(PatchError::Protocol)
+            Err(PatchError::Protocol(
+                "the patch format or encoding is not the contract's"
+            ))
         );
     }
     #[test]
     fn a_success_over_the_bound_is_a_protocol_error() {
         assert_eq!(
             verify(&answer(PATCH), RANGE, PATCH.len() as u64 - 1),
-            Err(PatchError::Protocol)
+            Err(PatchError::Protocol("the patch is larger than the bound"))
         );
         assert!(verify(&answer(PATCH), RANGE, PATCH.len() as u64).is_ok());
     }
@@ -396,6 +474,22 @@ mod tests {
         assert_eq!(code("object_unavailable"), PatchError::ObjectUnavailable);
         assert_eq!(code("unknown_operation"), PatchError::Unsupported);
         assert_eq!(code("overloaded"), PatchError::Unavailable);
-        assert_eq!(code("something_else"), PatchError::Protocol);
+        assert_eq!(
+            code("something_else"),
+            PatchError::Refused {
+                code: "something_else".into()
+            }
+        );
+        // A code that is not a plain identifier is not repeated.
+        assert_eq!(
+            code("Git output\nlimit"),
+            PatchError::Refused {
+                code: "unrecognized".into()
+            }
+        );
+        assert_eq!(
+            PatchError::Protocol("the patch has no size").to_string(),
+            "aq-git answered outside the diff.patch contract: the patch has no size"
+        );
     }
 }

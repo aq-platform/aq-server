@@ -7,7 +7,7 @@ use aq_admission::outcome::ReviewRequirement;
 use aq_delivery::{
     commands::GitTarget,
     delivered_ancestry::{KIND, Survival, survival},
-    diff_patch::{self, CommitRange, MAX_PATCH_BYTES, PatchError},
+    diff_patch::{self, CommitRange, MAX_PATCH_BYTES, PatchError, PathProof},
     local_integration::{self as ci, CiCommand},
     main_sync::{self, MainSync, Scope},
     source_checks::hex40,
@@ -259,6 +259,13 @@ async fn verify_history(
 }
 
 /// Judge the original patch against the edits since its integration commit.
+///
+/// Task e0930d7f: when main moved on by far more than one `diff.patch` serves
+/// (aq-server PR 1090: a 0.7 MB retained change, then 672 commits and 48 MB
+/// of later main), the later edits are read path-scoped over the original's
+/// own paths and judged exactly as the full later patch would be. Only an
+/// aq-git without path-scoped patches falls back to the exact tree-entry
+/// proof. Every refusal names the path, or the read and what failed.
 async fn verify_survival(
     socket: &std::path::Path,
     git: &GitTarget,
@@ -280,57 +287,74 @@ async fn verify_survival(
     // change survived without materializing binary patches. Keep the normal
     // patch and overlap review for any inconclusive or contested comparison.
     if review.is_some_and(BTreeMap::is_empty)
-        && let Ok(Some(proof)) =
+        && let Ok(PathProof::Unchanged(proof)) =
             diff_patch::unchanged_paths(socket, repository, range, published_head).await
     {
         return Ok(Verdict::Delivered {
             patches: json!({"later_path_proof":proof}),
         });
     }
-    let original = diff_patch::read(socket, repository, range, MAX_PATCH_BYTES).await;
-    let later = if integrated_head == published_head {
-        Ok(None)
-    } else {
-        let later = CommitRange {
-            base: integrated_head,
-            target: published_head,
-        };
-        diff_patch::read(socket, repository, later, MAX_PATCH_BYTES)
-            .await
-            .map(Some)
+    let original = match diff_patch::read(socket, repository, range, MAX_PATCH_BYTES).await {
+        Ok(original) => original,
+        // Task 2c5918f3: the original itself is over the limit; judge it
+        // path by path from the same base.
+        Err(PatchError::LimitExceeded { .. }) if integrated_head == original_head => {
+            return path_scoped(socket, git, base, original_head, published_head, review).await;
+        }
+        Err(error) => return unread("original", range, error),
     };
-    let (original, later) = match (original, later) {
-        (Ok(original), Ok(later)) => (original, later),
-        (Ok(original), Err(PatchError::LimitExceeded { .. })) if !original.bytes.is_empty() => {
-            return match diff_patch::unchanged_paths(socket, repository, range, published_head)
-                .await
+    let later_range = CommitRange {
+        base: integrated_head,
+        target: published_head,
+    };
+    let mut selection = None;
+    let later = if integrated_head == published_head {
+        None
+    } else {
+        match diff_patch::read(socket, repository, later_range, MAX_PATCH_BYTES).await {
+            Ok(later) => Some(later),
+            // More later history than one read serves: over the patch bound,
+            // or a Git limit that aq-git refuses with its own code.
+            Err(PatchError::LimitExceeded { .. } | PatchError::Refused { .. })
+                if !original.bytes.is_empty() =>
             {
-                Ok(Some(proof)) => Ok(Verdict::Delivered {
-                    patches: json!({"original_sha256":original.sha256,"later_path_proof":proof}),
-                }),
-                Err(PatchError::Unavailable) => Err(AppError::UpdatesUnavailable(
-                    "central Git could not verify the changed paths on published main".into(),
-                )),
-                Ok(None) => Ok(Verdict::Held(
-                    UNVERIFIABLE,
-                    json!("an original path changed on published main"),
-                )),
-                Err(error) => Ok(Verdict::Held(UNVERIFIABLE, json!(error.to_string()))),
-            };
-        }
-        (Err(PatchError::Unavailable), _) | (_, Err(PatchError::Unavailable)) => {
-            return Err(AppError::UpdatesUnavailable(
-                "central Git could not read the original or later patch".into(),
-            ));
-        }
-        (Err(e), _) | (_, Err(e)) => {
-            return Ok(Verdict::Held(UNVERIFIABLE, json!(e.to_string())));
+                let scoped =
+                    diff_patch::later_on_original_paths(socket, repository, &original, later_range)
+                        .await;
+                match scoped {
+                    Ok((later, digest)) => {
+                        selection = Some(digest);
+                        Some(later)
+                    }
+                    Err(
+                        error @ (PatchError::Unsupported
+                        | PatchError::LimitExceeded { .. }
+                        | PatchError::Refused { .. }
+                        | PatchError::Incomplete(_)),
+                    ) => {
+                        return path_proof(
+                            socket,
+                            repository,
+                            range,
+                            published_head,
+                            &original,
+                            &error,
+                        )
+                        .await;
+                    }
+                    Err(error) => return unread("later_paths", later_range, error),
+                }
+            }
+            Err(error) => return unread("later", later_range, error),
         }
     };
     let later_bytes = later.as_ref().map_or(&[][..], |p| p.bytes.as_slice());
     // Only independent acceptance carries a review. Automatic settlement
     // always holds ambiguous edits, even when the paths are reviewable.
     let mut patches = json!({"original_sha256":original.sha256,"later_sha256":later.as_ref().map_or("",|p| p.sha256.as_str())});
+    if let Some(selection) = selection {
+        patches["later_paths_selection_sha256"] = json!(selection);
+    }
     match survival(&original.bytes, later_bytes) {
         Survival::Intact => {}
         Survival::Reverted { path } => {
@@ -360,6 +384,99 @@ async fn verify_survival(
         }
     }
     Ok(Verdict::Delivered { patches })
+}
+
+/// A patch read that cannot decide survival: unavailable Git is retried by
+/// the caller, anything else holds with the read, its commits and the exact
+/// failure.
+fn unread(read: &str, range: CommitRange<'_>, error: PatchError) -> Result<Verdict> {
+    if error == PatchError::Unavailable {
+        return Err(AppError::UpdatesUnavailable(
+            "central Git could not read the original or later patch".into(),
+        ));
+    }
+    Ok(Verdict::Held(
+        UNVERIFIABLE,
+        json!({"read":read,"base":range.base,"target":range.target,"why":error.to_string()}),
+    ))
+}
+
+/// Exact tree entries of every original path on published main: the proof
+/// for an aq-git that cannot serve the later edits path-scoped. `scoped`
+/// says why that read failed, and is named with any refusal.
+async fn path_proof(
+    socket: &std::path::Path,
+    repository: diff_patch::Repository,
+    range: CommitRange<'_>,
+    published_head: &str,
+    original: &diff_patch::Patch,
+    scoped: &PatchError,
+) -> Result<Verdict> {
+    // The full later read was served before, so only the path-scoped
+    // operation can be missing.
+    let scoped = match scoped {
+        PatchError::Unsupported => "aq-git does not offer diff.patch.paths".to_owned(),
+        error => error.to_string(),
+    };
+    match diff_patch::unchanged_paths(socket, repository, range, published_head).await {
+        Ok(PathProof::Unchanged(proof)) => Ok(Verdict::Delivered {
+            patches: json!({"original_sha256":original.sha256,"later_path_proof":proof}),
+        }),
+        Ok(PathProof::Changed { path }) => Ok(Verdict::Held(
+            UNVERIFIABLE,
+            json!({"path":path,"why":"an original path changed on published main",
+                "later_paths":scoped}),
+        )),
+        Err(PatchError::Unavailable) => Err(AppError::UpdatesUnavailable(
+            "central Git could not verify the changed paths on published main".into(),
+        )),
+        Err(error) => Ok(Verdict::Held(
+            UNVERIFIABLE,
+            json!({"read":"original_paths","base":range.base,"target":range.target,
+                "why":error.to_string(),"later_paths":scoped}),
+        )),
+    }
+}
+
+/// [`verify_survival`] for an original patch over the `diff.patch` limit:
+/// both patches read path by path ([`aq_delivery::external_merge::bounded`]),
+/// a path that cannot be verified named in the refusal. A reviewed overlap
+/// needs the whole patches, so a review is refused here.
+async fn path_scoped(
+    socket: &std::path::Path,
+    git: &GitTarget,
+    base: &str,
+    original_head: &str,
+    published_head: &str,
+    review: Option<&BTreeMap<String, String>>,
+) -> Result<Verdict> {
+    use aq_delivery::external_merge::{CentralLineage, bounded};
+    if review.is_some_and(|r| !r.is_empty()) {
+        let why = "a review needs the whole original patch, which exceeds the patch limit";
+        return Ok(Verdict::Held(UNVERIFIABLE, json!({"why":why})));
+    }
+    let lineage = CentralLineage {
+        socket,
+        git: git.clone(),
+    };
+    let judged = bounded::judge(&lineage, base, original_head, published_head, false).await;
+    Ok(match judged {
+        Ok(Ok(proven)) => Verdict::Delivered {
+            patches: json!({"original_path_scoped":proven.evidence}),
+        },
+        Ok(Err(bounded::Refused::Reverted { path })) => {
+            Verdict::Held(REVERTED, json!({"path":path}))
+        }
+        Ok(Err(bounded::Refused::Unverifiable { path, why })) => {
+            Verdict::Held(UNVERIFIABLE, json!({"path":path,"why":why}))
+        }
+        Err(PatchError::Unavailable) => {
+            return Err(AppError::UpdatesUnavailable(
+                "central Git could not read the original or later patch".into(),
+            ));
+        }
+        Err(e) => Verdict::Held(UNVERIFIABLE, json!(e.to_string())),
+    })
 }
 
 /// Task 98fd1031: whether the independently delivered change `base..head`

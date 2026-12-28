@@ -390,6 +390,8 @@ impl Case {
     }
 }
 
+#[path = "alternate_integration/over_limit.rs"]
+mod over_limit;
 #[path = "alternate_integration/reviewed_merge.rs"]
 mod reviewed_merge;
 #[path = "alternate_integration/workspace_target.rs"]

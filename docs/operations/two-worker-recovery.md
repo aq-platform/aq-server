@@ -18,7 +18,8 @@ server's defaults: the `fixture-sandbox` execution profile, the
 | Case | Proves |
 | --- | --- |
 | `checkpoint-handoff` | Worker one's attempt saves a checkpoint. The owner then stops worker one's machine (the `worker.stop` action, `POST /api/v1/actions`). The server records an `attempt_handoffs` row with reason `owner_stop`, the node stops the agent and records the attempt's result with the saved work, and its service then stops gracefully (SIGTERM to `aq-worker run --service-config`). A SIGTERM alone hands nothing off: since aq-worker #333 (P20) a service stop leaves a running agent for re-adoption. Worker two continues from the candidate that `successor_base` (`crates/aq-server/src/profiled_execution/handoff.rs`) builds from that result, and finds the same edits. The parent settles once, and then the dependent is picked up from the settled commit. |
-| `interrupted-publication` | **Not part of X7; a known product gap (owner decision 2026-12-21).** Optional and never selected by default. The intent: the disposable upstream is taken offline during protected delivery; once it is restored, the existing `result.publication.reconcile` command settles exactly once and unblocks the dependent, with no duplicate attempt. See "Known gap: interrupted publication" below. |
+| `unlanded-publication` | **X7d, production publication path.** The parent is delivered by pull request through the fake forge (see "Production publication path" below). The forge is offline while delivery pushes the result, so the push never lands: no task branch, no settlement, and the dependent is not ready. Once the forge is back, the host's automatic re-send of a push proven not landed publishes it. If that does not happen within 300 s, the case runs the owner's `result.publication.redispatch` instead. Exactly one push lands and one pull request merges. The parent settles once, there is no second attempt, and the dependent starts from the merge commit. |
+| `lost-publication-reply` | **X7d.** The forge applies the push but closes the connection before replying, so the pusher sees a transport failure while the task branch is at the result. The owner's `result.publication.reconcile` of the dispatched publication records it as `published`, and repeating the same reconcile operation returns the same receipt. No second push lands, one pull request merges, and the parent settles once. The dependent starts from the merge commit. |
 | `wrong-grant`, `revoked-grant` | `GET /v1/git/grants/{attempt}` is refused in three situations: with another node's credential, for an attempt that does not exist, and after the owning node is revoked. Each refusal carries a status, a code and a diagnostic. No second attempt starts. An attempt that loses the offer race at proposal or accept (`409`) never starts; the server arbitrated it, so it is not counted as a duplicate (owner decision, X7e). The managed handoff path itself fetches no grant. |
 | `failed-handoff` | The predecessor's result is recorded, but central aq-git is unavailable. The server holds the successor at initial composition (`source_observation`, reason `git_service_unavailable`), before its candidate step; the X7b refusal `handoff_candidate_not_ready` with a reason is accepted too (owner decision, X7e). No attempt starts from the original base. Once aq-git is back, exactly one successor starts from the candidate. |
 
@@ -33,8 +34,9 @@ These product gaps are tracked as separate tickets.
 ```sh
 scripts/handoff-smoke --list
 scripts/handoff-smoke --case checkpoint-handoff  # one case only
-scripts/handoff-smoke --require-all              # every required case (interrupted-publication is optional)
+scripts/handoff-smoke --require-all              # every required case
 python3 scripts/test-handoff-smoke.py            # driver tests (recorded backend)
+python3 scripts/test-handoff-forge.py            # the fake forge, with real git over TLS
 ```
 
 Without `--case` a run selects every required case. A run fails in any of
@@ -274,25 +276,72 @@ Driver fixes on the way to this point, each from a failed run:
   "Graph read unavailable". The Graph that compose.dev.yaml builds by default,
   and the released image in compose.yaml, both answer Context without
   `omitted_relationships`, which the server's retained Graph contract
-  requires. The driver now builds aq-graph at the contract's
+  requires. The driver originally built aq-graph at the contract's
   `source_revision` (from `protocol/agent-access/v1/upstream/manifest.json`).
   A local run with that Graph got past the Graph read and stopped at the
-  bundle check above.
+  bundle check above. The registration route also needs workspace provisioning,
+  added in aq-graph #20 after that contract revision. The shared recovery
+  image uses its descendant 188f2a2548c1, which includes both capabilities.
 
 The grant cases record the status the owning node reads. Under D1 no node Git
 grant is issued, so the owner may read 404 "no git grant"; it must never be
 refused for authority.
 
-## Known gap: interrupted publication
+## Production publication path (X7d)
 
-`result.publication.reconcile` does not apply to this stack's D1 fast-forward
-delivery. Reconcile resolves the result through
-`aq_delivery::retained_publication::identity`. That needs a
-`delivery_git_grants` row and a `delivery_pushed_results` row on
-`refs/heads/aq/<task>`. D1 attempts have neither, so it answers 400 "exact
-retained result not found". A D1 push to an offline upstream is a definitive
-aq-git rejection (`preflight_observation_unavailable`). The evidence is
-recorded as unpublished, and settlement is `rework_required`
-(`delivery_unpublished`). Nothing retries, and a replacement is held with
-`replacement_after_unpublished_delivery_needs_new_source`. Recovering it needs
-a product change, so the case is optional and never selected by default.
+The X7 cases deliver the seed project by D1 fast-forward, which writes no
+`delivery_git_grants` or `delivery_pushed_results` row. So
+`result.publication.reconcile` answered 400 "exact retained result not found"
+for them, and a push to an offline upstream ended as `rework_required`
+(`delivery_unpublished`). Each publication case registers a separate forge repository and project.
+This isolates its starting commit from the previously observed main of the
+other case. Both use the dashboard registration path.
+
+- **Fake forge.** `scripts/handoff_forge.py` runs as the Compose service
+  `forge` and plays github.com. It is started only when a selected case names
+  the `forge` fixture: `--require-all` selects it, and `--case
+  checkpoint-handoff` does not.
+  - Git smart HTTP is served over TLS through `git http-backend`. On the stack
+    network the service carries the alias `github.com`, and its certificate
+    comes from a CA generated for the run. Central aq-git trusts that CA
+    through its system CA bundle, a read-only mount.
+  - Every git request needs an installation token that the forge issued.
+  - The REST and GraphQL API answers at the Enterprise-style base
+    `http://forge:8080/api/v3`. It covers what onboarding, publication, the
+    pull request and the merge read: installation and central-Git tokens,
+    repository, branch rules, branches, `matching-refs`, `compare`, pulls,
+    merge, checks, contents and `LOOK`. Any other request answers 404 and is
+    recorded in the forge's events.
+- **Vault and aq-git configuration.** `scripts/handoff_publication.py`
+  appends `[onboarding]`, `[delivery]` (with `git_http_socket`) and
+  `[delivery.github]` to the disposable vault. It also generates the App's
+  RSA key, shares the private grant directory (0700) between the server and
+  aq-git, and writes aq-git's credential map with the `aq-github-app`
+  (`github_app`) profile.
+- **Registration.** The project is registered through the dashboard route
+  `POST /api/repositories/projects`, with mode `existing` and profile
+  `aq-github-app`, until it is `bound`. That route enrolls it for delivery.
+  The driver then sets `project.<id>.delivery.required_checks` to `[]`. Each
+  case seeds its own main with the `settled` base, so the fixture
+  agent concludes at once.
+- **Server image.** Use the shared LFS image with scoped playbooks for
+  delivery. The fixture seeds the server before it provisions execution.
+  Enabling the one-time provider import at first boot would freeze the
+  empty configuration and reject the execution settings on restart.
+- **Fault modes.** The forge's control port sets its git transport:
+  - `online`;
+  - `offline`: Git refuses updates to task refs during receive-pack. Read-only preflight still works;
+  - `lost_reply`: a push runs to completion, then its reply is lost.
+
+  `once` returns to `online` after the first push it affects. These modes are
+  the disposable upstream's own behaviour; the product sees them only through
+  its ordinary Git transport. Neither the server nor aq-git has a fault hook
+  or a test-only gate, and the recovery commands are the released ones.
+
+The evidence of each publication case contains:
+- the forge's mode changes;
+- the publication operations and the `result.publication.show` answer;
+- the reconcile or redispatch receipt;
+- the pushes that landed (`landed`);
+- the pull requests;
+- the settlement.
