@@ -1101,11 +1101,14 @@ class ImageBackend:
         forge, so main exists first."""
         if not self.publication:
             raise hs.ScenarioError("the published repository needs the fake forge (case fixture `forge`)")
-        oid = self.publication.seed(PUBLISHED, hs.BASES["settled"], "Recovery fixture base (published)")
-        project = self.publication.register(PUBLISHED)
+        # A repo.sync does not invalidate the prior project's observed main.
+        # Start with a new repository and Graph workspace for each fault.
+        name = f"{PUBLISHED}-{uuid.uuid4().hex[:12]}"
+        oid = self.publication.seed(name, hs.BASES["settled"], "Recovery fixture base (published)")
+        project = self.publication.register(name)
         if not self.publication.sync(project):
             raise hs.ScenarioError("central aq-git could not fetch the published repository's main")
-        return hs.Repository(f"https://github.com/{hp.FORGE_OWNER}/{PUBLISHED}.git", None, {"base": oid},
+        return hs.Repository(f"https://github.com/{hp.FORGE_OWNER}/{name}.git", None, {"base": oid},
                              {"kind": "published", "project": project, "workspace": project["workspace"]})
 
     def upstream_mode(self, mode, once=False):
@@ -1124,14 +1127,15 @@ class ImageBackend:
         project = self.project_of(task)
         ref = f"refs/heads/aq/{task}"
         events = self.publication.events()
-        refs = self.publication.refs(PUBLISHED)
-        pulls = [p for p in self.publication.pulls(PUBLISHED) if p["head"]["ref"] == f"aq/{task}"]
+        name = project["name"]
+        refs = self.publication.refs(name)
+        pulls = [p for p in self.publication.pulls(name) if p["head"]["ref"] == f"aq/{task}"]
         status, shown = self.publication.show(project, attempt)
-        full = f"{hp.FORGE_OWNER}/{PUBLISHED}"
+        full = f"{hp.FORGE_OWNER}/{name}"
         attempted = [e for e in events if e.get("event") == "git" and e.get("path", "").startswith(f"/{full}")
                      and "git-receive-pack" in (e.get("path", "") + e.get("query", ""))]
         return {"branch": refs.get(ref), "main": refs.get("refs/heads/main"),
-                "landed": hp.landed_pushes(events, PUBLISHED, ref), "push_requests": len(attempted),
+                "landed": hp.landed_pushes(events, name, ref), "push_requests": len(attempted),
                 "dropped_push_requests": len([e for e in attempted if e.get("mode") == "offline"]),
                 "pulls": [{"number": p["number"], "state": p["state"], "merged": p["merged"],
                            "merge_commit_sha": p["merge_commit_sha"], "head": p["head"]["sha"]} for p in pulls],

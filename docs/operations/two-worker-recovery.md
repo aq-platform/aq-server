@@ -293,9 +293,9 @@ The X7 cases deliver the seed project by D1 fast-forward, which writes no
 `delivery_git_grants` or `delivery_pushed_results` row. So
 `result.publication.reconcile` answered 400 "exact retained result not found"
 for them, and a push to an offline upstream ended as `rework_required`
-(`delivery_unpublished`). The two publication cases therefore use a second
-project. It is delivered the way production delivers a dashboard-registered
-repository.
+(`delivery_unpublished`). Each publication case registers a separate forge repository and project.
+This isolates its starting commit from the previously observed main of the
+other case. Both use the dashboard registration path.
 
 - **Fake forge.** `scripts/handoff_forge.py` runs as the Compose service
   `forge` and plays github.com. It is started only when a selected case names
@@ -322,7 +322,7 @@ repository.
   `POST /api/repositories/projects`, with mode `existing` and profile
   `aq-github-app`, until it is `bound`. That route enrolls it for delivery.
   The driver then sets `project.<id>.delivery.required_checks` to `[]`. Each
-  case replaces the forge's main with the `settled` base, so the fixture
+  case seeds its own main with the `settled` base, so the fixture
   agent concludes at once.
 - **Server image.** Use the shared LFS image with scoped playbooks for
   delivery. The fixture seeds the server before it provisions execution.

@@ -589,6 +589,22 @@ class ImageBackendTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
+    def test_publication_cases_cannot_reuse_a_previous_main(self):
+        backend = stack.ImageBackend(publication=True)
+        forge = backend.publication
+        forge.seed = lambda name, files, message: "base-" + name
+        forge.register = lambda name: {"name": name, "workspace": "workspace-" + name}
+        forge.sync = lambda project: True
+        a, b = (backend.published_repository() for _ in range(2))
+        self.assertNotEqual(a.facts["workspace"], b.facts["workspace"])
+        self.assertNotEqual(a.commits["base"], b.commits["base"])
+        backend.task_projects["task"] = a.facts["project"]
+        forge.events = lambda: []
+        forge.refs = lambda name: {"refs/heads/main": "base-" + name}
+        forge.pulls = lambda name: []
+        forge.show = lambda project, attempt: (200, {})
+        self.assertEqual(backend.publication_state("task", "attempt")["main"], a.commits["base"])
+
     def test_publication_refresh_waits_for_launch_grant(self):
         backend = stack.ImageBackend(publication=True)
         backend.configured = True
