@@ -2577,17 +2577,19 @@ mod delivery {
 
     // `work.complete`, `work.return`, `work.hold` and `supervisor.notify`.
     /// A delivery read whose storage reads outlast its deadline settles once
-    /// and replays. Authority is unchanged: a read taken after its deadline
-    /// (a delayed driver) is refused as a timeout before it reads, and a
-    /// grant that expires while it reads refuses it as stale authority.
-    /// Neither retains a row.
+    /// and replays. A read the engine handed over after its deadline (its
+    /// dispatch commit was slow) is still read, its time counted from the
+    /// handoff (task 8b2822d4), while a mutation taken that late is refused
+    /// as a timeout before it starts. Authority is unchanged: a grant that
+    /// expires while it reads refuses it as stale authority. Neither refusal
+    /// retains a row.
     #[tokio::test]
     async fn a_slow_result_read_settles_once_and_gains_no_authority() {
         use aq_server::playbooks::domain::{Error, FailureClass};
         let h = delivery(false).await;
         let pool = h.pool().await;
         let namespace = &h.service.namespace;
-        let (task, _) = h.stopped(h.scope.project_id, "success");
+        let (task, pending) = h.stopped(h.scope.project_id, "success");
         let input = json!({"subject": {"id": task.to_string(), "revision": 1}});
         h.routing.slow_reads(&h.f.time, 6_000);
         let slow = h.intent("slow-result-read", "work.read", input.clone());
@@ -2606,14 +2608,24 @@ mod delivery {
         assert_eq!(h.clock(), before, "the replay read nothing again");
         let rows = super::adapters::effect_rows(&pool, namespace, "slow-result-read");
         assert_eq!(rows.await, 1);
-        // Taken after its deadline: refused before it reads, as a timeout.
+        // Handed over after its deadline: a read still answers and replays.
         h.routing.slow_reads(&h.f.time, 0);
         let late = h.intent("late-result-read", "work.read", input.clone());
+        let hold = json!({"task": task, "result_id": pending.result_id, "reason": "policy"});
+        let late_hold = h.intent("late-hold", "work.hold", hold);
         h.later(5_000);
-        let refused = h.try_run(&late).await.unwrap_err();
+        assert!(h.clock() >= late.deadline_at_ms);
+        let answered = h.try_run(&late).await.unwrap();
+        assert_eq!(answered.outcome, "observed");
+        assert_eq!(answered.output["facts"]["head"], facts["head"]);
+        assert_eq!(h.try_run(&late).await.unwrap(), answered);
+        let rows = super::adapters::effect_rows(&pool, namespace, "late-result-read");
+        assert_eq!(rows.await, 1);
+        // A mutation taken after its deadline is refused before it starts.
+        let refused = h.try_run(&late_hold).await.unwrap_err();
         assert_eq!(refused, Error::DeadlineExpired);
         assert_eq!(refused.class(), FailureClass::Timeout);
-        let rows = super::adapters::effect_rows(&pool, namespace, "late-result-read");
+        let rows = super::adapters::effect_rows(&pool, namespace, "late-hold");
         assert_eq!(rows.await, 0);
         // The 24 h grant expires while the read runs.
         h.routing.slow_reads(&h.f.time, 86_400_000);
