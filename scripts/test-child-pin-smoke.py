@@ -223,10 +223,15 @@ class Recorded:
             self.finish(attempt)
         return attempt
 
-    def wait_running_any(self, task):
-        busy = {a["node"] for a in self.running.values()}
-        worker = next(w for w in self.nodes.values() if w["node_id"] not in busy)
-        return self.wait_running(task, worker)
+    def refresh_before_build(self):
+        self.calls.append("refresh before build")
+
+    def request_handoff(self, worker):
+        self.calls.append("request " + worker["name"])
+
+    def await_handoff(self, worker, attempt):
+        self.calls.append("await " + worker["name"])
+        return self.graceful_stop(worker, attempt)
 
     def started_attempts(self, task):
         return list(self.tasks[task]["attempts"])
@@ -365,6 +370,12 @@ def run(faults=(), args=("--require-all",)):
 
 
 class DriverTests(unittest.TestCase):
+    def test_both_handoffs_requested_before_either_wait(self):
+        status, _, output, backend = run(args=("--case", "pins-6-concurrent"))
+        self.assertEqual(status, 0, output)
+        self.assertEqual(backend.calls.count("refresh before build"), 2)
+        self.assertLess(backend.calls.index("request worker-two"), backend.calls.index("await worker-one"))
+
     def test_slow_preparation_preserves_the_offer_observation(self):
         backend = object.__new__(driver.ImageBackend)
         backend.configured = True

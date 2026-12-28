@@ -153,8 +153,11 @@ class ImageBackend(lfs.ImageBackend):
         # endpoints directly, without the two LFS interruption proxies.
         stack.ImageBackend.start_stack(self)
 
-    def graceful_stop(self, worker, attempt):
-        found = super().graceful_stop(worker, attempt)
+    def request_handoff(self, worker):
+        self.machine_action(worker, "worker.stop")
+
+    def await_handoff(self, worker, attempt):
+        found = super().await_handoff(worker, attempt)
         self.stopped.add(worker["name"])
         return found
 
@@ -439,20 +442,9 @@ class ImageBackend(lfs.ImageBackend):
                 return
         super().refresh_sources()
 
-    def wait_running_any(self, task):
-        return self.explained(task, lambda: self.running_any(task))
-
-    def running_any(self, task):
-        def running():
-            rows = self.rows("SELECT json_build_object('attempt_id', a.attempt_id, 'node', a.node_id, "
-                             "'task', a.task_id, 'base', coalesce(g.lease,g.base)) "
-                             "FROM execution_attempts a JOIN delivery_git_grants g USING(attempt_id) "
-                             "JOIN profiled_phase_execution_grants p USING(attempt_id) "
-                             "WHERE a.task_id=:'p0' ORDER BY a.attempt_id", task, label="child-running")
-            if rows:
-                return rows[-1]
-            raise hs.ScenarioError(f"admission: {json.dumps(self.admission(task))[:1500]}")
-        return self.wait(f"task {task} running on any worker", running, stack.RUNNING_S)
+    def refresh_before_build(self):
+        self.last_sync = 0.0
+        self.refresh_sources()
 
     def started_attempts(self, task):
         """Every attempt that received an execution grant, in order."""
@@ -829,15 +821,19 @@ def pins_6_concurrent(ctx):
     ctx.defer("restore child upstreams", b.online_children)
     for worker in (first, second):
         ctx.equal(b.clear_cache(worker), 0, f"{worker['name']} starts with a cold Git cache")
-    tasks = [b.task(None, f"Six read-only children: concurrent build {n}") for n in (1, 2)]
-    for task in tasks:
+    # Stage one cold checkout at a time. Each preparation has a short
+    # validity window. Keep both agents running through the overlap checks.
+    tasks, attempts, sources = [], [], []
+    for n, worker in enumerate((first, second), 1):
+        b.refresh_before_build()
+        task = b.task(None, f"Six read-only children: concurrent build {n}")
+        tasks.append(task)
         ctx.defer("retire task", lambda task=task: b.retire_task(task))
-    for worker in (first, second):
         ctx.defer("stop " + worker["name"], lambda worker=worker: b.quiesce(worker))
         b.start(worker)
-    attempts = [b.wait_running_any(task) for task in tasks]
+        attempt = b.wait_running(task, worker)
+        attempts.append(attempt)
     ctx.equal(len({a["node"] for a in attempts}), 2, "the two builds run on two workers")
-    sources = []
     for attempt in attempts:
         worker = b.node_record(attempt["node"])
         seen = b.observation(worker, "child-first")
@@ -850,9 +846,13 @@ def pins_6_concurrent(ctx):
     for path in (fx.child_path(i) for i in range(CHILDREN)):
         found = [next(s for d, s in mounts.items() if d.rstrip("/").endswith("/" + path)) for mounts in sources]
         ctx.check(found[0] != found[1], f"{path}: each attempt has its own read-only snapshot")
+    # Waiting for one worker to settle can consume the other's execution
+    # lease. Request both stops before waiting for either pushed result.
+    for worker in (first, second):
+        b.request_handoff(worker)
     for task, attempt in zip(tasks, attempts, strict=True):
         check_staged(ctx, b, task, parent, parent["commit"])
-        handoff = b.graceful_stop(b.node_record(attempt["node"]), attempt)
+        handoff = b.await_handoff(b.node_record(attempt["node"]), attempt)
         check_result(ctx, b, handoff["checkpoint_oid"], parent, "six-child result")
         ctx.equal(b.started_attempts(task), [attempt["attempt_id"]], "one attempt per build")
     record_costs(ctx, b, (first, second))

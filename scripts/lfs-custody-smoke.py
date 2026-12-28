@@ -578,7 +578,9 @@ class ImageBackend(stack.ImageBackend):
         self.machine_action(worker, "worker.stop")
         if self.crash_point != "none":
             self.interrupt_server(attempt)
+        return self.await_handoff(worker, attempt)
 
+    def await_handoff(self, worker, attempt):
         def recorded():
             rows = self.rows("SELECT json_build_object('reason', h.reason, 'node_id', h.node_id, "
                              "'checkpoint_oid', p.head, 'report_id', p.report_id) "
