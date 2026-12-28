@@ -137,18 +137,8 @@ class ImageBackend(custody.ImageBackend):
             f"    volumes: ['{materials / 'ca.pem'}:{CA}:ro']\n"
             "  aq-git:\n"
             f"    volumes: ['{materials / 'ca.pem'}:{CA}:ro']\n")
-        self.forge_override = override
+        self.compose_overrides.append(override)
         super().start_stack()
-
-    @property
-    def compose_overrides(self):
-        return self._overrides
-
-    @compose_overrides.setter
-    def compose_overrides(self, value):
-        # The parent replaces this list when it starts the stack.
-        forge = getattr(self, "forge_override", None)
-        self._overrides = [*value, *([forge] if forge else [])]
 
     def delivery_config(self):
         return (super().delivery_config() +
