@@ -222,3 +222,137 @@ fn milestone_file_validation_uses_settings_and_the_existing_codecs() {
     file.data_base64 = STANDARD.encode(b"incorrect type");
     assert!(validate_file(&file, "video", &limits).is_err());
 }
+
+#[tokio::test]
+#[ignore = "requires an exported aq-worker play presentation command"]
+async fn workstation_play_command_pins_rendered_image() {
+    Box::pin(play_command()).await;
+}
+
+async fn play_command() {
+    use aq_server::agent_access::{AgentAccessConfig, Runtime};
+    use std::os::unix::fs::PermissionsExt;
+    let body: Value =
+        serde_json::from_slice(&std::fs::read(std::env::var("AQ_PLAY_COMMAND").unwrap()).unwrap())
+            .unwrap();
+    let api: Value = serde_json::from_str(include_str!(
+        "../../../../../../protocol/agent-access/v1/fixtures/base.json"
+    ))
+    .unwrap();
+    let profile = api["context"]["profile"].clone();
+    let ctx = api["context"]["context"].clone();
+    let mut f = fixture().await;
+    f.profiled.graph.context_digest = aq_agent_api::digest(&ctx).unwrap();
+    let (mut f, start, report) = Box::pin(prepare_on(
+        f,
+        true,
+        false,
+        Some(profile.clone()),
+        false,
+        None,
+        true,
+    ))
+    .await;
+    let pool = f.db.pool().await;
+    let project = f.selection.lineage.project_id;
+    let task = f.selection.lineage.task_id;
+    let attempt = report.binding.attempt_id;
+    let root = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let key = root.path().join("key");
+    std::fs::write(&key, b"synthetic-service-key-000000000000000000").unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    f.state.agent_access = Some(Arc::new(
+        Runtime::new(&AgentAccessConfig {
+            graph_url: "http://127.0.0.1:9/".into(),
+            graph_token_file: key,
+            mutation_actor_id: None,
+            credential_ttl_ms: 10000,
+        })
+        .await
+        .unwrap(),
+    ));
+    let mut config = (*f.state.config).clone();
+    config.result_media = Some(aq_result_media::config::MediaConfig {
+        root: root.path().into(),
+        storage_id: Uuid::new_v4(),
+        uploads_enabled: true,
+    });
+    f.state.config = Arc::new(config);
+    let req = json!([{"id":"fixture-png","policy_revision":"1","kind":"image","scenario":"gate","steps":[],"viewport":{"width_css":640,"height_css":360,"dpr_milli":1000},"environment":"milestone","count":1,"required":true,"applicability":"always","gate_binding":"delivery_playbook"}]);
+    sqlx::query("INSERT INTO result_task_policies(project_id,task_id,revision,requirements) VALUES($1,$2,1,$3)").bind(project).bind(task).bind(req).execute(&pool).await.unwrap();
+    let admin = aq_server::build_admin_router(f.state.clone());
+    let aq_session_protocol::SessionIdentity::Remote { session_id, .. } = start.binding.session
+    else {
+        unreachable!()
+    };
+    // As in profiled_authority, seed only this fixture's synthetic binding.
+    // Exercise actual issuance, scope checks, command handler and pinned result.
+    let binding = json!({"task_id":task,"attempt_id":attempt,"session_id":session_id,"generation":start.binding.assignment_generation,"node_id":f.node.node_id,"boot_id":f.node.boot_id,"project_id":project,"workspace_id":f.selection.lineage.workspace_id,"resolved_spec_digest":start.binding.execution_spec_digest,"profile_digest":aq_agent_api::digest(&profile).unwrap(),"context_digest":aq_agent_api::digest(&ctx).unwrap()});
+    assert!(aq_agent_api::valid("Binding", &binding));
+    let grants = aq_agent_grants::GrantSet::new(
+        serde_json::from_value(json!([{"operation":"task.read","scope":"project:self"}])).unwrap(),
+    )
+    .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO agent_launch_bindings(attempt_id,node_id,binding,profile,context) VALUES($1,$2,$3,$4,$5)").bind(attempt).bind(f.node.node_id).bind(binding).bind(profile).bind(ctx).execute(&mut *tx).await.unwrap();
+    sqlx::query(
+        "INSERT INTO agent_launch_grants(attempt_id,grants,grants_digest) VALUES($1,$2,$3)",
+    )
+    .bind(attempt)
+    .bind(json!(grants))
+    .bind(grants.digest())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let app = aq_server::build_worker_router(f.state.clone());
+    let post = |path: &str, token: &str, data: Value| {
+        app.clone().oneshot(
+            Request::post(path)
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .header("x-aq-agent-api-version", "1")
+                .header("x-aq-request", "1")
+                .body(Body::from(data.to_string()))
+                .unwrap(),
+        )
+    };
+    let issue = json!({"identity":f.node,"attempt":{"attempt_id":attempt,"session_id":session_id,"generation":start.binding.assignment_generation},"expected_credential_version":0});
+    let issued = post("/v2/worker/agent-session", &f.credential, issue)
+        .await
+        .unwrap();
+    assert_eq!(issued.status(), StatusCode::OK, "issue");
+    let issued: Value =
+        serde_json::from_slice(&to_bytes(issued.into_body(), 1 << 20).await.unwrap()).unwrap();
+    let token = issued["token"].as_str().unwrap();
+    let path = "/api/v1/commands/result.present";
+    let wrong = post(path, token, body["params"].clone()).await.unwrap();
+    assert!(wrong.status().is_client_error());
+    let reply = post(path, token, body.clone()).await.unwrap();
+    let status = reply.status();
+    let reply: Value =
+        serde_json::from_slice(&to_bytes(reply.into_body(), 1 << 20).await.unwrap()).unwrap();
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    println!("play command response {reply}");
+    let auth = context(&f).await;
+    stopped::record(&f.state, &auth, &native_started::stop_request(&start))
+        .await
+        .unwrap();
+    let receipt = results::record(&f.state, &auth, &report).await.unwrap();
+    let path = format!(
+        "/api/v1/results/{}/revisions/{}",
+        report.report_id,
+        receipt.report_digest.as_str()
+    );
+    let (status, detail) = send(&admin, "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let presentation = &detail["data"]["presentation"];
+    assert_eq!(presentation["summary"], body["params"]["summary"]);
+    assert_eq!(
+        presentation["media"][0]["variants"]["render"]["mime"],
+        "image/png"
+    );
+    assert_eq!(detail["data"]["assessment"]["evidence"]["satisfied"], true);
+    println!("play detail {path} PNG evidence satisfied");
+}

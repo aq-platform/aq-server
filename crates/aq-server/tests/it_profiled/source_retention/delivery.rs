@@ -954,3 +954,6 @@ async fn verify_real_publication(
         Err(DeliveryError::IdempotencyConflict)
     ));
 }
+
+#[path = "play_qualification.rs"]
+mod play_qualification;

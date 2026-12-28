@@ -292,6 +292,15 @@ fn verify_lost_execution_reply(http_statuses: &HttpStatuses) {
 }
 
 async fn run_worker(mode: Mode) {
+    let format = if matches!(mode, Mode::RecoveredHost) {
+        12
+    } else {
+        JOURNAL_FORMAT
+    };
+    run_versioned_worker(mode, format).await;
+}
+
+async fn run_versioned_worker(mode: Mode, journal_format: u64) {
     let use_phase = mode.uses_phase();
     let execute_phase = mode.executes_phase();
     let host = mode.starts_host();
@@ -432,7 +441,7 @@ async fn run_worker(mode: Mode) {
         .unwrap();
     let qualified = &config.qualified_runtimes[0];
     let mut request = json!({"worker":{"server_url":format!("http://{address}"),"node_id":case.env.env.node,"credential":case.env.env.credential},"root":worker_root,"git_socket":worker_socket,"git_root":worker_git_root,"runtime":qualified.runtime,"qualification":qualified.qualification,"capabilities":qualified.capabilities,"features":qualified.features});
-    if !matches!(mode, Mode::RecoveredHost) {
+    if journal_format < 12 {
         request["renderer"] = json!(
             aq_server::profiled_execution::context_budget::Renderer::rule()
                 .unwrap()
@@ -461,7 +470,7 @@ async fn run_worker(mode: Mode) {
         serde_json::from_value(ready["identity"].clone()).unwrap();
     assert_eq!(identity.node_id, case.env.env.node);
     record_worker_inventory(case, &identity, inventory_qualification.as_ref(), mode).await;
-    if matches!(mode, Mode::RecoveredHost) {
+    if journal_format == 12 {
         Box::pin(wait_for_published_offer(case, &identity)).await;
     }
     input.write_all(b"{\"continue\":true}\n").await.unwrap();
@@ -507,11 +516,6 @@ async fn run_worker(mode: Mode) {
         verify_lost_execution_reply(&http_statuses);
     }
     if use_phase {
-        let journal_format = if matches!(mode, Mode::RecoveredHost) {
-            12
-        } else {
-            JOURNAL_FORMAT
-        };
         phase::verify(case, &worker_root, &identity, &result, journal_format).await;
         if host {
             phase_host::verify(&worker_root, &result);

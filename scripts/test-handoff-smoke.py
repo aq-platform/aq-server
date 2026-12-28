@@ -830,6 +830,15 @@ class ImageBackendTest(unittest.TestCase):
         self.assertLess(configure.index('self.profiled("configure")'), configure.index("template_state_dir("))
         self.assertLess(configure.index("template_state_dir("), configure.index('self.profiled("apply")'))
 
+    def test_worker_recipe_preserves_bundle_version(self):
+        spec = importlib.util.spec_from_file_location("profiled_for_test", ROOT / "scripts/profiled.py")
+        profiled = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(profiled)
+        for version in ("1", "2"):
+            ref = dict(id="aq.claude-docker-local-result-local-recipe", version=version,
+                       digest=profiled.sha("recipe bytes"))
+            self.assertEqual(profiled.worker_recipe(profiled.Builder(), dict(ref, body="recipe bytes")), ref)
+
     def generated_native(self):
         """native.json and inventory.json as profiled.py configure writes them (fixture inputs)."""
         spec = importlib.util.spec_from_file_location("profiled_for_test", ROOT / "scripts/profiled.py")

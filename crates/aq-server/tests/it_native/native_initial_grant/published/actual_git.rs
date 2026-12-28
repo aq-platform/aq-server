@@ -1,5 +1,5 @@
 //! Actual external Git owner across publication, scoped source reads and grant.
-//! Runtime/material installation claims remain synthetic: no worker/model launch.
+//! Only the ignored live game trial enrolls a real worker and invokes a model.
 use super::*;
 use aq_admission::control::{ControlReply, decode_reply};
 use http_body_util::BodyExt;
@@ -109,7 +109,16 @@ async fn setup_actual_with_prefix(task_prefix: bool) -> Unpublished {
 }
 
 async fn setup_actual_project(task_prefix: bool, child: Option<&str>) -> Unpublished {
-    let mut case = if child.is_some() {
+    setup_source_project(task_prefix, child, None).await
+}
+async fn setup_source_project(
+    task_prefix: bool,
+    child: Option<&str>,
+    game: Option<&str>,
+) -> Unpublished {
+    let mut case = if let Some(prompt) = game {
+        native_offer::setup_with_task_body(prompt).await
+    } else if child.is_some() {
         native_offer::setup_source_features().await
     } else {
         native_offer::setup().await
@@ -118,8 +127,21 @@ async fn setup_actual_project(task_prefix: bool, child: Option<&str>) -> Unpubli
     let seed = dir.join("actual-seed");
     std::fs::create_dir(&seed).unwrap();
     git(&seed, &["init", "-b", "main"]).await;
-    std::fs::write(seed.join("source"), b"actual source bytes\n").unwrap();
-    git(&seed, &["add", "source"]).await;
+    if game.is_some() {
+        for name in ["gate.gd", "project.godot", "gate.tscn"] {
+            std::fs::copy(
+                std::path::PathBuf::from(std::env::var("S").unwrap())
+                    .join("scripts/live-game-trial/game")
+                    .join(name),
+                seed.join(name),
+            )
+            .unwrap();
+        }
+        git(&seed, &["add", "."]).await;
+    } else {
+        std::fs::write(seed.join("source"), b"actual source bytes\n").unwrap();
+        git(&seed, &["add", "source"]).await;
+    }
     if let Some(child) = child {
         std::fs::write(
             seed.join(".gitmodules"),
@@ -148,6 +170,12 @@ async fn setup_actual_project(task_prefix: bool, child: Option<&str>) -> Unpubli
     if task_prefix {
         binding["allowed_targets"] = json!([]);
         binding["allowed_target_prefixes"] = json!(["refs/heads/aq/"]);
+    }
+    if game.is_some() {
+        let branch = aq_delivery::commands::task_branch(case.env.lineage.task_id);
+        git(&seed, &["update-ref", &branch, &base]).await;
+        binding["allowed_refs"] = json!(["refs/heads/main", branch]);
+        binding["allowed_targets"] = json!(["refs/heads/main", branch]);
     }
     rpc(&socket, repo, "repo.register", binding).await;
     rpc(&socket, repo, "repo.sync", json!({})).await;
@@ -579,3 +607,6 @@ mod returned_checkouts;
 
 #[path = "actual_git/child_replay.rs"]
 mod child_replay;
+
+#[path = "actual_git/live.rs"]
+mod live;

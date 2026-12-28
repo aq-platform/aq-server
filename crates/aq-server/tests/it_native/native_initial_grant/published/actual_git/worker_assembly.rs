@@ -79,3 +79,11 @@ async fn current_store_actual_worker_output_reaches_authorized_tail_after_physic
     // and the terminal capacity owners installed by the ordered migrations.
     run_worker(Mode::Output).await;
 }
+
+/// The current worker expects renderer only in the physical host config.
+/// Keep the old format 10 probe distinct and require format 12 on disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires current native-prepare-smoke, disposable PostgreSQL and pinned aq-git/Git"]
+async fn current_worker_receives_durable_phase_execution_from_actual_issuer() {
+    run_versioned_worker(Mode::Execution, 12).await;
+}
