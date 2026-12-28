@@ -40,6 +40,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import time
@@ -363,7 +364,55 @@ class ImageBackend(lfs.ImageBackend):
             raise hs.ScenarioError(f"refusals so far: {json.dumps(rows)[:1500]}")
         return self.wait(f"the {cause} refusal of task {task}", refused, stack.RUNNING_S)
 
+    def refusal_details(self, task):
+        """The task's recorded offer refusals, detail first: the annotation keeps only the case error."""
+        rows = self.rows("SELECT refusal FROM task_offer_refusals WHERE task_id = :'p0'", task, label="child-refusal")
+        return [{key: row.get(key) for key in ("code", "cause", "path", "detail", "action", "source", "service")
+                 if row.get(key) is not None} for row in rows]
+
+    def feature_lines(self):
+        """Each node's source-feature evidence lines (aq-worker git_features::record)."""
+        found = {}
+        for name in self.nodes:
+            log = self.logs / f"node-{name}.log"
+            if log.exists():
+                text = re.sub(r"\x1b\[[0-9;]*m", "", log.read_text(errors="replace"))
+                found[name] = sorted({line.split(": ", 1)[-1][:300] for line in text.splitlines()
+                                      if "workspace source feature" in line})[:6]
+        return found
+
+    def advertised(self, worker):
+        """Capability ids anywhere in the node's committed inventory snapshot (evidence only)."""
+        found = set()
+
+        def walk(value):
+            if isinstance(value, dict):
+                for key, item in value.items():
+                    if key == "capabilities" and isinstance(item, list):
+                        found.update(c.get("id") for c in item if isinstance(c, dict) and c.get("id"))
+                    walk(item)
+            elif isinstance(value, list):
+                for item in value:
+                    walk(item)
+        walk(self.rows("SELECT snapshot FROM intelligence_node_snapshots WHERE node_id = :'p0'", worker["node_id"],
+                       label="child-node-snapshot"))
+        return sorted(found)
+
+    def explained(self, task, action):
+        """Run `action`; a timeout names the task's refusal details and the nodes' feature evidence."""
+        try:
+            return action()
+        except hs.ScenarioError as error:
+            raise hs.ScenarioError(f"refusals: {json.dumps(self.refusal_details(task))[:2500]}; "
+                                   f"source features: {json.dumps(self.feature_lines())[:1200]}; {str(error)[:1500]}") from error
+
+    def wait_running(self, task, worker):
+        return self.explained(task, lambda: super(ImageBackend, self).wait_running(task, worker))
+
     def wait_running_any(self, task):
+        return self.explained(task, lambda: self.running_any(task))
+
+    def running_any(self, task):
         def running():
             rows = self.rows("SELECT json_build_object('attempt_id', a.attempt_id, 'node', a.node_id, "
                              "'task', a.task_id, 'base', coalesce(g.lease,g.base)) "
@@ -637,7 +686,11 @@ def pins_1_handoff(ctx):
     ctx.defer("stop worker-one", lambda: b.quiesce(first))
     ctx.defer("stop worker-two", lambda: b.quiesce(second))
     b.start(first)
-    attempt = b.wait_running(task, first)
+    try:
+        attempt = b.wait_running(task, first)
+    finally:
+        ctx.measure("worker_one_advertised", b.advertised(first))
+        ctx.measure("source_feature_evidence", b.feature_lines())
     ctx.equal(attempt["base"], parent["commit"], "worker one starts from the parent commit")
     seen = b.observation(first, "child-first")
     check_build(ctx, seen, parent, first)

@@ -107,6 +107,12 @@ class Recorded:
     def docker_runtime(self):
         return {"kind": "recorded"}
 
+    def advertised(self, worker):
+        return ["lfs_v1", "submodule_v1"]
+
+    def feature_lines(self):
+        return {}
+
     def store_bytes(self, worker):
         return 0
 
