@@ -857,10 +857,11 @@ class ImageBackend:
         if blocked_by:
             operations.append({"op": "add_edge", "source": blocked_by, "target": task,
                                "edge_type": "blocks", "description": "ordering only"})
-        workspace = (repo.facts or {}).get("workspace")
+        facts = repo.facts if repo is not None and repo.facts else {}
+        workspace = facts.get("workspace")
         self.mutate("task-" + task, "two-worker recovery fixture", operations, workspace=workspace)
         self.task_workspaces[task] = workspace
-        self.task_projects[task] = (repo.facts or {}).get("project")
+        self.task_projects[task] = facts.get("project")
         self.seen[task] = []
         return task
 
