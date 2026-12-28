@@ -46,7 +46,7 @@ fn refused(out: &std::process::Output, status: &str) {
     assert!(stderr.contains(status), "expected {status}: {stderr}");
 }
 /// Another enrolled node's credential.
-async fn other_node(c: &Case) -> String {
+pub(super) async fn other_node(c: &Case) -> String {
     let (store, now) = (&c.env.env.state.store, Utc::now());
     let expires = now + Duration::minutes(5);
     store

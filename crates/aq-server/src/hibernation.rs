@@ -30,8 +30,10 @@ use serde_json::{Value, json};
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
+mod acknowledgment;
 mod handoff;
 mod native;
+pub use acknowledgment::acknowledgment;
 pub use handoff::{ParkingRelease, SUSPENDED, parking_release};
 pub(crate) use handoff::{bind_successor_locked, claim_hold, parked_stopped_locked};
 
@@ -668,6 +670,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
             post(native::lookup),
         )
         .route("/v1/worker/lifecycle/continuation", post(native::attach))
+        .route(
+            "/v1/worker/lifecycle/continuation/acknowledgment",
+            post(acknowledgment::route),
+        )
         .layer(DefaultBodyLimit::max(lc::MAX_EVENT_BYTES))
         .with_state(state)
 }
