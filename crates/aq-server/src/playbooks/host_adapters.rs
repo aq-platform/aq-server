@@ -491,10 +491,43 @@ impl Service {
         let stage = match retained {
             Some(row) => Some(Stage::restore(row, intent, &identity)?),
             None if owner.is_none() => None,
-            None if intent.deadline_at_ms <= self.now()? => return Err(Error::DeadlineExpired),
+            None if intent.deadline_at_ms <= self.now()? => {
+                self.late_handoff(intent)?;
+                Some(Stage::Fresh)
+            }
             None => Some(Stage::Fresh),
         };
         Ok((tx, stage, identity))
+    }
+
+    /// A fresh command whose deadline passed before the host received it
+    /// (task 8b2822d4). The engine checks the deadline when it selects the
+    /// command, then commits its cancellation and dispatch preparation and
+    /// authorizes the grant before it calls the host. On 2026-12-28 up to
+    /// 5.9 s passed between that check and the host's receipt, so a
+    /// `work.read` with a 10 s budget reached the host after its deadline
+    /// although the engine had dispatched it in time. The host then answered
+    /// in 125-230 ms.
+    ///
+    /// A pure observation changes nothing, and its commit already ignores the
+    /// deadline (`commit_fresh`), so the host still reads it. Its time is
+    /// counted from the handoff, and the run gets its answer. Any other
+    /// command is refused before it starts, as before.
+    fn late_handoff(&self, intent: &Intent) -> Result<()> {
+        if !observation(&intent.command) {
+            return Err(Error::DeadlineExpired);
+        }
+        let received_ms = self.current_time();
+        tracing::warn!(
+            command = %intent.command.name,
+            intent = %intent.id,
+            run = %intent.run,
+            deadline_at_ms = intent.deadline_at_ms,
+            received_ms,
+            late_ms = received_ms.saturating_sub(intent.deadline_at_ms),
+            "playbook host read an observation the engine handed over after its deadline"
+        );
+        Ok(())
     }
 
     fn validate_host_input(&self, intent: &Intent) -> Result<()> {
@@ -552,8 +585,8 @@ impl Service {
 
     /// Fresh-stage commit: recheck the grant's expiry and the deadline after
     /// lock waits. The grant is always rechecked. The deadline bounds when
-    /// an effect may start (`begin` refuses a fresh intent past it), so
-    /// a pure observation that started in time still settles when its reads
+    /// an effect may start (`begin` refuses a fresh mutation past it), so
+    /// a pure observation still settles when its reads
     /// outlast the deadline: it changed nothing, and its final row is the
     /// answer a replay returns. A mutation whose deadline passed while the
     /// host was carrying it out is refused as [`Error::DeadlineElapsed`],

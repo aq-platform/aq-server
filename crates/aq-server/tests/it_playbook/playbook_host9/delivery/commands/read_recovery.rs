@@ -577,6 +577,16 @@ async fn a_rejected_delivery_read_keeps_a_classified_host_receipt() {
     assert_eq!(dispatched.at_ms, rejected.at_ms);
     let (operation, host) = r.refused_read(&first.id, &read.id).await;
     assert_eq!(host["cause"]["code"], "capacity_exhausted");
+    // What an agent's playbook.run.show of this run carries (task 8b2822d4).
+    let cause = r.driver.run_cause(&first.id).await.unwrap().unwrap();
+    assert_eq!(
+        (&*cause.step, &*cause.command, &*cause.status),
+        (read.step.as_str(), "work.read", "rejected")
+    );
+    assert_eq!(
+        (&*cause.class, &*cause.code),
+        ("unavailable", "capacity_exhausted")
+    );
     assert!(host["received_ms"].as_i64().unwrap() < read.deadline_at_ms.unwrap());
     println!(
         "refusal run={} intent={} effect={operation}",
@@ -639,8 +649,19 @@ async fn a_rejected_delivery_read_keeps_a_classified_host_receipt() {
     r.driver.stop().await.unwrap();
 }
 
+/// Task 8b2822d4. In production the engine checked a `work.read`'s deadline,
+/// then committed its dispatch, and the host received the read up to 5.9 s
+/// after its 10 s deadline. The host refused it (`deadline_expired_at_host`)
+/// although it answered in 125-230 ms, and two such runs held the result as
+/// `delivery_read_failed`. Here the engine's dispatch commit is held at a
+/// fence while the clock passes the deadline, as the slow commit did. The
+/// host still reads, its time counted from the handoff, and the run delivers.
+/// Nothing counts as a closed read, and no hold or refusal is recorded.
 #[tokio::test]
-async fn a_dispatch_committed_after_the_read_deadline_keeps_the_host_refusal() {
+async fn a_read_handed_over_after_its_deadline_still_answers_its_run() {
+    const LATE: &str =
+        "playbook host read an observation the engine handed over after its deadline";
+    let (log, _trace) = LogWriter::capture();
     let r = recovery().await;
     let pool = r.h.pool().await;
     sqlx::raw_sql(
@@ -673,9 +694,9 @@ async fn a_dispatch_committed_after_the_read_deadline_keeps_the_host_refusal() {
         .unwrap()
         {}
     };
-    let drive = r.until("the expired read ends its run", |runs| {
+    let drive = r.until("the late read's run delivers", |runs| {
         runs.iter()
-            .any(|run| run.outcome.as_deref() == Some("failed"))
+            .any(|run| run.status == "completed" && run.outcome.is_some())
     });
     tokio::pin!(drive);
     tokio::select! {
@@ -684,37 +705,82 @@ async fn a_dispatch_committed_after_the_read_deadline_keeps_the_host_refusal() {
     }
     fence.commit().await.unwrap();
     let runs = drive.await;
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].outcome.as_deref(), Some("delivered"), "{runs:?}");
     let run = &runs[0].id;
     let detail = r
         .driver
         .inspect_run_timeline(r.h.f.actor, run.clone(), Default::default())
         .await
         .unwrap();
-    let read = &detail.effects.items[0];
-    assert_eq!((&*read.command, &*read.status), ("work.read", "rejected"));
-    assert_eq!(
-        read.rejection.as_ref().unwrap().code,
-        "deadline_expired_at_host"
-    );
-    let (effect, host) = r.refused_read(run, &read.id).await;
-    let dispatches: Vec<_> = detail
-        .receipts
-        .items
-        .iter()
-        .filter(|item| item.kind == "dispatch" || item.kind == "operation_rejected")
-        .collect();
-    assert_eq!(dispatches.len(), 2);
-    assert!(
-        dispatches
-            .iter()
-            .all(|item| item.operation.as_deref() == Some(read.id.as_str()))
-    );
+    let read = (detail.effects.items.iter())
+        .find(|e| e.command == "work.read")
+        .unwrap();
+    assert_eq!(read.status, "completed");
+    assert!(read.rejection.is_none(), "{read:?}");
+    assert_eq!(r.effect_rows(&read.id).await, ["observed"]);
     let deadline = read.deadline_at_ms.unwrap();
-    assert_eq!(dispatches[0].at_ms, dispatches[1].at_ms);
-    assert!(dispatches[0].at_ms < deadline);
-    assert!(host["received_ms"].as_i64().unwrap() >= deadline);
-    assert!(r.publications().await.is_empty());
-    println!("late handoff run={run} intent={} effect={effect}", read.id);
+    let of_read = |kind: &str| {
+        let items = detail.receipts.items.iter();
+        items
+            .filter(|item| item.kind == kind && item.operation.as_deref() == Some(read.id.as_str()))
+            .map(|item| item.at_ms)
+            .collect::<Vec<_>>()
+    };
+    // The engine dispatched in time; the host received the read after its deadline.
+    let dispatched = of_read("dispatch");
+    assert_eq!(dispatched.len(), 1);
+    assert!(dispatched[0] < deadline, "{dispatched:?} {deadline}");
+    assert!(of_read("operation_rejected").is_empty());
+    assert!(of_read("command_deadline_expired").is_empty());
+    let late = log.lines(LATE);
+    assert_eq!(late.len(), 1, "{late:?}");
+    let line = &late[0];
+    for expected in [
+        "command=work.read".to_string(),
+        format!("intent={}", read.id),
+        format!("run={run}"),
+        format!("deadline_at_ms={deadline}"),
+    ] {
+        assert!(line.contains(&expected), "{expected} not in {line}");
+    }
+    let field = |name: &str| -> i64 {
+        let at = line.find(&format!("{name}=")).unwrap() + name.len() + 1;
+        let digits: String = line[at..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits.parse().unwrap()
+    };
+    assert!(field("received_ms") >= deadline, "{line}");
+    assert_eq!(field("late_ms"), field("received_ms") - deadline);
+    // Not a host timeout: no refusal, no closed read, no hold.
+    assert!(
+        log.lines("playbook host refused a dispatched command")
+            .is_empty()
+    );
+    assert!(log.lines("without an answer").is_empty());
+    let closed: i32 = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT read_closed_runs FROM delivery_tasks WHERE task_id=$1),0)",
+    )
+    .bind(r.task)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(closed, 0);
+    let held: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM delivery_decisions WHERE task_id=$1 AND decision='held'",
+    )
+    .bind(r.task)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(held, 0);
+    let publications = r.publications().await;
+    assert_eq!(publications.len(), 1, "{publications:?}");
+    assert_eq!(&publications[0].run, run);
+    assert_eq!(r.driver.run_cause(run).await.unwrap(), None);
+    println!("late handoff run={run} intent={} answered", read.id);
     r.driver.stop().await.unwrap();
 }
 
