@@ -63,6 +63,7 @@ def matrix_jobs(title):
 FULL_ONLY = {"smoke (built images)", "real daemon and standalone synthetic worker",
              "distributed recovery failure matrix", "update lifecycle suite",
              "native checkpoint test runtime", "two-worker recovery", "LFS protected publication",
+             "child pin two-worker custody",
              *(name for title in MATRICES for name in matrix_jobs(title))}
 
 

@@ -103,6 +103,28 @@ def dependent(socket, work):
     return f"Outcome: done\nChanges: {DEPENDENT}\nDependent started from the settled parent; checkpoint {commit}"
 
 
+def child_pin(socket, work, pins):
+    """Build against the read-only children, then hand off or conclude (see child_pin_fixture)."""
+    document = json.loads((work / pins.MANIFEST).read_text())
+    successor = (work / pins.PARENT_EDIT).exists()
+    phase = "child-successor" if successor else "child-first"
+    try:
+        report = (pins.resume if successor else pins.build)(work, document)
+    except (OSError, ValueError, KeyError) as error:
+        observe(phase, error=str(error)[:500])
+        raise
+    commit = record(socket, "Child pin fixture: " + ("resumed build" if successor else "parent build"))
+    observe(phase, checkpoint=commit, digest=report["digest"], mode=document["mode"],
+            children=[{key: child[key] for key in ("path", "label", "refusals")} for child in report["children"]])
+    if document["mode"] == "handoff":
+        # Only the owner's stop of this node ends the attempt, so the driver can
+        # inspect the running sandbox's mounts and grants first.
+        while True:
+            time.sleep(10)
+    conclude(f"Outcome: done\nChanges: {pins.OUTPUT}, {pins.PARENT_EDIT}\n"
+             f"Built against {len(report['children'])} read-only children ({report['digest']}); checkpoint {commit}")
+
+
 def conclude(conclusion):
     settings = json.loads((Path.home() / "settings.json").read_text())
     hook = settings["hooks"]["Stop"][0]["hooks"][0]["command"]
@@ -136,6 +158,11 @@ def main():
     if work != Path("/aq/work") or os.environ.get("AQ_CHANNEL") != CHANNEL:
         raise RuntimeError("expected the attempt-scoped sandbox channel")
     socket = CHANNEL.removeprefix("unix:")
+    # The direct-child sibling (scripts/child-pin-smoke.py) marks its parent
+    # base with the child manifest. X7's plain protocol is unchanged.
+    import child_pin_fixture as pins
+    if (work / pins.MANIFEST).exists():
+        child_pin(socket, work, pins)
     probe = work / "notes/rollout-probe.json"
     if probe.is_file():
         rollout_probe(socket, work, probe)

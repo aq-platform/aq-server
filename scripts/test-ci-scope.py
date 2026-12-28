@@ -112,7 +112,7 @@ class Selection(unittest.TestCase):
                ("none", "pre-acceptance", "git-accepted", "receipt-recorded")}
         lfs |= {f"LFS custody images ({group})" for group in ("worker", "server", "graph")} | {
             "LFS protected publication"}
-        self.assertEqual(module["FULL_ONLY"], set(jobs.values()) | lfs)
+        self.assertEqual(module["FULL_ONLY"], set(jobs.values()) | lfs | {"child pin two-worker custody"})
         needs = re.search(r"\n  tests:\n.*?\n    needs: \[([^\]]*)\]", workflow, re.S)[1].split(", ")
         for job, name in jobs.items():
             with self.subTest(job=job):
@@ -131,7 +131,7 @@ class Selection(unittest.TestCase):
         images = workflow.split("\n  lfs-custody-images:\n", 1)[1].split("\n  lfs-custody:\n", 1)[0]
         self.assertIn("group: [worker, server, graph]", images)
         self.assertNotIn("continue-on-error", images)
-        publication = workflow.split("\n  lfs-publication:\n", 1)[1].split("\n  recovery-smoke:\n", 1)[0]
+        publication = workflow.split("\n  lfs-publication:\n", 1)[1].split("\n  child-pin-custody:\n", 1)[0]
         self.assertIn("lfs-publication", needs)
         for part in ("needs: [postgres-only, lfs-custody-images]", "--require-all", "if-no-files-found: error"):
             self.assertIn(part, publication)
@@ -144,6 +144,16 @@ class Selection(unittest.TestCase):
             self.assertIn("    env: *lfs-server-features\n", job)
         condition = re.search(r"^    if: .+$", section, re.M)[0]
         self.assertEqual({re.search(r"^    if: .+$", job, re.M)[0] for job in (images, publication)}, {condition})
+        # M10b's packaged child case shares the LFS images and their selection.
+        self.assertIn("child-pin-custody", needs)
+        child = workflow.split("\n  child-pin-custody:\n", 1)[1].split("\n  recovery-smoke:", 1)[0]
+        self.assertIn("\n    name: child pin two-worker custody\n", child)
+        self.assertIn("needs: [postgres-only, lfs-custody-images]", child)
+        self.assertIn("python3 scripts/child-pin-smoke.py --require-all", child)
+        self.assertIn("if-no-files-found: error", child)
+        self.assertNotIn("continue-on-error", child)
+        self.assertIn("    env: *lfs-server-features\n", child)
+        self.assertEqual(re.search(r"^    if: .+$", child, re.M)[0], condition)
 
     def test_lfs_matrix_is_selected_for_full_pull_requests(self):
         workflow = (SCRIPT.parents[1] / ".github/workflows/ci.yml").read_text()
@@ -175,7 +185,8 @@ class Selection(unittest.TestCase):
                                   env={**os.environ, "EVENT": event, "JOBS": json.dumps(states)})
 
         self.assertEqual(check(jobs).returncode, 0)
-        for job in ("lfs-custody", "lfs-publication", "lint-features", "checkpoint-handoff", "git-qualification", "git-rollout", "git-rollout-live"):
+        for job in ("lfs-custody", "lfs-publication", "child-pin-custody", "lint-features", "checkpoint-handoff",
+                    "git-qualification", "git-rollout", "git-rollout-live"):
             for state in ("failure", "skipped", "cancelled", None):
                 with self.subTest(job=job, state=state):
                     changed = {name: dict(value) for name, value in jobs.items()}
@@ -197,7 +208,7 @@ class Selection(unittest.TestCase):
                 if scope != "docs":
                     selected.update({"lint-features", "git-qualification", "git-rollout", "worker-image"})
                 if scope == "full" or images == "true":
-                    selected.update({"lfs-custody", "lfs-publication", "git-rollout-live"})
+                    selected.update({"lfs-custody", "lfs-publication", "child-pin-custody", "git-rollout-live"})
                 states = {name: {"result": "success" if name in selected else "skipped", "outputs": {}}
                           for name in needs}
                 states["postgres-only"]["outputs"] = {"scope": scope, "images": images}
