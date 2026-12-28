@@ -1602,6 +1602,17 @@ async fn offers(
             }),
             None => None,
         };
+        // A read share of a project whose task this one waited on moves to that
+        // project's current head once the dependency is satisfied (f8adbcb2).
+        let advanced = crate::project_bindings::workspace::dependency::advance(
+            state,
+            graph,
+            policy.project_id,
+            &task,
+        );
+        if let Err(error) = Box::pin(advanced).await {
+            tracing::warn!(task = %task.task_id, ?error, "workspace dependency advance deferred");
+        }
         let mut workspace =
             crate::task_workspace_resume::scope_at_poll(state, policy.project_id, task.task_id)
                 .await?;
