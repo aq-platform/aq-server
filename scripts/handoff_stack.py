@@ -107,10 +107,6 @@ FIXTURE_DOCUMENTS = (
 
 # X7d: the fake forge's repository of the project registered through the dashboard route.
 PUBLISHED = "handoff-published"
-# The production publication path runs the delivery playbook and its project Settings
-# (required_checks), which only a server built with the release features has
-# (scripts/release-pair.py PRODUCTION_FEATURES; the test keeps the two equal).
-PRODUCTION_FEATURES = "project_environments,supervisor_full_access,provider_records,scoped_playbooks"
 # How long a push that never landed may wait for the host's automatic re-send before the case uses
 # the owner's result.publication.redispatch: the host announces an undecided result again after
 # delivery-limits.decision_repeat_ms (120 s by default), so this covers one repeat with slack.
@@ -188,15 +184,15 @@ GRAPH_CONTEXT = re.compile(r"(?m)^\s+context: (https://github\.com/[A-Za-z0-9_.-
 
 
 def graph_source(dev_compose, manifest):
-    """The aq-graph repository compose.dev.yaml builds from, at the revision the server's retained
-    upstream contract names. compose.dev.yaml's default (the manifest's older fixture revision) and
-    the released image compose.yaml pins both answer Context without `omitted_relationships`, which
-    that contract requires, so every offer was refused at "Graph task context read" (CI runs
-    50830312841, 50836506442 and 50842280645)."""
+    """Use the Graph pin with both full Context and workspace provisioning.
+    Only override the known contract revision that predates aq-graph #20.
+    """
     found = GRAPH_CONTEXT.findall(dev_compose)
     revision = str(manifest.get("source_revision", ""))
     if len(found) != 1 or manifest.get("repository") != "aq-graph" or not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise hs.ScenarioError("no single aq-graph source and retained contract revision to build the Graph from")
+    if revision == "8f53acb3272d9d64cd23b935a1252eb82568575a":
+        return "https://github.com/aq-platform/aq-graph.git", "188f2a2548c16756507c814f8aa5eb11a43ba767"
     return found[0], revision
 
 
@@ -358,8 +354,6 @@ class ImageBackend:
         # X7d: the fake forge and the projects registered against it, only when a selected case
         # needs them; the X7 cases and the LFS custody sibling keep their stack unchanged.
         self.publication = hp.Publication(self) if publication else None
-        # The server image: release features with the forge, the plain CI build otherwise.
-        self.server_name = "server-production" if publication else "server"
         if self.publication:
             prepare = self.dev.prepare
 
@@ -492,7 +486,7 @@ class ImageBackend:
         directory = self.env.get("AQ_HANDOFF_IMAGES_DIR")
         if directory:
             saved = json.loads((Path(directory) / f"{name}.json").read_text())
-            if saved["inputs"] != self.image_inputs(name):
+            if saved["inputs"] != self.image_inputs():
                 raise hs.ScenarioError(f"the saved {name} image was built from other inputs: {saved['inputs']}")
             self.session.host_images.append(saved["tag"])
             self.run(["docker", "load", "-i", str(Path(directory) / f"{name}.tar")], label="load-" + name)
@@ -504,13 +498,10 @@ class ImageBackend:
             raise hs.ScenarioError(f"the loaded {name} image is {found}, not the built {saved['image_id']}")
         return found
 
-    def image_inputs(self, name=None):
-        inputs = {"revision": self.run(["git", "rev-parse", "--verify", "HEAD"], label="server-revision").strip(),
-                  "cargo_profile": self.env.get("AQ_IMAGE_CARGO_PROFILE", "ci-image")}
-        inputs["cargo_features"] = self.env.get("AQ_IMAGE_CARGO_FEATURES", "")
-        if name == "server-production":
-            inputs["cargo_features"] = PRODUCTION_FEATURES
-        return inputs
+    def image_inputs(self):
+        return {"revision": self.run(["git", "rev-parse", "--verify", "HEAD"], label="server-revision").strip(),
+                "cargo_profile": self.env.get("AQ_IMAGE_CARGO_PROFILE", "ci-image"),
+                "cargo_features": self.env.get("AQ_IMAGE_CARGO_FEATURES", "")}
 
     def save_images(self, group, directory):
         """Build one group of this stack's images and save each with its identity."""
@@ -522,12 +513,10 @@ class ImageBackend:
         try:
             if group == "worker":
                 images = self.worker_images(self.runtime.verify_inputs())
-            elif group in ("server", "server-production"):
-                if group != self.server_name:
-                    raise hs.ScenarioError(f"the {group} image needs a backend built for it")
+            elif group == "server":
                 os.environ.update(self.stack_env())
                 self.prepared = self.dev.prepare()
-                images = {group: (self.prepared["AQ_SERVER_IMAGE"], self.server_image())}
+                images = {"server": (self.prepared["AQ_SERVER_IMAGE"], self.server_image())}
             elif group == "graph":
                 images = {"graph": self.graph_image()[:2]}
             else:
@@ -535,7 +524,7 @@ class ImageBackend:
             for name, (tag, image) in images.items():
                 self.run(["docker", "save", "-o", str(directory / f"{name}.tar"), tag], label="save-" + name)
                 (directory / f"{name}.json").write_text(json.dumps(
-                    {"tag": tag, "image_id": image, "inputs": self.image_inputs(name)}))
+                    {"tag": tag, "image_id": image, "inputs": self.image_inputs()}))
         finally:
             (self.logs / "commands.json").write_text(json.dumps(hs.sanitize(self.identities()), indent=2) + "\n")
             shutil.rmtree(self.work, ignore_errors=True)
@@ -595,14 +584,14 @@ class ImageBackend:
         return images
 
     def server_image(self):
-        inputs = self.image_inputs(self.server_name)
-        features = ["--build-arg", f"CARGO_FEATURES={inputs['cargo_features']}"]
-        return self.image(self.server_name, self.prepared["AQ_SERVER_IMAGE"], lambda: self.compose(
+        inputs = self.image_inputs()
+        return self.image("server", self.prepared["AQ_SERVER_IMAGE"], lambda: self.compose(
             "build", "--build-arg", f"CARGO_PROFILE={inputs['cargo_profile']}", "--build-arg",
-            f"AQ_SOURCE_REVISION={inputs['revision']}", *features, "server", label="server-build", timeout=None))
+            f"CARGO_FEATURES={inputs['cargo_features']}", "--build-arg",
+            f"AQ_SOURCE_REVISION={inputs['revision']}", "server", label="server-build", timeout=None))
 
     def graph_image(self):
-        """The Graph revision the server's retained upstream contract names."""
+        """The Graph revision used for the packaged recovery tests."""
         source, revision = graph_source((ROOT / "compose.dev.yaml").read_text(),
                                         json.loads((ROOT / GRAPH_MANIFEST).read_text()))
         tag = f"{self.project}-graph:{revision[:12]}"
@@ -643,7 +632,7 @@ class ImageBackend:
         logging.write_text(f"services:\n  server:\n    environment:\n      RUST_LOG: {SERVER_LOG}\n")
         self.compose_overrides.append(logging)
         self.prepared = self.dev.prepare()
-        inputs = self.image_inputs(self.server_name)
+        inputs = self.image_inputs()
         self.ids["stack"] = {"project": self.project, "source_revision": inputs["revision"],
                              "cargo_profile": inputs["cargo_profile"], "cargo_features": inputs["cargo_features"],
                              "server_image_id": self.server_image()}
@@ -778,6 +767,14 @@ class ImageBackend:
     def refresh_sources(self):
         """D1 named-ref sources need a fresh central fetch and availability observation."""
         if not self.configured or time.monotonic() - self.last_sync < SYNC_EVERY_S:
+            return
+        # Preparation fences the provider observation until the launch grant.
+        # Replacing it during a slow checkout makes the worker decline every
+        # offer. Retry refresh on the next poll once preparation has ended.
+        if self.publication and self.publication.projects and self.query(
+                "SELECT EXISTS (SELECT 1 FROM execution_attempts a WHERE a.holds_task "
+                "AND NOT EXISTS (SELECT 1 FROM profiled_phase_execution_grants g "
+                "WHERE g.attempt_id = a.attempt_id))", label="publication-preparing") == "t":
             return
         self.last_sync = time.monotonic()
         try:
@@ -1339,6 +1336,5 @@ class ImageBackend:
 
 
 if __name__ == "__main__":
-    # Build one group of images for a later AQ_HANDOFF_IMAGES_DIR: worker, server, server-production
-    # (the release features, for the X7d publication cases) or graph.
-    ImageBackend(publication=sys.argv[1] == "server-production").save_images(sys.argv[1], Path(sys.argv[2]))
+    # Build one group of images for a later AQ_HANDOFF_IMAGES_DIR: worker, server or graph.
+    ImageBackend().save_images(sys.argv[1], Path(sys.argv[2]))
