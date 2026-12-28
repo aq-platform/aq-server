@@ -660,12 +660,34 @@ async fn introduces(
             ) else {
                 return Err(stale());
             };
-            let m = entries(manifest(state, m).await?.1);
-            let l = entries(manifest(state, l).await?.1);
-            Ok(!m.is_subset(&l))
+            let m = manifest(state, m).await?.1;
+            let l = manifest(state, l).await?.1;
+            // A clean return already has a centrally prepared checkout. For
+            // an unresolved return, never offer a lease-only manifest when
+            // main carries different bytes at the same LFS path. Launch
+            // would reject that plan after consuming an attempt.
+            if divergent_assets(&m.entries, &l.entries) {
+                return Err(AppError::WorkspaceSource(format!(
+                    "Returned LFS assets diverged between retained task revision {} and main {}. Both revisions remain available. Responsible: repository owner. Resolve the conflicting asset on the task branch before retrying.",
+                    l.checkout_head, m.checkout_head
+                )));
+            }
+            Ok(!entries(m).is_subset(&entries(l)))
         }
     }
 }
+fn divergent_assets(main: &[Entry], lease: &[Entry]) -> bool {
+    let retained: BTreeMap<_, _> = lease
+        .iter()
+        .map(|e| (e.path.as_str(), e.sha256.as_str()))
+        .collect();
+    main.iter().any(|e| {
+        retained
+            .get(e.path.as_str())
+            .is_some_and(|sha| *sha != e.sha256.as_str())
+    })
+}
+
 type EntryKey = (String, String, String, String, u64);
 /// Entries of a manifest already verified against its descriptor.
 fn entries(m: Manifest) -> BTreeSet<EntryKey> {
