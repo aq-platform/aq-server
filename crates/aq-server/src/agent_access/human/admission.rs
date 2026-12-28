@@ -24,6 +24,11 @@ enum Reason {
     ProjectExecutionDisabled,
     ProjectDisabled,
     ProjectPaused,
+    TaskHeld {
+        hold_reason: String,
+        message: String,
+        ends_on: String,
+    },
     ProjectHistoryCapacityHold {
         resource: String,
     },
@@ -154,6 +159,16 @@ async fn current_exclusion(
         .is_empty()
     {
         return Ok(Some(Reason::ProjectPaused));
+    }
+    if let Some(hold) = aq_machine_control::holds::current(pool, project, task)
+        .await
+        .map_err(|_| unavailable())?
+    {
+        return Ok(Some(Reason::TaskHeld {
+            ends_on: aq_machine_control::holds::ends_on_words(&hold.ends_on),
+            hold_reason: hold.reason,
+            message: hold.comment_body,
+        }));
     }
     if !aq_profiled_state::replacement_sql::delivery_waits(pool, &[task])
         .await
