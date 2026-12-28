@@ -110,8 +110,8 @@ class Selection(unittest.TestCase):
                 "checkpoint-runtime": "native checkpoint test runtime", "checkpoint-handoff": "two-worker recovery"}
         lfs = {f"LFS checkpoint custody ({point})" for point in
                ("none", "pre-acceptance", "git-accepted", "receipt-recorded")}
-        lfs |= {f"LFS custody images ({group})" for group in ("worker", "server", "graph", "server-production")}
-        lfs.add("LFS protected publication")
+        lfs |= {f"LFS custody images ({group})" for group in ("worker", "server", "graph")} | {
+            "LFS protected publication"}
         self.assertEqual(module["FULL_ONLY"], set(jobs.values()) | lfs)
         needs = re.search(r"\n  tests:\n.*?\n    needs: \[([^\]]*)\]", workflow, re.S)[1].split(", ")
         for job, name in jobs.items():
@@ -129,7 +129,7 @@ class Selection(unittest.TestCase):
         # A failed image build skips the matrix, which the aggregate refuses.
         self.assertIn("needs: [postgres-only, lfs-custody-images]", section)
         images = workflow.split("\n  lfs-custody-images:\n", 1)[1].split("\n  lfs-custody:\n", 1)[0]
-        self.assertIn("group: [worker, server, graph, server-production]", images)
+        self.assertIn("group: [worker, server, graph]", images)
         self.assertNotIn("continue-on-error", images)
         publication = workflow.split("\n  lfs-publication:\n", 1)[1].split("\n  recovery-smoke:\n", 1)[0]
         self.assertIn("lfs-publication", needs)

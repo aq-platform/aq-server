@@ -52,7 +52,7 @@ def classify(paths):
 
 
 MATRICES = {"LFS checkpoint custody": ("none", "pre-acceptance", "git-accepted", "receipt-recorded"),
-            "LFS custody images": ("worker", "server", "graph", "server-production")}
+            "LFS custody images": ("worker", "server", "graph")}
 
 
 def matrix_jobs(title):

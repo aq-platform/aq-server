@@ -589,6 +589,19 @@ class ImageBackendTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
+    def test_publication_refresh_waits_for_launch_grant(self):
+        backend = stack.ImageBackend(publication=True)
+        backend.configured = True
+        backend.publication.projects["repo"] = {}
+        calls = []
+        backend.profiled = calls.append
+        backend.publication.sync = lambda project: calls.append("forge")
+        with patch.object(backend, "query", side_effect=["t", "f"]), patch.object(stack.time, "monotonic", return_value=100):
+            backend.refresh_sources()
+            self.assertEqual(calls, [])
+            backend.refresh_sources()
+            self.assertEqual(calls, ["sync", "observe", "forge"])
+
     def test_phase_timings_include_failed_waits(self):
         backend = stack.ImageBackend()
         with patch.object(stack.time, "monotonic", side_effect=[10, 12, 20, 23]):
@@ -724,11 +737,13 @@ class ImageBackendTest(unittest.TestCase):
         with self.assertRaisesRegex(hs.ScenarioError, "not the built"):
             load(loaded="sha256:two")
 
-    def test_stack_builds_the_graph_the_server_contract_names(self):
+    def test_stack_builds_graph_with_project_provisioning(self):
         manifest = json.loads((ROOT / stack.GRAPH_MANIFEST).read_text())
         source, revision = stack.graph_source((ROOT / "compose.dev.yaml").read_text(), manifest)
         self.assertRegex(source, r"^https://github\.com/.+/aq-graph\.git$")
-        self.assertEqual(revision, manifest["source_revision"])
+        self.assertEqual(revision, "188f2a2548c16756507c814f8aa5eb11a43ba767")
+        updated = {**manifest, "source_revision": "a" * 40}
+        self.assertEqual(stack.graph_source((ROOT / "compose.dev.yaml").read_text(), updated)[1], "a" * 40)
         with self.assertRaisesRegex(hs.ScenarioError, "no single aq-graph source"):
             stack.graph_source("services: {}\n", manifest)
         with self.assertRaisesRegex(hs.ScenarioError, "no single aq-graph source"):
@@ -934,20 +949,12 @@ class ImageBackendTest(unittest.TestCase):
         self.assertIn("run: scripts/handoff-smoke --require-all", job)
         self.assertIn("checkpoint-handoff", workflow.split("\n  tests:\n", 1)[1].split("\n\n  ", 1)[0])
         self.assertIn("name: two-worker recovery", job)
-        # X7d: the publication cases run the release-feature server, which only this job downloads.
-        self.assertIn("name: recovery-images-server-production", job)
         images = workflow.split("\n  lfs-custody-images:\n", 1)[1].split("\n  lfs-custody:\n", 1)[0]
-        self.assertIn("'recovery-images-server-production'", images)
         shared = images.split("AQ_IMAGE_CARGO_FEATURES: ", 1)[1].splitlines()[0]
         self.assertIn(f"AQ_IMAGE_CARGO_FEATURES: {shared}\n", job)
-        backend = stack.ImageBackend({"AQ_IMAGE_CARGO_FEATURES": shared})
-        backend.run = lambda *args, **kwargs: "a" * 40
-        self.assertEqual(backend.image_inputs("server")["cargo_features"], shared)
-        self.assertEqual(backend.image_inputs("server-production")["cargo_features"], stack.PRODUCTION_FEATURES)
-        release = (ROOT / "scripts/release-pair.py").read_text()
-        self.assertIn(f'PRODUCTION_FEATURES = "{stack.PRODUCTION_FEATURES}"', release)
-        self.assertEqual(stack.ImageBackend({}, publication=True).server_name, "server-production")
-        self.assertEqual(stack.ImageBackend({}).server_name, "server")
+        self.assertIn("scoped_playbooks", shared.split(","))
+        # The fixture configures providers only after the first server startup.
+        self.assertNotIn("provider_records", shared.split(","))
 
 
 class RepositoryFixtureTest(unittest.TestCase):

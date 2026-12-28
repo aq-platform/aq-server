@@ -276,10 +276,12 @@ Driver fixes on the way to this point, each from a failed run:
   "Graph read unavailable". The Graph that compose.dev.yaml builds by default,
   and the released image in compose.yaml, both answer Context without
   `omitted_relationships`, which the server's retained Graph contract
-  requires. The driver now builds aq-graph at the contract's
+  requires. The driver originally built aq-graph at the contract's
   `source_revision` (from `protocol/agent-access/v1/upstream/manifest.json`).
   A local run with that Graph got past the Graph read and stopped at the
-  bundle check above.
+  bundle check above. The registration route also needs workspace provisioning,
+  added in aq-graph #20 after that contract revision. The shared recovery
+  image uses its descendant 188f2a2548c1, which includes both capabilities.
 
 The grant cases record the status the owning node reads. Under D1 no node Git
 grant is issued, so the owner may read 404 "no git grant"; it must never be
@@ -322,12 +324,10 @@ repository.
   The driver then sets `project.<id>.delivery.required_checks` to `[]`. Each
   case replaces the forge's main with the `settled` base, so the fixture
   agent concludes at once.
-- **Server image.** The delivery playbook's project facts need the release
-  features (`scripts/release-pair.py` `PRODUCTION_FEATURES`, including
-  `scoped_playbooks`). So with the forge the stack runs the
-  `server-production` image. CI builds it as a fourth `lfs-custody-images`
-  entry and uploads it as `recovery-images-server-production`, which only
-  this job downloads. The LFS custody jobs keep the `server` image.
+- **Server image.** Use the shared LFS image with scoped playbooks for
+  delivery. The fixture seeds the server before it provisions execution.
+  Enabling the one-time provider import at first boot would freeze the
+  empty configuration and reject the execution settings on restart.
 - **Fault modes.** The forge's control port sets its git transport:
   - `online`;
   - `offline`: every git request is dropped before git runs;
