@@ -70,16 +70,14 @@ async fn capacity_exhausted_after_a_start_still_ends_with_delivery_active_withou
     };
     let (stop, receiver) = tokio::sync::watch::channel(false);
     let serving = tokio::spawn(authoring::serve(host.clone(), receiver));
-    let mut view = reinstalls.view();
-    for _ in 0..500 {
-        view = reinstalls.view();
-        if view.status == "ready" {
-            break;
-        }
+    // Waits on the condition, not for a number of seconds: a busy machine
+    // only makes this slower.
+    while reinstalls.view().status != "ready" {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     stop.send(true).unwrap();
     serving.await.unwrap();
+    let view = reinstalls.view();
     assert_eq!(
         (view.status, view.delivery),
         ("ready", "active"),

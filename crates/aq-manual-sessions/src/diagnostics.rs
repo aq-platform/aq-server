@@ -6,6 +6,7 @@ use axum::{
     routing::{get, post},
 };
 use sqlx::Row;
+pub mod checks;
 pub mod held_slot;
 mod receiver;
 mod release;
@@ -19,6 +20,7 @@ pub(super) fn human_routes() -> Router<Service> {
     Router::new()
         .route("/api/worker-diagnostics", get(list))
         .route("/api/worker-diagnostics/{node}", post(request))
+        .merge(checks::routes())
         .layer(DefaultBodyLimit::max(4096))
 }
 pub(super) fn worker_routes() -> Router<Service> {
@@ -43,10 +45,12 @@ struct Request {
     installer_sha256: Option<String>,
     /// The held slot a `slot_release_v1` frees.
     slot: Option<u32>,
+    archive_id: Option<Uuid>,
 }
 /// Orders the worker to free one slot it reports held: its receiver leaves the order in the
 /// slot's state and the worker archives that state instead of holding or retrying it.
 const SLOT_RELEASE: &str = "slot_release_v1";
+const SLOT_RECOVER: &str = "slot_recover_archive_v1";
 fn default_kind() -> String {
     SANDBOX_STARTUP.into()
 }
@@ -56,10 +60,14 @@ impl Request {
             self.kind.as_str(),
             self.installer_sha256.as_deref(),
             self.slot,
+            self.archive_id,
         ) {
-            (SANDBOX_STARTUP | SERVICE_RESTART, None, None) => true,
-            (SLOT_RELEASE, None, Some(slot)) => (1..=1024).contains(&slot),
-            (RECEIVER_UPDATE, Some(hash), None) => {
+            (SANDBOX_STARTUP | SERVICE_RESTART, None, None, None) => true,
+            (SLOT_RELEASE, None, Some(slot), None) => (1..=1024).contains(&slot),
+            (SLOT_RECOVER, None, Some(slot), Some(archive)) => {
+                (1..=1024).contains(&slot) && !archive.is_nil()
+            }
+            (RECEIVER_UPDATE, Some(hash), None, None) => {
                 hash.len() == 64
                     && hash
                         .bytes()
@@ -74,8 +82,46 @@ impl Request {
             && row.get::<String, _>("kind") == self.kind
             && row.get::<Option<String>, _>("installer_sha256") == self.installer_sha256
             && row.get::<Option<i32>, _>("slot") == self.slot.map(|s| s as i32)
+            && row.get::<Option<Uuid>, _>("archive_id") == self.archive_id
     }
 }
+/// A worker job a sealed playbook orders (host catalog 2.15.0): a slot
+/// release, which archives the slot's state, or a recovery from a
+/// reconciliation archive. The same admission as the owner's request applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerJob {
+    /// `slot_release_v1` for a slot the worker reports held.
+    SlotRelease { slot: u32 },
+    /// `slot_recover_archive_v1` of one archive on its original slot.
+    SlotRecover { slot: u32, archive_id: Uuid },
+}
+
+/// Queues `job` on `node` for `actor` under `operation_id`, as the owner's
+/// `POST /api/worker-diagnostics/{node}` does. A repeat with the same
+/// operation answers the same job. The error is the owner route's.
+pub async fn order_worker_job(
+    pool: &sqlx::PgPool,
+    actor: Uuid,
+    node: Uuid,
+    operation_id: Uuid,
+    job: WorkerJob,
+) -> Result<Uuid> {
+    let (kind, slot, archive_id) = match job {
+        WorkerJob::SlotRelease { slot } => (SLOT_RELEASE, slot, None),
+        WorkerJob::SlotRecover { slot, archive_id } => (SLOT_RECOVER, slot, Some(archive_id)),
+    };
+    let req = Request {
+        operation_id,
+        kind: kind.into(),
+        installer_sha256: None,
+        slot: Some(slot),
+        archive_id,
+    };
+    // A playbook runs as its namespace owner, so the job is the owner's.
+    order(pool, actor, None, node, req).await?;
+    Ok(operation_id)
+}
+
 async fn request(
     State(s): State<Service>,
     headers: HeaderMap,
@@ -83,20 +129,33 @@ async fn request(
     Json(req): Json<Request>,
 ) -> Result<Json<Value>> {
     let actor = (s.owner)(headers).await?;
+    let supervisor = s.supervisor().map(|(id, _)| id);
+    let operation_id = order(&s.pool, actor, supervisor, node, req).await?;
+    Ok(Json(json!({"operation_id":operation_id})))
+}
+
+/// `supervisor` is the global supervisor acting for the owner, if one is.
+async fn order(
+    pool: &sqlx::PgPool,
+    actor: Uuid,
+    supervisor: Option<Uuid>,
+    node: Uuid,
+    req: Request,
+) -> Result<Uuid> {
     valid_id(req.operation_id)?;
     if !req.valid() {
         return Err(bad(
             "Choose a supported worker check, pinned receiver update, service restart or slot release",
         ));
     }
-    let mut tx = s.pool.begin().await?;
+    let mut tx = pool.begin().await?;
     lock_operation(&mut tx, req.operation_id).await?;
     aq_machine_control::allocation::lock(&mut tx, node)
         .await
         .map_err(management::storage)?;
     super::logins::live(&mut tx, node).await?;
     if let Some(row) = sqlx::query(
-        "SELECT actor_id,node_id,kind,installer_sha256,slot FROM worker_diagnostic_jobs WHERE id=$1",
+        "SELECT actor_id,node_id,kind,installer_sha256,slot,archive_id FROM worker_diagnostic_jobs WHERE id=$1",
     )
     .bind(req.operation_id)
     .fetch_optional(&mut *tx)
@@ -107,7 +166,7 @@ async fn request(
                 "Operation was used for a different worker request",
             ));
         }
-        return Ok(Json(json!({"operation_id":req.operation_id})));
+        return Ok(req.operation_id);
     }
     let held_slot: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM held_slot_diagnostics WHERE operation_id=$1
@@ -121,18 +180,22 @@ async fn request(
             "Operation was used for a different worker request",
         ));
     }
+    // A check past its deadline or boot no longer blocks this one.
+    checks::expire(&mut tx, Some(node), now()).await?;
     let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM worker_diagnostic_jobs WHERE node_id=$1 AND status IN ('queued','running'))").bind(node).fetch_one(&mut *tx).await?;
     if active {
         return Err(conflict("A worker check is already queued or running"));
     }
-    let target = match req.slot {
-        Some(slot) => Some(release::target(&mut tx, node, slot).await?),
-        None => None,
+    let target = match (req.kind.as_str(), req.slot) {
+        (SLOT_RELEASE, Some(slot)) => Some(release::target(&mut tx, node, slot).await?),
+        _ => None,
     };
+    let boot = held_slot::identity(&mut tx, node).await?.1;
     sqlx::query(
         "INSERT INTO worker_diagnostic_jobs
-        (id,node_id,actor_id,kind,installer_sha256,slot,status,created_at_ms,updated_at_ms,slot_release_target)
-        VALUES($1,$2,$3,$4,$5,$6,'queued',$7,$7,$8)",
+        (id,node_id,actor_id,kind,installer_sha256,slot,status,created_at_ms,updated_at_ms,slot_release_target,
+         archive_id,boot_id,caller_kind,supervisor_id)
+        VALUES($1,$2,$3,$4,$5,$6,'queued',$7,$7,$8,$9,$10,$11,$12)",
     )
     .bind(req.operation_id)
     .bind(node)
@@ -142,10 +205,18 @@ async fn request(
     .bind(req.slot.map(|s| s as i32))
     .bind(now())
     .bind(target)
+    .bind(req.archive_id)
+    .bind(boot)
+    .bind(if supervisor.is_some() {
+        "global_supervisor"
+    } else {
+        "owner"
+    })
+    .bind(supervisor)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(Json(json!({"operation_id":req.operation_id})))
+    Ok(req.operation_id)
 }
 async fn lock_operation(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -224,6 +295,7 @@ async fn poll(
         tx.commit().await?;
         return Ok(Json(json!({"operation_id":null})));
     }
+    checks::expire(&mut tx, Some(node), now()).await?;
     let boot = if supports_hold {
         held_slot::identity(&mut tx, node).await?.1
     } else {
@@ -247,7 +319,7 @@ async fn poll(
             AND kind=ANY($3) AND (kind<>$5 OR id=$6)
          RETURNING jsonb_build_object(
             'operation_id',id,'kind',kind,'installer_sha256',installer_sha256,'slot',slot
-         )",
+         ) || CASE WHEN archive_id IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('archive_id',archive_id) END",
     )
     .bind(node)
     .bind(receiver.id)

@@ -130,8 +130,8 @@ pub(crate) async fn work_reason(
             "workspace_request_revised",
         ),
         "workspace_expansion_binding_stale" => (
-            "A requested repository binding changed. Ask its project owner to approve a current pin.",
-            "workspace_binding_reapproved",
+            "AQ automatically rechecks same-repository read pins. A changed repository, lost read sharing, or stale write pin needs a new task.workspace.request. Restore read sharing before requesting it again.",
+            "workspace_binding_current",
         ),
         SERVER_UNSUPPORTED => (
             "Workspace requirements need an AQ server built with workspace Git routes.",

@@ -190,8 +190,8 @@
     },
     {
       "path": "src/transport.rs",
-      "sha256": "f75d5efedd44067ce7e6240f9ad21e9eafd595d46e536efe07a82d197c4259c9",
-      "bytes": 35590,
+      "sha256": "677241a92df5427ff1a83f09de97a6b0af0472f09c205e8b4fed100053700fd1",
+      "bytes": 36551,
       "prefix_only": false
     }
   ]

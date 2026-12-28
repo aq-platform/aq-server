@@ -1,4 +1,23 @@
-//! Apply a scoped owner choice or explicit answer without widening a workspace pin.
+//! Apply a scoped owner choice or explicit answer without widening a workspace pin:
+//! refresh an approved read share, or approve the exact pending expansion
+//! request the answered scope names.
+//!
+//! Self-repair R10: read-only access between the owner's projects is not asked
+//! of the owner. With Setting `global.supervisor_limits.read_grants_enabled`
+//! the global supervisor (or the owner) sends no decision and approves or
+//! refreshes the read request itself; the target's sharing policy still
+//! decides whether the home project may ask at all.
+//!
+//! Refresh (option a, task c6ad6b3c): reapproving an approved share re-resolves
+//! the target's current configured head through the same configured_head /
+//! named_head path a new `task.workspace.request` uses, retains it in
+//! `task_workspace_retained_bases` before the pin commits, and moves both
+//! `project_revision` and `commit_oid`. This also applies when the share already
+//! sits at the current target revision but its commit is older than the head,
+//! so an approved share no longer stays pinned to its first request's commit.
+//! Repository, binding generation and access never change here; those still
+//! need a separately reviewed source request. The audit records the previous
+//! and new `commit_oid`. A pending request keeps its reviewed commit.
 use super::*;
 
 /// Legacy explicit structured-answer format. Scoped choices carry their
@@ -17,8 +36,11 @@ struct Approval {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Reapprove {
-    decision_id: Uuid,
-    decision_revision: i64,
+    /// The answered owner decision; absent for a read grant the caller makes itself.
+    #[serde(default)]
+    decision_id: Option<Uuid>,
+    #[serde(default)]
+    decision_revision: Option<i64>,
     home_project_id: Uuid,
     task_id: Uuid,
     workspace_id: Uuid,
@@ -46,9 +68,20 @@ pub(super) async fn reapprove(
     aq_project_policy::workspace::request_disposition(&home, &target, body.access).map_err(
         |_| AppError::Forbidden("workspace sharing policy refuses approved scope".into()),
     )?;
+    let own_grant = body.decision_id.is_none() && body.decision_revision.is_none();
+    if own_grant {
+        let (limits, _) = aq_role_settings::supervisor_limits(&s.store.pool)
+            .await
+            .map_err(|_| AppError::Internal)?;
+        if body.access != Access::Read || limits.read_grants_enabled != 1 {
+            return Err(AppError::Forbidden(
+                "a grant without an answered owner decision needs read access and Setting global.supervisor_limits.read_grants_enabled set to 1"
+                    .into(),
+            ));
+        }
+    }
     let mut tx = s.store.pool.begin().await.map_err(db)?;
     store::owner(&mut tx, actor.id).await?;
-    #[cfg(feature = "supervisor_full_access")]
     if aq_supervisor_control::owner::fence(&mut tx, (s.clock)().timestamp_millis().max(0) as u64)
         .await
         .map_err(|e| AppError::Forbidden(e.1.into()))?
@@ -111,14 +144,14 @@ pub(super) async fn reapprove(
             .as_ref()
             == Some(&expected)
     });
-    if !approved {
+    if !approved && !own_grant {
         return Err(AppError::Forbidden(
             "matching answered owner decision required; answer must be the exact approval JSON or a scoped owner choice"
                 .into(),
         ));
     }
-    // Only the binding revision changes. A new repository, generation, commit,
-    // or access needs a separately reviewed source request.
+    // Repository, generation and access stay fixed. A new repository,
+    // generation or access needs a separately reviewed source request.
     let previous: Option<Value> = sqlx::query_scalar(
         "SELECT to_jsonb(w) FROM task_workspace_sources w WHERE home_project_id=$1 AND task_id=$2
          AND target_project_id=$3 FOR UPDATE",
@@ -131,9 +164,13 @@ pub(super) async fn reapprove(
     .map_err(db)?;
     let previous = previous.ok_or_else(|| conflict("workspace source request not found"))?;
     if previous["project_revision"] == json!(target.revision) {
+        // Only an audit that recorded the applied commit makes a retry a no-op.
+        // A reapproval recorded before commit refresh existed kept the old
+        // commit, so the same answered decision may still refresh it once.
         let applied: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM command_audit WHERE command='workspace.binding.reapprove'
-             AND decision='allow' AND task_id=$1 AND project_id=$2 AND target @> $3)",
+             AND decision='allow' AND task_id=$1 AND project_id=$2 AND target @> $3
+             AND target ? 'commit_oid')",
         )
         .bind(body.task_id)
         .bind(body.home_project_id)
@@ -157,38 +194,77 @@ pub(super) async fn reapprove(
             return Ok(Json(response));
         }
     }
-    if previous["state"] != "approved"
-        || previous["access"] != json!(body.access)
-        || previous["repository_id"] != json!(target.binding.repository_id)
-        || previous["binding_generation"] != json!(target.binding.repository_binding_generation)
-        || previous["project_revision"] == json!(target.revision)
-    {
-        return Err(conflict(
-            "workspace source is not a stale approval for this exact scope",
-        ));
-    }
-    let pin = SourcePin {
-        project_id: body.target_project_id,
-        project_revision: target.revision,
-        repository_id: target.binding.repository_id,
-        binding_generation: target.binding.repository_binding_generation,
-        commit: previous["commit_oid"]
-            .as_str()
-            .ok_or(AppError::Internal)?
-            .into(),
-        access: body.access,
+    let same_pin = |p: &Value| {
+        p["access"] == json!(body.access)
+            && p["repository_id"] == json!(target.binding.repository_id)
+            && p["binding_generation"] == json!(target.binding.repository_binding_generation)
     };
-    pin.validate(&target).map_err(conflict)?;
-    sqlx::query(
-        "UPDATE task_workspace_sources SET project_revision=$4,approved_by=$5
-        WHERE home_project_id=$1 AND task_id=$2 AND target_project_id=$3",
+    if previous["state"] == "pending" {
+        // The answer approves this exact pending expansion request: its pinned
+        // revision, repository, generation, commit and access stay unchanged.
+        if !same_pin(&previous) || previous["project_revision"] != json!(target.revision) {
+            return Err(conflict(
+                "pending workspace request does not match the approved scope",
+            ));
+        }
+        let approved = sqlx::query(
+            "UPDATE task_workspace_sources SET state='approved',approved_by=$5
+             WHERE home_project_id=$1 AND task_id=$2 AND target_project_id=$3
+             AND project_revision=$4 AND state='pending'",
+        )
+        .bind(body.home_project_id)
+        .bind(body.task_id)
+        .bind(body.target_project_id)
+        .bind(target.revision as i64)
+        .bind(actor.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        if approved.rows_affected() != 1 {
+            return Err(conflict("workspace request changed or was already decided"));
+        }
+    } else {
+        if previous["state"] != "approved" || !same_pin(&previous) {
+            return Err(conflict(
+                "workspace source is not an approved share or pending request for this exact scope; \
+                 a repository, binding generation or access change needs a new task.workspace.request",
+            ));
+        }
+        // Re-pin to the current configured head. Request purpose retains the
+        // base before this transaction commits the new pin.
+        let commit =
+            source::configured_head(&s, &target, body.task_id, source::Purpose::Request).await?;
+        let pin = SourcePin {
+            project_id: body.target_project_id,
+            project_revision: target.revision,
+            repository_id: target.binding.repository_id,
+            binding_generation: target.binding.repository_binding_generation,
+            commit,
+            access: body.access,
+        };
+        pin.validate(&target).map_err(conflict)?;
+        sqlx::query(
+            "UPDATE task_workspace_sources SET project_revision=$4,commit_oid=$5,approved_by=$6
+            WHERE home_project_id=$1 AND task_id=$2 AND target_project_id=$3",
+        )
+        .bind(body.home_project_id)
+        .bind(body.task_id)
+        .bind(body.target_project_id)
+        .bind(target.revision as i64)
+        .bind(&pin.commit)
+        .bind(actor.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    }
+    let commit_oid: Option<String> = sqlx::query_scalar(
+        "SELECT commit_oid FROM task_workspace_sources WHERE home_project_id=$1 AND task_id=$2
+         AND target_project_id=$3",
     )
     .bind(body.home_project_id)
     .bind(body.task_id)
     .bind(body.target_project_id)
-    .bind(target.revision as i64)
-    .bind(actor.id)
-    .execute(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(db)?;
     let id = Uuid::new_v4();
@@ -200,7 +276,8 @@ pub(super) async fn reapprove(
         .bind(if supervisor.is_some() { "supervisor" } else { "owner" })
         .bind(supervisor.map_or(actor.id, |s| s.actor_id)).bind(body.task_id).bind(body.home_project_id)
         .bind(json!({"scope":expected,"decision_id":body.decision_id,"decision_revision":body.decision_revision,
-            "previous":previous,"project_revision":target.revision,"answered_by":actor.id}))
+            "previous":previous,"previous_commit_oid":previous["commit_oid"],"commit_oid":commit_oid,
+            "project_revision":target.revision,"answered_by":actor.id}))
         .execute(&mut *tx).await.map_err(db)?;
     let mut response = store::view_on(&mut tx, body.home_project_id, body.task_id).await?;
     response["approval"] = json!({"decision_id":body.decision_id,

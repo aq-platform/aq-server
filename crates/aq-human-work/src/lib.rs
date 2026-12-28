@@ -6,9 +6,11 @@
 pub mod attribution;
 pub mod cross_project;
 pub mod delivery;
+pub mod dependency;
 pub mod epic_retirement;
 pub mod graph_page;
 pub mod history;
+pub mod hold_labels;
 pub mod hold_observation;
 pub mod knowledge_actions;
 pub mod label_durations;
@@ -100,6 +102,9 @@ pub fn edge(edge: &Value) -> Option<Value> {
     for k in ["id", "source", "target", "edge_type", "description"] {
         e.insert(k.into(), edge[k].clone());
     }
+    if edge["edge_type"] == "blocks" {
+        e.insert("description".into(), json!(dependency::why(edge)));
+    }
     for k in ["version", "source_revision", "target_revision"] {
         let v = if edge[k].is_null() && k != "version" {
             Value::Null
@@ -131,7 +136,10 @@ pub fn blockers(context: &Value, task: Uuid) -> Option<Vec<Value>> {
         let satisfied = state
             .as_str()
             .map_or(Value::Null, |s| json!(s == "completed"));
-        out.push(json!({"edge_id":e["id"],"id":e["source"],"title":title,"task_state":state,"satisfied":satisfied}));
+        out.push(
+            json!({"edge_id":e["id"],"id":e["source"],"title":title,"task_state":state,
+            "satisfied":satisfied,"why":dependency::why(e)}),
+        );
     }
     Some(out)
 }
@@ -173,7 +181,8 @@ mod tests;
 
 mod execution;
 pub use execution::{
-    Execution, TaskActivate, TaskActivateSubtree, TaskComplete, TaskDelete, TaskReopen, TaskRetry,
+    Execution, TaskActivate, TaskActivateSubtree, TaskComplete, TaskDelete, TaskPause, TaskReopen,
+    TaskRetry, Until, UntilEvent,
 };
 
 mod downstream;

@@ -13,7 +13,7 @@ aq worker revoke --machine desktop
 
 Use `--machine node:<uuid>` for a legacy node without a service machine key.
 Service machines must be revoked as a whole. The supervisor needs a current,
-owner-approved supervisor lease (the `supervisor_full_access` build).
+owner-approved supervisor lease.
 
 Every node in the target must have a recorded heartbeat strictly older than
 five minutes. Recovery refuses `heartbeat_missing` or `node_still_live` when

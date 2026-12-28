@@ -1,9 +1,9 @@
-//! The delivery document on the authoring path (spec 0016 §8; Epic 0 task S11):
-//! saving `/api/settings/delivery-document` starts an authoring run of the
+//! The delivery text on the authoring path (spec 0016 §8; Epic 0 task S11):
+//! the saved text of the source starts an authoring run of the
 //! built-in `delivery` source, against catalog 2.3.0; an artifact activated on
 //! `aq.delivery` receives `aq.work.result_ready`.
 //!
-//! Real here: the Settings route, the delivery document, the playbook service,
+//! Real here: the delivery source, the playbook service,
 //! driver and engine on protected PostgreSQL, the source's grant, the server's
 //! save-time seal, and the engine's own announcement of a result. Synthetic:
 //! the Graph peer, and the server's record of results (a port with one pending
@@ -39,7 +39,6 @@ use uuid::Uuid;
 mod children;
 
 const DOCUMENT: &str = "When a task has a result, read the task and settle its result.\n";
-const PATH: &str = "/api/settings/delivery-document";
 /// A playbook that reads the task its trigger names and holds that result.
 const READS_THE_TASK: &str = include_str!("fixtures/delivery_reads_the_task.draft.json");
 
@@ -61,25 +60,16 @@ impl DeliveryPort for Port {
     }
 }
 
-/// `PUT` of the owner's delivery document, as the Settings page sends it.
-async fn put(app: &axum::Router, markdown: &str, revision: u64) -> (u16, Value) {
-    let body = json!({"markdown": markdown, "expected_revision": revision.to_string(),
-        "operation_id": Uuid::new_v4()});
-    let request = Request::builder()
-        .method("PUT")
-        .uri(PATH)
-        .header("content-type", "application/json")
-        .header("X-AQ-Request", "1")
-        .header("x-aq-dev-email", "owner@localhost")
-        .body(Body::from(body.to_string()))
-        .unwrap();
-    let response = app.clone().oneshot(request).await.unwrap();
-    let status = response.status().as_u16();
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+/// Saves the text of the source `id`.
+async fn save(pool: &sqlx::PgPool, id: &str, markdown: &str) {
+    sqlx::query(
+        "UPDATE playbook_sources SET description_markdown=$2,revision=revision+1 WHERE id=$1",
     )
+    .bind(id)
+    .bind(markdown)
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 fn protection_keys(directory: &std::path::Path) -> Keyring {
@@ -275,10 +265,10 @@ async fn delivery_document_on(profile: CatalogProfile) {
     state.internal_work.test_engine(driver.clone());
 
     // (1) The built-in source exists, with the namespace's delivery record;
-    // no document, no run.
+    // no text, no run.
     let delivery = authoring::Server::delivery(&state).unwrap();
     assert_eq!(delivery, authoring::builtin::delivery(environments));
-    authoring::author_document(&state, &delivery).await;
+    authoring::catch_up(&state, &delivery).await;
     let record = authoring::get(&pool, DELIVERY).await.unwrap().unwrap();
     assert_eq!(record, {
         let mut expected = delivery.clone();
@@ -292,20 +282,14 @@ async fn delivery_document_on(profile: CatalogProfile) {
     );
     assert!(authoring::in_flight(&pool).await.unwrap().is_empty());
 
-    // (2) The owner saves the document in Settings: one authoring run starts,
-    // with catalog 2.3.0 and the delivery record in its workspace.
-    let app = aq_server::build_admin_router(state.clone());
-    let (status, saved) = put(&app, DOCUMENT, 0).await;
-    assert_eq!(status, 200, "{saved}");
+    // (2) The source's text is saved: one authoring run starts, with catalog
+    // 2.3.0 and the delivery record in its workspace.
+    save(&pool, DELIVERY, DOCUMENT).await;
+    authoring::catch_up(&state, &delivery).await;
     assert_delivery_authoring_request(&pool, environments).await;
-    // Saving the same document again, or other settings, starts no second run.
-    authoring::author_document(&state, &delivery).await;
+    // Another pass starts no second run.
+    authoring::catch_up(&state, &delivery).await;
     assert_eq!(authoring::in_flight(&pool).await.unwrap().len(), 1);
-    // The document is the Settings value; nothing else needs saving.
-    let (read, revision) = aq_role_settings::delivery_document(&pool).await.unwrap();
-    // A document's revision is the store revision of its save (as for routing).
-    let saved_revision: i64 = saved["revision"].as_str().unwrap().parse().unwrap();
-    assert_eq!((read.as_str(), revision), (DOCUMENT, saved_revision));
 
     // (3) The artifact the agent saves is put into effect on `aq.delivery`
     // under the source's grant: the server's deployer installs and activates it.

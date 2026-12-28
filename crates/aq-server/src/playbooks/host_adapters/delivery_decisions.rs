@@ -99,17 +99,85 @@ impl DeliverySettlement for ServerSettlement {
         .fetch_all(&self.0.store.pool)
         .await?)
     }
+    /// Task 706e4c5a: [`aq_delivery::commands::open_after_closed_pull_request`]
+    /// for each held result, at its project's current target. One result's
+    /// failure is logged and does not stop the others; the next pass retries it.
+    async fn reopen_closed_pull_requests(&self, now_ms: i64) -> Result<Vec<Uuid>> {
+        use super::delivery_commands::{DeliveryOps, ServerDelivery};
+        use aq_delivery::commands::{closed_pull_request_holds, open_after_closed_pull_request};
+        let pool = &self.0.store.pool;
+        let holds = closed_pull_request_holds(pool, CLOSED_PULL_REQUEST_BATCH)
+            .await
+            .map_err(|error| {
+                tracing::warn!(?error, "closed pull request holds not read");
+                Error::Unknown
+            })?;
+        if holds.is_empty() {
+            return Ok(Vec::new());
+        }
+        let operations = ServerDelivery::new(self.0.clone());
+        let Some(delivery) = operations.commands().await else {
+            return Ok(Vec::new());
+        };
+        let mut cleared = Vec::new();
+        for hold in holds {
+            let Ok(Some(target)) = operations.target(hold.project_id).await else {
+                continue;
+            };
+            let identity = {
+                let mut conn = pool.acquire().await?;
+                aq_delivery::retained_publication::identity(
+                    &mut conn,
+                    hold.project_id,
+                    hold.report_id,
+                    &hold.revision,
+                    hold.repository_id,
+                )
+                .await
+            };
+            let receipt = match identity {
+                Ok(id) => {
+                    open_after_closed_pull_request(
+                        pool,
+                        &delivery,
+                        &target,
+                        &id,
+                        hold.previous_pull_request,
+                        now_ms,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
+            match receipt {
+                Ok(receipt) if receipt["state"] == "opened" => {
+                    tracing::info!(result = %hold.report_id, previous = hold.previous_pull_request,
+                        number = %receipt["number"], "fresh pull request opened for a closed one");
+                    cleared.push(hold.report_id);
+                }
+                Ok(receipt) => tracing::info!(result = %hold.report_id,
+                    previous = hold.previous_pull_request, reason = %receipt["reason"],
+                    "no fresh pull request for a closed one"),
+                Err(error) => tracing::warn!(result = %hold.report_id, ?error,
+                    "fresh pull request for a closed one deferred"),
+            }
+        }
+        Ok(cleared)
+    }
 }
+/// Held results [`ServerSettlement::reopen_closed_pull_requests`] takes per pass.
+const CLOSED_PULL_REQUEST_BATCH: i64 = 8;
 fn repair_return(reason: &str) -> bool {
     matches!(reason, "checks_failed" | "merge_conflict")
 }
 
 /// Holds a refused return does not replace: each waits for its own server
 /// condition or command.
-const KEPT_HOLDS: [&str; 5] = [
+const KEPT_HOLDS: [&str; 6] = [
     "supervisor_dequeued",
     decisions::NOT_DELIVERABLE,
     decisions::OWNER_DRAFT,
+    decisions::PR_IN_MERGE_QUEUE,
     decisions::ACTORLESS_LINEAGE,
     aq_delivery::retained_publication::HOST_REFUSAL_HOLD,
 ];
@@ -224,7 +292,7 @@ impl Service {
             Some(l) => {
                 let at = (l.workspace_id, l.project_id, task);
                 let ops = self.ports()?.delivery_ops.as_ref();
-                aq_playbook_domain::delivery_store::hold_digest(db, ops, at).await?
+                aq_playbook_domain::delivery_store::hold_digest(db, ops, at, "policy").await?
             }
             None => String::new(),
         };
@@ -252,6 +320,31 @@ impl Service {
             });
         }
         Ok(())
+    }
+
+    /// The answer to a lost `work.complete` or `work.return` that needs no
+    /// settlement: its result is decided already (a recorded merge can
+    /// complete the task first), or is not the task's latest. It changes
+    /// nothing, so recovery gives it whatever the command's deadline.
+    pub(super) async fn decided(
+        &self,
+        db: &mut PgConnection,
+        intent: &Intent,
+    ) -> Result<Option<HostResult>> {
+        let name = intent.command.name.as_str();
+        if !matches!(name, "work.complete" | "work.return") {
+            return Ok(None);
+        }
+        match self.named(intent).await {
+            Ok(Ok((_, latest))) => {
+                let decided = decisions::decision(db, latest.result_id).await?;
+                Ok(decisions::already(name, decided.as_deref()))
+            }
+            Ok(Err(reason)) => Ok(Some(decisions::refused(reason))),
+            // Not this grant's target: the command is closed at its deadline.
+            Err(Error::Forbidden) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     async fn pending_decision(
@@ -313,7 +406,9 @@ impl Service {
         let detail = detail.or_else(|| intent.input["detail"].as_str());
         let at = (latest.workspace_id, latest.project_id, task);
         let ops = self.ports()?.delivery_ops.as_ref();
-        let facts = aq_playbook_domain::delivery_store::hold_digest(&mut tx, ops, at).await?;
+        let reason = intent.input["reason"].as_str().unwrap_or_default();
+        let facts =
+            aq_playbook_domain::delivery_store::hold_digest(&mut tx, ops, at, reason).await?;
         decisions::hold(
             &mut tx,
             (task, latest.result_id),
@@ -322,6 +417,18 @@ impl Service {
             self.now()?,
         )
         .await?;
+        use crate::routing::result_reviews::{NOT_MET, PARTIAL, record};
+        let reason = text(&intent.input, "reason")?;
+        if matches!(reason, PARTIAL | NOT_MET) {
+            record(
+                &mut tx,
+                latest.result_id,
+                reason,
+                self.operation(intent)?,
+                self.now()?,
+            )
+            .await?;
+        }
         (self.settle_fresh(tx, command.retained(&identity), decisions::held())).await
     }
 

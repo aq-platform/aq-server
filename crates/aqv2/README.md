@@ -87,7 +87,7 @@ aq task create --title T [--body B|-] [--acceptance-criteria A] [--label L]... [
 aq knowledge search TEXT [--kind task|knowledge] [--limit N] [--cursor C]
 aq knowledge show ID [--project P]
 aq knowledge author --title T [--body B|-] [--label L]... [--content-type note|fact|…] [--reason R]
-aq comment add BODY|- [--task T --project P]
+aq comment add BODY|- [--task T --project P] [--input true|false]
 aq comment list [--task T --project P] [--limit N] [--cursor C]
 aq comment edit COMMENT --body B --revision R [--project P]
 aq comment delete COMMENT --revision R [--project P]

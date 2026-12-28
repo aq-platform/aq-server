@@ -77,6 +77,13 @@ async fn read_context(State(g): State<Graph>, Path((_, id)): Path<(Uuid, Uuid)>)
 async fn read_readiness(State(g): State<Graph>, Path((_, id)): Path<(Uuid, Uuid)>) -> Response {
     found(g.readiness.lock().unwrap().get(&id))
 }
+/// Graph's cross-project dependency list: no task here has such an edge.
+async fn read_cross_project(Query(q): Query<HashMap<String, String>>) -> Response {
+    reply(
+        200,
+        &json!({"task_id":q.get("task_id"),"version":"1","can_add":true,"items":[],"next_cursor":null}),
+    )
+}
 async fn read_tree(State(g): State<Graph>, Path((_, id)): Path<(Uuid, Uuid)>) -> Response {
     found(g.trees.lock().unwrap().get(&id))
 }
@@ -257,6 +264,10 @@ fn graph_routes(graph: &Graph) -> Router {
             get(read_readiness),
         )
         .route("/v1/workspaces/{w}/nodes/{id}/tree", get(read_tree))
+        .route(
+            "/v1/workspaces/{w}/cross-project-dependencies",
+            get(read_cross_project),
+        )
         .route("/v1/workspaces/{w}/nodes/{id}/history", get(read_history))
         .route(
             "/v1/workspaces/{w}/nodes/{id}/revisions/{n}",
@@ -835,6 +846,11 @@ async fn disabled_and_missing_roles_hold_their_tasks(x: &Fixture, review: Uuid, 
     assert_eq!(held["readiness"]["state"], "held", "{held}");
     let reason = &held["readiness"]["reasons"][0];
     assert_eq!(reason["code"], "role_disabled");
+    assert_eq!(reason["label"], "Task role unavailable");
+    assert_eq!(
+        reason["ends_when"],
+        "The hold ends when the role is enabled or the task uses an available role."
+    );
     assert_eq!(reason["role"], "reviewer");
     assert_eq!(
         reason["message"],

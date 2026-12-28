@@ -302,7 +302,10 @@ async fn graph_permission_restoration_replays_only_the_original_completion() {
         wait["next_check_at_ms"],
         json!(blocked.next_graph_check_at_ms)
     );
-    assert!(playbook::work_reasons(&env).await.contains(&wait));
+    let mut labelled = wait.clone();
+    aq_human_work::hold_labels::describe(&mut labelled);
+    assert!(labelled["label"].is_string());
+    assert!(playbook::work_reasons(&env).await.contains(&labelled));
 
     env.recovery.lookup_status.store(200, Ordering::SeqCst);
     env.recovery.write_status.store(200, Ordering::SeqCst);

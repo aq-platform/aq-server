@@ -44,6 +44,8 @@ pub struct ResultMetadata {
     pub source_base: aq_admission::ObjectId,
     pub source_receipt_ids: Vec<Uuid>,
     pub pending_effect_ids: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependency_findings: Vec<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_fallback: Option<serde_json::Value>,
 }
@@ -104,6 +106,7 @@ impl ResultMetadata {
             source_base: spec.source.resolved_object,
             source_receipt_ids: report.source_receipt_ids,
             pending_effect_ids: report.pending_effect_ids,
+            dependency_findings: Vec::new(),
             return_fallback: None,
         }
     }

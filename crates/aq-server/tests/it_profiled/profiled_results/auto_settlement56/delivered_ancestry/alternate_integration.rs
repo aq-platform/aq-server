@@ -29,6 +29,8 @@ const RESULTS_EDITED: &str = "alpha\nBeta, edited later\ngamma\ndelta\nepsilon\n
 
 struct Forge {
     pulls: Vec<Value>,
+    /// Pull requests listed from the task branch itself (none by default).
+    task_pulls: Vec<Value>,
     main: String,
     fail: Option<String>,
 }
@@ -36,6 +38,7 @@ struct Forge {
 async fn forge(held: &mut Held, pulls: Vec<Value>) -> Arc<Mutex<Forge>> {
     let peer = Arc::new(Mutex::new(Forge {
         pulls,
+        task_pulls: Vec::new(),
         main: MAIN.into(),
         fail: None,
     }));
@@ -54,7 +57,9 @@ async fn forge(held: &mut Held, pulls: Vec<Value>) -> Arc<Mutex<Forge>> {
     let detail = |State(peer): State<Arc<Mutex<Forge>>>,
                   axum::extract::Path(number): axum::extract::Path<u64>| async move {
         let peer = peer.lock().unwrap();
-        let found = peer.pulls.iter().find(|p| p["number"] == number).cloned();
+        let found = (peer.pulls.iter().chain(&peer.task_pulls))
+            .find(|p| p["number"] == number)
+            .cloned();
         match found {
             Some(pull) => (StatusCode::OK, Json(pull)),
             None => (StatusCode::NOT_FOUND, Json(json!({"message":"Not Found"}))),
@@ -70,8 +75,10 @@ async fn forge(held: &mut Held, pulls: Vec<Value>) -> Arc<Mutex<Forge>> {
             Json(json!({"protected":true,"commit":{"sha":peer.lock().unwrap().main},
                 "protection":{"required_status_checks":{"checks":[{"context":"tests","app_id":8}]}}}))
         }))
-        // The task branch itself was never merged.
-        .route("/repos/aq/fixture/pulls", get(|| async {Json(json!([]))}))
+        // The task branch itself was never merged, unless a test says so.
+        .route("/repos/aq/fixture/pulls", get(|State(peer): State<Arc<Mutex<Forge>>>| async move {
+            Json(json!(peer.lock().unwrap().task_pulls))
+        }))
         .route("/repos/aq/fixture/pulls/{number}", get(detail))
         .route("/repos/aq/fixture/commits/{sha}/pulls", get(|State(peer): State<Arc<Mutex<Forge>>>| async move {
             Json(json!(peer.lock().unwrap().pulls))
@@ -383,17 +390,16 @@ impl Case {
     }
 }
 
-#[cfg(feature = "supervisor_full_access")]
+#[path = "alternate_integration/reviewed_merge.rs"]
+mod reviewed_merge;
 #[path = "alternate_integration/workspace_target.rs"]
 mod workspace_target;
 
-#[cfg(feature = "supervisor_full_access")]
 #[test]
 fn supervisor_reviews_the_alternate_integration_and_restores_worker_admission() {
     common::on_large_stack(supervisor_recovery);
 }
 
-#[cfg(feature = "supervisor_full_access")]
 async fn supervisor_recovery() {
     use super::followthrough::{
         fill_admission_capacity, ledger, setup_supervisor_worker, start_new_offer, sweep,

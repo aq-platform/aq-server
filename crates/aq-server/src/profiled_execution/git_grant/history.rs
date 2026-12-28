@@ -119,8 +119,11 @@ fn writable(permissions: &[Permission], repository: Uuid) -> bool {
     })
 }
 
-fn tool(tool: String) -> OfferRefusal {
-    OfferRefusal::RouteToolUnavailable { tool }
+fn tool(message: String) -> OfferRefusal {
+    OfferRefusal::RouteToolUnavailable {
+        tool: "git_history".into(),
+        message: Some(message),
+    }
 }
 
 pub(crate) async fn offer(
@@ -186,7 +189,7 @@ pub(crate) async fn offer(
         );
         let sync = follower.current(&scope).await.map_err(|error| {
             tracing::warn!(project=%admission.project_id, reference=%scope.reference, ?error, "requested branch unavailable");
-            tool(format!("Git history for {name}. Check that the branch exists and refs/heads/{name} is in the Home binding's allowed_refs"))
+            tool(format!("Git history for {name}. Check that the branch exists and ask the owner or global supervisor to add refs/heads/{name} to the Home binding's allowed_refs with project.binding.refs.add"))
         })?;
         history.branches.insert(
             format!("requested/{name}"),
@@ -238,7 +241,7 @@ async fn pull_request_pin(
         return Err(gap(
             "pull_request_not_recorded",
             format!(
-                "AQ has no record of pull request #{number} for a task of this project's Home repository. Name a pull request AQ opened for this project, or remove the git-pr label (a branch can be requested with git-branch:<name>)."
+                "AQ has no record of pull request #{number} for a task of this project's Home repository. Name a pull request AQ opened for this project. For an owner-authored PR, ask the owner or global supervisor to approve its branch with project.binding.refs.add, then replace git-pr with git-branch:<name>."
             ),
         ));
     };

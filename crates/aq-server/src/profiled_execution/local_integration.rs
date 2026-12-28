@@ -64,10 +64,17 @@ pub(super) async fn prepare(
     {
         return Ok(None);
     }
+    let generation = aq_delivery::binding_refs::current(
+        &mut *tx,
+        result.spec.source.repository_id,
+        result.spec.source.repository_binding_generation,
+    )
+    .await
+    .map_err(db)?;
     if !available(&mut tx).await?
         || !result.is_current_report_head
         || binding.repository_id != result.spec.source.repository_id
-        || binding.repository_binding_generation != result.spec.source.repository_binding_generation
+        || binding.repository_binding_generation != generation
         || !matches!(
             result.report.outcome,
             aq_admission::transport::ProcessOutcome::Success

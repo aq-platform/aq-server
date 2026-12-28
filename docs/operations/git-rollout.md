@@ -125,6 +125,24 @@ oldest and causes) and `failed_handoffs`. Fetch the diagnostics document from
 `GET /api/platform/diagnostics` with an owner token. The summary only reads
 documents and never calls the server.
 
+### Protected fixture regression (PR #1081)
+
+The `git rollout drill (fixtures)` check in run `51400342088`, job
+`158818072408`, omitted `cache_reuse` because its summary test ignored the
+cold-restore drill's exit status. On base `337ffda13`, the test with an explicit
+outcome assertion reproduced the failure using Git 2.56.1 and the workflow's
+`CARGO_TERM_COLOR=always CARGO_INCREMENTAL=0` environment: cold restore failed
+with `FileNotFoundError` for `workers/worker-two/ordinary.git/objects/maintenance.lock`
+before recording any measurements. The earlier all-cases test passed.
+
+Git maintenance can remove a file between the storage scan's type check and
+its second stat. The rollout driver now uses one `lstat`, skips vanished files,
+and still excludes symlinks. `python3 -W error::ResourceWarning
+scripts/test-git-rollout.py Storage -v` deterministically removes the lock before
+and after the stat; both cases fail with the former storage helper and pass
+with the fix. The summary test checks the drill's exit status and case outcome
+before asserting the full metric set and real/synthetic separation.
+
 ## Rollback
 
 Rollback stops new feature assignments. Everything that existing work needs to

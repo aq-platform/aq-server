@@ -248,10 +248,13 @@ async fn task_starts_waits_and_observes_only_own_project_runs() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{waiting}");
-    assert_eq!(
-        waiting,
-        json!({"status":"running","outcome":null,"output":null})
-    );
+    assert_eq!(waiting["status"], "running", "{waiting}");
+    assert_eq!(waiting["outcome"], Value::Null);
+    assert_eq!(waiting["output"], Value::Null);
+    assert!(waiting["run_status"].is_string(), "{waiting}");
+    assert_eq!(waiting["requested_timeout_ms"], 0);
+    assert_eq!(waiting["applied_timeout_ms"], 0);
+    assert_eq!(waiting["capped"], false);
     driver.quantum().await.unwrap();
     let (status, ended) = send(
         &e.app,

@@ -619,10 +619,11 @@ async fn worker_decline_closes_a_preparing_attempt_at_once_with_its_error() {
     assert_eq!(records, 1);
 }
 
-/// P1: only the holding node may decline, only before a grant, and the error
-/// is bounded.
+/// P1: only the holding node may decline, and the error is bounded. After a
+/// grant the holder's report only keeps its error (R12): it closes nothing,
+/// and once the agent started it is refused.
 #[tokio::test]
-async fn decline_is_refused_after_a_grant_from_another_node_or_oversized() {
+async fn decline_is_refused_from_another_node_or_oversized_and_closes_nothing_after_a_grant() {
     use axum::http::StatusCode;
     let (f, attempt, pool) = setup().await;
     let router = aq_server::build_worker_router(f.state.clone());
@@ -652,8 +653,44 @@ async fn decline_is_refused_after_a_grant_from_another_node_or_oversized() {
             .await
             .unwrap();
     }
+    let (status, _) = decline_call(&router, &other.credential, decline("not mine")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = decline_call(&router, &f.credential, decline(&"x".repeat(1025))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let kept = async || -> Vec<String> {
+        sqlx::query_scalar("SELECT detail FROM profiled_launch_errors WHERE attempt_id=$1")
+            .bind(attempt)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+    };
+    assert!(kept().await.is_empty());
+    let (status, reply) = decline_call(&router, &f.credential, decline("no pane")).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["reason"], "launch_error");
+    assert_eq!(kept().await, ["launch: no pane"]);
+    let mut tx = pool.begin().await.unwrap();
+    // Fixture construction only: a started receipt without its worker.
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO profiled_started_receipts(attempt_id,node_id,operation_id,request_bytes,request_digest,receipt_bytes,before_record_revision) SELECT attempt_id,node_id,$2,'{}',encode(sha256('{}'),'hex'),'{}',1 FROM execution_attempts WHERE attempt_id=$1")
+        .bind(attempt)
+        .bind(Uuid::new_v4())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
     let (status, _) = decline_call(&router, &f.credential, decline("too late")).await;
     assert_eq!(status, StatusCode::CONFLICT);
+    let holds: bool =
+        sqlx::query_scalar("SELECT holds_task FROM execution_attempts WHERE attempt_id=$1")
+            .bind(attempt)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(holds);
     let records: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM profiled_never_granted_closures WHERE attempt_id=$1",
     )

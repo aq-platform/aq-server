@@ -31,7 +31,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "2.1.318 (deterministic AQ handoff fixture)"
+VERSION = "2.1.357 (deterministic AQ handoff fixture)"
 CHANNEL = "unix:/aq/channel/aq.sock"
 ROUTE = "/v1/agent/workspace/commits"
 OBSERVATION = Path("/tmp/aq-handoff-fixture.json")

@@ -1,5 +1,6 @@
 //! Durable finite action boundary backed by existing domain owners.
 pub mod contract;
+mod dependency;
 pub(crate) mod existing;
 pub mod journal;
 pub(crate) mod json;
@@ -115,7 +116,7 @@ async fn post_action(
         tracing::warn!(?error, "checkpoint feedback stays queued");
     }
     let status = operation_status(&operation);
-    let response = response(&state, operation);
+    let response = response(&state, with_delivery(&state, operation).await);
     if let Some(receipt) = receipt {
         receipt.record(response.clone());
     }
@@ -169,7 +170,42 @@ async fn get_operation(
     let operation = reconcile(&state, &user, adapter.as_ref(), operation)
         .await
         .map_err(neutral_lookup)?;
-    Ok(Json(response(&state, operation)))
+    Ok(Json(response(
+        &state,
+        with_delivery(&state, operation).await,
+    )))
+}
+/// Attach the current delivery state of the session message a confirmed
+/// `session.message.send` or `session.nudge` queued. Acceptance stays the
+/// operation's disposition; delivery is observed now and never journaled.
+pub(crate) async fn with_delivery(state: &AppState, mut operation: Operation) -> Operation {
+    let message = (operation.disposition == Disposition::Confirmed
+        && operation
+            .receipt_refs
+            .iter()
+            .any(|r| r.entity_type == "mailbox_operation"))
+    .then(|| {
+        operation
+            .affected_entities
+            .iter()
+            .find(|e| e.entity_type == "message")
+            .and_then(|e| e.id.parse::<Uuid>().ok())
+    })
+    .flatten();
+    let Some(message) = message else {
+        return operation;
+    };
+    let now = (state.clock)().timestamp_millis();
+    let observed = async {
+        let mut conn = state.store.pool.acquire().await?;
+        crate::agent_access::messaging::delivery::of_message(&mut conn, message, now).await
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(2), observed).await {
+        Ok(Ok(delivery)) => operation.delivery = delivery,
+        Ok(Err(error)) => tracing::warn!(?error, %message, "message delivery state unavailable"),
+        Err(_) => tracing::warn!(%message, "message delivery state timed out"),
+    }
+    operation
 }
 fn neutral_lookup(error: ApiError) -> ApiError {
     if matches!(error.status().as_u16(), 401 | 403 | 404) {

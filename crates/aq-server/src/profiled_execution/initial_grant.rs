@@ -304,6 +304,7 @@ async fn locked(
             return Err(refused());
         }
         resolver::fence_for_preparation(state, tx, &decision, &request.binding).await?;
+        resolver::fence_capacity_for_grant(tx, &decision, request.binding.attempt_id).await?;
     }
     let selected = decision
         .outcome

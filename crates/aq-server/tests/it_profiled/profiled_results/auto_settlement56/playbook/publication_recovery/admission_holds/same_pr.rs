@@ -179,7 +179,6 @@ async fn owner_withdrawal_is_audited_and_permanent() {
     );
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn withdrawal_requires_the_hold_owner_or_global_supervisor() {
     use crate::common::supervisor::{supervised, supervisor_token};

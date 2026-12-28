@@ -95,42 +95,6 @@ If a pilot fails, verify that the target is still active and run
 family is active and inspect in-flight work separately. Each rollback steps
 back another version.
 
-## Upgrade the retained modular delivery document once
-
-This upgrade applies only to the original six-child modular policy, after
-the family has passed a live pilot. The project owner must explicitly enable
-delivery for a new project. The host issues an attempt grant for eligible
-projects. The policy reads a granted result before making changes. It keeps
-the existing per-project check lists and uses the forge's protected branch
-requirements for new projects.
-
-Back up the installation first. Use a protected operator environment with
-`DATABASE_URL` pointing to that installation. Build the optional tool without
-enabling scoped playbooks. The feature is absent from normal server builds.
-
-```sh
-cargo build --locked -p aq-playbook-authoring --release \
-  --example delivery_enrollment --features delivery_enrollment
-tool=target/release/examples/delivery_enrollment
-"$tool" --plan "$active_artifact"
-```
-
-Review the policy change, case counts and replacement digest. The expected
-baseline has six children and 62 parent cases. The upgrade produces 63
-parent cases. Use the owner UUID of the active delivery namespace.
-
-```sh
-"$tool" --stage "$active_artifact" "$replacement_digest" "$owner_uuid"
-aq playbook source show --source-id delivery
-```
-
-Staging saves the updated Settings document and an inactive family together.
-It neither submits authoring work nor activates the replacement. Review
-the saved run and active predecessor before using the restore command
-above with the returned `staged_run`. Verify each binding after activation.
-Rollback once to return to the original six-child family. Settings keeps
-the updated document and the saved version remains available for restore.
-
 ## Automatic repair of held pull requests
 
 AQ creates one repair task for a held PR head when required PR checks or

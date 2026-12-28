@@ -28,6 +28,12 @@ pub struct NodeLimits {
     /// Maximum archive or extracted executable size for one harness bundle.
     #[serde(default = "harness_max_bundle_bytes")]
     pub harness_max_bundle_bytes: u64,
+    /// Failed recovery passes before a node archives a slot's state and frees the slot.
+    /// Zero never archives for the count; the worker reads 1 as 2. Unset, the control reply
+    /// omits it and each node uses its own `[retry].recovery_pass_limit`. Set it only after
+    /// every node runs a worker that knows it (aq-protocol 0.1.8): older workers refuse the reply.
+    #[serde(default)]
+    pub recovery_pass_limit: Option<u32>,
 }
 impl Default for NodeLimits {
     fn default() -> Self {
@@ -37,6 +43,7 @@ impl Default for NodeLimits {
             admission_deferral_attention_ms: 30 * 60 * 1000,
             harness_fetch_timeout_ms: harness_fetch_timeout_ms(),
             harness_max_bundle_bytes: harness_max_bundle_bytes(),
+            recovery_pass_limit: None,
         }
     }
 }

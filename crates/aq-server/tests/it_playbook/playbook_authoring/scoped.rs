@@ -388,18 +388,14 @@ mod enabled {
     }
 
     #[tokio::test]
-    async fn builtin_documents_are_copied_and_records_are_not_rebuilt() {
+    async fn builtin_texts_and_records_are_not_rebuilt() {
         let (_db, host, api) = api().await;
-        sqlx::query("UPDATE role_settings SET routing_markdown='Original policy' WHERE singleton")
-            .execute(&host.pool)
-            .await
-            .unwrap();
         ensure_builtin(&host.pool, &routing()).await.unwrap();
         assert_eq!(
             api.call("GET", "/api/playbooks/routing/description", None)
                 .await
                 .1["markdown"],
-            "Original policy"
+            ""
         );
         assert_eq!(
             api.call(
@@ -418,12 +414,6 @@ mod enabled {
                 .1["markdown"],
             "Saved library policy"
         );
-        let settings: String =
-            sqlx::query_scalar("SELECT routing_markdown FROM role_settings WHERE singleton")
-                .fetch_one(&host.pool)
-                .await
-                .unwrap();
-        assert_eq!(settings, "Original policy");
         assert_eq!(runs(&host.pool).await, 0);
         let (status, refusal) = api
             .call("DELETE", "/api/playbooks/routing?expected_revision=2", None)
@@ -532,11 +522,6 @@ async fn only_scoped_switch_deadlines_warn_against_blind_retries() {
             "/v1/supervisor/owner/api/playbooks/routing/compiles/71/restore",
             true,
             20,
-        ),
-        (
-            "/v1/supervisor/admin/api/playbooks/library/routing/compiles/71/restore",
-            true,
-            15,
         ),
         ("/api/v1/commands/playbook.source.rollback", true, 20),
         ("/api/v1/commands/playbook.library.restore", true, 20),

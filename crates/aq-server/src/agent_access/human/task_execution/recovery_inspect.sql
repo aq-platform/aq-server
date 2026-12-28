@@ -14,6 +14,10 @@ SELECT a.holds_task,
     hot.state#>>'{retention,receipt,digest}' AS source_receipt,
     hot.state#>>'{effects,receipt,digest}' AS effects_receipt,
     EXISTS (
+        SELECT FROM stopped_attempt_settlements s
+        WHERE s.attempt_id = a.attempt_id AND s.source_disposition = 'source_not_found'
+    ) AS source_not_found,
+    EXISTS (
         SELECT FROM playbook_host_operations o
         WHERE o.subject_id = a.task_id::text AND o.status = 'running'
           AND o.request#>>'{result_ready,result_id}' = h.report_id::text

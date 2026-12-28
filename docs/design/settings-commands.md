@@ -108,10 +108,8 @@ G can reach through the bridge. No P can reach any of these routes by command.
 | Selection defaults (attempts, fallback, cost, wake, launch backoff and deadline) | `role_settings.selection_defaults` | `settings.selection_defaults.show/set` (partial merge) | `global.selection_defaults` |
 | Store limits (document sizes, snapshots and operations kept, refusals kept, playbook driver, startup text, graph) | `role_settings.limits` | `settings.profiles.limits.show/set` | `global.store_limits` |
 | Active snapshot digest | `role_settings.active_digest` | GET `/api/settings/profiles/snapshot` (no command) | `global.profiles_snapshot` (read-only) |
-| Routing document | `role_settings` routing columns | `settings.routing_document.show/set`, `routing.document.show` | `global.documents.routing` |
-| Delivery document | `role_settings` delivery columns | `settings.delivery_document.show/set` | `global.documents.delivery` |
-| Project supervisor role text | `role_settings.supervisor_markdown` | `settings.supervisor_document.show/set` | `global.documents.project_supervisor` |
-| Global supervisor role text | `role_settings.global_supervisor_markdown` | `settings.global_supervisor_document.show/set` | `global.documents.global_supervisor` |
+| Additions to the project supervisor role text | `role_settings.supervisor_markdown` | `settings.supervisor_document.show/set` | `global.documents.project_supervisor` |
+| Additions to the global supervisor role text | `role_settings.global_supervisor_markdown` | `settings.global_supervisor_document.show/set` | `global.documents.global_supervisor` |
 | Observation limits | `role_settings.observation_limits` | `settings.observation_limits.show/set` | `global.observation_limits` |
 | Node limits (sandbox headroom, build-cache keys, deferral attention) | `role_settings.node_limits` | `settings.node_limits.show/set` | `global.node_limits` |
 | Authoring limits | `role_settings.authoring_limits` | `settings.authoring_limits.show/set` | `global.authoring_limits` |
@@ -237,6 +235,10 @@ revision of its unit.
 
 ### 5.3 Global keys
 
+The delivery and routing texts are not settings (spec 0023). A write to
+`global.documents.delivery` or `global.documents.routing` is refused with a
+message that names `playbook.library.edit` and `playbook.library.compile`.
+
 ```text
 global.intelligence.profiles.<id>        document (Markdown)
 global.roles.<id>                        document (Markdown)
@@ -244,8 +246,8 @@ global.execution.profiles.<id>           document (Markdown)
 global.selection_defaults                object; fields by name
 global.store_limits                      object; fields by name
 global.profiles_snapshot                 read-only: active digest and store revision
-global.documents.{routing,delivery,project_supervisor,global_supervisor}
-                                         document (Markdown)
+global.documents.{project_supervisor,global_supervisor}
+                                         document (Markdown), appended to the shipped role text
 global.{observation,node,authoring,source_retention,delivery,supervisor,environment}_limits
                                          object; fields by name
 global.internal_work                     .default_profile_id, .overrides.<purpose>
@@ -658,13 +660,13 @@ The commands the new set replaces, with their keys:
 |---|---|
 | `settings.selection_defaults.*` | `global.selection_defaults` |
 | `settings.profiles.limits.*` | `global.store_limits` |
-| `settings.routing_document.*`, `routing.document.show` | `global.documents.routing` |
+| `settings.routing_document.*`, `routing.document.show` | none: `playbook.library.edit` and `playbook.library.compile` on `routing` |
 | `settings.observation_limits.*` | `global.observation_limits` |
 | `settings.node_limits.*` | `global.node_limits` |
 | `settings.authoring_limits.*` | `global.authoring_limits` |
 | `settings.source_retention_limits.*` | `global.source_retention_limits` |
 | `settings.supervisor_document.*` | `global.documents.project_supervisor` |
-| `settings.delivery_document.*` | `global.documents.delivery` |
+| `settings.delivery_document.*` | none: `playbook.library.edit` and `playbook.library.compile` on `delivery` |
 | `settings.delivery_limits.*` | `global.delivery_limits` |
 | `settings.supervisor_limits.*` | `global.supervisor_limits` |
 | `settings.global_supervisor_document.*` | `global.documents.global_supervisor` |

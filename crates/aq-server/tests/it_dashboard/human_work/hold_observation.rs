@@ -753,7 +753,12 @@ async fn assert_queued(x: &Fixture, expiry: Option<i64>) {
         if let Some(until) = expiry {
             assert_eq!(
                 row["reason"],
-                json!({"code":"merge_queued","valid_until_ms":until}),
+                json!({
+                    "code":"merge_queued",
+                    "valid_until_ms":until,
+                    "label":"Waiting in the merge queue",
+                    "ends_when":"Delivery continues when the pull request leaves the queue."
+                }),
                 "{row}"
             );
         } else {

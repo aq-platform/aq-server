@@ -442,6 +442,7 @@ mod tests {
             state: SlotAvailabilityState::Fresh,
             age_ms: Some(0),
             report: Some(SlotAvailabilityReport {
+                recovery_incidents: Vec::new(),
                 node_id: Uuid::from_u128(1),
                 boot_id: Uuid::from_u128(2),
                 observed_at_ms: 1000,

@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:aq:dependency-finding:1",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "blocker_id"],
+      "properties": {
+        "kind": {"const": "needed_nothing"},
+        "blocker_id": {"type": "string", "format": "uuid"}
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "blocker_id", "what"],
+      "properties": {
+        "kind": {"enum": ["needed_only", "undeclared"]},
+        "blocker_id": {"type": "string", "format": "uuid"},
+        "what": {"type": "string", "minLength": 1, "maxLength": 2048}
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "seam"],
+      "properties": {
+        "kind": {"const": "can_start_from_main"},
+        "seam": {"type": "string", "minLength": 1, "maxLength": 2048}
+      }
+    }
+  ]
+}

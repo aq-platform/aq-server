@@ -91,10 +91,24 @@ async fn recorded(pool: &PgPool, attempt: Uuid) -> sqlx::Result<Option<GitTarget
     .bind(attempt)
     .fetch_optional(pool)
     .await?;
-    Ok(row.map(|(repository_id, generation)| GitTarget {
+    let Some((repository_id, launched)) = row else {
+        return Ok(None);
+    };
+    Ok(Some(current_target(pool, repository_id, launched).await?))
+}
+
+/// A try ref's repository at the generation aq-git accepts for it now.
+async fn current_target(
+    pool: &PgPool,
+    repository_id: Uuid,
+    launched: i64,
+) -> sqlx::Result<GitTarget> {
+    let launched = u64::try_from(launched).unwrap_or_default();
+    Ok(GitTarget {
         repository_id,
-        binding_generation: u64::try_from(generation).unwrap_or_default(),
-    }))
+        binding_generation: aq_delivery::binding_refs::current(pool, repository_id, launched)
+            .await?,
+    })
 }
 
 /// Deletes, on aq-git only, the try ref of every attempt that has ended (no
@@ -137,10 +151,9 @@ async fn swept(pool: &PgPool, socket: &Path) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     let git = SocketGit::new(socket);
     for (attempt, repository_id, generation, settled) in ended {
-        let target = GitTarget {
-            repository_id,
-            binding_generation: u64::try_from(generation).unwrap_or_default(),
-        };
+        let target = current_target(pool, repository_id, generation)
+            .await
+            .map_err(|e| e.to_string())?;
         let reference = try_ref(attempt).unwrap_or_default();
         let forget = match git.delete_try_ref(&target, &reference).await {
             Ok(_) => settled,

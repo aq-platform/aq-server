@@ -214,12 +214,16 @@ struct Fixed {
     hex: String,
     retention_handle: Uuid,
     evidence: Option<(&'static str, Value)>,
+    /// A replacement's base, retained again when its handle lost it ([`recovery`]).
+    recovery: Option<recovery::Recovery>,
 }
 
 /// A replacement observes the predecessor's exact retained commit and handle.
 /// Within the same repository generation it keeps that commit. A changed
 /// repository uses the current configured source. `repin` identifies the predecessor
-/// when exporting its retained source under current settings.
+/// when exporting its retained source under current settings, or again after central
+/// aq-git lost the predecessor's export: a base its handle no longer holds is then
+/// retained again by commit id ([`recovery`]).
 pub async fn observe_retained(
     state: &AppState,
     project: &FrozenProjectBinding,
@@ -249,6 +253,7 @@ pub async fn observe_retained(
         hex: retained.base.hex.clone(),
         retention_handle: retained.operation_id,
         evidence: repin.map(|p| ("retained", json!({ "predecessor": p }))),
+        recovery: repin.map(|p| recovery::Recovery::of(p, retained)),
     };
     Observer::new(state, project, policy)
         .observe(Some(fixed), false, None)
@@ -278,6 +283,7 @@ pub async fn observe_handoff(
         hex: base.oid.clone(),
         retention_handle: base.retention_handle,
         evidence: Some(evidence),
+        recovery: None,
     };
     Observer::new(state, project, policy)
         .observe(Some(fixed), false, None)
@@ -702,6 +708,7 @@ fn fixed_main(synced: &MainSync) -> Result<Fixed, AppError> {
             "main_sync",
             serde_json::to_value(synced).map_err(|_| AppError::Internal)?,
         )),
+        recovery: None,
     })
 }
 
@@ -742,6 +749,29 @@ fn resolve_ref(
         format: ObjectFormat::Sha1,
         hex: hex.ok_or(Failure(SourceFailure::InvalidObservation))?,
     })
+}
+mod recovery;
+pub(crate) use recovery::export_lost as retained_export_lost;
+
+/// Task b56041f3: the retained source a refused replacement (or handoff successor) read
+/// selected, by its exact ids: the predecessor, the commit, the handle that should hold it, the
+/// handle AQ retains it again under and the predecessor's task branch. A branch that cannot be
+/// read is left out; the refusal still names the rest.
+pub(crate) async fn named_retained(
+    state: &AppState,
+    predecessor: Uuid,
+    commit: &str,
+    retention_handle: Uuid,
+    recovery_handle: Option<Uuid>,
+) -> aq_role_settings::refusals::RetainedSource {
+    let task_ref = recovery::task_ref(state, predecessor).await.ok().flatten();
+    aq_role_settings::refusals::RetainedSource {
+        predecessor,
+        commit: commit.to_owned(),
+        retention_handle,
+        recovery_handle,
+        task_ref,
+    }
 }
 mod selection;
 use selection::Selected;

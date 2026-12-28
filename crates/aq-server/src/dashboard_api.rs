@@ -316,7 +316,7 @@ async fn overview(
     DashboardQuery(query): DashboardQuery,
 ) -> Result<Json<Envelope<Overview>>> {
     request
-        .reply(2, || {
+        .reply(aggregation::READ_SECS, || {
             Ok(aggregation::overview(
                 &request,
                 query.scope()?,

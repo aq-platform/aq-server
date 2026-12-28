@@ -12,6 +12,7 @@ pub mod operator;
 pub mod refresh;
 pub mod rotation;
 pub mod settings_backend;
+pub mod sign_in;
 pub mod sources;
 pub mod store;
 
@@ -214,6 +215,17 @@ pub async fn append_locked(
         .bind(&lineage.base)
         .execute(&mut **tx)
         .await?;
+    // An operator's login (a reload or an import) may be another login of the
+    // account: the provider's acceptance of the older one says nothing of it
+    // (`sign_in`). A refresh is the same login renewed and keeps its evidence.
+    if origin == Origin::Operator && sign_in::has_validations(tx).await? {
+        sqlx::query("DELETE FROM credential_login_validations WHERE credential_identity=$1 AND credential_revision=$2 AND base_digest=$3")
+            .bind(&lineage.identity)
+            .bind(lineage.revision as i64)
+            .bind(&lineage.base)
+            .execute(&mut **tx)
+            .await?;
+    }
     Ok((sequence, revision_id))
 }
 

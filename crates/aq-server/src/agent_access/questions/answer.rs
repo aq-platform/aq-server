@@ -242,6 +242,10 @@ async fn record_with_delivery(
     if row.get::<String, _>("state") == "answered" {
         return answer.replay(&row).map(|receipt| (receipt, None));
     }
+    if row.get::<String, _>("state") != "pending" {
+        // Closed with its task (hold_ends): there is nothing left to answer.
+        return Err(QuestionError("stale_revision"));
+    }
     let revision = answer.current_revision(&row)?;
     require_owner(tx, owner).await?;
     let next = revision + 1;

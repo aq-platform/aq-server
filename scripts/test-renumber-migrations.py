@@ -223,6 +223,42 @@ class RenumberTests(unittest.TestCase):
         self.assertEqual((self.root / MIGRATIONS / "0004_feature3.sql").read_text(),
                          migration(4, "-- migration 4 adds a column; see PRIORS_4.\n"))
 
+    def test_main_taking_the_branch_number_fails_no_branch_check_and_landing_numbers_it(self):
+        self.branch_adds(3)
+        self.move_main(3)  # after the branch was pushed
+        # A pull request job's checkout: the merge of the base (first parent) and the branch.
+        self.git("checkout", "--detach", "upstream")
+        self.git("merge", "--no-ff", "--no-edit", "feature")
+        with self.assertRaises(ValueError):
+            state_format(self.root)  # what used to fail every check of the branch
+        # The step those jobs run first (`land-migrations` in ci.yml), then the catalog check.
+        step = "python3 scripts/renumber-migrations.py --base 'HEAD^1'"
+        self.assertEqual((SCRIPTS.parent / ".github/workflows/ci.yml").read_text().count(f"run: {step}\n"), 1)
+        result = self.run_script("--base", "HEAD^1")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        landed = ["0001_one.sql", "0002_two.sql", "0003_upstream3.sql", "0004_feature3.sql"]
+        self.assertEqual(self.names(), landed)
+        self.assertEqual(state_format(self.root), 4)
+        source = (self.root / SOURCE).read_text()
+        self.assertIn("if supported >= 4 { feature3(); }\n", source)
+        self.assertIn("if supported >= 3 { up3(); }\n", source)
+        # A second job on the same checkout, or a branch already numbered, changes nothing.
+        self.assertIn("no renumbering needed", self.run_script("--base", "HEAD^1").stdout)
+
+        # The branch still carries the taken number. Landing (delivery merges main and runs
+        # the tool on the branch) gives it the next free one, and what lands passes the
+        # strict catalog check of the merge queue and main, which is unchanged.
+        self.git("checkout", "--force", "feature")
+        self.git("clean", "-fdq")
+        self.assertIn("0003_feature3.sql", self.names())
+        self.git("merge", "--no-edit", "upstream")
+        with self.assertRaises(ValueError):
+            state_format(self.root)
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.names(), landed)
+        self.assertEqual(state_format(self.root), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

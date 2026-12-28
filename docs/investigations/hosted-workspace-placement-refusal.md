@@ -91,7 +91,7 @@ expects `hosted_workspace_bind_paths_unadvertised`.
 Self-repair (2026-12-19) retired the operator's node map
 `[projects.hosted_git_postgres_nodes]` and its two decisions
 (`..._node_not_qualified`, `..._qualified_boot_differs`). Nodes now qualify
-themselves with the project's `sandbox_check` Setting; an unqualified node
+themselves with the project's `node_check` Setting; an unqualified node
 records `node_not_qualified` after selection.
 
 ## Open with Global

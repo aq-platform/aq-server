@@ -43,6 +43,46 @@ fn action(reason: &str) -> &'static str {
     }
 }
 
+const PRIOR_EXECUTION_UNCERTAIN: &str = "replacement_prior_execution_uncertain";
+
+/// An unproven stop (`verify_stop`) whose node rebooted: name the exact
+/// missing evidence, its owner and the command that supplies it, or that AQ
+/// records the proven stop itself, instead of asking the worker every pass.
+async fn stop_evidence(pool: &PgPool, value: &mut Value, now_ms: i64) -> sqlx::Result<()> {
+    use aq_machine_control::lost::reboot::Evidence;
+    let Some(attempt) = value
+        .get_mut("attempt_id")
+        .map(Value::take)
+        .and_then(|v| serde_json::from_value::<Uuid>(v).ok())
+    else {
+        return Ok(());
+    };
+    if let Some(map) = value.as_object_mut() {
+        map.remove("attempt_id");
+    }
+    let mut conn = pool.acquire().await?;
+    let evidence =
+        aq_machine_control::lost::reboot::evidence(&mut conn, attempt, now_ms.max(0) as u64).await;
+    let evidence = match evidence {
+        Ok(Some(evidence)) => evidence,
+        Ok(None) => return Ok(()),
+        Err(aq_machine_control::Error::Db(error)) => return Err(error),
+        Err(_) => return Ok(()),
+    };
+    match &evidence {
+        Evidence::Missing(gap) => {
+            value["owner"] = json!(gap.owner);
+            value["action"] = json!("supply_stop_evidence");
+        }
+        Evidence::Proven(_) => {
+            value["owner"] = json!("aq_server");
+            value["action"] = json!("record_reboot_stop");
+        }
+    }
+    value["stop_evidence"] = evidence.view();
+    Ok(())
+}
+
 type Review = (String, String, i64, Option<i64>, Option<i64>, bool);
 
 pub async fn read(
@@ -85,11 +125,17 @@ pub async fn read(
                 action("delivery_policy_held")
             });
         }
+        if r.get::<&str, _>("blocker") == PRIOR_EXECUTION_UNCERTAIN {
+            value["attempt_id"] = json!(r.get::<Uuid, _>("attempt_id"));
+        }
         stamp(&mut value, "last_progress_at", r.get("progress"));
         stamp(&mut value, "last_checked_at", r.get("last_checked_at_ms"));
         stamp(&mut value, "blocked_since", r.get("blocked_since"));
         Some(value)
     });
+    if let Some(value) = attempt.as_mut() {
+        stop_evidence(pool, value, now_ms).await?;
+    }
     // Escalating a review does not replace a worker, delivery or owner handoff.
     if attempt
         .as_ref()

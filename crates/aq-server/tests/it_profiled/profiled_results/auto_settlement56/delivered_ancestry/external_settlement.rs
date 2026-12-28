@@ -283,7 +283,6 @@ async fn pending_owner_checkpoint_keeps_its_hold() {
     assert!(held.git.operations().is_empty());
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn supervisor_discovers_and_settles_unpublished_only_in_its_project() {
     let held = Box::pin(granted()).await;

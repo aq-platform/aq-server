@@ -38,7 +38,7 @@ class WorkerCandidateTests(unittest.TestCase):
 
     def test_refresh_derives_contracts_sessions_and_native_sources(self):
         # Stand in for a previous public contract without the new additive message.
-        path = self.root / 'vendor/aq-protocol-0.1.7/src/lib.rs'
+        path = self.root / 'vendor/aq-protocol-0.1.8/src/lib.rs'
         path.write_bytes(b'// previous contract\n')
         self.contracts['packages'][1]['files'][-1]['sha256'] = REFRESH.runtime_inputs.digest(path.read_bytes())
         (self.root / 'vendor/worker-contracts.json').write_text(json.dumps(self.contracts))
@@ -53,7 +53,7 @@ class WorkerCandidateTests(unittest.TestCase):
         self.assertEqual(CHECK.candidate(official=True), actual)
 
     def test_changed_contract_manifest_requires_explicit_dependency_update(self):
-        (self.root / 'vendor/aq-protocol-0.1.7/Cargo.toml.orig').write_text('changed')
+        (self.root / 'vendor/aq-protocol-0.1.8/Cargo.toml.orig').write_text('changed')
         with self.assertRaisesRegex(ValueError, 'manifest changed'):
             REFRESH.refresh_contract_sources(self.root, self.archive, self.manifest['source_revision'])
 
@@ -63,7 +63,7 @@ class WorkerCandidateTests(unittest.TestCase):
                 REFRESH.refresh_contract_sources(self.root, self.archive, self.manifest['source_revision'])
 
     def test_local_contract_edit_is_not_blessed_by_refresh(self):
-        (self.root / 'vendor/aq-protocol-0.1.7/Cargo.toml').write_text('changed')
+        (self.root / 'vendor/aq-protocol-0.1.8/Cargo.toml').write_text('changed')
         with self.assertRaisesRegex(ValueError, 'changed locally'):
             REFRESH.refresh_contract_sources(self.root, self.archive, self.manifest['source_revision'])
 

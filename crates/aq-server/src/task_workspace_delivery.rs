@@ -127,8 +127,14 @@ async fn inspect_no_change_evidence(
     ) {
         return Ok(Err("report.outcome must be success"));
     }
-    if !aq_delivery::git_grant::reports_no_changes(&result.report) {
-        return Ok(Err("report.conclusion must report Changes: none"));
+    // Workers write the field inline, for example
+    // "Outcome: done; Changes: none; Checks: ...", or on its own line.
+    if !aq_delivery::git_grant::concludes_changes_none(result.report.conclusion.as_str()) {
+        return Ok(Err(
+            "report.conclusion must report Changes: none: include the field \"Changes: none\" \
+             as a `;`- or line-separated field (for example \"Outcome: done; Changes: none; \
+             Checks: ...\"), and no other Changes: value",
+        ));
     }
     if !result.report.source_receipt_ids.is_empty()
         && !matches!(
@@ -380,15 +386,16 @@ fn siblings_unchanged(plan: &Plan) -> bool {
 enum Integrated {
     /// No sibling changed: the Home required checks cover the merged result.
     HomeChecks,
-    /// The human owner recorded a passing run at the exact checkout set.
-    OwnerAttestation,
+    /// The owner, or the global supervisor, recorded a passing run at the
+    /// exact checkout set.
+    Attestation,
 }
 
 impl Integrated {
     fn basis(self) -> &'static str {
         match self {
             Self::HomeChecks => "home_required_checks",
-            Self::OwnerAttestation => "owner_attestation",
+            Self::Attestation => "owner_attestation",
         }
     }
 }
@@ -402,7 +409,7 @@ async fn integrated(db: &mut PgConnection, plan: &Plan) -> Result<Option<Integra
     }
     Ok(check_passed(db, plan)
         .await?
-        .then_some(Integrated::OwnerAttestation))
+        .then_some(Integrated::Attestation))
 }
 
 async fn target_accepted(
@@ -848,7 +855,7 @@ mod tests {
          .bind(owner).execute(&mut *conn).await.unwrap();
         assert_eq!(
             integrated(&mut conn, &plan).await.unwrap(),
-            Some(Integrated::OwnerAttestation)
+            Some(Integrated::Attestation)
         );
         assert!(
             readiness::reason(&mut conn, &plan, (attempt, report, operation))
@@ -856,6 +863,99 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// R4: no sign-off only a person can give. The global supervisor records
+    /// the run it has seen for the exact set of heads; delivery then proceeds,
+    /// and a head that changes afterwards leaves the record void.
+    #[tokio::test]
+    async fn the_global_supervisor_attests_checks_for_the_exact_heads_and_a_changed_head_voids_it()
+    {
+        use aq_playbook_domain::delivery_runs::MergeReadiness;
+        let database = crate::test_support::TestDb::create().await;
+        let (_store, owner) = owner(&database).await;
+        let pool = database.pool().await;
+        let mut conn = pool.acquire().await.unwrap();
+        let (home, sibling, supervisor) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let mut plan = Plan {
+            home,
+            task: Uuid::new_v4(),
+            sources: BTreeMap::from([(home, source(home, 'a')), (sibling, source(sibling, 'b'))]),
+            missing_projects: vec![],
+        };
+        let heads = |plan: &Plan| -> BTreeMap<Uuid, String> {
+            plan.sources
+                .iter()
+                .map(|(project, source)| (*project, source.head.clone()))
+                .collect()
+        };
+        let evidence = "https://github.com/example/home/actions/runs/7";
+        let passed = owner::Verdict::Passed;
+        // A run of other heads, or of only some of them, attests nothing.
+        let mut stale = heads(&plan);
+        stale.insert(sibling, "c".repeat(40));
+        let partial = BTreeMap::from([(home, "a".repeat(40))]);
+        for wrong in [stale, partial] {
+            let stamp = (Uuid::new_v4(), owner, 1);
+            let refused = owner::attest_checks(&mut conn, &plan, stamp, &wrong, passed, evidence);
+            assert!(matches!(refused.await, Err(AppError::Conflict(_))));
+        }
+        assert_eq!(integrated_check_rows(&mut conn, &plan).await, 0);
+
+        let operation = Uuid::new_v4();
+        let exact = heads(&plan);
+        owner::attest_checks(
+            &mut conn,
+            &plan,
+            (operation, owner, 1),
+            &exact,
+            passed,
+            evidence,
+        )
+        .await
+        .unwrap();
+        owner::by_supervisor(&mut conn, operation, supervisor, 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            integrated(&mut conn, &plan).await.unwrap(),
+            Some(Integrated::Attestation)
+        );
+        assert!(matches!(
+            plan_merge_readiness(&mut conn, &plan, false).await.unwrap(),
+            MergeReadiness::Proceed
+        ));
+        let read = owner::read_plan(&mut conn, &plan).await.unwrap();
+        assert_eq!(
+            read["integrated_checks"]["satisfied_by"],
+            "supervisor_attestation"
+        );
+        let ids = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        assert!(
+            readiness::reason(&mut conn, &plan, ids)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // The sibling's head moves: the record names another set, and the
+        // merge waits again for a run of the new one.
+        plan.sources.get_mut(&sibling).unwrap().head = "c".repeat(40);
+        assert_eq!(integrated(&mut conn, &plan).await.unwrap(), None);
+        assert!(matches!(
+            plan_merge_readiness(&mut conn, &plan, false).await.unwrap(),
+            MergeReadiness::PendingEvidence
+        ));
+        let reason = readiness::reason(&mut conn, &plan, ids).await.unwrap();
+        let message = reason.expect("the merge waits again")["message"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            message.contains("task.workspace.delivery.attest"),
+            "{message}"
+        );
+        assert!(message.len() <= 512, "{message}");
     }
 
     #[tokio::test]

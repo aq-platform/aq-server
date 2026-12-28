@@ -224,7 +224,10 @@ impl<C: Command> ActionKind for Comments<C> {
             return Outcome::unknown();
         };
         let actor = Author::Owner { user_id: user.id };
-        match comments::apply(&state.store.pool, &c, target, &actor, (state.clock)()).await {
+        // A supervisor's comments are mostly status notes: input only when it says so.
+        let input = aq_supervisor_control::read::acting_supervisor().is_none();
+        let now = (state.clock)();
+        match comments::apply(&state.store.pool, &c, target, &actor, input, now).await {
             Ok(a) => confirmed(a.comment.comment_id, a.comment.task_id, a.revision),
             Err(Error::Conflict(now)) => {
                 Outcome::conflict([(ENTITY.into(), now.to_string())].into())

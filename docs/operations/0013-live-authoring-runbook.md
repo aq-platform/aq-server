@@ -4,9 +4,10 @@
 executed.** Nothing in this document has been run against `aq`.
 
 **Changed by [spec 0014](../specs/0014-roles-and-profiles.md) (2026-11-16).**
-The Settings routes named below moved: the routing text is read and saved at
-`GET`/`PUT /api/settings/routing-document` (`{markdown, revision}`, with
-`expected_revision` and `operation_id`); the routing switch is at
+The Settings routes named below moved: the routing text is the library playbook
+`routing`, read and saved at `GET`/`PUT /api/playbooks/routing/description`
+(`{markdown, revision}`, with `expected_revision`) and put in force by a
+compile (`playbook.library.compile`); the routing switch is at
 `/api/settings/routing`; the structure route
 with its `parents` and `assignments` is gone, and no save takes an
 `expected_catalog_revision`. A level's id is the router's class and its
@@ -87,7 +88,7 @@ holding `[playbooks]`), the Compose override
 `$B/intelligence-settings.compose.yaml`, and the Settings documents:
 
 ```bash
-curl -fsS "$API/api/settings/routing-document" > "$R/routing-document-before.json"
+curl -fsS "$API/api/playbooks/routing/description" > "$R/routing-document-before.json"
 curl -fsS "$API/api/settings/internal-work" > "$R/internal-work-settings-before.json"
 curl -fsS "$API/api/settings/routing" > "$R/routing-before.json"
 ```
@@ -340,16 +341,14 @@ diff "$R/routing-live.md" docs/specs/0011-routing-policy-default.md
 
 Expected: a diff. Show it to the owner before saving.
 
-5.3. Save the repo copy as the routing document. In the dashboard: Settings >
-Intelligence, routing editor, replace the text with the content of
-`docs/specs/0011-routing-policy-default.md`, save. By API it is
-`PUT /api/settings/routing-document` with `operation_id`,
+5.3. Save the repo copy as the routing text. In the dashboard: Playbooks >
+`routing`, replace the text with the content of
+`docs/specs/0011-routing-policy-default.md`, save, compile. By API it is
+`PUT /api/playbooks/routing/description` with
 `expected_revision` (the `revision` of a fresh GET) and `markdown` read from
-the repo file. Expected: `{revision, digest}` with a higher revision. The save
-creates the `routing` source grant and starts one authoring run (nothing
-starts for an empty document, or when neither the text nor what Settings
-offers changed). Rollback: save the text of
-`routing-live.md` back; that starts another authoring run.
+the repo file. Expected: a higher revision. The save starts nothing;
+`playbook.library.compile` starts one authoring run. Rollback: save the text
+of `routing-live.md` back and compile again.
 
 5.4. Watch the run. It may take up to 30 minutes.
 
@@ -783,3 +782,25 @@ Marked in the text. Collected here:
 | 7.3 | Unroutable reasons, supervisor message, attention item | After D3 |
 | 10 | Authoring-run deletion state | After C4 |
 | 11 | DROP list for the restore | After the final migrations |
+
+## Carry cases across a command contract change
+
+When validation names a case and a missing return fact, supply that fact rather
+than retiring the example. Keep its name, start, existing facts, and expectations.
+For example, from the authoring workspace:
+
+```sh
+python3 carry-cases.py previous/cases/01-example.json --command work.read --outcome observed --facts '{"project_facts":{"longest_check_wait_ms":3600000}}'
+aq-playbooks try cases/01-example.json
+aq-playbooks save
+```
+
+The helper copies the previous case into cases/ and adds only the facts you
+supply. It also supports previous/children/<name>/cases/<file>.json. Repeat for
+each affected case with values appropriate to its situation. For a case already
+in cases/, add the facts directly to the matching returns' output. The server
+replays the carried fixture against the new contract and retains its original
+expectations; changed existing facts or expectations still require the normal
+behaviour comparison. Inspect every named missing path, including nested facts.
+If the situation is deliberately obsolete, retirement through accepted owner
+feedback remains available. A contract change alone is not a reason to retire it.

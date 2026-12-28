@@ -27,15 +27,14 @@ async fn lost_hold(pool: &PgPool, project: Uuid, task: Uuid, commented: bool) ->
         let body = format!(
             "AQ: this task is held. Its last attempt ({attempt}) was lost after a crash and its retry budget is exhausted after lost attempts (hold reason: lineage_retry_budget_exhausted). An owner can retire the task or release the hold."
         );
-        let thread = aq_task_comments::Thread {
-            project_id: project,
-            task_id: task,
-        };
-        let author = aq_task_comments::Author::System {
-            component: "aq.swarm".into(),
-        };
-        let id = aq_machine_control::lost::hold_comment_id(attempt);
-        aq_task_comments::add(pool, id, thread, &author, &body, chrono::Utc::now())
+        // As that server stored it: today's comments also say whether they are input.
+        sqlx::query("INSERT INTO task_comments(comment_id,project_id,task_id,author_kind,author_ref,body,created_at,revision) VALUES($1,$2,$3,'system',$4,$5,now(),1)")
+            .bind(aq_machine_control::lost::hold_comment_id(attempt))
+            .bind(project)
+            .bind(task)
+            .bind(json!({"kind":"system","component":"aq.swarm"}))
+            .bind(&body)
+            .execute(pool)
             .await
             .unwrap();
     }
@@ -124,7 +123,8 @@ async fn owner_holds_keep_their_start_time_on_claim_release_and_refuse_new_attem
         .bind(attempt).execute(&pool).await.unwrap();
     // Every hold that names an event other than a new attempt survives claim release.
     for reason in [
-        json!({"on":"setting","setting":"max_attempts","value":null}),
+        json!({"on":"setting","setting":"max_cost_microunits","value":null}),
+        json!({"on":"limit_or_input","setting":"max_attempts","value":null,"input":null,"graph_version":null}),
         json!({"on":"input","input":null,"graph_version":null}),
         json!({"on":"fleet_or_input","input":null,"fleet":null,"graph_version":null}),
         json!({"on":"command","command":"task.resume"}),

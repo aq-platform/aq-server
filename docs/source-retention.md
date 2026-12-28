@@ -191,10 +191,10 @@ no restart is needed after the upgrade.
 # Reproducible aq-git package
 
 `vendor/git-candidate.json` (candidate format 2) pins aq-git by its protected
-source: revision `71a9f7bd3edf807403d548492361b75c4c70a89e` on aq-git `main`
-(protected correctness run 50299512293) and the SHA-256 of
+source: revision `1b13a48ca41847a02314bad6d500d61cda753e0d` on aq-git `main`
+(protected correctness run 51736795282) and the SHA-256 of
 `git archive --format=tar.gz REVISION` made with Git 2.56.0
-(`711d850f9fd1b60f2f65351f369ca15dfeac2b8a27af5e245e28813bfc979225`). No
+(`13ea6cd9707e80462bf831211da9fb2eb3ec4de94ed263905996fe70c5122857`). No
 executable is pinned in advance. That run's Ubuntu executable needs
 GLIBC_2.39 and Bookworm provides 2.36. So each image builds aq-git from the
 verified source with the pinned Rust 1.96.1 Bookworm builder
@@ -217,9 +217,9 @@ the central pin is current. Refresh, repeat-build verification, rollback and
 the image checks are in
 [operations/git-runtime-pins.md](operations/git-runtime-pins.md).
 
-aq-git `71a9f7bd` keeps protocol 1, artifact format 1 and state format 1, and
-every operation of the previous pin (`9c013565`), so retained sources keep
-their readers. It adds the workspace source contract (`lfs_v1`,
+aq-git `1b13a48c` keeps protocol 1, artifact format 1 and state format 1, and
+every operation of the previous pin (`71a9f7bd`), so retained sources keep
+their readers. It adds `service.limits`. `71a9f7bd` added the workspace source contract (`lfs_v1`,
 `direct_submodules`, gitlink protection and historical child retention) and
 the `lfs.*`, `submodules` and `repo.retain_commit` operations.
 

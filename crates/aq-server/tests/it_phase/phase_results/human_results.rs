@@ -130,9 +130,6 @@ async fn a_project_supervisor_discovers_native_results_in_both_reads() {
     .execute(pool)
     .await
     .unwrap();
-    #[cfg(not(feature = "supervisor_full_access"))]
-    let app = aq_server::build_worker_router(state.clone());
-    #[cfg(feature = "supervisor_full_access")]
     let app = aq_server::build_worker_router_with_owner_app(
         state.clone(),
         aq_server::build_admin_router(state.clone()),
@@ -255,9 +252,6 @@ async fn supervisor_result_reads_accept_the_forms_supervisors_send() {
     .execute(pool)
     .await
     .unwrap();
-    #[cfg(not(feature = "supervisor_full_access"))]
-    let app = aq_server::build_worker_router(state.clone());
-    #[cfg(feature = "supervisor_full_access")]
     let app = aq_server::build_worker_router_with_owner_app(
         state.clone(),
         aq_server::build_admin_router(state.clone()),

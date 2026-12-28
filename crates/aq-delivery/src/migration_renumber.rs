@@ -138,6 +138,46 @@ pub async fn renumber(
     done
 }
 
+/// The paths where `base` does not merge into `head`, as `git merge-tree`
+/// reads them in a scratch clone of the forge repository (`branch` and the
+/// default branch fetched, nothing committed or pushed), removed afterwards:
+/// `Ok(None)` when they merge cleanly. Task d5ee42e1: a branch refresh GitHub
+/// refused names the conflict it ran into this way, so that the task goes
+/// back to its agent with the paths to resolve.
+pub async fn conflicting_paths(
+    remote: &ForgeRemote,
+    (branch, default_branch): (&str, &str),
+    (base, head): (&str, &str),
+    scratch: &Path,
+    timeout: Duration,
+) -> Result<Option<Vec<String>>> {
+    let accepted = [head];
+    let job = RenumberJob {
+        remote,
+        version_tool_enabled: false,
+        branch,
+        default_branch,
+        accepted: &accepted,
+        operation: Uuid::new_v4(),
+        at_s: 0,
+        scratch,
+        timeout,
+        output_bytes: 2048,
+    };
+    let dir = scratch.join(format!("aq-conflicts-{}", job.operation));
+    std::fs::create_dir_all(&dir).map_err(|e| RenumberError(format!("scratch: {e}")))?;
+    let scratch = Scratch {
+        dir: dir.clone(),
+        work: dir.join("work"),
+        tools: dir.join("tools"),
+        job: &job,
+        deadline: Instant::now() + timeout,
+    };
+    let done = scratch.conflicts(base, head).await;
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    done
+}
+
 struct Scratch<'a> {
     dir: PathBuf,
     work: PathBuf,
@@ -158,6 +198,59 @@ impl Scratch<'_> {
     async fn run(&self, owner_draft: impl Future<Output = Result<bool>>) -> Result<Renumbered> {
         let job = self.job;
         let main_ref = format!("refs/remotes/origin/{}", job.default_branch);
+        if !self.fetched().await? {
+            return Ok(Renumbered::NoBranch);
+        }
+        let main = self.rev_parse(&main_ref).await?;
+        let head = self.rev_parse("refs/remotes/origin/aq-task").await?;
+        if !job.accepted.contains(&head.as_str()) {
+            return self.replayed(&head, main).await;
+        }
+        self.renumbered(&head, &main, owner_draft).await
+    }
+
+    /// See [`conflicting_paths`]: both commits must be in what was fetched.
+    async fn conflicts(&self, base: &str, head: &str) -> Result<Option<Vec<String>>> {
+        if !self.fetched().await? {
+            return Err(RenumberError("the forge has no task branch".into()));
+        }
+        for commit in [base, head] {
+            self.rev_parse(commit).await?;
+        }
+        let merged = self
+            .git(
+                &self.work,
+                true,
+                &[
+                    "merge-tree",
+                    "--write-tree",
+                    "--name-only",
+                    "--no-messages",
+                    base,
+                    head,
+                ],
+            )
+            .await?;
+        match merged.code {
+            Some(0) => Ok(None),
+            // The merged tree's id, then one conflicted path per line.
+            Some(1) => Ok(Some(
+                merged
+                    .stdout
+                    .lines()
+                    .skip(1)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+            )),
+            _ => Err(self.failed("merge-tree", &merged)),
+        }
+    }
+
+    /// Clones the default branch and fetches the task branch as
+    /// `refs/remotes/origin/aq-task`; `false` when the forge has no such branch.
+    async fn fetched(&self) -> Result<bool> {
+        let job = self.job;
         let clone = self
             .git(
                 &self.dir,
@@ -196,16 +289,11 @@ impl Scratch<'_> {
         if !fetch.ok {
             // A missing remote ref is the one failure that proves something.
             if fetch.stderr.contains("couldn't find remote ref") {
-                return Ok(Renumbered::NoBranch);
+                return Ok(false);
             }
             return Err(self.failed("fetch", &fetch));
         }
-        let main = self.rev_parse(&main_ref).await?;
-        let head = self.rev_parse("refs/remotes/origin/aq-task").await?;
-        if !job.accepted.contains(&head.as_str()) {
-            return self.replayed(&head, main).await;
-        }
-        self.renumbered(&head, &main, owner_draft).await
+        Ok(true)
     }
 
     /// A forge head none of the accepted ones: this operation's own push, a

@@ -13,6 +13,8 @@ pub(super) struct Mutation<'a> {
     pub target: Uuid,
     pub expected: Option<i64>,
     pub body: Option<&'a str>,
+    /// Whether an added comment is input to its task; an edit keeps what it was added as.
+    pub input: bool,
 }
 
 /// The persisted identity and timestamp shared by the operation and comment rows.
@@ -32,7 +34,7 @@ impl OperationRecord {
 }
 
 impl<'a> Mutation<'a> {
-    pub fn add(operation_id: Uuid, thread: Thread, body: &'a str) -> Self {
+    pub fn add(operation_id: Uuid, thread: Thread, author: &Author, body: &'a str) -> Self {
         Self {
             kind: ADD,
             operation_id,
@@ -40,6 +42,7 @@ impl<'a> Mutation<'a> {
             target: thread.task_id,
             expected: None,
             body: Some(body),
+            input: matches!(author, Author::Owner { .. }),
         }
     }
 
@@ -152,11 +155,22 @@ impl<'a> Mutation<'a> {
         if !record.matches(&row, self.kind)? {
             return Err(Error::IdConflict);
         }
+        // Not in the fingerprint, which operations recorded before the flag do not have.
+        if self.kind == ADD {
+            let input: bool =
+                sqlx::query_scalar("SELECT input FROM task_comments WHERE comment_id=$1")
+                    .bind(self.comment_id())
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if input != self.input {
+                return Err(Error::IdConflict);
+            }
+        }
         self.applied(tx, row.try_get("revision")?).await
     }
 
     async fn insert(&self, tx: &mut PgConnection, record: &OperationRecord) -> Result<i64> {
-        sqlx::query("INSERT INTO task_comments(comment_id,project_id,task_id,author_kind,author_ref,body,created_at,revision) VALUES($1,$2,$3,$4,$5,$6,$7,1)")
+        sqlx::query("INSERT INTO task_comments(comment_id,project_id,task_id,author_kind,author_ref,body,created_at,revision,input) VALUES($1,$2,$3,$4,$5,$6,$7,1,$8)")
             .bind(self.comment_id())
             .bind(self.project_id)
             .bind(self.target)
@@ -164,6 +178,7 @@ impl<'a> Mutation<'a> {
             .bind(&record.actor)
             .bind(self.body)
             .bind(record.now)
+            .bind(self.input)
             .execute(&mut *tx)
             .await
             .map_err(|e| match e {

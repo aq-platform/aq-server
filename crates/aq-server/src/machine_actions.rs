@@ -338,7 +338,6 @@ impl ActionKind for RevokeMachine {
                 if supervisor.project_id.is_some() {
                     return Err(mc::Error::Refused("global_supervisor_required"));
                 }
-                #[cfg(feature = "supervisor_full_access")]
                 aq_supervisor_control::owner::fence(&mut tx, now.timestamp_millis().max(0) as u64)
                     .await
                     .map_err(|_| mc::Error::Refused("supervisor_lease_changed"))?;

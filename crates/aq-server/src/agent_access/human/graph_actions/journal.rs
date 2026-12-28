@@ -13,6 +13,7 @@ pub(super) struct Intent {
     pub operations: Vec<Value>,
     pub guards: usize,
     pub cross_dependency: bool,
+    pub finding: Option<Uuid>,
 }
 
 impl Intent {
@@ -36,6 +37,7 @@ pub(super) struct Admission<'a> {
     pub service: &'a Value,
     pub body: &'a [u8],
     pub recovery: Option<Reopen<'a>>,
+    pub finding: Option<Uuid>,
     pub workspace: &'a [Selected],
     #[cfg(feature = "project_environments")]
     pub needs_task: Option<(Uuid, bool)>,
@@ -60,6 +62,7 @@ impl Admission<'_> {
             service,
             body,
             recovery,
+            finding,
             workspace,
             #[cfg(feature = "project_environments")]
             needs_task,
@@ -98,8 +101,8 @@ impl Admission<'_> {
             return Ok(Some(reason));
         }
         let inserted = sqlx::query(
-        "INSERT INTO dashboard_graph_intents(operation_id,project_id,project_revision,project_binding,workspace_id,service_identity,idempotency_key,body)
-         SELECT operation_id,$3,$4,$5,$6,$7,$8,$9 FROM dashboard_operations
+        "INSERT INTO dashboard_graph_intents(operation_id,project_id,project_revision,project_binding,workspace_id,service_identity,idempotency_key,body,dependency_finding_id)
+         SELECT operation_id,$3,$4,$5,$6,$7,$8,$9,$10 FROM dashboard_operations
          WHERE operation_id=$1 AND principal_id=$2 AND disposition='pending' AND retired_at IS NULL",
     )
     .bind(id)
@@ -111,6 +114,7 @@ impl Admission<'_> {
     .bind(service)
     .bind(format!("aq-dashboard-action:{id}"))
     .bind(body)
+    .bind(finding)
     .execute(&mut *tx)
     .await
     .map_err(|_| unavailable())?
@@ -211,5 +215,6 @@ pub(super) async fn load(
         operations,
         guards,
         cross_dependency: cross,
+        finding: row.try_get("dependency_finding_id").ok().flatten(),
     }))
 }

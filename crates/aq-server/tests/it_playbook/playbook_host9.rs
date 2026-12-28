@@ -295,6 +295,9 @@ mod adapters {
         /// While set, the attempt-count read inside a command does not answer
         /// (the transient `playbook_capacity_exhausted` of a busy store).
         pub unavailable: Mutex<bool>,
+        /// While set, the attempt-count read inside a command has no known
+        /// outcome (a store that does not answer in time, task 171e1ace).
+        pub unknown: std::sync::atomic::AtomicBool,
     }
     impl FakeRouting {
         /// The host's reads take `ms` of its clock from now on.
@@ -316,6 +319,9 @@ mod adapters {
             }
             if *self.unavailable.lock().unwrap() {
                 return Err(Error::Overloaded);
+            }
+            if self.unknown.load(Ordering::SeqCst) {
+                return Err(Error::Unknown);
             }
             Ok(*self.attempts.lock().unwrap())
         }
@@ -434,6 +440,7 @@ mod adapters {
             environments: Mutex::default(),
             read_cost: Mutex::default(),
             unavailable: Mutex::default(),
+            unknown: Default::default(),
         });
         let service = Service::new_host2(
             &f.state,
@@ -2275,6 +2282,7 @@ mod delivery {
             environments: Mutex::default(),
             read_cost: Mutex::default(),
             unavailable: Mutex::default(),
+            unknown: Default::default(),
         });
         let port = Arc::new(Port::default());
         let settle = Arc::new(Settle::default());
@@ -2759,6 +2767,7 @@ mod delivery {
     mod decisions;
     mod judgment;
     mod publication_fixture;
+    mod read_failures;
     mod retention_stall;
 
     #[tokio::test]
@@ -3147,6 +3156,10 @@ mod delivery {
             );
             assert_eq!(result.output["project_facts"]["max_returns"], json!(3));
             assert_eq!(result.output["project_facts"]["max_check_runs"], json!(5));
+            assert_eq!(
+                result.output["project_facts"]["longest_check_wait_ms"],
+                json!(3_600_000)
+            );
             // The same namespace/grant serves both projects; a historical
             // read still returns exactly its original output shape.
             assert!(h.read(task).await.output.get("project_facts").is_none());
@@ -3500,6 +3513,8 @@ mod delivery {
         // Task 384d1ac2: a conflicted publication re-leased onto the forge head.
         mod re_lease;
         mod retired_pr;
+        // Task d5ee42e1: a retry merges current main under stale failed checks.
+        mod stale_check_retry;
 
         fn oid(c: char) -> String {
             c.to_string().repeat(40)
@@ -3508,6 +3523,8 @@ mod delivery {
         /// Both the central git and the forge, scripted.
         struct Fake {
             disabled: Mutex<bool>,
+            /// The task input the server reads.
+            input: Mutex<Option<String>>,
             log: Mutex<Vec<String>>,
             checks: Mutex<(ChecksState, Vec<String>)>,
             pr_state: Mutex<PullRequestState>,
@@ -3519,11 +3536,17 @@ mod delivery {
             merge_sha: Mutex<String>,
             branch_head: Mutex<String>,
             refresh_refused: Mutex<bool>,
+            /// The head GitHub's branch update makes (`None`: it leaves the
+            /// head as it is). The updated head is clean with pending checks.
+            refresh_to: Mutex<Option<String>>,
             pr_head: Mutex<String>,
             pr_base: Mutex<String>,
             parents: Mutex<Vec<String>>,
             /// The git remote `branch.renumber_migrations` fetches and pushes.
             remote: Mutex<Option<aq_delivery::migration_renumber::ForgeRemote>>,
+            /// A real repository that answers comparisons, parents and branch
+            /// updates instead of the scripted answers (task d5ee42e1).
+            real: Mutex<Option<Arc<stale_check_retry::Forge>>>,
             /// How many times the checks were read.
             check_reads: Mutex<u32>,
             /// The operation runner cannot step a running operation (its
@@ -3537,6 +3560,14 @@ mod delivery {
             queue: Mutex<Option<queue_recovery::Queue>>,
             /// Central aq-git's `contains` answer (`None`: the ancestor is not there).
             descends: Mutex<Option<bool>>,
+            /// Task 36719f1d: the pull request is in the merge queue at its head.
+            queued: Mutex<bool>,
+            /// Queue reads that still answer "not queued" (a race with an enqueue).
+            queue_hidden: Mutex<u32>,
+            /// The remote refuses every push (`remote_rejected`).
+            push_rejected: Mutex<bool>,
+            /// A push moves the pull request head to the published head.
+            pr_follows_push: Mutex<bool>,
         }
         #[async_trait::async_trait]
         impl GitPort for Fake {
@@ -3624,7 +3655,18 @@ mod delivery {
                         details: Value::Null,
                     });
                 }
+                if *self.push_rejected.lock().unwrap() {
+                    return Err(GitFailure {
+                        code: "rejected".into(),
+                        message: "remote_rejected".into(),
+                        transient: false,
+                        details: Value::Null,
+                    });
+                }
                 let head = expected_source.map_or_else(|| oid('a'), str::to_owned);
+                if *self.pr_follows_push.lock().unwrap() {
+                    *self.pr_head.lock().unwrap() = head.clone();
+                }
                 Ok(RefPublication::Published { head })
             }
             async fn delete_ref(
@@ -3690,6 +3732,35 @@ mod delivery {
             }
             async fn branch_has_draft(&self, _: &GitHubRepository, _: &str) -> GitHubResult<bool> {
                 Ok(*self.owner_draft.lock().unwrap())
+            }
+            async fn describe(&self, _: &GitHubRepository, pr: u64, _: &str) -> GitHubResult<()> {
+                self.log.lock().unwrap().push(format!("describe {pr}"));
+                Ok(())
+            }
+            async fn queue_membership(
+                &self,
+                _: &GitHubRepository,
+                _: &PullRequest,
+            ) -> GitHubResult<Option<aq_delivery::QueueEntry>> {
+                let mut hidden = self.queue_hidden.lock().unwrap();
+                if *hidden > 0 {
+                    *hidden -= 1;
+                    return Ok(None);
+                }
+                Ok(self
+                    .queued
+                    .lock()
+                    .unwrap()
+                    .then_some(aq_delivery::QueueEntry { position: Some(1) }))
+            }
+            async fn dequeue(&self, _: &GitHubRepository, pr: u64) -> GitHubResult<bool> {
+                self.log.lock().unwrap().push(format!("dequeue {pr}"));
+                Ok(std::mem::take(&mut *self.queued.lock().unwrap()))
+            }
+            async fn ready_for_review(&self, _: &GitHubRepository, pr: u64) -> GitHubResult<()> {
+                *self.owner_draft.lock().unwrap() = false;
+                self.log.lock().unwrap().push(format!("ready {pr}"));
+                Ok(())
             }
 
             async fn open_or_find(
@@ -3829,6 +3900,10 @@ mod delivery {
                     ComparedCommitMetadata,
                 };
                 *self.comparisons.lock().unwrap() += 1;
+                let real = self.real.lock().unwrap().clone();
+                if let Some(real) = real {
+                    return Ok(real.compare(base, head));
+                }
                 if self.previous_pr.lock().unwrap().is_some()
                     && base == oid('e')
                     && head == oid('a')
@@ -3885,12 +3960,28 @@ mod delivery {
                     .lock()
                     .unwrap()
                     .push(format!("update-branch {pr} {head}"));
-                match *self.refresh_refused.lock().unwrap() {
-                    true => Err(aq_delivery::github::GitHubApiError::Invalid {
+                if *self.refresh_refused.lock().unwrap() {
+                    return Err(aq_delivery::github::GitHubApiError::Invalid {
                         message: "merge conflict between base and head".into(),
-                    }),
-                    false => Ok(()),
+                    });
                 }
+                let real = self.real.lock().unwrap().clone();
+                if let Some(real) = real {
+                    // GitHub merges the base into the branch as a new commit, or refuses.
+                    let updated = real.update_branch(head).map_err(|message| {
+                        aq_delivery::github::GitHubApiError::Invalid { message }
+                    })?;
+                    *self.pr_head.lock().unwrap() = updated;
+                    *self.mergeability.lock().unwrap() = Mergeability::Clean;
+                    *self.checks.lock().unwrap() = (ChecksState::Pending, vec![]);
+                    return Ok(());
+                }
+                if let Some(updated) = self.refresh_to.lock().unwrap().clone() {
+                    *self.pr_head.lock().unwrap() = updated;
+                    *self.mergeability.lock().unwrap() = Mergeability::Clean;
+                    *self.checks.lock().unwrap() = (ChecksState::Pending, vec![]);
+                }
+                Ok(())
             }
             async fn refresh_queue_branch(
                 &self,
@@ -3917,8 +4008,12 @@ mod delivery {
             async fn commit_parents(
                 &self,
                 _: &GitHubRepository,
-                _: &str,
+                sha: &str,
             ) -> GitHubResult<Vec<String>> {
+                let real = self.real.lock().unwrap().clone();
+                if let Some(real) = real {
+                    return Ok(real.parents(sha));
+                }
                 Ok(self.parents.lock().unwrap().clone())
             }
             async fn git_remote(
@@ -3938,8 +4033,21 @@ mod delivery {
             async fn commands(&self) -> Option<Delivery> {
                 Some(Delivery::new(self.0.clone(), self.0.clone()))
             }
-            async fn pull_request_text(&self, _: Uuid, _: Uuid) -> Result<(String, String)> {
+            async fn pull_request_text(
+                &self,
+                _: Uuid,
+                _: Uuid,
+                _: Option<Uuid>,
+            ) -> Result<(String, String)> {
                 Ok(("Task title".into(), "The report".into()))
+            }
+            async fn task_input(
+                &self,
+                _: &mut sqlx::PgConnection,
+                _: Uuid,
+                _: Uuid,
+            ) -> Result<Option<String>> {
+                Ok(self.0.input.lock().unwrap().clone())
             }
             async fn merge_readiness(
                 &self,
@@ -3988,6 +4096,7 @@ mod delivery {
             let mut h = delivery(false).await;
             let fake = Arc::new(Fake {
                 disabled: Mutex::default(),
+                input: Mutex::new(Some("input".into())),
                 log: Mutex::default(),
                 checks: Mutex::new((ChecksState::Pending, vec![])),
                 pr_state: Mutex::new(PullRequestState::Open),
@@ -3999,11 +4108,13 @@ mod delivery {
                 merge_sha: Mutex::new(oid('d')),
                 branch_head: Mutex::new(oid('b')),
                 refresh_refused: Mutex::new(false),
+                refresh_to: Mutex::default(),
                 pr_head: Mutex::new(oid('a')),
                 pr_base: Mutex::new(oid('b')),
                 // Every head is the merge of result head a and main b.
                 parents: Mutex::new(vec![oid('a'), oid('b')]),
                 remote: Mutex::new(None),
+                real: Mutex::default(),
                 check_reads: Mutex::default(),
                 stalled: Mutex::default(),
                 publication_transport_lost: Mutex::default(),
@@ -4013,6 +4124,10 @@ mod delivery {
                 repair_branch: Mutex::default(),
                 queue: Mutex::default(),
                 descends: Mutex::default(),
+                queued: Mutex::default(),
+                queue_hidden: Mutex::default(),
+                push_rejected: Mutex::default(),
+                pr_follows_push: Mutex::default(),
             });
             // By value: the port of a shared (cloned) service is not replaced.
             h.service = h

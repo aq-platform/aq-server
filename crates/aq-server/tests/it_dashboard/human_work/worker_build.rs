@@ -73,9 +73,6 @@ async fn project_supervisor_reads_immutable_attempt_build_and_foreign_project_is
     let own = supervisor_token(&x.f.state, &pool, Some(project)).await;
     let foreign = supervisor_token(&x.f.state, &pool, Some(other)).await;
     let global = supervisor_token(&x.f.state, &pool, None).await;
-    #[cfg(not(feature = "supervisor_full_access"))]
-    let machine = aq_server::build_worker_router(x.f.state.clone());
-    #[cfg(feature = "supervisor_full_access")]
     let machine = aq_server::build_worker_router_with_owner_app(
         x.f.state.clone(),
         aq_server::build_admin_router(x.f.state.clone()),

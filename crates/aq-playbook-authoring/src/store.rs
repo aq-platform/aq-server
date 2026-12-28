@@ -71,18 +71,14 @@ pub(crate) async fn require_parent(db: impl sqlx::PgExecutor<'_>, id: &str) -> R
     Ok(())
 }
 
-/// A registered source's stored Markdown and its record revision. `None` for
-/// an unknown source and for the built-in one, whose Markdown the host keeps.
+/// A source's saved text and its record revision. `None` for an unknown source
+/// and for a built-in one whose text was never saved.
 pub async fn stored_markdown(pool: &PgPool, id: &str) -> Result<Option<(String, u64)>> {
-    let text = if cfg!(feature = "scoped_playbooks") {
-        "COALESCE(description_markdown,markdown)"
-    } else {
-        "markdown"
-    };
-    let row: Option<(String, i64)> = sqlx::query_as(&format!(
-        "SELECT {text},revision FROM playbook_sources WHERE id=$1 AND {text} IS NOT NULL
-            AND deleted_at_ms IS NULL"
-    ))
+    let row: Option<(String, i64)> = sqlx::query_as(
+        "SELECT COALESCE(description_markdown,markdown),revision FROM playbook_sources
+         WHERE id=$1 AND COALESCE(description_markdown,markdown) IS NOT NULL
+            AND deleted_at_ms IS NULL",
+    )
     .bind(id)
     .fetch_optional(pool)
     .await?;
@@ -116,8 +112,10 @@ pub async fn ensure_builtin(pool: &PgPool, record: &SourceRecord) -> Result<()> 
 
 #[cfg(feature = "scoped_playbooks")]
 async fn initialize_description(pool: &PgPool, id: &str) -> Result<()> {
-    sqlx::query("UPDATE playbook_sources s SET description_markdown=COALESCE(CASE s.id WHEN 'delivery' THEN r.delivery_markdown WHEN 'routing' THEN r.routing_markdown END,'') FROM role_settings r WHERE r.singleton AND s.id=$1 AND s.description_markdown IS NULL")
-        .bind(id).execute(pool).await?;
+    sqlx::query("UPDATE playbook_sources SET description_markdown='' WHERE id=$1 AND description_markdown IS NULL")
+        .bind(id)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 

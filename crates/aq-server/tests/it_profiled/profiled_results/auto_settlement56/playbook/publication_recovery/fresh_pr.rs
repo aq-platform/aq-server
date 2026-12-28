@@ -166,7 +166,6 @@ async fn interrupted_create_recovers_the_pr_and_rejects_changed_operation_identi
 /// `result.pull_request.open` as a supervisor sends it: the machine command
 /// surface, the owner bridge's project scope, the mounted handler, and the
 /// server's own GitHub client against a fake forge (task dde1c08d).
-#[cfg(feature = "supervisor_full_access")]
 mod supervisor_command {
     use super::*;
     use crate::common::supervisor::{supervised, supervisor_token};
@@ -183,6 +182,8 @@ mod supervisor_command {
     #[derive(Default)]
     struct Pulls {
         old_open: AtomicBool,
+        /// The recorded #421 closed without merging (task 706e4c5a).
+        old_unmerged: AtomicBool,
         created: Mutex<Vec<Value>>,
     }
     fn pull(number: u64, state: &str, head: &str, body: &str, task: Uuid) -> Value {
@@ -198,7 +199,11 @@ mod supervisor_command {
             } else {
                 "closed"
             };
-            let mut all = vec![pull(421, old, &"5".repeat(40), "Earlier result", task)];
+            let mut first = pull(421, old, &"5".repeat(40), "Earlier result", task);
+            if self.old_unmerged.load(Ordering::SeqCst) {
+                first["merged"] = json!(false);
+            }
+            let mut all = vec![first];
             all.extend(self.created.lock().unwrap().iter().cloned());
             all
         }
@@ -532,5 +537,313 @@ mod supervisor_command {
         assert!(status.is_client_error(), "{status} {body}");
         assert!(pulls.created.lock().unwrap().is_empty());
         assert_eq!(held(&case).await, ["pull_request_closed"]);
+    }
+
+    /// Task 706e4c5a: delivery's own pass, with the server's GitHub client,
+    /// opens a fresh pull request for a republished branch whose only pull
+    /// request closed unmerged, clears the hold, and opens nothing on later passes.
+    #[tokio::test]
+    async fn delivery_reopens_a_closed_unmerged_pull_request_once() {
+        use aq_server::playbooks::host_adapters::{DeliverySettlement, ServerSettlement};
+        let mut case = Box::pin(stranded()).await;
+        sqlx::query("UPDATE delivery_pull_requests SET state='closed' WHERE task_id=$1")
+            .bind(case.id.task_id)
+            .execute(&case.pool)
+            .await
+            .unwrap();
+        let pulls = forge(&mut case).await;
+        pulls.old_unmerged.store(true, Ordering::SeqCst);
+        let port = ServerSettlement(case.env.f.state.clone());
+        let cleared = port.reopen_closed_pull_requests(NOW as i64).await.unwrap();
+        assert_eq!(cleared, [case.id.report_id]);
+        assert_eq!(pulls.created.lock().unwrap().len(), 1);
+        assert!(
+            held(&case).await.is_empty(),
+            "pull_request_closed is cleared"
+        );
+        let row: (i64, String) =
+            sqlx::query_as("SELECT number,state FROM delivery_pull_requests WHERE task_id=$1")
+                .bind(case.id.task_id)
+                .fetch_one(&case.pool)
+                .await
+                .unwrap();
+        assert_eq!(row, (422, "open".into()));
+        // Another pass finds nothing to do and opens nothing.
+        assert!(
+            port.reopen_closed_pull_requests(NOW as i64)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(pulls.created.lock().unwrap().len(), 1);
+        assert!(case.journal.pushes.lock().unwrap().is_empty());
+    }
+
+    /// A merged recorded pull request keeps its hold: delivery opens nothing.
+    #[tokio::test]
+    async fn delivery_keeps_the_hold_of_a_merged_pull_request() {
+        use aq_server::playbooks::host_adapters::{DeliverySettlement, ServerSettlement};
+        let mut case = Box::pin(stranded()).await;
+        let pulls = forge(&mut case).await;
+        let port = ServerSettlement(case.env.f.state.clone());
+        assert!(
+            port.reopen_closed_pull_requests(NOW as i64)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(pulls.created.lock().unwrap().is_empty());
+        assert_eq!(held(&case).await, ["pull_request_closed"]);
+    }
+}
+
+/// Task 706e4c5a: delivery opens a fresh pull request by itself when the task
+/// branch was republished at the result head after its only pull request
+/// closed without merging.
+mod automatic {
+    use super::*;
+    use aq_delivery::commands::{
+        automatic_opening_actor, automatic_opening_operation, closed_pull_request_holds,
+        open_after_closed_pull_request,
+    };
+
+    /// [`stranded`], with the recorded #421 closed unmerged at an earlier head.
+    async fn closed() -> Case {
+        let case = Box::pin(stranded()).await;
+        let mut old = Forge::pull_request(421, &"5".repeat(40));
+        old.state = aq_delivery::PullRequestState::Closed;
+        *case.forge.fresh_old.lock().unwrap() = Some(old);
+        sqlx::query("UPDATE delivery_pull_requests SET state='closed' WHERE task_id=$1")
+            .bind(case.id.task_id)
+            .execute(&case.pool)
+            .await
+            .unwrap();
+        case
+    }
+    async fn reopen(case: &Case) -> Value {
+        let holds = closed_pull_request_holds(&case.pool, 10).await.unwrap();
+        let hold = holds
+            .iter()
+            .find(|h| h.report_id == case.id.report_id)
+            .expect("the held result is a candidate");
+        assert_eq!(hold.previous_pull_request, 421);
+        assert_eq!(hold.revision, case.id.revision);
+        assert_eq!(hold.repository_id, case.id.repository_id);
+        assert_eq!(hold.project_id, case.id.project_id);
+        open_after_closed_pull_request(
+            &case.pool,
+            &case.delivery,
+            &case.target,
+            &case.id,
+            421,
+            NOW as i64,
+        )
+        .await
+        .unwrap()
+    }
+    async fn candidate(case: &Case) -> bool {
+        closed_pull_request_holds(&case.pool, 10)
+            .await
+            .unwrap()
+            .iter()
+            .any(|h| h.report_id == case.id.report_id)
+    }
+    async fn held(case: &Case) -> Vec<String> {
+        sqlx::query_scalar("SELECT reason FROM delivery_decisions WHERE result_id=$1")
+            .bind(case.id.report_id)
+            .fetch_all(&case.pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_republished_branch_gets_a_fresh_pull_request_and_delivery_continues() {
+        let case = Box::pin(closed()).await;
+        let receipt = reopen(&case).await;
+        assert_eq!(receipt["state"], "opened", "{receipt}");
+        assert_eq!(receipt["number"], 422);
+        assert_eq!(receipt["previous_pull_request"], 421);
+        assert_eq!(receipt["hold_cleared"], true);
+        assert_eq!(case.forge.opened.lock().unwrap().len(), 1);
+        assert!(
+            held(&case).await.is_empty(),
+            "no pull_request_closed hold remains"
+        );
+        let row: (i64, String) =
+            sqlx::query_as("SELECT number,state FROM delivery_pull_requests WHERE task_id=$1")
+                .bind(case.id.task_id)
+                .fetch_one(&case.pool)
+                .await
+                .unwrap();
+        assert_eq!(row, (422, "open".into()));
+        assert!(!candidate(&case).await);
+        use aq_playbook_domain::delivery_store::{DeliveryPort, PgDelivery};
+        let pending = PgDelivery(case.pool.clone())
+            .pending(Some(&[case.id.project_id]), 10)
+            .await
+            .unwrap();
+        assert!(
+            pending.iter().any(|p| p.result_id == case.id.report_id),
+            "normal delivery announces the result again and goes on to checks"
+        );
+        let opened = case
+            .delivery
+            .pull_request_open(
+                &case.target,
+                case.id.task_id,
+                aq_delivery::commands::OpenPullRequest {
+                    title: "Task",
+                    body: "Result",
+                    known_pr: Some(422),
+                    retired: &[],
+                    draft: false,
+                },
+            )
+            .await;
+        assert!(
+            matches!(opened, aq_delivery::commands::Step::Done(c) if c.output["number"] == 422)
+        );
+        assert!(case.journal.pushes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn replaying_the_decision_opens_no_second_pull_request() {
+        let case = Box::pin(closed()).await;
+        let receipt = reopen(&case).await;
+        assert_eq!(receipt["state"], "opened", "{receipt}");
+        // The same decision replayed: the hold is recorded again for #421.
+        sqlx::query("UPDATE delivery_pull_requests SET number=421 WHERE task_id=$1")
+            .bind(case.id.task_id)
+            .execute(&case.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'held','pull_request_closed',$3)")
+            .bind(case.id.report_id).bind(case.id.task_id).bind(NOW as i64).execute(&case.pool).await.unwrap();
+        assert!(!candidate(&case).await, "the receipt is already recorded");
+        let replay = open_after_closed_pull_request(
+            &case.pool,
+            &case.delivery,
+            &case.target,
+            &case.id,
+            421,
+            NOW as i64,
+        )
+        .await
+        .unwrap();
+        assert_eq!(replay, receipt);
+        assert_eq!(case.forge.opened.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_crash_after_the_forge_create_recovers_the_same_pull_request() {
+        let case = Box::pin(closed()).await;
+        let op = automatic_opening_operation(case.id.report_id, 421);
+        // The intent committed and the forge created #422; the receipt did not.
+        let request = json!({"identity":case.id,"actor_id":automatic_opening_actor(),
+            "target":case.target,"automatic":true});
+        sqlx::query("INSERT INTO retained_pull_request_openings(operation_id,task_id,report_id,request,prepared) VALUES($1,$2,$3,$4,$5)")
+            .bind(op).bind(case.id.task_id).bind(case.id.report_id).bind(request)
+            .bind(json!({"previous_pull_request":421,"title":"Task","body":"Result"}))
+            .execute(&case.pool).await.unwrap();
+        *case.forge.fresh_existing.lock().unwrap() = Some(Forge::pull_request(422, &case.id.head));
+        assert!(candidate(&case).await, "an interrupted opening is resumed");
+        let receipt = reopen(&case).await;
+        assert_eq!(receipt["state"], "opened", "{receipt}");
+        assert_eq!(receipt["number"], 422);
+        assert!(
+            case.forge.opened.lock().unwrap().is_empty(),
+            "no second create"
+        );
+        assert!(held(&case).await.is_empty());
+        assert!(!candidate(&case).await);
+    }
+
+    /// Each refusal records its receipt once, opens nothing and keeps the hold.
+    async fn refused(case: &Case, reason: &str) {
+        let receipt = reopen(case).await;
+        assert_eq!(receipt["state"], "refused", "{receipt}");
+        assert_eq!(receipt["reason"], reason, "{receipt}");
+        assert!(case.forge.opened.lock().unwrap().is_empty());
+        assert_eq!(held(case).await, ["pull_request_closed"]);
+        assert!(
+            !candidate(case).await,
+            "a refusal is not retried every pass"
+        );
+        let replay = open_after_closed_pull_request(
+            &case.pool,
+            &case.delivery,
+            &case.target,
+            &case.id,
+            421,
+            NOW as i64,
+        )
+        .await
+        .unwrap();
+        assert_eq!(replay, receipt);
+        assert!(case.forge.opened.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_head_already_on_the_target_opens_nothing() {
+        let case = Box::pin(closed()).await;
+        *case.forge.ancestry.lock().unwrap() = Some((case.id.head.clone(), "c".repeat(40)));
+        refused(&case, "result_head_already_on_target").await;
+    }
+
+    #[tokio::test]
+    async fn an_open_pull_request_of_the_branch_opens_nothing() {
+        let case = Box::pin(closed()).await;
+        *case.forge.fresh_existing.lock().unwrap() = Some(Forge::pull_request(420, &case.id.head));
+        refused(&case, "open_pull_request_exists").await;
+    }
+
+    #[tokio::test]
+    async fn a_branch_at_another_head_opens_nothing() {
+        let case = Box::pin(closed()).await;
+        *case.forge.branch.lock().unwrap() = Some(Some("d".repeat(40)));
+        refused(&case, "task_branch_head_differs_from_retained_result").await;
+    }
+
+    #[tokio::test]
+    async fn an_unpublished_result_opens_nothing() {
+        let case = Box::pin(closed()).await;
+        sqlx::query("UPDATE playbook_host_operations SET status='refused' WHERE command_name='branch.publish' AND subject_id=$1")
+            .bind(case.id.task_id.to_string())
+            .execute(&case.pool)
+            .await
+            .unwrap();
+        refused(&case, "result_not_published").await;
+    }
+
+    #[tokio::test]
+    async fn a_merged_recorded_pull_request_opens_nothing() {
+        // `stranded` records #421 merged at another head.
+        let case = Box::pin(stranded()).await;
+        refused(&case, "recorded_pull_request_merged").await;
+    }
+
+    #[tokio::test]
+    async fn a_result_without_the_hold_is_not_a_candidate() {
+        let case = Box::pin(closed()).await;
+        sqlx::query("DELETE FROM delivery_decisions WHERE result_id=$1")
+            .bind(case.id.report_id)
+            .execute(&case.pool)
+            .await
+            .unwrap();
+        assert!(!candidate(&case).await);
+        let refused = open_after_closed_pull_request(
+            &case.pool,
+            &case.delivery,
+            &case.target,
+            &case.id,
+            421,
+            NOW as i64,
+        )
+        .await;
+        assert!(matches!(
+            refused,
+            Err(aq_delivery::DeliveryError::InvalidInput(_))
+        ));
+        assert!(case.forge.opened.lock().unwrap().is_empty());
     }
 }

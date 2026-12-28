@@ -223,6 +223,7 @@ mod tests {
             credential_profiles: 1,
             login_state: None,
             profiles: vec![],
+            sign_in: None,
         };
         let (usage, partial) =
             antigravity_usage(account("subscription"), &[], &sources, 6000).await;

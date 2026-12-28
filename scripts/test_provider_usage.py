@@ -39,6 +39,38 @@ class UsageTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             usage.antigravity_pools(response, 5000)
 
+    def test_antigravity_cli_refresh_publishes_both_pools_and_windows(self):
+        response = self.example()
+        groups = response["command"]["data"]["groups"]
+        groups[0]["buckets"].append({"window":"5h", "remaining_fraction":0,
+                                      "reset_time":"1970-01-01T00:01:05Z"})
+        groups[1]["buckets"].append({"window":"weekly", "remaining_fraction":0.125,
+                                      "reset_time":"1970-01-03T00:00:00Z"})
+        with tempfile.TemporaryDirectory() as folder:
+            executable = Path(folder) / "agy"
+            executable.write_text("#!/usr/bin/env python3\nimport sys\n"
+                                  "assert sys.argv[1:] == ['usage', '--json']\n"
+                                  "print(" + repr(json.dumps(response)) + ")\n")
+            executable.chmod(0o700)
+            output = Path(folder) / "usage.json"
+            config = settings(output, "claude")
+            config.antigravity, config.antigravity_account = str(executable), "google-account"
+            with patch.object(usage, "codex", side_effect=ValueError), patch.object(usage, "claude", side_effect=ValueError), patch.object(usage.time, "time", return_value=5):
+                self.assertEqual(usage.refresh(config)["google"], "refreshed")
+            row, = json.loads(output.read_text())["accounts"]
+            self.assertEqual((row["provider"], row["account_ref"], row["observed_at_ms"]),
+                             ("google", "google-account", 5000))
+            self.assertEqual(row["pools"], {
+                "gemini":{"weekly":{"remaining_percent":65,"resets_at_ms":172800000},
+                          "five_hour":{"remaining_percent":0,"resets_at_ms":65000}},
+                "claude_and_gpt":{"weekly":{"remaining_percent":12.5,"resets_at_ms":172800000},
+                                  "five_hour":{"remaining_percent":100,"resets_at_ms":None}}})
+            # An unavailable CLI retains the actual observation, never a fresh zero.
+            executable.unlink()
+            with patch.object(usage, "codex", side_effect=ValueError), patch.object(usage, "claude", side_effect=ValueError):
+                self.assertEqual(usage.refresh(config)["google"], "retained stale reading")
+            self.assertEqual(json.loads(output.read_text())["accounts"], [row])
+
     def test_antigravity_refuses_wrong_command_or_turn(self):
         for update in [{"status":"FAILURE"}, {"num_turns":1}, {"command":{"name":"login"}}]:
             with self.assertRaises(ValueError):

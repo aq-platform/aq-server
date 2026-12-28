@@ -19,8 +19,11 @@ results, failed internal work, blocked tasks, offline workers and uncertain
 operations are not attention entries and do not count. They stay on their own
 reads: results, internal work runs, Work, `/api/workers` and operations, and the
 envelope's `pending_operations` still names uncertain operations. `needs_you` is
-unknown while the decision owner is unavailable and estimated while any source
-is partial. The decision count alone is the `reviews` source total.
+unknown while the decision owner is unavailable and estimated while a source
+of the list (attempts and workers, reviews, questions) is partial or unavailable.
+The envelope is partial while any source is. `recent_outcomes` holds the newest
+25 results; older ones do not make its `results` source partial, only its total
+estimated. The decision count alone is the `reviews` source total.
 Session activity remains unknown until its owning projection
 is connected. Authorization
 revision is a decimal cache partition derived from current role and a bounded

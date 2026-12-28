@@ -394,6 +394,33 @@ class DriverTests(unittest.TestCase):
                     process.wait()
                 process.stdin.close()
 
+    def test_state_scope_diagnostics_name_the_process_holding_a_slot_flock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            current = root / "slots/1/current"
+            second = root / "nodes/node/slots/2/current"
+            current.mkdir(parents=True)
+            second.mkdir(parents=True)
+            holder = subprocess.Popen(
+                [sys.executable, "-c", "import fcntl,os,sys; fd=os.open(sys.argv[1], os.O_RDONLY); "
+                 "fcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB); print(flush=True); sys.stdin.read()",
+                 str(current)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            try:
+                holder.stdout.readline()
+                found = driver.state_scope_holders(root)
+                self.assertEqual(set(found), {str(current), str(second)})
+                self.assertEqual(found[str(second)], [])
+                [entry] = [h for h in found[str(current)] if h["pid"] == holder.pid]
+                self.assertTrue(entry["flock"])
+                self.assertEqual(entry["ppid"], os.getpid())
+            finally:
+                holder.stdin.close()
+                holder.wait()
+        self.assertEqual(driver.state_scope_holders(Path("/nonexistent-aq-scope")), {})
+        log = "x\nslot=1 recovery failed, retrying in 60s: native state scope already owned\nok\nattempt failed\n"
+        self.assertEqual(driver.recovery_events(log), [
+            "slot=1 recovery failed, retrying in 60s: native state scope already owned", "attempt failed"])
+
     def test_teardown_owner_stops_a_live_agent_before_the_service(self):
         from types import SimpleNamespace
         backend = driver.ImageBackend(env={})

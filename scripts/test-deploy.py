@@ -229,6 +229,41 @@ def test_deploys_the_main_digest_and_restores_availability(cfg):
     assert host.calls[-1] == ("rm", f"{REPO}@sha256:{'0' * 64}")  # only images no release uses
 
 
+def test_host_request_refuses_a_tag_pointing_to_another_revision(cfg):
+    d, host = deployer(cfg)
+    tag = f"{REPO}:sha-{NEW}"
+    host.images[tag] = info("sha256:old", OLD, 184, OLD_REF)
+    with pytest.raises(deploy.Failure, match="expected"):
+        d.apply(tag, expected_revision=NEW)
+    assert not any(call[0] in {"availability", "backup", "start"} for call in host.calls)
+
+
+def test_host_request_rolls_back_after_failed_exact_image_verification(cfg):
+    d, host = deployer(cfg)
+    tag = f"{REPO}:sha-{NEW}"
+    host.images[tag] = host.images[NEW_REF]
+    host.broken.add("sha256:new")
+    with pytest.raises(deploy.Failure, match="rolled back"):
+        d.apply(tag, expected_revision=NEW)
+    assert host.running == "sha256:old"
+    assert host.db_format == 184
+    assert state(cfg)["in_flight"] is None
+
+
+def test_restart_checks_the_deploy_journal_after_an_interruption(cfg, monkeypatch):
+    d, host = deployer(cfg)
+    calls = []
+    monkeypatch.setattr(host, "compose", lambda *argv: calls.append(argv), raising=False)
+    previous = d.load()
+    d.save({**previous, "in_flight": {"target": NEW_REF}})
+    with pytest.raises(deploy.Deferred, match="still needs to settle"):
+        d.restart()
+    assert calls == []
+    d.save(previous)
+    d.restart()
+    assert calls == [("restart", "server")]
+
+
 @pytest.mark.parametrize("fault", ["unavailable", "missing", "stale", "boot", "expired"])
 def test_invalid_allocation_defers_before_touching_admission_or_server(cfg, fault):
     d, host = deployer(cfg)

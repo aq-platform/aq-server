@@ -403,6 +403,7 @@ async fn allocation_json_distinguishes_live_claims_from_local_holds() {
         let mut report = windows_report();
         report.machine.key = Some(name.into());
         report.slot_availability = Some(SlotAvailabilityReport {
+            recovery_incidents: Vec::new(),
             node_id: node,
             boot_id: boot,
             observed_at_ms: now,

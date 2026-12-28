@@ -106,15 +106,10 @@ async fn show(app: &axum::Router) -> Value {
     view
 }
 
-async fn authored(state: &aq_server::AppState, actor: Uuid, markdown: &str) -> Uuid {
+async fn authored(state: &aq_server::AppState, markdown: &str) -> Uuid {
     let pool: &sqlx::PgPool = state.as_ref();
-    let (_, revision) = aq_role_settings::routing_document(pool).await.unwrap();
-    aq_role_settings::save_routing_document(
-        aq_role_settings::Writer::new(pool, actor, 1).edit(revision, Uuid::new_v4()),
-        markdown,
-    )
-    .await
-    .unwrap();
+    aq_server::routing::ensure_source(pool).await.unwrap();
+    super::save(pool, ROUTING, markdown).await;
     let run = authoring::author(state, ROUTING).await.unwrap().unwrap();
     authoring::task_for(pool, run).await.unwrap().unwrap()
 }
@@ -260,7 +255,7 @@ async fn a_builtin_source_saves_calls_replaces_and_rolls_back_its_children() {
     let (pool, actor) = (&c.env.env.pool, c.env.actor);
     let service = driver.service.clone();
     let routing = authoring::builtin::routing();
-    authored(&state, actor, FIRST).await;
+    authored(&state, FIRST).await;
     // This exact case has no parent call stub: it can only pass on primary.
     let exact = cases("primary", None).remove(0);
     let (status, required) = command(
@@ -345,7 +340,7 @@ async fn a_builtin_source_saves_calls_replaces_and_rolls_back_its_children() {
     )
     .await;
 
-    let run = authored(&state, actor, &format!("{FIRST}\nClarification.\n")).await;
+    let run = authored(&state, &format!("{FIRST}\nClarification.\n")).await;
     let stored = aq_internal_work::store::get(pool, run)
         .await
         .unwrap()
@@ -404,7 +399,7 @@ async fn a_builtin_source_saves_calls_replaces_and_rolls_back_its_children() {
     // Admit the root before changing its family, and keep the driver paused
     // until the old child is tombstoned. The engine then follows the old pin.
     let in_flight = admit(&driver, &state, actor).await;
-    let run = authored(&state, actor, SECOND).await;
+    let run = authored(&state, SECOND).await;
     authoring::completed(&state, run, &answered(outcome(false, false)))
         .await
         .unwrap();

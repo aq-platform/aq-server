@@ -6,11 +6,18 @@ Every input is selected by an exact protected identity:
 
 | Input | Pin | Where |
 | --- | --- | --- |
-| aq-worker source | `a14e90613a43fd0da76ed7a18aea721ff64c935c` on aq-worker `main`, archive `c56b9f55…` | `vendor/worker-candidate.json`, vendored archive |
-| aq-git source | `71a9f7bd3edf807403d548492361b75c4c70a89e` on aq-git `main`, archive `711d850f…` | `vendor/git-candidate.json`, fetched in the build |
+| aq-worker source | `1fb84d9f0e24b3f22d66178a7c20b228bfba3f50` on aq-worker `aq/e49651c7-6d0a-48bb-b1fa-8dbec030f6f8` (the head of aq-worker PR #411), archive `c400c626…` | `vendor/worker-candidate.json`, vendored archive |
+| aq-git source | `1b13a48ca41847a02314bad6d500d61cda753e0d` on aq-git `main`, archive `13ea6cd9…` | `vendor/git-candidate.json`, fetched in the build |
 | aq-git executable | built per image from that source; identity in its attestation | `/usr/share/agent-q/aq-git-build.json` |
 | Git | 2.56.0 source release `26c56c29…` | vendored `vendor/aq-git-0.2.0/git-2.56.0.tar.xz` |
 | Git LFS | official 3.8.1 linux-amd64 release `e72cf723…` | `vendor/git-candidate.json`, fetched in the build |
+
+The worker pin is the head of the harness cutover PR, aq-worker #411: worker
+`main` plus the re-landed harness CLI update (Claude 2.1.357, Codex 0.180.0,
+OpenCode 1.19.6; catalog 0.1.6, admission 0.3.11). It is not on aq-worker
+`main` yet, so `protected_ref` names the PR branch. Both PRs merge only with
+the owner's OK; re-pin if the worker PR's head changes, and set `protected_ref`
+back to `main` once the pinned revision is on it.
 
 The worker source pins the same aq-git source, Git and Git LFS in its own
 `packaging/native-runtime/pins.json`. `check-git-candidate.py` compares the two
@@ -20,8 +27,7 @@ pin is current. The worker image carries that file as
 again.
 
 The protected checks behind each pin are listed under `protected_checks` in
-the manifests: aq-git correctness run 50299512293, aq-worker tests and packaged
-native Git workspaces run 51277164398, and build/publish run 51277164478. Worker
+the manifests: aq-git correctness run 51736795282 and aq-worker check run 52003602162 (the pull-request check of `1fb84d9f`). Worker
 CI proves the worker's own image. Product qualification still needs the
 product image checks below.
 
@@ -80,6 +86,20 @@ deployed images, select the previous release's digests from its
 `git-runtime-qualification.json` (below). Those images carry their own
 candidates and attestations. Follow the worker's rollback procedure for state:
 stop admission, keep the state volume, and reconcile before offering work.
+
+## Admission limits of the central aq-git
+
+The seven admission limits of aq-git (`max_child_waiters`, `max_connections`,
+`max_admitted_requests`, `max_read_requests`, `max_sync_requests`,
+`max_mutation_requests`, `max_heavy_operations`; 0 means no limit) are the
+Setting `global.git_admission_limits`. Its defaults are aq-git's own. aq-git
+keeps them in memory only, so the server sends the whole set with
+`service.limits` when it starts, when the Setting changes, and whenever
+`capabilities.limits.admission` differs from the Setting, which it checks once a
+minute (a restarted aq-git is back on its defaults). An aq-git from before
+`service.limits` answers `unsupported_feature` and keeps the limits of its
+`git_limits.json`; that is not an error. The process limits of aq-git
+(`max_children`, memory, output, `timeout`) stay in `git_limits.json`.
 
 ## Image checks
 

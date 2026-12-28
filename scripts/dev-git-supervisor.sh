@@ -10,6 +10,10 @@ set --
 if [ -n "${AQ_GIT_HTTP_SOCKET:-}" ]; then
     set -- --git-http-socket "$AQ_GIT_HTTP_SOCKET"
 fi
+# An operator-held profile file (a read-only mount) instead of the one in the state directory.
+if [ -n "${AQ_GIT_CREDENTIAL_PROFILES:-}" ]; then
+    set -- "$@" --credential-profiles "$AQ_GIT_CREDENTIAL_PROFILES"
+fi
 shutdown() {
     trap '' TERM INT
     if [ -n "$child" ]; then

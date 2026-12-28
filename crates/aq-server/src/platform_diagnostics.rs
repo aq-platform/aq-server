@@ -17,6 +17,9 @@
 //! `delivery_dispatch` holds the delivery dispatcher's own lines
 //! ([`DISPATCH_TARGET`]): one per pass (tick, kept apart so passes do not
 //! push out the rest), and one per claimed result or operation and per failure.
+//!
+//! `health` holds the standing health check's findings, the ones every
+//! supervisor digest checks (`aq_playbook_domain::supervisor_digest::health`).
 use crate::{AppState, authz::RequireOwner, error::AppError};
 use aq_role_settings::supervisor::SupervisorLimits;
 use axum::{Json, Router, extract::State, routing::get};
@@ -307,6 +310,7 @@ pub async fn collect(
     .bind(rows.min(16))
     .fetch_all(&mut *tx)
     .await?;
+    let worker_checks = aq_manual_sessions::worker_checks::active(&mut tx, now_ms).await?;
     tx.rollback().await?;
 
     let (lines, warnings, errors) = ring.recent(rows as usize);
@@ -320,6 +324,11 @@ pub async fn collect(
                 json!({"supervisor_id":id,"commands":commands,"rest_requests":requests})).collect::<Vec<_>>()},
         },
         "bounds": {"rows": rows, "query_chars": chars},
+        // Owner checks queued or running per node (worker.check.list, worker.check.cancel).
+        "worker_checks": {
+            "no_progress_ms": aq_manual_sessions::worker_checks::NO_PROGRESS_MS,
+            "active": worker_checks,
+        },
         "server_log": {
             "warnings_kept": warnings,
             "errors_kept": errors,
@@ -377,6 +386,21 @@ async fn read(
     diagnostics["upload_refusals"] = state.store.admission.upload_refusals().diagnostics();
     diagnostics["aq_git_bundles"] =
         crate::profiled_execution::source_exports::deletions::diagnostics(&state).await?;
+    let now_ms = (state.clock)().timestamp_millis();
+    let offline_ms = state.config.workers.offline_after_secs.saturating_mul(1000);
+    let mut conn = pool.acquire().await.map_err(crate::error::db)?;
+    let health = aq_playbook_domain::supervisor_digest::health::read(
+        &mut conn,
+        now_ms,
+        &limits,
+        now_ms.saturating_sub(i64::try_from(offline_ms).unwrap_or(i64::MAX)),
+    )
+    .await
+    .map_err(|error| {
+        tracing::warn!(%error, "standing health check unavailable");
+        AppError::Internal
+    })?;
+    diagnostics["health"] = json!(health);
     Ok(Json(diagnostics))
 }
 

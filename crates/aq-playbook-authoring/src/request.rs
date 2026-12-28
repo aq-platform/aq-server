@@ -2,7 +2,9 @@
 //! that carries it (spec 0013 §4.2). Everything here is the server's own
 //! copy; nothing is read back from the agent's directory except its outcome.
 use crate::{Config, Error, Result, SourceRecord};
-use aq_internal_work::{Affected, AgentWork, AnswerShape, Purpose, Request};
+use aq_internal_work::{
+    Affected, AgentWork, AnswerShape, NO_DEADLINE_MS, NO_OUTPUT_LIMIT, Purpose, Request, limit_or,
+};
 use aq_playbooks_compiler::{docs, draft};
 use aq_playbooks_model::{Artifact, Registry};
 use serde_json::{Value, json};
@@ -98,6 +100,9 @@ fn legacy_pinned_catalog(record: &SourceRecord) -> Result<Registry> {
     if research_source(&record.commands, &record.events) {
         return catalog_2_11();
     }
+    if self_healing_source(&record.commands, &record.events) {
+        return catalog_2_15();
+    }
     #[cfg(feature = "project_environments")]
     if environment_delivery(record) {
         return catalog_2_5_delivery();
@@ -116,6 +121,17 @@ fn legacy_pinned_catalog(record: &SourceRecord) -> Result<Registry> {
 pub fn catalog_2_3() -> Result<Registry> {
     serde_json::from_str(docs::CATALOG_2_3_REGISTRY)
         .map_err(|_| Error::Invalid("catalog 2.3.0 does not parse".into()))
+}
+
+/// What a Host10 namespace's routing source is authored on: 2.3.0 with the
+/// `work.route` its host runs ([`aq_playbook_host::qualified_route`]).
+pub fn host10_routing_catalog() -> Result<Registry> {
+    let mut registry = catalog_2_3()?;
+    let route = aq_playbook_host::qualified_route::contract();
+    (registry.commands).insert(route.name.clone(), route.clone());
+    #[cfg(feature = "scoped_playbooks")]
+    let registry = aq_playbook_host::project_facts::extend(registry);
+    Ok(registry)
 }
 
 /// Catalog 2.9.0: 2.3.0 with the `work.read` whose facts add the task's
@@ -149,7 +165,8 @@ pub fn catalog_2_14() -> Result<Registry> {
 /// The catalog a registration names its commands and events in, and its
 /// capabilities: the one its source will be authored against
 /// ([`pinned_catalog`]), catalog 2.11.0 when it names a research command or
-/// event and the pinned catalog 2.2.0 otherwise.
+/// event, catalog 2.15.0 when it names a self-healing command or recovery
+/// event ([`self_healing_source`]) and the pinned catalog 2.2.0 otherwise.
 pub fn registration_catalog(
     commands: &BTreeSet<String>,
     events: &BTreeSet<String>,
@@ -157,12 +174,51 @@ pub fn registration_catalog(
     #[cfg(feature = "research_loops")]
     let catalog = match research_source(commands, events) {
         true => catalog_2_11()?,
+        false if self_healing_source(commands, events) => catalog_2_15()?,
         false => docs::catalog_registry(),
     };
     #[cfg(not(feature = "research_loops"))]
-    let catalog = docs::catalog_registry();
+    let catalog = match self_healing_source(commands, events) {
+        true => catalog_2_15()?,
+        false => docs::catalog_registry(),
+    };
     draft::retain_registry(&catalog, commands, events)
         .map_err(|e| Error::Invalid(format!("{e}; name commands and events of the catalog")))
+}
+
+/// Catalog 2.15.0 (task 3924b7cf): 2.14.0 with the self-healing commands
+/// `server.deploy`, `worker.rollout.start`, `worker.slot.release`,
+/// `worker.slot.recover` and `owner.escalate`, and the events
+/// `aq.recovery.failure_signature` and `aq.recovery.no_progress`.
+pub const CATALOG_2_15_REGISTRY: &str =
+    include_str!("../../../vendor/aq-host-catalog-2.15.0/registry.json");
+const CATALOG_2_15_NOTES: &str = include_str!("../../../vendor/aq-host-catalog-2.15.0/notes.json");
+
+pub fn catalog_2_15() -> Result<Registry> {
+    serde_json::from_str(CATALOG_2_15_REGISTRY)
+        .map_err(|_| Error::Invalid("catalog 2.15.0 does not parse".into()))
+}
+
+/// The commands and events catalog 2.15.0 adds to 2.14.0.
+pub const SELF_HEALING_COMMANDS: [&str; 5] = [
+    "server.deploy",
+    "worker.rollout.start",
+    "worker.slot.release",
+    "worker.slot.recover",
+    "owner.escalate",
+];
+pub const SELF_HEALING_EVENTS: [&str; 2] =
+    ["aq.recovery.failure_signature", "aq.recovery.no_progress"];
+
+/// Whether a source names any of catalog 2.15.0's self-healing commands or
+/// recovery events: such a source is authored against catalog 2.15.0.
+pub fn self_healing_source(commands: &BTreeSet<String>, events: &BTreeSet<String>) -> bool {
+    commands
+        .iter()
+        .any(|c| SELF_HEALING_COMMANDS.contains(&c.as_str()))
+        || events
+            .iter()
+            .any(|e| SELF_HEALING_EVENTS.contains(&e.as_str()))
 }
 
 /// Catalog 2.11.0 (epic research-loops): 2.10.0 with the research loop
@@ -250,6 +306,9 @@ fn catalog_notes(record: &SourceRecord, _catalog: &Registry) -> Result<String> {
     if research_source(&record.commands, &record.events) {
         return render_notes(record, _catalog, CATALOG_2_11_NOTES);
     }
+    if self_healing_source(&record.commands, &record.events) {
+        return render_notes(record, _catalog, CATALOG_2_15_NOTES);
+    }
     #[cfg(feature = "project_environments")]
     if environment_delivery(record) {
         // 2.5.0's notes, with 2.14.0's on the delivery contracts.
@@ -263,7 +322,7 @@ fn catalog_notes(record: &SourceRecord, _catalog: &Registry) -> Result<String> {
         text.push_str(include_str!("delivery_review_contract.md"));
         return Ok(text);
     }
-    // A Host10 routing namespace authors on catalog 2.3.0 (below), whose
+    // A Host10 routing namespace has its own catalog (below), whose
     // work.route has no environment for 2.5.0's notes to describe.
     #[cfg(feature = "project_environments")]
     if record.id == crate::builtin::ROUTING
@@ -282,16 +341,18 @@ fn catalog_notes(record: &SourceRecord, _catalog: &Registry) -> Result<String> {
     if record.id == crate::builtin::CHECKS {
         return render_notes(record, _catalog, CATALOG_2_14_NOTES);
     }
-    // Routing on a Host10 server: catalog 2.3.0.
+    // Routing on a Host10 server: `host10_routing_catalog`.
     if _catalog
         .commands
         .get("work.read")
         .is_some_and(|c| c.version == "2.3.0")
     {
-        #[cfg(feature = "scoped_playbooks")]
-        return render_notes(record, _catalog, docs::CATALOG_2_3_NOTES);
-        #[cfg(not(feature = "scoped_playbooks"))]
-        return docs::catalog_2_3(&record.commands, &record.events).map_err(Error::Invalid);
+        let mut notes: Value =
+            serde_json::from_str(docs::CATALOG_2_3_NOTES).map_err(|_| Error::Corrupt)?;
+        notes["commands"]["work.route"]["input"]["balancing"] = json!(
+            "What an agent must have to take the task, and how those that may are scored; leave out any field the document does not decide, and the installation's Settings apply. `qualification` is `{risk, locality, capabilities}`, all three together: the assessed `risk`; `locality`, `prefer_local` or `local_only` for local inference, else `balanced`; and `capabilities`, the tools the task requires, at most 12 distinct names of lowercase letters, digits and `_` starting with a letter. Only a model approved for that risk and every capability may take the task. `required_harnesses` and `required_providers` are strict limits, unlike `harnesses`, `providers` and `prefer`. `availability_weight`, `usage_weight`, `hard_ceiling_percent` and `stale_after_ms` replace the scoring Settings."
+        );
+        return render_notes(record, _catalog, &notes.to_string());
     }
     #[cfg(feature = "scoped_playbooks")]
     {
@@ -325,7 +386,7 @@ fn render_notes(record: &SourceRecord, catalog: &Registry, notes: &str) -> Resul
             let observed = &mut text["commands"]["work.read"]["outcomes"]["observed"];
             let prior = observed.as_str().ok_or(Error::Corrupt)?;
             *observed = json!(format!(
-                "{prior} `project_facts` reports the task's project ID, repository, `renumber_migrations`, `required_checks`, and the limits `max_returns` (times delivery may send a result back to its task) and `max_check_runs` (check runs a task may start); a limit of 0 is no limit. The check list is absent when unconfigured or outside the host limits. An empty list explicitly requires no checks. A configured list has up to 64 names of at most 256 bytes each."
+                "{prior} `project_facts` reports the task's project ID, repository, `renumber_migrations`, `required_checks`, and the limits `max_returns` (times delivery may send a result back to its task) and `max_check_runs` (check runs a task may start); a limit of 0 is no limit. `longest_check_wait_ms` is the Setting that bounds every check wait, in the range of `deadline_ms` of `pull_request.await_checks`: the host ends that wait at this limit whatever longer `deadline_ms` it is given. The check list is absent when unconfigured or outside the host limits. An empty list explicitly requires no checks. A configured list has up to 64 names of at most 256 bytes each."
             ));
         }
         if let Some(prepare) = text["commands"].get_mut("branch.renumber_migrations") {
@@ -415,7 +476,11 @@ pub(crate) fn workspace_files_with_callables(
     put(draft::RECORD_FILE, pretty(&compiler_record)?);
     put(draft::CATALOG_FILE, pretty(&catalog_for(record, catalog)?)?);
     put(draft::FACTS_FILE, pretty(facts)?);
-    put("GUIDE.md", docs::GUIDE.to_owned());
+    put(
+        "GUIDE.md",
+        format!("{}\n{}", docs::GUIDE, include_str!("carry-cases.md")),
+    );
+    put("carry-cases.py", include_str!("carry-cases.py").to_owned());
     put("LANGUAGE.md", docs::LANGUAGE.to_owned());
     let mut notes = catalog_notes(record, catalog)?;
     if record.id == crate::builtin::ROUTING {
@@ -475,8 +540,9 @@ pub fn request(record: &SourceRecord, files: BTreeMap<String, String>, config: &
             id: record.id.clone(),
             project_id: None,
         },
-        deadline_ms: config.deadline_ms,
-        max_output_bytes: config.outcome_bytes,
+        // 0 in `global.authoring_limits` is no limit.
+        deadline_ms: limit_or(config.deadline_ms, NO_DEADLINE_MS),
+        max_output_bytes: limit_or(config.outcome_bytes, NO_OUTPUT_LIMIT),
         escalate: true,
         profile_override: None,
         agent: Some(AgentWork {
@@ -543,6 +609,8 @@ mod tests {
         for path in ["GUIDE.md", "LANGUAGE.md", "CATALOG.md", "facts.json"] {
             assert!(files.contains_key(path), "{path}");
         }
+        assert!(files["GUIDE.md"].contains("Carry cases across a command contract change"));
+        assert_eq!(files["carry-cases.py"], include_str!("carry-cases.py"));
         assert!(files["CATALOG.md"].contains("work.read"));
         assert!(!files["CATALOG.md"].contains("work.route"));
         assert!(!files.contains_key("FORMAT.md"));
@@ -617,6 +685,20 @@ mod tests {
         assert_eq!(request.affected.id, "notify-when-ready");
         assert_eq!(request.agent.unwrap().max_turns, 200);
         assert_eq!(Config::default().validate(), Ok(()));
+        // Limits switched off in Settings are still a request internal work
+        // accepts, with no deadline, turn limit or outcome size.
+        let unlimited = Config {
+            deadline_ms: 0,
+            max_turns: 0,
+            outcome_bytes: 0,
+            ..Config::default()
+        };
+        assert_eq!(unlimited.validate(), Ok(()));
+        let request = super::request(&notify(), files(None), &unlimited);
+        request.validate().unwrap();
+        assert_eq!(request.deadline_ms, NO_DEADLINE_MS);
+        assert_eq!(request.max_output_bytes, NO_OUTPUT_LIMIT);
+        assert_eq!(request.agent.unwrap().max_turns, 0);
     }
 }
 

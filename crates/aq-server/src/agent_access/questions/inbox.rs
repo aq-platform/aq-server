@@ -418,7 +418,7 @@ async fn list(
 
 async fn detail(state: &AppState, user: &User, id: Uuid) -> Result<QuestionInboxDetail> {
     let row = sqlx::query(&format!(
-        "SELECT {} FROM question_decisions WHERE decision_id=$1",
+        "SELECT {} FROM question_decisions WHERE decision_id=$1 AND state<>'closed'",
         columns()
     ))
     .bind(id)

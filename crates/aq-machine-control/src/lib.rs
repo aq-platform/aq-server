@@ -37,6 +37,7 @@ pub mod lost;
 pub mod management;
 pub mod offer_assembly;
 pub mod owner_retry;
+pub mod provider_limit;
 pub mod readoption;
 pub mod recent;
 pub mod settings_backend;

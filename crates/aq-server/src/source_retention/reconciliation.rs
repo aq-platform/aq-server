@@ -84,7 +84,7 @@ pub(super) async fn verify_live_checkpoint(rt: &Runtime, transfer: &Transfer) ->
         .map_err(|_| unresolved("central Git checkpoint verification timed out"))?
 }
 
-fn completed_import(
+pub(super) fn completed_import(
     transfer: &Transfer,
     receipt: &CentralRetentionReceipt,
     mut operation: Value,

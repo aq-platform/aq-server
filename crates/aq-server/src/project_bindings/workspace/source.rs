@@ -44,7 +44,9 @@ fn unavailable() -> AppError {
     conflict("workspace target configured source is unavailable")
 }
 
-async fn configured_head(
+/// Resolve, verify and (for [`Purpose::Request`]) retain the target's current
+/// configured head: the same path a new request and an owner re-pin use.
+pub(super) async fn configured_head(
     s: &AppState,
     target: &ProjectRecord,
     task: Uuid,

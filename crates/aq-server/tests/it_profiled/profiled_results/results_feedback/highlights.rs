@@ -77,6 +77,7 @@ async fn highlight_flow() {
                     .into(),
             demo_url: Some("https://example.test/demo".into()),
             files: vec![],
+            dependency_findings: vec![],
         },
     )
     .await
@@ -539,6 +540,7 @@ async fn undelivered_milestones() {
                 summary: "Customers can now place orders. Staff can focus on fulfillment.".into(),
                 demo_url: None,
                 files: vec![],
+                dependency_findings: vec![],
             },
         )
         .await

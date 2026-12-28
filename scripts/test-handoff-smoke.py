@@ -21,6 +21,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest.mock import patch
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -476,6 +477,19 @@ class ImageBackendTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
+    def test_phase_timings_include_failed_waits(self):
+        backend = stack.ImageBackend()
+        with patch.object(stack.time, "monotonic", side_effect=[10, 12, 20, 23]):
+            with backend.timed("stack-startup"):
+                pass
+            with self.assertRaisesRegex(hs.ScenarioError, "missing checkpoint"):
+                with backend.timed("wait: checkpoint"):
+                    raise hs.ScenarioError("missing checkpoint")
+        timings = backend.identities()["timings"]
+        self.assertEqual([(t["phase"], t["duration_ms"], t["outcome"]) for t in timings],
+                         [("stack-startup", 2000, "passed"), ("wait: checkpoint", 3000, "failed")])
+        self.assertTrue(all(t["started_at"] and t["finished_at"] for t in timings))
+
     def test_teardown_names_leftover_sandbox_and_records_cleanup_evidence(self):
         backend = stack.ImageBackend()
         backend.work = self.root / "work"
@@ -800,6 +814,10 @@ class ImageBackendTest(unittest.TestCase):
         self.assertIn(stack.TEMPLATE_VERSION, stage)
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         job = workflow.split("\n  checkpoint-handoff:\n", 1)[1].split("\n\n  ", 1)[0]
+        self.assertIn("needs: [postgres-only, lfs-custody-images]", job)
+        self.assertIn("pattern: lfs-custody-images-*", job)
+        self.assertIn("merge-multiple: true", job)
+        self.assertIn("AQ_HANDOFF_IMAGES_DIR: ${{ runner.temp }}/images", job)
         self.assertIn("scripts/ci-sandbox-socket", job)
         self.assertIn("run: scripts/handoff-smoke --require-all", job)
         self.assertIn("checkpoint-handoff", workflow.split("\n  tests:\n", 1)[1].split("\n\n  ", 1)[0])

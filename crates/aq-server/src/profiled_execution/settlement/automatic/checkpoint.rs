@@ -89,11 +89,17 @@ pub(super) async fn evidence(
         return Ok(None);
     }
     let project = crate::project_bindings::current_locked(tx, r.spec.lifecycle.project_id).await?;
+    let generation = aq_delivery::binding_refs::current(
+        &mut **tx,
+        r.spec.source.repository_id,
+        r.spec.source.repository_binding_generation,
+    )
+    .await
+    .map_err(db)?;
     if !project.binding.enabled
         || project.binding.graph_workspace_id != r.spec.task.workspace_id
         || project.binding.repository_id != r.spec.source.repository_id
-        || project.binding.repository_binding_generation
-            != r.spec.source.repository_binding_generation
+        || project.binding.repository_binding_generation != generation
         || aq_profiled_state::result_reads::owner_settled(tx, attempt)
             .await
             .map_err(db)?

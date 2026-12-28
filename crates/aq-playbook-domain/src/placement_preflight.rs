@@ -195,6 +195,7 @@ impl Check<'_> {
             {
                 Some(OfferRefusal::RouteToolUnavailable {
                     tool: "postgres_17".into(),
+                    message: None,
                 })
             }
             Ok(_)

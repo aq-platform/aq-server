@@ -540,20 +540,22 @@ def conflicting_return(ctx):
 
     unpublished()
     ctx.event("conflict_kept_both_assets", head=returned, main=main)
-    conflicted = b.running(edit, second, after=[b.conflict["attempt"]])
-    ctx.event("conflicting_return_resumed", agent=b.observed(conflicted, 0))
+    # A lease-only plan cannot authorize the new asset. Require a specific
+    # pre-offer refusal instead of treating a timeout or exhausted launches
+    # as evidence of protection. Main may have advanced through the code PR.
+    current_main = b.forge()["main"]
+    def protected():
+        return [row for row in b.refusals(edit)
+                if row.get("code") == "workspace_source_unavailable"
+                and "Returned LFS assets diverged" in row.get("detail", "")
+                and returned in row["detail"]
+                and any(oid in row["detail"] for oid in (main, current_main))]
+    refusal = b.until("an actionable LFS conflict before any replacement launch", protected)
+    ctx.equal(b.attempt_count(edit), 1, "the conflicting return consumes no new execution grant")
     unpublished()
-
-    # A clean resolution publishes with the normal checks, and history keeps both versions.
-    b.step(conflicted, revision=5, message="Resolve the asset conflict")
-    b.step(conflicted, conclude=conclusion(asset.PATH))
-    resolved = b.until("the resolved head on the same pull request",
-                       lambda: b.pushed(conflicted) and b.pull(edit)["head"]["sha"] == b.pushed(conflicted) and b.pull(edit))
-    b.merged(ctx, edit, resolved["head"]["sha"], "the resolved task to merge")
-    history = b.fresh("main", [returned, main])["revisions"]
-    ctx.equal([history[name] for name in ("HEAD", returned, main)], [expected(5), expected(3), expected(4)],
-              "main has the resolution, and both conflicting versions stay downloadable")
-    ctx.event("conflicting_return_resolved", head=resolved["head"]["sha"])
+    ctx.equal(b.pull(edit)["head"]["sha"], returned, "the conflicting task head has not moved")
+    ctx.equal(b.forge()["main"], current_main, "the conflict did not move main")
+    ctx.event("conflicting_return_held", refusal=refusal)
 
 
 FIXTURES = (*custody.smoke.IMAGE_FIXTURE_NAMES, "git")

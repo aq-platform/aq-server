@@ -250,3 +250,49 @@ fn scoped_feedback_identifies_the_child_and_intended_replaces_only_named_cases()
         }
     }
 }
+
+#[cfg(feature = "scoped_playbooks")]
+#[test]
+fn intended_retires_the_cases_that_cannot_finish_and_replaces_the_others() {
+    let (mut inputs, _) = previous();
+    // The new playbook has no such entry, so the case cannot even start.
+    let stuck = "changed-and-still-bare-1";
+    let old = inputs.previous_cases.iter_mut().find(|c| c.name == stuck);
+    old.unwrap().start =
+        serde_json::from_value(json!({"kind": "entry", "entry": "gone", "input": {}})).unwrap();
+    let config = Config::default();
+    let changed = "Please describe this task.";
+    let check = |inputs: &save::Inputs, accepted| {
+        let calls = Default::default();
+        check_set_accepted(&config, claim(changed), inputs, &calls, vec![], accepted)
+    };
+    let asked = check(&inputs, vec![]).err().unwrap();
+    assert!(asked.regressed.iter().any(|name| name == stuck));
+    let saved = check(&inputs, asked.differences)
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .parent;
+    assert_eq!(
+        saved.comparison.as_ref().unwrap()["cases"]["retired"],
+        json!([stuck])
+    );
+    let names = |cases: &[Case]| -> Vec<String> { cases.iter().map(|c| c.name.clone()).collect() };
+    let mut kept = names(&inputs.previous_cases);
+    kept.retain(|name| name != stuck);
+    assert_eq!(names(&saved.case_files), kept);
+    let replaced = saved.case_files.iter();
+    let replaced = replaced
+        .filter(|c| c.name.starts_with("changed-and-still-bare"))
+        .flat_map(|c| &c.expect.calls)
+        .filter(|call| call.command == "message.send");
+    assert!(replaced.clone().count() > 0);
+    assert!(
+        replaced
+            .into_iter()
+            .all(|call| call.input["body"] == changed)
+    );
+    // The next compile starts from the saved cases and asks nothing.
+    inputs.previous = Some(saved.artifact);
+    inputs.previous_cases = saved.case_files;
+    let again = check(&inputs, vec![]).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(again.parent.comparison.unwrap()["cases"]["retired"].is_null());
+}

@@ -17,8 +17,8 @@ WHERE a.attempt_id=$1 AND a.task_id=$2 AND a.holds_task AND r.report_id=$3
            ELSE g.update_from_main AND g.lease<>g.base END
   AND g.base=l.execution_spec#>>'{source,resolved_object,hex}'
   AND l.execution_spec#>>'{source,project_id}'=$6
-  AND l.execution_spec#>>'{source,repository_binding_generation}'=$7
-  AND pl.execution_spec#>>'{source,repository_binding_generation}'=$7
+  AND {same_launch}
+  AND {same_prior}
   AND pg.task_ref=g.task_ref AND NOT prev.holds_task AND p.source_receipt_id IS NULL
   AND d.decision='held' AND d.reason='policy'
   AND h.state#>'{grant,binding}'=l.launch_binding AND h.state->'revoked'='false'::jsonb

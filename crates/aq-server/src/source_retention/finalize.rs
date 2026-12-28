@@ -237,7 +237,6 @@ impl Import<'_> {
                         "source transfer not found in project".into(),
                     ));
                 }
-                #[cfg(feature = "supervisor_full_access")]
                 if aq_supervisor_control::owner::fence(
                     tx,
                     (self.state.clock)().timestamp_millis().max(0) as u64,

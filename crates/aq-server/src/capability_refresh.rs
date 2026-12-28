@@ -252,7 +252,9 @@ async fn run(state: &AppState, request: &Request, wait: Duration) -> Result<Ende
         ));
     }
     let current: Option<Option<Uuid>> = sqlx::query_scalar(
-        "SELECT (state#>>'{identity,boot_id}')::uuid FROM execution_nodes WHERE node_id=$1",
+        "SELECT COALESCE(b.boot_id,(e.state#>>'{identity,boot_id}')::uuid)
+         FROM nodes n LEFT JOIN execution_nodes e ON e.node_id=n.id
+         LEFT JOIN delegated_node_boots b ON b.node_id=n.id WHERE n.id=$1",
     )
     .bind(node)
     .fetch_optional(&state.store.pool)
@@ -302,31 +304,40 @@ async fn run(state: &AppState, request: &Request, wait: Duration) -> Result<Ende
         .map(|(_, r)| r);
     let deadline = tokio::time::Instant::now() + wait;
     loop {
-        match inventory(state, node).await? {
-            Some((b, revision)) if b == boot && previous.is_none_or(|p| revision > p) => {
-                return Ok(Ended {
-                    status: StatusCode::OK,
-                    code: None,
-                    message: "the node committed a fresh capability inventory on its current boot"
-                        .into(),
-                    boot: Some(boot),
-                    previous,
-                    revision: Some(revision),
-                    extra: json!({}),
-                });
-            }
-            Some((b, _)) if b != boot && previous.is_some() => {
-                let mut ended = Ended::refused(
-                    StatusCode::CONFLICT,
-                    "boot_mismatch",
-                    "the node restarted on a new boot while the refresh waited".into(),
-                );
-                ended.boot = Some(boot);
-                ended.previous = previous;
-                ended.extra = json!({"current_boot_id": b});
-                return Ok(ended);
-            }
-            _ => {}
+        let inventories = aq_swarm::template_inventory::load(
+            &mut *state.store.pool.acquire().await.map_err(db)?,
+            &[node],
+        )
+        .await
+        .map_err(db)?;
+        let current = inventories.get(&node);
+        if let Some(b) = current.and_then(|i| i.boot_id)
+            && b != boot
+        {
+            let mut ended = Ended::refused(
+                StatusCode::CONFLICT,
+                "boot_mismatch",
+                "the node restarted on a new boot while the refresh waited".into(),
+            );
+            ended.boot = Some(boot);
+            ended.previous = previous;
+            ended.extra = json!({"current_boot_id": b});
+            return Ok(ended);
+        }
+        if let Some((b, revision)) = current.and_then(|i| i.boot_id.zip(i.inventory_revision))
+            && b == boot
+            && previous.is_none_or(|p| revision > p)
+        {
+            return Ok(Ended {
+                status: StatusCode::OK,
+                code: None,
+                message: "the node committed a fresh capability inventory on its current boot"
+                    .into(),
+                boot: Some(boot),
+                previous,
+                revision: Some(revision),
+                extra: json!({"sandbox_template_inventory": current}),
+            });
         }
         if tokio::time::Instant::now() >= deadline {
             let mut ended = Ended::refused(

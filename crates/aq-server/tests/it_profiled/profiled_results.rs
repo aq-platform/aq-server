@@ -398,6 +398,8 @@ async fn prepare_before_start(
     let stop = native_started::stop_request(&start);
     let report = ResultReport {
         agent_turns: None,
+        provider_limit: None,
+        started_head: None,
         schema_version: 1,
         operation_id: Uuid::new_v4(),
         identity: transport::WorkerIdentity {
@@ -460,6 +462,14 @@ async fn recording_retains_claims_replays_and_serializes_corrections_without_set
     let mut cfg = (*f.state.config).clone();
     cfg.profiled_execution = None;
     f.state.config = Arc::new(cfg);
+    for bad in ["main".to_owned(), "A".repeat(40), "a".repeat(41)] {
+        let mut malformed = report.clone();
+        malformed.started_head = Some(bad);
+        assert!(matches!(
+            results::record(&f.state, &auth, &malformed).await,
+            Err(aq_server::error::AppError::BadRequest(_))
+        ));
+    }
     let receipt = results::record(&f.state, &auth, &report).await.unwrap();
     receipt.validate_for(&report).unwrap();
     assert_eq!(receipt.disposition, result_record::Disposition::Recorded);

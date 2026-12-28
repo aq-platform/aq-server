@@ -350,7 +350,6 @@ async fn a_project_default_holds_without_same_boot_postgres_capacity() {
 }
 
 #[tokio::test]
-#[cfg(feature = "supervisor_full_access")]
 async fn ineligible_hosted_polls_preserve_missing_capability_until_review() {
     use super::needs;
     use aq_role_settings::refusals;
@@ -394,7 +393,10 @@ async fn ineligible_hosted_polls_preserve_missing_capability_until_review() {
         assert!(decisions().contains(&decision));
         let persisted = refusals::shown(&pool, task).await;
         assert_eq!(persisted.as_ref(), Some(&original));
-        assert_eq!(reason, original);
+        // The task page adds the plain-language label to the stored refusal.
+        let mut labelled = original.clone();
+        aq_human_work::hold_labels::describe(&mut labelled);
+        assert_eq!(reason, labelled);
         sweep.tick(&c.env.env.state).await.unwrap();
     }
 
@@ -1716,6 +1718,12 @@ async fn a_pull_request_head_aq_cannot_pin_is_a_typed_hold_not_a_silent_start() 
         let held = held.expect("pull_request_head_unavailable hold");
         assert_eq!(held["pull_request"], 588, "{held}");
         assert_eq!(held["reason"], reason, "{held}");
+        if reason == "pull_request_not_recorded" {
+            assert!(
+                held.to_string().contains("project.binding.refs.add"),
+                "{held}"
+            );
+        }
         let shape = &schema["components"]["schemas"]["HumanWork"]["properties"]["readiness"]["properties"]
             ["reasons"]["items"];
         assert!(aq_agent_api::check(&schema, shape, &held), "{held}");
@@ -1732,3 +1740,6 @@ async fn a_pull_request_head_aq_cannot_pin_is_a_typed_hold_not_a_silent_start() 
         );
     }
 }
+
+#[path = "hosted_workspace/refs_approval.rs"]
+mod refs_approval;

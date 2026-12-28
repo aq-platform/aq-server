@@ -12,6 +12,24 @@ use uuid::Uuid;
 pub mod control_diagnostics;
 
 #[cfg(feature = "test-support")]
+pub async fn recheck_workspace_pins(state: &crate::AppState) {
+    crate::project_bindings::workspace::repin::recheck(state, None).await;
+}
+
+/// One pass of the recovery repair loop, as the row-retention task makes it
+/// each minute: observe failures, file or attach repairs, land merged fixes.
+#[cfg(feature = "test-support")]
+pub async fn recovery_repair_tick(state: &crate::AppState) -> Result<(), crate::error::AppError> {
+    crate::recovery_repairs::tick(state).await
+}
+
+/// One pass of the worker rollout playbook, as `server_control::run` makes it.
+#[cfg(feature = "test-support")]
+pub async fn worker_rollout_tick(state: &crate::AppState) -> Result<(), sqlx::Error> {
+    crate::server_control::worker_rollout_tick(state).await
+}
+
+#[cfg(feature = "test-support")]
 pub fn hold_source_bulk(state: &crate::AppState) -> tokio::sync::SemaphorePermit<'_> {
     state
         .source_retention

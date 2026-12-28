@@ -1098,7 +1098,6 @@ async fn a_revision_cannot_add_a_command() {
     driver_stop(&r).await;
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn a_project_supervisor_cannot_start_another_projects_loop() {
     use crate::common::supervisor::{supervised, supervisor_token};

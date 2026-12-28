@@ -80,12 +80,9 @@ async fn admit(
     Path(project): Path<Uuid>,
     Json(request): Json<Admission>,
 ) -> Result<Json<Value>> {
-    #[cfg(feature = "supervisor_full_access")]
     let bridged_owner = aq_supervisor_control::owner::DELEGATED_OWNER
         .try_with(|_| ())
         .is_ok();
-    #[cfg(not(feature = "supervisor_full_access"))]
-    let bridged_owner = false;
     if supervisor.is_some()
         || acting_supervisor().is_some()
         || delegated_owner.is_some()

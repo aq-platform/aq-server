@@ -252,10 +252,7 @@ enabled=true
             source_retention: None,
         };
         let admin = aq_server::build_admin_router(state.clone());
-        #[cfg(feature = "supervisor_full_access")]
         let machine = aq_server::build_worker_router_with_owner_app(state.clone(), admin.clone());
-        #[cfg(not(feature = "supervisor_full_access"))]
-        let machine = aq_server::build_worker_router(state.clone());
         let (project, repository, task) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
         let binding = json!({
             "schema_version": 1, "project_id": project, "name": "Intervention project",
@@ -591,10 +588,7 @@ async fn enqueue_restores_the_original_head_after_a_no_change_retry() {
     let f = Fixture::new().await;
     let (original, revision) = retained_report(&f, f.report, true, NOW - 1).await;
     let dequeue = intervention(f.project, BACKING, Uuid::new_v4(), "main is red");
-    #[cfg(feature = "supervisor_full_access")]
     let global = Some(supervisor_token(&f.state, &f.pool, None).await);
-    #[cfg(not(feature = "supervisor_full_access"))]
-    let global: Option<String> = None;
     let (status, body) = f
         .command(global.as_deref(), "pull_request.dequeue", dequeue)
         .await;
@@ -832,46 +826,43 @@ async fn global_supervisor_dequeues_and_a_project_supervisor_or_missing_reason_i
     }
     assert!(f.calls().is_empty());
 
-    #[cfg(feature = "supervisor_full_access")]
-    {
-        let global = supervisor_token(&f.state, &f.pool, None).await;
-        let reason = "owner asked to take the duplicate out of the queue";
-        let request = intervention(f.project, BACKING, Uuid::new_v4(), reason);
-        let (status, body) = f
-            .command(Some(&global), "pull_request.dequeue", request)
-            .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let answer: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(answer["actor"], "supervisor");
-        assert_eq!(answer["forge"]["state"], "dequeued");
-        // Both waits end and the pull request stays open.
-        let mut waits = f.waits;
-        waits.sort();
-        assert_eq!(answer["settlement"]["operations"], json!(waits));
-        assert_eq!(f.calls(), ["POST graphql", "POST graphql"]);
-        let graphql = f.forge.lock().unwrap().graphql.clone();
-        assert_eq!(graphql[1]["variables"], json!({"id": "PR_615"}));
-        let state: String =
-            sqlx::query_scalar("SELECT state FROM delivery_pull_requests WHERE task_id=$1")
-                .bind(f.task)
-                .fetch_one(&f.pool)
-                .await
-                .unwrap();
-        assert_eq!(state, "open");
-        f.complete_waits("not_mergeable", Some("merge_queue_manual_removal"))
-            .await;
-        assert_eq!(f.calls(), ["POST graphql", "POST graphql"]);
-        let history = aq_delivery::pull_request_interventions::task_history(&f.pool, f.task, 10)
+    let global = supervisor_token(&f.state, &f.pool, None).await;
+    let reason = "owner asked to take the duplicate out of the queue";
+    let request = intervention(f.project, BACKING, Uuid::new_v4(), reason);
+    let (status, body) = f
+        .command(Some(&global), "pull_request.dequeue", request)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(answer["actor"], "supervisor");
+    assert_eq!(answer["forge"]["state"], "dequeued");
+    // Both waits end and the pull request stays open.
+    let mut waits = f.waits;
+    waits.sort();
+    assert_eq!(answer["settlement"]["operations"], json!(waits));
+    assert_eq!(f.calls(), ["POST graphql", "POST graphql"]);
+    let graphql = f.forge.lock().unwrap().graphql.clone();
+    assert_eq!(graphql[1]["variables"], json!({"id": "PR_615"}));
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM delivery_pull_requests WHERE task_id=$1")
+            .bind(f.task)
+            .fetch_one(&f.pool)
             .await
             .unwrap();
-        assert_eq!(history[0]["action"], "dequeue");
-        assert_eq!(history[0]["reason"], reason);
-        // The global supervisor's action log shows it with the reason.
-        let logged: Value = sqlx::query_scalar("SELECT to_jsonb(a) FROM supervisor_actions a WHERE command='pull_request.dequeue' AND grant_operation='pull_request.admin' AND target ? 'action'")
-            .fetch_one(&f.pool).await.unwrap();
-        assert_eq!(logged["decision"], "allow");
-        assert_eq!(logged["target"]["reason"], reason);
-    }
+    assert_eq!(state, "open");
+    f.complete_waits("not_mergeable", Some("merge_queue_manual_removal"))
+        .await;
+    assert_eq!(f.calls(), ["POST graphql", "POST graphql"]);
+    let history = aq_delivery::pull_request_interventions::task_history(&f.pool, f.task, 10)
+        .await
+        .unwrap();
+    assert_eq!(history[0]["action"], "dequeue");
+    assert_eq!(history[0]["reason"], reason);
+    // The global supervisor's action log shows it with the reason.
+    let logged: Value = sqlx::query_scalar("SELECT to_jsonb(a) FROM supervisor_actions a WHERE command='pull_request.dequeue' AND grant_operation='pull_request.admin' AND target ? 'action'")
+        .fetch_one(&f.pool).await.unwrap();
+    assert_eq!(logged["decision"], "allow");
+    assert_eq!(logged["target"]["reason"], reason);
 }
 
 #[tokio::test]
@@ -1076,8 +1067,9 @@ async fn enqueue_null_head_and_uncertain_response_recover_one_mutation_and_recei
 }
 
 /// P34: a delivery command from a playbook run the task's own agent started
-/// may name only that task, which needs no result; a check wait counts one
-/// check run and waits for the pull request head as it is.
+/// may name only that task, which needs no result; a check wait waits for the
+/// pull request head as it is and counts one check run per published head
+/// (R20), so a second wait on a head whose first wait timed out is free.
 #[tokio::test]
 async fn a_task_started_run_acts_only_on_its_own_task_without_a_result() {
     use aq_playbook_host::runner::{Intent, IntentStatus};
@@ -1134,23 +1126,30 @@ async fn a_task_started_run_acts_only_on_its_own_task_without_a_result() {
         }
     };
     let wait = json!({"task": f.task, "required": ["tests"], "deadline_ms": 60_000});
-    // Another task, and a command a check run does not need, are refused.
+    // Another task, and a command a check run does not need, are refused. No
+    // catalog gives a check wait a refusal, so it answers `closed`.
     let other = json!({"task": Uuid::new_v4(), "required": ["tests"], "deadline_ms": 60_000});
-    for refused in [
-        prepare(intent("pull_request.await_checks", other)).await,
-        prepare(intent(
-            "pull_request.merge",
-            json!({"task": f.task, "method": "merge", "expected_head_sha": "a".repeat(40)}),
-        ))
-        .await,
+    for (refused, answer) in [
+        (
+            prepare(intent("pull_request.await_checks", other)).await,
+            ("closed", None),
+        ),
+        (
+            prepare(intent(
+                "pull_request.merge",
+                json!({"task": f.task, "method": "merge", "expected_head_sha": "a".repeat(40)}),
+            ))
+            .await,
+            ("refused", Some("unknown_task")),
+        ),
     ] {
         let refused = refused.err().unwrap();
         assert_eq!(
             (refused.outcome.as_str(), refused.output["reason"].as_str()),
-            ("refused", Some("unknown_task"))
+            answer
         );
     }
-    let prepared = prepare(intent("pull_request.await_checks", wait))
+    let prepared = prepare(intent("pull_request.await_checks", wait.clone()))
         .await
         .ok()
         .unwrap();
@@ -1159,11 +1158,224 @@ async fn a_task_started_run_acts_only_on_its_own_task_without_a_result() {
     assert_eq!(request["pull_request"], json!(BACKING));
     assert!(request["result_head"].is_null());
     assert!(request.get("check_target").is_none());
-    let runs: i32 =
-        sqlx::query_scalar("SELECT check_runs FROM delivery_pull_requests WHERE task_id=$1")
-            .bind(f.task)
-            .fetch_one(&f.pool)
+    let counted = || async {
+        sqlx::query_scalar::<_, i32>(
+            "SELECT check_runs FROM delivery_pull_requests WHERE task_id=$1",
+        )
+        .bind(f.task)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap()
+    };
+    // No publication on record: the head is unknown, so the wait counts.
+    assert_eq!(counted().await, 1);
+    let waited = || async {
+        assert!(
+            prepare(intent("pull_request.await_checks", wait.clone()))
+                .await
+                .is_ok()
+        );
+        counted().await
+    };
+    let published = |head: char, at: i64| {
+        sqlx::query("INSERT INTO playbook_host_operations(operation_id,namespace_id,generation,intent_id,command_name,subject_id,subject_revision,request,status,output,created_at_ms,completed_at_ms) VALUES($1,$2,1,$3,'branch.publish',$4,1,'{}','published',$5,$6,$6)")
+            .bind(Uuid::new_v4())
+            .bind(f.namespace.namespace_id)
+            .bind(format!("publish-{head}"))
+            .bind(f.task.to_string())
+            .bind(json!({"head": head.to_string().repeat(40)}))
+            .bind(at)
+            .execute(&f.pool)
+    };
+    // A published head counts once, however often it is waited on.
+    published('a', NOW).await.unwrap();
+    assert_eq!(waited().await, 2);
+    assert_eq!(waited().await, 2);
+    // A rerun of that head's failed checks starts a new run on it.
+    sqlx::query("UPDATE delivery_pull_requests SET check_runs_head=NULL WHERE task_id=$1")
+        .bind(f.task)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(waited().await, 3);
+    // A new head is a new run.
+    published('b', NOW + 1).await.unwrap();
+    assert_eq!(waited().await, 4);
+    assert_eq!(waited().await, 4);
+}
+
+/// Task 312c8c59, production 2026-12-25 (task 67a9f4c8, PR #1145): an older
+/// attempt retained a result (owner stop, "Changes: none"); the newer
+/// attempt was still running when its agent's check run (P34) published the
+/// task branch at the head it had pushed, opened a draft described by the
+/// older result's conclusion and waited for its checks. A task with a
+/// retained result is that result's to deliver: the check run is refused
+/// with a typed reason before any publication, pull request or check wait
+/// starts. A pull request body names exactly the result it publishes.
+#[tokio::test]
+async fn a_running_attempts_check_run_starts_nothing_under_an_older_result() {
+    use aq_playbook_host::runner::{Intent, IntentStatus};
+    let f = Fixture::new().await;
+    let run = "agent-run";
+    let (older, running, node) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let (superseded, newest) = (Uuid::new_v4(), Uuid::new_v4());
+    let mut tx = f.pool.begin().await.unwrap();
+    // Fixture construction only: the admission, the two attempts and the
+    // older attempt's retained result.
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO playbook_admissions(namespace_id,generation,request_id,request_digest,engine_key,grant_id,grant_revision,expected_activation_revision,sealed_version,key_id,nonce,ciphertext,created_at_ms,status,receipt,started_by_task,run_depth) VALUES($1,1,$2,repeat('a',64),'agent',$3,1,1,1,'k',decode(repeat('00',12),'hex'),decode(repeat('00',16),'hex'),1,'engine_accepted',$4,$5,1)")
+        .bind(f.namespace.namespace_id).bind(Uuid::new_v4()).bind(Uuid::new_v4())
+        .bind(json!({"run_id": run})).bind(f.task)
+        .execute(&mut *tx).await.unwrap();
+    for (attempt, holds) in [(older, false), (running, true)] {
+        sqlx::query("INSERT INTO execution_attempts(attempt_id,task_id,node_id,offer_id,session_id,holds_task,state) VALUES($1,$2,$3,gen_random_uuid(),gen_random_uuid(),$4,'{}')")
+            .bind(attempt).bind(f.task).bind(node).bind(holds)
+            .execute(&mut *tx).await.unwrap();
+    }
+    for (report, conclusion, at) in [
+        (newest, "Changes: none; Final tree matches attempt base", 2),
+        (superseded, "An earlier report of the older attempt", 1),
+    ] {
+        let bytes =
+            serde_json::to_vec(&json!({"conclusion": conclusion, "agent_turns": 3})).unwrap();
+        let receipt = serde_json::to_vec(&json!({"recorded_at_ms": at})).unwrap();
+        sqlx::query("INSERT INTO profiled_result_reports(report_id,attempt_id,node_id,operation_id,report_bytes,report_digest,receipt_bytes,outcome_artifact_id) VALUES($1,$2,$3,gen_random_uuid(),$4,encode(sha256($4),'hex'),$5,$1)")
+            .bind(report).bind(older).bind(node).bind(&bytes).bind(&receipt)
+            .execute(&mut *tx).await.unwrap();
+    }
+    sqlx::query("INSERT INTO profiled_result_heads(attempt_id,report_id) VALUES($1,$2)")
+        .bind(older)
+        .bind(newest)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let catalog = aq_playbook_host::catalog_2_14();
+    let intent = |name: &str, input: Value| Intent {
+        id: format!("{name}-intent"),
+        run: run.into(),
+        step: name.replace('.', "-"),
+        invocation: 1,
+        deadline_at_ms: NOW + 5000,
+        command: catalog.commands[name].clone(),
+        input_digest: aq_playbook_host::model::digest(&input).unwrap(),
+        input,
+        authority: aq_playbook_domain::authority(Uuid::new_v4(), 1),
+        status: IntentStatus::Dispatched,
+        cancel_requested: false,
+        cancel_dispatched: false,
+        handle: None,
+        result: None,
+        reason: None,
+        late_results: vec![],
+        completion_event: None,
+        dispatch_sequence: None,
+    };
+    let operations = aq_server::playbooks::host_adapters::ServerDelivery::new(f.state.clone());
+    let runs = DeliveryRuns {
+        pool: &f.pool,
+        namespace: &f.namespace,
+        installation_routing: true,
+        results: &PgDelivery(f.pool.clone()),
+        operations: &operations,
+    };
+    let count = |sql: &'static str| {
+        let pool = f.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(sql)
+                .bind(f.task)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    let pull_requests = "SELECT count(*) FROM delivery_pull_requests WHERE task_id=$1";
+    let check_runs =
+        "SELECT COALESCE(sum(check_runs),0)::bigint FROM delivery_pull_requests WHERE task_id=$1";
+    let operations_sql = "SELECT count(*) FROM playbook_host_operations WHERE subject_id=$1::text";
+    let before = (
+        count(pull_requests).await,
+        count(check_runs).await,
+        count(operations_sql).await,
+    );
+    let forge_calls = f.forge.lock().unwrap().calls.len();
+    let mut conn = f.pool.acquire().await.unwrap();
+    assert_eq!(
+        aq_delivery::commands::check_run_refusal(&mut conn, f.task)
             .await
-            .unwrap();
-    assert_eq!(runs, 1);
+            .unwrap()
+            .map(|r| r.code()),
+        Some("check_run_retained_result"),
+    );
+    // Each answers its catalog's refusal: a wait, which has no refusal
+    // outcome, answers `closed` and waits on nothing.
+    for (name, input, answer) in [
+        (
+            "branch.publish",
+            json!({"task": f.task}),
+            ("refused", Some("unknown_task")),
+        ),
+        (
+            "pull_request.open",
+            json!({"task": f.task}),
+            ("refused", Some("unknown_task")),
+        ),
+        (
+            "pull_request.await_checks",
+            json!({"task": f.task, "required": ["tests"], "deadline_ms": 60_000}),
+            ("closed", None),
+        ),
+    ] {
+        let refused = runs
+            .prepare(
+                &mut conn,
+                &intent(name, input),
+                run,
+                |_, _| async { Ok(1) },
+                || Ok(NOW),
+            )
+            .await
+            .unwrap()
+            .err()
+            .unwrap_or_else(|| panic!("{name} was accepted for a running attempt"));
+        assert_eq!(
+            (refused.outcome.as_str(), refused.output["reason"].as_str()),
+            answer,
+            "{name}"
+        );
+    }
+    drop(conn);
+    // Nothing was opened, counted or started, and the forge was not called.
+    assert_eq!(
+        (
+            count(pull_requests).await,
+            count(check_runs).await,
+            count(operations_sql).await,
+        ),
+        before
+    );
+    assert_eq!(f.forge.lock().unwrap().calls.len(), forge_calls);
+    // A delivered result's pull request is described by exactly that result,
+    // not by the task's latest report; a check run's draft by no result.
+    let text = |result| aq_delivery::commands::pull_request_text(&f.pool, f.task, result, None);
+    assert_eq!(
+        text(Some(superseded)).await.unwrap().1,
+        "An earlier report of the older attempt"
+    );
+    assert_eq!(
+        text(Some(newest)).await.unwrap().1,
+        "Changes: none; Final tree matches attempt base"
+    );
+    assert_eq!(
+        text(Some(Uuid::new_v4())).await.unwrap().1,
+        "",
+        "another task's or no report describes nothing"
+    );
+    assert_eq!(
+        text(None).await.unwrap().1,
+        aq_delivery::commands::CHECK_RUN_BODY
+    );
 }

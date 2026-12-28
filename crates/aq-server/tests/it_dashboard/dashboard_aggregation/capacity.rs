@@ -313,6 +313,7 @@ async fn recovery_journal_capacity_is_node_boot_scoped_and_refreshes_automatical
     report.observed_at_ms = now;
     report.sandbox_admission = None;
     report.slot_availability = Some(SlotAvailabilityReport {
+        recovery_incidents: Vec::new(),
         node_id: id,
         boot_id: f.node.boot_id,
         observed_at_ms: now,

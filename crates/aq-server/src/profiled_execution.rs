@@ -6,6 +6,7 @@ pub mod artifact_api;
 pub mod artifacts;
 pub(crate) mod compute;
 pub mod config;
+pub mod deadline_report;
 pub use aq_selection::context_budget;
 pub mod context_projection;
 pub mod expiry;
@@ -54,6 +55,7 @@ pub(crate) async fn has_delivery_grant<'e>(
 }
 
 pub mod handoff;
+pub mod integration_receipts;
 pub mod journal;
 pub(crate) mod launch_health;
 pub(crate) mod local_integration;
@@ -66,6 +68,7 @@ pub mod no_grant;
 pub mod placement;
 pub mod policies;
 pub(crate) mod project_execution;
+pub(crate) mod provider_limit;
 pub mod readoption;
 pub mod replacement;
 
@@ -76,6 +79,7 @@ pub mod source;
 pub mod started;
 
 pub mod disposition;
+pub mod reboot_stop;
 pub mod stopped;
 pub mod stopped_settlement;
 pub mod terminal_retention;

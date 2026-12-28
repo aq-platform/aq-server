@@ -28,12 +28,12 @@ route needs a judgment model.
 | 4. Versions, counts, times, memory and storage; no silent skip | `evidence.json` in the `lfs-publication` artifact. Each worker's peak memory is its service process's high-water mark, and its storage includes the object cache and repositories. `--require-all` and the `tests` check refuse a skipped case. |
 | 5. Returns, with and without a conflict | A failed check returns a task that then builds main's new asset on a cold worker and merges on the same pull request. The conflicting return is its own case, below. |
 
-## The conflicting return fails today
+## Resolving an asset conflict
 
-`conflicting-lfs-return` shows that the pull request stays open and unmerged with
-both assets downloadable. It then fails: a return that conflicts with main in a
-repository with LFS never launches. aq-server refuses each launch with "workspace
-source requirements changed by main" until the task has used its launches. What
-an agent should receive for such a conflict is an open owner decision. The case
-stays required, so the `LFS protected publication` and `tests` checks stay red
-until that is settled. It stops as soon as the server gives up on the task.
+A return that still carries the old lease after central merge preparation
+cannot authorize different bytes for the same LFS path. AQ records a
+`workspace_source_unavailable` refusal naming both revisions before offering
+another attempt. The repository owner must resolve the asset on the task
+branch before retrying. The test requires the specific refusal, a single
+execution grant, an open unmerged PR, unchanged heads and fresh downloads
+of both assets. A generic timeout or retry exhaustion fails the case.

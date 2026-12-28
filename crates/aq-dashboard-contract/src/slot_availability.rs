@@ -11,6 +11,22 @@ pub struct SlotAvailabilityReport {
     pub observed_at_ms: u64,
     #[schemars(length(max = 1024))]
     pub unavailable: Vec<UnavailableSlot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 2048))]
+    pub recovery_incidents: Vec<RecoveryIncident>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryIncident {
+    #[schemars(range(min = 1, max = 1024))]
+    pub slot: u32,
+    pub attempt_id: Option<Uuid>,
+    pub archive_id: Option<Uuid>,
+    #[schemars(length(min = 1, max = 64), regex(pattern = "^[a-z0-9_]+$"))]
+    pub code: String,
+    #[schemars(length(max = 512))]
+    pub cause: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -76,17 +92,30 @@ impl SlotAvailabilityReport {
         !self.node_id.is_nil()
             && !self.boot_id.is_nil()
             && self.unavailable.len() <= 1024
+            && self.recovery_incidents.len() <= 2048
+            && self.recovery_incidents.iter().all(|s| {
+                (1..=1024).contains(&s.slot)
+                    && valid_code(&s.code)
+                    && s.cause.chars().count() <= 512
+                    && !s.cause.chars().any(char::is_control)
+                    && s.attempt_id.is_none_or(|id| !id.is_nil())
+                    && s.archive_id.is_none_or(|id| !id.is_nil())
+            })
             && self.unavailable.iter().all(|s| {
                 s.identity.as_ref().is_none_or(HeldSlotIdentity::validate)
                     && (1..=1024).contains(&s.slot)
-                    && (1..=64).contains(&s.code.len())
-                    && s.code
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                    && valid_code(&s.code)
                     && s.since_ms <= self.observed_at_ms
             })
     }
 }
+fn valid_code(code: &str) -> bool {
+    (1..=64).contains(&code.len())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SlotAvailabilityState {

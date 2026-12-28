@@ -402,7 +402,7 @@ fn codex_rollout_definitions_pin_the_updated_recipe_and_content_revision() {
         .iter()
         .find(|h| h.harness == "codex")
         .unwrap();
-    assert_eq!(harness.cli_version, "0.177.3");
+    assert_eq!(harness.cli_version, "0.180.0");
     let definition = generated
         .definitions
         .iter()

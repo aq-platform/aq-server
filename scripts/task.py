@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """AQ: create graph tasks in the aq workspace (optionally A blocks B).
 
-usage: task.py ID TITLE BODY [--blocks OTHER_ID] [--priority N]
+usage: task.py ID TITLE BODY [--blocks OTHER_ID [--why REASON]] [--priority N]
        task.py --show ID...
        task.py --retire ID REASON
 """
@@ -39,6 +39,10 @@ if "--priority" in sys.argv:  # AQ scheduling priority (Graph metadata aq:priori
     node["metadata"] = {"aq:priority": int(sys.argv[sys.argv.index("--priority") + 1])}
 ops = [node]
 if "--blocks" in sys.argv:
-    ops.append(dict(op="add_edge", source=ident, target=sys.argv[sys.argv.index("--blocks") + 1], edge_type="blocks"))
+    why = sys.argv[sys.argv.index("--why") + 1].strip() if "--why" in sys.argv else "ordering only"
+    if not why:
+        sys.exit("A dependency reason must not be blank.")
+    ops.append(dict(op="add_edge", source=ident, target=sys.argv[sys.argv.index("--blocks") + 1],
+                    edge_type="blocks", description=why))
 m = call("/mutations", dict(idempotency_key="task-" + ident, reason="AQ demo task", operations=ops))
 print(json.dumps({"id": ident, "change_set_id": m.get("change_set_id")}))

@@ -5,7 +5,7 @@
 //! diagnosis, never authentication. A refusal before the body is read (queue
 //! wait) has neither.
 use super::telemetry::AdmissionReason;
-use crate::error::RefusalContext;
+use crate::error::{RefusalCause, RefusalContext};
 use axum::response::Response;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -92,6 +92,11 @@ pub(crate) fn reason(response: &Response) -> Option<&'static str> {
     }
     if let Some(AdmissionReason(reason)) = extensions.get::<AdmissionReason>() {
         return Some(reason);
+    }
+    // A handler's typed refusal (`AppError::Unavailable`), such as aq-git
+    // failing to confirm a result's pushed head: never a generic `unavailable`.
+    if let Some(RefusalCause(cause)) = extensions.get::<RefusalCause>() {
+        return Some(cause);
     }
     let unavailable = status == axum::http::StatusCode::SERVICE_UNAVAILABLE;
     Some(match extensions.get::<RefusalContext>() {
@@ -237,6 +242,13 @@ mod tests {
             code: "overloaded".into(),
         });
         assert_eq!(reason(&busy), Some("database_busy"));
+        let typed = crate::error::AppError::Unavailable {
+            cause: "aq_git_refused",
+            message: "aq-git refused".into(),
+        };
+        let typed = axum::response::IntoResponse::into_response(typed);
+        assert_eq!(typed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(reason(&typed), Some("aq_git_refused"));
         assert_eq!(
             reason(&response(StatusCode::INTERNAL_SERVER_ERROR)),
             Some("handler_error")

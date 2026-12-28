@@ -58,7 +58,12 @@ impl DeliveryOps for TestOps {
     async fn commands(&self) -> Option<Delivery> {
         Some(self.delivery.clone())
     }
-    async fn pull_request_text(&self, _: Uuid, _: Uuid) -> HostResult<(String, String)> {
+    async fn pull_request_text(
+        &self,
+        _: Uuid,
+        _: Uuid,
+        _: Option<Uuid>,
+    ) -> HostResult<(String, String)> {
         Ok(("Migration candidate".into(), "Reviewable result".into()))
     }
     async fn merge_readiness(
@@ -616,7 +621,6 @@ async fn a_racing_publish_and_hold_are_ordered_at_dispatch() {
     );
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn a_supervisor_queue_hold_requires_approval_of_the_published_head() {
     use crate::common::supervisor::{supervised, supervisor_token};
@@ -677,7 +681,6 @@ async fn a_supervisor_queue_hold_requires_approval_of_the_published_head() {
     );
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn a_project_supervisor_releases_only_its_own_task_with_attributed_evidence() {
     use crate::common::supervisor::{supervised, supervisor_token};
@@ -884,6 +887,9 @@ mod diagnosis_retry;
 
 #[path = "admission_holds/held_custody.rs"]
 mod held_custody;
+
+#[path = "admission_holds/retained_retry.rs"]
+mod retained_retry;
 
 #[path = "admission_holds/same_pr.rs"]
 mod same_pr;
