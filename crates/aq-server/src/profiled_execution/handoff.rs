@@ -28,9 +28,10 @@ use uuid::Uuid;
 
 pub struct HandoffBase {
     pub oid: String,
-    /// The candidate's central retention handle (its operation id).
+    /// The central retention handle of the candidate or managed checkpoint.
     pub retention_handle: Uuid,
     pub predecessor: Uuid,
+    pub checkpoint_operation: Option<Uuid>,
 }
 fn internal<E>(_: E) -> AppError {
     AppError::Internal
@@ -49,6 +50,22 @@ pub async fn successor_base(
     replacement: &Replacement,
 ) -> Result<Option<HandoffBase>, AppError> {
     let predecessor = replacement.predecessor;
+    let checkpoint = {
+        let mut conn = state.store.pool.acquire().await.map_err(internal)?;
+        crate::source_retention::lost_checkpoint(&mut conn, predecessor).await?
+    };
+    if let Some(checkpoint) = checkpoint {
+        if checkpoint.task_id != task {
+            return Err(AppError::Internal);
+        }
+        let receipt = checkpoint.receipt;
+        return Ok(Some(HandoffBase {
+            oid: receipt.source.hex,
+            retention_handle: receipt.retention_handle,
+            predecessor,
+            checkpoint_operation: Some(receipt.receipt_id),
+        }));
+    }
     let Some(row) = predecessor_handoff(state, predecessor).await? else {
         return Ok(None);
     };
@@ -106,6 +123,7 @@ pub async fn successor_base(
         oid,
         retention_handle: operation,
         predecessor,
+        checkpoint_operation: None,
     }))
 }
 

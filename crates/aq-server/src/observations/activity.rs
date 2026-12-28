@@ -151,7 +151,7 @@ pub(super) async fn read(
         }
     }
     let now = u64::try_from((state.clock)().timestamp_millis()).unwrap_or(0);
-    let policy = ExecutionPolicy::v1();
+    let policy = crate::stall::settings::windows(&state).await;
     let recently_refused = state.store.admission.telemetry_degraded(policy.grace_ms);
     let items: Vec<Value> = rows
         .iter()

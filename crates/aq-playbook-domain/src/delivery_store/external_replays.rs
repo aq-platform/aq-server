@@ -10,7 +10,7 @@ const MERGE_RESOLVES: [&str; 3] = ["not_mergeable", "publish_conflict", "checks_
 // Publication holds still stop the replay at branch.publish.
 macro_rules! admission_blocked {
     () => {
-        "EXISTS (SELECT 1 FROM delivery_admission_holds ahold
+        "EXISTS (SELECT 1 FROM delivery_admission_active_holds ahold
                  WHERE ahold.project_id=m.project_id AND ahold.task_id=x.task_id
                    AND ahold.mode='queue' AND x.receipt#>>'{merged,fit}'='exact'
                    AND NOT EXISTS (SELECT 1 FROM delivery_admission_releases approved

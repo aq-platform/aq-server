@@ -16,8 +16,21 @@ pub(crate) async fn selected_patch(
     original: &Patch,
     published: &str,
 ) -> Result<(Patch, String), PatchError> {
+    let paths = changed_paths(&original.bytes).map_err(|_| PatchError::Protocol)?;
+    paths_patch(socket, repo, &original.target, published, paths).await
+}
+
+/// The exact patch from `base` to `published` restricted to `paths`, with the
+/// verified selection digest (sorted, NUL-terminated raw paths).
+pub(crate) async fn paths_patch(
+    socket: &Path,
+    repo: Repository,
+    base: &str,
+    published: &str,
+    paths: Vec<Vec<u8>>,
+) -> Result<(Patch, String), PatchError> {
     const OP: &str = "diff.patch.paths";
-    if !hex40(published) {
+    if !hex40(base) || !hex40(published) {
         return Err(PatchError::Protocol);
     }
     let capabilities = call(socket, None, "capabilities", json!({})).await?;
@@ -36,9 +49,9 @@ pub(crate) async fn selected_patch(
     };
     let max_paths = advertised("diff_patch_max_paths")?;
     let max_bytes = advertised("diff_patch_path_bytes")?;
-    let (wire, selection) = path_selection(&original.bytes, max_paths, max_bytes)?;
+    let (wire, selection) = path_selection(paths, max_paths, max_bytes)?;
     let range = CommitRange {
-        base: &original.target,
+        base,
         target: published,
     };
     let result = call(
@@ -66,11 +79,12 @@ fn verify_selection(result: &Value, repo: Repository, selection: &str) -> Result
 }
 
 fn path_selection(
-    original: &[u8],
+    mut paths: Vec<Vec<u8>>,
     max_paths: u64,
     max_bytes: u64,
 ) -> Result<(Vec<Value>, String), PatchError> {
-    let paths = changed_paths(original).map_err(|_| PatchError::Protocol)?;
+    paths.sort_unstable();
+    paths.dedup();
     let path_bytes = paths.iter().map(|p| p.len() as u64 + 1).sum::<u64>();
     if paths.is_empty() || paths.len() as u64 > max_paths || path_bytes > max_bytes {
         return Err(PatchError::Protocol);
@@ -182,6 +196,63 @@ impl Trees<'_> {
     }
 }
 
+/// The most entries one migration directory listing may hold.
+const MAX_CATALOG_ENTRIES: usize = 1000;
+
+/// Every migration path `commit` holds, read from central aq-git's tree of
+/// [`crate::delivered_ancestry::MIGRATIONS`] (task a0e401db). Used when the
+/// patch between two commits is larger than `diff.patch` serves: the two
+/// listings answer which migration numbers each side holds without reading a
+/// single blob. A commit without that directory holds no migrations. A listing
+/// aq-git truncated, or any entry outside the contract, proves nothing.
+pub async fn migration_catalog(
+    socket: &Path,
+    repo: Repository,
+    commit: &str,
+) -> Result<Vec<String>, PatchError> {
+    use crate::delivered_ancestry::MIGRATIONS;
+    if !hex40(commit) {
+        return Err(PatchError::Protocol);
+    }
+    let read = async {
+        let mut trees = Trees {
+            socket,
+            repo,
+            cache: BTreeMap::new(),
+        };
+        let directory = MIGRATIONS.trim_end_matches('/').as_bytes();
+        let Some(entry) = trees.lookup(commit, directory).await? else {
+            return Ok(Vec::new());
+        };
+        if entry.mode != "040000" {
+            return Ok(Vec::new());
+        }
+        let reply = call(
+            socket,
+            Some(repo),
+            "tree",
+            json!({"oid":typed(&entry.oid),"limit":MAX_CATALOG_ENTRIES}),
+        )
+        .await?;
+        let mut paths = Vec::new();
+        for row in entries(&reply, MAX_CATALOG_ENTRIES)? {
+            let path = path_bytes(row)?;
+            let name = path.strip_prefix(MIGRATIONS.as_bytes()).unwrap_or(&path);
+            let name = std::str::from_utf8(name).map_err(|_| PatchError::Protocol)?;
+            if name.contains('/') {
+                return Err(PatchError::Protocol);
+            }
+            if row["type"] == "blob" {
+                paths.push(format!("{MIGRATIONS}{name}"));
+            }
+        }
+        Ok(paths)
+    };
+    tokio::time::timeout(Duration::from_secs(45), read)
+        .await
+        .map_err(|_| PatchError::Unavailable)?
+}
+
 /// A complete, nonempty name-status diff identifies every path to compare.
 /// An incomplete listing or a later edit cannot establish preservation.
 pub async fn unchanged_paths(
@@ -254,17 +325,27 @@ mod tests {
     fn path_selection_requires_the_complete_raw_path_set() {
         let original =
             b"diff --git \"a/\\377\" b/a\nsimilarity index 100%\nrename from \"\\377\"\nrename to a\n";
-        let (wire, digest) = path_selection(original, 2, 4).unwrap();
+        let select = |patch: &[u8], max_paths, max_bytes| {
+            let paths = changed_paths(patch).map_err(|_| PatchError::Protocol)?;
+            path_selection(paths, max_paths, max_bytes)
+        };
+        let (wire, digest) = select(original, 2, 4).unwrap();
         assert_eq!(wire.len(), 2);
         assert_eq!(wire[0]["value"], "61");
         assert_eq!(wire[1]["value"], "ff");
         assert_eq!(digest, hex::encode(Sha256::digest([b'a', 0, 255, 0])));
-        assert!(path_selection(original, 2, 3).is_err());
-        assert!(path_selection(original, 1, 4).is_err());
-        assert!(
-            path_selection(&original[..original.len() - b"rename to a\n".len()], 2, 4).is_err()
+        assert!(select(original, 2, 3).is_err());
+        assert!(select(original, 1, 4).is_err());
+        assert!(select(&original[..original.len() - b"rename to a\n".len()], 2, 4).is_err());
+        assert!(select(b"", 2, 4).is_err());
+        // An explicit selection is sorted and deduplicated before its digest.
+        let explicit = vec![b"b".to_vec(), b"a".to_vec(), b"b".to_vec()];
+        let (wire, digest) = path_selection(explicit, 2, 4).unwrap();
+        assert_eq!(
+            (wire[0]["value"].as_str(), wire[1]["value"].as_str()),
+            (Some("61"), Some("62"))
         );
-        assert!(path_selection(b"", 2, 4).is_err());
+        assert_eq!(digest, hex::encode(Sha256::digest(b"a\0b\0")));
     }
 
     #[test]

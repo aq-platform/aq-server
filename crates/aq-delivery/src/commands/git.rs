@@ -137,6 +137,35 @@ pub trait GitPort: Send + Sync {
     ) -> Result<Value, GitFailure> {
         Err(GitFailure::protocol())
     }
+    /// Whether `ancestor` is `descendant` or one of its ancestors in the
+    /// central repository (aq-git `contains`, strict commit ancestry). A read.
+    /// An ancestor central aq-git does not have answers `object_unavailable`.
+    async fn contains(
+        &self,
+        _repo: &GitTarget,
+        _ancestor: &str,
+        _descendant: &str,
+    ) -> Result<bool, GitFailure> {
+        Err(GitFailure::protocol())
+    }
+
+    /// Publishes `reference` (under [`TASK_BRANCH_PREFIX`]) to the remote as a
+    /// fast-forward of `expected_old` only: unlike [`Self::publish_ref`] the
+    /// request carries no `update: replace`, so aq-git refuses any update the
+    /// remote ref's history does not contain. The source is the central ref at
+    /// exactly `expected_source`, or the retained checkpoint `candidate`.
+    async fn publish_fast_forward(
+        &self,
+        _operation: Uuid,
+        _repo: &GitTarget,
+        _reference: &str,
+        _expected_old: &str,
+        _expected_source: &str,
+        _candidate: Option<CheckpointCandidate<'_>>,
+    ) -> Result<RefPublication, GitFailure> {
+        Err(GitFailure::protocol())
+    }
+
     /// Syncs `reference` from the remote and pins its head (`repo.retain_ref`).
     async fn retain_ref(
         &self,
@@ -263,6 +292,19 @@ impl SocketGit {
         head: &str,
     ) -> Result<(), GitFailure> {
         self.retain_exact(repo, operation, head, None, "Retain parent source")
+            .await
+    }
+
+    /// Retain the exact commit `head` of the central pool (an empty candidate at it) under
+    /// `operation`, whose ID is the handle: a replacement's base whose original retention
+    /// handle central aq-git no longer holds. A replay answers the same candidate.
+    pub async fn retain_replacement_base(
+        &self,
+        repo: &GitTarget,
+        operation: Uuid,
+        head: &str,
+    ) -> Result<(), GitFailure> {
+        self.retain_exact(repo, operation, head, None, "Retain replacement source")
             .await
     }
 
@@ -464,6 +506,11 @@ impl RefPublication {
                 }
             }
             Some("rejected") => {
+                // Only aq-git's bounded class leaves the reply, never remote text.
+                let details = match result["rejection_class"].as_str() {
+                    Some(class) => json!({"rejection_class": super::rejection_class(class)}),
+                    None => Value::Null,
+                };
                 return Err(GitFailure {
                     code: "rejected".into(),
                     message: result["reason"]
@@ -473,7 +520,7 @@ impl RefPublication {
                         .take(256)
                         .collect(),
                     transient: false,
-                    details: Value::Null,
+                    details,
                 });
             }
             _ => return Err(GitFailure::protocol()),
@@ -547,11 +594,14 @@ impl SocketGit {
             _ => return Err(GitFailure::protocol()),
         };
         // Unknown historical/future phases stay unrecorded rather than exposing text.
-        // `intent` is aq-git's durable pre-dispatch phase: the push was not yet sent.
+        // `intent` and `lfs_range_validated` (its Git LFS range is checked, the
+        // upload may have failed) are aq-git's durable pre-dispatch phases: the
+        // push was not yet sent. It journals `dispatched` before any push.
         let phase = result["phase"].as_str().filter(|s| {
             matches!(
                 *s,
                 "intent"
+                    | "lfs_range_validated"
                     | "queued"
                     | "prepared"
                     | "dispatched"
@@ -614,10 +664,7 @@ impl SocketGit {
                     && outcome == Some("rejected")
                     && reason == Some("remote_rejected")
             })
-            .map(|s| match s {
-                "non_fast_forward" | "stale_lease" | "hook_declined" => s,
-                _ => "unknown",
-            });
+            .map(super::rejection_class);
         let receipt = if published {
             if outcome == Some("applied") {
                 json!({"outcome":"applied","target":reference,"old":params["expected_old"],"new":source_oid,
@@ -664,6 +711,56 @@ impl SocketGit {
 
 #[async_trait::async_trait]
 impl GitPort for SocketGit {
+    async fn contains(
+        &self,
+        repo: &GitTarget,
+        ancestor: &str,
+        descendant: &str,
+    ) -> Result<bool, GitFailure> {
+        let params = json!({"ancestor": sha1(ancestor)?, "descendant": sha1(descendant)?});
+        let result = self
+            .call((Uuid::new_v4(), "contains"), repo, params)
+            .await?;
+        match result["contains"].as_bool() {
+            Some(contains) if result["semantics"] == "strict_commit_ancestry_v1" => Ok(contains),
+            _ => Err(GitFailure::protocol()),
+        }
+    }
+
+    async fn publish_fast_forward(
+        &self,
+        operation: Uuid,
+        repo: &GitTarget,
+        reference: &str,
+        expected_old: &str,
+        expected_source: &str,
+        candidate: Option<CheckpointCandidate<'_>>,
+    ) -> Result<RefPublication, GitFailure> {
+        let reference = task_ref(reference)?;
+        let old = sha1(expected_old)?;
+        if candidate.is_some_and(|candidate| candidate.head != expected_source) {
+            return Err(GitFailure::protocol());
+        }
+        // No `update`: aq-git's default publication only fast-forwards the lease.
+        let params = match candidate {
+            Some(candidate) => {
+                json!({"candidate_id":candidate.id,"target":reference,"expected_old":old})
+            }
+            None => json!({"source_ref":reference,"target":reference,"expected_old":old,
+                "expected_source":sha1(expected_source)?}),
+        };
+        match self.call((operation, "publish"), repo, params).await {
+            Ok(result) => {
+                RefPublication::from_reply(&result, reference, &old, Some(expected_source))
+            }
+            Err(e) if e.code == "object_unavailable" => Ok(RefPublication::NoRef),
+            Err(e) if matches!(e.code.as_str(), "target_moved" | "source_moved") => {
+                Ok(RefPublication::Moved)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     async fn inspect_publication(
         &self,
         operation: Uuid,

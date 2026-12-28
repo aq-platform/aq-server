@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 mod deliverable;
 mod recorded_merge;
-pub use aq_delivery::result_guard::{ACTORLESS_LINEAGE, OWNER_DRAFT};
+pub use aq_delivery::result_guard::{ACTORLESS_LINEAGE, OWNER_DRAFT, PR_IN_MERGE_QUEUE};
 pub use deliverable::*;
 pub use recorded_merge::*;
 
@@ -70,6 +70,12 @@ pub trait DeliverySettlement: Send + Sync {
     }
     /// Results whose original claims and custody are held by fix-forward.
     async fn repair_holds(&self) -> Result<Vec<Uuid>> {
+        Ok(Vec::new())
+    }
+    /// Open a fresh pull request for results held `pull_request_closed`
+    /// whose task branch was republished after its only pull request closed
+    /// unmerged; returns the results whose hold that cleared.
+    async fn reopen_closed_pull_requests(&self, _now_ms: i64) -> Result<Vec<Uuid>> {
         Ok(Vec::new())
     }
 }
@@ -190,9 +196,11 @@ pub async fn settle(
             };
         }
         "work.complete" => port.complete(result).await?,
-        // A paused task gets no result back until task.resume.
+        // A paused task gets no result back until task.resume, which has the
+        // held result announced again. No catalog has a reason for a pause.
         "work.return" if aq_machine_control::holds::paused(pool, task).await => {
-            return Ok(refused("task_paused"));
+            tracing::info!(%task, %result, "work.return refused: the task is paused");
+            return Ok(refused("stale_result"));
         }
         "work.return" => {
             port.send_back(result, reason.ok_or(Error::Invalid)?)

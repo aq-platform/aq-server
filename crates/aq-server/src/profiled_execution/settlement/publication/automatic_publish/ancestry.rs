@@ -22,10 +22,8 @@ pub use aq_delivery::retained_publication::MERGE_IN_FLIGHT;
 pub(crate) use external::settle_external;
 pub use granted::PUBLICATION_IN_FLIGHT;
 pub(crate) use granted::fence_recovery_settlement;
-#[cfg(feature = "supervisor_full_access")]
 pub(crate) use granted::recovery_candidate;
 pub(in crate::profiled_execution::settlement) use retained::current_landing;
-#[cfg(feature = "supervisor_full_access")]
 pub(crate) use retained::recovery_candidate as retained_recovery_candidate;
 
 /// The owner's receipt: the exact original result it binds, the published main
@@ -79,7 +77,6 @@ pub(crate) async fn observe(
             "operation ID, exact heads and executed CI commands required".into(),
         ));
     }
-    #[cfg(feature = "supervisor_full_access")]
     if crate::stall::followthrough::RECOVERY
         .try_with(|r| r.operation != o.operation_id || r.attempt != o.attempt_id)
         .unwrap_or(false)

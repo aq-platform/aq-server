@@ -93,6 +93,12 @@ fn project_edge(
     for field in ["id", "source", "target", "edge_type", "description"] {
         value.insert(field.into(), edge.get(field).ok_or(Error::Invalid)?.clone());
     }
+    if edge["edge_type"] == "blocks" {
+        value.insert(
+            "description".into(),
+            json!(aq_human_work::dependency::why(edge)),
+        );
+    }
     value.insert("version".into(), json!(positive(&edge["version"])?));
     for (endpoint, revision) in [("source", "source_revision"), ("target", "target_revision")] {
         let endpoint_id = id(&edge[endpoint])?;

@@ -220,6 +220,7 @@ impl<'a> FrozenCommand<'a> {
         )
         .for_head(self.text("result_head"), frozen.is_some())
         .checks_only(self.request["started_by_task"].is_string())
+        .for_task(self.task())
         .with_owner(self.request["pr_head_owner_id"].as_u64())
         .with_refresh(self.request.get("refresh").map(Refresh::from_request));
         let poll = delivery

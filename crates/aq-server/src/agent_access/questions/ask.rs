@@ -150,6 +150,7 @@ fn default_checkpoint_shape(shape: &QuestionShape) -> QuestionShape {
         option_id: id.into(),
         label: label.into(),
         checkpoint_action: Some(action),
+        workspace_approval: None,
     });
     QuestionShape {
         options: Some(options.into()),

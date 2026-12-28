@@ -251,6 +251,7 @@ fn recovery_capacity_and_summary_match_journal_union() {
     let node = uuid::Uuid::from_u128(1);
     let boot = uuid::Uuid::from_u128(2);
     let report = SlotAvailabilityReport {
+        recovery_incidents: Vec::new(),
         node_id: node,
         boot_id: boot,
         observed_at_ms: 1_000,
@@ -259,6 +260,7 @@ fn recovery_capacity_and_summary_match_journal_union() {
                 slot,
                 code: "local_recovery".into(),
                 since_ms: 500,
+                identity: None,
             })
             .collect(),
     };

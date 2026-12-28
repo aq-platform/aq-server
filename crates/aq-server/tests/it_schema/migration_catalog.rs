@@ -217,7 +217,7 @@ async fn delivery_holds_upgrade_from_the_previous_migration() {
     assert_eq!(version(&pool).await, STATE_FORMAT_VERSION.to_string());
     let tables: Vec<String> = sqlx::query_scalar(
         "SELECT tablename FROM pg_tables WHERE schemaname='public'
-         AND tablename IN ('delivery_admission_holds','delivery_admission_releases','delivery_approved_merge_dispatches')
+         AND tablename IN ('delivery_admission_holds','delivery_admission_releases','delivery_admission_withdrawals','delivery_approved_merge_dispatches')
          ORDER BY tablename",
     )
     .fetch_all(&pool)
@@ -228,6 +228,7 @@ async fn delivery_holds_upgrade_from_the_previous_migration() {
         [
             "delivery_admission_holds",
             "delivery_admission_releases",
+            "delivery_admission_withdrawals",
             "delivery_approved_merge_dispatches"
         ]
     );
@@ -290,6 +291,82 @@ async fn stall_replacement_ceiling_upgrade_adds_the_default_and_keeps_the_silenc
 }
 
 #[tokio::test]
+async fn stopped_attempt_report_limit_upgrade_adds_the_default_and_keeps_the_other_limits() {
+    use aq_server::test_support::{TestDb, migrate_profile, migration};
+    let limit = migration("stopped_attempt_report_limit");
+    let db = TestDb::create().await;
+    let pool = db.pool().await;
+    migrate_profile(&pool, limit - 1).await.unwrap();
+    sqlx::query("INSERT INTO stall_settings(singleton,value) VALUES(true,'{\"harness_silence_secs\":21600,\"replacement_ceiling\":2}')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    migrate_profile(&pool, limit).await.unwrap();
+    let value: serde_json::Value =
+        sqlx::query_scalar("SELECT value FROM stall_settings WHERE singleton")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({"harness_silence_secs": 21600, "replacement_ceiling": 2,
+            "report_overdue_secs": 1800})
+    );
+}
+
+#[tokio::test]
+async fn execution_deadline_reports_upgrade_adds_the_notice_default_and_keeps_the_other_limits() {
+    use aq_server::test_support::{TestDb, migrate_profile, migration};
+    let reports = migration("execution_deadline_reports");
+    let db = TestDb::create().await;
+    let pool = db.pool().await;
+    migrate_profile(&pool, reports - 1).await.unwrap();
+    sqlx::query("INSERT INTO stall_settings(singleton,value) VALUES(true,'{\"harness_silence_secs\":21600,\"report_overdue_secs\":0}')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    migrate_profile(&pool, reports).await.unwrap();
+    let value: serde_json::Value =
+        sqlx::query_scalar("SELECT value FROM stall_settings WHERE singleton")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({"harness_silence_secs": 21600, "report_overdue_secs": 0,
+            "deadline_notice_secs": 900})
+    );
+}
+
+#[tokio::test]
+async fn stall_ladder_limits_upgrade_adds_the_defaults_and_keeps_stored_fields() {
+    use aq_server::test_support::{TestDb, migrate_profile, migration};
+    let limits = migration("stall_ladder_limits");
+    let db = TestDb::create().await;
+    let pool = db.pool().await;
+    migrate_profile(&pool, limits - 1).await.unwrap();
+    let stored = serde_json::json!({"harness_silence_secs": 21600, "replacement_ceiling": 2});
+    sqlx::query("INSERT INTO stall_settings(singleton,value) VALUES(true,$1)")
+        .bind(&stored)
+        .execute(&pool)
+        .await
+        .unwrap();
+    migrate_profile(&pool, limits).await.unwrap();
+    let value: serde_json::Value =
+        sqlx::query_scalar("SELECT value FROM stall_settings WHERE singleton")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let mut expected = serde_json::json!({"evidence_window_secs": 900, "grace_secs": 300,
+        "nudge_limit": 2, "nudge_backoff_secs": 300, "max_deferrals": 3,
+        "notify_grace_secs": 600, "stop_confirm_secs": 300, "long_check_secs": 3600});
+    for (field, kept) in stored.as_object().unwrap() {
+        expected[field] = kept.clone();
+    }
+    assert_eq!(value, expected);
+}
+
+#[tokio::test]
 async fn scoped_upgrade_keeps_all_changes_in_the_store_transaction() {
     use aq_server::test_support::{TestDb, migrate_profile, migration};
     let before = migration("stall_settings") - 1;
@@ -344,4 +421,67 @@ async fn results_feed_upgrade_starts_empty_and_reopens() {
         .await
         .unwrap();
     assert!(migrate_profile(&pool, HIGHLIGHTS_FORMAT).await.is_err());
+}
+
+/// Task d4894acd: source approvals committed before the refs-only record keep
+/// results admitted before them publishable once the migration has run. A
+/// branch change in between is not backfilled and still fences them.
+#[tokio::test]
+async fn source_approvals_before_the_upgrade_are_recorded_as_refs_only() {
+    use aq_server::test_support::{TestDb, migrate_profile, migration};
+    use serde_json::json;
+    use uuid::Uuid;
+    let before = migration("repository_binding_ref_changes") - 1;
+    let db = TestDb::create().await;
+    let pool = db.pool().await;
+    migrate_profile(&pool, before).await.unwrap();
+    let (actor, project, repository) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO users(id,email,role,created_at) VALUES($1,'refs@localhost','owner',now())",
+    )
+    .bind(actor)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let binding = |generation: i64, target: &str| {
+        json!({"name":"refs","repository_id":repository,"repository_binding_generation":generation,
+            "publication":{"target":target}})
+    };
+    sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation) VALUES($1,4,$2,1,'{}')")
+        .bind(project).bind(binding(5, "refs/heads/release")).execute(&pool).await.unwrap();
+    // Revision 2: an approval; 3: a branch change; 4: a missing branch whose
+    // approval was restored (two generations).
+    for (revision, generation, target) in [
+        (1, 1, "refs/heads/main"),
+        (2, 2, "refs/heads/main"),
+        (3, 3, "refs/heads/release"),
+        (4, 5, "refs/heads/release"),
+    ] {
+        sqlx::query("INSERT INTO project_execution_binding_history(project_id,revision,record,actor_id,created_at_ms) VALUES($1,$2,$3,$4,$5)")
+            .bind(project).bind(revision as i64)
+            .bind(json!({"revision":revision,"binding":binding(generation, target)}))
+            .bind(actor).bind(1000 + revision as i64).execute(&pool).await.unwrap();
+    }
+    let refs = |revision: i64, generation: i64, disposition: &str| {
+        json!({"operation_id":Uuid::new_v4(),"project_id":project,"revision":revision,
+            "repository_binding_generation":generation,"allowed_refs":["refs/heads/main"],
+            "allowed_targets":["refs/heads/main"],"disposition":disposition,"refusal":null})
+    };
+    let branch = json!({"operation_id":Uuid::new_v4(),"project_id":project,"revision":3,
+        "branch":"release","target":"refs/heads/release","previous_target":"refs/heads/main",
+        "repository_binding_generation":3,"previous_generation":2,"disposition":"changed",
+        "allowed_refs":[],"allowed_targets":[]});
+    for response in [refs(2, 2, "changed"), branch, refs(4, 5, "refused")] {
+        sqlx::query("INSERT INTO project_execution_operations(actor_id,operation_id,payload_digest,response) VALUES($1,$2,repeat('a',64),$3)")
+            .bind(actor).bind(Uuid::new_v4()).bind(response).execute(&pool).await.unwrap();
+    }
+    migrate_profile(&pool, STATE_FORMAT_VERSION).await.unwrap();
+    let recorded: Vec<(i64, Uuid)> = sqlx::query_as(
+        "SELECT generation,project_id FROM repository_binding_ref_changes WHERE repository_id=$1 ORDER BY generation",
+    )
+    .bind(repository)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(recorded, [(2, project), (4, project), (5, project)]);
 }

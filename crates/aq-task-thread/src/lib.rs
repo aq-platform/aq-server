@@ -103,6 +103,10 @@ fn omission_note(omitted: [usize; 3], more_comments: bool) -> String {
     note
 }
 
+/// The sandbox may not ship the `aq` CLI, so the footer names the channel
+/// route the CLI itself uses (`POST /api/v1/commands/{name}`).
+const CHANNEL_FALLBACK: &str = "Without the `aq` CLI on PATH, run a command through the channel: `curl -sS --unix-socket \"${AQ_CHANNEL#unix:}\" -H 'Content-Type: application/json' -d '{\"params\":{...}}' http://aq/api/v1/commands/<name>`.";
+
 impl Thread {
     fn is_empty(&self) -> bool {
         self.comments.is_empty()
@@ -116,7 +120,9 @@ impl Thread {
             "\n\nFor more, use `aq comment list`, `aq question show <decision_id>` and `aq message inbox`.",
         );
         if !self.commands.is_empty() {
-            footer.push_str("\n\nThe `aq` command is available. Commands this attempt may run (`aq commands`):\n");
+            footer.push_str("\n\n");
+            footer.push_str(CHANNEL_FALLBACK);
+            footer.push_str("\nCommands this attempt may run (`aq commands`):\n");
             footer.push_str(&self.commands.join(", "));
         }
         footer

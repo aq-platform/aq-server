@@ -4,16 +4,65 @@ use aq_selection::AuthorizedCredential;
 use serde::Serialize;
 use std::collections::BTreeMap;
 /// `-2` added each account's `profiles` (per-profile `needs_reload` state);
-/// every `-1` field is unchanged, so a `-1` reader keeps working.
-pub const CONTRACT: &str = "human-provider-accounts-2";
+/// `-3` added `sign_in` to each account and profile and the top-level
+/// `sign_in_fresh_for_ms`. Every older field is unchanged, so a `-1` or `-2`
+/// reader keeps working.
+pub const CONTRACT: &str = "human-provider-accounts-3";
 #[derive(Debug, Serialize)]
 pub struct Accounts {
     pub schema_version: u32,
     pub contract: &'static str,
     pub source: &'static str,
     pub server_time_ms: u64,
+    /// How long acceptance evidence counts as `verified` (each `sign_in`
+    /// also carries its own `fresh_until_ms`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign_in_fresh_for_ms: Option<u64>,
     pub revision: Option<u64>,
     pub accounts: Vec<Account>,
+}
+/// Sets the sign-in state of one credential profile (`credential` is
+/// `id@version`, at `revision`). A profile that is not in the inventory is
+/// left out. Call [`summarize_sign_in`] after the last profile.
+pub fn set_sign_in(
+    accounts: &mut Accounts,
+    (provider, account_reference): (&str, &str),
+    (credential, revision): (&str, u64),
+    sign_in: super::SignIn,
+) {
+    let profile = accounts
+        .accounts
+        .iter_mut()
+        .filter(|a| a.provider == provider && a.account_reference == account_reference)
+        .flat_map(|a| a.profiles.iter_mut())
+        .find(|p| p.credential == credential && p.revision == revision);
+    if let Some(profile) = profile {
+        profile.sign_in = Some(sign_in);
+    }
+}
+/// Each account's `sign_in` from its enabled profiles (all of them when none
+/// is enabled): the first `needs_reload`, else the `verified` one with the
+/// newest evidence, else the first profile's `unknown`.
+pub fn summarize_sign_in(accounts: &mut Accounts) {
+    for account in &mut accounts.accounts {
+        let enabled: Vec<_> = account.profiles.iter().filter(|p| p.enabled).collect();
+        let profiles = if enabled.is_empty() {
+            account.profiles.iter().collect()
+        } else {
+            enabled
+        };
+        let states: Vec<super::SignIn> = profiles.iter().filter_map(|p| p.sign_in).collect();
+        account.sign_in = states
+            .iter()
+            .find(|s| s.state == "needs_reload")
+            .or_else(|| {
+                (states.iter())
+                    .filter(|s| s.state == "verified")
+                    .max_by_key(|s| s.evidence_at_ms)
+            })
+            .or(states.first())
+            .copied();
+    }
 }
 /// Marks one credential profile (`credential` is `id@version`, at
 /// `revision`) as needing a reload, and its account with it: neither is
@@ -68,6 +117,7 @@ pub fn project(
                     credential_profiles: 0,
                     login_state: None,
                     profiles: Vec::new(),
+                    sign_in: None,
                 });
             account.enabled |= credential.enabled;
             account.provisionable |= credential.enabled && credential.provisionable;
@@ -85,14 +135,16 @@ pub fn project(
                 provisionable: credential.enabled && credential.provisionable,
                 needs_reload: false,
                 rejection: None,
+                sign_in: None,
             });
         }
     }
     Accounts {
-        schema_version: 2,
+        schema_version: 3,
         contract: CONTRACT,
         source: "startup_configuration",
         server_time_ms,
+        sign_in_fresh_for_ms: None,
         revision,
         accounts: accounts.into_values().collect(),
     }
@@ -101,6 +153,7 @@ pub fn project(
 mod tests {
     use super::*;
     use aq_selection::{ArtifactRef, AuthorizedCredential, Text};
+    use serde_json::Value;
 
     fn credential(
         provider: &str,
@@ -135,6 +188,7 @@ mod tests {
             provisionable: enabled && provisionable,
             needs_reload: false,
             rejection: None,
+            sign_in: None,
         }
     }
     #[test]
@@ -154,7 +208,7 @@ mod tests {
             5,
         );
         let fresh = serde_json::to_value(&page).unwrap();
-        assert_eq!(fresh["contract"], "human-provider-accounts-2");
+        assert_eq!(fresh["contract"], "human-provider-accounts-3");
         assert_eq!(
             fresh["accounts"][0]["profiles"][0],
             serde_json::json!({"credential":"profile@1","id":"profile","version":"1",
@@ -199,6 +253,74 @@ mod tests {
         assert_eq!(value["accounts"].as_array().unwrap().len(), 1);
     }
     #[test]
+    fn sign_in_is_set_per_profile_and_summarized_per_account() {
+        let mut second = credential("openai", "team", true, true);
+        second.profile.id = Text::new("second").unwrap();
+        let mut disabled = credential("openai", "team", false, true);
+        disabled.profile.id = Text::new("off").unwrap();
+        let mut page = project(
+            Some(1),
+            &[credential("openai", "team", true, true), second, disabled],
+            5,
+        );
+        let state = |state, reason, at| crate::SignIn {
+            state,
+            reason,
+            evidence_at_ms: at,
+            fresh_until_ms: at.map(|at| at + 10),
+        };
+        let team = ("openai", "team");
+        set_sign_in(
+            &mut page,
+            team,
+            ("profile@1", 1),
+            state("verified", None, Some(3)),
+        );
+        set_sign_in(
+            &mut page,
+            team,
+            ("second@1", 1),
+            state("unknown", Some("not_validated"), None),
+        );
+        set_sign_in(
+            &mut page,
+            team,
+            ("off@1", 1),
+            state("needs_reload", Some("invalid_grant"), Some(4)),
+        );
+        // Unknown profile or revision: nothing is set.
+        set_sign_in(
+            &mut page,
+            team,
+            ("profile@1", 2),
+            state("unknown", Some("no_login"), None),
+        );
+        summarize_sign_in(&mut page);
+        let value = serde_json::to_value(&page).unwrap();
+        let account = &value["accounts"][0];
+        assert_eq!(account["profiles"][0]["sign_in"]["state"], "verified");
+        assert_eq!(account["profiles"][0]["sign_in"]["reason"], Value::Null);
+        assert_eq!(account["profiles"][1]["sign_in"]["reason"], "not_validated");
+        // A disabled profile's refusal does not decide an enabled account.
+        assert_eq!(
+            account["sign_in"],
+            serde_json::json!({"state": "verified", "reason": null,
+                "evidence_at_ms": 3, "fresh_until_ms": 13})
+        );
+        set_sign_in(
+            &mut page,
+            team,
+            ("second@1", 1),
+            state("needs_reload", Some("refresh_token_reused"), Some(6)),
+        );
+        summarize_sign_in(&mut page);
+        let account = &page.accounts[0];
+        assert_eq!(
+            account.sign_in.unwrap().reason,
+            Some("refresh_token_reused")
+        );
+    }
+    #[test]
     fn accounts_are_bounded_deduplicated_and_never_claim_provider_authentication() {
         let credentials = vec![
             credential("openai", "team", true, false),
@@ -218,6 +340,7 @@ mod tests {
                 credential_profiles: 1,
                 login_state: None,
                 profiles: vec![profile(false, false)],
+                sign_in: None,
             }
         );
         assert_eq!(
@@ -230,6 +353,7 @@ mod tests {
                 credential_profiles: 2,
                 login_state: None,
                 profiles: vec![profile(true, false), profile(true, true)],
+                sign_in: None,
             }
         );
         let value = serde_json::to_value(page).unwrap();

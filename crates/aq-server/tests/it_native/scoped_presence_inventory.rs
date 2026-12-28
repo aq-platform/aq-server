@@ -10,6 +10,8 @@ use presence_fixture::{Case, definition, setup};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+mod capability_refresh;
+
 #[test]
 fn exhausted_database_pool_is_retryable_not_internal() {
     use axum::response::IntoResponse;

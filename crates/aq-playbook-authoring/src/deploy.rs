@@ -67,10 +67,7 @@ pub trait Server: Host + Deployer {
     /// The catalog this server uses for this source.
     fn catalog(&self, source: &crate::SourceRecord) -> Result<aq_playbooks_model::Registry> {
         if source.id == crate::builtin::ROUTING && self.routing_host10().is_some() {
-            let registry = crate::request::catalog_2_3()?;
-            #[cfg(feature = "scoped_playbooks")]
-            let registry = aq_playbook_host::project_facts::extend(registry);
-            return Ok(registry);
+            return crate::request::host10_routing_catalog();
         }
         crate::request::pinned_catalog(source)
     }

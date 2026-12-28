@@ -411,6 +411,10 @@ pub trait GitHubAdapter: Send + Sync {
     ) -> GitHubResult<PullRequest> {
         self.open_or_find_after(repo, branches, text, retired).await
     }
+    /// Replace the description of pull request `pr` with `body`.
+    async fn describe(&self, _repo: &GitHubRepository, _pr: u64, _body: &str) -> GitHubResult<()> {
+        Err(GitHubApiError::Unconfigured)
+    }
     /// Mark a draft pull request ready for review; a ready one stays ready.
     async fn ready_for_review(&self, _repo: &GitHubRepository, _pr: u64) -> GitHubResult<()> {
         Err(GitHubApiError::Unconfigured)

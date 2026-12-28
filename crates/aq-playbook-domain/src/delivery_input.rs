@@ -1,10 +1,12 @@
 //! What a task gives its agent (catalog 2.13.0 `input_revision`): its title,
 //! description and acceptance criteria, the tasks it depends on and their
-//! states, its workspace grants, the comments owners and supervisors wrote on
-//! it and the owner questions answered for it. Its digest is recorded when an
+//! states, its workspace grants (repositories and the commit each is pinned
+//! at, services, those it was created with), the comments marked as input and
+//! the owner questions answered for it. Its digest is recorded when an
 //! attempt is offered (`profiled_launches.input_revision`) and read again by
 //! delivery, so that a playbook can tell a result made without some input
-//! from one whose task has nothing new. An agent's own comment is not input.
+//! from one whose task has nothing new. A status note or an agent's own
+//! comment is not input.
 use crate::Result;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
@@ -45,15 +47,21 @@ pub async fn revision(
     node: &Value,
     blockers: &[(String, String)],
 ) -> Result<String> {
+    // `task_workspace_git_grants` is left out: each attempt writes its own after its offer
+    // records this digest, so it would make every attempt look like new input. What it copies,
+    // the pinned commit of each source, is here instead.
     let recorded: Value = sqlx::query_scalar(
         "SELECT jsonb_build_object(
            'comments',COALESCE((SELECT jsonb_agg(jsonb_build_array(c.comment_id,c.revision) ORDER BY c.comment_id)
-              FROM task_comments c WHERE c.task_id=$1 AND c.author_kind IN ('owner','supervisor')
-              AND c.deleted_at IS NULL),'[]'::jsonb),
+              FROM task_comments c WHERE c.task_id=$1 AND c.input AND c.deleted_at IS NULL),'[]'::jsonb),
            'answers',COALESCE((SELECT jsonb_agg(q.decision_id ORDER BY q.decision_id)
               FROM question_decisions q WHERE q.task_id=$1 AND q.state='answered'),'[]'::jsonb),
-           'grants',COALESCE((SELECT jsonb_agg(jsonb_build_array(s.target_project_id,s.access,s.state)
-              ORDER BY s.target_project_id) FROM task_workspace_sources s WHERE s.task_id=$1),'[]'::jsonb))",
+           'grants',COALESCE((SELECT jsonb_agg(jsonb_build_array(s.target_project_id,s.access,s.state,s.commit_oid)
+              ORDER BY s.target_project_id) FROM task_workspace_sources s WHERE s.task_id=$1),'[]'::jsonb))
+         || jsonb_strip_nulls(jsonb_build_object(
+           'services',(SELECT jsonb_agg(s.service ORDER BY s.service)
+              FROM task_workspace_services s WHERE s.task_id=$1),
+           'creation',(SELECT c.requirements FROM task_workspace_creations c WHERE c.task_id=$1)))",
     )
     .bind(task)
     .fetch_one(db)

@@ -81,6 +81,11 @@ again. Follow them in interactive sessions and in AQ task sessions.
   migrations are also serialized across processes by an advisory lock
   (`test_support::migration_slot`), because concurrent fresh migrations
   overflow PostgreSQL's shared lock table (error 53200).
+- **No test asserts how long something took.** `assert!(started.elapsed() <
+  limit)` fails on a busy machine, not on wrong code. Wait on a condition, or
+  pause the clock (`#[tokio::test(start_paused = true)]`) and `assert_eq!` the
+  exact time. `python3 scripts/check-timing-assertions.py` refuses such an
+  assert in CI; a wait loop (`if started.elapsed() < RUN_TIMEOUT`) passes.
 - **Doctests** are not run by nextest. CI runs `cargo test --workspace --doc`.
 - **Process-wide state is shared by a whole group under `cargo test`.** The
   modules of one binary run as threads of one process, so a `static`, an
@@ -116,6 +121,9 @@ matters.
 Numbers in `crates/aq-server/migrations/` must be unique and gap-free. Use
 a provisional number while developing. Follow the
 [database migration conventions](docs/development.md#database-migrations).
+A pull request's CI jobs number the branch's migrations after the
+base's newest in their own checkout, so main taking your number fails no check;
+delivery assigns the final number when the result lands.
 Tests name a migration by its description, never its number:
 `aq_server::test_support::migration("stall_settings")` returns the number, so
 a renumbered migration needs no test edit.
@@ -147,7 +155,7 @@ a renumbered migration needs no test edit.
 | Each image or smoke job (`smoke`, `execution-smoke`, `recovery-smoke`, `update-lifecycle`, `checkpoint-runtime`, `checkpoint-handoff`) | 15 min |
 | Whole workflow (critical path, push to last green job) | 20 min |
 
-**The server selects merge-queue tests from the combined diff against protected main.** Operations Markdown changes skip Rust and image suites. Changes confined to named integration-test directories run those domain binaries and the feature configurations. Delivery and supervisor inbox changes in the paths listed in `scripts/ci-scope.py` run all Rust suites and skip the six image and lifecycle exercises. Mixed changes take the broader scope. Unknown paths, deleted files, and changes to CI or shared fixtures get full queue coverage. Pull requests keep the fast gate. Manual CI runs always exercise the full suite. A push to main runs only what the merge queue did not run on that exact commit (`queue_left` in `scripts/ci-scope.py`), so the deploy does not wait for the same tests twice: nothing after a full queue run, the six image and lifecycle exercises after a queue run that skipped only those. After any other scoped queue run, or when the queue run cannot be read, the push runs everything. Run affected tests locally before handing off.
+**The server selects merge-queue tests from the combined diff against protected main.** Operations Markdown changes skip Rust and image suites. Changes confined to named integration-test directories run those domain binaries and the feature configurations. Delivery and supervisor inbox changes in the paths listed in `scripts/ci-scope.py` run all Rust suites and skip the six image and lifecycle exercises. Mixed changes take the broader scope. Unknown paths, deleted files, and changes to CI or shared fixtures get full queue coverage. Pull requests keep the fast gate, which includes the it_server `commands::` route/command audit with the published image features and with default features (in `tests (published image features)`). Manual CI runs always exercise the full suite. A push to main runs only what the merge queue did not run on that exact commit (`queue_left` in `scripts/ci-scope.py`), so the deploy does not wait for the same tests twice: nothing after a full queue run, the six image and lifecycle exercises after a queue run that skipped only those. After any other scoped queue run, or when the queue run cannot be read, the push runs everything. Run affected tests locally before handing off.
 
 The `tests` check is a fan-out of jobs in `ci.yml`, and the `tests` job at the
 end is the one aggregate check (it fails unless every job below succeeded):

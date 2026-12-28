@@ -117,6 +117,13 @@ impl Pending {
                 self.publication_at,
                 limits.digest_operation_running_ms,
             ),
+            (_, Some(aq_delivery::queue_lock::PR_IN_MERGE_QUEUE), _) => (
+                Stage::Publication,
+                aq_delivery::queue_lock::PR_IN_MERGE_QUEUE,
+                "merge_queue",
+                self.publication_at,
+                limits.digest_operation_running_ms,
+            ),
             (_, _, Some("delivery_indeterminate")) => (
                 Stage::Publication,
                 "delivery_indeterminate",

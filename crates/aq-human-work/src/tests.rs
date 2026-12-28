@@ -364,13 +364,15 @@ fn a_task_hold_makes_an_active_task_held_with_its_reason() {
 fn blockers_read_live_incoming_blocks_edges() {
     let (t, b, gone) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
     let ctx = json!({"nodes":[{"id":b,"deleted":false,"title":"First","task_state":"completed"}],
-        "edges":[{"id":Uuid::new_v4(),"edge_type":"blocks","deleted":false,"source":b,"target":t},
+        "edges":[{"id":Uuid::new_v4(),"edge_type":"blocks","deleted":false,"source":b,"target":t,"description":"New API"},
             {"id":Uuid::new_v4(),"edge_type":"blocks","deleted":false,"source":gone,"target":t},
             {"id":Uuid::new_v4(),"edge_type":"blocks","deleted":true,"source":b,"target":t},
             {"id":Uuid::new_v4(),"edge_type":"references","deleted":false,"source":b,"target":t}]});
     let found = blockers(&ctx, t).unwrap();
     let satisfied: Vec<_> = found.iter().map(|e| &e["satisfied"]).collect();
     assert_eq!(satisfied, [&json!(true), &Value::Null]);
+    assert_eq!(found[0]["why"], "New API");
+    assert_eq!(found[1]["why"], "unspecified");
     assert!(blockers(&json!({}), t).is_none());
 }
 
@@ -776,11 +778,24 @@ fn counts_and_edges_use_decimal_wire_forms() {
     let e = json!({"id":"e","source":"s","target":"t","edge_type":"blocks","description":null,
         "version":2,"source_revision":null,"target_revision":3});
     let p = edge(&e).unwrap();
+    assert_eq!(p["description"], "unspecified");
     assert_eq!(
         [&p["version"], &p["source_revision"], &p["target_revision"]],
         [&json!("2"), &Value::Null, &json!("3")]
     );
     assert!(edge(&json!({"version":0})).is_none());
+}
+
+#[test]
+fn graph_creation_records_the_stated_dependency_or_defaults_to_ordering() {
+    let mut dependency: task_graph::Dependency = serde_json::from_value(json!({
+        "id":Uuid::new_v4(),"source":Uuid::new_v4(),"target":Uuid::new_v4()
+    }))
+    .unwrap();
+    assert_eq!(dependency.operation()["description"], "ordering only");
+    dependency.why = Some("Published SDK".into());
+    assert_eq!(dependency.operation()["description"], "Published SDK");
+    assert!(!crate::dependency::valid(Some(" ")));
 }
 
 #[test]
@@ -852,6 +867,37 @@ fn closed_launch_shows_the_owner_and_the_event_that_can_release_it() {
     let stopped = crate::holds::recovery_reason(attempt, Some("stopped"), None, false).unwrap();
     assert_eq!(stopped["blocker_owner"], "aq_scheduler");
     assert!(crate::holds::recovery_reason(attempt, Some("stopped"), None, true).is_none());
+    // Settled, the attempt only waits for a poll; every wake is a published one.
+    let settled = crate::holds::settled_reason(attempt);
+    assert_eq!(settled["wake_condition"], "worker_poll");
+    let schema: Value =
+        serde_json::from_str(include_str!("../../../protocol/human-graph/v1/schema.json")).unwrap();
+    let wait = &schema["components"]["schemas"]["HumanAttemptRecoveryWait"]["properties"];
+    for reason in [&stopped, &settled] {
+        let wakes = wait["wake_condition"]["enum"].as_array().unwrap();
+        assert!(wakes.contains(&reason["wake_condition"]), "{reason}");
+    }
+    // The server's typed outcome hands the lineage to the project supervisor.
+    let not_found = crate::holds::source_not_found_reason(attempt);
+    assert_eq!(not_found["code"], "stopped_source_not_found");
+    assert_eq!(not_found["blocker_owner"], "project_supervisor");
+    let stopped_hold =
+        Hold::from_authority(attempt, &authority("finished", "stopped", Value::Null));
+    let result = readiness(
+        Some("active"),
+        Some(&stopped_hold),
+        Some(not_found),
+        TaskDependencies::new(vec![], true),
+    );
+    assert_eq!(result["state"], "held", "{result}");
+    assert!(
+        result["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["code"] == "stopped_source_not_found"),
+        "{result}"
+    );
 }
 
 #[test]
@@ -898,6 +944,35 @@ fn exhausted_delivery_names_the_retry_owner_and_original_result() {
     assert_eq!(reason["result_id"], json!(result));
     assert_eq!(reason["blocker_owner"], "project_owner");
     assert_eq!(reason["wake_condition"], "owner_retry_authorized");
+}
+
+#[test]
+fn a_delivery_hold_names_only_owners_and_wakes_of_the_published_schema() {
+    let schema: Value =
+        serde_json::from_str(include_str!("../../../protocol/human-graph/v1/schema.json")).unwrap();
+    let published = &schema["components"]["schemas"]["HumanHoldReason"]["properties"];
+    let stopped = Hold::from_authority(
+        Uuid::new_v4(),
+        &authority("finished", "stopped", Value::Null),
+    );
+    for reason in [
+        "owner_draft",
+        "actorless_lineage",
+        "returns_exhausted",
+        "publication_stuck",
+        "publication_refused",
+        "publish_conflict",
+    ] {
+        let shown = delivery_hold(&stopped, Uuid::new_v4(), reason, None);
+        for field in ["blocker_owner", "wake_condition"] {
+            let allowed = published[field]["enum"].as_array().unwrap();
+            assert!(
+                allowed.contains(&shown[field]),
+                "{reason}: {}",
+                shown[field]
+            );
+        }
+    }
 }
 
 #[test]

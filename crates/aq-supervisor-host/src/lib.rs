@@ -4,7 +4,6 @@ pub mod credentials;
 pub mod github;
 pub mod internal;
 pub mod mcp;
-#[cfg(feature = "supervisor_full_access")]
 pub mod repo;
 
 #[path = "session/service.rs"]

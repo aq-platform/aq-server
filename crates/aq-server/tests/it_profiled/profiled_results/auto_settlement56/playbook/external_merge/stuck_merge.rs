@@ -368,7 +368,10 @@ async fn verified_external_merge_supersedes_policy_hold_with_audit() {
     );
 }
 
-async fn external_settlement(c: &Case, request: &Value) -> (axum::http::StatusCode, Value) {
+pub(super) async fn external_settlement(
+    c: &Case,
+    request: &Value,
+) -> (axum::http::StatusCode, Value) {
     use axum::{
         body::{Body, to_bytes},
         http::Request,

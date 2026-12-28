@@ -8,6 +8,32 @@ use serde::{Deserialize, Serialize};
 pub struct BalancingSnapshot {
     pub policy: BalancingPolicy,
     pub providers: Vec<ProviderMeasurement>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub result_quality: Vec<ResultQuality>,
+}
+
+/// Reviewed success claims for one exact composition on the selected level.
+#[derive(JsonSchema, Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResultQuality {
+    pub provider: String,
+    pub harness: String,
+    pub model: String,
+    pub native_reasoning: String,
+    pub reviewed: u64,
+    pub partial: u64,
+}
+impl ResultQuality {
+    pub(crate) fn matches(&self, choice: &crate::ConcreteChoice) -> bool {
+        self.provider == choice.provider
+            && self.harness == choice.harness
+            && self.model == choice.model
+            && self.native_reasoning == choice.native_reasoning
+    }
+
+    pub(crate) fn partial_rate(&self) -> f64 {
+        self.partial.min(self.reviewed) as f64 / self.reviewed.max(1) as f64
+    }
 }
 #[derive(JsonSchema, Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -104,6 +130,8 @@ pub struct ScoreTrace {
     pub hard_ceiling_percent: u32,
     pub stale_after_ms: u64,
     pub score: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_quality: Option<ResultQuality>,
     /// Present only for an account with an owner credit preference. `Active`
     /// lifts the hard ceiling and ranks the account ahead of the others.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -151,6 +179,7 @@ impl ProviderMeasurement {
             hard_ceiling_percent: policy.hard_ceiling_percent,
             stale_after_ms: policy.stale_after_ms,
             score: 0.0,
+            result_quality: None,
             credit_preference,
         }
     }

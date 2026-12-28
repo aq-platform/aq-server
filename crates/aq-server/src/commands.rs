@@ -227,6 +227,25 @@ async fn discover(
             }
         }
     }
+    // `?name=NAME`: only that command, with this caller's published route and
+    // params schema, so a client describes it from the server that lists it
+    // rather than from a registry compiled into the client (task dde1c08d).
+    if let Some(name) = q.get("name") {
+        let actions = crate::dashboard_api::actions::existing::schemas();
+        for key in ["commands", "unavailable"] {
+            if let Some(entries) = body[key].as_array_mut() {
+                entries.retain(|entry| entry["name"] == name.as_str());
+            }
+        }
+        if let (Some(spec), Some(principal), Some(entry)) = (
+            registry().get(name),
+            c.principal(),
+            body["commands"].get_mut(0),
+        ) && let Some(published) = registry::route_entry(spec, principal, actions.schemas())
+        {
+            entry["published"] = published;
+        }
+    }
     (StatusCode::OK, [("Cache-Control", "no-store")], Json(body)).into_response()
 }
 /// `POST /api/v1/commands/{name}`.

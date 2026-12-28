@@ -76,6 +76,9 @@ fn action(reason: &str) -> &'static str {
         "stopped_claim" => {
             "Recover stop, source and effect receipts from the original attempt. Verify delivery or the existing disposition before replacing it."
         }
+        "pr_branch_in_merge_queue" => {
+            "Delivery sent no push: the task's pull request is in the merge queue at an older head and GitHub refuses pushes to its branch. Compare the queued head with the new result named in the hold detail. If the new result supersedes it, run pull_request.dequeue for the pull request or result.publication.redispatch for the result; delivery then publishes and re-enqueues through the normal checks. Otherwise leave the queued head to merge."
+        }
         "publication_host_refused" | "publication_stuck" => {
             "Inspect the existing publication operation and target. Reconcile its receipt before considering redispatch."
         }

@@ -305,8 +305,9 @@ async fn setup_lfs_with(delivery: bool) -> Lfs {
         }
         native_offer::assembled(&case).await;
     }
-    let mut prepared = setup_from(case, offered.expect("the LFS source must be offered")).await;
-    prepared.case.env.env.state.clock = Arc::new(chrono::Utc::now);
+    // Keep the preparation fixture's clock so reads and retries exercise
+    // custody within the same assignment lifetime. The Git peer keeps wall time.
+    let prepared = setup_from(case, offered.expect("the LFS source must be offered")).await;
     Lfs {
         actual: Actual {
             prepared,
@@ -467,7 +468,7 @@ async fn lfs_asset_reaches_node_exactly_offline_and_refuses_wrong_scope() {
     }
     std::fs::write(&file, &original).unwrap();
     let (status, _, body) = f.get(&path, true).await;
-    assert_eq!(status, 200);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
     assert!(body == f.asset);
 
     // Revoked source access: the project binding is disabled.
@@ -518,7 +519,7 @@ async fn lfs_backups_keep_exact_bytes_until_the_final_reference_across_restart()
     assert_eq!(receipt.2, 1);
 
     // Two independent backups share the object; each holds its own handle.
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = (state.clock)().timestamp_millis();
     let capture = |backup: Uuid, operation: Uuid| {
         json!({"operation_id":operation,
         "backup_id":backup,"task_id":task,"expires_at_ms":now + 3_600_000})

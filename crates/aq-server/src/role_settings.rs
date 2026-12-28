@@ -88,9 +88,8 @@ async fn write(
         );
     }
     if saved.is_ok() {
-        // The routing document or what the levels offer may have changed.
+        // What the levels offer may have changed.
         crate::routing::author(&state).await;
-        aq_playbook_authoring::author_saved(&state, uri.path()).await;
     }
     http::respond(saved, error)
 }
@@ -131,11 +130,6 @@ pub(crate) async fn install(state: &AppState) -> Result<(), AppError> {
     let started = aq_role_settings::startup(&state.store.pool, now_ms)
         .await
         .map_err(error)?;
-    #[cfg(feature = "project_environments")]
-    if let Some(base) = &state.config.environment_base {
-        let recorded = aq_environments::commands::record_base(&state.store.pool, base).await;
-        recorded.map_err(crate::error::db)?;
-    }
     for (kind, id) in &started.installed {
         tracing::info!(kind = kind.label(), %id, "installed the shipped default document");
     }

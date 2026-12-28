@@ -82,6 +82,13 @@ impl DeliveryOps for ServerDelivery {
             .map(Some)
     }
 
+    #[cfg(feature = "scoped_playbooks")]
+    async fn max_returns(&self, db: &mut PgConnection, project: Uuid) -> Result<Option<u64>> {
+        aq_playbook_authoring::scoped_settings::max_returns(db, project)
+            .await
+            .map_err(|_| Error::Unknown)
+    }
+
     async fn target(&self, project: Uuid) -> Result<Option<DeliveryTarget>> {
         let binding = match crate::project_bindings::current(&self.state, project).await {
             Ok(record) if record.binding.enabled => record.binding,
@@ -224,7 +231,12 @@ impl DeliveryOps for ServerDelivery {
         super::delivery_repairs::unfinished(db, result).await
     }
 
-    async fn pull_request_text(&self, workspace: Uuid, task: Uuid) -> Result<(String, String)> {
+    async fn pull_request_text(
+        &self,
+        workspace: Uuid,
+        task: Uuid,
+        result: Option<Uuid>,
+    ) -> Result<(String, String)> {
         let node = match &self.state.agent_access {
             Some(runtime) => crate::agent_access::settlement_node(runtime, workspace, task)
                 .await
@@ -232,7 +244,7 @@ impl DeliveryOps for ServerDelivery {
             None => None,
         };
         let title = node.as_ref().and_then(|n| n["title"].as_str());
-        Ok(delivery::pull_request_text(&self.state.store.pool, task, title).await?)
+        Ok(delivery::pull_request_text(&self.state.store.pool, task, result, title).await?)
     }
 }
 
@@ -379,10 +391,11 @@ impl Service {
         };
         if let Some(seen) = &completion.pull_request {
             // The rerun head's checks are pending again: `failed_checks_head`
-            // and `checks_log` clear until a wait reads the new run.
+            // and `checks_log` clear until a wait reads the new run, and the
+            // next agent wait on this head counts as a new check run.
             sqlx::query(
                 "UPDATE delivery_pull_requests SET checks_state=$3,checks_failed='[]'::jsonb,
-                 checks_head=$4,checks_log_head=NULL,checks_log_tail=NULL
+                 checks_head=$4,checks_log_head=NULL,checks_log_tail=NULL,check_runs_head=NULL
                  WHERE task_id=$1 AND number=$2",
             )
             .bind(task)
@@ -572,6 +585,7 @@ impl Service {
                 &runtime.config.git_socket,
                 &target,
                 delivery::FrozenCommand::new(operation, &op.command, &op.request),
+                completion.lfs_failure,
                 self.now()?,
                 limits.github_poll_interval_ms,
             )

@@ -200,6 +200,9 @@ impl Fixture {
             )
             .await
             .unwrap();
+        if path.contains("/workspaces/lfs/") {
+            super::assert_lfs_response_policy(&response);
+        }
         let status = response.status().as_u16();
         let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
         (
@@ -402,6 +405,8 @@ impl Fixture {
     pub(super) fn report(&self, stopped: &Stopped, outcome: ProcessOutcome) -> ResultReport {
         ResultReport {
             agent_turns: None,
+            provider_limit: None,
+            started_head: None,
             schema_version: 1,
             operation_id: Uuid::new_v4(),
             report_id: Uuid::new_v4(),

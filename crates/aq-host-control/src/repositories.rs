@@ -1,11 +1,10 @@
 //! Optional private repository creation. This is a separate request type in
 //! the existing spool. The host fixes the organization, executable, endpoint,
 //! visibility and output. No credential or shell command crosses the spool.
-use crate::spool::{Spool, read_bounded};
+use crate::spool::{Spool, read_bounded, write_new as write};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs,
-    io::{self, Write},
+    fs, io,
     path::Path,
     process::Stdio,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -52,18 +51,6 @@ fn valid(owner: &str, name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-}
-
-fn write(path: &Path, value: &impl Serialize) -> io::Result<()> {
-    let bytes = serde_json::to_vec(value)?;
-    let temp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)?;
-    f.write_all(&bytes)?;
-    f.sync_all()?;
-    fs::rename(temp, path)
 }
 
 fn receipt(path: &Path, req: &Create) -> io::Result<Option<Receipt>> {

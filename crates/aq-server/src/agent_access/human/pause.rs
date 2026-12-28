@@ -1,7 +1,8 @@
 //! `task.pause` and `task.resume` (self-repair P26): the owner, the global supervisor or the
 //! task's project supervisor holds one task, with a reason, until it is resumed. The pause is the
 //! task hold `paused` (aq-machine-control `holds::pause`): no offer starts while it is set and a
-//! running attempt continues.
+//! running attempt continues. A pause that names the merge, deploy or task it waits for (`until`,
+//! R10) also ends by itself when that has happened (`crate::hold_ends`).
 use super::{
     ReadRuntime,
     graph_actions::{Claim, OwnerRead},
@@ -12,7 +13,7 @@ use crate::dashboard_api::{
     errors::ApiError,
 };
 use crate::{AppState, store::User};
-use aq_human_work::Execution;
+use aq_human_work::{Execution, TaskPause as Pause};
 use aq_machine_control::holds;
 use async_trait::async_trait;
 use serde_json::json;
@@ -92,6 +93,26 @@ async fn lookup(
     .await
 }
 
+/// The pause's fields that `task.resume` shares.
+fn execution(p: &Pause) -> Execution {
+    Execution {
+        operation_id: p.operation_id,
+        project_id: p.project_id,
+        expected_version: p.expected_version.clone(),
+    }
+}
+
+/// The stored form of the pause's `until`; an end AQ cannot wait for is refused.
+fn stored_until(request: &ActionRequest, p: &Pause) -> Result<Option<serde_json::Value>, ApiError> {
+    let Some(until) = &p.until else {
+        return Ok(None);
+    };
+    let task = request.subject.id.parse::<Uuid>().ok();
+    task.and_then(|task| until.stored(p.project_id, task))
+        .map(Some)
+        .ok_or_else(ApiError::invalid)
+}
+
 /// The subject task, at the version the request expects.
 async fn current(
     state: &AppState,
@@ -123,7 +144,7 @@ async fn current(
 
 #[async_trait]
 impl ActionKind for TaskPause {
-    type Payload = Execution;
+    type Payload = Pause;
     const KIND: &'static str = "task.pause";
     const GRANT: &'static str = "project.admin";
     const TARGET: aq_command_registry::TargetRule = aq_command_registry::TargetRule::Subject;
@@ -132,9 +153,10 @@ impl ActionKind for TaskPause {
         state: &AppState,
         user: &User,
         request: &ActionRequest,
-        p: &Execution,
+        p: &Pause,
     ) -> Result<Scope, ApiError> {
-        authorize(state, user, request, p).await
+        stored_until(request, p)?;
+        authorize(state, user, request, &execution(p)).await
     }
     async fn authorize_lookup(
         &self,
@@ -170,11 +192,14 @@ impl ActionKind for TaskPause {
         state: &AppState,
         user: &User,
         request: &ActionRequest,
-        p: Execution,
+        p: Pause,
     ) -> Outcome {
-        let task = match current(state, user, request, &p).await {
+        let task = match current(state, user, request, &execution(&p)).await {
             Ok(task) => task,
             Err(outcome) => return outcome,
+        };
+        let Ok(until) = stored_until(request, &p) else {
+            return Outcome::unknown();
         };
         let (pool, now) = (&state.store.pool, (state.clock)());
         let reason = request.reason.as_deref().unwrap_or_default().trim();
@@ -185,6 +210,7 @@ impl ActionKind for TaskPause {
                 (p.project_id, task),
                 p.operation_id,
                 (&actor(user), reason),
+                until.as_ref(),
                 now,
             )
             .await
@@ -259,15 +285,37 @@ impl ActionKind for TaskResume {
             Err(outcome) => return outcome,
         };
         let (pool, now) = (&state.store.pool, (state.clock)());
+        // Task 20618c9d: work that merged while the task was paused is recorded before the
+        // pause ends, so the resume settles it and offers it to no new attempt.
+        let merged = if holds::paused(pool, task).await {
+            crate::hold_ends::merged_before_resume(state, p.project_id, task).await
+        } else {
+            None
+        };
         let resumed = async {
             let mut conn = pool.acquire().await?;
             holds::resume(&mut conn, task, now).await
         };
-        match resumed.await {
+        let resumed = resumed.await;
+        let settled = match (&resumed, merged) {
+            (Ok(_), Some(_)) => crate::hold_ends::settle_merged(state, p.project_id, task).await,
+            _ => None,
+        };
+        match resumed {
             Ok(true) => {
                 tracing::info!(%task, "task resumed");
                 let reason = request.reason.as_deref().unwrap_or_default().trim();
-                let body = format!("AQ: {} resumed this task: {reason}", actor(user));
+                let mut body = format!("AQ: {} resumed this task: {reason}", actor(user));
+                if let Some(number) = merged {
+                    body.push_str(&match settled.as_deref() {
+                        Some("completed") => format!(
+                            ". Its retained result was already merged by pull request #{number}: AQ recorded the merge and completed the task from it, with no new attempt"
+                        ),
+                        _ => format!(
+                            ". Its retained result was already merged by pull request #{number}: AQ recorded the merge, and delivery settles the task from it with no new attempt"
+                        ),
+                    });
+                }
                 let id = Uuid::new_v5(
                     &task,
                     format!("aq.task-resume/{}", p.operation_id).as_bytes(),

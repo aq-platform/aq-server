@@ -1,10 +1,12 @@
 """Regression checks for merge queue selection and protected-main coverage."""
+import json
 import os
 import re
 import runpy
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -81,6 +83,12 @@ class Selection(unittest.TestCase):
         self.assertEqual(left(sha, run, jobs("success")), set())
         # The queue skipped only the image and lifecycle exercises: main runs those.
         self.assertEqual(left(sha, run, jobs("skipped")), full_only)
+        # GitHub lists a skipped matrix once, under its unexpanded name.
+        unexpanded = [job for job in jobs("skipped") if not job["name"].startswith("LFS ")] + [
+            {"name": f"{title} (${{{{ matrix.{key} }}}})", "conclusion": "skipped"}
+            for title, key in (("LFS checkpoint custody", "boundary"), ("LFS custody images", "group"))]
+        self.assertEqual(left(sha, run, unexpanded), full_only)
+        self.assertIsNone(left(sha, run, unexpanded[:-1]))
         for change in [{"head_sha": "b" * 40}, {"event": "pull_request"}, {"conclusion": "failure"},
                        {"path": ".github/workflows/other.yml"}]:
             self.assertIsNone(left(sha, {**run, **change}, jobs("success")))
@@ -100,7 +108,10 @@ class Selection(unittest.TestCase):
         jobs = {"smoke": "smoke (built images)", "execution-smoke": "real daemon and standalone synthetic worker",
                 "recovery-smoke": "distributed recovery failure matrix", "update-lifecycle": "update lifecycle suite",
                 "checkpoint-runtime": "native checkpoint test runtime", "checkpoint-handoff": "two-worker recovery"}
-        self.assertEqual(module["FULL_ONLY"], set(jobs.values()))
+        lfs = {f"LFS checkpoint custody ({point})" for point in
+               ("none", "pre-acceptance", "git-accepted", "receipt-recorded")}
+        lfs |= {f"LFS custody images ({group})" for group in ("worker", "server", "graph")}
+        self.assertEqual(module["FULL_ONLY"], set(jobs.values()) | lfs)
         needs = re.search(r"\n  tests:\n.*?\n    needs: \[([^\]]*)\]", workflow, re.S)[1].split(", ")
         for job, name in jobs.items():
             with self.subTest(job=job):
@@ -108,6 +119,114 @@ class Selection(unittest.TestCase):
                 self.assertIn(f"\n    name: {name}\n", workflow)
                 self.assertIn(job, needs)
                 self.assertIn(f'"{job}"', re.search(r'expected\.update\((\["smoke".*?\])\)', workflow, re.S)[1])
+        self.assertIn("lfs-custody", needs)
+        section = workflow.split("\n  lfs-custody:\n", 1)[1].split("\n  recovery-smoke:", 1)[0]
+        self.assertIn("boundary: [none, pre-acceptance, git-accepted, receipt-recorded]", section)
+        self.assertNotIn("continue-on-error", section)
+        self.assertIn("--require-all", section)
+        self.assertIn("if-no-files-found: error", section)
+        # A failed image build skips the matrix, which the aggregate refuses.
+        self.assertIn("needs: [postgres-only, lfs-custody-images]", section)
+        images = workflow.split("\n  lfs-custody-images:\n", 1)[1].split("\n  lfs-custody:\n", 1)[0]
+        self.assertIn("group: [worker, server, graph]", images)
+        self.assertNotIn("continue-on-error", images)
+        self.assertEqual(re.search(r"^    if: .+$", images, re.M)[0], re.search(r"^    if: .+$", section, re.M)[0])
+
+    def test_lfs_matrix_is_selected_for_full_pull_requests(self):
+        workflow = (SCRIPT.parents[1] / ".github/workflows/ci.yml").read_text()
+        section = workflow.split("\n  lfs-custody:\n", 1)[1].split("\n  recovery-smoke:", 1)[0]
+        condition = re.search(r"^    if: (.+)$", section, re.M)[1]
+        for event in ("pull_request", "merge_group", "push", "workflow_dispatch"):
+            for scope in ("full", "rust", "domains", "docs"):
+                for images in ("true", "false"):
+                    with self.subTest(event=event, scope=scope, images=images):
+                        expression = condition.replace("github.event_name", repr(event))
+                        expression = expression.replace("needs.postgres-only.outputs.scope", repr(scope))
+                        expression = expression.replace("needs.postgres-only.outputs.images", repr(images))
+                        expression = expression.replace("&&", " and ").replace("||", " or ")
+                        self.assertEqual(eval(expression, {"__builtins__": {}}),
+                                         scope == "full" or images == "true")
+
+    def test_aggregate_requires_lfs_matrix_and_main_qualification_results(self):
+        import json
+        workflow = (SCRIPT.parents[1] / ".github/workflows/ci.yml").read_text()
+        aggregate = workflow.split("\n  tests:\n", 1)[1].split("\n  git-qualification:", 1)[0]
+        needs = re.search(r"needs: \[([^\]]*)\]", aggregate)[1].split(", ")
+        code = textwrap.dedent(aggregate.split("<<'PYTHON'\n", 1)[1].split("          PYTHON", 1)[0])
+        jobs = {name: {"result": "success", "outputs": {}} for name in needs}
+        jobs["postgres-only"]["outputs"] = {"scope": "full", "images": "true"}
+        jobs["tests-build"]["outputs"] = {"partitions": "6"}
+
+        def check(states, event="merge_group"):
+            return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                                  env={**os.environ, "EVENT": event, "JOBS": json.dumps(states)})
+
+        self.assertEqual(check(jobs).returncode, 0)
+        for job in ("lfs-custody", "checkpoint-handoff", "git-qualification", "git-rollout"):
+            for state in ("failure", "skipped", "cancelled", None):
+                with self.subTest(job=job, state=state):
+                    changed = {name: dict(value) for name, value in jobs.items()}
+                    if state is None:
+                        changed.pop(job)
+                    else:
+                        changed[job]["result"] = state
+                    result = check(changed)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(job, result.stderr)
+
+        # PRs keep the fast Rust gate, but must run every LFS boundary when
+        # the diff selects full coverage. A green aggregate cannot hide a skip.
+        for scope in ("full", "rust", "domains", "docs"):
+            for images in ("true", "false"):
+                selected = {"postgres-only", "tests-release-features"}
+                if scope in {"full", "rust"}:
+                    selected.add("musl")
+                if scope != "docs":
+                    selected.update({"git-qualification", "git-rollout", "worker-image"})
+                if scope == "full" or images == "true":
+                    selected.add("lfs-custody")
+                states = {name: {"result": "success" if name in selected else "skipped", "outputs": {}}
+                          for name in needs}
+                states["postgres-only"]["outputs"] = {"scope": scope, "images": images}
+                with self.subTest(scope=scope, images=images):
+                    self.assertEqual(check(states, "pull_request").returncode, 0)
+                    for state in ("failure", "cancelled", "skipped", None):
+                        changed = {name: dict(value) for name, value in states.items()}
+                        if state is None:
+                            changed.pop("lfs-custody")
+                        else:
+                            changed["lfs-custody"]["result"] = state
+                        if "lfs-custody" in selected:
+                            result = check(changed, "pull_request")
+                            self.assertNotEqual(result.returncode, 0)
+                            self.assertIn("lfs-custody", result.stderr)
+
+    def test_worker_build_blocks_the_required_aggregate_on_pr_and_queue(self):
+        workflow = (SCRIPT.parents[1] / ".github/workflows/ci.yml").read_text()
+        aggregate = workflow.split("\n  tests:\n", 1)[1].split("\n  git-qualification:", 1)[0]
+        needs = re.search(r"needs: \[([^\]]*)\]", aggregate)[1].split(", ")
+        self.assertIn("worker-image", needs)
+        code = textwrap.dedent(re.search(r"python3 - <<'PYTHON'\n(.*?)^          PYTHON$",
+                                        aggregate, re.M | re.S)[1])
+        for event in ("pull_request", "merge_group"):
+            expected = {"postgres-only", "tests-release-features", "git-qualification", "git-rollout", "worker-image"}
+            if event == "merge_group":
+                expected.update({"tests-build", "tests-extra", "tests-scoped-playbooks"})
+                expected.update(f"tests-shard-{i}" for i in range(1, 7))
+            jobs = {job: {"result": "success" if job in expected else "skipped", "outputs": {}}
+                    for job in needs}
+            jobs["postgres-only"]["outputs"] = {"scope": "domains"}
+            jobs["tests-build"]["outputs"] = {"partitions": "6"}
+            def check():
+                return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                                      env=os.environ | {"JOBS": json.dumps(jobs), "EVENT": event})
+            self.assertEqual(check().returncode, 0)
+            for state in ("failure", "skipped", "cancelled"):
+                with self.subTest(event=event, worker=state):
+                    jobs["worker-image"]["result"] = state
+                    result = check()
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("worker-image: expected success", result.stderr)
 
     def test_queue_predecessor_and_deleted_files(self):
         with tempfile.TemporaryDirectory() as tmp:

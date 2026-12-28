@@ -241,7 +241,7 @@ pub async fn merge_holds_allow(db: &mut PgConnection, task: Uuid, result: Uuid) 
              WHERE s.report_id=$1 AND r.state='pending')
          AND NOT EXISTS(SELECT 1 FROM task_holds_current h
              WHERE h.task_id=$3 AND (h.reason=ANY($4)) IS NOT TRUE)
-         AND NOT EXISTS(SELECT 1 FROM delivery_admission_holds h WHERE h.task_id=$3
+         AND NOT EXISTS(SELECT 1 FROM delivery_admission_active_holds h WHERE h.task_id=$3
              AND NOT EXISTS(SELECT 1 FROM delivery_admission_releases r
                  WHERE r.hold_id=h.hold_id AND r.result_id=$1
                    AND (h.mode='publish' OR EXISTS(SELECT 1 FROM delivery_merge_evidence m

@@ -312,6 +312,7 @@ pub(super) async fn forge(held: &mut Held, pool: &sqlx::PgPool) -> Forge {
     let addr = listener.local_addr().unwrap();
     let head = Arc::new(Mutex::new("6".repeat(40)));
     let branch = head.clone();
+    let check_head = head.clone();
     let status_head = Arc::new(Mutex::new("6".repeat(40)));
     let status_commit = status_head.clone();
     let pause_status = Arc::new(Mutex::new(None::<Arc<GitPause>>));
@@ -350,8 +351,9 @@ pub(super) async fn forge(held: &mut Held, pool: &sqlx::PgPool) -> Forge {
             get(
                 move |axum::extract::Path(head): axum::extract::Path<String>| {
                     reads.fetch_add(1, Ordering::SeqCst);
+                    let expected = check_head.lock().unwrap().clone();
                     async move {
-                        assert_eq!(head, MAIN);
+                        assert_eq!(head, expected);
                         Json(
                             json!({"check_runs":[{"name":"tests","head_sha":head,"app":{"id":7},
                     "status":"completed","conclusion":"success"}]}),

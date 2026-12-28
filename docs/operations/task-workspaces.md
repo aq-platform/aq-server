@@ -29,7 +29,13 @@ In the target project's existing execution binding, add an entry under `ceilings
 | `workspace.share.read` | The home project's tasks can read this repository automatically. |
 | `workspace.share.write` | The home project's tasks can read and propose changes automatically. |
 
-Combine `workspace.share.read` with `workspace.share.request` to allow reads immediately and require approval for edits. AQ resolves the target's configured source and records its repository identity, binding generation, project revision, and commit. Changing the target's binding invalidates the old authority. A task ref and the target's delivery policy govern publication and review.
+Combine `workspace.share.read` with `workspace.share.request` to allow reads immediately and require approval for edits. AQ resolves the target's configured source and records its repository identity, binding generation, project revision, and commit. A task ref and the target's delivery policy govern publication and review.
+
+When a target binding changes and keeps the same repository, AQ reevaluates its read pins. A read share the target preauthorizes is approved. An owner-approved share stays approved while either binding still lets the home project ask. A pending read request that still needs review moves to the current binding and stays pending for its owner.
+
+A revision-only edit updates the revision and keeps the pinned commit. A generation change re-pins eligible read sources to the target's current configured head once AQ verifies and retains it for the new generation. AQ checks after the binding write, on startup, and during periodic main sync passes. It records the previous and new generation and commit in `task_workspace_generation_repins`. Once all stale pins are current, the `workspace_expansion_binding_stale` hold clears automatically.
+
+A replacement repository or a write pin from an earlier generation requires a new `task.workspace.request`. If the current binding policy no longer shares a read source, the old pin stays held. Restore sharing to let AQ recheck it, or submit a new request once the policy permits it. A revision-only stale read pin may also qualify for [owner reapproval](workspace-binding-owner-approval.md) if the current policy still lets the home project ask.
 
 The home project's binding can also allow its tasks to request a named target. Set `scope_reference` to `project:<target-project-uuid>` on the home binding. `workspace.share.read` makes reads requestable, and `workspace.share.request` makes reads and writes requestable. The target owner reviews those requests unless the target binding already preauthorizes the requested access.
 
@@ -69,8 +75,34 @@ and slash-separated components. Patterns and try refs are refused.
 AQ retains each additional branch through the current repository binding.
 Its `allowed_refs` must include the full name, such as
 `refs/heads/release/foo`. An unapproved request produces a readiness reason
-on the requesting task. Check the branch name and binding or remove the
-request. An offer freezes the approved heads and handles. Changing a label
+on the requesting task. The owner or global supervisor can approve an existing
+remote branch with `project.binding.refs.add` (`project.admin`):
+
+```sh
+aq run project.show --param project_id=<project-id>
+aq run project.binding.refs.add --param project_id=<project-id> \
+  --param operation_id=<new-uuid> --param expected_revision:=<revision> \
+  --param branch=release/foo
+aq run project.binding.refs.show --param project_id=<project-id>
+```
+
+Use the revision returned by `project.show`. Repeat an uncertain mutation with
+exactly the same `operation_id` and arguments; replay is a no-op. A stale
+revision returns `revision_conflict`. Patterns, invalid names and `aq-try/`
+refs return `invalid_branch`; a missing remote branch returns `branch_not_found`
+and the original approvals are restored. Retry after pushing it with a new
+operation ID and the current revision.
+
+`project.binding.refs.remove` takes the same arguments and removes an exact
+approval. Removing `main` or the project's publication target returns
+`protected_branch`. Both mutations preserve `allowed_targets`: they approve
+source history only, never another publication destination. Binding generations
+and project revisions advance when the binding changes. Held tasks re-evaluate
+on the next scheduling pass; their existing `git-branch` labels need no edit.
+Project supervisors can request approval from the owner or global supervisor,
+but cannot perform these mutations.
+
+An offer freezes the approved heads and handles. Changing a label
 or advancing a branch cannot extend an existing offer.
 
 ### Retained results as verification input
@@ -95,6 +127,37 @@ Otherwise the task is held with `verification_result_unavailable`, whose
   head, so there is no handle to fetch it by.
 - `retained_source_lost`: the checkpoint is not retained, or aq-git no
   longer holds the head under its handle.
+- `git_service_unavailable`: AQ could not reach aq-git or its database.
+
+The hold stays until an offer of the task is published.
+
+### Pull request heads
+
+For an owner-authored PR that AQ did not open, `pull_request_not_recorded`
+points to `project.binding.refs.add`: have the owner or global supervisor
+approve its Home branch, then replace `git-pr:<number>` with
+`git-branch:<branch>`. This does not import fork heads.
+
+A task that works on an open pull request (a rebase or repair of its branch)
+names it with `git-pr:<number>`, the plain decimal pull request number. The
+offer pins the pull request's head as `requested/pull/<number>` in
+`/aq/git-source`. Use `git rev-parse requested/pull/<number>` to read it or
+`git checkout requested/pull/<number>` in a verifier clone to check it out.
+The pull request must be one AQ recorded for a task of the project's Home
+repository. Its head is that task's branch (`aq/<task id>`). Central aq-git
+syncs the branch from the forge and retains it at offer time, and the worker
+fetches it by that retention handle. Nothing is pushed or published. For a
+branch AQ did not open a pull request for, use `git-branch:<name>`.
+
+Otherwise the task is held with `pull_request_head_unavailable`, and no
+attempt starts. Its `reason` is one of the following:
+
+- `pull_request_not_recorded`: AQ has no record of the pull request for a
+  task of this project's Home repository.
+- `pull_request_not_open`: the recorded pull request is closed or merged.
+- `head_unavailable`: aq-git refused to retain the pull request's branch,
+  for example because it no longer exists or the Home binding does not
+  allow it.
 - `git_service_unavailable`: AQ could not reach aq-git or its database.
 
 The hold stays until an offer of the task is published.
@@ -137,14 +200,30 @@ requirements cannot be met.
 
 Nodes qualify themselves; no operator list of node boots exists (the
 retired `[projects.hosted_git_postgres_nodes]` section is read and
-ignored). Set the project's `project.<id>.sandbox_check` Setting to the
-commands a node must pass, for example a PostgreSQL check. After a new boot,
-a new worker build or a changed command list, the node runs them in a
-sandbox set up as the attempt's would be. Until they pass, its polls record
-`node_not_qualified` for the project's tasks; a failure shows the last
-4 KiB of output and tells the project's supervisor once when no node is
-qualified. A failure runs again when the project's main head or the
-attempt's sandbox setup changes. An empty list qualifies every node.
+ignored). Set the project's `project.<id>.node_check` Setting to the
+commands a node must pass, for example a toolchain and a PostgreSQL check.
+The commands test the node. They must not build or test the project's main:
+a broken main would then fail on every node. What agents run before handing
+back is the separate `project.<id>.sandbox_check` Setting, which gates no
+node.
+
+After a new boot, a new worker build or a changed command list, the node
+runs the commands in a sandbox set up as the attempt's would be. Each
+sandbox setup (environment, resources, PostgreSQL) has its own result. A
+pass the node already had stays valid while the new check runs, so a reboot
+or a worker roll takes no node out of the project. A node that never passed
+records `node_not_qualified` for the project's tasks until it does.
+
+A failure shows the last 4 KiB of output and tells the project's supervisor
+once when no node is qualified. A job the node cannot run (its commit cannot
+be checked out, its environment is not held, the sandbox cannot be created)
+is a failure with that reason. The node stops a check after
+`project.<id>.node_check_limit_secs` seconds (default 600; 0 is no limit)
+and reports that as a failure too. A failure runs again when the project's
+main head moves, the node reboots or updates, or either Setting changes. To
+run a failed check again at once, set `node_check_limit_secs` to another
+value: passes are kept. A pass also ends the launch failure streak of the
+node and harness. An empty list qualifies every node.
 
 A poll from a node lacking one of these components records a poll decision
 naming it, for example `hosted_workspace_bind_paths_unadvertised` or

@@ -42,16 +42,33 @@ const KEY_PREFIXES: [&str; 14] = [
     "aqe_",
 ];
 
-/// The last [`KEEP_BYTES`] of one stream; `cut` when earlier bytes were dropped.
-#[derive(Debug, Default)]
+/// The last `keep` bytes of one stream ([`KEEP_BYTES`] by default); `cut` when
+/// earlier bytes were dropped.
+#[derive(Debug)]
 pub struct Tail {
     bytes: Vec<u8>,
     cut: bool,
+    keep: usize,
+}
+impl Default for Tail {
+    fn default() -> Self {
+        Self::keeping(KEEP_BYTES)
+    }
 }
 impl Tail {
+    pub(crate) fn keeping(keep: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            cut: false,
+            keep,
+        }
+    }
+    pub(crate) fn cut(&self) -> bool {
+        self.cut
+    }
     pub fn push(&mut self, chunk: &[u8]) {
         self.bytes.extend_from_slice(chunk);
-        let excess = self.bytes.len().saturating_sub(KEEP_BYTES);
+        let excess = self.bytes.len().saturating_sub(self.keep);
         if excess > 0 {
             self.bytes.drain(..excess);
             self.cut = true;
@@ -66,6 +83,15 @@ impl Tail {
         };
         strip_controls(text)
     }
+}
+
+/// The credential values in this process's environment.
+pub fn env_secrets() -> Vec<String> {
+    secret_values(
+        std::env::vars_os().filter_map(|(name, value)| {
+            Some((name.into_string().ok()?, value.into_string().ok()?))
+        }),
+    )
 }
 
 /// Values of variables in `vars` whose name marks a credential, so a command
@@ -303,7 +329,7 @@ fn redact_words(line: &str) -> String {
     let mut previous = "";
     let mut rest = line;
     while let Some(c) = rest.chars().next() {
-        let end = rest.find(|c: char| !token_char(c)).unwrap_or(rest.len());
+        let mut end = rest.find(|c: char| !token_char(c)).unwrap_or(rest.len());
         if end == 0 {
             out.push(c);
             rest = &rest[c.len_utf8()..];
@@ -316,6 +342,12 @@ fn redact_words(line: &str) -> String {
         let bearer = previous.eq_ignore_ascii_case("bearer")
             && word.len() >= 8
             && !(word == "redacted" && out.ends_with('['));
+        if bearer {
+            // A base64 token has characters a word does not, such as `+` and `/`.
+            end = rest
+                .find(|c: char| c.is_whitespace() || "\"',;)".contains(c))
+                .unwrap_or(rest.len());
+        }
         out.push_str(if key || jwt || bearer { REDACTED } else { word });
         previous = word;
         rest = &rest[end..];

@@ -236,7 +236,7 @@ worker launch/decoding is owned by the separate worker task.
 ## Registered aq-git reads and retention (Git LFS L9a)
 
 The pinned aq-git service (`vendor/git-candidate.json`, revision
-`71a9f7bd3edf807403d548492361b75c4c70a89e`) does not implement
+`1b13a48ca41847a02314bad6d500d61cda753e0d`) does not implement
 `source.lfs_manifest`, `source.lfs_check`, `source.lfs_object` or
 `source.lfs_release`. When its capabilities advertise
 `git.historical_child_retention: "authorized_commit_v1"`, the server reads and

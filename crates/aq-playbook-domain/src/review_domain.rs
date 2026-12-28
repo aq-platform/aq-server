@@ -238,6 +238,12 @@ pub use aq_playbook_host::RESEARCH_COMMANDS;
 /// A grant of a host catalog namespace may name them.
 #[cfg(feature = "research_loops")]
 pub const RESEARCH_CAPABILITIES: [&str; 4] = aq_playbook_host::RESEARCH_COMMANDS;
+/// Catalog 2.15.0's self-healing commands (task 3924b7cf), which every host
+/// catalog namespace takes ([`aq_playbook_host::accepts_command`]).
+pub use aq_playbook_host::SELF_HEALING_COMMANDS;
+/// Their capabilities, one per command. A host catalog grant may name them;
+/// the owner Setting of each command still decides whether it runs.
+pub const SELF_HEALING_CAPABILITIES: [&str; 5] = aq_playbook_host::SELF_HEALING_COMMANDS;
 static HOST10_CATALOG: CatalogSource = CatalogSource::new(
     HOST10_VERSION,
     HOST10_FINGERPRINT,

@@ -3,7 +3,11 @@
 use super::*;
 use crate::source_retention::profiled_base::workspace::{self, children as custody};
 use aq_delivery::commands::{GitTarget, object_id, task_branch};
-use axum::{Json, Router, http::HeaderMap};
+use axum::{
+    Json, Router,
+    http::{HeaderMap, HeaderValue, header},
+    middleware,
+};
 use serde::Serialize;
 use sqlx::{FromRow, PgConnection, PgPool, Row, postgres::PgRow};
 use std::{
@@ -137,8 +141,7 @@ impl Frozen {
 }
 
 pub(super) fn routes() -> Router<AppState> {
-    Router::new()
-        .route("/v1/git/grants/{attempt}/workspaces", get(list))
+    let lfs = Router::new()
         .route(
             "/v1/git/grants/{attempt}/workspaces/lfs/{repository}/{digest}",
             get(extensions::transfer),
@@ -147,11 +150,29 @@ pub(super) fn routes() -> Router<AppState> {
             "/v1/git/grants/{attempt}/workspaces/lfs/{repository}/{digest}/object",
             get(extensions::transfer_object),
         )
+        .merge(extensions::checkpoint::routes())
+        .route_layer(middleware::map_response(lfs_response));
+    Router::new()
+        .route("/v1/git/grants/{attempt}/workspaces", get(list))
         .route(
             "/v1/git/workspaces/{project}/{repository}/{*path}",
             any(proxy),
         )
-        .merge(extensions::checkpoint::routes())
+        .merge(lfs)
+}
+
+/// The native worker checks the source protocol before reading manifests,
+/// objects or checkpoint receipts. Keep this policy on every LFS response,
+/// including refusals, without changing the ordinary Git HTTP endpoints.
+async fn lfs_response(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        crate::profiled_execution::source_api::VERSION_HEADER,
+        HeaderValue::from_static("1"),
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 async fn attempt_locked(

@@ -45,6 +45,11 @@ pub struct Account {
     /// configuration order (`human-provider-accounts-2`). Public metadata and
     /// typed state only, never login material.
     pub profiles: Vec<CredentialProfile>,
+    /// The account's sign-in state (`human-provider-accounts-3`), from its
+    /// enabled profiles: `needs_reload` when one is refused, else `verified`
+    /// when one is (the newest evidence), else `unknown`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<SignIn>,
 }
 /// A configured credential profile of an account and its reload state.
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -65,6 +70,22 @@ pub struct CredentialProfile {
     /// The last refusal, present only while `needs_reload`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rejection: Option<Rejection>,
+    /// Whether the provider accepted the profile's newest stored login
+    /// (`human-provider-accounts-3`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<SignIn>,
+}
+/// Sign-in state of a stored login (`aq_login_store::sign_in`): `state` is
+/// `verified`, `needs_reload` or `unknown`; `reason` is null only when
+/// `verified`. Times are server Unix ms. Typed state, never login material.
+#[derive(Debug, Serialize, PartialEq, Eq, Clone, Copy)]
+pub struct SignIn {
+    pub state: &'static str,
+    pub reason: Option<&'static str>,
+    /// When the provider's acceptance or refusal was observed.
+    pub evidence_at_ms: Option<u64>,
+    /// When acceptance stops counting as `verified`; null for a refusal.
+    pub fresh_until_ms: Option<u64>,
 }
 /// Why and when the provider last refused a profile's stored login.
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -436,6 +457,7 @@ fn add_snapshot_accounts(accounts: &mut Vec<Account>, sources: &[CodexSource]) {
                 credential_profiles: 0,
                 login_state: None,
                 profiles: Vec::new(),
+                sign_in: None,
             });
         }
     }
@@ -509,6 +531,7 @@ mod tests {
             credential_profiles: 2,
             login_state: None,
             profiles: Vec::new(),
+            sign_in: None,
         }
     }
     async fn mock_collector() -> (Mock, Collector, tokio::task::JoinHandle<()>) {

@@ -87,6 +87,7 @@ async fn supervisor_held_slot_diagnosis_uses_the_enrolled_receiver_wire() {
     report.observed_at_ms = now;
     report.sandbox_admission = None;
     report.slot_availability = Some(aq_dashboard_contract::SlotAvailabilityReport {
+        recovery_incidents: Vec::new(),
         node_id: node,
         boot_id: current_boot,
         observed_at_ms: now,
@@ -94,6 +95,7 @@ async fn supervisor_held_slot_diagnosis_uses_the_enrolled_receiver_wire() {
             slot,
             code: "local_recovery".into(),
             since_ms: now - 5_000,
+            identity: None,
         }],
     });
     aq_swarm::machine::record(&pool, node, &report, now)
@@ -183,7 +185,8 @@ async fn supervisor_held_slot_diagnosis_uses_the_enrolled_receiver_wire() {
         job,
         json!({
             "operation_id":operation_id,"kind":"held_slot_diagnosis_v1","node_id":node,"boot_id":boot,
-            "slot":slot,"expected_attempt_id":attempt,"expected_generation":generation
+            "slot":slot,"expected_attempt_id":attempt,"expected_generation":generation,
+            "accepted_sections":["post_stop_v1"]
         })
     );
     assert_eq!(compatible_poll(&worker, &f.credential).await, job);
@@ -316,6 +319,82 @@ async fn supervisor_held_slot_diagnosis_uses_the_enrolled_receiver_wire() {
     assert_eq!(rows, 1);
     assert!(compatible_poll(&worker, &f.credential).await["operation_id"].is_null());
 
+    // A worker given accepted_sections adds the post-stop stage receipts.
+    let post_id = Uuid::new_v4();
+    let post_request = json!({"operation_id":post_id,"target":target});
+    assert_eq!(queue(&supervisor, post_request).await.1["status"], "queued");
+    let job = compatible_poll(&worker, &f.credential).await;
+    assert_eq!(job["operation_id"], json!(post_id));
+    assert_eq!(job["accepted_sections"], json!(["post_stop_v1"]));
+    let mut post = ack.clone();
+    post["operation_id"] = json!(post_id);
+    let observed = &mut post["report"]["details"]["diagnosis"];
+    observed["observed_at_ms"] = json!(chrono::Utc::now().timestamp_millis());
+    observed["completion_waits"] = json!([{"attempt_id":attempt,"wait":"source_retention",
+        "state":"bound_exceeded","observed_at_ms":1_798_280_400_000u64}]);
+    observed["journal_attempt"]["report_intent_recorded"] = json!(true);
+    observed["journal_attempt"]["result_failure"] = json!("report_upload_pending");
+    let post_diagnosis = observed.clone();
+    for (path, field, value, refused) in [
+        (
+            "/completion_waits/0",
+            "attempt_id",
+            json!(Uuid::new_v4()),
+            StatusCode::CONFLICT,
+        ),
+        (
+            "/completion_waits/0",
+            "wait",
+            json!("transcript"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/completion_waits/0",
+            "detail",
+            json!("fixture text"),
+            StatusCode::BAD_REQUEST,
+        ),
+        ("", "completion_waits", Value::Null, StatusCode::BAD_REQUEST),
+        (
+            "/journal_attempt",
+            "result_failure",
+            json!("disk_full"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/journal_attempt",
+            "report_intent_recorded",
+            Value::Null,
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let mut malformed = post.clone();
+        malformed
+            .pointer_mut(&format!("/report/details/diagnosis{path}"))
+            .unwrap()[field] = value;
+        let (status, body) = receipt(malformed).await;
+        assert_eq!(status, refused, "{path}/{field}: {body}");
+    }
+    let (status, body) = receipt(post.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let post_show = json!({"operation_id":post_id});
+    assert_eq!(
+        read(&outside, post_show.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, shown) = read(&supervisor, post_show.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    assert_eq!(shown["status"], "completed");
+    assert_eq!(shown["result"]["diagnosis"], post_diagnosis);
+    assert_eq!(receipt(post.clone()).await.0, StatusCode::OK);
+    let mut changed = post.clone();
+    changed["report"]["details"]["diagnosis"]["completion_waits"][0]["state"] = json!("completed");
+    assert_eq!(receipt(changed).await.0, StatusCode::CONFLICT);
+    let mut changed = post;
+    changed["report"]["details"]["diagnosis"]["journal_attempt"]["result_failure"] = Value::Null;
+    assert_eq!(receipt(changed).await.0, StatusCode::CONFLICT);
+    assert_eq!(read(&supervisor, post_show).await.1, shown);
+
     let mut conn = pool.acquire().await.unwrap();
     let slots = aq_machine_control::slots::view_at(&mut conn, node, now)
         .await
@@ -383,6 +462,59 @@ async fn supervisor_held_slot_diagnosis_uses_the_enrolled_receiver_wire() {
         missing_ack["report"]["details"]["diagnosis"]["recovery_owner"] =
             json!("enrolled_worker_owner");
         assert_eq!(hosted(missing_ack).await.0, StatusCode::CONFLICT);
+    }
+
+    // A mismatch names the worker's actual binding, including its originating
+    // boot, rather than repeating or inferring the requested assignment.
+    for expected in [
+        json!({"status":"known","attempt_id":Uuid::new_v4(),
+            "assignment_generation":generation + 1,"boot_id":Uuid::new_v4()}),
+        json!({"status":"unknown","missing_evidence":"journal_missing"}),
+    ] {
+        let mismatch_id = Uuid::new_v4();
+        assert_eq!(
+            queue(
+                &supervisor,
+                json!({"operation_id":mismatch_id,"target":target})
+            )
+            .await
+            .1["status"],
+            "queued"
+        );
+        assert_eq!(
+            compatible_poll(&worker, &f.credential).await["operation_id"],
+            json!(mismatch_id)
+        );
+        let details = json!({"status":"assignment_mismatch","expected_identity":expected});
+        let mismatch = json!({"operation_id":mismatch_id,"report":{
+            "phase":"held_slot_diagnosis","ok":false,"details":details
+        }});
+        let (status, body) = receipt(mismatch.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let shown = read(&supervisor, json!({"operation_id":mismatch_id})).await;
+        assert_eq!(shown.0, StatusCode::OK, "{}", shown.1);
+        assert_eq!(shown.1["status"], "unavailable");
+        assert_eq!(shown.1["result"], details);
+        let stored: Value =
+            sqlx::query_scalar("SELECT result FROM held_slot_diagnostics WHERE operation_id=$1")
+                .bind(mismatch_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, details);
+        assert_eq!(receipt(mismatch.clone()).await.0, StatusCode::OK);
+        let mut changed = mismatch;
+        changed["report"]["details"]["expected_identity"] =
+            json!({"status":"unknown","missing_evidence":"hold_unreadable"});
+        assert_eq!(receipt(changed).await.0, StatusCode::CONFLICT);
+        let proof: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM held_slot_stop_proofs WHERE operation_id=$1)",
+        )
+        .bind(mismatch_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(!proof);
     }
 
     let late_id = Uuid::new_v4();
@@ -459,9 +591,19 @@ fn held_slot_commands_match_the_registry_contract() {
 }
 
 async fn report_release_hold(pool: &sqlx::PgPool, node: Uuid) {
-    let boot = Uuid::new_v4();
+    report_hold(pool, node, 3).await;
+}
+
+/// A fresh worker report, on a new boot, that `slot` is held. Returns the boot.
+pub(super) async fn report_hold(pool: &sqlx::PgPool, node: Uuid, slot: u32) -> Uuid {
+    report_hold_on(pool, node, Uuid::new_v4(), slot).await
+}
+
+/// A fresh worker report from `boot` that `slot` is held. Returns the boot.
+pub(super) async fn report_hold_on(pool: &sqlx::PgPool, node: Uuid, boot: Uuid, slot: u32) -> Uuid {
     sqlx::query(
-        "INSERT INTO delegated_node_boots(node_id,boot_id,registration) VALUES($1,$2,'{}')",
+        "INSERT INTO delegated_node_boots(node_id,boot_id,registration) VALUES($1,$2,'{}')
+         ON CONFLICT(node_id) DO UPDATE SET boot_id=EXCLUDED.boot_id",
     )
     .bind(node)
     .bind(boot)
@@ -477,18 +619,21 @@ async fn report_release_hold(pool: &sqlx::PgPool, node: Uuid) {
     report.sandbox_admission = None;
     // The server knows no attempt for this slot: only the worker's report counts.
     report.slot_availability = Some(aq_dashboard_contract::SlotAvailabilityReport {
+        recovery_incidents: Vec::new(),
         node_id: node,
         boot_id: boot,
         observed_at_ms: now,
         unavailable: vec![aq_dashboard_contract::UnavailableSlot {
-            slot: 3,
+            slot,
             code: "recovery_exhausted".into(),
             since_ms: now - 5_000,
+            identity: None,
         }],
     });
     aq_swarm::machine::record(pool, node, &report, now)
         .await
         .unwrap();
+    boot
 }
 
 #[tokio::test]

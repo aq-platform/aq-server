@@ -82,18 +82,22 @@ pub(super) async fn collect(
                 .collect::<Vec<_>>()
         })
         .collect();
+    let project = request
+        .project_snapshot(role_digest, &evidence.node.target)
+        .map_err(|error| match error {
+            aq_project_policy::decision::SnapshotError::Digest => AppError::Internal,
+            aq_project_policy::decision::SnapshotError::Operation => bad("project operation"),
+            aq_project_policy::decision::SnapshotError::Scope => bad("project scope"),
+        })?;
+    let result_quality =
+        crate::routing::result_reviews::scores(state, &project.intelligence_profile, time).await?;
     let input = SelectionInputs {
         balancing: Some(BalancingSnapshot {
             policy: Default::default(),
             providers,
+            result_quality,
         }),
-        project: request
-            .project_snapshot(role_digest, &evidence.node.target)
-            .map_err(|error| match error {
-                aq_project_policy::decision::SnapshotError::Digest => AppError::Internal,
-                aq_project_policy::decision::SnapshotError::Operation => bad("project operation"),
-                aq_project_policy::decision::SnapshotError::Scope => bad("project scope"),
-            })?,
+        project,
         node: evidence.node,
         credentials: evidence.credentials,
         observations: evidence.observations,

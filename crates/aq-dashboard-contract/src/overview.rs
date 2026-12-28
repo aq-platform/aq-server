@@ -34,6 +34,9 @@ pub fn unavailable(name: &str, reason: &str) -> SourceObservation {
         total: Total::unknown(),
     }
 }
+pub fn complete(source: &SourceObservation) -> bool {
+    matches!(source.coverage.state, Completeness::Complete)
+}
 pub struct AttentionDescription<'a> {
     pub title: &'a str,
     pub reason: &'a str,
@@ -175,6 +178,11 @@ impl OverviewSources {
             sources: vec![],
         };
         let decisions = reviews.needs_you.is_some();
+        let list_complete = !truncated
+            && [&attempts, &reviews, &questions]
+                .iter()
+                .flat_map(|c| &c.sources)
+                .all(complete);
         for c in [
             attempts,
             ready,
@@ -200,13 +208,9 @@ impl OverviewSources {
         }
         // SO-07: "need you" counts the attention list it heads: decisions and open
         // questions (the decision count alone stays the `reviews` source total). Unknown while the
-        // decision owner is; estimated while any source is partial or unknown.
+        // decision owner is; estimated while a source that feeds the list is partial or unknown.
         if decisions {
-            let complete = data
-                .sources
-                .iter()
-                .all(|s| matches!(s.coverage.state, Completeness::Complete));
-            data.counts.needs_you = total(data.attention.len(), !complete);
+            data.counts.needs_you = total(data.attention.len(), !list_complete);
         }
         data
     }

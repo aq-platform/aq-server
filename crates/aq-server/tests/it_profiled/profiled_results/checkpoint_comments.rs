@@ -738,7 +738,6 @@ async fn queued_feedback_survives_restart_and_concurrent_answers_record_one() {
 
 /// Task 500022fb: a project supervisor comments on a result in its own
 /// project through the owner bridge; another project's supervisor is refused.
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn project_supervisor_comments_on_its_own_projects_result_only() {
     use crate::common::supervisor::{supervised, supervisor_token};

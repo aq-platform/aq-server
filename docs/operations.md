@@ -26,6 +26,10 @@ To preview, apply and reconcile observation records whose source has no
 enrollment or whose final drain is over, see
 [Observation quarantine and recovery](operations/observation-quarantine.md).
 
+To set the AQ base template that project environments are built on, and the
+nodes that build them (the Setting `global.environments`), see
+[AQ base template: publish, configure and confirm](operations/environment-base.md).
+
 ## The pieces
 
 - **Images** on GHCR, always referenced by digest:

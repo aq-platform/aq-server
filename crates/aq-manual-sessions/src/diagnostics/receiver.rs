@@ -44,7 +44,7 @@ impl Receiver {
                 }
                 if id == "hosted"
                     || feature == SLOT_RELEASE
-                    || (version == 2 && feature == held_slot::KIND)
+                    || (version == 2 && matches!(feature, held_slot::KIND | SLOT_RECOVER))
                 {
                     features.push(feature.to_owned());
                 }

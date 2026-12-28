@@ -56,7 +56,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/results/progress", get(progress));
     with_feed(feedback)
 }
-pub(crate) fn with_feed(routes: Router<AppState>) -> Router<AppState> {
+fn with_feed(routes: Router<AppState>) -> Router<AppState> {
     routes
         .route("/api/v1/results", get(feed))
         .layer(DefaultBodyLimit::max(65536))

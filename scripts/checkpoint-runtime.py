@@ -59,6 +59,7 @@ CONTEXT_FILES = (
     DOCKERFILE, ARCHIVE, SHA_FILE, CANDIDATE, "vendor/git-candidate.json",
     "vendor/aq-git-0.2.0/git-2.56.0.tar.xz", "scripts/worker-init-volumes.sh",
     "scripts/checkpoint-runtime-probe.py", "scripts/handoff-fixture-agent.py",
+    "scripts/lfs_custody_fixture.py",
     "vendor/worker-native-sources.sha256",
 )
 TARGETS = ("checkpoint-runtime", "checkpoint-template")

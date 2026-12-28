@@ -20,6 +20,7 @@ pub(crate) use automatic::deliverable::source_locked as checkpoint_source;
 pub(crate) use automatic::independent;
 pub(crate) use automatic::require_squash_eligible;
 pub use automatic::settle_after_record;
+pub(crate) use automatic::version_recovery;
 pub use automatic::{
     AutoDisposition, AutoSettlement, ReplacementFacts, record_replacement_facts,
     reworked_without_facts,
@@ -62,5 +63,4 @@ fn default_policy_offers_name_the_policy_actor() {
     assert_eq!(review_requirement(other), HumanOwner);
 }
 
-#[cfg(any(feature = "project_environments", feature = "supervisor_full_access"))]
 pub(crate) use automatic::publication_retry::terminal_refusal;

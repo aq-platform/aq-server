@@ -6,7 +6,7 @@ use aq_server::milestones::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 fn hand_in() -> Present {
-    Present { api_version:1, attempt_id:None, headline:"Customers can place orders".into(), summary:"Customers can now complete checkout themselves. This removes a manual handoff and makes purchases faster.".into(), demo_url:Some("https://example.test/demo".into()), files:vec![] }
+    Present { api_version:1, attempt_id:None, headline:"Customers can place orders".into(), summary:"Customers can now complete checkout themselves. This removes a manual handoff and makes purchases faster.".into(), demo_url:Some("https://example.test/demo".into()), files:vec![], dependency_findings: vec![] }
 }
 #[test]
 fn milestone_text_is_scoped_and_obeys_settings() {

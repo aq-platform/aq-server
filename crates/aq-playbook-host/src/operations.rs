@@ -134,22 +134,10 @@ struct TickBound {
 const FOLLOW_UP_DISPATCHES: usize = 16;
 
 impl Shared {
+    /// A read-only request waits: every one is on the read queue.
     fn inspection_waiting(&self) -> bool {
         let queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
-        queues.work.iter().any(|envelope| {
-            matches!(
-                envelope,
-                Envelope::Catalog { .. }
-                    | Envelope::ActiveArtifacts { .. }
-                    | Envelope::Operation {
-                        request: Inspect { .. }
-                            | Runs { .. }
-                            | Binding { .. }
-                            | InstalledArtifact { .. },
-                        ..
-                    }
-            )
-        })
+        !queues.read.is_empty()
     }
 }
 

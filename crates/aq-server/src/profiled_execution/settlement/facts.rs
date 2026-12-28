@@ -166,6 +166,27 @@ async fn gather_checks_locked(
             }
         };
         let mut evidence = json!({"id":check.id.as_str(),"validator_digest":check.validator.digest.as_str(),"verdict":verdict});
+        // The integration attempt's own receipt for this exact head and
+        // assignment generation, when no owner or supervisor check is recorded.
+        let verdict = match source {
+            Some((_, checkpoint, _))
+                if verdict == CheckVerdict::Missing && check == &integration =>
+            {
+                match crate::profiled_execution::integration_receipts::verdict_locked(
+                    tx, r, checkpoint,
+                )
+                .await?
+                {
+                    Some((receipt, recorded)) => {
+                        evidence["verdict"] = json!(receipt);
+                        evidence["receipt"] = recorded;
+                        receipt
+                    }
+                    None => verdict,
+                }
+            }
+            _ => verdict,
+        };
         let verdict = if verdict == CheckVerdict::Missing
             && check == &integration
             && let Some(landing) = landing

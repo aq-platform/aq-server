@@ -75,11 +75,16 @@ impl Shared {
         let mut q = self.queues.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if q.closing {
-                q.work.clear();
-                q.control.clear();
+                q.clear();
                 break None;
             }
-            if let Some(e) = q.control.pop_front().or_else(|| q.work.pop_front()) {
+            // Reads are served ahead of queued work: an inspection waits for
+            // the operation in progress only, never for the work queue.
+            let next = q.control.pop_front();
+            if let Some(e) = next
+                .or_else(|| q.read.pop_front())
+                .or_else(|| q.work.pop_front())
+            {
                 break Some(e);
             }
             q = self.wake.wait(q).unwrap_or_else(|e| e.into_inner());
@@ -101,8 +106,7 @@ impl Shared {
         {
             let mut q = self.queues.lock().unwrap_or_else(|e| e.into_inner());
             q.closing = true;
-            q.work.clear();
-            q.control.clear();
+            q.clear();
         }
     }
     /// A failed operation whose storage session no longer answers left the

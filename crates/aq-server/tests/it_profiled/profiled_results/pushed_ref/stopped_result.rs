@@ -9,11 +9,18 @@ use std::sync::atomic::Ordering;
 /// A stopped, Git-granted attempt that reported a result claiming changes and
 /// naming no pending effect, and whose task branch was granted at `lease`.
 async fn reported(lease: Option<&str>) -> (Fixture, TaskRef, ResultReport) {
-    let (mut f, _, mut report) = prepare(true, true).await;
-    report.conclusion = aq_admission::Label::new(
+    reported_as(
+        lease,
         "Outcome: done; Changes: src/lib.rs; Copied: none; Codex exit 0; Result: completed checks",
     )
-    .unwrap();
+    .await
+}
+
+/// As [`reported`], with the result's own conclusion (which says whether it
+/// changed anything).
+async fn reported_as(lease: Option<&str>, conclusion: &str) -> (Fixture, TaskRef, ResultReport) {
+    let (mut f, _, mut report) = prepare(true, true).await;
+    report.conclusion = aq_admission::Label::new(conclusion).unwrap();
     assert!(report.pending_effect_ids.is_empty());
     let served = task_ref(&mut f, &mut report).await;
     let pool = f.db.pool().await;
@@ -47,12 +54,13 @@ fn blockers(view: &Value) -> Vec<String> {
         .collect()
 }
 
+/// The Setting's default.
+const REPORT_OVERDUE_MS: u64 = aq_server::stall::settings::DEFAULT_REPORT_OVERDUE_SECS * 1000;
+
 /// The worker's report is overdue (no fresh slot report frees it sooner).
 fn overdue(f: &Fixture) {
-    f.time.fetch_add(
-        stopped_settlement::REPORT_OVERDUE_MS as i64 + 1,
-        Ordering::SeqCst,
-    );
+    f.time
+        .fetch_add(REPORT_OVERDUE_MS as i64 + 1, Ordering::SeqCst);
 }
 
 #[tokio::test]
@@ -65,7 +73,24 @@ async fn a_stopped_result_with_a_moved_task_branch_is_settled_without_a_worker_r
         blockers(&before).contains(&"effects_unknown".to_owned()),
         "{before}"
     );
-    // While the slot may still be held, the worker may still push.
+    // Task d1f7587e: the result came before the slot release. Effects are
+    // recorded now; source waits, since the worker may still push.
+    assert_eq!(
+        stopped_settlement::settle(&f.state, attempt).await.unwrap(),
+        Settlement::Partial
+    );
+    let held = show(&f, attempt).await;
+    assert_eq!(held["effects"]["kind"], "quiescent", "{held}");
+    assert_eq!(held["retention"]["kind"], "pending", "{held}");
+    let receipt = held["effects"]["receipt"].clone();
+    let early = &held["stopped_settlement"];
+    assert_eq!(early["trigger"], "stop_recorded", "{held}");
+    assert_eq!(early["source_disposition"], "worker_source_pending");
+    assert_eq!(
+        early["evidence"]["source"]["blocker"], "stopped_source_recovery_required",
+        "a reported result is not owed again"
+    );
+    // With effects recorded and the slot held, a further pass is not due.
     assert_eq!(
         stopped_settlement::settle(&f.state, attempt).await.unwrap(),
         Settlement::NotDue("slot_still_held")
@@ -91,10 +116,21 @@ async fn a_stopped_result_with_a_moved_task_branch_is_settled_without_a_worker_r
             .starts_with(EFFECTS_RECONCILED),
         "{view}"
     );
+    assert_eq!(view["effects"]["receipt"], receipt, "{view}");
     assert_eq!(view["retention"]["kind"], "retained", "{view}");
     assert_eq!(blockers(&view), Vec::<String>::new(), "{view}");
     let settled = &view["stopped_settlement"];
     assert_eq!(settled["trigger"], "report_overdue", "{view}");
+    // The row is recorded with its new trigger, never before the overdue time.
+    let cited = settled["evidence"]["trigger_at_ms"].as_u64().unwrap();
+    assert_eq!(
+        json!(cited - REPORT_OVERDUE_MS),
+        settled["evidence"]["stopped_at_ms"]
+    );
+    assert!(
+        settled["recorded_at_ms"].as_u64().unwrap() >= cited,
+        "{view}"
+    );
     assert_eq!(settled["effects_disposition"], "reconciled", "{view}");
     assert_eq!(
         settled["source_disposition"], "task_branch_pushed",
@@ -243,6 +279,173 @@ async fn an_open_pull_request_at_the_task_branch_head_is_custody() {
     );
 }
 
+const UNCHANGED: &str =
+    "Outcome: done; Changes: none; Copied: none; Codex exit 0; Result: nothing to change";
+
+/// The task's `source_push_owed` hold, as the result's recording leaves it
+/// when the pushed head is not (yet) in aq-git.
+async fn hold_push_owed(f: &Fixture, attempt: Uuid) {
+    let pool = f.db.pool().await;
+    let mut tx = pool.begin().await.unwrap();
+    let now = chrono::DateTime::from_timestamp_millis(f.time.load(Ordering::SeqCst)).unwrap();
+    let lineage = &f.selection.lineage;
+    assert!(
+        aq_machine_control::holds::push_owed(
+            &mut tx,
+            (lineage.project_id, lineage.task_id, attempt),
+            now
+        )
+        .await
+        .unwrap()
+    );
+    tx.commit().await.unwrap();
+}
+
+/// `(cleared_by)` of each `source_push_owed` hold of the task, oldest first.
+async fn push_owed_holds(f: &Fixture) -> Vec<Option<String>> {
+    sqlx::query_scalar(
+        "SELECT cleared_by FROM task_holds WHERE task_id=$1 AND reason='source_push_owed'
+         ORDER BY held_at",
+    )
+    .bind(f.selection.lineage.task_id)
+    .fetch_all(&f.db.pool().await)
+    .await
+    .unwrap()
+}
+
+/// The settlement row as `worker.hold_diagnosis` reads it for a freed slot
+/// (`aq_manual_sessions::diagnostics::held_slot::freed`).
+async fn diagnosed(f: &Fixture, attempt: Uuid) -> Value {
+    sqlx::query_scalar(
+        "SELECT jsonb_build_object('trigger',trigger,'effects_disposition',effects_disposition,
+            'source_disposition',source_disposition,'evidence',evidence,
+            'recorded_at_ms',recorded_at_ms,'updated_at_ms',updated_at_ms)
+         FROM stopped_attempt_settlements WHERE attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_one(&f.db.pool().await)
+    .await
+    .unwrap()
+}
+
+/// Settlement itself neither releases the attempt's claim on the task nor
+/// abandons the attempt: `task.retry` replaces it (B4).
+async fn claim_untouched(f: &Fixture, attempt: Uuid) {
+    let pool = f.db.pool().await;
+    let holds_task: bool =
+        sqlx::query_scalar("SELECT holds_task FROM execution_attempts WHERE attempt_id=$1")
+            .bind(attempt)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(holds_task, "settlement released the claim");
+    let (releases, abandoned): (i64, bool) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM profiled_replacement_releases WHERE attempt_id=$1),
+                EXISTS(SELECT 1 FROM profiled_stopped_dispositions WHERE attempt_id=$1)",
+    )
+    .bind(attempt)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((releases, abandoned), (0, false));
+}
+
+/// The branch head equals the lease and no merge or pull request holds it.
+/// A result that changed nothing leaves nothing to push: the branch is kept at
+/// the lease (`result_unchanged`); it never owed a push.
+#[tokio::test]
+async fn an_unmoved_task_branch_of_an_unchanged_result_is_retained_as_result_unchanged() {
+    let lease = "6".repeat(40);
+    let (f, served, report) = reported_as(Some(&lease), UNCHANGED).await;
+    let attempt = report.binding.attempt_id;
+    *served.at.lock().unwrap() = Some(lease.clone());
+    // An unchanged result owes no push, so the task has no `source_push_owed` hold.
+    assert!(push_owed_holds(&f).await.is_empty());
+    overdue(&f);
+    assert_eq!(
+        stopped_settlement::settle(&f.state, attempt).await.unwrap(),
+        Settlement::Settled
+    );
+    let view = show(&f, attempt).await;
+    assert_eq!(view["effects"]["kind"], "quiescent", "{view}");
+    assert_eq!(view["retention"]["kind"], "retained", "{view}");
+    assert_eq!(
+        view["retention"]["receipt"]["id"],
+        format!("aq.git-task-ref/{attempt}"),
+        "{view}"
+    );
+    assert_eq!(blockers(&view), Vec::<String>::new(), "{view}");
+    let settled = &view["stopped_settlement"];
+    assert_eq!(settled["source_disposition"], "result_unchanged", "{view}");
+    assert_eq!(settled["evidence"]["source"]["head"], lease, "{view}");
+    assert_eq!(settled["evidence"]["source"]["changed"], false, "{view}");
+    assert!(
+        settled["evidence"]["source"]["owed_push_given_up"].is_null(),
+        "{view}"
+    );
+    assert!(push_owed_holds(&f).await.is_empty());
+    let diagnosis = diagnosed(&f, attempt).await;
+    assert_eq!(diagnosis["source_disposition"], "result_unchanged");
+    assert_eq!(diagnosis["evidence"], settled["evidence"]);
+    claim_untouched(&f, attempt).await;
+    assert_eq!(
+        stopped_settlement::settle(&f.state, attempt).await.unwrap(),
+        Settlement::Unchanged
+    );
+}
+
+/// The same unmoved branch, but the result reports changes: nothing reached
+/// the branch before the slot was freed, so the unpushed work is given up, the
+/// branch is retained where the lease left it and the owed push ends.
+#[tokio::test]
+async fn an_unmoved_task_branch_of_a_changed_result_gives_up_the_unpushed_work() {
+    let lease = "6".repeat(40);
+    let (f, served, report) = reported(Some(&lease)).await;
+    let attempt = report.binding.attempt_id;
+    *served.at.lock().unwrap() = Some(lease.clone());
+    hold_push_owed(&f, attempt).await;
+    assert_eq!(push_owed_holds(&f).await, vec![None]);
+    overdue(&f);
+    assert_eq!(
+        stopped_settlement::settle(&f.state, attempt).await.unwrap(),
+        Settlement::Settled
+    );
+    let view = show(&f, attempt).await;
+    assert_eq!(view["effects"]["kind"], "quiescent", "{view}");
+    assert_eq!(view["retention"]["kind"], "retained", "{view}");
+    assert_eq!(
+        view["retention"]["receipt"]["id"],
+        format!("aq.git-task-ref/{attempt}"),
+        "{view}"
+    );
+    assert_eq!(blockers(&view), Vec::<String>::new(), "{view}");
+    let settled = &view["stopped_settlement"];
+    assert_eq!(
+        settled["source_disposition"], "unpushed_work_not_retained",
+        "{view}"
+    );
+    let source = &settled["evidence"]["source"];
+    assert_eq!(source["head"], lease, "{view}");
+    assert_eq!(source["owed_push_given_up"], true, "{view}");
+    assert_eq!(source["reason"], "no_checkpoint_before_slot_free", "{view}");
+    assert_eq!(
+        push_owed_holds(&f).await,
+        vec![Some("ended".to_owned())],
+        "settlement ends the owed push"
+    );
+    let diagnosis = diagnosed(&f, attempt).await;
+    assert_eq!(
+        diagnosis["source_disposition"],
+        "unpushed_work_not_retained"
+    );
+    assert_eq!(diagnosis["evidence"], settled["evidence"]);
+    claim_untouched(&f, attempt).await;
+    assert_eq!(
+        stopped_settlement::settle(&f.state, attempt).await.unwrap(),
+        Settlement::Unchanged
+    );
+}
+
 /// The retired worker receipt-inventory route answers 410 for any method, so an
 /// older worker sees it is gone instead of an unmatched-route 404.
 #[tokio::test]
@@ -268,4 +471,377 @@ async fn the_retired_receipt_inventory_route_answers_gone() {
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["error"], ROUTE_RETIRED, "{body}");
     }
+}
+
+/// Re-adoption can lose the agent channel's commands and final claim. Reproduce
+/// that server boundary: a verified stop, no result, no new slot report and no
+/// worker effects submission. An intermediate pushed branch must not release
+/// final local work while custody is still unconfirmed. The existing overdue
+/// boundary remains available to a legacy worker that cannot confirm custody.
+#[tokio::test]
+async fn a_stop_with_lost_worker_commands_settles_when_recovery_pushes_its_source() {
+    let (mut f, _, mut report) = prepare(true, true).await;
+    let served = task_ref(&mut f, &mut report).await;
+    let attempt = report.binding.attempt_id;
+    assert_eq!(
+        stopped_settlement::settle(&f.state, attempt).await.unwrap(),
+        Settlement::Partial
+    );
+    let pending = show(&f, attempt).await;
+    assert_eq!(pending["effects"]["kind"], "quiescent", "{pending}");
+    assert_eq!(pending["retention"]["kind"], "pending", "{pending}");
+    assert_eq!(
+        pending["stopped_settlement"]["source_disposition"],
+        "worker_source_pending"
+    );
+    assert_eq!(
+        pending["stopped_settlement"]["evidence"]["source"]["next_action"]["command"],
+        "aq-worker reconcile-native"
+    );
+    let head = "8".repeat(40);
+    *served.at.lock().unwrap() = Some(head.clone());
+    assert_eq!(
+        stopped_settlement::settle(&f.state, attempt).await.unwrap(),
+        Settlement::Unchanged
+    );
+    let protected = show(&f, attempt).await;
+    assert_eq!(protected["retention"]["kind"], "pending", "{protected}");
+    assert_eq!(
+        protected["stopped_settlement"]["source_disposition"],
+        "worker_source_pending"
+    );
+    overdue(&f);
+    let progress = stopped_settlement::Sweep::default()
+        .tick(&f.state)
+        .await
+        .unwrap();
+    assert_eq!(
+        (progress.inspected, progress.closed, progress.refused),
+        (1, 1, 0)
+    );
+    let settled = show(&f, attempt).await;
+    assert_eq!(settled["effects"]["kind"], "quiescent", "{settled}");
+    assert_eq!(settled["retention"]["kind"], "retained", "{settled}");
+    assert_eq!(settled["stopped_settlement"]["trigger"], "report_overdue");
+    assert_eq!(
+        settled["stopped_settlement"]["evidence"]["source"]["head"],
+        head
+    );
+    let reports: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM profiled_result_reports WHERE attempt_id=$1")
+            .bind(attempt)
+            .fetch_one(&f.db.pool().await)
+            .await
+            .unwrap();
+    assert_eq!(
+        reports, 0,
+        "settlement must not fabricate a result or final message"
+    );
+}
+
+#[tokio::test]
+async fn database_busy_terminal_ingress_does_not_prevent_stopped_settlement() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+    let (mut f, _, mut report) = prepare(true, true).await;
+    let served = task_ref(&mut f, &mut report).await;
+    let attempt = report.binding.attempt_id;
+    let pool = f.state.store.terminal_upload_pool_for_testing();
+    let mut held = Vec::new();
+    for _ in 0..pool.options().get_max_connections() {
+        held.push(pool.acquire().await.unwrap());
+    }
+    let peer = json!({"kind":"remote", "node_id":report.identity.node_id,"boot_id":report.identity.boot_id});
+    let aq_admission::SessionIdentity::Remote { session_id, .. } = report.binding.session else {
+        unreachable!()
+    };
+    let body = json!({"version":1,"capability":"terminal-relay-v1","exchange_id":Uuid::new_v4(),"cursor":0,
+        "peer":peer,"receipts":[],"epoch_receipts":[],"resize_receipts":[],"fence_acks":[],"frames":[],"snapshots":[],
+        "gaps":[{"terminal":{"terminal_id":Uuid::new_v4(),"epoch":1,
+            "session":{"kind":"remote","node_id":report.identity.node_id,"boot_id":report.identity.boot_id,
+                "attempt_id":attempt,"session_id":session_id,"assignment_generation":report.binding.assignment_generation}},
+            "first_missing":1,"last_missing":1}]});
+    let response = aq_server::build_worker_router(f.state.clone())
+        .oneshot(
+            Request::post("/v1/terminal-relay/upload")
+                .header("authorization", format!("Bearer {}", f.credential))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        f.state
+            .store
+            .admission_for_testing()
+            .terminal_upload_refusals()["database_busy"],
+        1
+    );
+    drop(held);
+    // The live boot has not freed its slot or confirmed terminal custody.
+    // Reconcile effects now; the legacy overdue boundary later settles source.
+    *served.at.lock().unwrap() = Some("9".repeat(40));
+    assert_eq!(
+        stopped_settlement::settle(&f.state, attempt).await.unwrap(),
+        Settlement::Partial
+    );
+    assert_eq!(show(&f, attempt).await["effects"]["kind"], "quiescent");
+    assert_eq!(show(&f, attempt).await["retention"]["kind"], "pending");
+    overdue(&f);
+    let progress = stopped_settlement::Sweep::default()
+        .tick(&f.state)
+        .await
+        .unwrap();
+    assert_eq!(
+        (progress.inspected, progress.closed, progress.refused),
+        (1, 1, 0)
+    );
+    let settled = show(&f, attempt).await;
+    assert_eq!(settled["effects"]["kind"], "quiescent", "{settled}");
+    assert_eq!(settled["retention"]["kind"], "retained", "{settled}");
+    assert_eq!(settled["stopped_settlement"]["trigger"], "report_overdue");
+}
+
+/// A sweep cancelled during aq-git I/O must leave durable ledger progress and
+/// a visible source blocker. Use an I/O barrier, not an eight-second sleep.
+#[tokio::test]
+async fn cancelling_a_central_source_read_keeps_effects_reconciled_and_retries() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let (mut f, _, mut report) = prepare(true, true).await;
+    let _served = task_ref(&mut f, &mut report).await;
+    let attempt = report.binding.attempt_id;
+    overdue(&f);
+    let socket = &f.state.source_retention.as_ref().unwrap().config.git_socket;
+    std::fs::remove_file(socket).unwrap();
+    let listener = tokio::net::UnixListener::bind(socket).unwrap();
+    let state = f.state.clone();
+    let mut pending =
+        tokio::spawn(async move { stopped_settlement::settle(&state, attempt).await });
+    let (blocked, _) = tokio::select! {
+        accepted = listener.accept() => accepted.unwrap(),
+        outcome = &mut pending => panic!("expected central source inspection, got {outcome:?}"),
+    };
+    let during = show(&f, attempt).await;
+    assert_eq!(during["effects"]["kind"], "quiescent", "{during}");
+    assert_eq!(during["retention"]["kind"], "pending", "{during}");
+    assert_eq!(
+        during["stopped_settlement"]["source_disposition"],
+        "task_branch_read_pending"
+    );
+    assert_eq!(
+        during["stopped_settlement"]["evidence"]["source"]["blocker"],
+        "stopped_source_inspection_pending"
+    );
+    pending.abort();
+    assert!(pending.await.unwrap_err().is_cancelled());
+    drop(blocked);
+    // A restarted/disposable cursor retries the same source read. The ledger
+    // evidence from the committed first pass survives the second pass too.
+    let answer = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut reader = tokio::io::BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        let request: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["operation"], "ref.show");
+        let reply = json!({"protocol_version":1,"request_id":request["request_id"],"ok":true,
+            "result":{"ref":request["params"]["ref"],"oid":{"algorithm":"sha1","hex":"7".repeat(40)}}});
+        reader
+            .get_mut()
+            .write_all(format!("{reply}\n").as_bytes())
+            .await
+            .unwrap();
+    };
+    let mut sweep = stopped_settlement::Sweep::default();
+    let (progress, ()) = tokio::join!(sweep.tick(&f.state), answer);
+    let progress = progress.unwrap();
+    assert_eq!(
+        (progress.inspected, progress.closed, progress.refused),
+        (1, 1, 0)
+    );
+    let settled = show(&f, attempt).await;
+    assert_eq!(settled["effects"]["kind"], "quiescent", "{settled}");
+    assert_eq!(settled["retention"]["kind"], "retained", "{settled}");
+    assert_eq!(
+        settled["stopped_settlement"]["evidence"]["effects"]["graph_operations"],
+        0
+    );
+}
+
+/// The attempt's recovery reason as the task read shows it.
+async fn recovery_wait(f: &Fixture, attempt: Uuid) -> Option<Value> {
+    let pool = f.db.pool().await;
+    let state: Value =
+        sqlx::query_scalar("SELECT state FROM profiled_authority_hot WHERE attempt_id=$1")
+            .bind(attempt)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let hold = aq_human_work::Hold::from_authority(attempt, &state);
+    aq_human_work::attempt_recovery_wait(&pool, &hold).await
+}
+
+/// Live 2026-12-25 (after central aq-git was replaced): a stopped attempt's
+/// worker resent its result every 5 s and got 503 `maintenance`, because aq-git
+/// refused `ref.show` for the attempt's binding; the stopped-attempt sweep read
+/// the same branch and recorded `task_branch_unread` on every pass, while the
+/// task waited in `stopped_result_recovery_pending` for the slot the worker
+/// kept. Now the refusal is typed, the sweep records `source_not_found` after
+/// its bound, the late result is refused finally so the worker frees the slot,
+/// and a branch aq-git shows again is still retained.
+#[tokio::test]
+async fn an_unconfirmable_pushed_result_and_its_stopped_settlement_end_within_the_bound() {
+    use aq_delivery::git_grant::{Pushed, PushedRef};
+    let (mut f, _, mut report) = prepare(true, true).await;
+    report.conclusion = aq_admission::Label::new(
+        "Outcome: done; Changes: src/lib.rs; Copied: none; Codex exit 0; Result: completed checks",
+    )
+    .unwrap();
+    let served = task_ref(&mut f, &mut report).await;
+    let attempt = report.binding.attempt_id;
+    let auth = context(&f).await;
+    let pool = f.db.pool().await;
+    let head = "4".repeat(40);
+    let pushed = headers(&Pushed::At(PushedRef {
+        reference: served.task_ref.clone(),
+        head: head.clone(),
+    }));
+    let submit = || results::record_pushed(&f.state, &auth, &report, &pushed);
+    let recorded = || {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM profiled_result_reports WHERE attempt_id=$1",
+            )
+            .bind(attempt)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    // A transient aq-git failure and a definitive refusal are both retryable
+    // 503s, each under its own cause, never `maintenance`.
+    for (error, cause) in [
+        (
+            json!({"code":"state_busy","message":"busy","retry":"safe_same_operation"}),
+            "aq_git_unavailable",
+        ),
+        (
+            json!({"code":"binding_generation_mismatch","message":"stale","retry":"never"}),
+            "aq_git_refused",
+        ),
+    ] {
+        *served.error.lock().unwrap() = Some(error);
+        let refused = submit().await.unwrap_err();
+        assert_eq!(refused.status().as_u16(), 503, "{refused:?}");
+        assert_eq!(refused.to_api_error().error, cause);
+    }
+    assert_eq!(recorded().await, 0);
+    let wait = recovery_wait(&f, attempt).await.unwrap();
+    assert_eq!(wait["code"], "stopped_result_recovery_pending");
+    assert_eq!(wait["wake_condition"], "stopped_result_reconciled");
+
+    // The sweep reconciles effects at once and reads the branch once the
+    // report is overdue: aq-git still refuses, so the branch is unread.
+    assert_eq!(
+        stopped_settlement::settle(&f.state, attempt).await.unwrap(),
+        Settlement::Partial
+    );
+    overdue(&f);
+    let unread_at = f.time.load(Ordering::SeqCst) as u64;
+    stopped_settlement::settle(&f.state, attempt).await.unwrap();
+    let unread = show(&f, attempt).await;
+    let settled = &unread["stopped_settlement"];
+    assert_eq!(
+        settled["source_disposition"], "task_branch_unread",
+        "{unread}"
+    );
+    assert_eq!(settled["evidence"]["source"]["reason"], "aq_git_refused");
+    assert_eq!(
+        settled["evidence"]["source"]["unverified_since_ms"],
+        json!(unread_at)
+    );
+    // Within the bound, the same report is still a retryable 503.
+    assert_eq!(submit().await.unwrap_err().status().as_u16(), 503);
+    f.time.fetch_add(
+        stopped_settlement::SOURCE_VERIFY_LIMIT_MS as i64 - 1,
+        Ordering::SeqCst,
+    );
+    stopped_settlement::settle(&f.state, attempt).await.unwrap();
+    assert_eq!(
+        show(&f, attempt).await["stopped_settlement"]["source_disposition"],
+        "task_branch_unread"
+    );
+
+    // At the bound: the typed outcome, owned by the project supervisor;
+    // nothing is retained and no result is fabricated.
+    f.time.fetch_add(1, Ordering::SeqCst);
+    stopped_settlement::settle(&f.state, attempt).await.unwrap();
+    let view = show(&f, attempt).await;
+    let settled = &view["stopped_settlement"];
+    assert_eq!(settled["source_disposition"], "source_not_found", "{view}");
+    assert_eq!(
+        settled["evidence"]["source"]["reason"],
+        "task_branch_unread"
+    );
+    assert_eq!(
+        settled["evidence"]["source"]["read_failure"],
+        "aq_git_refused"
+    );
+    assert_eq!(settled["evidence"]["source"]["owner"], "project_supervisor");
+    assert_eq!(
+        settled["evidence"]["source"]["unverified_since_ms"],
+        json!(unread_at)
+    );
+    assert_eq!(view["effects"]["kind"], "quiescent", "{view}");
+    assert_eq!(view["retention"]["kind"], "pending", "{view}");
+    // Another pass keeps the outcome (its time is not reset).
+    assert_eq!(
+        stopped_settlement::settle(&f.state, attempt).await.unwrap(),
+        Settlement::Unchanged
+    );
+    assert_eq!(show(&f, attempt).await["stopped_settlement"], *settled);
+
+    // The task leaves stopped_result_recovery_pending for the typed outcome.
+    let wait = recovery_wait(&f, attempt).await.unwrap();
+    assert_eq!(wait["code"], "stopped_source_not_found", "{wait}");
+    assert_eq!(wait["blocker_owner"], "project_supervisor");
+
+    // The late result is now refused finally, with the text the worker reads
+    // as final (it archives the attempt and frees its slot); nothing recorded.
+    let refused = submit().await.unwrap_err();
+    assert_eq!(refused.status().as_u16(), 409, "{refused:?}");
+    let body = refused.to_api_error();
+    assert_eq!(body.error, "result_source_not_found");
+    assert!(body.message.starts_with("execution cancelled"), "{body:?}");
+    assert_eq!(recorded().await, 0);
+    claim_untouched(&f, attempt).await;
+
+    // aq-git is still read on each pass: a branch it shows again is retained.
+    *served.error.lock().unwrap() = None;
+    *served.at.lock().unwrap() = Some(head.clone());
+    assert_eq!(
+        stopped_settlement::settle(&f.state, attempt).await.unwrap(),
+        Settlement::Settled
+    );
+    let found = show(&f, attempt).await;
+    assert_eq!(found["retention"]["kind"], "retained", "{found}");
+    assert_eq!(
+        found["stopped_settlement"]["source_disposition"],
+        "task_branch_pushed"
+    );
+    assert_eq!(
+        found["stopped_settlement"]["evidence"]["source"]["head"],
+        head
+    );
+    // Settled, the claim only waits for a worker poll to replace the attempt.
+    let wait = recovery_wait(&f, attempt).await.unwrap();
+    assert_eq!(wait["code"], "stopped_result_recovery_pending");
+    assert_eq!(wait["wake_condition"], "worker_poll");
 }

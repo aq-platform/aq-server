@@ -13,7 +13,7 @@ RUN mkdir /pinned && tar -xzf vendor/aq-session-host-0.1.7-source.tar.gz -C /pin
     && diff -r /pinned/crates/aq-codex-mapper/src vendor/aq-codex-mapper-0.1.1/src \
     && diff -r /pinned/crates/aq-responses-transport/src vendor/aq-responses-transport-0.1.0/src
 ENV CARGO_BUILD_JOBS=2
-# Optional cargo features for aq-supervisor-host, e.g. supervisor_full_access.
+# Optional cargo features for aq-supervisor-host, e.g. project_environments.
 # Build with the server's feature set: the binary embeds its command registry.
 ARG CARGO_FEATURES=""
 # AQ CI passes ci-image, as it does for the matching server. The separate

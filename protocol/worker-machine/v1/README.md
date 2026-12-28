@@ -32,6 +32,9 @@ The worker posts every 15 s.
 - `cpu_busy_bps`: CPU busy in basis points, 0-10000.
 - `disk_total_bytes`, `disk_free_bytes`: both present or both absent, free at
   most total.
+- `disk_capacity`: optional; the node's free bytes, its launch floor and reclaim
+  margin, and its use by category. An unknown measurement is `null`, not zero.
+  The server keeps it on the stored report and does not use it yet.
 - `sandbox_admission`: present only while the machine cannot admit a sandbox and
   rechecks automatically. `code` is 1-64 characters of `[a-z0-9_]`
   (`sandbox_disk_headroom_unavailable`, `sandbox_daemon_unavailable`,

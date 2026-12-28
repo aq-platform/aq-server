@@ -19,10 +19,11 @@ attempt with `task_has_no_attempt`. This explains both the older a206 hold
 Bulk-slot refusals now record `export_capacity_busy`, explicitly stating that
 no reservation was made. Both legacy and new source failures enter the existing
 one-second housekeeping sweep, which scans eight persisted waits per page.
-Automatic re-observation is due after 30 seconds; each source check has a
-15-second I/O ceiling. A complete cursor pass is finite because refusal
+Automatic re-observation is due after 30 seconds. Configured-source checks have a
+15-second I/O ceiling; export-retention probes use the configured Git deadline,
+capped at 20 seconds. A complete cursor pass is finite because refusal
 retention bounds the row count. For N source waits, a pass has at most
-`ceil(N / 8) + 1` ticks, with at most 120 seconds of source I/O per full page.
+`ceil(N / 8) + 1` ticks, with at most 160 seconds of source I/O per full page.
 The revisit delay includes the 30-second minimum age, that cursor pass, and
 other housekeeping work. Database or dependency outages can defer progress.
 
@@ -32,6 +33,15 @@ only the matching diagnostic; a failed recheck replaces it with a typed current
 reason and timestamp, even when the reason is unchanged. A concurrent different
 refusal is preserved. This grants no launch authority: offer publication still
 checks the exact task, binding, retained base, ancestry and export.
+
+A `retention_inspection_unavailable` hold instead names the exact exported
+transfer in `git_operation_id` (also its retention handle). Reading the configured
+ref cannot clear it. The sweep probes that handle without reserving or exporting
+bytes and keeps assembly parked until the probe succeeds. The orphan reaper can
+release its unused quota once, but failed probes cannot re-reserve it every hour.
+An explicit owner `task.retry` requests one full assembly recheck even if a reaped
+transfer handle can no longer recover; ordinary source and retention verification
+still apply before publication. See the [incident evidence](../implementation/retained-source-inspection-timeout.md).
 
 An authorized supervisor can request an immediate re-observation with the
 supported `task.retry` command, using `project_id`, `task_id`,

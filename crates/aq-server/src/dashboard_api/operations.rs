@@ -62,6 +62,9 @@ pub(in crate::dashboard_api) async fn operations(
     let semantic_progress = read_semantic_progress(&mut tx, attempt).await?;
     let wait = read_wait(&mut tx, attempt).await?;
     let nudges = read_nudges(&mut tx, attempt).await?;
+    let now_ms = i64::try_from(stamp(state)?).map_err(|_| Error::Unavailable)?;
+    let messages =
+        crate::agent_access::messaging::delivery::of_session(&mut tx, attempt, now_ms, 50).await?;
     let terminal = read_terminal(state, &mut tx, attempt, &view).await?;
     let now = stamp(state)?;
     if now < access.checked_at_ms || now >= access.valid_until_ms {
@@ -79,6 +82,7 @@ pub(in crate::dashboard_api) async fn operations(
         semantic_progress,
         wait,
         nudges,
+        messages,
         lineage_usage,
         instructions: manifest.instructions,
         ran_with,

@@ -50,18 +50,21 @@ impl Outcome {
         original: &Operation,
         valid_reason: impl FnOnce(&str) -> bool,
     ) -> Option<Operation> {
-        let reason_matches = self
-            .reason
-            .is_none_or(|reason| self.disposition == Disposition::Rejected && valid_reason(reason));
+        let reason_matches = self.reason.is_none_or(|reason| {
+            self.disposition != Disposition::Confirmed && valid_reason(reason)
+        });
         let mut next = original.clone();
         let evidence_matches = self.valid_references() && self.valid_versions();
-        let details_match = reason_matches && self.valid_activation();
+        let details_match = reason_matches && self.valid_activation() && self.valid_blockers();
         if evidence_matches && details_match {
             next.disposition = self.disposition;
             next.receipt_refs = self.receipt_refs;
             next.affected_entities = self.affected_entities;
             next.current_versions = self.current_versions;
             next.reason = self.reason.map(str::to_owned);
+            let blockers = self.blockers.map(|b| *b).unwrap_or_default();
+            next.blocking_refs = blockers.refs;
+            next.settle_command = blockers.settle_command.map(str::to_owned);
             next.activation = self.activation;
         } else {
             next.disposition = Disposition::Unknown;
@@ -88,7 +91,10 @@ impl Operation {
             recovery: Recovery::LookupOriginal,
             current_versions: Default::default(),
             reason: None,
+            blocking_refs: vec![],
+            settle_command: None,
             activation: None,
+            delivery: None,
         }
     }
     /// Keep the original evidence and timestamp when a changed response exceeds its storage bound.

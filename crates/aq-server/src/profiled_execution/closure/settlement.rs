@@ -200,11 +200,19 @@ pub async fn settle(
         .await
         .map_err(database)?;
     tx.commit().await.map_err(database)?;
-    let error = match closure {
-        Some(_) => "launch_closed: the worker closed the launch before the agent started",
-        None => "granted_never_started: the agent did not start before its launch deadline",
+    // The worker's own error when it reported one, else what the server saw.
+    use crate::profiled_execution::no_grant::reported_launch_error;
+    let reported = reported_launch_error(state, attempt).await.ok().flatten();
+    let error = match (&closure, reported) {
+        (Some(_), Some(error)) => format!("{}: {error}", closed_launch::CLOSED),
+        (None, Some(error)) => format!("{}: {error}", lapse::REASON),
+        (Some(_), None) => format!("{}: {}", closed_launch::CLOSED, closed_launch::NO_ERROR),
+        (None, None) => format!(
+            "{}: the agent did not start before its launch deadline",
+            lapse::REASON
+        ),
     };
-    crate::profiled_execution::launch_health::failed(state, attempt, error).await;
+    crate::profiled_execution::launch_health::failed(state, attempt, &error).await;
     Ok(ClosureSettlement::Settled)
 }
 

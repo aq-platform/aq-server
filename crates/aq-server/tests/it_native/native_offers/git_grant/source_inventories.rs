@@ -78,7 +78,7 @@ pub(super) async fn get(case: &Case, path: &str) -> (u16, Vec<u8>) {
     )
 }
 async fn request_object(case: &Case, path: &str) -> axum::response::Response {
-    aq_server::build_worker_router(case.env.env.state.clone())
+    let response = aq_server::build_worker_router(case.env.env.state.clone())
         .oneshot(
             Request::get(path)
                 .header(
@@ -89,7 +89,55 @@ async fn request_object(case: &Case, path: &str) -> axum::response::Response {
                 .unwrap(),
         )
         .await
-        .unwrap()
+        .unwrap();
+    if path.contains("/workspaces/lfs/") {
+        assert_lfs_response_policy(&response);
+    }
+    response
+}
+
+fn assert_lfs_response_policy(response: &axum::response::Response) {
+    // The pinned native worker checks this before consuming any LFS bytes.
+    assert_eq!(response.headers()["aq-source-api-version"], "1");
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(
+        response
+            .headers()
+            .get_all("aq-source-api-version")
+            .iter()
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn lfs_reads_negotiate_the_pinned_worker_response_policy() {
+    let (c, descriptor) = setup_feature_offer(false).await;
+    let attempt = c.request.binding.attempt_id;
+    let repository = descriptor["repository_id"].as_str().unwrap();
+    let manifest = descriptor["manifest_sha256"].as_str().unwrap();
+    let head = descriptor["checkout_head"].as_str().unwrap();
+    let object = native_offer::lfs_fixture_bytes();
+    let digest = Digest::of(&object);
+    let prefix = format!("/v1/git/grants/{attempt}/workspaces/lfs/{repository}");
+    for path in [
+        format!("{prefix}/{manifest}"),
+        format!(
+            "{prefix}/{}/object?binding_generation=1&checkout_head={head}&size={}",
+            digest.as_str(),
+            object.len()
+        ),
+    ] {
+        let response = request_object(&c.case, &path).await;
+        assert_eq!(response.status(), 200);
+        assert_lfs_response_policy(&response);
+        assert!(
+            !to_bytes(response.into_body(), 2_097_152)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
 }
 fn install_inventory(
     case: &Case,

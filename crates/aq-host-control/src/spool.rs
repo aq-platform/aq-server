@@ -35,6 +35,19 @@ pub(crate) fn read_bounded(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Writes `value` to `path` as a whole: a reader never sees half a file.
+pub(crate) fn write_new(path: &Path, value: &impl serde::Serialize) -> io::Result<()> {
+    let bytes = serde_json::to_vec(value)?;
+    let temp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    f.write_all(&bytes)?;
+    f.sync_all()?;
+    fs::rename(temp, path)
+}
+
 impl Spool {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self { dir: dir.into() }
@@ -61,6 +74,14 @@ impl Spool {
     /// already claimed it (or it is gone), so the operation may still run.
     pub fn withdraw(&self, operation: Uuid) -> bool {
         fs::remove_file(self.file("requests", operation)).is_ok()
+    }
+    /// A claimed operation can still be changing the live service.
+    pub fn is_claimed(&self, operation: Uuid) -> io::Result<bool> {
+        self.file("claimed", operation).try_exists()
+    }
+
+    pub fn is_pending(&self, operation: Uuid) -> io::Result<bool> {
+        self.file("requests", operation).try_exists()
     }
     /// The host's receipt, if there is one. A file that does not read as a
     /// well-formed receipt for this operation is an error, not an answer.
@@ -181,6 +202,7 @@ mod tests {
             requested_at_ms: 1,
             expires_at_ms: 2,
             reason: "reload credentials".into(),
+            worker: None,
         }
     }
 

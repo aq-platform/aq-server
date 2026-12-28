@@ -84,7 +84,7 @@ class Inputs(unittest.TestCase):
         result = driver.verify_inputs(self.root)
         self.assertEqual(result["source_revision"], REVISION)
         self.assertEqual(sorted(result["members"]), sorted(driver.REQUIRED_MEMBERS))
-        self.assertEqual(result["aq_git"]["source_revision"], "71a9f7bd3edf807403d548492361b75c4c70a89e")
+        self.assertEqual(result["aq_git"]["source_revision"], "1b13a48ca41847a02314bad6d500d61cda753e0d")
 
     def test_bad_input_hash_refuses(self):
         data = bytearray((self.root / driver.ARCHIVE).read_bytes())
@@ -169,10 +169,12 @@ class Inputs(unittest.TestCase):
         def without_native_evidence(text):
             for addition in additions:
                 text = text.replace(addition, '')
-            return text
+            # Only product stages are frozen by this test. The following
+            # checkpoint and handoff templates are explicitly CI fixtures.
+            return text.split("# CI-only managed checkpoint test runtime", 1)[0]
 
-        self.assertTrue(without_native_evidence(current).startswith(without_native_evidence(main.read_text())),
-                        'product changes are limited to native source verification')
+        self.assertEqual(without_native_evidence(current), without_native_evidence(main.read_text()),
+                         'product changes are limited to native source verification')
 
 
 class FixtureTests(unittest.TestCase):

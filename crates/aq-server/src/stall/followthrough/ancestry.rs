@@ -50,17 +50,22 @@ pub(super) async fn evidence(
 }
 
 async fn attested_ci(state: &AppState, main: &MainSync) -> Result<Option<Vec<CiCommand>>> {
-    let recorded: Option<Value> = sqlx::query_scalar(
+    let same_binding = aq_delivery::binding_refs::refs_only_sql(
+        "$5::uuid",
+        "(l.execution_spec#>>'{source,repository_binding_generation}')::bigint",
+        "$6::bigint",
+    );
+    let recorded: Option<Value> = sqlx::query_scalar(&format!(
         "SELECT c.evidence->'commands' FROM profiled_check_evidence c
          JOIN profiled_launches l USING (attempt_id)
          WHERE c.check_id=$1 AND c.validator_digest=$2 AND c.checkpoint=$3
-           AND l.execution_spec#>>'{lifecycle,project_id}'=$4::uuid::text
-           AND l.execution_spec#>>'{source,repository_id}'=$5::uuid::text
-           AND l.execution_spec#>>'{source,repository_binding_generation}'=$6::bigint::text
+           AND l.execution_spec#>>'{{lifecycle,project_id}}'=$4::uuid::text
+           AND l.execution_spec#>>'{{source,repository_id}}'=$5::uuid::text
+           AND {same_binding}
            AND c.evidence->>'kind'='owner_or_project_supervisor_ci_attestation'
            AND c.evidence->>'head'=c.checkpoint
          ORDER BY c.recorded_at_ms DESC, c.attempt_id, c.source_operation_id LIMIT 1",
-    )
+    ))
     .bind(ci::CHECK)
     .bind(ci::required_check().validator.digest.as_str())
     .bind(&main.head)

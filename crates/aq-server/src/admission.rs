@@ -43,6 +43,13 @@ const TERMINAL_UPLOAD_QUEUE_WAIT: Duration = Duration::from_millis(2000);
 const MIN_QUEUE: usize = 8;
 const MAX_QUEUE_WAIT: Duration = Duration::from_secs(1);
 
+/// When the admission gate stops waiting for this request's handler and
+/// answers 503 "request deadline exceeded". The gate inserts it as a request
+/// extension, so a long-poll handler can return a normal answer before it.
+/// Nested gates (a command forwarded to its route) keep the earlier deadline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestDeadline(pub Instant);
+
 /// A request lane: `slots` run at once and `in_system` bounds running plus waiting.
 struct Lane {
     slots: Semaphore,
@@ -234,6 +241,7 @@ pub fn classify(path: &str) -> Class {
     if matches!(
         path,
         "/v1/worker/control"
+            | "/v1/worker/kept-pushes"
             | "/v1/worker/environments"
             | "/v1/worker/environments/ready"
             | "/v1/worker/environments/claim"
@@ -532,10 +540,7 @@ fn busy(class: Class, path: &str, message: &'static str, elapsed: Duration) -> R
 // A scoped switch can still commit after this listener stops waiting.
 // In particular, retrying a rollback can select a different predecessor.
 fn playbook_switch(path: &str) -> bool {
-    let path = path
-        .strip_prefix("/v1/supervisor/owner")
-        .or_else(|| path.strip_prefix("/v1/supervisor/admin"))
-        .unwrap_or(path);
+    let path = path.strip_prefix("/v1/supervisor/owner").unwrap_or(path);
     if let Some(name) = path.strip_prefix("/api/v1/commands/") {
         return matches!(
             name,
@@ -555,7 +560,7 @@ fn playbook_switch(path: &str) -> bool {
 
 async fn gate_inner(
     State(admission): State<Arc<Admission>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let path = request.uri().path().to_owned();
@@ -593,8 +598,20 @@ async fn gate_inner(
         }
     };
     let post = request.method() == axum::http::Method::POST;
+    let read = matches!(
+        *request.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    );
+    let deadline = arrival.checked_add(timeout);
+    if let Some(deadline) = deadline {
+        let earlier = request
+            .extensions()
+            .get::<RequestDeadline>()
+            .map_or(deadline, |outer| outer.0.min(deadline));
+        request.extensions_mut().insert(RequestDeadline(earlier));
+    }
     let handled = next.run(request);
-    let outcome = match arrival.checked_add(timeout) {
+    let outcome = match deadline {
         Some(deadline) => tokio::time::timeout_at(deadline, handled).await,
         None => Ok(handled.await),
     };
@@ -617,12 +634,13 @@ async fn gate_inner(
                 response.headers_mut().remove(header::RETRY_AFTER);
                 return refused_by_gate(response, "deadline");
             }
-            let response = busy(
-                class,
-                &path,
-                "request deadline exceeded; reconcile or retry the same operation",
-                arrival.elapsed(),
-            );
+            // A read changed nothing: there is no operation to reconcile.
+            let message = if read {
+                "request deadline exceeded on a read; nothing changed, retry the read"
+            } else {
+                "request deadline exceeded; reconcile or retry the same operation"
+            };
+            let response = busy(class, &path, message, arrival.elapsed());
             refused_by_gate(response, "deadline")
         }
     }
@@ -740,5 +758,45 @@ mod output_poll_tests {
     fn git_transfers_take_their_own_lane_outside_the_bulk_deadline() {
         assert_eq!(classify("/v1/git/r/git-receive-pack"), Class::GitTransfer);
         assert_eq!(classify("/v1/supervisor/git/r/x"), Class::GitTransfer);
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+    use axum::{Router, body::Body, middleware::from_fn_with_state, routing::get};
+    use tower::ServiceExt;
+
+    /// A read past its deadline changed nothing, so its refusal does not ask
+    /// the caller to reconcile an operation; a write's still does.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_past_its_deadline_is_not_told_to_reconcile() {
+        let admission = Arc::new(Admission::new(&Default::default()));
+        let hang = || async { std::future::pending::<StatusCode>().await };
+        let router = Router::new()
+            .route("/api/server/logs", get(hang).post(hang))
+            .layer(from_fn_with_state(admission, gate));
+        let mut messages = Vec::new();
+        for method in ["GET", "POST"] {
+            let request = Request::builder()
+                .method(method)
+                .uri("/api/server/logs")
+                .body(Body::empty())
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            messages.push(body["message"].as_str().unwrap().to_owned());
+        }
+        assert_eq!(
+            messages,
+            [
+                "request deadline exceeded on a read; nothing changed, retry the read",
+                "request deadline exceeded; reconcile or retry the same operation",
+            ]
+        );
     }
 }

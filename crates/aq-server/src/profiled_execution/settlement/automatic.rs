@@ -40,6 +40,7 @@ pub(crate) mod independent;
 pub(super) mod publication_retry;
 pub(super) mod rebase;
 pub(super) mod reviewed_revision;
+pub(crate) mod version_recovery;
 pub(crate) use reviewed_revision::{
     observe_reviewed_overlap_task, reviewed_overlap_owner_gates, reviewed_revision_owner_gates,
 };
@@ -607,8 +608,14 @@ async fn replacement_facts(
         // These proofs are mutually exclusive. A launch failure never reaches
         // delivery: this settlement alone lets its task be offered again.
         let retry = if launch_failed {
-            let evidence = json!({"policy_actor":ACTOR,"decided_by":"launch_failed","report":r.receipt_artifact});
-            Some((aq_machine_control::launch_failure::REASON, evidence))
+            use aq_machine_control::launch_failure::{PROVIDER_LIMITED, REASON};
+            let reason = match r.report.provider_limit {
+                Some(_) => PROVIDER_LIMITED,
+                None => REASON,
+            };
+            let evidence =
+                json!({"policy_actor":ACTOR,"decided_by":reason,"report":r.receipt_artifact});
+            Some((reason, evidence))
         } else if let Some(evidence) = publication_retry {
             Some((publication_retry::REASON, evidence))
         } else {
@@ -680,9 +687,10 @@ async fn retain_replacement_source_locked(
         };
         return Ok(true);
     }
-    // A launch failure changed nothing: its own input export is its source, as
-    // for a launch that never started.
-    if r.launch_failed {
+    // A launch failure without a turn changed nothing: its own input export is its
+    // source, as for a launch that never started. A provider limit after a turn
+    // never takes this path: its work is the pushed head or receipt above.
+    if r.launch_failed && r.report.agent_turns == Some(0) {
         use crate::profiled_execution::closure::settlement::source_receipt_locked;
         if let Ok(receipt) = source_receipt_locked(tx, attempt).await {
             hot.retention = Retention::Retained { receipt };
@@ -730,9 +738,16 @@ async fn branch_custody(
     else {
         return Ok(false);
     };
+    let repository_id = row.get("repository_id");
     let target = GitTarget {
-        repository_id: row.get("repository_id"),
-        binding_generation: generation,
+        repository_id,
+        binding_generation: aq_delivery::binding_refs::current(
+            &mut **tx,
+            repository_id,
+            generation,
+        )
+        .await
+        .map_err(db)?,
     };
     let head = match git.show_ref(&target, &task_ref).await {
         Ok(head) => head,
@@ -1719,17 +1734,6 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
         .as_ref()
         .is_none_or(|s| s.disposition == AutoDisposition::Held);
     let reworked = existing.is_some_and(|s| s.disposition == AutoDisposition::ReworkRequired);
-    if !reworked
-        && aq_machine_control::owner_retry::single_start_lineage(
-            &mut tx,
-            r.spec.task.task_id,
-            r.report.binding.attempt_id,
-        )
-        .await
-        .map_err(db)?
-    {
-        return Ok(Settled::Stale);
-    }
     if !reworked && (!held || !fenced) {
         tx.commit().await.map_err(db)?;
         return Ok(Settled::Stale);
@@ -1809,19 +1813,26 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
     Ok(Settled::Returned)
 }
 
-/// The system comment naming what the result's failed required checks
-/// showed, once per result. Best effort: it never fails the return.
+/// The system comments naming what the result's failed required checks
+/// showed, and the conflict a retry's merge of current main into its retained
+/// commit ran into (task d5ee42e1: the target head and the conflicting paths),
+/// each once per result. Best effort: they never fail the return.
 async fn post_failed_checks(state: &AppState, report_id: Uuid, thread: aq_task_comments::Thread) {
     let pool = &state.store.pool;
     let max = aq_task_comments::MAX_BODY_BYTES;
     // A bounded read (bridge timeouts), so that a slow database cannot hold the return.
-    let body = async {
+    let bodies = async {
+        use aq_playbook_domain::delivery_store as store;
         let mut tx = aq_playbook_domain::bridge_tx(pool).await?;
-        aq_playbook_domain::delivery_store::failed_checks_comment(&mut tx, report_id, max).await
+        let checks = store::failed_checks_comment(&mut tx, report_id, max).await?;
+        let conflict = store::stale_checks_conflict_comment(&mut tx, report_id).await?;
+        Ok::<_, aq_playbook_domain::Error>([
+            ("aq.checks-failed", checks),
+            ("aq.stale-checks-conflict", conflict),
+        ])
     };
-    let body = match body.await {
-        Ok(Some(body)) => body,
-        Ok(None) => return,
+    let bodies = match bodies.await {
+        Ok(bodies) => bodies,
         Err(error) => {
             tracing::warn!(%report_id, ?error, "failed checks comment not read");
             return;
@@ -1830,13 +1841,13 @@ async fn post_failed_checks(state: &AppState, report_id: Uuid, thread: aq_task_c
     let author = aq_task_comments::Author::System {
         component: "aq.swarm".into(),
     };
-    let id = Uuid::new_v5(
-        &thread.task_id,
-        format!("aq.checks-failed/{report_id}").as_bytes(),
-    );
-    match aq_task_comments::add(pool, id, thread, &author, &body, (state.clock)()).await {
-        Ok(_) | Err(aq_task_comments::Error::IdConflict) => {}
-        Err(error) => tracing::warn!(%report_id, ?error, "failed checks comment not posted"),
+    for (kind, body) in bodies {
+        let Some(body) = body else { continue };
+        let id = Uuid::new_v5(&thread.task_id, format!("{kind}/{report_id}").as_bytes());
+        match aq_task_comments::add(pool, id, thread, &author, &body, (state.clock)()).await {
+            Ok(_) | Err(aq_task_comments::Error::IdConflict) => {}
+            Err(error) => tracing::warn!(%report_id, ?error, kind, "delivery comment not posted"),
+        }
     }
 }
 

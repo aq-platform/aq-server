@@ -4,16 +4,6 @@ use axum::http::StatusCode;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 type Result<T> = std::result::Result<T, Error>;
-#[cfg(not(feature = "supervisor_full_access"))]
-pub const SCOPES: [&str; 6] = [
-    "graph.read",
-    "graph.write",
-    "enqueue",
-    "messaging",
-    "decisions",
-    "settings",
-];
-#[cfg(feature = "supervisor_full_access")]
 pub const SCOPES: [&str; 7] = [
     "graph.read",
     "graph.write",
@@ -66,12 +56,12 @@ pub async fn authenticate_in_transaction(
         .await?
         .ok_or_else(rejected)
 }
-#[cfg(all(test, feature = "supervisor_full_access"))]
+#[cfg(test)]
 mod tests {
     use super::SCOPES;
 
     #[test]
-    fn scopes_include_owner_when_flagged() {
+    fn scopes_include_owner() {
         assert!(SCOPES.contains(&"owner"));
         assert_eq!(SCOPES.len(), 7);
     }
