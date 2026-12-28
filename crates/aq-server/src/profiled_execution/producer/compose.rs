@@ -324,7 +324,10 @@ pub async fn compile(
         &effective,
         now(state)?,
     )
-    .map_err(|_| refused("graph policy projection"))?;
+    .map_err(|error| {
+        tracing::warn!(task_id = %context.revision.task_id, %error, "task context not projected");
+        refused("graph policy projection")
+    })?;
     // Additional opaque project context references need an owned delivery policy.
     if !binding.context.is_empty() {
         return Err(refused("opaque project context unsupported"));

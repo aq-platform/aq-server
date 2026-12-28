@@ -86,7 +86,7 @@ POLL_S = 3
 PRESENCE_PREFIX = "aq.scoped-material-presence-qualification/"
 PRESENCE_MAX_TTL_MS = 30000
 SYNC_EVERY_S = 15
-SERVER_LOG = "info,aq_refusal=debug,aq_server::profiled_execution=debug"
+SERVER_LOG = "info,aq_refusal=debug,aq_delivery_dispatch=debug,aq_server::profiled_execution=debug"
 # Why interrupted-publication cannot run against the current product (owner limit: no new
 # publication-interrupt API, no product change in this task).
 # The harness every task runs on (aq-worker FIXTURE_HARNESS): Claude's docker-local recipe with
@@ -329,6 +329,7 @@ class Node:
 class ImageBackend:
     """Disposable stack plus two node services; see the module docstring."""
     kind = "images"
+    slots = 1
 
     def __init__(self, env=None, evidence_dir=None):
         self.env = dict(os.environ if env is None else env)
@@ -472,7 +473,8 @@ class ImageBackend:
 
     def image_inputs(self):
         return {"revision": self.run(["git", "rev-parse", "--verify", "HEAD"], label="server-revision").strip(),
-                "cargo_profile": self.env.get("AQ_IMAGE_CARGO_PROFILE", "ci-image")}
+                "cargo_profile": self.env.get("AQ_IMAGE_CARGO_PROFILE", "ci-image"),
+                "cargo_features": self.env.get("AQ_IMAGE_CARGO_FEATURES", "")}
 
     def save_images(self, group, directory):
         """Build one group of this stack's images and save each with its identity."""
@@ -558,6 +560,7 @@ class ImageBackend:
         inputs = self.image_inputs()
         return self.image("server", self.prepared["AQ_SERVER_IMAGE"], lambda: self.compose(
             "build", "--build-arg", f"CARGO_PROFILE={inputs['cargo_profile']}", "--build-arg",
+            f"CARGO_FEATURES={inputs['cargo_features']}", "--build-arg",
             f"AQ_SOURCE_REVISION={inputs['revision']}", "server", label="server-build", timeout=None))
 
     def graph_image(self):
@@ -604,7 +607,8 @@ class ImageBackend:
         self.prepared = self.dev.prepare()
         inputs = self.image_inputs()
         self.ids["stack"] = {"project": self.project, "source_revision": inputs["revision"],
-                             "cargo_profile": inputs["cargo_profile"], "server_image_id": self.server_image()}
+                             "cargo_profile": inputs["cargo_profile"], "cargo_features": inputs["cargo_features"],
+                             "server_image_id": self.server_image()}
         # The caller may name a Graph image instead.
         graph = self.env.get("AQ_DEV_GRAPH_IMAGE")
         if not graph:
@@ -773,7 +777,7 @@ class ImageBackend:
         code = self.http(self.server + "/api/enrollments", {})[1]["code"]
         runtime = self.base / "runtime"
         self.run([str(runtime / "aq-worker"), "service", "enroll", "--profile", node.profile, "--server",
-                  self.worker_url, "--nodes", "1", "--name", "handoff-" + name, "--machine-key", "handoff-" + name,
+                  self.worker_url, "--nodes", str(self.slots), "--name", "handoff-" + name, "--machine-key", "handoff-" + name,
                   "--native-template", str(self.base / "node/config/native.json"),
                   "--aq-git", str(runtime / "aq-git"), "--git-executable", str(runtime / "git-runtime/bin/git")],
                  label=f"enroll-{name}", input=code + "\n", env=node.env)
