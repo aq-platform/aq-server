@@ -221,6 +221,12 @@ services:
         self.http(self.server + "/api/projects/" + project, {
             "operation_id": str(uuid.uuid4()), "expected_revision": 0, "binding": binding})
 
+        # Child policies supply exact retention handles, but only the parent
+        # may schedule this Graph workspace. Otherwise every enabled child
+        # competes to project the parent task with the wrong read scope.
+        self.http(self.server + "/api/projects/" + project + "/pause", {
+            "operation_id": str(uuid.uuid4()), "reason": "Read-only source for the disposable parent drill"})
+
     def children(self, count):
         children = []
         for i in range(count):

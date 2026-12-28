@@ -59,6 +59,23 @@ def decisions(doc):
 
 
 class UpdaterFixture(unittest.TestCase):
+    def test_child_binding_shares_custody_without_scheduling_parent_tasks(self):
+        import git_rollout_live as live
+        from types import SimpleNamespace
+        backend = live.Backend("staged-pins")
+        backend.server = "http://localhost"
+        backend.dev = SimpleNamespace(PROJECT="parent")
+        calls = []
+        def http(url, body=None):
+            calls.append((url, body))
+            return 200, {"binding": {"ceilings": {"permissions": []}}}
+        backend.http = http
+        backend.bind_child("repo", "child", "source")
+        self.assertEqual(calls[1][1]["binding"]["ceilings"]["permissions"],
+                         [{"operation": "workspace.share.read", "scope_reference": "project:parent"}])
+        self.assertEqual([url for url, _ in calls if url.endswith("/pause")],
+                         ["http://localhost/api/projects/child/pause"])
+
     def test_child_policies_keep_the_pinned_handle_after_main_advances(self):
         import git_rollout_live
         import tomllib
