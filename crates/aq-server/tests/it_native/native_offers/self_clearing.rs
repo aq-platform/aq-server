@@ -352,6 +352,21 @@ async fn a_pause_ends_only_on_resume() {
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
     }
+    let (status, conflict) = owner_action(
+        &c,
+        change(&c, "task.pause", operation, Some("a different reason")),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(
+        hold_rows(&c, task)
+            .await
+            .iter()
+            .filter(|r| r.0 == "paused")
+            .count(),
+        1,
+        "replay and conflicting reuse must not create another hold"
+    );
     let held = current(&c).await.unwrap();
     assert_eq!(held.reason, "paused");
     assert_eq!(
@@ -390,6 +405,12 @@ async fn a_pause_ends_only_on_resume() {
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
     }
+    let (status, body) = owner_action(
+        &c,
+        change(&c, "task.resume", operation, Some("changed release reason")),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::CONFLICT, "{body}");
     assert!(
         current(&c).await.is_none_or(|h| h.reason != "paused"),
         "the pause ended"
@@ -400,6 +421,43 @@ async fn a_pause_ends_only_on_resume() {
             .any(|r| r.0 == "paused" && r.3.as_deref() == Some("ended")),
         "{rows:?}"
     );
+}
+
+/// Pausing admission leaves an already started attempt's authority and claim intact.
+#[tokio::test]
+async fn a_pause_does_not_stop_a_running_attempt() {
+    let (mut c, offer) = native_offer::published().await;
+    let attempt = super::lost::running(&mut c, &offer).await;
+    owner_actions(&mut c).await;
+    let before: Value =
+        sqlx::query_scalar("SELECT state FROM profiled_authority_hot WHERE attempt_id=$1")
+            .bind(attempt)
+            .fetch_one(&c.env.env.pool)
+            .await
+            .unwrap();
+    let (status, body) = owner_action(
+        &c,
+        change(
+            &c,
+            "task.pause",
+            Uuid::new_v4(),
+            Some("finish the current attempt only"),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
+    assert!(super::holds::holds_claim(&c, attempt).await);
+    let after: Value =
+        sqlx::query_scalar("SELECT state FROM profiled_authority_hot WHERE attempt_id=$1")
+            .bind(attempt)
+            .fetch_one(&c.env.env.pool)
+            .await
+            .unwrap();
+    assert_eq!(before, after);
+    second_slot(&c).await;
+    nothing_offered(&c).await;
+    assert_eq!(attempts(&c).await, 1);
 }
 
 /// A pause before the task's first attempt names no attempt and keeps every offer away.
@@ -416,6 +474,80 @@ async fn a_task_paused_before_its_first_attempt_is_not_offered_until_resumed() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
     assert_eq!(current(&c).await.unwrap().attempt_id, None);
+    for name in ["task.show", "task.admission.inspect"] {
+        let shown = owner_read(&c, name).await;
+        let hold = if name == "task.show" {
+            &shown["data"]["admission_hold"]
+        } else {
+            assert_eq!(shown["data"]["admission"]["state"], "excluded", "{shown}");
+            assert_eq!(
+                shown["data"]["admission"]["reason"]["code"], "task_held",
+                "{shown}"
+            );
+            &shown["data"]["admission"]["reason"]
+        };
+        assert_eq!(hold["hold_reason"], "paused", "{shown}");
+        let message = hold["message"].as_str().unwrap();
+        assert!(
+            message.contains(&format!("owner {}", c.env.actor)),
+            "{shown}"
+        );
+        assert!(message.contains("not yet"), "{shown}");
+        assert!(
+            hold["ends_on"].as_str().unwrap().contains("task.resume"),
+            "{shown}"
+        );
+    }
+    assert_eq!(
+        super::holds::swarm(&c).await,
+        [(c.env.lineage.project_id, "paused".into(), 1)]
+    );
+    // The database fence applies to every worker, including an admission selected before
+    // the pause was recorded. No worker-local routing cache can bypass it.
+    for node in [c.env.env.node, Uuid::new_v4()] {
+        sqlx::query("INSERT INTO nodes(id,name,credential_hash,worker_version,protocol_version,enrolled_at) VALUES($1,'pause-worker',$1::text,'test',1,now()) ON CONFLICT DO NOTHING")
+            .bind(node).execute(&c.env.env.pool).await.unwrap();
+        let insert = sqlx::query("INSERT INTO execution_attempts(attempt_id,task_id,node_id,offer_id,session_id,holds_task,state) VALUES(gen_random_uuid(),$1,$2,gen_random_uuid(),gen_random_uuid(),true,'{}')")
+            .bind(task).bind(node).execute(&c.env.env.pool).await;
+        assert!(
+            matches!(insert, Err(sqlx::Error::Database(ref e)) if e.code().as_deref()==Some("23514") && e.message().contains("task hold")),
+            "{insert:?}"
+        );
+    }
+    assert_eq!(attempts(&c).await, 0);
+    let now = (c.env.env.state.clock)().timestamp_millis();
+    let digest = aq_playbook_domain::supervisor_digest::store::gather(
+        &c.env.env.pool,
+        now,
+        &Default::default(),
+        aq_playbook_domain::supervisor_digest::WorkerScope {
+            projects: &c.env.env.state.config.projects,
+            offline_after_secs: 60,
+            #[cfg(feature = "project_environments")]
+            boot: None,
+        },
+    )
+    .await
+    .unwrap();
+    let held = digest.holds.iter().find(|h| h.task == task).unwrap();
+    assert_eq!(held.reason, "paused");
+    assert_eq!(held.attempt, None);
+    assert!(held.cause.as_deref().unwrap().contains("not yet"));
+    let settings = aq_playbook_domain::supervisor_digest::Settings {
+        limits: Default::default(),
+        longest_merge_queue_wait_ms: 0,
+    };
+    let scope = aq_playbook_domain::supervisor_digest::Scope::Project(c.env.lineage.project_id);
+    let findings = aq_playbook_domain::supervisor_digest::compose(scope, now, &settings, &digest);
+    let rendered = aq_playbook_domain::supervisor_digest::render(scope, now, &findings);
+    assert!(
+        rendered.contains("paused") && rendered.contains("not yet"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(&format!("owner {}", c.env.actor)),
+        "{rendered}"
+    );
     for _ in 0..2 {
         let (status, body) = poll(&c).await;
         native_offer::assembled(&c).await;
@@ -428,6 +560,40 @@ async fn a_task_paused_before_its_first_attempt_is_not_offered_until_resumed() {
     let (status, body) = poll_offered(&c).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(offered_tasks(&body), [task], "{body}");
+    assert_eq!(attempts(&c).await, 1);
+    assert!(
+        owner_read(&c, "task.show").await["data"]
+            .get("admission_hold")
+            .is_none()
+    );
+}
+
+async fn owner_read(c: &Case, name: &str) -> Value {
+    let request = json!({"params":{"project_id":c.env.lineage.project_id,
+        "task_id":c.env.lineage.task_id}});
+    let response = aq_server::build_admin_router(c.env.env.state.clone())
+        .oneshot(
+            axum::http::Request::post(format!("/api/v1/commands/{name}"))
+                .header("x-aq-dev-email", "owner@localhost")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(request.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(status, 200, "{body}");
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../../../protocol/human-graph/v1/schema.json"
+    ))
+    .unwrap();
+    assert!(
+        aq_agent_api::check(&schema, &schema, &body),
+        "schema: {body}"
+    );
+    body
 }
 
 /// A project supervisor pauses its own project's task; one of another project is refused.

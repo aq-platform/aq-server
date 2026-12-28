@@ -92,11 +92,20 @@ ORDER BY a.created_at_ms,a.request_id LIMIT $2";
 /// digest groups them).
 const HOLDS: &str = "
 SELECT w.project_id,w.task_id,w.attempt_id,w.reason,w.since_ms,p.report_id,p.report_revision,
+ (SELECT h.comment_body FROM task_holds_current h WHERE h.task_id=w.task_id AND h.reason='paused') AS pause_message,
  CASE WHEN pr.checks_state='failed' THEN
   (SELECT string_agg(c,', ') FROM jsonb_array_elements_text(pr.checks_failed) c) END AS checks,
  CASE WHEN pr.checks_state='failed' THEN left(pr.checks_log_tail,4096) END AS log,
  convert_from(r.report_bytes,'UTF8')::jsonb->>'conclusion' AS conclusion
-FROM supervisor_hold_waits w
+FROM (
+ SELECT project_id,task_id,attempt_id,reason,since_ms,report_id FROM supervisor_hold_waits
+ UNION ALL
+ -- The follow-up view requires an attempt with no disposition; a task pause requires neither.
+ SELECT h.project_id,h.task_id,h.attempt_id,h.reason,
+  (extract(epoch FROM h.held_at)*1000)::bigint,NULL::uuid
+ FROM task_holds_current h WHERE h.reason='paused'
+  AND NOT EXISTS(SELECT 1 FROM supervisor_hold_waits w WHERE w.task_id=h.task_id)
+) w
 LEFT JOIN delivery_pull_requests pr ON pr.task_id=w.task_id
 LEFT JOIN profiled_result_reports r ON r.attempt_id=w.attempt_id AND r.report_id=w.report_id
 LEFT JOIN result_revision_pins p ON w.reason='policy' AND p.report_id=r.report_id
@@ -342,7 +351,7 @@ pub async fn gather(
                 task: row.try_get("task_id")?,
                 attempt: row.try_get("attempt_id")?,
                 reason: row.try_get("reason")?,
-                cause,
+                cause: row.try_get::<Option<String>, _>("pause_message")?.or(cause),
                 since_ms: row.try_get("since_ms")?,
             })
         })

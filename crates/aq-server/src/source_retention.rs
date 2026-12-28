@@ -170,7 +170,7 @@ pub async fn capture_upgrade_backup(
 ) -> anyhow::Result<()> {
     config.agent_access = None;
     config.internal_work = None;
-    let state = crate::build_state_inner(config, store, reqwest::Client::new()).await?;
+    let state = crate::assemble_state(config, store, reqwest::Client::new(), false).await?;
     lfs::backup::capture_upgrade(&state, backup)
         .await
         .map_err(|error| anyhow::anyhow!("{}", error.to_api_error().message))

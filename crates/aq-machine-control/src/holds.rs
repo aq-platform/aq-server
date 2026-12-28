@@ -1390,6 +1390,8 @@ async fn record_hold(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Current {
     pub reason: String,
+    /// Recorded explanation, including the actor and their reason for an owner pause.
+    pub comment_body: String,
     /// None only for a pause recorded before the task's first attempt.
     pub attempt_id: Option<Uuid>,
     /// What ends it ([`ends_on_words`]).
@@ -1397,6 +1399,13 @@ pub struct Current {
     /// The attempt's authority status.
     pub status: String,
     pub held_at: DateTime<Utc>,
+}
+impl Current {
+    /// The current admission hold, with its audit explanation and wake condition.
+    pub fn inspection(&self) -> Value {
+        json!({"hold_reason": self.reason, "message": self.comment_body,
+            "ends_on": ends_on_words(&self.ends_on)})
+    }
 }
 /// Count Graph-ready tasks that an attempt or a current scheduling hold does not claim.
 pub async fn unclaimed_count(pool: &PgPool, tasks: &[Uuid]) -> Result<usize, Error> {
@@ -1422,7 +1431,7 @@ pub async fn current(pool: &PgPool, project: Uuid, task: Uuid) -> Result<Option<
         return Ok(None);
     }
     let row = sqlx::query(
-        "SELECT h.reason,h.attempt_id,h.held_at,COALESCE(p.state->>'status',e.state->>'status','unknown') AS status, \
+        "SELECT h.reason,h.comment_body,h.attempt_id,h.held_at,COALESCE(p.state->>'status',e.state->>'status','unknown') AS status, \
          COALESCE(to_jsonb(h)->'ends_on','{\"on\":\"new_attempt\"}') AS ends_on \
          FROM task_holds_current h LEFT JOIN execution_attempts e ON e.attempt_id=h.attempt_id \
          LEFT JOIN profiled_authority_hot p ON p.attempt_id=h.attempt_id \
@@ -1434,6 +1443,7 @@ pub async fn current(pool: &PgPool, project: Uuid, task: Uuid) -> Result<Option<
     .await?;
     Ok(row.map(|r| Current {
         reason: r.get("reason"),
+        comment_body: r.get("comment_body"),
         attempt_id: r.get("attempt_id"),
         ends_on: r.get("ends_on"),
         status: r.get("status"),

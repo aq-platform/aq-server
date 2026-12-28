@@ -2,6 +2,7 @@
 """Local fixture/negative tests; no daemon, credentials or peer required."""
 import copy
 import io
+import itertools
 import json
 from pathlib import Path
 import shutil
@@ -198,16 +199,18 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual([row["outcome"] for row in record["teardown"]], ["done", "done"])
 
     def test_driver_checks_export_hashes_and_records_independent_mounts(self):
-        for corrupt in (False, True):
-            root = self.root / f"fixtures-{corrupt}"
+        for count, (corrupt, failed_exit) in itertools.product((1, 6), ((False, False), (True, False), (False, True))):
+            root = self.root / f"fixtures-{count}-{corrupt}-{failed_exit}"
             root.mkdir()
-            fixture(root / "pins-1", 1)
+            fixture(root / f"pins-{count}", count)
 
             class RecordedDocker(replay.DockerReplay):
                 def __init__(self, directory):
                     super().__init__(directory)
                     self.containers = {}
                     self.removed = []
+                    self.started = []
+                    self.waited = []
 
                 def setup(self, defer):
                     self.ids["runtime"] = "recorded Docker responses, not image evidence"
@@ -224,8 +227,24 @@ class ReplayTest(unittest.TestCase):
                         self.containers[name] = mounts
                         return name
                     if args[:2] == ("docker", "inspect"):
+                        if args[-2] == "{{.State.Running}}":
+                            self.assert_concurrent()
+                            return "true"
                         return json.dumps(self.containers[args[-1]])
                     if args[:2] == ("docker", "start"):
+                        self.started.append(args[-1])
+                        work = Path(self.containers[args[-1]][0]["Source"])
+                        (work / "out").mkdir()
+                        (work / "out/ready").touch()
+                        return args[-1]
+                    if args[:2] == ("docker", "wait"):
+                        self.assert_concurrent()
+                        for mounts in self.containers.values():
+                            if not (Path(mounts[0]["Source"]) / "out/release").is_file() and not self.waited:
+                                raise AssertionError("waited before releasing both builds")
+                        self.waited.append(args[-1])
+                        return "1" if failed_exit else "0"
+                    if args[:2] == ("docker", "logs"):
                         return "built"
                     if args[:2] == ("docker", "cp"):
                         mounts = self.containers[args[2].split(":")[0]]
@@ -249,17 +268,24 @@ class ReplayTest(unittest.TestCase):
                         return "removed"
                     raise AssertionError(args)
 
+                def assert_concurrent(self):
+                    if len(self.started) != 2:
+                        raise AssertionError("both receivers must start before waiting for either")
+
             backend = RecordedDocker(root)
-            case = hs.Case("pins-1", lambda ctx: backend.replay(ctx, 1))
+            case = hs.Case(f"pins-{count}", lambda ctx: backend.replay(ctx, count))
             runner = hs.Runner([case], {}, backend, root / "evidence", require_all=True, argv=["recorded-replay"])
-            self.assertEqual(runner.run([]), int(corrupt))
+            self.assertEqual(runner.run([]), int(corrupt or failed_exit))
             self.assertEqual(len(backend.removed), 2)
+            self.assertEqual(len(backend.started), 2)
             self.assertEqual(len(runner.record["cases"][0]["teardown"]), 3)
             if corrupt:
                 self.assertIn("build read exact retained child bytes", runner.record["cases"][0]["error"])
+            elif failed_exit:
+                self.assertIn("parent build exited successfully", runner.record["cases"][0]["error"])
             else:
                 self.assertGreater(runner.record["assertions"], 10)
-                self.assertEqual(runner.record["cases"][0]["measurements"]["children"], 1)
+                self.assertEqual(runner.record["cases"][0]["measurements"]["children"], count)
 
     def test_ci_registers_real_peer_exports_and_portable_replay(self):
         ci = (hs.ROOT / ".github/workflows/ci.yml").read_text()
@@ -268,6 +294,8 @@ class ReplayTest(unittest.TestCase):
         self.assertIn("child_pin_replay.py", shell)
         self.assertIn("one_private_child_exports_exact_offline_replay", shell)
         self.assertIn("six_private_children_export_exact_offline_replay", shell)
+        self.assertIn("delivered_mixed_child_restores_a_and_c_offline_under_independent_custody", shell)
+        self.assertIn("six_children_keep_other_pins_while_delivered_mixed_child_restores_a_and_c_offline", shell)
         self.assertIn("--no-tests=fail", shell)
 
 
