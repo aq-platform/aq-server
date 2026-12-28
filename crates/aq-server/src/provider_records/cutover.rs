@@ -133,17 +133,39 @@ struct Catalog {
 
 /// Import once, then build the normal runtime configuration from the records.
 /// The deploy preflight and daemon startup use the same transaction.
-pub async fn initialize(mut config: Config, store: &Store) -> Result<Config> {
+pub async fn initialize(config: Config, store: &Store) -> Result<Config> {
+    load_runtime(config, store, false).await
+}
+
+pub(crate) async fn initialize_read_only(config: Config, store: &Store) -> Result<Config> {
+    load_runtime(config, store, true).await
+}
+
+async fn load_runtime(mut config: Config, store: &Store, read_only: bool) -> Result<Config> {
     let legacy = std::mem::take(&mut config.provider_cutover);
     let mut tx = store.pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(712009)")
-        .execute(&mut *tx)
-        .await?;
-    let catalog = sqlx::query_as::<_, (Json<_>, Json<_>, Json<_>)>(
-        "SELECT harnesses,sources,definitions FROM provider_config_cutover WHERE singleton",
-    )
-    .fetch_optional(&mut *tx)
-    .await?;
+    let has_cutover_table = if read_only {
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query_scalar("SELECT to_regclass('provider_config_cutover') IS NOT NULL")
+            .fetch_one(&mut *tx)
+            .await?
+    } else {
+        sqlx::query("SELECT pg_advisory_xact_lock(712009)")
+            .execute(&mut *tx)
+            .await?;
+        true
+    };
+    let catalog = if has_cutover_table {
+        sqlx::query_as::<_, (Json<_>, Json<_>, Json<_>)>(
+            "SELECT harnesses,sources,definitions FROM provider_config_cutover WHERE singleton",
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+    } else {
+        None
+    };
     let catalog = if let Some((Json(harnesses), Json(sources), Json(definitions))) = catalog {
         let names = legacy.configured_names(&config);
         if !names.is_empty() {
@@ -158,6 +180,12 @@ pub async fn initialize(mut config: Config, store: &Store) -> Result<Config> {
         }
     } else {
         legacy.import_into(&mut config)?;
+        if read_only {
+            tx.rollback().await?;
+            validate_quota_accounts(&config, config.intelligence.as_deref())
+                .map_err(|(key, reason)| anyhow::anyhow!("{key}: {reason}"))?;
+            return Ok(config);
+        }
         import(&mut tx, &config).await?
     };
     hydrate(&mut tx, &mut config, catalog).await?;
@@ -167,7 +195,7 @@ pub async fn initialize(mut config: Config, store: &Store) -> Result<Config> {
     apply_rates(&mut snapshot, config.intelligence.as_ref());
     validate_quota_accounts(&config, snapshot.registry.as_deref())
         .map_err(|(key, reason)| anyhow::anyhow!("{key}: {reason}"))?;
-    if let Some(registry) = &snapshot.registry {
+    if !read_only && let Some(registry) = &snapshot.registry {
         crate::intelligence::install_registry(&mut tx, registry)
             .await
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;

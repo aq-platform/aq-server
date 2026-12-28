@@ -106,8 +106,9 @@ pub enum Error {
     Invalid,
     #[error("playbook_scope_refused")]
     Forbidden,
-    /// A fresh command's deadline had passed when the host came to start it.
-    /// Nothing was done. Its text is the reason the engine records.
+    /// A fresh mutation's deadline had passed when the host came to start it.
+    /// Nothing was done. Its text is the reason the engine records. A pure
+    /// observation the engine handed over is read even then (task 8b2822d4).
     #[error("{}", aq_playbook_host::HOST_DEADLINE_EXPIRED)]
     DeadlineExpired,
     /// A fresh mutation's deadline passed while the host was carrying it out,

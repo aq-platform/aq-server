@@ -975,6 +975,12 @@ async fn detail(
     let mut projected = node(&raw, w, kind)?;
     if kind == "task" {
         crate::role_settings::show(&mut projected, &raw, &a.record.binding.default_role);
+        if let Some(hold) = aq_machine_control::holds::current(&r.pool, p, id)
+            .await
+            .map_err(|_| unavailable())?
+        {
+            projected["admission_hold"] = hold.inspection();
+        }
     }
     finish(s, r, a, projected).await
 }

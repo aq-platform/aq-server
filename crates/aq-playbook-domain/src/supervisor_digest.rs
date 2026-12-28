@@ -114,7 +114,8 @@ pub struct RunningOperation {
 pub struct Hold {
     pub project: Uuid,
     pub task: Uuid,
-    pub attempt: Uuid,
+    /// A task paused before its first attempt has none.
+    pub attempt: Option<Uuid>,
     pub reason: String,
     /// What groups it beyond its reason: the failed check or an agent's blocker.
     pub cause: Option<String>,
@@ -583,10 +584,13 @@ fn project_findings(
         .filter(|h| mine(h.project) && crate::hold_notice::actionable(&h.reason))
     {
         let reason = clean(&h.reason);
+        let attempt = h
+            .attempt
+            .map(|id| format!(", attempt {id}"))
+            .unwrap_or_default();
         let mut detail = format!(
-            "task {}, attempt {}: held for {}",
+            "task {}{attempt}: held for {}",
             h.task,
-            h.attempt,
             age(now - h.since_ms)
         );
         if let Some(report) = &h.report {
