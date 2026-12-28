@@ -50,8 +50,10 @@ class RecordedBackend:
         self.setup_done = False
         self.torn_down = False
         self.withheld = False
-        self.upstream_blocked = False
-        self.unpublished = {}
+        # X7d: the fake forge's git transport and each published task's publication.
+        self.forge_mode = ("online", False)
+        self.publications = {}
+        self.receipts_by_operation = {}
         self.revoked = set()
         self.removed = []
 
@@ -73,7 +75,10 @@ class RecordedBackend:
 
     # fixtures
     def repository(self, kind):
-        self.repo = hs.plain_parent(self.root / ("repo-" + uuid.uuid4().hex[:6]), kind)
+        published = kind == "published"
+        self.repo = hs.plain_parent(self.root / ("repo-" + uuid.uuid4().hex[:6]), "settled" if published else kind)
+        if published:
+            self.repo.facts.update(project={"project_id": str(uuid.uuid4())}, workspace=str(uuid.uuid4()))
         return self.repo
 
     def worker(self, name):
@@ -89,7 +94,7 @@ class RecordedBackend:
     def task(self, repo, title, blocked_by=None):
         task = str(uuid.uuid4())
         self.tasks[task] = {"title": title, "blocked_by": blocked_by, "attempts": [], "settlements": [],
-                            "predecessor": None}
+                            "predecessor": None, "published": "project" in repo.facts}
         return task
 
     # workers
@@ -181,10 +186,34 @@ class RecordedBackend:
     def finish(self, attempt, published=True):
         task = attempt["task"]
         self.running.pop(task, None)
-        if self.upstream_blocked:
-            self.unpublished[task] = attempt
+        if self.tasks[task]["published"]:
+            self._deliver(task, attempt)
             return
         self._settle(task, attempt)
+
+    def _deliver(self, task, attempt):
+        """Delivery's push to the forge in its current mode; online publication merges and settles."""
+        mode, once = self.forge_mode
+        record = self.publications.setdefault(task, {"landed": [], "dropped": 0, "operations": [], "merged": None,
+                                                     "attempt": attempt})
+        record["operations"].append(str(uuid.uuid4()))
+        if mode == "offline" and "push_lands_offline" not in self.faults:
+            record["dropped"] += 1
+            return
+        head = hs.commit(self.repo.checkout, "AQ: result of " + task, {"result.txt": task})
+        record["landed"].append({"mode": mode, "head": head})
+        if once:
+            self.forge_mode = ("online", False)
+        if mode == "lost_reply":
+            return
+        self._merge(task)
+
+    def _merge(self, task):
+        record = self.publications[task]
+        if "duplicate_push" in self.faults:
+            record["landed"].append(dict(record["landed"][-1]))
+        self._settle(task, record["attempt"])
+        record["merged"] = self.tasks[task]["settlements"][0]["oid"]
 
     def _settle(self, task, attempt):
         state = self.tasks[task]
@@ -201,19 +230,61 @@ class RecordedBackend:
     def attempts(self, task):
         return list(self.tasks[task]["attempts"])
 
-    def block_upstream(self):
-        self.upstream_blocked = True
+    # X7d publication
+    def upstream_mode(self, mode, once=False):
+        self.forge_mode = (mode, once)
+        return {"mode": mode, "once": once}
 
-    def restore_upstream(self):
-        self.upstream_blocked = False
+    def publication_state(self, task, attempt):
+        record = self.publications.get(task, {"landed": [], "dropped": 0, "operations": [], "merged": None})
+        landed = record["landed"]
+        pulls = [] if not record["merged"] else [{"number": 1, "state": "closed", "merged": True,
+                                                  "merge_commit_sha": record["merged"], "head": landed[0]["head"]}]
+        return {"branch": landed[-1]["head"] if landed else None, "main": record["merged"], "landed": list(landed),
+                "push_requests": len(landed) + record["dropped"], "dropped_push_requests": record["dropped"],
+                "pulls": pulls, "show_status": 200, "show": {}, "operations": list(record["operations"])}
 
-    def reconcile_publication(self, attempt):
-        if self.upstream_blocked:
-            return
-        task = attempt["task"]
-        if task in self.unpublished or "duplicate_settlement" in self.faults:
-            self.unpublished.pop(task, None)
-            self._settle(task, attempt)
+    def wait_publication_attempted(self, task, attempt):
+        state = self.publication_state(task, attempt)
+        if not state["dropped_push_requests"] and "push_lands_offline" not in self.faults:
+            raise RuntimeError("timed out waiting for a dropped push")
+        return state
+
+    def wait_landed(self, task, attempt):
+        state = self.publication_state(task, attempt)
+        if not state["landed"]:
+            raise RuntimeError("timed out waiting for the push to land")
+        return state
+
+    def settled(self, task):
+        return [{"attempt_id": s["attempt_id"], "report_id": s["oid"]} for s in self.tasks[task]["settlements"]]
+
+    def wait_settled(self, task):
+        if not self.tasks[task]["settlements"]:
+            raise RuntimeError(f"timed out waiting for task {task} to settle")
+        return self.settled(task)
+
+    def recover_unlanded(self, task, attempt):
+        record = self.publications[task]
+        path = "redispatch" if "no_automatic_resend" in self.faults else "automatic"
+        if self.forge_mode[0] == "online" and not record["merged"]:
+            record["landed"].append({"mode": "online", "head": hs.commit(self.repo.checkout, "AQ: re-sent " + task,
+                                                                        {"result.txt": task})})
+            self._merge(task)
+        return {"path": path, "state": self.publication_state(task, attempt),
+                **({"receipt": {"state": "queued"}} if path == "redispatch" else {})}
+
+    def reconcile_publication(self, task, attempt, operation_id=None):
+        operation_id = operation_id or str(uuid.uuid4())
+        record = self.publications[task]
+        if operation_id not in self.receipts_by_operation:
+            state = "held" if "reconcile_not_published" in self.faults else "published"
+            self.receipts_by_operation[operation_id] = {"observation": {"state": state, "receipt": "forge_branch"},
+                                                        "operation_id": operation_id}
+            if state == "published" and not record["merged"]:
+                self._merge(task)
+        return {"status": 200, "receipt": dict(self.receipts_by_operation[operation_id]), "operation_id": operation_id,
+                "publication_operation_id": record["operations"][-1]}
 
     def grant(self, attempt, worker):
         if "grant_accepted" in self.faults or (attempt["attempt_id"] in self.tasks[attempt["task"]]["attempts"]
@@ -281,7 +352,7 @@ class DriverTest(unittest.TestCase):
         self.assertEqual(status, 0, record.get("error"))
         self.assertEqual(record["outcome"], "passed")
         self.assertEqual(record["selected"], [case.name for case in smoke.CASES if case.required])
-        self.assertNotIn("interrupted-publication", record["selected"], "a blocked case is never reported as a pass")
+        self.assertEqual(record["selected"][-2:], ["unlanded-publication", "lost-publication-reply"])
         self.assertTrue(all(case["status"] == "passed" and case["assertions"] > 0 for case in record["cases"]))
         self.assertGreaterEqual(record["assertions"], 29)
         self.assertTrue(backend.torn_down)
@@ -306,9 +377,50 @@ class DriverTest(unittest.TestCase):
                          ["retire the held task", "stop worker-revoked", "remove the revoked node's sandboxes"])
         self.assertEqual(backend.removed, ["worker-revoked"])
 
+    def test_unlanded_publication_falls_back_to_redispatch(self):
+        status, record, _, _ = run(self.directory, ["--case", "unlanded-publication"], faults=["no_automatic_resend"])
+        self.assertEqual(status, 0, record.get("error"))
+        events = {e["event"]: e for e in record["cases"][0]["timeline"]}
+        self.assertEqual(list(events), ["running", "publication_blocked", "publication_recovered", "settled",
+                                        "dependent_picked_up"])
+        self.assertEqual(events["publication_recovered"]["path"], "redispatch")
+
+    def test_lost_reply_is_reconciled_once(self):
+        status, record, backend, _ = run(self.directory, ["--case", "lost-publication-reply"])
+        self.assertEqual(status, 0, record.get("error"))
+        events = {e["event"]: e for e in record["cases"][0]["timeline"]}
+        self.assertEqual(events["push_landed_reply_lost"]["landed"][0]["mode"], "lost_reply")
+        self.assertEqual(events["publication_reconciled"]["state"], "published")
+        self.assertEqual(len(backend.receipts_by_operation), 1, "the repeated reconcile reuses its operation")
+
+    def test_only_forge_cases_start_the_forge(self):
+        chosen = []
+
+        class Backend(RecordedBackend):
+            def __init__(self, root, faults=(), evidence_dir=None, publication=False):
+                super().__init__(root, faults)
+                chosen.append(publication)
+        for args, expected in ((["--case", "checkpoint-handoff"], False), (["--case", "lost-publication-reply"], True),
+                               (["--require-all"], True)):
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as directory, \
+                    patch.object(stack, "ImageBackend", lambda evidence_dir, publication: Backend(
+                        directory, evidence_dir=evidence_dir, publication=publication)):
+                out = io.StringIO()
+                with redirect_stdout(out), redirect_stderr(io.StringIO()):
+                    smoke.main(["handoff-smoke", "--evidence-dir", str(Path(directory) / "e"), *args],
+                               fixtures=None, evidence_argv=["x"])
+                self.assertEqual(chosen[-1], expected)
+
     def test_case_faults_fail_the_run(self):
         for fault, case in [("lost_edit", "checkpoint-handoff"), ("successor_from_base", "checkpoint-handoff"),
-                            ("duplicate_settlement", "interrupted-publication"),
+                            ("duplicate_settlement", "unlanded-publication"),
+                            ("duplicate_settlement", "lost-publication-reply"),
+                            ("duplicate_push", "unlanded-publication"),
+                            ("duplicate_push", "lost-publication-reply"),
+                            ("push_lands_offline", "unlanded-publication"),
+                            ("reconcile_not_published", "lost-publication-reply"),
+                            ("dependent_from_base", "unlanded-publication"),
+                            ("dependent_from_base", "lost-publication-reply"),
                             ("duplicate_settlement", "checkpoint-handoff"),
                             ("dependent_from_base", "checkpoint-handoff"),
                             ("shared_store", "checkpoint-handoff"), ("shared_identity", "checkpoint-handoff"),
@@ -477,6 +589,35 @@ class ImageBackendTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
+    def test_publication_cases_cannot_reuse_a_previous_main(self):
+        backend = stack.ImageBackend(publication=True)
+        forge = backend.publication
+        forge.seed = lambda name, files, message: "base-" + name
+        forge.register = lambda name: {"name": name, "workspace": "workspace-" + name}
+        forge.sync = lambda project: True
+        a, b = (backend.published_repository() for _ in range(2))
+        self.assertNotEqual(a.facts["workspace"], b.facts["workspace"])
+        self.assertNotEqual(a.commits["base"], b.commits["base"])
+        backend.task_projects["task"] = a.facts["project"]
+        forge.events = lambda: []
+        forge.refs = lambda name: {"refs/heads/main": "base-" + name}
+        forge.pulls = lambda name: []
+        forge.show = lambda project, attempt: (200, {})
+        self.assertEqual(backend.publication_state("task", "attempt")["main"], a.commits["base"])
+
+    def test_publication_refresh_waits_for_launch_grant(self):
+        backend = stack.ImageBackend(publication=True)
+        backend.configured = True
+        calls = []
+        backend.profiled = calls.append
+        backend.publication.sync = lambda project: calls.append("forge")
+        with patch.object(backend, "query", side_effect=["t", "f"]), patch.object(stack.time, "monotonic", return_value=100):
+            backend.refresh_sources()
+            self.assertEqual(calls, [])
+            backend.publication.projects["repo"] = {}
+            backend.refresh_sources()
+            self.assertEqual(calls, ["sync", "observe", "forge"])
+
     def test_phase_timings_include_failed_waits(self):
         backend = stack.ImageBackend()
         with patch.object(stack.time, "monotonic", side_effect=[10, 12, 20, 23]):
@@ -612,11 +753,13 @@ class ImageBackendTest(unittest.TestCase):
         with self.assertRaisesRegex(hs.ScenarioError, "not the built"):
             load(loaded="sha256:two")
 
-    def test_stack_builds_the_graph_the_server_contract_names(self):
+    def test_stack_builds_graph_with_project_provisioning(self):
         manifest = json.loads((ROOT / stack.GRAPH_MANIFEST).read_text())
         source, revision = stack.graph_source((ROOT / "compose.dev.yaml").read_text(), manifest)
         self.assertRegex(source, r"^https://github\.com/.+/aq-graph\.git$")
-        self.assertEqual(revision, manifest["source_revision"])
+        self.assertEqual(revision, "188f2a2548c16756507c814f8aa5eb11a43ba767")
+        updated = {**manifest, "source_revision": "a" * 40}
+        self.assertEqual(stack.graph_source((ROOT / "compose.dev.yaml").read_text(), updated)[1], "a" * 40)
         with self.assertRaisesRegex(hs.ScenarioError, "no single aq-graph source"):
             stack.graph_source("services: {}\n", manifest)
         with self.assertRaisesRegex(hs.ScenarioError, "no single aq-graph source"):
@@ -822,6 +965,12 @@ class ImageBackendTest(unittest.TestCase):
         self.assertIn("run: scripts/handoff-smoke --require-all", job)
         self.assertIn("checkpoint-handoff", workflow.split("\n  tests:\n", 1)[1].split("\n\n  ", 1)[0])
         self.assertIn("name: two-worker recovery", job)
+        images = workflow.split("\n  lfs-custody-images:\n", 1)[1].split("\n  lfs-custody:\n", 1)[0]
+        shared = images.split("AQ_IMAGE_CARGO_FEATURES: ", 1)[1].splitlines()[0]
+        self.assertIn(f"AQ_IMAGE_CARGO_FEATURES: {shared}\n", job)
+        self.assertIn("scoped_playbooks", shared.split(","))
+        # The fixture configures providers only after the first server startup.
+        self.assertNotIn("provider_records", shared.split(","))
 
 
 class RepositoryFixtureTest(unittest.TestCase):
