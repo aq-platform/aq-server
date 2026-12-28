@@ -157,6 +157,9 @@ services:
         else:
             # A disposable older feature profile. The real worker still runs
             # and probes the rest of Git and its environment normally.
+            # Preparation uses configured capabilities while registration
+            # reports probes. An older profile must not claim LFS at either step.
+            native["capabilities"] = [c for c in native["capabilities"] if c["id"] != "lfs_v1"]
             wrapper = node.home / "git-without-lfs"
             wrapper.write_text("#!/bin/sh\nfor arg do [ \"$arg\" != lfs ] || exit 1; done\nexec "
                                + stack.shell_quote(str(git)) + ' "$@"\n')

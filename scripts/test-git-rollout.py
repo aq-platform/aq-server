@@ -59,6 +59,21 @@ def decisions(doc):
 
 
 class UpdaterFixture(unittest.TestCase):
+    def test_legacy_profile_claims_only_its_remaining_features(self):
+        import git_rollout_live
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as work:
+            backend = git_rollout_live.Backend("staged-rollout")
+            backend.base = Path(work)
+            backend.nodes["one"] = SimpleNamespace(home=Path(work), config_dir=Path(work))
+            path = Path(work) / "native.json"
+            caps = [{"id": name, "version": 1} for name in ("submodule_v1", "lfs_v1")]
+            path.write_text(json.dumps({"capabilities": caps, "node_git": {}}))
+            backend.runtime_profile({"name": "one"}, lfs_enabled=False)
+            native = json.loads(path.read_text())
+            self.assertEqual(native["capabilities"], caps[:1])
+            self.assertTrue(native["node_git"]["git"].endswith("git-without-lfs"))
+
     def test_login_import_targets_the_serving_database(self):
         import git_rollout_live
         for case, database, secret in [
