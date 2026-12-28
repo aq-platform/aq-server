@@ -624,7 +624,8 @@ async fn scoped_later(
     head: &str,
 ) -> std::result::Result<(Patch, String), PatchError> {
     use crate::delivered_ancestry::{changed_paths, migration};
-    let mut paths = changed_paths(&original.bytes).map_err(|_| PatchError::Protocol)?;
+    let mut paths = changed_paths(&original.bytes)
+        .map_err(|_| PatchError::Incomplete("the original patch's paths cannot be read exactly"))?;
     let described: Vec<String> = paths
         .iter()
         .filter_map(|path| migration(path).map(|(_, description)| description.to_owned()))
