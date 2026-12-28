@@ -39,7 +39,10 @@ class Backend(lfs.ImageBackend):
     def __init__(self, case, **kwargs):
         super().__init__(**kwargs)
         self.case = case
-        self.database = "aq_server" if case in UPDATER_CASES else "agent_q"
+        if case in UPDATER_CASES:
+            self.login_database = "aq_server"
+            self.login_secret = "server_database_password"
+        self.database = self.login_database
 
     def start_stack(self):
         if self.case in UPDATER_CASES:

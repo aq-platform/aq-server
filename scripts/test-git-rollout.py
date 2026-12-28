@@ -59,6 +59,20 @@ def decisions(doc):
 
 
 class UpdaterFixture(unittest.TestCase):
+    def test_login_import_targets_the_serving_database(self):
+        import git_rollout_live
+        for case, database, secret in [
+            ("cold-restore", "aq_server", "server_database_password"),
+            ("upgrade-backup-restore", "aq_server", "server_database_password"),
+            ("final-backup-expiry", "agent_q", "postgres_password"),
+        ]:
+            backend = git_rollout_live.Backend(case)
+            calls = {}
+            backend.compose = lambda *args, label, **kwargs: calls.update({label: args[-1]})
+            backend.import_login()
+            self.assertIn(f"postgres://{database}@postgres:5432/{database};", calls["login-import"])
+            self.assertIn(f"/run/secrets/{secret})", calls["login-import"])
+
     def test_engine_uses_the_updater_database_with_distinct_roles(self):
         import git_rollout_live
         with tempfile.TemporaryDirectory() as work:
