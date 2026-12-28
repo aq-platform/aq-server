@@ -204,7 +204,12 @@ class Publication:
         _, options = b.http(b.server + "/api/repositories/projects")
         if options.get("unavailable"):
             raise hs.ScenarioError(f"project registration is unavailable: {options['unavailable']}")
-        environment = (options.get("environments") or [None])[0]
+        # The environment the D1 seed project's binding allows: the fixture role already launches in it.
+        seed = b.rows("SELECT binding -> 'allowed_environments' FROM project_execution_bindings "
+                      "WHERE project_id = :'p0'", b.dev.PROJECT, label="seed-environments")
+        listed = options.get("environments") or []
+        environment = next((e for e in (seed[0] if seed and isinstance(seed[0], list) else []) if e in listed),
+                           listed[0] if listed else None)
         role, level = b.default_role(), b.default_intelligence()
         for value, listed in ((role, "roles"), (level, "levels"), (environment, "environments")):
             if value not in (options.get(listed) or []):
