@@ -630,7 +630,7 @@ class ImageBackend:
         # names no check on the wire (CI runs 50830312841 and 50836506442).
         logging = self.work / "compose.handoff.yaml"
         logging.write_text(f"services:\n  server:\n    environment:\n      RUST_LOG: {SERVER_LOG}\n")
-        self.compose_overrides = [logging]
+        self.compose_overrides.append(logging)
         self.prepared = self.dev.prepare()
         inputs = self.image_inputs()
         self.ids["stack"] = {"project": self.project, "source_revision": inputs["revision"],
@@ -746,6 +746,9 @@ class ImageBackend:
         out = self.run(["python3", str(ROOT / "scripts/profiled.py"), command], label="profiled-" + command)
         return json.loads(out) if out.strip().startswith("{") else out
 
+    login_database = "agent_q"
+    login_secret = "postgres_password"
+
     def import_login(self):
         """Disposable login material, generated here and passed on stdin only (as demo.sh import-login)."""
         token = "aq-handoff-disposable-" + secrets.token_hex(24)
@@ -758,8 +761,8 @@ class ImageBackend:
         self.compose("exec", "-T", "server", "sh", "-ec", f"umask 077; cat > {staged}", label="login-stage",
                      input=token + "\n", secret=True)
         self.compose("exec", "-T", "server", "sh", "-ec",
-                     f"trap 'rm -f {staged}' EXIT; export PGPASSWORD=\"$(cat /run/secrets/postgres_password)\" "
-                     "DATABASE_URL=postgres://agent_q@postgres:5432/agent_q; vault=/vault; "
+                     f"trap 'rm -f {staged}' EXIT; export PGPASSWORD=\"$(cat /run/secrets/{self.login_secret})\" "
+                     f"DATABASE_URL=postgres://{self.login_database}@postgres:5432/{self.login_database}; vault=/vault; "
                      "if test -f /vault/settlement/config.toml; then vault=/vault/settlement; fi; "
                      f"aq-server import-login --vault \"$vault\" --credential owner-claude-subscription@2 "
                      f"--revision 1 --source {staged}", label="login-import")

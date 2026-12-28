@@ -678,7 +678,7 @@ jobs:
   # run (and fail) when a shard fails or is skipped, instead of being skipped.
   tests:
     name: tests
-    needs: [postgres-only, lint-features, tests-build, tests-shard-1, tests-shard-2, tests-shard-3, tests-shard-4, tests-shard-5, tests-shard-6, tests-extra, tests-release-features, tests-scoped-playbooks, tests-doc, smoke, execution-smoke, recovery-smoke, update-lifecycle, checkpoint-runtime, checkpoint-handoff, lfs-custody, lfs-publication, musl, git-qualification, git-rollout, worker-image]
+    needs: [postgres-only, lint-features, tests-build, tests-shard-1, tests-shard-2, tests-shard-3, tests-shard-4, tests-shard-5, tests-shard-6, tests-extra, tests-release-features, tests-scoped-playbooks, tests-doc, smoke, execution-smoke, recovery-smoke, update-lifecycle, checkpoint-runtime, checkpoint-handoff, lfs-custody, lfs-publication, musl, git-qualification, git-rollout, git-rollout-live, worker-image]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -703,7 +703,7 @@ jobs:
           if scope != "docs":
               expected.update(["lint-features", "git-qualification", "git-rollout", "worker-image"])
           if scope == "full" or jobs["postgres-only"]["outputs"].get("images") == "true":
-              expected.update(["lfs-custody", "lfs-publication"])
+              expected.update(["lfs-custody", "lfs-publication", "git-rollout-live"])
           if os.environ["EVENT"] != "pull_request":
               if scope != "docs":
                   expected.update(["tests-build", "tests-extra", "tests-scoped-playbooks"])
@@ -772,10 +772,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # Git workspaces X9 staged rollout drill (docs/operations/git-rollout.md).
-  # Lean and hermetic: real Git on generated file:// sources, a fixture
-  # control plane, no images. Its results are mode "fixture", never rollout
-  # evidence; the gate step reads only the candidate's trusted X8 report.
+  # X9's fast negative-path tests and fixture drill.
   git-rollout:
     needs: postgres-only
     if: needs.postgres-only.outputs.scope != 'docs'
@@ -797,6 +794,50 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: git-rollout-drill
+          path: ${{ runner.temp }}/git-rollout
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # X9b runs each case in its own stack and reuses the LFS custody images.
+  git-rollout-live:
+    env:
+      AQ_IMAGE_CARGO_FEATURES: project_environments,supervisor_full_access,scoped_playbooks
+    needs: [postgres-only, lfs-custody-images]
+    name: Git rollout drill (${{ matrix.case }})
+    if: needs.postgres-only.outputs.scope == 'full' || needs.postgres-only.outputs.images == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [upgrade-backup-restore, staged-readers, staged-pins, staged-mixed, missing-access, rollback-keeps-readers, cold-restore, final-backup-expiry]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Start the dedicated rootless sandbox daemon
+        run: scripts/ci-sandbox-socket
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: lfs-custody-images-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/images
+      - name: Build the updater with the disposable release verifier
+        if: matrix.case == 'upgrade-backup-restore' || matrix.case == 'cold-restore'
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/updater-target
+        run: cargo build --locked -p aq-updater --features test-verifier
+      - name: Run the server and worker drill
+        env:
+          AQ_HANDOFF_IMAGES_DIR: ${{ runner.temp }}/images
+          AQ_ROLLOUT_UPDATER: ${{ runner.temp }}/updater-target/debug/aq-updater
+          ROLLOUT_CASE: ${{ matrix.case }}
+        run: python3 scripts/git-rollout.py drill --backend images --case "$ROLLOUT_CASE" --evidence-dir "$RUNNER_TEMP/git-rollout"
+      - name: Retain real drill evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: git-rollout-${{ matrix.case }}
           path: ${{ runner.temp }}/git-rollout
           if-no-files-found: ignore
           retention-days: 7

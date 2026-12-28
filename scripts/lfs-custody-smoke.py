@@ -28,9 +28,13 @@ BASE_FILES = {**hs.PLAIN_BASE, asset.MARKER: "Unpublished LFS custody fixture.\n
 # Qualify this sibling's environment and harness for LFS before generating any
 # content-addressed definition. The worker still advertises only features its
 # own installed-runtime probe proves; X7's ordinary configuration is unchanged.
-PROFILED_LFS = ("import json,sys; sys.path.insert(0,sys.argv[1]); import profiled; "
-                "profiled.CAPABILITIES.append({'id':'lfs_v1','version':1}); "
-                "print(json.dumps(getattr(profiled,sys.argv[2])()))")
+def profiled_with_capabilities(*features):
+    return ("import json,sys; sys.path.insert(0,sys.argv[1]); import profiled; "
+            f"profiled.CAPABILITIES.extend([{{'id': feature, 'version': 1}} for feature in {features!r}]); "
+            "print(json.dumps(getattr(profiled,sys.argv[2])()))")
+
+
+PROFILED_LFS = profiled_with_capabilities("lfs_v1")
 
 
 def scoped_processes(roots):
@@ -319,6 +323,14 @@ class ImageBackend(stack.ImageBackend):
         super().configure_execution()
         self.secondary = self.seed_read_only()
 
+    def cache_fixture_asset(self, workspace, content):
+        sha = asset.facts(content)["sha256"]
+        cached = str(Path(workspace["path"]) / ".git/lfs/objects" / sha[:2] / sha[2:4] / sha)
+        self.compose("exec", "-T", "aq-git", "python3", "-c",
+                     "import base64,pathlib,sys; p=pathlib.Path(sys.argv[1]); "
+                     "p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(base64.b64decode(sys.stdin.buffer.read()))",
+                     cached, input=base64.b64encode(content).decode(), label="fixture-checkpoint-cache")
+
     def seed_read_only(self):
         """The shipped real-peer checkpoint fixture, scoped to a new repository.
 
@@ -342,12 +354,7 @@ class ImageBackend(stack.ImageBackend):
         # workspace.checkpoint ingests the checkout's real LFS cache, exactly
         # as L9a's setup_lfs fixture does. It verifies the bytes itself.
         content = asset.secondary_bytes()
-        sha = asset.facts(content)["sha256"]
-        cached = str(Path(workspace["path"]) / ".git/lfs/objects" / sha[:2] / sha[2:4] / sha)
-        self.compose("exec", "-T", "aq-git", "python3", "-c",
-                     "import base64,pathlib,sys; p=pathlib.Path(sys.argv[1]); "
-                     "p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(base64.b64decode(sys.stdin.buffer.read()))",
-                     cached, input=base64.b64encode(content).decode(), label="secondary-checkpoint-cache")
+        self.cache_fixture_asset(workspace, content)
         saved = self.git_rpc(repository, "workspace.checkpoint", {
             "workspace_id": workspace["workspace_id"], "expected_generation": 1,
             "expected_head": oid, "quiescent": True, "mode": "head"}, mutate=True)
@@ -414,7 +421,7 @@ class ImageBackend(stack.ImageBackend):
                 == asset.pointer(asset.secondary_bytes()),
                 "materialized": asset.facts(content)}
 
-    def backup_secondary(self, ctx, task, first, second):
+    def backup_secondary(self, ctx, task, first, second, *, expire=False):
         """Drop caches and all non-backup secondary handles, using Git owners.
 
         Two backup pins alone must serve the secondary object, and releasing
@@ -424,11 +431,12 @@ class ImageBackend(stack.ImageBackend):
         source = self.secondary
         endpoint = self.server + "/api/source-retention/lfs-backups"
         backups = [str(uuid.uuid4()), str(uuid.uuid4())]
-        for backup in backups:
+        backup_lifetimes = (120_000, 240_000) if expire else (3_600_000, 3_600_000)
+        for backup, lifetime in zip(backups, backup_lifetimes, strict=True):
             ctx.defer("release secondary backup " + backup,
                       lambda backup=backup: self.http(f"{endpoint}/{backup}/release", {}))
             request = {"backup_id": backup, "operation_id": str(uuid.uuid4()), "task_id": task,
-                       "expires_at_ms": int(time.time() * 1000) + 3_600_000}
+                       "expires_at_ms": int(time.time() * 1000) + lifetime}
             _, captured = self.http(endpoint, request)
             ctx.equal(self.http(endpoint, request)[1], captured, "backup capture replay is exact")
             references = [r for r in captured["references"] if r["repository_id"] == source["repository_id"]]
@@ -466,13 +474,17 @@ class ImageBackend(stack.ImageBackend):
         for backup in backups:
             _, restored = self.http(f"{endpoint}/{backup}/restore", {})
             self.verify_secondary_backup(ctx, restored)
-        for _ in range(2):
-            self.http(f"{endpoint}/{backups[0]}/release", {})
+        if not expire:
+            for _ in range(2):
+                self.http(f"{endpoint}/{backups[0]}/release", {})
         # Wait on durable state from the real periodic cleanup loop, rather
         # than guessing its schedule or invoking a test-only collection API.
         self.wait("first secondary backup pin released by cleanup",
                   lambda: all(self.git_rpc(source["repository_id"], "retention.inspect", {"handle_id": p["handle"]})
                               ["state"] == "released" for p in pins if p["backup"] == backups[0]), stack.HANDOFF_S)
+        if expire:
+            swept = self.git_rpc(source["repository_id"], "maintenance", {"kind": "lfs"}, mutate=True)
+            ctx.equal(swept["removed_objects"], 0, "first expiry cannot sweep bytes held by the final backup")
         self.compose("stop", "aq-git", label="secondary-git-clean-stop")
         self.compose("up", "-d", "--no-build", "--wait", "--wait-timeout", "300", "aq-git",
                      label="secondary-git-restart")
@@ -484,6 +496,16 @@ class ImageBackend(stack.ImageBackend):
                   "only the final secondary backup consumer remains")
         ctx.event("secondary_final_backup_restored", source=source, backup_id=backups[1],
                   released_consumers=released, cache_bytes=[hs.directory_bytes(w["repositories"]) for w in (first, second)])
+        if expire:
+            self.wait("final secondary backup pin expired and released by cleanup",
+                      lambda: all(self.git_rpc(source["repository_id"], "retention.inspect", {"handle_id": p["handle"]})
+                                  ["state"] == "released" for p in pins), stack.HANDOFF_S)
+            for backup in backups:
+                status, _ = self.http(f"{endpoint}/{backup}/restore", {}, expected=None)
+                ctx.equal(status, 404, "expired backup has no live reference")
+            swept = self.git_rpc(source["repository_id"], "maintenance", {"kind": "lfs"}, mutate=True)
+            ctx.equal(swept["removed_objects"], 1, "final expiry makes the unreferenced secondary object collectable")
+            ctx.event("secondary_backup_pins_expired", backups=backups, swept=swept["removed_objects"])
 
     def verify_secondary_backup(self, ctx, restored):
         references = [r for r in restored["restored"] if r["repository_id"] == self.secondary["repository_id"]]
@@ -544,6 +566,14 @@ class ImageBackend(stack.ImageBackend):
         # The worker advertises workspace expansion (needed for the read-only
         # secondary) only when its state maps onto the sandbox daemon. Run-native
         # workers share the host with the rootless daemon: an identity mapping.
+        # Registration canonicalizes git_root before the first checkout. A copied
+        # template can still point outside this worker's mapping or at a missing directory.
+        state_dir = node.home / "template-state"
+        state_dir.mkdir(mode=0o700, exist_ok=True)
+        document["state_dir"] = str(state_dir)
+        git_root = state_dir / "git"
+        git_root.mkdir(mode=0o700, exist_ok=True)
+        document["git_root"] = str(git_root)
         docker = document["executor"]["settings"]["host"]["docker_local"]
         docker["workspace_bind_paths"] = {"worker_root": str(node.home), "daemon_root": str(node.home)}
         path.write_text(json.dumps(document))
@@ -715,7 +745,7 @@ with socket.socket(socket.AF_UNIX) as peer:
         return restored
 
 
-def unpublished_checkpoint(ctx):
+def unpublished_checkpoint(ctx, *, before_successor=None, after_successor=None, secondary_backup=True):
     b = ctx.backend
     repo = b.repository("plain")
     first, second = b.worker("worker-one"), b.worker("worker-two")
@@ -787,6 +817,8 @@ def unpublished_checkpoint(ctx):
     b.block_upstream()
     ctx.defer("restore upstream", b.restore_upstream)
     ctx.event("upstream_and_worker_one_offline")
+    if before_successor:
+        before_successor(ctx, task, first, second, retained, seen)
     b.start(second)
     successor = b.wait_running(task, second)
     cold = b.observation("lfs-successor")
@@ -806,7 +838,10 @@ def unpublished_checkpoint(ctx):
     ctx.equal([{key: row[key] for key in ("sha256", "size")} for row in restored], seen["objects"],
               "both retained versions restored in worker two's cold store under the import handle")
     ctx.event("cold_versions_restored", versions=restored)
-    b.backup_secondary(ctx, task, first, second)
+    if after_successor:
+        after_successor(ctx, task, first, second, retained, seen)
+    if secondary_backup:
+        b.backup_secondary(ctx, task, first, second)
     ctx.measure("limits", ["Historical restore clones under worker two's grant and reads through the trusted Git retention handle",
                            "Interrupted upload and authority corruption reuse protected real-peer selectors"])
 
