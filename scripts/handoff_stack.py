@@ -38,6 +38,7 @@ import urllib.request
 import uuid
 
 import handoff_scenarios as hs
+import handoff_publication as hp
 
 ROOT = hs.ROOT
 TEMPLATE_TARGET = "handoff-template"
@@ -86,9 +87,7 @@ POLL_S = 3
 PRESENCE_PREFIX = "aq.scoped-material-presence-qualification/"
 PRESENCE_MAX_TTL_MS = 30000
 SYNC_EVERY_S = 15
-SERVER_LOG = "info,aq_refusal=debug,aq_server::profiled_execution=debug"
-# Why interrupted-publication cannot run against the current product (owner limit: no new
-# publication-interrupt API, no product change in this task).
+SERVER_LOG = "info,aq_refusal=debug,aq_delivery_dispatch=debug,aq_server::profiled_execution=debug"
 # The harness every task runs on (aq-worker FIXTURE_HARNESS): Claude's docker-local recipe with
 # the template's scripted agent as its CLI. It has no catalog entry, so no bundle and no provider
 # login, and only these nodes declare it (scripts/profiled.py AQ_STACK_HARNESS).
@@ -106,14 +105,16 @@ FIXTURE_DOCUMENTS = (
         ("| anthropic | claude-sonnet-5-5 | high | claude |", f"| anthropic | claude-sonnet-5-5 | default | {FIXTURE} |")))),
 )
 
-BLOCKED_PUBLICATION = (
-    "BLOCKED: result.publication.reconcile does not apply to this stack's D1 fast-forward delivery. "
-    "Reconcile resolves the result through aq_delivery::retained_publication::identity, which needs a "
-    "delivery_git_grants row and a delivery_pushed_results row on refs/heads/aq/<task>; D1 attempts have "
-    "neither, so it answers 400 'exact retained result not found'. A D1 push to an offline upstream is a "
-    "definitive aq-git rejection (preflight_observation_unavailable): the evidence is recorded unpublished, "
-    "settlement is rework_required (delivery_unpublished), nothing retries, and a replacement is held with "
-    "replacement_after_unpublished_delivery_needs_new_source. Recovering it needs a product change.")
+# X7d: the fake forge's repository of the project registered through the dashboard route.
+PUBLISHED = "handoff-published"
+# The production publication path runs the delivery playbook and its project Settings
+# (required_checks), which only a server built with the release features has
+# (scripts/release-pair.py PRODUCTION_FEATURES; the test keeps the two equal).
+PRODUCTION_FEATURES = "project_environments,supervisor_full_access,provider_records,scoped_playbooks"
+# How long a push that never landed may wait for the host's automatic re-send before the case uses
+# the owner's result.publication.redispatch: the host announces an undecided result again after
+# delivery-limits.decision_repeat_ms (120 s by default), so this covers one repeat with slack.
+AUTOMATIC_RESEND_S = 300
 
 
 def load(name, file):
@@ -329,8 +330,9 @@ class Node:
 class ImageBackend:
     """Disposable stack plus two node services; see the module docstring."""
     kind = "images"
+    slots = 1
 
-    def __init__(self, env=None, evidence_dir=None):
+    def __init__(self, env=None, evidence_dir=None, publication=False):
         self.env = dict(os.environ if env is None else env)
         self.runtime = load("checkpoint_runtime", "checkpoint-runtime.py")
         self.dev = load("dev_stack", "dev-stack.py")
@@ -351,6 +353,33 @@ class ImageBackend:
         self.prepared = {}
         self.compose_overrides = []
         self.ports = {"AQ_DEV_ADMIN_PORT": "0", "AQ_DEV_WORKER_PORT": "0", "AQ_DEV_GRAPH_PORT": "0"}
+        self.task_workspaces = {}
+        self.task_projects = {}
+        # X7d: the fake forge and the projects registered against it, only when a selected case
+        # needs them; the X7 cases and the LFS custody sibling keep their stack unchanged.
+        self.publication = hp.Publication(self) if publication else None
+        # The server image: release features with the forge, the plain CI build otherwise.
+        self.server_name = "server-production" if publication else "server"
+        if self.publication:
+            prepare = self.dev.prepare
+
+            def with_forge():
+                # As the LFS custody driver does: the settlement copy is config.toml plus [playbooks],
+                # so the forge's tables go right after the generated vault in both.
+                value = prepare()
+                vault = Path(value["AQ_VAULT_DIR"])
+                config = vault / "config.toml"
+                previous = config.read_text()
+                updated = self.publication.vault(previous)
+                playbooks = vault / "playbooks.toml"
+                if playbooks.exists() and updated != previous:
+                    retained = playbooks.read_text()
+                    if not retained.startswith(previous):
+                        raise hs.ScenarioError("settlement configuration lost its generated prefix")
+                    playbooks.write_text(updated + retained[len(previous):])
+                config.write_text(updated)
+                return value
+            self.dev.prepare = with_forge
 
     @contextmanager
     def timed(self, phase):
@@ -388,6 +417,11 @@ class ImageBackend:
                 "AQ_STACK_D1": "1", "AQ_STACK_WORKER_SRC": str(self.work / "worker-source"),
                 "AQ_STACK_TMUX": str(self.base / "runtime/tmux"),
                 "AQ_SERVER_IMAGE": self.project + "-server:candidate",
+                # X7d: central aq-git serves git smart HTTP for the delivery-enrolled project's grants.
+                # Each prepare() regenerates the vault without the forge's tables, then appends them: only
+                # an explicit replacement of the operator section accepts that (dev_vault.write_vault).
+                **({"AQ_GIT_HTTP_SOCKET": "/run/aq-git/git-http.sock", "AQ_DEV_REPLACE_OPERATOR_SECTION": "1"}
+                   if self.publication else {}),
                 **self.ports}
 
     def compose(self, *args, label, **kwargs):
@@ -458,7 +492,7 @@ class ImageBackend:
         directory = self.env.get("AQ_HANDOFF_IMAGES_DIR")
         if directory:
             saved = json.loads((Path(directory) / f"{name}.json").read_text())
-            if saved["inputs"] != self.image_inputs():
+            if saved["inputs"] != self.image_inputs(name):
                 raise hs.ScenarioError(f"the saved {name} image was built from other inputs: {saved['inputs']}")
             self.session.host_images.append(saved["tag"])
             self.run(["docker", "load", "-i", str(Path(directory) / f"{name}.tar")], label="load-" + name)
@@ -470,9 +504,13 @@ class ImageBackend:
             raise hs.ScenarioError(f"the loaded {name} image is {found}, not the built {saved['image_id']}")
         return found
 
-    def image_inputs(self):
-        return {"revision": self.run(["git", "rev-parse", "--verify", "HEAD"], label="server-revision").strip(),
-                "cargo_profile": self.env.get("AQ_IMAGE_CARGO_PROFILE", "ci-image")}
+    def image_inputs(self, name=None):
+        inputs = {"revision": self.run(["git", "rev-parse", "--verify", "HEAD"], label="server-revision").strip(),
+                  "cargo_profile": self.env.get("AQ_IMAGE_CARGO_PROFILE", "ci-image")}
+        inputs["cargo_features"] = self.env.get("AQ_IMAGE_CARGO_FEATURES", "")
+        if name == "server-production":
+            inputs["cargo_features"] = PRODUCTION_FEATURES
+        return inputs
 
     def save_images(self, group, directory):
         """Build one group of this stack's images and save each with its identity."""
@@ -484,10 +522,12 @@ class ImageBackend:
         try:
             if group == "worker":
                 images = self.worker_images(self.runtime.verify_inputs())
-            elif group == "server":
+            elif group in ("server", "server-production"):
+                if group != self.server_name:
+                    raise hs.ScenarioError(f"the {group} image needs a backend built for it")
                 os.environ.update(self.stack_env())
                 self.prepared = self.dev.prepare()
-                images = {"server": (self.prepared["AQ_SERVER_IMAGE"], self.server_image())}
+                images = {group: (self.prepared["AQ_SERVER_IMAGE"], self.server_image())}
             elif group == "graph":
                 images = {"graph": self.graph_image()[:2]}
             else:
@@ -495,7 +535,7 @@ class ImageBackend:
             for name, (tag, image) in images.items():
                 self.run(["docker", "save", "-o", str(directory / f"{name}.tar"), tag], label="save-" + name)
                 (directory / f"{name}.json").write_text(json.dumps(
-                    {"tag": tag, "image_id": image, "inputs": self.image_inputs()}))
+                    {"tag": tag, "image_id": image, "inputs": self.image_inputs(name)}))
         finally:
             (self.logs / "commands.json").write_text(json.dumps(hs.sanitize(self.identities()), indent=2) + "\n")
             shutil.rmtree(self.work, ignore_errors=True)
@@ -555,10 +595,11 @@ class ImageBackend:
         return images
 
     def server_image(self):
-        inputs = self.image_inputs()
-        return self.image("server", self.prepared["AQ_SERVER_IMAGE"], lambda: self.compose(
+        inputs = self.image_inputs(self.server_name)
+        features = ["--build-arg", f"CARGO_FEATURES={inputs['cargo_features']}"]
+        return self.image(self.server_name, self.prepared["AQ_SERVER_IMAGE"], lambda: self.compose(
             "build", "--build-arg", f"CARGO_PROFILE={inputs['cargo_profile']}", "--build-arg",
-            f"AQ_SOURCE_REVISION={inputs['revision']}", "server", label="server-build", timeout=None))
+            f"AQ_SOURCE_REVISION={inputs['revision']}", *features, "server", label="server-build", timeout=None))
 
     def graph_image(self):
         """The Graph revision the server's retained upstream contract names."""
@@ -602,15 +643,18 @@ class ImageBackend:
         logging.write_text(f"services:\n  server:\n    environment:\n      RUST_LOG: {SERVER_LOG}\n")
         self.compose_overrides.append(logging)
         self.prepared = self.dev.prepare()
-        inputs = self.image_inputs()
+        inputs = self.image_inputs(self.server_name)
         self.ids["stack"] = {"project": self.project, "source_revision": inputs["revision"],
-                             "cargo_profile": inputs["cargo_profile"], "server_image_id": self.server_image()}
+                             "cargo_profile": inputs["cargo_profile"], "cargo_features": inputs["cargo_features"],
+                             "server_image_id": self.server_image()}
         # The caller may name a Graph image instead.
         graph = self.env.get("AQ_DEV_GRAPH_IMAGE")
         if not graph:
             graph, _, self.ids["stack"]["graph_source"] = self.graph_image()
         os.environ["AQ_DEV_GRAPH_IMAGE"] = graph
         self.ids["stack"]["graph_image"] = graph
+        if self.publication:
+            self.compose_overrides.append(self.publication.prepare(self.work))
         self.compose("up", "-d", "--no-build", "--wait", "--wait-timeout", "300", "postgres", "graph-db-init",
                      "aq-graph", "aq-git", "server", label="stack-up", timeout=600)
 
@@ -625,6 +669,9 @@ class ImageBackend:
         self.prepared = self.dev.prepare()
         self.server, self.worker_url, self.graph = (self.ports["AQ_DEV_SERVER_URL"], self.ports["AQ_DEV_WORKER_URL"],
                                                     self.ports["AQ_DEV_GRAPH_URL"])
+        if self.publication:
+            with self.timed("forge-startup"):
+                self.publication.start()
 
     def seed(self):
         """The disposable upstream with the plain base, the E0 seed and settlement."""
@@ -683,6 +730,12 @@ class ImageBackend:
         self.profiled("observe")
         self.configured = True
 
+    def default_role(self):
+        return FIXTURE_ENVIRONMENT["AQ_STACK_DEFAULT_ROLE"]
+
+    def default_intelligence(self):
+        return FIXTURE_ENVIRONMENT["AQ_STACK_DEFAULT_INTELLIGENCE"]
+
     def fixture_documents(self):
         """The Settings documents that run the project's tasks on the fixture harness: the
         server's sandbox execution profile and developer role, renamed and pointed at it."""
@@ -729,30 +782,38 @@ class ImageBackend:
             self.profiled("observe")
         except hs.ScenarioError:
             pass
+        for project in (self.publication.projects.values() if self.publication else ()):
+            self.publication.sync(project)
 
     # Graph -------------------------------------------------------------
 
-    def graph_url(self, path):
-        return f"{self.graph}/v1/workspaces/{self.dev.WORKSPACE}{path}"
+    def graph_url(self, path, workspace=None):
+        return f"{self.graph}/v1/workspaces/{workspace or self.dev.WORKSPACE}{path}"
 
     def graph_token(self):
         return (self.base / "secrets/graph_token").read_text().strip()
 
-    def mutate(self, key, reason, operations):
-        return self.http(self.graph_url("/mutations"), {"idempotency_key": key, "reason": reason,
-                                                       "operations": operations}, token=self.graph_token())[1]
+    def mutate(self, key, reason, operations, workspace=None):
+        return self.http(self.graph_url("/mutations", workspace), {"idempotency_key": key, "reason": reason,
+                                                                  "operations": operations},
+                         token=self.graph_token())[1]
 
     def retire(self, task, reason):
-        _, node = self.http(self.graph_url(f"/nodes/{task}"), token=self.graph_token())
+        workspace = self.task_workspaces.get(task)
+        _, node = self.http(self.graph_url(f"/nodes/{task}", workspace), token=self.graph_token())
         node = node.get("node", node)
-        self.mutate("retire-" + task, "two-worker recovery: " + reason, [
+        self.mutate("retire-" + task, "two-worker recovery: " + reason, workspace=workspace, operations=[
             {"op": "update_node", "id": task, "expected_version": node["version"],
              "patch": {"retired": True, "retirement_reason": reason}}])
 
     # Backend interface: fixtures ---------------------------------------
 
     def repository(self, kind):
-        """The upstream's main replaced by a base of `kind`, then fetched centrally."""
+        """The upstream's main replaced by a base of `kind`, then fetched centrally. `published` is the
+        fake forge's repository of a project registered through the dashboard route (X7d), its main
+        replaced by the `settled` base: its result is delivered by pull request, not fast-forward."""
+        if kind == "published":
+            return self.published_repository()
         oid = self.seed_base if kind == "plain" and self.seed_base else self.upstream_base(
             hs.BASES[kind], f"Recovery fixture base ({kind})")
         self.seed_base = None
@@ -773,7 +834,7 @@ class ImageBackend:
         code = self.http(self.server + "/api/enrollments", {})[1]["code"]
         runtime = self.base / "runtime"
         self.run([str(runtime / "aq-worker"), "service", "enroll", "--profile", node.profile, "--server",
-                  self.worker_url, "--nodes", "1", "--name", "handoff-" + name, "--machine-key", "handoff-" + name,
+                  self.worker_url, "--nodes", str(self.slots), "--name", "handoff-" + name, "--machine-key", "handoff-" + name,
                   "--native-template", str(self.base / "node/config/native.json"),
                   "--aq-git", str(runtime / "aq-git"), "--git-executable", str(runtime / "git-runtime/bin/git")],
                  label=f"enroll-{name}", input=code + "\n", env=node.env)
@@ -796,7 +857,10 @@ class ImageBackend:
         if blocked_by:
             operations.append({"op": "add_edge", "source": blocked_by, "target": task,
                                "edge_type": "blocks", "description": "ordering only"})
-        self.mutate("task-" + task, "two-worker recovery fixture", operations)
+        workspace = (repo.facts or {}).get("workspace")
+        self.mutate("task-" + task, "two-worker recovery fixture", operations, workspace=workspace)
+        self.task_workspaces[task] = workspace
+        self.task_projects[task] = (repo.facts or {}).get("project")
         self.seen[task] = []
         return task
 
@@ -877,13 +941,14 @@ class ImageBackend:
     def admission(self, task):
         """task.admission.inspect: the owner's read of why a task is or is not offered."""
         try:
-            return self.http(f"{self.server}/api/human/projects/{self.dev.PROJECT}/tasks/{task}/admission",
+            project = (self.task_projects.get(task) or {}).get("project_id") or self.dev.PROJECT
+            return self.http(f"{self.server}/api/human/projects/{project}/tasks/{task}/admission",
                              expected=None)
         except OSError as error:
             return f"unreadable: {error}"
 
     def eligible(self, task):
-        _, ready = self.http(self.graph_url("/ready"), token=self.graph_token())
+        _, ready = self.http(self.graph_url("/ready", self.task_workspaces.get(task)), token=self.graph_token())
         return task in {item["id"] for item in ready.get("items", [])}
 
     def sandbox_observation(self):
@@ -1017,7 +1082,7 @@ class ImageBackend:
         self.retire(task, "two-worker recovery case finished")
 
     def block_upstream(self):
-        """Take the disposable upstream offline: aq-git's pushes fail until it is restored."""
+        """Take the disposable D1 upstream offline: aq-git's pushes fail until it is restored."""
         self.compose("exec", "-T", "aq-git", "sh", "-ec", f'test -d {UPSTREAM}.offline || mv {UPSTREAM} {UPSTREAM}.offline',
                      label="upstream-offline")
 
@@ -1025,8 +1090,123 @@ class ImageBackend:
         self.compose("exec", "-T", "aq-git", "sh", "-ec",
                      f'test ! -d {UPSTREAM}.offline || mv {UPSTREAM}.offline {UPSTREAM}', label="upstream-online")
 
-    def reconcile_publication(self, attempt):
-        raise hs.ScenarioError(BLOCKED_PUBLICATION)
+    # Backend interface: production publication (X7d) -----------------
+
+    def published_repository(self):
+        """The fake forge's repository, registered once as a dashboard project, its main replaced by
+        the `settled` base and fetched centrally. Registration reads the default branch from the
+        forge, so main exists first."""
+        if not self.publication:
+            raise hs.ScenarioError("the published repository needs the fake forge (case fixture `forge`)")
+        oid = self.publication.seed(PUBLISHED, hs.BASES["settled"], "Recovery fixture base (published)")
+        project = self.publication.register(PUBLISHED)
+        if not self.publication.sync(project):
+            raise hs.ScenarioError("central aq-git could not fetch the published repository's main")
+        return hs.Repository(f"https://github.com/{hp.FORGE_OWNER}/{PUBLISHED}.git", None, {"base": oid},
+                             {"kind": "published", "project": project, "workspace": project["workspace"]})
+
+    def upstream_mode(self, mode, once=False):
+        """The fake forge's git transport: online, offline (nothing lands) or lost_reply (a push lands,
+        its reply is lost). A property of the disposable upstream; the server is not touched."""
+        return self.publication.mode(mode, once)
+
+    def project_of(self, task):
+        project = self.task_projects.get(task)
+        if not project:
+            raise hs.ScenarioError(f"task {task} is not in a forge project")
+        return project
+
+    def publication_state(self, task, attempt):
+        """What the forge and result.publication.show report for the task's result."""
+        project = self.project_of(task)
+        ref = f"refs/heads/aq/{task}"
+        events = self.publication.events()
+        refs = self.publication.refs(PUBLISHED)
+        pulls = [p for p in self.publication.pulls(PUBLISHED) if p["head"]["ref"] == f"aq/{task}"]
+        status, shown = self.publication.show(project, attempt)
+        full = f"{hp.FORGE_OWNER}/{PUBLISHED}"
+        attempted = [e for e in events if e.get("event") == "git" and e.get("path", "").startswith(f"/{full}")
+                     and "git-receive-pack" in (e.get("path", "") + e.get("query", ""))]
+        return {"branch": refs.get(ref), "main": refs.get("refs/heads/main"),
+                "landed": hp.landed_pushes(events, PUBLISHED, ref), "push_requests": len(attempted),
+                "dropped_push_requests": len([e for e in attempted if e.get("mode") == "offline"]),
+                "pulls": [{"number": p["number"], "state": p["state"], "merged": p["merged"],
+                           "merge_commit_sha": p["merge_commit_sha"], "head": p["head"]["sha"]} for p in pulls],
+                "show_status": status, "show": shown,
+                "operations": hp.publication_operations(shown if isinstance(shown, dict) else {})}
+
+    def wait_publication_attempted(self, task, attempt):
+        """Delivery tried to push the result while the forge was offline: a dropped push request."""
+        def attempted():
+            state = self.publication_state(task, attempt)
+            if state["dropped_push_requests"]:
+                return state
+            raise hs.ScenarioError("publication so far: " + json.dumps(hs.sanitize(state))[:1500])
+        return self.wait(f"delivery to push task {task} to the offline forge", attempted, SETTLE_S)
+
+    def wait_landed(self, task, attempt):
+        def landed():
+            state = self.publication_state(task, attempt)
+            if state["landed"]:
+                return state
+            raise hs.ScenarioError("publication so far: " + json.dumps(hs.sanitize(state))[:1500])
+        return self.wait(f"the push of task {task} to land on the forge", landed, SETTLE_S)
+
+    def settled(self, task):
+        """Confirmed settlements of the task's result, whatever the delivery mode."""
+        return self.rows("SELECT json_build_object('report_id', s.report_id, 'attempt_id', s.attempt_id, "
+                         "'disposition', s.disposition) FROM profiled_auto_settlements s "
+                         "JOIN execution_attempts a USING (attempt_id) "
+                         "WHERE a.task_id = :'p0' AND s.disposition = 'confirmed' ORDER BY s.report_id", task,
+                         label="forge-settlements")
+
+    def wait_settled(self, task, seconds=SETTLE_S):
+        return self.wait(f"task {task} to settle", lambda: self.settled(task) or None, seconds)
+
+    def recover_unlanded(self, task, attempt):
+        """After the forge is back: the host's automatic re-send of a push proven not landed, or else
+        (once the publication is held) the owner's result.publication.redispatch."""
+        def resent():
+            state = self.publication_state(task, attempt)
+            return state if state["landed"] else None
+        try:
+            state = self.wait(f"the automatic re-send of task {task}", resent, AUTOMATIC_RESEND_S)
+            return {"path": "automatic", "state": state}
+        except hs.ScenarioError as error:
+            before = self.publication_state(task, attempt)
+            if before["landed"]:
+                return {"path": "automatic", "state": before}
+            project = self.project_of(task)
+            status, receipt = self.publication.redispatch(project, attempt)
+            if status not in (200, 201):
+                raise hs.ScenarioError(f"no automatic re-send ({error}) and result.publication.redispatch "
+                                       f"answered {status}: {json.dumps(hs.sanitize(receipt))[:800]}") from error
+            state = self.wait(f"the redispatched push of task {task} to land", resent, SETTLE_S)
+            return {"path": "redispatch", "receipt": receipt, "state": state}
+
+    def reconcile_publication(self, task, attempt, operation_id=None):
+        """The owner's result.publication.reconcile of the result's latest publication operation.
+
+        With `operation_id`, one request (a repeat returns that operation's receipt). Without, as the
+        recovery procedure says: each request a new operation ID, again after a `held` observation
+        (the publication still in flight), until one records it as `published`. Every request and
+        answer is kept in the evidence."""
+        project = self.project_of(task)
+        tried = self.ids.setdefault("forge", {}).setdefault("reconciles", [])
+
+        def reconciled():
+            state = self.publication_state(task, attempt)
+            if not state["operations"]:
+                raise hs.ScenarioError("no publication operation yet: " + json.dumps(hs.sanitize(state))[:1500])
+            target, ours = state["operations"][-1], operation_id or str(uuid.uuid4())
+            status, receipt = self.publication.reconcile(project, attempt, target, ours)
+            found = {"status": status, "receipt": receipt, "operation_id": ours, "publication_operation_id": target}
+            tried.append(hs.sanitize({**found, "at": hs.utc(), "task": task}))
+            observation = (receipt or {}).get("observation") if isinstance(receipt, dict) else None
+            if status in (200, 201) and (operation_id or (observation or {}).get("state") == "published"):
+                return found
+            raise hs.ScenarioError(f"reconcile answered {status}: {json.dumps(hs.sanitize(receipt))[:800]}")
+        return self.wait(f"result.publication.reconcile of task {task}", reconciled, SETTLE_S)
 
     def grant(self, attempt, worker):
         node = self.nodes[worker["name"]]
@@ -1155,5 +1335,6 @@ class ImageBackend:
 
 
 if __name__ == "__main__":
-    # Build one group of images for a later AQ_HANDOFF_IMAGES_DIR: worker, server or graph.
-    ImageBackend().save_images(sys.argv[1], Path(sys.argv[2]))
+    # Build one group of images for a later AQ_HANDOFF_IMAGES_DIR: worker, server, server-production
+    # (the release features, for the X7d publication cases) or graph.
+    ImageBackend(publication=sys.argv[1] == "server-production").save_images(sys.argv[1], Path(sys.argv[2]))

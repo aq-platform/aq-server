@@ -52,7 +52,7 @@ def classify(paths):
 
 
 MATRICES = {"LFS checkpoint custody": ("none", "pre-acceptance", "git-accepted", "receipt-recorded"),
-            "LFS custody images": ("worker", "server", "graph")}
+            "LFS custody images": ("worker", "server", "graph", "server-production")}
 
 
 def matrix_jobs(title):
@@ -62,7 +62,7 @@ def matrix_jobs(title):
 # Only a run that selected every suite runs these, so their success shows it skipped none.
 FULL_ONLY = {"smoke (built images)", "real daemon and standalone synthetic worker",
              "distributed recovery failure matrix", "update lifecycle suite",
-             "native checkpoint test runtime", "two-worker recovery",
+             "native checkpoint test runtime", "two-worker recovery", "LFS protected publication",
              *(name for title in MATRICES for name in matrix_jobs(title))}
 
 

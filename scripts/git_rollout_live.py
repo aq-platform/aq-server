@@ -22,7 +22,7 @@ BACKUPS = "/api/source-retention/lfs-backups"
 
 
 class Backend(lfs.ImageBackend):
-    profiled_setup = lfs.profiled_with_capabilities("lfs_v1", "submodule_v1")
+    profiled_code = lfs.profiled_with_capabilities("lfs_v1", "submodule_v1")
 
     def __init__(self, case, **kwargs):
         super().__init__(**kwargs)
