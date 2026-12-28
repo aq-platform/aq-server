@@ -111,7 +111,7 @@ class Selection(unittest.TestCase):
         lfs = {f"LFS checkpoint custody ({point})" for point in
                ("none", "pre-acceptance", "git-accepted", "receipt-recorded")}
         lfs |= {f"LFS custody images ({group})" for group in ("worker", "server", "graph")}
-        self.assertEqual(module["FULL_ONLY"], set(jobs.values()) | lfs)
+        self.assertEqual(module["FULL_ONLY"], set(jobs.values()) | lfs | {"child pin two-worker custody"})
         needs = re.search(r"\n  tests:\n.*?\n    needs: \[([^\]]*)\]", workflow, re.S)[1].split(", ")
         for job, name in jobs.items():
             with self.subTest(job=job):
@@ -131,6 +131,15 @@ class Selection(unittest.TestCase):
         self.assertIn("group: [worker, server, graph]", images)
         self.assertNotIn("continue-on-error", images)
         self.assertEqual(re.search(r"^    if: .+$", images, re.M)[0], re.search(r"^    if: .+$", section, re.M)[0])
+        # M10b's packaged child case shares the LFS images and their selection.
+        self.assertIn("child-pin-custody", needs)
+        child = workflow.split("\n  child-pin-custody:\n", 1)[1].split("\n  recovery-smoke:", 1)[0]
+        self.assertIn("\n    name: child pin two-worker custody\n", child)
+        self.assertIn("needs: [postgres-only, lfs-custody-images]", child)
+        self.assertIn("python3 scripts/child-pin-smoke.py --require-all", child)
+        self.assertIn("if-no-files-found: error", child)
+        self.assertNotIn("continue-on-error", child)
+        self.assertEqual(re.search(r"^    if: .+$", child, re.M)[0], re.search(r"^    if: .+$", section, re.M)[0])
 
     def test_lfs_matrix_is_selected_for_full_pull_requests(self):
         workflow = (SCRIPT.parents[1] / ".github/workflows/ci.yml").read_text()
@@ -162,7 +171,7 @@ class Selection(unittest.TestCase):
                                   env={**os.environ, "EVENT": event, "JOBS": json.dumps(states)})
 
         self.assertEqual(check(jobs).returncode, 0)
-        for job in ("lfs-custody", "checkpoint-handoff", "git-qualification", "git-rollout"):
+        for job in ("lfs-custody", "child-pin-custody", "checkpoint-handoff", "git-qualification", "git-rollout"):
             for state in ("failure", "skipped", "cancelled", None):
                 with self.subTest(job=job, state=state):
                     changed = {name: dict(value) for name, value in jobs.items()}
@@ -184,7 +193,7 @@ class Selection(unittest.TestCase):
                 if scope != "docs":
                     selected.update({"git-qualification", "git-rollout", "worker-image"})
                 if scope == "full" or images == "true":
-                    selected.add("lfs-custody")
+                    selected.update({"lfs-custody", "child-pin-custody"})
                 states = {name: {"result": "success" if name in selected else "skipped", "outputs": {}}
                           for name in needs}
                 states["postgres-only"]["outputs"] = {"scope": scope, "images": images}

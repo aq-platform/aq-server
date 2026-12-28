@@ -120,9 +120,61 @@ original M9b case, with `--no-tests=fail`.
 
 M10's scope was narrowed to server-side coverage at task revision 19.
 The joined server-owner case below covers the child/result/Graph/parent join.
-Packaged workers, Docker Desktop, container mounts and packaged cold recovery
-belong to `d13cb87f-0ceb-4dbf-ad14-2a5ca1609d57`. Hosted real-peer and
-container results must be reported separately from local fixture results.
+Packaged workers, container mounts and packaged cold recovery are the M10b
+cases in the next section (`d13cb87f-0ceb-4dbf-ad14-2a5ca1609d57`). Hosted
+real-peer and container results must be reported separately from local
+fixture results.
+
+## Packaged two-worker cases (M10b)
+
+`scripts/child-pin-smoke.py` runs on the LFS custody sibling's disposable stack
+(`scripts/lfs-custody-smoke.py`, X7's `handoff_stack.py`): PostgreSQL, Graph,
+central aq-git, the server image and two separately enrolled run-native
+worker services whose sandboxes run on the dedicated rootless Docker daemon.
+The protected `child-pin-custody` job runs it with `--require-all` and keeps
+the `child-pin-custody` artifact (evidence.json and logs). It uses the same
+images as the LFS matrix and the same selection (full scope or image inputs).
+
+Six child projects are registered with distinct repositories through aq-git
+`repo.register` and the owner project API. Each child binding grants
+`workspace.share.read` to the parent. The owner check
+(`POST /api/projects/{parent}/submodules/check`) must report the fixture's
+declaration digest before any `POST /api/projects/{parent}/submodules` mapping.
+Child 0 is the mixed child (`design/brand logo.bin`, LFS). Its history is A,
+then C (`revision 2` appended), then main B (the asset reverted, another
+proof). Children 1-5 have A and B. A and C enter central custody through
+aq-git's own quiescent head checkpoint, the L9a fixture path. Main B's handle
+retains each child's history. Every child upstream is removed before a parent
+assignment is prepared. The parent commit carries mode 160000 gitlinks, a
+committed `.gitmodules` and a manifest of the bytes the agent must find. The
+manifest grants nothing. The parent source is switched by a new immutable
+profiled policy, which restarts the server. The template's fixture agent
+(`scripts/child_pin_fixture.py`) hashes every child file under its mount,
+proves both an append and a create are refused, and writes its output and a
+source edit in the parent only.
+
+| Case | What it requires |
+| --- | --- |
+| `pins-1-handoff` | Worker one builds against A. Its sandbox shows one read-only bind per child. The grant's workspace list keeps repository, generation, exact revision, parent commit, `.gitmodules` blob, path and gitlink together. The asset at A is read under the child's own grant. Owner stop, then server restart. Worker two has no cached objects, resumes from the retained result with the same digest and reads A from central custody only. Results keep the gitlink and `.gitmodules` and commit no child file. Exactly two attempts. |
+| `mixed-retained-c` | The parent pins C. C's bytes are read under the child grant; A is refused for this assignment, yet stays readable centrally under its own handle. A revoked share, and then a missing C object, refuse that read only; restoring each recovers the same assignment with no other pickup. |
+| `pins-6-concurrent` | Six distinct children at A, both worker caches emptied. Two attempts build at once on two workers. Each has its own per-attempt read-only snapshot. Staged pins equal the gitlinks. Both results are parent-only. |
+| `child-refusals` | An unmapped child (`submodule_unregistered`), a revoked share (`submodule_unauthorized`) and a gitlink absent from custody (`submodule_revision_unavailable`) are refused, with path and action, before any attempt starts. Each repair yields exactly one pickup and a parent-only result. |
+
+The job log ends with `M10B_CASE` and `M10B_RUN` lines (outcome, case and
+assertion counts). The evidence records the sandbox daemon's Docker version,
+the template identity, the inspected mounts, staged pins, per-worker store and
+Git cache bytes, the worker services' peak RSS and the sandbox memory reported
+by `docker stats`. These are Linux rootless-daemon results. Docker Desktop is
+still the portable replay above. Archive shapes with mounted entries present and
+absent are the pinned worker's `without_children` behavior; this driver checks
+the copied-back parent in central Git. Child-first pin delivery, a lost
+publication answer and an interrupted parent update stay with M10's server
+cases. Local driver tests (a recorded backend with injected faults, and the
+fixture and aq-git shell with real Git) are not image results:
+
+```sh
+python3 scripts/test-child-pin-smoke.py
+```
 
 ## Joined delivery and settlement
 
@@ -190,5 +242,5 @@ squash delivery C holds revision 2 (`revision 2` appended). The case:
 
 It prints an `m10-child-first` evidence line. The child's delivery is a
 recorded merge-evidence row and the Graph dependency is the offer gate's task
-state, not a live aq-graph; the packaged two-worker image suite does not yet
-run submodule cases. Report those parts separately from this real-peer result.
+state, not a live aq-graph. The packaged two-worker submodule cases are the
+M10b section above. Report those parts separately from this real-peer result.

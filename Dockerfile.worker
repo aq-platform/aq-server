@@ -236,7 +236,9 @@ WORKDIR /workspace
 FROM checkpoint-template AS handoff-template
 COPY --chmod=755 scripts/handoff-fixture-agent.py /opt/aq/bin/claude
 COPY scripts/lfs_custody_fixture.py /opt/aq/bin/lfs_custody_fixture.py
+COPY scripts/child_pin_fixture.py /opt/aq/bin/child_pin_fixture.py
 RUN test "$(/opt/aq/bin/claude --version)" = '2.1.357 (deterministic AQ handoff fixture)' \
-    && sha256sum /opt/aq/bin/claude /opt/aq/bin/lfs_custody_fixture.py /usr/local/bin/tmux > /usr/share/aq-sandbox/handoff-template.sha256
+    && sha256sum /opt/aq/bin/claude /opt/aq/bin/lfs_custody_fixture.py /opt/aq/bin/child_pin_fixture.py \
+       /usr/local/bin/tmux > /usr/share/aq-sandbox/handoff-template.sha256
 LABEL org.opencontainers.image.title="aq-handoff-template" \
       io.agent-q.fixture="handoff-template"
