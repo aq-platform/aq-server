@@ -51,6 +51,8 @@ struct Request {
 /// slot's state and the worker archives that state instead of holding or retrying it.
 const SLOT_RELEASE: &str = "slot_release_v1";
 const SLOT_RECOVER: &str = "slot_recover_archive_v1";
+/// `worker.capabilities.refresh` for the node: its polling slots reprobe and report afresh.
+const CAPABILITIES_REFRESH: &str = "capabilities_refresh_v1";
 fn default_kind() -> String {
     SANDBOX_STARTUP.into()
 }
@@ -154,43 +156,160 @@ async fn order(
         .await
         .map_err(management::storage)?;
     super::logins::live(&mut tx, node).await?;
-    if let Some(row) = sqlx::query(
-        "SELECT actor_id,node_id,kind,installer_sha256,slot,archive_id FROM worker_diagnostic_jobs WHERE id=$1",
-    )
-    .bind(req.operation_id)
-    .fetch_optional(&mut *tx)
-    .await?
-    {
-        if !req.matches(&row, actor, node) {
+    match prior(&mut tx, &req, actor, node).await? {
+        Some(true) => return Ok(req.operation_id),
+        Some(false) => {
             return Err(conflict(
                 "Operation was used for a different worker request",
             ));
         }
-        return Ok(req.operation_id);
-    }
-    let held_slot: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM held_slot_diagnostics WHERE operation_id=$1
-)",
-    )
-    .bind(req.operation_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    if held_slot {
-        return Err(conflict(
-            "Operation was used for a different worker request",
-        ));
+        None => {}
     }
     // A check past its deadline or boot no longer blocks this one.
     checks::expire(&mut tx, Some(node), now()).await?;
-    let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM worker_diagnostic_jobs WHERE node_id=$1 AND status IN ('queued','running'))").bind(node).fetch_one(&mut *tx).await?;
-    if active {
+    if active(&mut tx, node).await? {
         return Err(conflict("A worker check is already queued or running"));
     }
     let target = match (req.kind.as_str(), req.slot) {
         (SLOT_RELEASE, Some(slot)) => Some(release::target(&mut tx, node, slot).await?),
         _ => None,
     };
-    let boot = held_slot::identity(&mut tx, node).await?.1;
+    let operation_id = req.operation_id;
+    insert(&mut tx, req, actor, supervisor, node, target).await?;
+    tx.commit().await?;
+    Ok(operation_id)
+}
+
+/// Whether `worker.capabilities.refresh` queued its [`CAPABILITIES_REFRESH`] job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapabilitiesRefreshJob {
+    /// Queued now, or by an earlier try of the same operation.
+    Queued,
+    /// No receiver of the node advertises `capabilities_refresh_v1`: nothing is sent to it.
+    ReceiverUnsupported,
+    /// The node runs another worker check; it runs one at a time.
+    CheckActive,
+    /// The node is not an enrolled worker.
+    NodeNotEnrolled,
+    /// Another worker request already uses this operation ID.
+    OperationInUse,
+    /// The job could not be stored.
+    NotQueued,
+}
+
+impl CapabilitiesRefreshJob {
+    /// Why the job was not queued, if it was not.
+    pub fn reason_code(self) -> Option<&'static str> {
+        match self {
+            Self::Queued => None,
+            Self::ReceiverUnsupported => Some("receiver_unsupported"),
+            Self::CheckActive => Some("worker_check_active"),
+            Self::NodeNotEnrolled => Some("node_not_enrolled"),
+            Self::OperationInUse => Some("operation_in_use"),
+            Self::NotQueued => Some("not_queued"),
+        }
+    }
+}
+
+/// `worker.capabilities.refresh` reached a live node: queue a [`CAPABILITIES_REFRESH`] job
+/// (`{kind, operation_id}`, the refresh's operation ID) when one of the node's receivers
+/// advertises that kind in `X-AQ-Receiver-Features`. The receiver leaves the order in each
+/// polling slot, which reprobes its environment requirements and reports a fresh inventory
+/// at once. A node without such a receiver gets nothing new; its worker reports on its own
+/// schedule. Not queueing is an answer, not an error: the refresh goes on either way.
+pub async fn order_capabilities_refresh(
+    pool: &sqlx::PgPool,
+    actor: Uuid,
+    supervisor: Option<Uuid>,
+    node: Uuid,
+    operation_id: Uuid,
+) -> Result<CapabilitiesRefreshJob> {
+    use CapabilitiesRefreshJob as Job;
+    valid_id(operation_id)?;
+    let req = Request {
+        operation_id,
+        kind: CAPABILITIES_REFRESH.into(),
+        installer_sha256: None,
+        slot: None,
+        archive_id: None,
+    };
+    let mut tx = pool.begin().await?;
+    lock_operation(&mut tx, operation_id).await?;
+    aq_machine_control::allocation::lock(&mut tx, node)
+        .await
+        .map_err(management::storage)?;
+    if super::logins::live(&mut tx, node).await.is_err() {
+        return Ok(Job::NodeNotEnrolled);
+    }
+    match prior(&mut tx, &req, actor, node).await? {
+        Some(true) => return Ok(Job::Queued),
+        Some(false) => return Ok(Job::OperationInUse),
+        None => {}
+    }
+    let advertised: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM worker_diagnostic_receivers
+         WHERE node_id=$1 AND features @> jsonb_build_array($2::text))",
+    )
+    .bind(node)
+    .bind(CAPABILITIES_REFRESH)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !advertised {
+        return Ok(Job::ReceiverUnsupported);
+    }
+    checks::expire(&mut tx, Some(node), now()).await?;
+    if active(&mut tx, node).await? {
+        tx.commit().await?;
+        return Ok(Job::CheckActive);
+    }
+    insert(&mut tx, req, actor, supervisor, node, None).await?;
+    tx.commit().await?;
+    Ok(Job::Queued)
+}
+
+/// An earlier request under this operation ID: `Some(true)` when it is this one.
+async fn prior(
+    conn: &mut sqlx::PgConnection,
+    req: &Request,
+    actor: Uuid,
+    node: Uuid,
+) -> Result<Option<bool>> {
+    if let Some(row) = sqlx::query(
+        "SELECT actor_id,node_id,kind,installer_sha256,slot,archive_id FROM worker_diagnostic_jobs WHERE id=$1",
+    )
+    .bind(req.operation_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    {
+        return Ok(Some(req.matches(&row, actor, node)));
+    }
+    let held_slot: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM held_slot_diagnostics WHERE operation_id=$1)",
+    )
+    .bind(req.operation_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(held_slot.then_some(false))
+}
+
+async fn active(conn: &mut sqlx::PgConnection, node: Uuid) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM worker_diagnostic_jobs WHERE node_id=$1 AND status IN ('queued','running'))",
+    )
+    .bind(node)
+    .fetch_one(conn)
+    .await?)
+}
+
+async fn insert(
+    conn: &mut sqlx::PgConnection,
+    req: Request,
+    actor: Uuid,
+    supervisor: Option<Uuid>,
+    node: Uuid,
+    target: Option<Value>,
+) -> Result<()> {
+    let boot = held_slot::identity(&mut *conn, node).await?.1;
     sqlx::query(
         "INSERT INTO worker_diagnostic_jobs
         (id,node_id,actor_id,kind,installer_sha256,slot,status,created_at_ms,updated_at_ms,slot_release_target,
@@ -213,10 +332,9 @@ async fn order(
         "owner"
     })
     .bind(supervisor)
-    .execute(&mut *tx)
+    .execute(conn)
     .await?;
-    tx.commit().await?;
-    Ok(req.operation_id)
+    Ok(())
 }
 async fn lock_operation(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")

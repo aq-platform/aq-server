@@ -13,6 +13,7 @@ use std::sync::Arc;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+mod capabilities_refresh;
 mod held_slot;
 mod worker_checks;
 

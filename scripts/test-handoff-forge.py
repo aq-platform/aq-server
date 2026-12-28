@@ -243,6 +243,8 @@ class PublicationConfigTest(unittest.TestCase):
 
     def test_overlay_aliases_github_and_shares_the_grants(self):
         text = hp.overlay("server:candidate", Path("/w/forge"), Path("/src/scripts/handoff_forge.py"))
+        self.assertIn("healthcheck:\n      test: [CMD, python3, -c,", text)
+        self.assertIn("http://127.0.0.1:8099/", text)
         self.assertIn("aliases: [github.com]", text)
         self.assertIn(f"/w/forge/ca-bundle.crt:{hp.CA_BUNDLE}:ro", text)
         self.assertIn(f"forge_grants:{hp.GRANTS}:ro", text)

@@ -86,12 +86,17 @@ def overlay(image, forge_dir, script):
     command = ("chown 10001:10001 /grants && chmod 0700 /grants && exec python3 /fixture/handoff_forge.py "
                f"--root /forge --cert /certs/server.pem --key /certs/server.key --api-base {FORGE_API} "
                f"--owner {FORGE_OWNER}")
+    # Replace the server image's inherited aq-server healthcheck with a real control-plane read.
+    probe = f"import urllib.request; urllib.request.urlopen('http://127.0.0.1:{FORGE_CONTROL_PORT}/', timeout=2).close()"
     return (
         "services:\n"
         "  forge:\n"
         f"    image: {image}\n"
         "    user: '0:0'\n"
         f"    entrypoint: [sh, -ec, {json.dumps(command)}]\n"
+        "    healthcheck:\n"
+        f"      test: [CMD, python3, -c, {json.dumps(probe)}]\n"
+        "      interval: 2s\n      timeout: 3s\n      retries: 30\n"
         "    networks:\n"
         "      edge:\n"
         "        aliases: [github.com]\n"
