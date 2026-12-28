@@ -825,7 +825,7 @@ def unpublished_checkpoint(ctx, *, before_successor=None, after_successor=None, 
               "both retained versions restored in worker two's cold store under the import handle")
     ctx.event("cold_versions_restored", versions=restored)
     if after_successor:
-        after_successor(ctx, task, first, second)
+        after_successor(ctx, task, first, second, retained, seen)
     if secondary_backup:
         b.backup_secondary(ctx, task, first, second)
     ctx.measure("limits", ["Historical restore clones under worker two's grant and reads through the trusted Git retention handle",

@@ -99,6 +99,12 @@ services:
                             "-d", self.database, "-v", "ON_ERROR_STOP=1", *args,
                             input=query + "\n", label=label, quiet=True).strip()
 
+    def reachable(self, url):
+        try:
+            return self.http(url, expected=None)[0] == 200
+        except OSError:
+            return False
+
     def seed(self):
         super().seed()
         if self.case not in CUSTODY_CASES:
@@ -176,7 +182,7 @@ services:
         if recreate:
             self.compose("run", "--rm", "--no-deps", "-T", "dev-state-init", label="rollout-sync-vault")
         self.compose(*(args if recreate else ("restart", "server")), label="rollout-server-restart")
-        self.wait("server after restart", lambda: self.http(self.server + "/healthz", expected=None)[0] == 200, 90)
+        self.wait("server after restart", lambda: self.reachable(self.server + "/healthz"), 90)
         self.last_sync = 0
 
     def bind_child(self, repository, project, title):
@@ -285,7 +291,7 @@ services:
         ctx.defer("remove disposable registry", lambda: self.run(
             ["docker", "stop", registry_id], label="stop-rollout-registry"))
         port = self.run(["docker", "port", registry_id, "5000"], label="rollout-registry-port").strip()
-        self.wait("release registry", lambda: self.http(f"http://{port}/v2/", expected=None)[0] == 200, 30)
+        self.wait("release registry", lambda: self.reachable(f"http://{port}/v2/"), 30)
         server = self.push_image(self.prepared["AQ_SERVER_IMAGE"], port + "/aq-server:rollout")
         worker = self.push_image(self.ids["images"][stack.RUNTIME_TARGET], port + "/aq-worker:rollout")
         before = self.compose("exec", "-T", "server", "aq-server", "readiness", label="before-upgrade")
@@ -304,7 +310,7 @@ services:
         (release / "manifest.sigstore.json").write_text(signature)
         tag = port + "/release:" + version
         (release / "Dockerfile").write_text("FROM scratch\nCOPY manifest.json manifest.sigstore.json /\n")
-        self.run(["docker", "build", "-t", tag, str(release)], label="build-rollout-release")
+        self.run(["docker", "build", "-t", tag, str(release)], label="build-rollout-release", timeout=None)
         self.session.host_images.append(tag)
         self.run(["docker", "push", tag], label="push-rollout-release")
         config_env = self.work / "updater-compose.env"
@@ -515,7 +521,7 @@ def upgrade_case(ctx, *, cold=False):
         ctx.equal(hs.directory_bytes(second["repositories"]), 0, "successor repository cache still empty")
         ctx.event("backup_recovered_intermediate", backup=backup, restored_database=cold, object=wanted)
 
-    def verify_children(ctx, task, first, second):
+    def verify_children(ctx, _task, _first, _second, _receipt, _seen):
         if files:
             observed = b.observation("lfs-successor")
             ctx.equal(observed.get("children"), files, "cold worker mounted the pinned child A, upstream offline")
@@ -525,8 +531,13 @@ def upgrade_case(ctx, *, cold=False):
 
 
 def final_backup_expiry(ctx):
-    def verify(ctx, task, first, second):
-        ctx.backend.backup_secondary(ctx, task, first, second, expire=True)
+    def verify(ctx, task, first, second, receipt, seen):
+        b = ctx.backend
+        b.backup_secondary(ctx, task, first, second, expire=True)
+        remaining = asset.versions()[1]
+        recovered = b.retained_object(receipt, seen["revisions"]["revision-2"], asset.facts(remaining))
+        ctx.equal(asset.facts(recovered), asset.facts(remaining), "the live primary checkpoint survived cleanup")
+        ctx.event("live_consumer_restored_after_expiry", object=asset.facts(recovered))
 
     lfs.unpublished_checkpoint(ctx, after_successor=verify, secondary_backup=False)
 
@@ -558,7 +569,14 @@ def run(requested, evidence, argv):
         live = hs.Case(case.name, case.run, fixtures=required)
         runner = hs.Runner([live], fixtures, Backend(case.name, evidence_dir=path), path, require_all=True, argv=argv)
         runner.record.update(kind="git_rollout_drill", mode="real")
-        result = runner.run([case.name])
+        # The development stack sets process environment for its own scripts.
+        # A local all-cases run must start each stack with the caller's inputs.
+        environment = dict(os.environ)
+        try:
+            result = runner.run([case.name])
+        finally:
+            os.environ.clear()
+            os.environ.update(environment)
         status |= result
         if result:
             for line in lfs.smoke.failure_annotations(runner.record):

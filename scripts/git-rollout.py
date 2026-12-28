@@ -10,15 +10,17 @@ Runbook: docs/operations/git-rollout.md. Three commands:
            counts, and only `pass` passes. A fixture report is listed as
            synthetic and never enables anything. A report that names another
            candidate is refused (exit 2), so a replay cannot pass as this one.
-  drill    The upgrade, staged rollout and rollback drill. Real Git
+  drill    The upgrade, staged rollout and rollback drill. With --backend
+           images, it runs against aq-server and two enrolled workers and
+           records mode: real. The default fixture backend uses real Git
            repositories (file:// only) hold the sources: central custody is a
            bare repository per source with retention refs and a
            content-addressed LFS store; worker caches and checkouts are their
            own directories. The control plane is a fixture: one JSON document
            (what a database dump holds) with the rules the server applies
            (capability waits, holds, rechecks, backup references, the release
-           sweep). Every result is `mode: fixture` and is never rollout
-           evidence. Feature stages the drill enables are recorded as
+           sweep). Its results carry `mode: fixture`. Feature stages the
+           fixture enables are recorded as
            `drill_override` next to the real gate decision.
   summary  One table of storage, cache reuse, transfer bytes, peak memory,
            recovery latency, waits and failed handoffs from existing
@@ -1038,7 +1040,7 @@ def final_backup_expiry(ctx):
 def with_refusal(ctx, action, text):
     try:
         action()
-    except Refused as error:
+    except (Refused, hs.SelectionError) as error:
         ctx.check(text in str(error), f"refusal names {text!r}: {error}")
         return
     ctx.check(False, f"expected a refusal naming {text!r}")
