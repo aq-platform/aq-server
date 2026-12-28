@@ -30,7 +30,7 @@ pub use aq_playbook_domain::inspection::{
     RunView, RunsQuery, VERSION,
 };
 use aq_playbook_domain::inspection::{
-    effect, newest_runs, project_page, receipt, run, run_cause, run_items,
+    effect, newest_runs, project_page, receipt, refusal_reason, run, run_cause, run_items,
 };
 fn bounded<T: Serialize>(v: T) -> Result<Json<T>> {
     bounded_to(v, MAX_BYTES)
@@ -178,6 +178,12 @@ impl Driver {
             )
             .await?;
         self.effect_rejections(&mut effects.items).await?;
+        // Task 76596966: a run that ended on a command the host refused
+        // names that refusal, not `reason: null`.
+        let mut run = run;
+        if run.reason.is_none() && unanswered(&run) {
+            run.reason = refusal_reason(&effects.items);
+        }
         let receipts = self
             .run_page(actor, (InspectionKind::Receipts, &id), query, receipt)
             .await?;
@@ -211,12 +217,15 @@ impl Driver {
         };
         let mut tx = self.service.tx().await?;
         let page = run_items(&mut tx, namespace, &query(InspectionKind::Effects, None)).await?;
-        let mut failed = (page.items.into_iter().map(effect))
-            .filter(|e| match e {
-                Ok(e) => matches!(e.status.as_str(), "rejected" | "unknown"),
-                Err(_) => true,
+        let mut effects = (page.items.into_iter().map(effect)).collect::<Result<Vec<_>>>()?;
+        // A command refused with a recorded cause completed with its catalog
+        // refusal (task 76596966); only the host's row tells it apart.
+        recorded_causes(&mut tx, namespace, &mut effects).await?;
+        let failed: Vec<_> = (effects.into_iter())
+            .filter(|e| {
+                matches!(e.status.as_str(), "rejected" | "unknown") || e.rejection.is_some()
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect();
         if failed.is_empty() {
             tx.commit().await?;
             return Ok(None);
@@ -238,30 +247,47 @@ impl Driver {
             }
         }
         tx.commit().await?;
-        self.effect_rejections(&mut failed).await?;
         Ok(run_cause(&failed, &receipts))
     }
 
-    /// The host's classified cause of a refusal or recovery closure.
+    /// The host's classified cause of a refusal or recovery closure, and of
+    /// a delivery command it refused before starting anything (task
+    /// 76596966), which the engine records as completed.
     async fn effect_rejections(&self, effects: &mut [EffectView]) -> Result<()> {
-        let rejected: Vec<String> = (effects.iter())
-            .filter(|effect| effect.status == "rejected")
-            .map(|effect| effect.id.clone())
-            .collect();
-        if rejected.is_empty() {
-            return Ok(());
-        }
         let mut tx = self.service.tx().await?;
-        let namespace = &self.service.namespace;
-        let causes =
-            aq_playbook_domain::host_rejection::closed_causes(&mut tx, namespace, &rejected);
-        let causes = causes.await?;
+        recorded_causes(&mut tx, &self.service.namespace, effects).await?;
         tx.commit().await?;
-        for effect in effects {
-            effect.rejection = causes.get(&effect.id).cloned();
-        }
         Ok(())
     }
+}
+/// [`Driver::effect_rejections`] on the caller's connection.
+async fn recorded_causes(
+    db: &mut PgConnection,
+    namespace: &aq_playbook_domain::Namespace,
+    effects: &mut [EffectView],
+) -> Result<()> {
+    let rejected: Vec<String> = (effects.iter())
+        .filter(|effect| matches!(effect.status.as_str(), "rejected" | "completed"))
+        .map(|effect| effect.id.clone())
+        .collect();
+    if rejected.is_empty() {
+        return Ok(());
+    }
+    let causes = aq_playbook_domain::host_rejection::closed_causes(db, namespace, &rejected);
+    let causes = causes.await?;
+    for effect in effects {
+        effect.rejection = causes.get(&effect.id).cloned();
+    }
+    Ok(())
+}
+/// A finished run without a successful verdict: one whose last refused
+/// command explains its end.
+fn unanswered(run: &RunView) -> bool {
+    matches!(run.status.as_str(), "completed" | "failed" | "cancelled")
+        && run
+            .outcome
+            .as_deref()
+            .is_none_or(|outcome| matches!(outcome, "refused" | "closed" | "failed"))
 }
 fn catalog_routes() -> Router<AppState> {
     Router::new()

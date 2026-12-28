@@ -34,7 +34,7 @@ one of:
 | `conflict` | The branch does not merge with the default branch. Merge `main` and run again. |
 | `closed` | The pull request was closed. |
 | `pending` | The checks did not finish within the Setting `global.delivery_limits` `longest_check_wait_ms` (default one hour), or an operation is still pending. Run again: a second wait on the same head is not a new check run. |
-| `refused` | The branch could not be published or the pull request opened. |
+| `refused` | The branch could not be published or the pull request opened. The answer's `cause` names the refused command, its `code`, `detail` and `required_action` (for example `check_run_retained_result` and the result to settle; see below). |
 | `limit` | The task started `project.<id>.delivery.max_check_runs` check runs already (0 is no limit). |
 | `unconfigured` | `project.<id>.delivery.required_checks` is unset. |
 | `no_checks` | The project requires no checks. |
@@ -74,14 +74,74 @@ no result:
 Any other command from such a run, or one naming another task, is refused
 `unknown_task`.
 
-A task with a retained result (any attempt's, a launch failure aside) is that
-result's to deliver, so a check run's `branch.publish` and
-`pull_request.open` are refused `unknown_task` and its `pull_request.await_checks`
-answers `closed`, before any publication, pull request or wait starts
-(typed code `check_run_retained_result`, `aq_delivery::commands::CheckRunRefusal`).
+A retained result that is still the task's to deliver owns the task's
+branch, pull request and lease. While one exists, a check run's
+`branch.publish` and `pull_request.open` are refused `unknown_task` and its
+`pull_request.await_checks` answers `closed`, before any publication, pull
+request or wait starts (`aq_delivery::commands::CheckRunRefusal`).
 Task 312c8c59: on 2026-12-25 a running attempt's check run published its head,
 opened draft #1145 described by an older attempt's result, and waited on its
-checks. A check run's draft is described by a fixed note
+checks.
+
+**The rule (task 76596966).** A check run is refused while a retained result
+of the task (a launch failure aside):
+
+- is still deliverable: its attempt holds the task, or no other attempt holds
+  it (typed code `check_run_retained_result`); or
+- still has a delivery operation running, for example a check wait or a
+  merge of the earlier result that has not completed yet
+  (`check_run_delivery_running`).
+
+Otherwise the check run proceeds. This covers a send-back or a `task.retry`
+whose replacement attempt now holds the task, including a result AQ already
+settled automatically (for example `rework_required` after
+`workspace_expansion`) and released.
+
+Why this is safe for the earlier result:
+
+- Delivery acts on a result only while its attempt holds the task
+  (`DeliveryPort::lock_current`, `pending`).
+- `task.delivery.release` refuses a retained result once a newer attempt has
+  started (`delivery_result_superseded`).
+- A delivery operation that is still running blocks the check run until it
+  completes.
+- The check run publishes only the task branch the running attempt pushed. It
+  never touches the earlier result's retained source
+  (`aq.git-task-ref/<result>`), its decision or its settlement.
+- It never reuses a pull request a finished result left
+  (`retired_pull_requests`).
+
+Before this rule, any retained result refused every later check run, with no
+reason anyone could see. Agents of replacement attempts on aq-worker tasks
+91338770 and 574a05bd could not run hosted checks at all (2026-12-28).
+
+**The refusal names its cause.** Every delivery command the host refuses
+before it starts anything records its cause with the refused effect
+(`refusal_cause`, private to the host and never replayed to the engine): the
+class, the code, a detail naming the result, attempt or operation in the way,
+and the next action. This includes a check run's refusals
+(`check_run_retained_result`, `check_run_delivery_running`,
+`check_run_unserved`) and a delivery run's `unknown_task`, `unknown_project`
+and `no_branch`. `playbook.inspection.run` shows it as the effect's
+`rejection` (with `detail`) and, when the run ended without a successful
+verdict and the engine gives no reason, as the run's `reason`.
+
+The agent's `playbook.run.show` and `playbook.run.wait` answer carries
+`cause` (`step`, `command`, `status`, `class`, `code`, `required_action`,
+`detail`) for a `refused` or `closed` run too, not only for a failed one. For
+`check_run_retained_result` the next action names the result:
+
+1. Hand in without hosted checks, or ask a supervisor to look at the result
+   in `task.delivery.show`.
+2. Once a newer attempt holds the task, the supervisor can settle the result
+   as not deliverable with `task.delivery.settle`, or let its delivery finish
+   it.
+3. Then start the checks playbook again.
+
+For `check_run_delivery_running`, wait for the named operation to complete,
+then start the checks playbook again.
+
+A check run's draft is described by a fixed note
 (`CHECK_RUN_BODY`), never by a result. When delivery publishes a result over
 such a draft, it first sets the draft's description to that exact result's
 conclusion, then marks it ready. Every delivered pull request is described by

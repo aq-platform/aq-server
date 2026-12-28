@@ -245,23 +245,91 @@ pub struct RejectionView {
     pub class: String,
     pub code: String,
     pub required_action: String,
+    /// What exactly was refused, naming the records in the way (a refused
+    /// delivery command's [`RefusalCause::detail`]); null for a rejection
+    /// whose code says it all.
+    pub detail: Option<String>,
 }
 
-/// Reads the `cause` of a closed effect's receipt, if it is one this module
+/// The private receipt key of a delivery command the host refused before it
+/// started anything (task 76596966). The engine and a replay see only the
+/// catalog's answer (`refused` with its `reason`, or `closed`); this key is
+/// removed before either reads the row.
+pub const REFUSAL_CAUSE: &str = "refusal_cause";
+
+/// Why the host refused a delivery command before any operation started,
+/// kept with the refused effect so run inspection and the agent's
+/// `playbook.run.wait` name the cause and the next action. Before task
+/// 76596966 a check run refused for `check_run_retained_result` showed only
+/// `outcome: refused`, and the code was in the server log alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefusalCause {
+    pub class: FailureClass,
+    /// Stable snake_case code.
+    pub code: &'static str,
+    /// What was refused, naming the records in the way. Never payload text.
+    pub detail: String,
+    /// The next action, naming the command that clears the refusal.
+    pub required_action: String,
+}
+
+impl RefusalCause {
+    /// The receipt value kept under [`REFUSAL_CAUSE`], bounded as [`view`]
+    /// reads it.
+    pub fn receipt(&self) -> Value {
+        json!({
+            "class": self.class.as_str(),
+            "code": self.code,
+            "detail": bounded(&self.detail),
+            "required_action": bounded(&self.required_action),
+        })
+    }
+
+    /// The view shown in inspection.
+    pub fn view(&self) -> RejectionView {
+        RejectionView {
+            class: self.class.as_str().into(),
+            code: self.code.into(),
+            required_action: bounded(&self.required_action).into(),
+            detail: Some(bounded(&self.detail).into()),
+        }
+    }
+}
+
+/// At most 512 bytes, on a character boundary, without control characters.
+fn bounded(text: &str) -> &str {
+    let mut end = text.len().min(512);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let text = &text[..end];
+    text.find(char::is_control).map_or(text, |at| &text[..at])
+}
+
+/// Reads the `cause` of a closed effect's receipt, or the
+/// [`REFUSAL_CAUSE`] of a refused delivery command, if it is one this module
 /// wrote: a known class, a snake_case code and a bounded action text.
 pub fn view(receipt: &Value) -> Option<RejectionView> {
-    let cause = receipt.get("cause")?;
+    let cause = receipt
+        .get("cause")
+        .or_else(|| receipt.get(REFUSAL_CAUSE))?;
     let class = cause["class"].as_str()?;
     let code = cause["code"].as_str()?;
     let action = cause["required_action"].as_str()?;
+    let text_ok =
+        |text: &str| (1..=512).contains(&text.len()) && !text.chars().any(char::is_control);
+    let detail = match cause.get("detail") {
+        None | Some(Value::Null) => None,
+        Some(detail) => Some(detail.as_str().filter(|d| text_ok(d))?),
+    };
     let known = ["timeout", "stale_authority", "unavailable", "permanent"].contains(&class);
     let code_ok =
         (1..=64).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
-    let action_ok = (1..=512).contains(&action.len()) && !action.chars().any(char::is_control);
-    (known && code_ok && action_ok).then(|| RejectionView {
+    (known && code_ok && text_ok(action)).then(|| RejectionView {
         class: class.into(),
         code: code.into(),
         required_action: action.into(),
+        detail: detail.map(str::to_owned),
     })
 }
 
@@ -340,7 +408,9 @@ pub fn run_closed_cause(command: &str, step: &str) -> String {
     format!("playbook_run_closed:{command}:{step}")
 }
 
-/// The recorded causes of the named intents the host refused or closed.
+/// The recorded causes of the named intents the host refused or closed,
+/// and of the delivery commands it refused before they started anything
+/// ([`REFUSAL_CAUSE`]).
 pub async fn closed_causes(
     db: &mut sqlx::PgConnection,
     namespace: &crate::Namespace,
@@ -348,7 +418,7 @@ pub async fn closed_causes(
 ) -> crate::Result<std::collections::BTreeMap<String, RejectionView>> {
     let rows: Vec<(String, Value)> = sqlx::query_as(
         "SELECT intent_id,receipt FROM playbook_effects WHERE namespace_id=$1 AND generation=$2 \
-         AND intent_id=ANY($3) AND (status='expired' OR
+         AND intent_id=ANY($3) AND (status='expired' OR receipt ? 'refusal_cause' OR
              (command_name='work.read' AND status='refused' AND receipt ? 'host_refusal'))",
     )
     .bind(namespace.namespace_id)
@@ -368,6 +438,7 @@ pub fn view_of(rejection: &Rejection) -> RejectionView {
         class: rejection.class.as_str().into(),
         code: rejection.code.into(),
         required_action: rejection.required_action.into(),
+        detail: None,
     }
 }
 

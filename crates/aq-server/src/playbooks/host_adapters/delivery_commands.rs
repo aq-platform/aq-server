@@ -441,9 +441,9 @@ impl Service {
             .await?
         {
             Ok(prepared) => prepared,
-            Err(answer) => {
+            Err(refused) => {
                 return self
-                    .settle_fresh(tx, command.retained(&identity), answer)
+                    .settle_refused(tx, command.retained(&identity), refused)
                     .await;
             }
         };

@@ -126,19 +126,43 @@ pub async fn pull_request_text(
 }
 
 /// Why a task agent's check run (P34) is refused before it publishes, opens
-/// or waits on anything (task 312c8c59).
+/// or waits on anything (tasks 312c8c59 and 76596966).
+///
+/// The rule: a check run publishes the task branch as the running attempt
+/// pushed it, so it is refused only while a retained result of the task can
+/// still be delivered. Delivery acts on a result only while its attempt holds
+/// the task (`DeliveryPort::lock_current`), and `task.delivery.release`
+/// refuses a retained result once a newer attempt started
+/// (`delivery_result_superseded`). A result whose attempt no longer holds the
+/// task, while another attempt (the one whose agent asks) holds it, and that
+/// has no delivery operation still running, can no longer be published,
+/// opened, checked or merged by delivery: the check run proceeds. Its
+/// retained source (`aq.git-task-ref/<result>`) is never touched by a check
+/// run, which publishes only the task branch, and a pull request it finished
+/// is never reused (`retired_pull_requests`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckRunRefusal {
-    /// The task has a result an attempt retained. The task's branch, pull
-    /// request and lease belong to that result's delivery; a running
+    /// The task has a retained result that is still its to deliver: its
+    /// attempt holds the task, or no other attempt does. The task's branch,
+    /// pull request and lease belong to that result's delivery; a running
     /// attempt's push must not be opened, checked or merged under it.
     RetainedResult { attempt: Uuid, result: Uuid },
+    /// An earlier attempt's result, whose attempt no longer holds the task,
+    /// still has a delivery operation running. That operation may still act
+    /// on the task's branch or pull request until it completes (as stale).
+    DeliveryRunning {
+        attempt: Uuid,
+        result: Uuid,
+        operation: Uuid,
+    },
 }
 impl CheckRunRefusal {
-    /// The typed code supervisors read (`platform.diagnostics`).
+    /// The typed code supervisors read (`platform.diagnostics`), recorded
+    /// with the refused effect and shown in run inspection.
     pub fn code(&self) -> &'static str {
         match self {
             Self::RetainedResult { .. } => "check_run_retained_result",
+            Self::DeliveryRunning { .. } => "check_run_delivery_running",
         }
     }
     /// The catalog refusal the command answers: like any other command a
@@ -146,26 +170,79 @@ impl CheckRunRefusal {
     pub fn reason(&self) -> &'static str {
         "unknown_task"
     }
+    /// What was refused, naming the result (and operation) in the way.
+    pub fn detail(&self) -> String {
+        match self {
+            Self::RetainedResult { attempt, result } => format!(
+                "result {result} of attempt {attempt} is retained and is still this task's to \
+                 deliver; a check run would publish over its branch and pull request"
+            ),
+            Self::DeliveryRunning {
+                attempt,
+                result,
+                operation,
+            } => format!(
+                "delivery operation {operation} of result {result} (attempt {attempt}, which no \
+                 longer holds the task) is still running"
+            ),
+        }
+    }
+    /// The next action, naming the command that clears the refusal.
+    pub fn required_action(&self) -> String {
+        match self {
+            Self::RetainedResult { result, .. } => format!(
+                "hand in without hosted checks, or ask a supervisor: task.delivery.show names \
+                 result {result}; once a newer attempt holds the task, task.delivery.settle \
+                 result_id {result} settles it as not deliverable, or its delivery finishes it; \
+                 then start the checks playbook again"
+            ),
+            Self::DeliveryRunning { operation, .. } => format!(
+                "wait for delivery operation {operation} to complete (operation.show), then \
+                 start the checks playbook again"
+            ),
+        }
+    }
 }
 
-/// [`CheckRunRefusal::RetainedResult`] when any attempt of `task` retained a
-/// result (a launch failure, which never ran, is none).
+/// The [`CheckRunRefusal`] for a check run of `task`, if any (see its rule).
+/// A launch failure, which never ran, retains no result.
 pub async fn check_run_refusal(
     db: &mut PgConnection,
     task: Uuid,
 ) -> Result<Option<CheckRunRefusal>, sqlx::Error> {
-    let retained: Option<(Uuid, Uuid)> = sqlx::query_as(concat!(
-        "SELECT h.attempt_id,h.report_id FROM execution_attempts a ",
+    let retained: Vec<(Uuid, Uuid, bool, bool, Option<Uuid>)> = sqlx::query_as(concat!(
+        "SELECT h.attempt_id,h.report_id,a.holds_task,",
+        "EXISTS(SELECT 1 FROM execution_attempts b WHERE b.task_id=a.task_id ",
+        "AND b.attempt_id<>a.attempt_id AND b.holds_task),",
+        "(SELECT o.operation_id FROM playbook_host_operations o WHERE o.subject_id=a.task_id::text ",
+        "AND o.status='running' AND o.request#>>'{result_ready,result_id}'=h.report_id::text ",
+        "ORDER BY o.created_at_ms,o.operation_id LIMIT 1) ",
+        "FROM execution_attempts a ",
         "JOIN profiled_result_heads h ON h.attempt_id=a.attempt_id ",
         "JOIN profiled_result_reports r ON (r.attempt_id,r.report_id)=(h.attempt_id,h.report_id) ",
         "WHERE a.task_id=$1 AND NOT ",
         aq_machine_control::launch_failure_sql!("r"),
-        " ORDER BY h.report_id LIMIT 1",
+        " ORDER BY h.report_id",
     ))
     .bind(task)
-    .fetch_optional(&mut *db)
+    .fetch_all(&mut *db)
     .await?;
-    Ok(retained.map(|(attempt, result)| CheckRunRefusal::RetainedResult { attempt, result }))
+    let live = retained
+        .iter()
+        .find(|(_, _, holds, replaced, _)| *holds || !*replaced)
+        .map(|&(attempt, result, ..)| CheckRunRefusal::RetainedResult { attempt, result });
+    let running = || {
+        retained
+            .iter()
+            .find_map(|&(attempt, result, _, _, running)| {
+                running.map(|operation| CheckRunRefusal::DeliveryRunning {
+                    attempt,
+                    result,
+                    operation,
+                })
+            })
+    };
+    Ok(live.or_else(running))
 }
 
 /// Whom an accepted command is about, as the host resolved it.

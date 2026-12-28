@@ -139,8 +139,10 @@ pub struct EffectView {
     pub deadline_at_ms: Option<i64>,
     pub cancel_requested: bool,
     /// Why a `rejected` effect was rejected, in operator-safe words, and
-    /// what to do about it; null for other effects and for rejections the
-    /// host has not recorded (task c7a1e3f0).
+    /// what to do about it (task c7a1e3f0), or why the host refused a
+    /// delivery command that completed with its catalog refusal before it
+    /// started anything (task 76596966); null for other effects and for
+    /// rejections the host has not recorded.
     pub rejection: Option<crate::host_rejection::RejectionView>,
 }
 #[derive(Clone, Debug, Serialize, JsonSchema)]
@@ -409,18 +411,39 @@ pub struct RunCause {
     pub class: String,
     pub code: String,
     pub required_action: String,
+    /// What exactly was refused, naming the records in the way; null when
+    /// the code says it all (task 76596966).
+    pub detail: Option<String>,
+}
+
+/// The run's `reason` when the engine gives none but a command of the run
+/// was refused by the host with a recorded cause (task 76596966): the code,
+/// the detail and the next action of the last such refusal, from the run's
+/// effects as inspection shows them. A refused check run used to show
+/// `reason: null` and only `outcome: refused`.
+pub fn refusal_reason(effects: &[EffectView]) -> Option<String> {
+    let refused = effects.iter().rev().find_map(|e| e.rejection.as_ref())?;
+    let detail = refused
+        .detail
+        .as_deref()
+        .map_or(String::new(), |d| format!(": {d}"));
+    Some(format!(
+        "{} refused ({}){detail}; required action: {}",
+        refused.code, refused.class, refused.required_action
+    ))
 }
 
 /// What to do about a refusal the host gave but did not record.
 const UNRECORDED: &str = "the host refused this command without recording a cause; find the \
      server log line 'playbook host refused a dispatched command' for this run";
 
-/// The cause of a run's last `rejected` or `unknown` command among
+/// The cause of a run's last `rejected` or `unknown` command, or of its last
+/// command the host refused with a recorded cause (task 76596966), among
 /// `effects`, ordered by `receipts`, the run's receipts. The host's recorded
 /// cause (`EffectView::rejection`) comes first. Without one, the engine's
 /// receipts tell a deadline the engine itself expired before dispatch
 /// (`deadline_expired_in_engine`, never handed to the host) from one that
-/// elapsed after dispatch. `None` when every command completed.
+/// elapsed after dispatch. `None` when every command completed unrefused.
 pub fn run_cause(effects: &[EffectView], receipts: &[ReceiptView]) -> Option<RunCause> {
     use crate::host_rejection::{HOST_OUTCOME_UNKNOWN, Rejection, classify};
     let of = |effect: &EffectView, kind: &str| {
@@ -435,15 +458,15 @@ pub fn run_cause(effects: &[EffectView], receipts: &[ReceiptView]) -> Option<Run
             "operation_rejected",
             "operation_unknown",
             "command_deadline_expired",
+            "command_result",
         ]
         .iter()
         .filter_map(|kind| of(effect, kind))
         .max()
     };
-    let failed = effects
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| matches!(e.status.as_str(), "rejected" | "unknown"));
+    let failed = effects.iter().enumerate().filter(|(_, e)| {
+        matches!(e.status.as_str(), "rejected" | "unknown") || e.rejection.is_some()
+    });
     let (_, effect) = failed.max_by_key(|(at, e)| (ended(e), *at))?;
     let view = effect.rejection.clone().unwrap_or_else(|| {
         let expired = of(effect, "command_deadline_expired").is_some();
@@ -468,6 +491,7 @@ pub fn run_cause(effects: &[EffectView], receipts: &[ReceiptView]) -> Option<Run
         class: view.class,
         code: view.code,
         required_action: view.required_action,
+        detail: view.detail,
     })
 }
 
@@ -622,6 +646,75 @@ mod tests {
         let shown = serde_json::to_value(&cause).unwrap();
         let expected: RejectionView = refused.rejection.unwrap();
         assert_eq!(shown["required_action"], expected.required_action);
+    }
+    /// Task 76596966: a delivery command the host refused before starting
+    /// anything completes with its catalog refusal; its recorded cause is
+    /// the run's cause and reason, with the detail and the next action.
+    #[test]
+    fn a_refused_command_with_a_recorded_cause_names_it() {
+        use crate::host_rejection::{REFUSAL_CAUSE, RefusalCause, view};
+        let cause = RefusalCause {
+            class: crate::FailureClass::Permanent,
+            code: "check_run_retained_result",
+            detail: "result r of attempt a is retained".into(),
+            required_action: "task.delivery.settle result_id r".into(),
+        };
+        let mut receipt = serde_json::json!({"reason": "unknown_task"});
+        receipt[REFUSAL_CAUSE] = cause.receipt();
+        assert_eq!(view(&receipt), Some(cause.view()));
+        // An unrecorded completed command is no cause.
+        let publish = |rejection| EffectView {
+            id: "p".into(),
+            step: "publish".into(),
+            command: "branch.publish".into(),
+            status: "completed".into(),
+            deadline_at_ms: Some(10),
+            cancel_requested: false,
+            rejection,
+        };
+        let receipts = [ReceiptView {
+            sequence: "4".into(),
+            step: "publish".into(),
+            at_ms: 1,
+            kind: "command_result".into(),
+            operation: Some("p".into()),
+            outcome: Some("refused".into()),
+            child: None,
+        }];
+        assert_eq!(run_cause(&[publish(None)], &receipts), None);
+        assert_eq!(refusal_reason(&[publish(None)]), None);
+        let refused = publish(Some(cause.view()));
+        let found = run_cause(std::slice::from_ref(&refused), &receipts).unwrap();
+        assert_eq!(
+            (&*found.step, &*found.command, &*found.code, &*found.class),
+            (
+                "publish",
+                "branch.publish",
+                "check_run_retained_result",
+                "permanent"
+            )
+        );
+        assert_eq!(
+            found.detail.as_deref(),
+            Some("result r of attempt a is retained")
+        );
+        assert_eq!(found.required_action, "task.delivery.settle result_id r");
+        let reason = refusal_reason(&[refused]).unwrap();
+        assert!(
+            reason.starts_with("check_run_retained_result refused (permanent)")
+                && reason.contains("result r of attempt a")
+                && reason.contains("task.delivery.settle"),
+            "{reason}"
+        );
+        // Control characters and overlong text never reach a receipt.
+        for (text, kept) in [("é".repeat(400), 512), ("line\nsecret".into(), 4)] {
+            let bounded = RefusalCause {
+                detail: text,
+                ..cause.clone()
+            };
+            let shown = view(&serde_json::json!({REFUSAL_CAUSE: bounded.receipt()})).unwrap();
+            assert_eq!(shown.detail.unwrap().len(), kept);
+        }
     }
     #[test]
     fn public_receipt_projection_excludes_values_and_private_diagnostics() {

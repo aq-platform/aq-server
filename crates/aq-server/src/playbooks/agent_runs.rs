@@ -287,7 +287,7 @@ async fn read_run(driver: &Driver, project: Uuid, run: &str) -> Result<Value> {
         .bind(driver.service.namespace.namespace_id).bind(driver.service.namespace.generation).bind(root)
         .fetch_optional(&driver.service.pool).await.map_err(unavailable)?.flatten();
     let mut answer = json!({"run_id":run,"status":item["status"],"outcome":item["outcome"],"output":item["output"],"started_by_task":task});
-    if without_verdict(&answer) {
+    if without_verdict(&answer) || refused(&answer) {
         let cause = driver.run_cause(run).await.map_err(unavailable)?;
         answer["cause"] = serde_json::to_value(cause).map_err(|_| AppError::Internal)?;
     }
@@ -303,6 +303,14 @@ fn without_verdict(value: &Value) -> bool {
         && (value["status"] != "completed"
             || value["outcome"].is_null()
             || value["outcome"] == "failed")
+}
+/// A finished run whose verdict is a refusal (`checks`: `refused`, or
+/// `closed` when a wait was refused): its answer also carries `cause`, the
+/// code, detail and next action of the command the host refused (task
+/// 76596966), null when none is recorded. A check run refused for a retained
+/// result used to answer only `outcome: refused`.
+fn refused(value: &Value) -> bool {
+    terminal(value) && matches!(value["outcome"].as_str(), Some("refused" | "closed"))
 }
 fn terminal(value: &Value) -> bool {
     matches!(
@@ -410,6 +418,11 @@ mod tests {
         assert!(!without_verdict(&run("completed", json!("passed"))));
         assert!(!without_verdict(&run("completed", json!("checks_failed"))));
         assert!(!without_verdict(&run("waiting", Value::Null)));
+        // Task 76596966: a refused check run names its refusal too.
+        assert!(refused(&run("completed", json!("refused"))));
+        assert!(refused(&run("completed", json!("closed"))));
+        assert!(!refused(&run("completed", json!("passed"))));
+        assert!(!refused(&run("waiting", json!("refused"))));
     }
 
     #[tokio::test(start_paused = true)]
