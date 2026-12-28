@@ -668,7 +668,10 @@ class ImageBackend:
         os.environ.update(DEV_SCRATCH_REPO_URL=UPSTREAM, DEV_SCRATCH_LOCAL_REMOTE="1", DEV_SCRATCH_BASE_BRANCH="main",
                           DEV_SCRATCH_CREDENTIAL_REF="none")
         self.seeded = self.dev.seed()
-        self.dev.enable_settlement()
+        if self.publication:
+            self.publication.enable_delivery()
+        else:
+            self.dev.enable_settlement()
         self.retire(self.dev.TASK, "E0 placeholder task, not part of the recovery test")
 
     def upstream_base(self, files, message, *, create=False):
@@ -869,6 +872,8 @@ class ImageBackend:
         if node.process and node.process.poll() is None:
             return
         runtime = self.base / "runtime"
+        if self.publication and self.publication.projects:
+            hp.enable_checkout(node, runtime)
         node.log = (self.logs / f"node-{node.name}.log").open("ab")
         env = {**self.env, **node.env, "RUST_LOG": "info",
                "PATH": f"{runtime}:{runtime / 'git-runtime/bin'}:{self.env.get('PATH', os.defpath)}"}

@@ -18,6 +18,7 @@ import time
 import tomllib
 import uuid
 
+from handoff_publication import delivery_catalogue
 import handoff_scenarios as hs
 import handoff_stack as stack
 import lfs_custody_fixture as asset
@@ -75,14 +76,6 @@ DELIVERY_STATE = {
     "statements": "SELECT json_build_array(state,wait_event_type,wait_event,now()-xact_start,left(query,160)) "
                   "FROM pg_stat_activity WHERE xact_start<now()-interval '5 seconds'",
 }
-
-
-def delivery_catalogue(settlement):
-    """The host catalogue and scope of a live server, so the shipped playbooks install and run."""
-    old, inspection = 'profile = "human_review_v2"\n', "[[playbooks.deployments]]"
-    if settlement.count(old) != 1 or settlement.count(inspection) != 1:
-        raise hs.ScenarioError("the development playbook configuration changed shape")
-    return settlement.split(inspection)[0].replace(old, 'profile = "host_v10"\ninstallation_routing = true\ndeployments = []\n')
 
 
 def openssl(*args):

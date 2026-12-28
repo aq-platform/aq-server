@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 import urllib.error
 import urllib.request
 
@@ -151,6 +152,8 @@ class ForgeTest(unittest.TestCase):
         token = self.grant()
         work, head = self.clone_and_commit(token, {"result.txt": "done\n"})
         self.call(self.control + "/mode", {"mode": "offline"})
+        # Delivery must be able to read the existing refs before attempting its push.
+        self.git("fetch", "-q", "origin", cwd=work, token=token)
         result = self.git("push", "-q", "origin", "HEAD:refs/heads/aq/task", cwd=work, token=token, check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("refs/heads/aq/task", self.refs())
@@ -236,6 +239,31 @@ class PublicationConfigTest(unittest.TestCase):
             self.assertEqual((config.count("[delivery.github]"), playbooks.count("[delivery.github]")), (1, 1))
             self.assertIn("playbooks", tomllib.loads(playbooks))
             self.assertEqual(tomllib.loads(config)["delivery"]["github"]["api_base"], hp.FORGE_API)
+
+    def test_publication_checkout_is_private_to_the_worker_and_survives_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            node = SimpleNamespace(config_dir=home, home=home)
+            path = home / "native.json"
+            path.write_text(json.dumps({"executor": {"settings": {"host": {"docker_local": {}}}}}))
+            hp.enable_checkout(node, Path("/runtime"))
+            first = json.loads(path.read_text())
+            self.assertEqual(first["node_git"]["repositories"], str(home / "repositories"))
+            self.assertEqual(first["node_git"]["git"], "/runtime/git-runtime/bin/git")
+            self.assertTrue(Path(first["git_root"]).is_dir())
+            mapping = first["executor"]["settings"]["host"]["docker_local"]["workspace_bind_paths"]
+            self.assertEqual(mapping, {"worker_root": tmp, "daemon_root": tmp})
+            hp.enable_checkout(node, Path("/runtime"))
+            self.assertEqual(json.loads(path.read_text()), first)
+
+    def test_publication_selects_host_catalogue_instead_of_inspection(self):
+        config = '[playbooks]\nprofile = "human_review_v2"\n[[playbooks.deployments]]\nbinding = "inspect"\n'
+        updated = hp.delivery_catalogue(config)
+        self.assertIn('profile = "host_v10"', updated)
+        self.assertIn('installation_routing = true', updated)
+        self.assertNotIn('binding = "inspect"', updated)
+        with self.assertRaises(hp.hs.ScenarioError):
+            hp.delivery_catalogue(updated)
 
     def test_credential_map_names_the_app_profile(self):
         self.assertEqual(json.loads(hp.credential_profiles()),
