@@ -262,9 +262,10 @@ Hosted CI loads the worker, server and Graph images from the LFS custody build
 jobs. Each case gets its own PostgreSQL database and two enrolled workers, and
 uploads its evidence under `git-rollout-<case>`. For the upgrade and cold
 restore cases, set `AQ_ROLLOUT_UPDATER` to the executable built with
-`cargo build --locked -p aq-updater --features test-verifier`. The disposable
-registry signs and installs the candidate image with the test verifier. The
-cold restore reinstates the database dump before starting a worker with empty
+`cargo build --locked -p aq-updater --features test-verifier`. The updater
+verifies a manifest signed with a disposable key and installs the image
+served by the local registry. The cold restore reinstates the database dump
+before starting a worker with empty
 caches and with the original worker and upstream offline.
 
 The image drill uses worker registrations, actual grants and checkpoints,

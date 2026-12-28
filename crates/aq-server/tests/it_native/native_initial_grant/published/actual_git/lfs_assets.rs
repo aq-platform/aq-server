@@ -535,13 +535,11 @@ async fn lfs_backups_keep_exact_bytes_until_the_final_reference_across_restart()
     );
     let (status, replay) = f.owner(backups, capture(first, first_op)).await;
     assert_eq!((status, &replay), (200, &captured));
-    aq_server::source_retention::capture_upgrade_backup(
-        (*state.config).clone(),
-        state.store.clone(),
-        second,
-    )
-    .await
-    .unwrap();
+    let mut config = (*state.config).clone();
+    config.source_retention = Some(state.source_retention.as_ref().unwrap().config.clone());
+    aq_server::source_retention::capture_upgrade_backup(config, state.store.clone(), second)
+        .await
+        .unwrap();
     let pins: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT backup_id,pin_handle FROM lfs_backup_references WHERE task_id=$1 ORDER BY captured_at_ms,backup_id",
     )
