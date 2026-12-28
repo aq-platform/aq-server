@@ -957,6 +957,9 @@ jobs:
   checkpoint-handoff:
     needs: [postgres-only, lfs-custody-images]
     name: two-worker recovery
+    # Match the features used to build the shared LFS images.
+    env:
+      AQ_IMAGE_CARGO_FEATURES: project_environments,supervisor_full_access,scoped_playbooks
     if: github.event_name != 'pull_request' && (needs.postgres-only.outputs.scope == 'full' || needs.postgres-only.outputs.images == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 60
