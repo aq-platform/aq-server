@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 pub(crate) mod creation;
+pub(crate) mod dependency;
 mod reapprove;
 pub(crate) mod repin;
 mod request_body;
