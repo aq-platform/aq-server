@@ -18,8 +18,8 @@ process stands in for github.com inside one disposable stack and nowhere else:
 - a control API (`--control-listen`, the driver only) that seeds repositories,
   reads branches and events, and sets the git transport mode:
     online       serve git normally
-    offline      pushes are unavailable: each receive-pack POST is dropped
-                 before git runs, so no push lands
+    offline      pushes are unavailable: receive-pack refuses task ref updates
+                 so the client can prove that nothing landed
     lost_reply   a push (POST git-receive-pack) runs to completion, so the ref
                  update lands, then the connection is closed before any reply:
                  the pusher sees a transport failure
@@ -169,7 +169,7 @@ class Forge:
 
     def take_mode(self, kind):
         """The mode for one git request of `kind` (`fetch`, `push_advertisement` or `push`). `offline`
-        drops the push before git runs; `lost_reply` affects only a push. A `once` mode is spent by the first
+        rejects the ref update; `lost_reply` affects only a push. A `once` mode is spent by the first
         push-related request it affects."""
         with self.lock:
             mode = self.mode
@@ -523,8 +523,6 @@ class GitHandler(Handler):
         advertisement = "service=git-receive-pack" in url.query
         mode = self.forge.take_mode("push" if push else "push_advertisement" if advertisement else "fetch")
         self.forge.event("git", method=method, path=url.path, query=url.query, mode=mode)
-        if mode == "offline":
-            return self.drop()
         if found is None or not self.forge.exists(found[1], found[2]):
             return self.reply(404, {"message": "Repository not found."})
         owner, name, service = found[1], found[2], found[3]
@@ -539,6 +537,11 @@ class GitHandler(Handler):
                "GIT_PROTOCOL": self.headers.get("Git-Protocol", ""),
                "HTTP_CONTENT_ENCODING": self.headers.get("Content-Encoding", ""),
                "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.receivepack", "GIT_CONFIG_VALUE_0": "true"}
+        if mode == "offline":
+            # Return a definitive remote rejection. Dropping a socket here leaves
+            # the publisher unable to distinguish this case from a lost reply.
+            env.update(GIT_CONFIG_COUNT="2", GIT_CONFIG_KEY_1="receive.hideRefs",
+                       GIT_CONFIG_VALUE_1="refs/heads/aq/")
         result = subprocess.run(["git", "http-backend"], input=body, capture_output=True, env=env)
         if push:
             self.forge.event("push", repository=f"{owner}/{name}", exit=result.returncode, mode=mode,
