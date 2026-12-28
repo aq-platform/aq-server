@@ -60,6 +60,10 @@ pub struct Limits {
     pub supervisor_provider_limits: Vec<ProviderLimit>,
     #[serde(default)]
     pub balancing: aq_selection::BalancingPolicy,
+    /// How far back routing scores include result reviews. Zero disables the
+    /// adjustment. Missing uses the default window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_review_window_ms: Option<u64>,
     #[serde(default)]
     pub provider_limits: Vec<ProviderLimit>,
     #[serde(default)]
@@ -87,6 +91,11 @@ pub struct CreditPreferenceChange {
     pub ends_at_ms: Option<u64>,
 }
 impl Limits {
+    pub fn result_review_window_ms(&self) -> u64 {
+        self.result_review_window_ms
+            .unwrap_or(30 * 24 * 60 * 60 * 1000)
+    }
+
     /// The preference for exactly this provider account.
     pub fn credit_preference(&self, provider: &str, account_reference: &str) -> Option<u64> {
         self.credit_preferences

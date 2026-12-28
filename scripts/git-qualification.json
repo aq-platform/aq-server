@@ -1,0 +1,19 @@
+{
+  "read_only": {
+    "logo": {
+      "repository": "ElectricJack/moss-and-spade-business-logic",
+      "commit": "f0acf853fcf2b8592dfd77f6554822b7d4b2b693",
+      "path": "design/moss-and-spade-logo.png",
+      "pointer_size": 131,
+      "size": 150842
+    },
+    "parent": {
+      "repository": "aq-platform/agent-queue",
+      "commit": "de1cf580ee39e9c2b724b8aae32522500231cb2d",
+      "pins": ["aq-dashboard", "aq-git", "aq-graph", "aq-playbooks", "aq-server", "aq-worker"]
+    }
+  },
+  "disposable_prefix": "aq-qual-",
+  "docker_image": "debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3",
+  "revisit": {"first_secs": 3600, "max_secs": 86400, "max_checks": 12}
+}

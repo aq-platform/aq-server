@@ -61,7 +61,7 @@ fn host12_is_catalog_2_5_0_and_serves_the_delivery_record() {
     let record = aq_playbook_authoring::builtin::delivery(true);
     let pinned = aq_playbook_authoring::request::pinned_catalog(&record).unwrap();
     let kept = aq_playbook_authoring::request::catalog_for(&record, &pinned).unwrap();
-    assert_eq!(kept.commands["work.read"].version, "2.12.0");
+    assert_eq!(kept.commands["work.read"].version, "2.14.0");
     for contract in kept.commands.values() {
         assert!(
             aq_playbook_host::accepts_command(&registry, contract),
@@ -229,6 +229,10 @@ mod commands {
     }
     /// A Host12 namespace for project `acme` (bound, with the AQ base `1`).
     async fn harness(installation_routing: bool) -> H {
+        harness_with(installation_routing, true).await
+    }
+    /// [`harness`], with the AQ base `1` recorded only when `with_base`.
+    async fn harness_with(installation_routing: bool, with_base: bool) -> H {
         let f = common::profiled::fixture().await;
         let pool = f.db.pool().await;
         let directory = tempfile::tempdir().unwrap();
@@ -299,7 +303,14 @@ mod commands {
             .await
             .unwrap();
         let runtime = service.adopt_runtime(Uuid::new_v4(), 0).await.unwrap();
-        assert!(environments::record_base(&pool, &base('1')).await.unwrap());
+        if with_base {
+            let mut db = pool.acquire().await.unwrap();
+            assert!(
+                environments::record_base(&mut db, &base('1'))
+                    .await
+                    .unwrap()
+            );
+        }
         H {
             f,
             service,
@@ -322,6 +333,11 @@ mod commands {
     }
 
     impl H {
+        /// Records `base` as the Setting `global.environments.base` does.
+        async fn record_base(&self, base: &environments::Base) -> sqlx::Result<bool> {
+            let mut db = self.pool.acquire().await?;
+            environments::record_base(&mut db, base).await
+        }
         fn clock(&self) -> i64 {
             (self.f.state.clock)().timestamp_millis()
         }
@@ -601,6 +617,43 @@ mod commands {
         assert_eq!(h.pass().await, 0, "a completed operation is not run again");
     }
 
+    /// Spec 0017 §6.4: without a recorded base a build fails at its `base`
+    /// step without a job; once the deploy example base is recorded (the
+    /// Setting `global.environments.base` does that), the build queues on it.
+    #[tokio::test]
+    async fn build_builds_on_the_recorded_base() {
+        let h = harness_with(false, false).await;
+        let task = h.task('c');
+        h.tree(&oid('c'), &[("web", 'e')]);
+        let handle = h
+            .accepted("environment.build", json!({"subject": H::subject(task)}))
+            .await;
+        assert_eq!(h.pass().await, 1);
+        assert_eq!(
+            h.completion(&handle).await.unwrap(),
+            json!({"outcome": "failed", "output": {"recipe": "web", "step": "base",
+                "log": "no AQ base template is admitted"}})
+        );
+        assert!(h.jobs().await.is_empty(), "no builder job without a base");
+
+        let base: environments::Base =
+            serde_json::from_str(common::ENVIRONMENT_BASE_EXAMPLE).unwrap();
+        base.validate().unwrap();
+        assert!(h.record_base(&base).await.unwrap());
+        let again = h.task('d');
+        h.tree(&oid('d'), &[("web", 'e')]);
+        h.accepted("environment.build", json!({"subject": H::subject(again)}))
+            .await;
+        let jobs = h.jobs().await;
+        assert_eq!(jobs.len(), 1);
+        let (_, recipes, commit, base_template, state) = &jobs[0];
+        assert_eq!(recipes, &json!(["web"]));
+        assert_eq!(
+            (commit.as_str(), base_template, state.as_str()),
+            (oid('d').as_str(), &base.image, "queued")
+        );
+    }
+
     #[tokio::test]
     async fn a_failed_build_completes_failed_with_the_step_and_redacted_log() {
         let h = harness(false).await;
@@ -720,7 +773,7 @@ mod commands {
             .unwrap();
         assert!(
             catalog
-                .admitted_for_nodes()
+                .admitted_for_node(Uuid::nil())
                 .iter()
                 .any(|e| e.id == "acme.web" && e.digest == digest('w'))
         );
@@ -803,17 +856,9 @@ mod commands {
             h.service.collect_base_changes(&h.runtime, 8).await.unwrap(),
             0
         );
-        // The boot config names a new base: it is recorded once.
-        assert!(
-            environments::record_base(&h.pool, &base('2'))
-                .await
-                .unwrap()
-        );
-        assert!(
-            !environments::record_base(&h.pool, &base('2'))
-                .await
-                .unwrap()
-        );
+        // The Setting names a new base: it is recorded once.
+        assert!(h.record_base(&base('2')).await.unwrap());
+        assert!(!h.record_base(&base('2')).await.unwrap());
         assert_eq!(
             h.service.collect_base_changes(&h.runtime, 8).await.unwrap(),
             2
@@ -842,11 +887,7 @@ mod commands {
         let h = harness(false).await;
         h.version("web", "1", 'w', 'b', '1').await;
         h.version("api", "1", 'x', 'c', '1').await;
-        assert!(
-            environments::record_base(&h.pool, &base('2'))
-                .await
-                .unwrap()
-        );
+        assert!(h.record_base(&base('2')).await.unwrap());
         // Main's head is not known: the rebuild fails at once, with no job.
         let project = json!({"project": h.project.to_string()});
         let handle = h.accepted("environment.build", project.clone()).await;

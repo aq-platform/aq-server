@@ -144,3 +144,40 @@ async fn expired_merge_queue_wait_names_operation_pr_and_merge_next_action() {
     assert_eq!(held.decision().await, None);
     assert!(held.env.holds_task().await);
 }
+
+#[tokio::test]
+async fn merge_waiting_for_admission_names_the_gate_instead_of_ci() {
+    let held = Box::pin(granted()).await;
+    let pool = authorize(&held).await;
+    let lineage = &held.env.f.selection.lineage;
+    let hold = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO delivery_admission_holds
+         (hold_id,project_id,task_id,mode,reason,release_condition,owner,activation,recorded_at_ms)
+         VALUES($1,$2,$3,'queue','migration predecessor','verify the migration order',$4,'{}',$5)",
+    )
+    .bind(hold)
+    .bind(lineage.project_id)
+    .bind(lineage.task_id)
+    .bind(json!({"kind":"owner","id":held.env.f.actor}))
+    .bind(NOW as i64)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let operation = queued(&held, &pool, OVERDUE - 1).await;
+    sweep(&held).await;
+    let ledger = ledger(&pool).await;
+    let finding = ledger.findings.values().next().unwrap();
+    for expected in [
+        "task.delivery.show",
+        "verify the migration order",
+        "PR #678",
+        &hold.to_string(),
+        &operation.to_string(),
+    ] {
+        assert!(finding.next_action.contains(expected), "{finding:?}");
+    }
+    assert!(!finding.next_action.contains("required checks"));
+    assert!(finding.actions.is_empty());
+    assert!(held.env.holds_task().await);
+}

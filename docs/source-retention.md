@@ -103,10 +103,14 @@ max_age = 2592000 # seconds (30 days)
 
 The two byte limits are not file keys (a file that still has them does not
 load). They are the owner's Settings value `source-retention-limits`,
-`{"limits": {"max_staging_bytes": ..., "max_bundle_bytes": ...}, "revision"}`
-at `/api/settings/source-retention-limits`. The defaults are 64 GiB of staging
-and 1 GiB per bundle. Every reservation and upload reads the saved value, so a
-change applies to the next one without a restart. The owner and a supervisor
+`{"limits": {"max_staging_bytes": ..., "max_bundle_bytes": ...,
+"gc_socket_deadline_ms": ...}, "revision"}` at
+`/api/settings/source-retention-limits`. The defaults are 64 GiB of staging,
+1 GiB per bundle and a 5000 ms GC socket deadline (1000 to 300000 ms, the
+range of `git_deadline_ms`; a value saved before the field existed reads as
+5000). Every reservation and upload reads the saved value, and every GC sweep
+tick reads the deadline, so a change applies to the next one without a
+restart. The owner and a supervisor
 with the `settings` scope can save it (`PUT` with `expected_revision` and
 `operation_id`, as for the other limits).
 
@@ -186,25 +190,38 @@ no restart is needed after the upgrade.
 
 # Reproducible aq-git package
 
-`python3 scripts/check-git-candidate.py --official` verifies the retained
-v0.2.0 release archive, executable, build record, Git bundle and complete source
-inventory without reading sibling checkouts. The release tag is `v0.2.0`, at
-commit `e75f7b4bc36a83ae5001fefa0d5f87618e87ad4a`. The checker compares every
-archived source file with both the build record and the bundle's committed
-blobs, and checks the archive's embedded commit and locked package version.
+`vendor/git-candidate.json` (candidate format 2) pins aq-git by its protected
+source: revision `1b13a48ca41847a02314bad6d500d61cda753e0d` on aq-git `main`
+(protected correctness run 51736795282) and the SHA-256 of
+`git archive --format=tar.gz REVISION` made with Git 2.56.0
+(`13ea6cd9707e80462bf831211da9fb2eb3ec4de94ed263905996fe70c5122857`). No
+executable is pinned in advance. That run's Ubuntu executable needs
+GLIBC_2.39 and Bookworm provides 2.36. So each image builds aq-git from the
+verified source with the pinned Rust 1.96.1 Bookworm builder
+(`cargo build --locked --release -p aq-git-cli`). The build refuses an
+executable that needs a newer glibc than the candidate's `max_glibc`. It
+records its own attestation at `/usr/share/agent-q/aq-git-build.json`: source,
+builder, rustc, binary SHA-256 and size, and the newest glibc symbol required.
+Source and executable checksums stay distinct. Image checks compare each
+installed executable with the attestation of the image that carries it.
 
-The [A3a release](https://github.com/ElectricJack/aq-git/releases/tag/v0.2.0)
-executable has SHA-256
-`3feca63cffa5065566f2c604fd00d4ad92e1bc367c62ec69bedd42c2b37f35d2`.
-`docker build -f scripts/Dockerfile.aq-git .` verifies it with `sha256sum -c`
-and copies those exact bytes. The server and worker embed the same canonical
-stages. Copying the released executable makes the consumer pin match the
-release digest without relying on a reproducible rebuild. A3a built it with
-locked dependencies in the digest-pinned Rust 1.96.1 bookworm builder retained
-by these recipes; it requires at most GLIBC2.34 and executes in bookworm.
-The retained executable targets Linux x86_64. The retained build record's
-pending-publication fields describe its preparation time; the published tag
-and fresh consumer qualification are recorded in `docs/implementation/A3b.md`.
+The generated stages in `scripts/Dockerfile.aq-git`, embedded in `Dockerfile`
+and `Dockerfile.worker`, fetch the exact commit in the build. They reproduce
+the archive with the pinned Git, check the digest, embedded commit and
+`Cargo.lock`, and install official Git LFS 3.8.1 after checking its release
+digest. `python3 scripts/check-git-candidate.py --official` verifies the
+manifest, the vendored Git release and the generated stages. It also requires
+the pinned worker source (`packaging/native-runtime/pins.json`) to name the
+same aq-git source and Git/Git LFS releases. A stale worker pin fails even when
+the central pin is current. Refresh, repeat-build verification, rollback and
+the image checks are in
+[operations/git-runtime-pins.md](operations/git-runtime-pins.md).
+
+aq-git `1b13a48c` keeps protocol 1, artifact format 1 and state format 1, and
+every operation of the previous pin (`71a9f7bd`), so retained sources keep
+their readers. It adds `service.limits`. `71a9f7bd` added the workspace source contract (`lfs_v1`,
+`direct_submodules`, gitlink protection and historical child retention) and
+the `lfs.*`, `submodules` and `repo.retain_commit` operations.
 
 Bookworm's distribution Git2.39 fails aq-git's Git2.43 minimum. The recipe also
 builds retained upstream Git2.56.0, the latest source release listed by the
@@ -218,13 +235,82 @@ runtime libraries. The recipes also link `/usr/bin/git` to the pinned runtime,
 so the component and worker defaults select Git 2.56.0. The whole application
 base image need not change.
 
-Current release-pin evidence is in `docs/implementation/A3b.md`; earlier
-qualification evidence is in `docs/evidence/m4-git-*.{json,log}`. The process/socket scenario
+The previous release pin is documented in `docs/implementation/A3b.md`.
+Earlier qualification evidence is in `docs/evidence/m4-git-*.{json,log}`. The process/socket scenario
 imports source centrally, stops and removes the complete worker volume, then
 constructs a candidate from central retention. These are local qualification
 results, with no hosted-production, performance or power-loss claim.
 
 # Settled task cleanup (SBX24)
+
+## Finding: finished attempts and transfer retentions (2026-12-18)
+
+An aq-git `resource: transfer` is used for both input base exports and uploaded
+checkpoints. Attempt `status: finished` alone does not authorize either release.
+The reported count of 15 active handles cannot identify their owners or prove
+that all 15 are leaks; match each handle to `profiled_source_exports.operation_id`
+or `source_transfers.artifact_id` first. This sandbox has no deployment data.
+Legacy owner-provisioned bases (`source_retention/base.rs`, `source_bases`) are
+a separate path and are not collected by the native export queue described here.
+
+**Native input exports had a leak.** `source_retention/profiled_base.rs::verify_export_with_slot`
+creates an `artifact.export` whose retention handle is the export operation UUID.
+`profiled_execution/source_exports/orphans.rs::reconcile` released its SQL staging
+reservation, and `source_exports/deletions.rs::drain` deleted `objects.bundle`,
+but neither released the aq-git transfer ref. Bundle deletion is not Git retention
+release. Such refs could survive indefinitely and continue to block a binding
+change with `binding_in_use`.
+
+For these native exports, the release trigger is terminal SQL export release,
+after all consumers pass `profiled_source_export_protected` (migration 0307): no live task/attempt,
+confirmed source custody, and no outstanding replacement dependency. Normal
+settlement clears the task claim after Graph confirmation
+(`profiled_execution/settlement/completion.rs::refresh_settled_attempt`). This
+keeps input exports through execution, delivery and settlement; shared replacement
+inputs wait for every consumer. Failed, unlinked offer exports use their existing
+orphan/owner release rules instead.
+
+Migration 0312 queues existing SQL-released exports and journals future releases.
+`source_retention/gc/exports.rs::reconcile` drains eight due entries at startup
+and on each minute's GC tick. It takes the original export owner lock, rechecks
+consumer protection, waits for a completed central export operation, inspects
+the exact repository/binding/handle/base ref, and persists a guarded release
+request before dispatch. A lost response replays that same operation; only a
+matching confirmed reply records release. Missing, pending, foreign or uncertain
+export operations and mismatched inspections remain deferred. It releases the
+export's own operation UUID, never the source's upstream `source_retention_handle`.
+
+**Checkpoint retention is intentional.** `source_retention/gc.rs::{SETTLED,
+task_protected,release_reason,retained_checkpoints}` implements the task-level
+policy below. Finishing an attempt, acknowledging its result or deleting its
+bundle is not the checkpoint release trigger. With defaults, even a settled task
+keeps its newest two checkpoint handles for 30 days. Binding changes can remain
+blocked by these intentional retentions, other live attempts or other Git pins.
+
+### Reconciling existing leaked input-export retentions
+
+After upgrading, the migration backfill and ordinary GC reconcile the backlog
+without SQL edits or direct deletion of aq-git files. The owner can also invoke
+`source.exports.orphans` (`POST /api/source-exports/orphans`) with
+`{"dry_run":true}` to inspect `transfer_retentions.candidates`, then
+`{"dry_run":false}` to apply the same guarded release path. This command also
+performs its existing SQL orphan and bundle reconciliation. Each page contains
+at most eight due retentions; deferred entries retry after 60 seconds so they do
+not starve later pages. Review `released` and `deferred`, and the durable
+`source_export_retention_releases` request/response/released_at audit. A dry run
+does no retention Git I/O. Do not infer physical object reclamation from a
+confirmed ref release: aq-git owns object GC.
+
+The regression `profiled_source_exports::bundles::linked_bundle_waits_for_terminal_custody_after_claim_release`
+covers protected custody, durable intent, a lost reply, replay and historical
+manifest reads. `migrated_transfer_retention_backlog_releases_with_the_same_guards`
+covers pre-upgrade releases and a live exporter lock.
+`transfer_retention_defers_pending_exports_mismatched_refs_and_unconfirmed_replies`
+covers deferred exports and refusal to record unconfirmed releases. Existing
+`profiled_results::settlement_owner39::source_retention_gc` tests cover the
+separate checkpoint policy.
+
+## Checkpoint policy
 
 When source retention is configured, the server sweeps settled tasks on startup
 and every minute, eight tasks per tick. Confirmed human or automatic task
@@ -244,7 +330,24 @@ positive. Open tasks never expire through this policy.
 Each release first inspects the handle, then durably records its exact generation,
 refs, reason and operation UUID in `source_retention_releases`. Retries preserve
 that request after socket uncertainty. Only a matching confirmed release records
-`released_at` and the response. Import receipts and release records leave with
+`released_at` and the response.
+
+The inspection gives aq-git the GC socket deadline (`gc_socket_deadline_ms`,
+5 s by default). The release gives aq-git 10 s, which is aq-git 0.2.0's whole
+budget for `retention.release` (it caps longer requests). The sweep waits the
+GC socket deadline beyond either budget for aq-git's own answer, so 10 s for an
+inspection and 15 s for a release by default. Releasing a
+transfer handle reads every record of aq-git's operation journal, so its cost
+grows with that journal, not with bundle size: about 1.6 s for 50,000 records
+and 6.4 s for 200,000 with aq-git 0.2.0 on a local disk. When a release
+overruns its budget, aq-git answers `deadline_exceeded` and keeps the operation
+pending. A replay with the same budget repeats the same scan and never
+converges. A saved release request is therefore replayed with the current
+budget. Its request ID, operation UUID and parameters are unchanged, and aq-git
+does not count `deadline_ms` in an operation's identity. The saved row itself
+is not rewritten, so intents recorded with the earlier 5 s budget complete on
+the next sweep without a manual replay. A journal that needs more than 10 s per
+release can only be fixed in aq-git. Import receipts and release records leave with
 their task's run records ([spec 0008](specs/0008-sealed-history-retention.md)
 phase B, following
 [architecture 0006](architecture/0006-records-are-rolling.md); pending: today
@@ -253,3 +356,70 @@ The server never deletes aq-git store paths. Reconstructible cache eviction stay
 with aq-git: `repo.cache-evict` is worker-only and explicitly refuses central
 retained pools. This sweep therefore invokes `retention.release`, leaving object
 reclamation to aq-git's lifecycle rather than attempting central cache eviction.
+
+## Reading GC timing evidence
+
+Every sweep tick gets a sweep UUID. The sweep logs on the target
+`aq_server::source_retention::gc::evidence`: one `git_call` event for each
+aq-git call (`retention.inspect`, `retention.release`) and one `checkpoint`
+event for each checkpoint it acts on. A failed task still logs
+`source retention GC deferred` with the same `sweep` and the task's `elapsed_ms`.
+That line also names the aq-git call that stopped the task: `operation`
+(`retention.inspect` or `retention.release`), `handle` (the retention handle
+UUID), `stage`, `cause` (the call's `outcome`, or `repository_held`),
+`call_elapsed_ms`, and `configured_deadline_ms` (the Setting in force).
+`retryable=true` with `error=Maintenance(..)` marks a transient deferral (a
+deadline or a held repository). The next tick retries every deferred task. A
+deadline is never reported as `Internal`. These fields are `-` when the task failed outside an aq-git call.
+Successful events are `INFO`; timeouts, failures and deferrals are `WARN`.
+The fields are UUIDs, fixed names, whole milliseconds and a reply byte count.
+Payloads, refs, object IDs, error text, credentials and paths are never logged.
+
+Join events on `sweep`, `task`, `transfer` and `handle`. `operation_id` is the release
+operation UUID stored in `source_retention_releases`. `request_id` is the
+aq-git wire request ID, so aq-git logs that record it can be joined too. All
+`*_ms` values count from the start of that call or checkpoint. `-` means the
+stage was not reached.
+
+For `git_call`:
+
+- `stage` is the stage in flight when the call ended. The stages are
+  `admission`, `connect`, `dispatch` (request write), `reply` (waiting for
+  aq-git) and `confirm` (checking the reply). The marks are `connected_ms`,
+  `dispatched_ms`, `first_byte_ms` and `replied_ms`. `elapsed_ms` is the whole
+  call, `deadline_ms` how long the server waits for the reply (the budget
+  plus the GC socket deadline), `git_deadline_ms` the budget the request gave
+  aq-git (the GC socket deadline for an inspection, 10000 ms for a release)
+  and `configured_deadline_ms` the GC socket deadline Setting in force.
+- `reply` shows whether aq-git answered: `none` (no byte arrived), `partial`
+  (bytes but no complete frame) or `complete`.
+- `outcome` is `confirmed`, `busy` (bulk capacity was full, so no call was
+  made), `failed` (I/O error at `stage`), `closed` (aq-git closed without a
+  byte), `invalid` (bad frame), `unconfirmed` (a reply arrived but did not
+  confirm the request) or `timed_out`.
+
+`outcome=timed_out stage=reply reply=none` with a small `dispatched_ms` means
+aq-git accepted the connection and the request but sent nothing within the
+wait. `outcome=unconfirmed` with `replied_ms` past `git_deadline_ms` is
+usually aq-git's own `deadline_exceeded` after an overrun. The release
+operation stays pending in aq-git and the next sweep replays it. `stage=connect` means the connection itself did not complete.
+`reply=partial` means aq-git started to answer and did not finish.
+
+For `checkpoint`, `intent` is `created` (this sweep recorded the release
+request), `existing` (another sweep recorded it first) or `saved` (an earlier
+sweep recorded it and it is replayed unchanged, so there is no inspection). The
+marks are `inspected_ms`, `intent_recorded_ms`, `intent_confirmed_ms`,
+`authority_checked_ms`, `release_replied_ms` and `recorded_ms`. `step` names the
+step in flight when a `disposition=deferred` checkpoint stopped: `inspect`,
+`intent`, `intent_confirm`, `authority`, `release` or `record`, or `held`.
+aq-git serializes one repository's operations, so a maintenance hold there
+makes each call for that repository wait out the deadline. After one call
+for a repository times out, the tick defers that repository's later
+candidates without calling aq-git (`step=held`, `cause=repository_held`).
+Other repositories continue, and the next tick tries the held repository
+again. Released and
+protected checkpoints show `done`. The largest gap between consecutive marks,
+or between the last mark and `elapsed_ms`, shows which step used the time.
+
+This evidence records timings only. It does not identify a cause, and it does
+not change the authority checks, retries or the release records.

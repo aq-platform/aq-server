@@ -174,25 +174,11 @@ async fn two_event_projects_resolve_their_own_repository_and_credentials() {
             .unwrap();
         let mut intent = h.intent(&format!("prepare-{index}"), "candidate.prepare", json!({"base":{"id":format!("sha1:{}", "a".repeat(40)),"revision":0},"sources":[{"id":format!("aq.source/{}",Uuid::from_u128(7)),"revision":1}]}));
         intent.run = run.clone();
-        assert_eq!(
-            h.service
-                .host_dispatch(&h.runtime, grant, 1, &intent)
-                .await
-                .unwrap()
-                .outcome,
-            "prepared"
-        );
+        assert_eq!(dispatch(&h, grant, &intent).await.outcome, "prepared");
         let input = json!({"budget":{"deadline_ms":60000,"max_cost_microunits":50000,"max_input_tokens":8192,"max_output_tokens":512},"context":{"artifacts":[],"text":"Context"},"output":{"choices":["yes"],"rationale_max_bytes":2048},"question":"Ready?","subject":{"id":"candidate-subject","revision":1}});
         let mut intent = h.intent(&format!("judgment-{index}"), "judgment.request", input);
         intent.run = run.clone();
-        assert_eq!(
-            h.service
-                .host_dispatch(&h.runtime, grant, 1, &intent)
-                .await
-                .unwrap()
-                .outcome,
-            "accepted"
-        );
+        assert_eq!(dispatch(&h, grant, &intent).await.outcome, "accepted");
 
         // Routing judgments also finish asynchronously. The unavailable
         // provider must still produce exactly one answer for this caller.
@@ -207,11 +193,7 @@ async fn two_event_projects_resolve_their_own_repository_and_credentials() {
         });
         let mut assess = h.intent(&format!("assess-{index}"), "judgment.assess", input);
         assess.run = run;
-        let result = h
-            .service
-            .host_dispatch(&h.runtime, grant, 1, &assess)
-            .await
-            .unwrap();
+        let result = dispatch(&h, grant, &assess).await;
         assert_eq!(result.outcome, "accepted");
         let event = stable_id(
             "aq.playbook.judgment.assess.completion",
@@ -220,7 +202,7 @@ async fn two_event_projects_resolve_their_own_repository_and_credentials() {
             &assess.id,
         )
         .unwrap();
-        let saved = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let saved = {
             loop {
                 let pair: Option<(String,String)> = sqlx::query_as(
                     "SELECT op.request->>'_aq_project_id',o.engine_receipt->>'project_id'
@@ -232,13 +214,9 @@ async fn two_event_projects_resolve_their_own_repository_and_credentials() {
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-        }).await.unwrap();
+        };
         assert_eq!(saved, (project.to_string(), project.to_string()));
-        let replay = h
-            .service
-            .host_dispatch(&h.runtime, grant, 1, &assess)
-            .await
-            .unwrap();
+        let replay = dispatch(&h, grant, &assess).await;
         assert_eq!(replay.output, result.output);
     }
     assert_eq!(
@@ -254,4 +232,15 @@ async fn two_event_projects_resolve_their_own_repository_and_credentials() {
         *ports.credentials.lock().unwrap(),
         vec![(namespace.workspace_id, home), (other_workspace, other)]
     );
+}
+
+/// `Error::Unknown` means the effect may be pending; re-dispatching the same intent resumes it
+/// idempotently (`host_dispatch`'s contract), so it is not a failure here.
+async fn dispatch(h: &Host, grant: Uuid, intent: &Intent) -> HostResult {
+    loop {
+        match h.service.host_dispatch(&h.runtime, grant, 1, intent).await {
+            Err(aq_playbook_domain::Error::Unknown) => tokio::task::yield_now().await,
+            other => return other.unwrap(),
+        }
+    }
 }

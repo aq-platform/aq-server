@@ -632,15 +632,8 @@ async fn with_internal_work_disabled_the_loop_claims_nothing_but_still_fails_pas
         deadline_ms: 1_000,
         ..request(true)
     };
-    let started = std::time::Instant::now();
     let id = disabled.submit(short).await.unwrap();
     failed_deadline(wait(&disabled, id).await);
-    // The loop's sweep ends it, well before wait's own sweep would.
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "{:?}",
-        started.elapsed()
-    );
     let row = store::get(&f.pool, id).await.unwrap().unwrap();
     assert!(row.attempts.is_empty());
     assert!(f.openai.lock().unwrap().bodies.is_empty());

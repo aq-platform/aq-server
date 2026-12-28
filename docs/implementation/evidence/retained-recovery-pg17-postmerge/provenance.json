@@ -1,0 +1,18 @@
+{
+  "source_url": "https://github.com/aq-platform/aq-git/archive/6b91451f0ef2d04942bb677cb0f26db43dde3c83.tar.gz",
+  "git_source_revision": "6b91451f0ef2d04942bb677cb0f26db43dde3c83",
+  "source_archive_sha256": "1f1f047823b30d39b7f84c5ba8f1be5b2ad92329118be1c165591c46e341635c",
+  "binary_sha256": "742aefa422781f6b25c567f28df25dbee206d036637fca91a2a3f963f9609e4b",
+  "build_command": "CARGO_TARGET_DIR=/tmp/aq-git-target cargo build --locked -p aq-git-cli",
+  "rustc": "1.96.1 (31fca3adb 2026-06-26)",
+  "server_start_head": "35a48b3d4fae73a3e56d66cbc95fdd0f1f4398f5",
+  "server_start_tree": "8b01971f026211c2323a7f256b98d606d04dbcc7",
+  "supplied_main": "0ccd1ac42211f1844394c5d9fc2cd49772793c72",
+  "qualification_commit": "73be0e9e8059a8e5f5f62fc79d61f255836f39c8",
+  "qualification_tree": "7168d6275d392916895b5c9c991df24d3cdda0f6",
+  "qualification_commit_location": "temporary verifier object database; not pushed",
+  "postgresql_version": "17.12 (Debian 17.12-1.pgdg12+1)",
+  "git_executable_sha256": "19eb3422593d82ccc1404badfd901ec3ababb70f07d4ca5ff4bbfdbb284cbeb1",
+  "git_version": "2.56.0",
+  "retained_patch_sha256": "d6e7208e3bfbe13fbc4d7ee5872edc851054bfbe0f8ce39c896de9d497da917b"
+}

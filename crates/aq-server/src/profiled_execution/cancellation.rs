@@ -59,14 +59,16 @@ pub async fn cancel(
         .ok_or(AppError::Internal)
 }
 
+/// Stops a still-silent attempt; `hold` also quarantines its lineage
+/// ([`silence::confirm`]). Whether the stop was requested.
 pub(crate) async fn cancel_silent(
     state: &AppState,
     target: &Target,
     operation: Uuid,
-    policy: &ExecutionPolicy,
+    (policy, hold): (&ExecutionPolicy, bool),
 ) -> Result<bool, AppError> {
     let request = (target.attempt_id, operation, HARNESS_SILENCE);
-    Ok(cancel_inner(state, request, Some((target, policy)))
+    Ok(cancel_inner(state, request, Some((target, policy, hold)))
         .await?
         .is_some())
 }
@@ -74,7 +76,7 @@ pub(crate) async fn cancel_silent(
 async fn cancel_inner(
     state: &AppState,
     (attempt, operation, reason): (Uuid, Uuid, &str),
-    silence: Option<(&Target, &ExecutionPolicy)>,
+    silence: Option<(&Target, &ExecutionPolicy, bool)>,
 ) -> Result<Option<Receipt>, AppError> {
     if attempt.is_nil() || operation.is_nil() || reason.trim().is_empty() || reason.len() > 4096 {
         return Err(AppError::BadRequest(
@@ -142,11 +144,11 @@ async fn cancel_inner(
     // re-checking acceptance, so a cancel never silently races a publish.
     let publishing: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM profiled_delivery_evidence WHERE attempt_id=$1 AND state IN ('indeterminate','published'))")
         .bind(attempt).fetch_one(&mut *tx).await.map_err(db)?;
-    if let Some((target, policy)) = silence
+    if let Some((target, policy, hold)) = silence
         && (publishing
             || accepted
             || hot.cancellation_id.is_some()
-            || !silence::hold(&mut tx, state, target, operation, (policy, now)).await?)
+            || !silence::confirm(&mut tx, state, target, operation, (policy, now, hold)).await?)
     {
         return Ok(None);
     }

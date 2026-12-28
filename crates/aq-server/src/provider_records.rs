@@ -28,6 +28,7 @@ use std::sync::{Arc, RwLock};
 use uuid::Uuid;
 
 mod cutover;
+mod sign_in;
 pub(crate) use cutover::LegacySections;
 pub use cutover::initialize;
 
@@ -572,7 +573,9 @@ async fn list(
 ) -> Result<Json<Value>, AppError> {
     let snapshot = current(&state).await?;
     let records: Vec<_> = snapshot.records.iter().map(summary).collect();
-    Ok(Json(json!({"records": records})))
+    let mut value = json!({"records": records});
+    sign_in::list(&state, &snapshot, &mut value).await?;
+    Ok(Json(value))
 }
 
 async fn show(
@@ -584,7 +587,9 @@ async fn show(
     let record = (snapshot.records.iter())
         .find(|r| r.id == record_id)
         .ok_or_else(|| AppError::NotFound("no such provider record".into()))?;
-    Ok(Json(view(record, &snapshot)))
+    let mut value = view(record, &snapshot);
+    sign_in::show(&state, &snapshot, record_id, &mut value).await?;
+    Ok(Json(value))
 }
 
 /// Credential bytes are never serialized into a receipt or operation journal.
@@ -597,7 +602,19 @@ struct ImportRequest {
     login: String,
 }
 
+/// `provider.login.import`: the stored version's receipt, then the record's
+/// sign-in state after a live probe of the imported login (`sign_in`).
 async fn import_login(
+    State(state): State<AppState>,
+    owner: RequireOwner,
+    request: Result<Json<ImportRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, AppError> {
+    let Json(mut response) = import_version(State(state.clone()), owner, request).await?;
+    sign_in::after_import(&state, &mut response).await?;
+    Ok(Json(response))
+}
+
+async fn import_version(
     State(state): State<AppState>,
     RequireOwner(owner): RequireOwner,
     request: Result<Json<ImportRequest>, axum::extract::rejection::JsonRejection>,

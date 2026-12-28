@@ -19,7 +19,7 @@ mod independent;
 pub(crate) use correction::alternate_review;
 mod integration;
 mod merged;
-pub(crate) use merged::record_task_branch_merge;
+pub(crate) use merged::workspace::{Basis as WorkspaceBasis, verify_workspace_resend};
 mod publication;
 type Result<T> = std::result::Result<T, AppError>;
 pub use aq_dashboard_contract::result_metadata::{
@@ -234,6 +234,29 @@ async fn read_inner(
         for item in &mut found.items {
             item.return_fallback = fallbacks.get(&item.report_id).cloned();
         }
+    }
+    if exact.is_some()
+        && let Some(item) = found.items.first_mut()
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT to_regclass('task_dependency_finding_attempts') IS NOT NULL",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?
+    {
+        item.dependency_findings = sqlx::query_scalar(
+            "SELECT jsonb_build_object('finding_id', f.finding_id, 'finding', f.finding)
+             FROM task_dependency_finding_attempts a
+             JOIN task_dependency_findings f USING(finding_id)
+             WHERE a.attempt_id=$1 AND f.project_id=$2 AND f.task_id=$3
+             ORDER BY f.reported_at_ms,f.finding_id",
+        )
+        .bind(item.attempt_id)
+        .bind(item.project_id)
+        .bind(item.task_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
     }
     tx.commit().await.map_err(db)?;
     Ok(found)

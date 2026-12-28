@@ -428,3 +428,102 @@ async fn environment_try_requires_the_commit_at_the_try_ref_tip() {
     not_pushed(post(&e, attested("web")).await);
     assert_eq!(queued(&e).await, 1);
 }
+
+/// Spec 0017 §6.3, §6.4: the AQ base and the builder nodes come from the
+/// Setting `global.environments`, with no host file and no restart. Without a
+/// base, `environment try` is refused with `no_base_template`. Once the owner
+/// sets the base and names the builder, a try queues on that base, the
+/// builder claims and builds it, and the agent reads the result.
+#[tokio::test]
+async fn environment_try_builds_on_the_base_and_builder_the_setting_names() {
+    let (e, _git) = setup_with(granted()).await;
+    bound(&e, project(&e)).await;
+    let (status, body) = post(&e, attested("web")).await;
+    assert_eq!(
+        (status, &body["code"]),
+        (StatusCode::CONFLICT, &json!("no_base_template")),
+        "{body}"
+    );
+    assert_eq!(queued(&e).await, 0);
+    let node: Uuid = sqlx::query_scalar("SELECT id FROM nodes")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    let claim = || {
+        send(
+            &e.app,
+            "/v1/worker/environments/claim",
+            Some(&e.node_token),
+            Some(json!({})),
+        )
+    };
+    assert_eq!(claim().await.0, StatusCode::FORBIDDEN, "not a builder yet");
+
+    // A tag, an unknown field or a node that is not enrolled is refused.
+    let example: Value = serde_json::from_str(crate::common::ENVIRONMENT_BASE_EXAMPLE).unwrap();
+    let set = |field, value| crate::common::set_environments(&e.state, field, value);
+    for bad in [
+        json!({"id": "aq-base", "image": "ghcr.io/aq-platform/aq-base:main", "harnesses": []}),
+        json!({"id": "aq-base", "image": example["image"], "harnesses": [], "tag": "main"}),
+    ] {
+        let (status, body) = set("base", bad).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    let (status, body) = set("builders", json!([Uuid::new_v4()])).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(queued(&e).await, 0);
+
+    let (status, body) = set("base", example.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = set("builders", json!([node])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Saving the same base again records no second version.
+    let (status, body) = set("base", example.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let recorded: Vec<(String, String, String, Value)> = sqlx::query_as(
+        "SELECT environment_id,version,image,harnesses FROM environment_versions WHERE project_id IS NULL",
+    )
+    .fetch_all(&e.pool)
+    .await
+    .unwrap();
+    let image = example["image"].as_str().unwrap().to_owned();
+    let expected = (
+        "aq-base".into(),
+        "1".into(),
+        image.clone(),
+        example["harnesses"].clone(),
+    );
+    assert_eq!(recorded, vec![expected]);
+
+    let (status, body) = post(&e, attested("web")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["job_id"].clone();
+    let (status, claimed) = claim().await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+    assert_eq!(
+        (
+            &claimed["job_id"],
+            &claimed["kind"],
+            &claimed["base_template"]
+        ),
+        (&id, &json!("try"), &json!(image)),
+        "{claimed}"
+    );
+    let result = json!({"job_id": id, "outcome": "built", "builds": [], "failure": null,
+        "run": {"exit": 0, "output": "ok"}});
+    let (status, body) = send(
+        &e.app,
+        "/v1/worker/environments/complete",
+        Some(&e.node_token),
+        Some(result.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = job(&e, &id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (&body["state"], &body["result"]),
+        (&json!("completed"), &result),
+        "{body}"
+    );
+}

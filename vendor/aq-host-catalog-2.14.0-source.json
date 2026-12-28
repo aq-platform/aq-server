@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "source_repository": "aq-playbooks",
+  "source_revision": "477d2dc8c428e040b917376040e146242c767643",
+  "publication_profile": "Exact AQ host catalog 2.14.0 data bundle (contracts/aq-host-2.14.0 of aq-playbooks branch sr/p35-checks; pin to its main commit after merge). Catalog 2.13.0 with the synchronous pull_request.rerun_checks 1.0.0 and work.read 2.14.0, whose facts add check_runs and checks_log.",
+  "catalog_version": "2.14.0",
+  "catalog_fingerprint": "sha256:9691b148dbfa2b15d0432869a0b6eefe60e233de5406c1308ae80f59074d2953",
+  "vendor_root": "vendor/aq-host-catalog-2.14.0",
+  "files": [
+    {
+      "path": "README.md",
+      "mode": "100644",
+      "bytes": 2237,
+      "sha256": "a6b2ddf0a4643d2ccc7e6cce975f0f6aed163f2100ed7d4d1069e77ebd23dc68"
+    },
+    {
+      "path": "fixtures.json",
+      "mode": "100644",
+      "bytes": 48036,
+      "sha256": "1209e491a0ca4896a0b9c29f9280d24532e23d7ae4752062ff26b90b7e5b82e6"
+    },
+    {
+      "path": "manifest.json",
+      "mode": "100644",
+      "bytes": 826,
+      "sha256": "057f8b09c726c79e359b28fcd8c78b7d7f621eb30ca537039fdd4afd1c22215b"
+    },
+    {
+      "path": "notes.json",
+      "mode": "100644",
+      "bytes": 49520,
+      "sha256": "28b4246cb24c9eaa6f897d983a92ad8b2d628492796a27daa74a4f706aa67276"
+    },
+    {
+      "path": "registry.json",
+      "mode": "100644",
+      "bytes": 324444,
+      "sha256": "3382b9d250c4424db15da3ca4f3770faaa0674934a1e83f2d7642c943bfd4890"
+    }
+  ]
+}

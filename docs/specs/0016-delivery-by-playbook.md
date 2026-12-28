@@ -133,7 +133,16 @@ removed (G2d).
   `update_from_main: true` (the task's latest delivery decision returned it
   so) merges `refs/heads/main` as fetched from `endpoint` first (§3), never
   `base`. aq-git keeps that branch at the synced origin head. There is no
-  token.
+  token. When the lease or current `main` uses Git LFS or direct submodules,
+  the server prepares the merge before the offer, using only operations the
+  pinned aq-git registers: `candidate.create` (`git-ort-v1`, `main` as base,
+  the retained lease as source), then `artifact.export` and a scoped
+  `artifact.import` of that merge. Under that receipt it moves only the
+  granted task ref from the lease to the merge with an empty receive-pack on
+  aq-git's Git HTTP socket. The grant then leases the merge with
+  `update_from_main: false`. A lease that already contains `main` is used as
+  it is. A git-ort conflict moves no ref, and the grant keeps
+  `update_from_main: true`, so the node merges with conflict markers.
 - **The route.** `GET <endpoint>/info/refs?service=git-upload-pack|git-receive-pack`,
   `POST <endpoint>/git-upload-pack`, `POST <endpoint>/git-receive-pack`. Every
   request sends `Authorization: Bearer <node credential>` (the node's own, one
@@ -144,9 +153,12 @@ removed (G2d).
   (`AQ-Repository`, `AQ-Base`, `AQ-Task-Ref`, `AQ-Max-Push-Bytes`,
   `AQ-Operation`); client `AQ-*` headers are dropped.
 - **The push check, in the server.** A receive-pack request may carry no
-  command (git's probe) or exactly one: `<lease or 40 zeros> <new> <task_ref>`
-  with `new` not zero. Any other ref, a deletion or a second command is 403; an
-  old head other than the lease is 409; a body over Settings
+  command (git's probe) or exactly one: `<old> <new> <task_ref>` with `new` not
+  zero, and `old` the lease (40 zeros when absent) or a head this attempt
+  pushed to the task ref before (`delivery_git_grants.pushed_heads`, recorded
+  before the push is forwarded), so a node can push each recorded commit during
+  the attempt. Any other ref, a deletion or a second command is 403; any other
+  old head, such as another attempt's, is 409; a body over Settings
   `delivery-limits.max_push_bytes` is 413 (or the transfer is cut off); an
   encoded body or a malformed command list is 400. History is not checked: a
   task branch that merged a newer `main` than `base` is accepted. aq-git then

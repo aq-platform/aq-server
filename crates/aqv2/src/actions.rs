@@ -62,7 +62,7 @@ pub fn task(args: &CreateTask) -> ActionRequest {
         }),
     )
 }
-/// `task.cancel` or `task.retry` at the task version `revision`.
+/// A task change (`task.cancel`, `task.retry`, `task.pause`, `task.resume`) at the task version `revision`.
 pub fn task_change(kind: &'static str, c: &TaskChange, revision: String) -> ActionRequest {
     let id = Uuid::new_v4();
     let payload = json!({"operation_id":id,"project_id":c.project,"expected_version":revision});

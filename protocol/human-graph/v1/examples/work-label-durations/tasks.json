@@ -1,0 +1,239 @@
+{
+  "description": "Graph rows behind label-alpha.json: tasks of the label group:alpha in workspace 00000000-0000-0000-0000-000000000002 with their recorded history (oldest first; Graph pages it newest first). story_points is the native aq:story_points; an sp:N label takes precedence. Shared by aq-server's tests and aq-dashboard.",
+  "workspace_id": "00000000-0000-0000-0000-000000000002",
+  "label": "group:alpha",
+  "tasks": [
+    {
+      "id": "00000000-0000-0000-0000-0000000d0001",
+      "task_state": "completed",
+      "labels": [
+        "group:alpha",
+        "sp:3"
+      ],
+      "updated_at": "2026-11-02T12:00:00Z",
+      "history": [
+        {
+          "sequence": 1,
+          "category": "lifecycle",
+          "operation": "created",
+          "data": {
+            "from": null,
+            "to": "draft"
+          },
+          "created_at": "2026-11-02T09:00:00Z"
+        },
+        {
+          "sequence": 2,
+          "category": "lifecycle",
+          "operation": "transitioned",
+          "data": {
+            "from": "draft",
+            "to": "active"
+          },
+          "created_at": "2026-11-02T10:00:00Z"
+        },
+        {
+          "sequence": 3,
+          "category": "revision",
+          "operation": "updated",
+          "data": null,
+          "created_at": "2026-11-02T10:30:00Z"
+        },
+        {
+          "sequence": 4,
+          "category": "lifecycle",
+          "operation": "transitioned",
+          "data": {
+            "from": "active",
+            "to": "completed"
+          },
+          "created_at": "2026-11-02T12:00:00Z"
+        }
+      ]
+    },
+    {
+      "id": "00000000-0000-0000-0000-0000000d0002",
+      "task_state": "completed",
+      "labels": [
+        "group:alpha"
+      ],
+      "updated_at": "2026-11-02T11:30:00Z",
+      "history": [
+        {
+          "sequence": 1,
+          "category": "lifecycle",
+          "operation": "created",
+          "data": {
+            "from": null,
+            "to": "active"
+          },
+          "created_at": "2026-11-02T09:00:00Z"
+        },
+        {
+          "sequence": 2,
+          "category": "lifecycle",
+          "operation": "transitioned",
+          "data": {
+            "from": "active",
+            "to": "completed"
+          },
+          "created_at": "2026-11-02T10:00:00Z"
+        },
+        {
+          "sequence": 3,
+          "category": "lifecycle",
+          "operation": "transitioned",
+          "data": {
+            "from": "completed",
+            "to": "active"
+          },
+          "created_at": "2026-11-02T11:00:00Z"
+        },
+        {
+          "sequence": 4,
+          "category": "lifecycle",
+          "operation": "transitioned",
+          "data": {
+            "from": "active",
+            "to": "completed"
+          },
+          "created_at": "2026-11-02T11:30:00Z"
+        }
+      ],
+      "story_points": 2
+    },
+    {
+      "id": "00000000-0000-0000-0000-0000000d0003",
+      "task_state": "completed",
+      "labels": [
+        "group:alpha"
+      ],
+      "updated_at": "2026-11-02T10:20:00Z",
+      "history": [
+        {
+          "sequence": 1,
+          "category": "lifecycle",
+          "operation": "created",
+          "data": {
+            "from": null,
+            "to": "active"
+          },
+          "created_at": "2026-11-02T10:00:00Z"
+        },
+        {
+          "sequence": 2,
+          "category": "lifecycle",
+          "operation": "transitioned",
+          "data": {
+            "from": "active",
+            "to": "completed"
+          },
+          "created_at": "2026-11-02T10:20:00Z"
+        }
+      ]
+    },
+    {
+      "id": "00000000-0000-0000-0000-0000000d0004",
+      "task_state": "completed",
+      "labels": [
+        "group:alpha",
+        "sp:1"
+      ],
+      "updated_at": "2026-11-02T09:00:00Z",
+      "history": [
+        {
+          "sequence": 1,
+          "category": "lifecycle",
+          "operation": "created",
+          "data": {
+            "from": null,
+            "to": "completed"
+          },
+          "created_at": "2026-11-02T09:00:00Z"
+        }
+      ]
+    },
+    {
+      "id": "00000000-0000-0000-0000-0000000d0005",
+      "task_state": "active",
+      "labels": [
+        "group:alpha",
+        "sp:5"
+      ],
+      "updated_at": "2026-11-02T12:00:00Z",
+      "history": [
+        {
+          "sequence": 1,
+          "category": "lifecycle",
+          "operation": "created",
+          "data": {
+            "from": null,
+            "to": "draft"
+          },
+          "created_at": "2026-11-02T09:00:00Z"
+        },
+        {
+          "sequence": 2,
+          "category": "lifecycle",
+          "operation": "transitioned",
+          "data": {
+            "from": "draft",
+            "to": "active"
+          },
+          "created_at": "2026-11-02T09:30:00Z"
+        }
+      ]
+    },
+    {
+      "id": "00000000-0000-0000-0000-0000000d0006",
+      "task_state": "draft",
+      "labels": [
+        "group:alpha"
+      ],
+      "updated_at": "2026-11-02T12:00:00Z",
+      "history": [
+        {
+          "sequence": 1,
+          "category": "lifecycle",
+          "operation": "created",
+          "data": {
+            "from": null,
+            "to": "draft"
+          },
+          "created_at": "2026-11-02T09:00:00Z"
+        }
+      ]
+    },
+    {
+      "id": "00000000-0000-0000-0000-0000000d0007",
+      "task_state": "canceled",
+      "labels": [
+        "group:alpha",
+        "sp:8"
+      ],
+      "updated_at": "2026-11-02T12:00:00Z",
+      "history": [
+        {
+          "sequence": 1,
+          "category": "lifecycle",
+          "operation": "created",
+          "data": {
+            "from": null,
+            "to": "active"
+          },
+          "created_at": "2026-11-02T09:00:00Z"
+        },
+        {
+          "sequence": 2,
+          "category": "lifecycle",
+          "operation": "transitioned",
+          "data": {
+            "from": "active",
+            "to": "canceled"
+          },
+          "created_at": "2026-11-02T09:10:00Z"
+        }
+      ]
+    }
+  ]
+}

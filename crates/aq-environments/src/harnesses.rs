@@ -134,6 +134,7 @@ impl Catalog<'_> {
     /// counts the in-use entries.
     pub fn listed(
         &self,
+        node: Uuid,
         configured: Vec<InstalledHarness>,
         ready: &[String],
         running: &[Running],
@@ -141,8 +142,11 @@ impl Catalog<'_> {
     ) -> (Vec<InstalledHarness>, Vec<String>, usize) {
         let (mut in_use, mut newest) = (Vec::new(), Vec::new());
         let mut seen = std::collections::BTreeSet::new();
-        for v in &self.versions {
-            let first = seen.insert(v.admitted.environment.as_str());
+        let ordinary = self.versions.iter().filter(|v| v.node.is_none());
+        let scoped = self.versions.iter().filter(|v| v.node == Some(node));
+        // Keep the ordinary entries ahead of scoped versions within the inventory bound.
+        for v in ordinary.chain(scoped) {
+            let first = v.node.is_some() || seen.insert(v.admitted.environment.as_str());
             let a = &v.admitted;
             for h in configured.iter().filter_map(|e| self.counterpart(e, v)) {
                 if running.iter().any(|r| r.runs(&h)) {
@@ -207,7 +211,7 @@ pub async fn listed(
         .filter_map(|h| serde_json::from_value(h).ok())
         .collect();
     let (bound, configured_count) = (aq_selection::MAX_NODE_HARNESSES, configured.len());
-    let (listed, left_out, in_use) = catalog.listed(configured, &ready, &running, bound);
+    let (listed, left_out, in_use) = catalog.listed(node, configured, &ready, &running, bound);
     if configured_count + in_use >= bound {
         tracing::warn!(%node, configured = configured_count, in_use, bound, "node's configured and in-use harness entries reach its snapshot bound of {bound}");
     }
@@ -241,6 +245,8 @@ mod tests {
             json!([]),
             json!([{"harness": "claude", "version": "2.1.318"}, {"harness": "codex", "version": "0.166.0"}]),
             json!([]),
+            None,
+            None,
         ))
         .unwrap()
     }
@@ -288,7 +294,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         // Nothing ready: only the configured entries.
-        let (listed, left, _) = catalog.listed(configured.clone(), &[], &[], 16);
+        let (listed, left, _) = catalog.listed(Uuid::nil(), configured.clone(), &[], &[], 16);
         assert_eq!(
             envs(&listed),
             ["confined-worktree@1", "confined-worktree@1"]
@@ -296,7 +302,13 @@ mod tests {
         assert!(left.is_empty());
         // Ready a@1 is not the newest a: not listed; a@2 and b@1 are, for the
         // docker-local entry only, with the derived adapter.
-        let (listed, _, _) = catalog.listed(configured.clone(), &ready(&['a', 'b', 'c']), &[], 16);
+        let (listed, _, _) = catalog.listed(
+            Uuid::nil(),
+            configured.clone(),
+            &ready(&['a', 'b', 'c']),
+            &[],
+            16,
+        );
         assert_eq!(envs(&listed[2..]), ["a@2", "b@1"]);
         assert!(listed[2..].iter().all(|h| h.adapter.id == adapter.id && h.adapter.version.as_str().starts_with("1+")));
         assert_eq!(listed[2].adapter.version.as_str(), "1+a@2");
@@ -309,11 +321,23 @@ mod tests {
         let a1 = catalog.qualified(&configured)[3].clone();
         assert_eq!(envs(std::slice::from_ref(&a1)), ["a@1"]);
         let used = [on(&a1)];
-        let (listed, _, _) = catalog.listed(configured.clone(), &ready(&['a', 'c']), &used, 16);
+        let (listed, _, _) = catalog.listed(
+            Uuid::nil(),
+            configured.clone(),
+            &ready(&['a', 'c']),
+            &used,
+            16,
+        );
         assert_eq!(envs(&listed[2..]), ["a@1", "a@2", "b@1"]);
         // A bound of 4 leaves out the last newest-version entry and names it;
         // a bound of 2 never leaves out the in-use one.
-        let (listed, left, _) = catalog.listed(configured.clone(), &ready(&['a', 'c']), &used, 4);
+        let (listed, left, _) = catalog.listed(
+            Uuid::nil(),
+            configured.clone(),
+            &ready(&['a', 'c']),
+            &used,
+            4,
+        );
         assert_eq!(
             (envs(&listed[2..]), left),
             (
@@ -321,8 +345,13 @@ mod tests {
                 vec!["b@1".to_string()]
             )
         );
-        let (listed, left, using) =
-            catalog.listed(configured.clone(), &ready(&['a', 'c']), &used, 2);
+        let (listed, left, using) = catalog.listed(
+            Uuid::nil(),
+            configured.clone(),
+            &ready(&['a', 'c']),
+            &used,
+            2,
+        );
         assert_eq!(
             (envs(&listed[2..]), left),
             (
@@ -335,7 +364,7 @@ mod tests {
         // example a boot environment's) pulls in no admitted counterpart.
         let mut other = on(&a1);
         other.environment.digest = boot_env.digest.clone();
-        let (listed, _, using) = catalog.listed(configured.clone(), &[], &[other], 16);
+        let (listed, _, using) = catalog.listed(Uuid::nil(), configured.clone(), &[], &[other], 16);
         assert_eq!((listed.len(), using), (2, 0));
         // Qualified: every version's counterpart; each derived body resolves.
         let qualified = catalog.qualified(&configured);
@@ -389,7 +418,7 @@ mod tests {
             })
             .collect();
         assert_eq!(running.len(), 8);
-        let (listed, left, using) = catalog.listed(configured, &[], &running, 16);
+        let (listed, left, using) = catalog.listed(Uuid::nil(), configured, &[], &running, 16);
         assert_eq!((listed.len(), using), (2 + 8, 8));
         assert!(listed[2..].iter().all(|h| h.harness == "claude"));
         assert!(left.is_empty());

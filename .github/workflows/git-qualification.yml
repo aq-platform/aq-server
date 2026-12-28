@@ -1,0 +1,139 @@
+name: git-qualification
+
+# Git workspaces X8: trusted post-merge qualification of packaged candidates
+# (docs/operations/git-qualification.md). It runs main's own copy of this
+# workflow and scripts/git-qualification.py, never pull request code, in the
+# protected `git-qualification` environment, after a successful server-image
+# push build of main, every six hours for bounded rechecks, or by hand.
+#
+# Every external input is optional. A missing one leaves only its stage
+# pending with the prerequisite named, and the next scheduled run rechecks:
+#   vars.AQ_QUAL_BINDINGS              approved bindings JSON (repository IDs,
+#                                      the six authorized pins, disposable fixtures)
+#   vars.AQ_QUAL_APP_ID +
+#   secrets.AQ_QUAL_APP_PRIVATE_KEY    the GitHub App; tokens are minted per
+#                                      owner, read-only or write, scoped to the
+#                                      named repositories, and deleted after the run
+#   vars.AQ_QUAL_CENTRAL_LFS_URL       packaged central Git LFS read probe
+#   vars.AQ_QUAL_CHECKPOINT_SCENARIO   checkpoint scenario executable (M10)
+#   vars.AQ_QUAL_RUNNER                JSON runs-on labels of a Docker Desktop runner
+
+on:
+  workflow_run:
+    workflows: [server-image]
+    types: [completed]
+    branches: [main]
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: main commit whose packaged candidate to qualify (default main's head)
+        required: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: git-qualification
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    name: qualify packaged candidate
+    if: >-
+      github.repository == 'aq-platform/aq-server' && github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository))
+    environment: git-qualification
+    runs-on: ${{ vars.AQ_QUAL_RUNNER && fromJSON(vars.AQ_QUAL_RUNNER) || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Restore earlier reports (retry-safe; drives bounded rechecks)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/git-qualification
+          key: git-qualification-${{ github.run_id }}
+          restore-keys: git-qualification-
+
+      - name: Resolve the packaged candidate from its signed release receipt
+        id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ github.event.workflow_run.head_sha || inputs.commit }}
+        run: |
+          [ -n "$COMMIT" ] || COMMIT=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          features=$(sed -n 's/^  CARGO_FEATURES: //p' .github/workflows/server-image.yml)
+          # The verified receipt names the immutable digests; no image is pulled.
+          receipt='import importlib.util as u, json, sys
+          s = u.spec_from_file_location("release_pair", "scripts/release-pair.py")
+          m = u.module_from_spec(s); s.loader.exec_module(m)
+          print(json.dumps(m.load_receipt(sys.argv[1], sys.argv[2])))'
+          if python3 -I -c "$receipt" "$COMMIT" "$features" > "$RUNNER_TEMP/release.json"; then
+            digest=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["server_digest"])' "$RUNNER_TEMP/release.json")
+            printf 'commit=%s\ndigest=%s\n' "$COMMIT" "$digest" >> "$GITHUB_OUTPUT"
+          elif [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            echo "::notice::main's head $COMMIT has no packaged candidate yet; rechecking earlier candidates only"
+          else
+            exit 1
+          fi
+
+      - name: Mint scoped GitHub App installation tokens
+        env:
+          BINDINGS: ${{ vars.AQ_QUAL_BINDINGS }}
+          APP_ID: ${{ vars.AQ_QUAL_APP_ID }}
+          APP_KEY: ${{ secrets.AQ_QUAL_APP_PRIVATE_KEY }}
+        run: |
+          umask 077
+          if [ -n "$BINDINGS" ]; then printf '%s' "$BINDINGS" > "$RUNNER_TEMP/bindings.json"; fi
+          if [ -z "$APP_ID" ] || [ -z "$APP_KEY" ] || [ -z "$BINDINGS" ]; then
+            echo "::notice::GitHub App or approved bindings not configured; GitHub stages stay pending"
+            exit 0
+          fi
+          trap 'rm -f "$RUNNER_TEMP/app.pem"' EXIT
+          printf '%s\n' "$APP_KEY" > "$RUNNER_TEMP/app.pem"
+          python3 -I scripts/git-qualification.py mint-tokens --app-id "$APP_ID" --key-file "$RUNNER_TEMP/app.pem" \
+            --token-dir "$RUNNER_TEMP/tokens" --bindings "$RUNNER_TEMP/bindings.json"
+
+      - name: Qualify the candidate and recheck earlier candidates
+        env:
+          AQ_QUAL_CENTRAL_LFS_URL: ${{ vars.AQ_QUAL_CENTRAL_LFS_URL }}
+          AQ_QUAL_CHECKPOINT_SCENARIO: ${{ vars.AQ_QUAL_CHECKPOINT_SCENARIO }}
+          DIGEST: ${{ steps.candidate.outputs.digest }}
+          COMMIT: ${{ steps.candidate.outputs.commit }}
+        run: |
+          args=(--report-dir "$RUNNER_TEMP/git-qualification")
+          [ -f "$RUNNER_TEMP/bindings.json" ] && args+=(--bindings "$RUNNER_TEMP/bindings.json")
+          [ -d "$RUNNER_TEMP/tokens" ] && args+=(--token-dir "$RUNNER_TEMP/tokens")
+          status=0
+          if [ -n "$DIGEST" ]; then
+            python3 -I scripts/git-qualification.py run --candidate "$DIGEST" --commit "$COMMIT" "${args[@]}" || status=$?
+          fi
+          python3 -I scripts/git-qualification.py recheck "${args[@]}" || status=$?
+          exit "$status"
+
+      - name: Delete the minted tokens and bindings
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/tokens" "$RUNNER_TEMP/bindings.json" "$RUNNER_TEMP/app.pem"
+
+      - name: Keep the reports for the next recheck
+        if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/git-qualification
+          key: git-qualification-${{ github.run_id }}
+
+      - name: Retain the reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: git-qualification-${{ github.run_id }}
+          path: ${{ runner.temp }}/git-qualification
+          if-no-files-found: ignore
+          retention-days: 90

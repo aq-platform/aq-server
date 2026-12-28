@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Two-worker recovery test; see scripts/handoff-smoke.py.
+set -euo pipefail
+exec python3 "$(dirname "$0")/handoff-smoke.py" "$@"

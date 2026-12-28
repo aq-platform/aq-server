@@ -32,6 +32,12 @@ impl Default for BalancingPolicy {
     }
 }
 impl BalancingPolicy {
+    pub fn allows_composition(&self, harness: &str, provider: &str) -> bool {
+        (self.required_harnesses.is_empty() || self.required_harnesses.iter().any(|h| h == harness))
+            && (self.required_providers.is_empty()
+                || self.required_providers.iter().any(|p| p == provider))
+    }
+
     /// A qualification alone must not reset Swarm's scoring settings.
     /// A route can supply a distinct set of scoring parameters as a group.
     pub fn uses_default_scoring(&self) -> bool {

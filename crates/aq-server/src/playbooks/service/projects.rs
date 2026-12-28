@@ -57,6 +57,12 @@ impl Service {
         if !cfg!(feature = "scoped_playbooks") {
             return Ok(self.namespace.project_id);
         }
+        self.recorded_run_project(root).await
+    }
+    /// The project AQ recorded for root run `root` when it delivered its event
+    /// or admitted it, else the namespace's, in any build: a project
+    /// supervisor's run inspection keeps only its own project's runs.
+    pub(in crate::playbooks) async fn recorded_run_project(&self, root: &str) -> Result<Uuid> {
         let event: Option<String> = sqlx::query_scalar(
             "SELECT engine_receipt->>'project_id' FROM playbook_outbox WHERE namespace_id=$1 AND generation=$2 AND (engine_receipt->'runs') ? $3 AND engine_receipt ? 'project_id' LIMIT 1"
         ).bind(self.namespace.namespace_id).bind(self.namespace.generation).bind(root).fetch_optional(&self.pool).await?;

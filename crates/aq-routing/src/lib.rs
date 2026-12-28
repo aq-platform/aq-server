@@ -197,6 +197,9 @@ pub struct CompactRoute {
     /// a later attempt ended is routed again (spec 0011 §4).
     #[serde(default)]
     pub a: u64,
+    /// An edit changed the text the router used before an attempt could run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub input_changed: bool,
     /// The routed environment ([`Route::environment`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub e: Option<String>,
@@ -240,6 +243,7 @@ impl Route {
             s: self.source,
             n: sequence,
             a: self.ended_attempts,
+            input_changed: false,
             e: self.environment.clone(),
         };
         let bytes = serde_json::to_vec(&compact)
@@ -270,16 +274,10 @@ pub fn preferred_harnesses(prefer: &[String], harnesses: &[String]) -> Vec<Strin
 }
 
 impl CompactRoute {
-    /// A router route written before the task's latest attempt ended. A
-    /// route that requires harnesses is not outdated by an ended attempt:
-    /// routing it again could only swap the requirement for harnesses that
-    /// cannot satisfy the task (task e3a91f5c), so it stays and placement
-    /// parks the task while no node advertises the harness.
-    fn predates_attempt(&self, ended_attempts: u64) -> bool {
-        self.s == Source::Router
-            && self.a < ended_attempts
-            && self.required_harnesses().is_empty()
-            && !self.local_only()
+    /// Apply the same ownership, harness and locality rules as a router clear.
+    pub fn can_refresh(&self) -> bool {
+        may_replace(Some(self), Source::Router)
+            && keeps_required_harnesses(Some(self), Source::Router, None)
     }
 
     fn local_only(&self) -> bool {
@@ -377,8 +375,8 @@ impl Placement {
     /// The placement of a task with `metadata` under a binding on an automatic
     /// router or not. A route that exists is honored with routing off too.
     /// With routing on, a router route written before the task's latest
-    /// attempt ended (`a < ended_attempts`) is routed again: the task was
-    /// retried, and a failure may change the level. An owner route stays.
+    /// attempt ended or before its routing inputs changed needs a fresh
+    /// judgment. Owner routes and explicit constraints stay in effect.
     pub fn of(
         automatic_router: bool,
         routing_on: bool,
@@ -390,7 +388,11 @@ impl Placement {
         }
         match CompactRoute::from_metadata(metadata) {
             Err(_) => Placement::Reroute,
-            Ok(Some(route)) if routing_on && route.predates_attempt(ended_attempts) => {
+            Ok(Some(route))
+                if routing_on
+                    && (route.input_changed || route.a < ended_attempts)
+                    && route.can_refresh() =>
+            {
                 Placement::Reroute
             }
             Ok(Some(route)) => Placement::Routed(route),
@@ -688,6 +690,27 @@ mod tests {
             ..Default::default()
         });
         r
+    }
+
+    #[test]
+    fn changed_routing_input_obeys_the_switch_and_cannot_clear_constraints() {
+        let mut route = requiring(&[]).compact(1).unwrap();
+        assert!(
+            serde_json::to_value(&route)
+                .unwrap()
+                .get("input_changed")
+                .is_none()
+        );
+        route.input_changed = true;
+        let metadata = json!({"aq:route":route});
+        assert_eq!(Placement::of(true, true, &metadata, 0), Placement::Reroute);
+        assert_eq!(
+            Placement::of(true, false, &metadata, 0),
+            Placement::Routed(route.clone())
+        );
+        route.s = Source::Owner;
+        assert!(!route.can_refresh());
+        assert!(!requiring(&["codex"]).compact(1).unwrap().can_refresh());
     }
 
     // Task e3a91f5c: a held task whose route required opencode was retried

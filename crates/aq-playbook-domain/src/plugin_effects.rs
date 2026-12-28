@@ -29,7 +29,6 @@ pub async fn invoke(
     intent: &Intent,
     now: impl Fn() -> Result<i64>,
 ) -> Result<PluginEffect> {
-    let mut events = Vec::new();
     let invocation = if let Some(plugin) = plugin {
         let remaining_ms = intent.deadline_at_ms - now()?;
         if remaining_ms <= 0 {
@@ -48,40 +47,52 @@ pub async fn invoke(
     } else {
         Invocation::Unavailable
     };
-    let (result, invalid) = match invocation {
-        Invocation::Unknown => return Err(Error::Unknown),
-        Invocation::Unavailable => (refused("plugin_unavailable"), false),
-        Invocation::Invalid => (refused("invalid_plugin_response"), true),
-        Invocation::Response(Response {
-            outcome,
-            output,
-            events: produced,
-        }) => {
+    match invocation {
+        Invocation::Unknown => Err(Error::Unknown),
+        Invocation::Unavailable => Ok(PluginEffect::refused("plugin_unavailable", false)),
+        Invocation::Invalid => Ok(PluginEffect::refused("invalid_plugin_response", true)),
+        Invocation::Response(response) => {
             let plugin = plugin.ok_or(Error::Unknown)?;
-            let now = now()?;
-            let validated = produced
-                .into_iter()
-                .enumerate()
-                .map(|produced| {
-                    let envelope = plugin.event(&intent.id, produced, now)?;
-                    // The outbox caps the complete protected envelope at 64 KiB.
-                    (canonical_bytes(&envelope).ok()?.len() <= 65_536).then_some(envelope)
-                })
-                .collect::<Option<Vec<_>>>();
-            match validated {
-                Some(validated) if validate_output(&intent.command, &outcome, &output).is_ok() => {
-                    events = validated;
-                    (HostResult { outcome, output }, false)
-                }
-                _ => (refused("invalid_plugin_response"), true),
+            Ok(response_effect(plugin, intent, response, now()?))
+        }
+    }
+}
+
+impl PluginEffect {
+    fn refused(reason: &str, invalid: bool) -> Self {
+        Self {
+            result: refused(reason),
+            events: Vec::new(),
+            invalid,
+        }
+    }
+}
+
+fn response_effect(plugin: &Plugin, intent: &Intent, response: Response, now: i64) -> PluginEffect {
+    let Response {
+        outcome,
+        output,
+        events: produced,
+    } = response;
+    let validated = produced
+        .into_iter()
+        .enumerate()
+        .map(|produced| {
+            let envelope = plugin.event(&intent.id, produced, now)?;
+            // The outbox caps the complete protected envelope at 64 KiB.
+            (canonical_bytes(&envelope).ok()?.len() <= 65_536).then_some(envelope)
+        })
+        .collect::<Option<Vec<_>>>();
+    match validated {
+        Some(events) if validate_output(&intent.command, &outcome, &output).is_ok() => {
+            PluginEffect {
+                result: HostResult { outcome, output },
+                events,
+                invalid: false,
             }
         }
-    };
-    Ok(PluginEffect {
-        result,
-        events,
-        invalid,
-    })
+        _ => PluginEffect::refused("invalid_plugin_response", true),
+    }
 }
 
 pub fn invalid_notice(name: &str, now: i64) -> Result<(String, Uuid)> {

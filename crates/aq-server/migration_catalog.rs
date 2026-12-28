@@ -66,5 +66,16 @@ pub fn rust_source(entries: &[(u32, PathBuf)]) -> String {
         source.push_str(&format!("{number},"));
     }
     source.push_str("];\n");
+    // Names without numbers, so tests survive a renumbered migration.
+    source.push_str("#[allow(dead_code)]\npub(crate) const MIGRATION_NAMES: &[(u32, &str)] = &[\n");
+    for (number, path) in entries {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .expect("UTF-8 migration path");
+        let name = stem.split_once('_').expect("validated migration name").1;
+        source.push_str(&format!("    ({number}, {name:?}),\n"));
+    }
+    source.push_str("];\n");
     source
 }

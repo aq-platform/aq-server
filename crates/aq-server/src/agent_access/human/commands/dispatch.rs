@@ -120,11 +120,13 @@ impl Claim {
         let current = locked(&mut tx, id).await?;
         if current.lease == Some(self.lease) {
             if completion.status.terminal() && !parse(&current.request)?.workspace.is_empty() {
-                crate::project_bindings::workspace::creation::finish(
+                use crate::project_bindings::workspace::creation;
+                creation::finish(
                     &mut tx,
                     current.project,
                     id,
                     matches!(completion.status.state, OperationState::Confirmed),
+                    creation::Journal::Human,
                 )
                 .await?;
             }

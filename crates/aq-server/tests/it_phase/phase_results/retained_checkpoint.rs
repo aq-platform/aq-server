@@ -93,7 +93,7 @@ impl CheckpointReport {
 
     async fn assert_bound(&self, pool: &sqlx::PgPool, report: &ResultReport, revision: &str) {
         let result = aq_delivery::retained_publication::identity(
-            pool,
+            &mut pool.acquire().await.unwrap(),
             self.spec.lifecycle.project_id,
             report.report_id,
             revision,
@@ -194,7 +194,7 @@ async fn redispatch_repairs_missing_retained_result_from_recorded_receipt() {
         .confirm_import(&env.pool, report.identity.node_id)
         .await;
     let missing = aq_delivery::retained_publication::identity(
-        &env.pool,
+        &mut env.pool.acquire().await.unwrap(),
         checkpoint.spec.lifecycle.project_id,
         report.report_id,
         revision,

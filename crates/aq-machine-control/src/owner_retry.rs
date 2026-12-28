@@ -5,8 +5,6 @@ use serde_json::Value;
 use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
-pub const POLICY_APPROVAL_KEY: &str = "policy_retry_approval";
-
 pub struct Anchor {
     pub project_revision: i64,
     pub predecessor: Option<Uuid>,
@@ -119,8 +117,9 @@ pub async fn anchor(pool: &PgPool, operation: Uuid) -> Result<Option<Anchor>, sq
     .await
 }
 
-/// An owner retry grants one start. Delivery must not turn the result of that
-/// start into another approval. Never-granted offers do not consume the start;
+/// An owner retry grants one start: a failure of that start is not another
+/// approval. Delivery's recorded return of its result is one, and its playbook
+/// bounds those (`max_returns`). Never-granted offers do not consume the start;
 /// a fresh start or disposition ends the earlier lineage's restriction.
 pub async fn single_start_lineage(
     conn: &mut PgConnection,
@@ -303,11 +302,10 @@ pub async fn claim_due<Request: DeserializeOwned, Receipt: DeserializeOwned>(
            SET checks=LEAST(checks+1,7),next_check_at=$1+make_interval(secs=>LEAST(300,10 << checks))
            FROM due WHERE i.operation_id=due.operation_id RETURNING i.operation_id,i.request
          )
-         SELECT d.principal_id,c.request-$2::text AS request,d.response
+         SELECT d.principal_id,c.request,d.response
          FROM claimed c JOIN dashboard_operations d USING(operation_id)",
     )
     .bind(now)
-    .bind(POLICY_APPROVAL_KEY)
     .fetch_optional(&mut *conn)
     .await?;
     row.map(|row| {

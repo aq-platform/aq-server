@@ -149,9 +149,61 @@ fn unconfirmed(body: &Value) -> Option<&str> {
     None
 }
 
+/// The longest wait aq-server serves in one `playbook.run.wait` request
+/// (`MAX_WAIT_MS` in aq-server's `playbooks::agent_runs`). Asking for more
+/// only ends at the server's cap, or past the request deadline on an older
+/// server, so [`invoke`] sends a longer `timeout_ms` as repeated waits of at
+/// most this long until the run ends or the whole `timeout_ms` has passed.
+pub const PLAYBOOK_WAIT_SLICE_MS: u64 = 10_000;
+/// The shortest pause between two waits when the server answers sooner.
+const PLAYBOOK_WAIT_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// Send one invocation and classify the response. A mutation is sent once,
 /// never resent; any uncertain outcome carries its operation ID.
 pub async fn invoke(ctx: &Ctx, inv: &Invocation) -> Result<Value> {
+    if inv.name == "playbook.run.wait"
+        && let Some(requested) = wait_timeout_ms(inv)
+    {
+        return playbook_wait(ctx, inv, requested).await;
+    }
+    invoke_once(ctx, inv).await
+}
+/// `timeout_ms` as a JSON integer or a `--param KEY=VALUE` decimal string.
+fn wait_timeout_ms(inv: &Invocation) -> Option<u64> {
+    let value = inv.request.get("params")?.get("timeout_ms")?;
+    value.as_u64().or_else(|| value.as_str()?.parse().ok())
+}
+/// `playbook.run.wait` in slices the server can serve within its request
+/// deadline. The answer is the run's result, or the last `running` answer
+/// with `requested_timeout_ms` the caller's whole wait.
+async fn playbook_wait(ctx: &Ctx, inv: &Invocation, requested: u64) -> Result<Value> {
+    let started = tokio::time::Instant::now();
+    let elapsed = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    loop {
+        let slice_started = tokio::time::Instant::now();
+        let left = requested.saturating_sub(elapsed());
+        let mut one = inv.clone();
+        if let Some(Value::Object(params)) = one.request.get_mut("params") {
+            params.insert("timeout_ms".into(), json!(left.min(PLAYBOOK_WAIT_SLICE_MS)));
+        }
+        let mut answer = invoke_once(ctx, &one).await?;
+        if answer["status"] != "running" || elapsed() >= requested {
+            if answer["status"] == "running" && answer.is_object() {
+                answer["requested_timeout_ms"] = json!(requested);
+            }
+            return Ok(answer);
+        }
+        // A server that answered early (its deadline cap) is asked again,
+        // but never more often than every PLAYBOOK_WAIT_PAUSE.
+        let pause = PLAYBOOK_WAIT_PAUSE
+            .saturating_sub(slice_started.elapsed())
+            .min(std::time::Duration::from_millis(
+                requested.saturating_sub(elapsed()),
+            ));
+        tokio::time::sleep(pause).await;
+    }
+}
+async fn invoke_once(ctx: &Ctx, inv: &Invocation) -> Result<Value> {
     if !valid_name(&inv.name) {
         return Err(error(
             "invalid_arguments",

@@ -196,16 +196,18 @@ impl ProfiledConfig {
         request: &aq_admission::transport::Register,
     ) -> Result<&QualifiedRuntime, String> {
         self.validate()?;
-        aq_admission::transport::TransportDocument::Register(request.clone())
-            .validate()
+        super::git_grant::workspaces::extensions::validate_registration(request)
             .map_err(|_| "invalid runtime registration")?;
         let runtime = self
             .qualified_runtimes
             .iter()
             .find(|runtime| runtime.runtime == request.runtime)
             .ok_or("runtime has no exact daemon-owned qualification")?;
-        aq_session_protocol::require_capabilities(&runtime.capabilities, &request.capabilities)
-            .map_err(|_| "qualified runtime capability mismatch")?;
+        super::git_grant::workspaces::extensions::require_runtime(
+            &runtime.capabilities,
+            &request.capabilities,
+        )
+        .map_err(|_| "qualified runtime capability mismatch")?;
         if !same_features(&request.features, &runtime.features) {
             return Err("qualified runtime feature mismatch".into());
         }
@@ -239,7 +241,7 @@ fn validate_runtimes(items: &[QualifiedRuntime]) -> Result<(), String> {
         {
             return Err("duplicate or unbounded qualified runtime".into());
         }
-        aq_session_protocol::require_capabilities(&item.capabilities, &item.capabilities)
+        super::git_grant::workspaces::extensions::validate_advertised(&item.capabilities)
             .map_err(|_| "invalid qualified runtime capabilities")?;
         validate_material_delivery(item)?;
     }

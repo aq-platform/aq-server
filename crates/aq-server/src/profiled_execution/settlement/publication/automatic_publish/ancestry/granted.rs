@@ -200,16 +200,10 @@ async fn retained_head(
     .ok_or_else(|| refused("no retained pushed result head"))
 }
 
-#[cfg(feature = "supervisor_full_access")]
 fn recovering() -> bool {
     crate::stall::followthrough::RECOVERY
         .try_with(|_| ())
         .is_ok()
-}
-
-#[cfg(not(feature = "supervisor_full_access"))]
-fn recovering() -> bool {
-    false
 }
 
 async fn recovery_gate(
@@ -324,7 +318,7 @@ async fn freeze_pending(
     let attempt = r.report.binding.attempt_id;
     if crate::task_workspace_delivery::has_scope(state, tx, attempt, s.project, task).await? {
         return Err(refused(
-            "a multi-repository workspace settles through its target acceptance",
+            crate::task_workspace_delivery::TARGET_ACCEPTANCE_REQUIRED,
         ));
     }
     let scope = current_scope(state, r, s.project).await?;
@@ -365,16 +359,29 @@ async fn scope_for(
     binding: crate::project_bindings::domain::ProjectBinding,
 ) -> Result<Scope> {
     let admitted = &r.spec.source;
-    let identity = (
-        admitted.repository_id,
-        admitted.repository_binding_generation,
-    );
     if !binding.enabled
-        || (binding.repository_id, binding.repository_binding_generation) != identity
+        || binding.repository_id != admitted.repository_id
         || binding.graph_workspace_id != r.spec.task.workspace_id
     {
         return Err(refused("repository binding changed"));
     }
+    // A later generation that only changed Home source approvals keeps the
+    // result's target; Git reads then use the current generation (task d4894acd).
+    if !aq_delivery::binding_refs::refs_only(
+        &mut *state.store.pool.acquire().await.map_err(db)?,
+        admitted.repository_id,
+        admitted.repository_binding_generation,
+        binding.repository_binding_generation,
+    )
+    .await
+    .map_err(db)?
+    {
+        return Err(refused("repository binding changed"));
+    }
+    let identity = (
+        admitted.repository_id,
+        binding.repository_binding_generation,
+    );
     let git = GitTarget {
         repository_id: identity.0,
         binding_generation: identity.1,
@@ -404,7 +411,6 @@ pub(super) async fn locked_scope(
     scope_for(state, r, project, binding).await
 }
 
-#[cfg(feature = "supervisor_full_access")]
 pub(crate) async fn recovery_candidate(
     state: &AppState,
     s: &Subject<'_>,
@@ -539,7 +545,12 @@ async fn settle(
 
     let recovery = (recovering() || delivery["ancestry_basis"] == PR_HEAD_HOLD).then_some(actor);
     let squash = delivery["kind"] == squash::KIND;
-    let settled = automatic::complete_at(state, report, None, recovery, None, squash).await?;
+    let basis = if squash {
+        automatic::CompletionBasis::Squash
+    } else {
+        automatic::CompletionBasis::Playbook
+    };
+    let settled = automatic::complete_at(state, report, None, recovery, basis).await?;
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     if settled == Settled::Completed {
         let task: Uuid =

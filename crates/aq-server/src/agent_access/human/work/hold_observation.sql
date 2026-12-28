@@ -19,7 +19,7 @@ WITH holding AS (
 latest_retry AS (
     SELECT d.disposition, d.response->>'reason' AS reason, d.updated_at, i.predecessor
       FROM owner_task_retry_intents i JOIN dashboard_operations d USING (operation_id)
-     WHERE i.operation_id=$11 AND i.project_id=$1 AND i.task_id=$2
+     WHERE i.operation_id=$10 AND i.project_id=$1 AND i.task_id=$2
 )
 SELECT h.report_id, h.attempt_id, h.session_id, h.finished_at_ms, h.result_at_ms,
        COALESCE(h.state#>>'{stop,kind}'='stopped' AND h.state->>'cancellation_id' IS NULL, false) AS stopped,
@@ -31,8 +31,6 @@ SELECT h.report_id, h.attempt_id, h.session_id, h.finished_at_ms, h.result_at_ms
             THEN h.started_at_ms END AS recovery_started_at_ms,
        LEAST((h.state->>'execution_deadline_ms')::bigint,
              (h.state#>>'{grant,expires_at_ms}')::bigint) AS recovery_deadline_ms,
-       backoff.session_id AS retry_session_id,
-       backoff.observed_at_ms AS retry_at_ms,
        CASE WHEN retry.predecessor=h.attempt_id
                  AND h.state#>>'{stop,kind}' IN ('stopped','not_started')
                  AND retry.disposition='rejected' AND retry.reason='owner_retry_evidence_wait_expired'
@@ -91,7 +89,7 @@ SELECT h.report_id, h.attempt_id, h.session_id, h.finished_at_ms, h.result_at_ms
          AND e.command_name=op.command_name AND e.operation_id=op.operation_id
          AND (op.request->>'expires_at_ms')::bigint>$8
          AND (op.request->'choices') ? 'approved'
-         AND (op.request->'responders') ? ('user:' || $10::uuid::text)
+         AND (op.request->'responders') ? ('user:' || $9::uuid::text)
          AND NOT playbook_run_finished(n.namespace_id,n.generation,e.run_id)
          AND NOT EXISTS (
              SELECT 1 FROM playbook_outbox o
@@ -103,24 +101,6 @@ SELECT h.report_id, h.attempt_id, h.session_id, h.finished_at_ms, h.result_at_ms
          )
        ORDER BY op.created_at_ms DESC,op.operation_id LIMIT 1
   ) decision ON true
-  LEFT JOIN LATERAL (
-      SELECT a.session_id, COALESCE(
-          (convert_from(report.receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::bigint,
-          release.recorded_at_ms
-      ) AS observed_at_ms
-        FROM execution_attempts a
-        LEFT JOIN profiled_result_heads head USING (attempt_id)
-        LEFT JOIN profiled_result_reports report USING (attempt_id,report_id)
-        LEFT JOIN profiled_replacement_releases release USING (attempt_id)
-       WHERE a.attempt_id=$9 AND a.task_id=$2
-         AND (a.holds_task AND a.attempt_id=h.attempt_id OR
-              NOT a.holds_task AND NOT EXISTS (SELECT 1 FROM execution_attempts current
-                                               WHERE current.task_id=$2 AND current.holds_task))
-         AND a.state#>>'{offer,manifest,bindings,project_id}'=$1::uuid::text
-         AND NOT EXISTS (SELECT 1 FROM execution_attempts other
-                          WHERE other.task_id=$2 AND other.kind='profiled_v1'
-                            AND other.state#>>'{offer,manifest,bindings,project_id}' IS DISTINCT FROM $1::uuid::text)
-  ) backoff ON true
   LEFT JOIN LATERAL (
       SELECT floor(extract(epoch FROM hold.held_at)*1000)::bigint AS observed_at_ms
         FROM task_holds_current hold

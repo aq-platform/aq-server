@@ -59,6 +59,36 @@ impl ServerDelivery {
 
 #[async_trait::async_trait]
 impl DeliveryOps for ServerDelivery {
+    async fn task_input(
+        &self,
+        db: &mut PgConnection,
+        workspace: Uuid,
+        task: Uuid,
+    ) -> Result<Option<String>> {
+        use aq_playbook_domain::delivery_input;
+        let Some(runtime) = self.state.agent_access.clone() else {
+            return Ok(None);
+        };
+        let graph = super::GatewayGraph(runtime);
+        let (Ok(Some(node)), Ok(context)) = (
+            super::WorkGraph::node(&graph, workspace, task).await,
+            super::WorkGraph::dependencies(&graph, workspace, task).await,
+        ) else {
+            return Ok(None);
+        };
+        let blockers = delivery_input::blockers(&context, task);
+        delivery_input::revision(db, task, &node, &blockers)
+            .await
+            .map(Some)
+    }
+
+    #[cfg(feature = "scoped_playbooks")]
+    async fn max_returns(&self, db: &mut PgConnection, project: Uuid) -> Result<Option<u64>> {
+        aq_playbook_authoring::scoped_settings::max_returns(db, project)
+            .await
+            .map_err(|_| Error::Unknown)
+    }
+
     async fn target(&self, project: Uuid) -> Result<Option<DeliveryTarget>> {
         let binding = match crate::project_bindings::current(&self.state, project).await {
             Ok(record) if record.binding.enabled => record.binding,
@@ -107,6 +137,12 @@ impl DeliveryOps for ServerDelivery {
                 command, &recorded,
             ));
         }
+        if super::delivery_repairs::supported(&self.state)
+            && let Some(repaired) =
+                super::delivery_repairs::replay(self, tx, origin, command).await?
+        {
+            return Ok(Some(repaired));
+        }
         if command == "pull_request.await_checks" {
             return Ok(None);
         }
@@ -139,6 +175,13 @@ impl DeliveryOps for ServerDelivery {
         use crate::task_workspace_delivery as workspaces;
         if self.external_merge(tx, origin).await?.is_some() {
             return Ok(delivery_runs::MergeReadiness::AlreadyDelivered);
+        }
+        if super::delivery_repairs::supported(&self.state)
+            && super::delivery_repairs::unfinished(tx, origin.result_id).await?
+        {
+            return Ok(delivery_runs::MergeReadiness::Held(
+                "task_dependencies_unmet",
+            ));
         }
         let binding = crate::project_bindings::current(&self.state, origin.project_id)
             .await
@@ -181,7 +224,19 @@ impl DeliveryOps for ServerDelivery {
             .map_err(|_| Error::Unknown)
     }
 
-    async fn pull_request_text(&self, workspace: Uuid, task: Uuid) -> Result<(String, String)> {
+    async fn repair_pending(&self, db: &mut PgConnection, result: Uuid) -> Result<bool> {
+        if !super::delivery_repairs::supported(&self.state) {
+            return Ok(false);
+        }
+        super::delivery_repairs::unfinished(db, result).await
+    }
+
+    async fn pull_request_text(
+        &self,
+        workspace: Uuid,
+        task: Uuid,
+        result: Option<Uuid>,
+    ) -> Result<(String, String)> {
         let node = match &self.state.agent_access {
             Some(runtime) => crate::agent_access::settlement_node(runtime, workspace, task)
                 .await
@@ -189,7 +244,7 @@ impl DeliveryOps for ServerDelivery {
             None => None,
         };
         let title = node.as_ref().and_then(|n| n["title"].as_str());
-        Ok(delivery::pull_request_text(&self.state.store.pool, task, title).await?)
+        Ok(delivery::pull_request_text(&self.state.store.pool, task, result, title).await?)
     }
 }
 
@@ -272,6 +327,85 @@ impl Service {
             tx.commit().await?;
         }
         result
+    }
+
+    /// Catalog 2.14.0 `pull_request.rerun_checks` (P36), answered at once:
+    /// reruns the failed GitHub Actions runs of the head the task's open pull
+    /// request has now. A run a task agent started may name only that task.
+    /// shortcut: the forge calls run inside the effect transaction (a few
+    /// seconds of GitHub); move them out if dispatch latency matters.
+    pub(super) async fn rerun_checks(
+        &self,
+        owner: &RuntimeOwner,
+        command: HostIntent<'_>,
+    ) -> Result<HostResult> {
+        let intent = command.intent;
+        let (mut tx, stage, identity) = self.begin(Some(owner), command).await?;
+        if let Some(retained) = Self::single_phase(stage)? {
+            tx.commit().await?;
+            return Ok(retained);
+        }
+        let refused = aq_playbook_domain::delivery_decisions::refused;
+        let root = self.execution_root.as_deref().unwrap_or(&intent.run);
+        let started_by = delivery_runs::started_by_task(&mut tx, &self.namespace, root).await?;
+        let task = Uuid::parse_str(text(&intent.input, "task")?).ok();
+        let answer = match task {
+            Some(task) if started_by.is_none_or(|t| t == task) => {
+                let project = match self.delivery.latest_in(&mut tx, task).await? {
+                    Some(latest) => (latest.workspace_id, latest.project_id),
+                    None => (self.workspace_id(), self.project_id()),
+                };
+                self.check_target(intent, project)?;
+                self.rerun_task_checks(&mut tx, project.1, task).await?
+            }
+            _ => refused("unknown_task"),
+        };
+        self.settle_fresh(tx, command.retained(&identity), answer)
+            .await
+    }
+
+    async fn rerun_task_checks(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        project: Uuid,
+        task: Uuid,
+    ) -> Result<HostResult> {
+        let refused = aq_playbook_domain::delivery_decisions::refused;
+        let number: Option<i64> = sqlx::query_scalar(
+            "SELECT number FROM delivery_pull_requests WHERE task_id=$1 AND state='open'",
+        )
+        .bind(task)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some(number) = number.and_then(|n| u64::try_from(n).ok()) else {
+            return Ok(refused("no_pull_request"));
+        };
+        let ops = self.ports()?.delivery_ops.as_ref();
+        let (Some(target), Some(commands)) = (ops.target(project).await?, ops.commands().await)
+        else {
+            return Ok(refused("unreachable"));
+        };
+        let completion = match commands.rerun_checks(&target, number).await {
+            delivery::Step::Done(completion) => completion,
+            delivery::Step::Retry(_) => return Err(Error::Unknown),
+        };
+        if let Some(seen) = &completion.pull_request {
+            // The rerun head's checks are pending again: `failed_checks_head`
+            // and `checks_log` clear until a wait reads the new run, and the
+            // next agent wait on this head counts as a new check run.
+            sqlx::query(
+                "UPDATE delivery_pull_requests SET checks_state=$3,checks_failed='[]'::jsonb,
+                 checks_head=$4,checks_log_head=NULL,checks_log_tail=NULL,check_runs_head=NULL
+                 WHERE task_id=$1 AND number=$2",
+            )
+            .bind(task)
+            .bind(i64::try_from(seen.number).unwrap_or(0))
+            .bind(seen.checks_state)
+            .bind(seen.checks_head.as_deref())
+            .execute(&mut **tx)
+            .await?;
+        }
+        Ok(host_result(completion.outcome, completion.output))
     }
 
     /// Dispatches one of the asynchronous delivery commands.
@@ -421,6 +555,9 @@ impl Service {
         if !DELIVERY_COMMANDS.contains(&op.command.as_str()) {
             return Err(Error::Invalid);
         }
+        if op.command == "branch.publish" && !super::delivery_lfs::due(&op.request, self.now()?) {
+            return Ok(false);
+        }
         let completion = self
             .delivery_runs()?
             .dispatch(operation, &op.command, &op.request, || self.now())
@@ -428,6 +565,35 @@ impl Service {
         let Some(completion) = completion else {
             return Ok(false);
         };
+        if op.command == "branch.publish"
+            && op.request["result_ready"].is_object()
+            && completion.outcome == "refused"
+            && completion.output["reason"] == "unreachable"
+            && matches!(
+                completion.diagnostic,
+                Some("git_error" | "git_transport" | "git_protocol" | "reconciliation_required")
+            )
+            && let Some(runtime) = &self.ports()?.state.source_retention
+            && let Some(project) = op.request["project"].as_str().and_then(|s| s.parse().ok())
+            && let Some(target) = self.ports()?.delivery_ops.target(project).await?
+        {
+            let (limits, _) = aq_role_settings::delivery_limits(&self.pool)
+                .await
+                .map_err(|_| Error::Unknown)?;
+            if super::delivery_lfs::retain_wait(
+                &self.pool,
+                &runtime.config.git_socket,
+                &target,
+                delivery::FrozenCommand::new(operation, &op.command, &op.request),
+                completion.lfs_failure,
+                self.now()?,
+                limits.github_poll_interval_ms,
+            )
+            .await?
+            {
+                return Ok(false);
+            }
+        }
         // Task 2c3d4e5f: each delivery decision is visible to supervisors
         // (`platform.diagnostics`), by command, outcome and diagnostic code only.
         tracing::info!(target: crate::platform_diagnostics::DISPATCH_TARGET,

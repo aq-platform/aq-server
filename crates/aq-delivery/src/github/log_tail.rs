@@ -32,7 +32,7 @@ pub(super) fn log_tail(window: &[u8], max: usize) -> Option<String> {
 
 /// `text` cut from the front to at most `max` bytes: whole lines while there
 /// are any to drop, then at a character boundary.
-fn fit(text: &str, max: usize) -> &str {
+pub(super) fn fit(text: &str, max: usize) -> &str {
     let mut text = text.trim_end();
     while text.len() > max {
         let Some(newline) = text.find('\n') else {

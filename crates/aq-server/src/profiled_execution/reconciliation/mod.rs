@@ -11,7 +11,7 @@ use crate::{
     },
     worker_api::AuthenticatedNode,
 };
-pub use api::routes;
+pub use api::{RETIRED_RECEIPT_INVENTORY, ROUTE_RETIRED, routes};
 use aq_admission::{
     LaunchBinding, SessionIdentity,
     control::{FailureCode, ReconcileEntry, ReconcilePage, Versions},
@@ -99,14 +99,19 @@ async fn snapshot(
     let (binding, hot, versions) = decode_snapshot(&row, request, expected)?;
     let holds_task: bool = row.get("holds_task");
     let release = if !holds_task && expected.is_some() {
-        lapsed_release(
-            tx,
-            binding.attempt_id,
-            &hot,
-            aq_machine_control::lapse::RECEIPT,
-        )
-        .await
-        .map_err(db)?
+        if matches!(hot.stop, Stop::Stopped { .. }) {
+            // A released attempt with a recorded stop: its exact stopped receipt is the release.
+            Some(receipts::stopped(tx, &binding, &hot).await?)
+        } else {
+            lapsed_release(
+                tx,
+                binding.attempt_id,
+                &hot,
+                aq_machine_control::lapse::RECEIPT,
+            )
+            .await
+            .map_err(db)?
+        }
     } else {
         None
     };

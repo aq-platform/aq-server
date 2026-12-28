@@ -25,10 +25,29 @@ pub(super) async fn provision_base(
         state: &s,
         node,
     };
-    if let Some(manifest) = reservation.reserve(&mut tx).await? {
+    let existing = reservation.reserve(&mut tx).await?;
+    tx.commit().await.map_err(internal)?;
+    crate::profiled_execution::git_grant::workspaces::extensions::checkpoint_children(
+        &s,
+        super::profiled_base::workspace::children::Parent {
+            project: a.project_id,
+            task: a.task_id,
+            commit: &b.base.hex,
+            repository: aq_delivery::source_checks::Repository {
+                id: b.repository_id,
+                generation: b.binding_generation,
+            },
+        },
+        existing.is_none(),
+    )
+    .await?;
+    if let Some(manifest) = existing {
+        let mut tx = s.store.pool.begin().await.map_err(internal)?;
+        if load_base(&mut tx, node, r.attempt_id).await? != manifest {
+            return Err(conflict("base binding changed"));
+        }
         return Ok(Json(manifest));
     }
-    tx.commit().await.map_err(internal)?;
     let mut conn = s.store.pool.acquire().await.map_err(internal)?;
     let max_bundle = limits(&mut conn).await?.max_bundle_bytes;
     drop(conn);

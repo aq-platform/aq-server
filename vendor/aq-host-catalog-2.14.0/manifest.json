@@ -1,0 +1,40 @@
+{
+  "base": {
+    "fingerprint": "sha256:897432d966f24a1ce5df892b476226d347b67dfc07227ec61964aa1009d5e459",
+    "version": "2.13.0"
+  },
+  "commands_added": [
+    "pull_request.rerun_checks"
+  ],
+  "commands_changed": [
+    "work.read"
+  ],
+  "context_views": [
+    "work",
+    "project",
+    "execution_options",
+    "evidence",
+    "health_observations"
+  ],
+  "fingerprint": "sha256:9691b148dbfa2b15d0432869a0b6eefe60e233de5406c1308ae80f59074d2953",
+  "version": "2.14.0",
+  "work_change_variants": [
+    "requirements",
+    "priority",
+    "dependencies",
+    "execution_constraints",
+    "hold",
+    "release_hold"
+  ],
+  "work_kinds": [
+    "implementation",
+    "investigation",
+    "planning",
+    "review",
+    "repair",
+    "supervisor_authoring",
+    "spec_ingestion",
+    "fidelity_review",
+    "onboarding"
+  ]
+}

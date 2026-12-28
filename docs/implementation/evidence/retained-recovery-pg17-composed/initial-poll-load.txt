@@ -1,0 +1,41 @@
+   Compiling aq-server v0.1.0 (/aq/work/crates/aq-server)
+    Finished `test` profile [unoptimized] target(s) in 39.21s
+     Running tests/it_native/main.rs (/tmp/aq-target/debug/deps/it_native-45592b92ef4abd97)
+
+running 2 tests
+REAL_RECOVERY_ENTRY conflict=true source=4735eeb0e0cd44efdb54ccc0a1d3d91f98f8e349 retained=6ba9f2c085351ed714b87de566ef9ab8c09e3659
+SOURCE_RETENTION_OWNER group=39770 start=15098033 session=39391 root=/tmp/.tmpBhwn7J/real-recovery
+{"bytes_removed":0,"errors":0,"event":"temp_pack_sweep","files_kept_open":0,"files_removed":0,"max_age_secs":3600,"pools_scanned":0,"staging_directories_removed":0,"trigger":"start"}
+REAL_RECOVERY admission_status=409 Conflict refusal=None
+
+thread 'native_offers::retained_real_git::supervisor_recovery_conflict_preserves_original_and_main' (39685) panicked at crates/aq-server/tests/it_native/native_offers/retained_real_git.rs:199:5:
+assertion `left == right` failed: {"body":{"code":"conflict","operation_id":null,"schema_version":1},"kind":"failure"}
+  left: 409
+ right: 200
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+SOURCE_RETENTION_OWNER_DRAINED group=39770
+test native_offers::retained_real_git::supervisor_recovery_conflict_preserves_original_and_main ... FAILED
+REAL_RECOVERY_ENTRY conflict=false source=91c8134894fdb2db8ed226df2b4724e458207fc3 retained=0b3ee9ffc55210ecc43927d466addc7b8f3a6280
+SOURCE_RETENTION_OWNER group=39997 start=15099053 session=39391 root=/tmp/.tmpz2XuCo/real-recovery
+{"bytes_removed":0,"errors":0,"event":"temp_pack_sweep","files_kept_open":0,"files_removed":0,"max_age_secs":3600,"pools_scanned":0,"staging_directories_removed":0,"trigger":"start"}
+REAL_RECOVERY admission_status=200 OK refusal=None
+REAL_RECOVERY_ENTRY task=be27ba68-44d8-4bc2-a1bc-89ffa0cb6101 predecessor=59e89a5d-268a-5434-92ed-dfedb420cf2d target=2024f78917e69b791c4b039ac5a75c2a1446e26f original_handle=8578ab55-e29a-47b5-8800-d69613c32383
+REAL_RECOVERY original_report=7037c025-2f7b-4611-bab3-c8d2d6c8e97e unpublished=AutoSettlement { report_id: 7037c025-2f7b-4611-bab3-c8d2d6c8e97e, disposition: ReworkRequired, reason: Some("delivery_unpublished"), operation_id: None, dispatch_count: 0, next_graph_check_at_ms: None, evidence: Object {"accepted": Object {"cancelled": Bool(false), "current_report_head": Bool(true), "holds_task": Bool(true), "revoked": Bool(false), "stopped": Bool(true)}, "checks": Array [], "delivery": Object {"policy": String("required"), "state": String("unpublished")}, "policy": Object {"digest": String("f1b6209299a2cdd819b918f91e8f9d7039521ebf02d22aeb3d2f1e80f129701f"), "id": String("native-test-policy"), "version": String("1")}, "policy_actor": String("aq.settlement.default-policy@1"), "report": Object {"digest": String("0f85d6ab8ff2a04a547c2f22903a61a1acf252bcc92fa0d2e52898315263ef64"), "id": String("aq.result-record/7037c025-2f7b-4611-bab3-c8d2d6c8e97e"), "version": String("1")}, "source": Object {"changed": Bool(true), "checkpoint": String("0b3ee9ffc55210ecc43927d466addc7b8f3a6280"), "operation_id": String("923ab847-86aa-4b50-a452-3ac8817776e1")}} }
+REAL_RECOVERY admission_status=409 Conflict refusal=None
+
+thread 'native_offers::retained_real_git::supervisor_recovers_retained_patch_and_fast_forwards_once' (39684) panicked at crates/aq-server/tests/it_native/native_offers/retained_real_git.rs:302:5:
+assertion `left == right` failed: {"body":{"code":"conflict","operation_id":null,"schema_version":1},"kind":"failure"}
+  left: 409
+ right: 200
+SOURCE_RETENTION_OWNER_DRAINED group=39997
+test native_offers::retained_real_git::supervisor_recovers_retained_patch_and_fast_forwards_once ... FAILED
+
+failures:
+
+failures:
+    native_offers::retained_real_git::supervisor_recovers_retained_patch_and_fast_forwards_once
+    native_offers::retained_real_git::supervisor_recovery_conflict_preserves_original_and_main
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 544 filtered out; finished in 50.16s
+
+error: test failed, to rerun pass `-p aq-server --test it_native`

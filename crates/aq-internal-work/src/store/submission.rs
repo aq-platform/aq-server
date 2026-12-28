@@ -151,6 +151,10 @@ impl Queue<'_> {
             failure,
         } = admission;
         request.validate()?;
+        if let Some(agent) = &request.agent {
+            let mut conn = pool.acquire().await?;
+            agent.check_size(&aq_role_settings::authoring_limits(&mut conn).await?.0)?;
+        }
         let deadline_at_ms = now_ms + request.deadline_ms as i64;
         let failed = failure.is_some();
         sqlx::query(

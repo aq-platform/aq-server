@@ -1,0 +1,23 @@
+{
+  "id": "research-parser",
+  "binding": "aq.research.parser",
+  "scope": "project",
+  "purpose": "Run a research loop that makes the parser faster",
+  "commands": [
+    "research.batch.start",
+    "research.loop.stop",
+    "research.policy.revise",
+    "research.round.start"
+  ],
+  "events": [
+    "aq.research.round_started"
+  ],
+  "capabilities": [
+    "operation.get",
+    "research.batch.start",
+    "research.loop.stop",
+    "research.policy.revise",
+    "research.round.start"
+  ],
+  "facts_version": "research-parser-1"
+}

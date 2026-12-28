@@ -45,7 +45,9 @@ fn archive_verification_recomputes_both_harnesses_and_refuses_tampering() {
 }
 #[test]
 fn authorize_and_refuse_wrong_parser_cli_revision_and_synthetic_transcript() {
-    let release = release();
+    // The cumulative Codex path; the pinned worker's per-call path has its own tests.
+    let mut release = release();
+    release.parsers.get_mut("codex").unwrap().counter_basis = "native_cumulative".into();
     for harness in ["codex", "claude"] {
         let (record, transcript) = qualification(&release, harness);
         let selected = BTreeSet::from([record["cli"]["version"].as_str().unwrap().to_owned()]);
@@ -130,8 +132,9 @@ fn runtime_merge_preserves_legacy_priority_and_refuses_category_claim() {
 }
 #[test]
 fn verify_fresh_requires_usage_model_basis_unknown_reasons_and_accounting() {
-    let release = release();
-    let cap = &release.parsers["codex"];
+    let mut cap = release().parsers["codex"].clone();
+    cap.counter_basis = "native_cumulative".into();
+    let cap = &cap;
     let event = json!({"recorded_at_ms":100,"record":{"body":{"provenance":{"parser":cap.parser},"kind":{"kind":"usage","usage":{"call":{"model":"model-a"},"basis":{"kind":"cumulative"},"counters":{"input":{"kind":"unknown","reason":"absent"}}}}}},"accounting":{"kind":"contribution_recorded"}});
     assert_eq!(
         verify_events(std::slice::from_ref(&event), cap, 100)["verdict"],

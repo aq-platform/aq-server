@@ -1,6 +1,7 @@
 -- Only current claims and current gates. Old delivery decisions survive
 -- release, so selecting all historical "held" decisions resurrects old work.
-WITH gates AS (
+-- Evaluate historical candidates once across all enabled projects.
+WITH gates AS MATERIALIZED (
     SELECT project_id, task_id, comment_id AS identity, reason,
            (extract(epoch FROM held_at)*1000)::bigint AS since_ms,
            attempt_id, 0 AS priority
@@ -17,23 +18,13 @@ WITH gates AS (
     LEFT JOIN delivery_decisions d ON d.result_id=r.report_id
     WHERE a.holds_task AND (d.decision IS NULL OR d.decision='held')
     UNION ALL
-    SELECT f.project_id,f.task_id,f.task_id,f.refusal->>'code',f.recorded_at_ms,NULL,2
+    SELECT f.project_id,f.task_id,f.task_id,f.refusal->>'code',f.recorded_at_ms,NULL,
+           CASE WHEN f.refusal->>'code'='node_opencode_route_unavailable' THEN 5 ELSE 2 END
     FROM task_offer_refusals f
     WHERE NOT EXISTS(SELECT FROM execution_attempts a WHERE a.task_id=f.task_id AND a.holds_task)
-    UNION ALL
-    -- Candidate only. A past failure never establishes a current gate.
-    -- Prefer a live hold and never borrow a newer attempt's receipts.
-    (SELECT DISTINCT ON (w.project_id,a.task_id) w.project_id,a.task_id,w.operation_id,
-           'reconciled_receipts_draft_dependency',w.requested_at_ms,a.attempt_id,3
-    FROM worker_receipt_recoveries w
-    JOIN execution_attempts a ON a.attempt_id=(w.target->>'expected_attempt_id')::uuid
-    JOIN profiled_result_heads rh USING (attempt_id)
-    JOIN delivery_pushed_results p USING (attempt_id,report_id)
-    WHERE w.unavailable_reason IS NOT NULL AND w.result IS NULL
-      AND NOT EXISTS(SELECT FROM execution_attempts x WHERE x.task_id=a.task_id AND x.holds_task)
-    ORDER BY w.project_id,a.task_id,w.requested_at_ms DESC,w.operation_id)
 )
-SELECT DISTINCT ON (g.task_id) g.project_id, g.task_id, g.identity, g.since_ms,
+-- The caller selects the first validated candidate per task in priority order.
+SELECT g.project_id, g.task_id, g.identity, g.since_ms,
        g.attempt_id, r.report_id, b.revision,
        CASE WHEN m.operation_id IS NOT NULL AND s.reason='graph_version_conflict'
                  THEN 'merged_graph_version_conflict'

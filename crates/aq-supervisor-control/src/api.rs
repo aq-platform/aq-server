@@ -202,12 +202,6 @@ async fn control(
     if let Some(receipt) = replay_control(&mut tx, v.operation_id, actor, &request).await? {
         return Ok(Json(receipt));
     }
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM supervisor_control_operations")
-        .fetch_one(&mut *tx)
-        .await?;
-    if count >= 4096 {
-        return Err(conflict("Supervisor control history needs maintenance"));
-    }
     let current = sqlx::query(
         "SELECT revision,profile FROM supervisor_controls WHERE conversation_id=$1 FOR UPDATE",
     )

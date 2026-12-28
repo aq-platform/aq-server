@@ -33,7 +33,9 @@ from typing import NamedTuple
 HELPER = os.environ.get("AQ_STACK_HELPER_ID", "aq.host/aq-session-host")
 COMPOSITE = "aq.claude-result-local-adapter"
 CODEX_COMPOSITE = "aq.codex-docker-result-local-adapter"
-INVENTORY = os.environ.get("AQ_STACK_INVENTORY_ID", "aq.scoped-material-presence-qualification")
+# profiled.py names it PRESENCE_QUALIFICATION_PREFIX + PROFILE; the namespace needs a suffix.
+INVENTORY = os.environ.get("AQ_STACK_INVENTORY_ID",
+                           "aq.scoped-material-presence-qualification/claude-docker-local-result-local-v1")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 
 

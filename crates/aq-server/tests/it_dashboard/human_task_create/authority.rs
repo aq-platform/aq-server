@@ -27,15 +27,13 @@ impl Scenario {
         assert_eq!(code, StatusCode::ACCEPTED, "{leased}");
         assert_eq!(leased["recovery"]["reason"], "dispatch_in_progress");
         assert_eq!(self.trace.count(), before);
-        tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            sqlx::query("UPDATE users SET role='viewer' WHERE id=$1")
-                .bind(self.f.actor)
-                .execute(&self.pool),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        // The dispatch stays parked until `release`: an update that waited
+        // for a lock it held would never return.
+        sqlx::query("UPDATE users SET role='viewer' WHERE id=$1")
+            .bind(self.f.actor)
+            .execute(&self.pool)
+            .await
+            .unwrap();
         self.trace.release.notify_one();
         let (code, withheld) = pending.await.unwrap();
         assert_eq!(code, StatusCode::CONFLICT, "{withheld}");

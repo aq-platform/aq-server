@@ -34,6 +34,15 @@ pub enum OutputError {
         field: &'static str,
         expected: &'static str,
     },
+    /// Reading the file, before any parse.
+    #[error("the task has no pushed commit")]
+    NotPushed,
+    #[error("the task's pushed commit has no output file")]
+    NotFound,
+    #[error("the output file is over the read limit of {limit} bytes")]
+    OverLimit { limit: u64 },
+    #[error("the output file could not be read")]
+    Unavailable,
 }
 
 pub fn parse_items(bytes: &[u8]) -> Result<Vec<Value>, OutputError> {

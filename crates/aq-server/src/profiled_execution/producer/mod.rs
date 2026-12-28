@@ -3,11 +3,14 @@
 pub mod api;
 mod artifacts;
 mod build;
+pub(crate) use build::task_criteria;
 mod compose;
 pub(crate) mod fairness;
 use super::native_offer::observation;
 
 mod publication;
+#[cfg(feature = "project_environments")]
+mod qualification;
 mod redelivery;
 mod result_startup;
 mod startup;

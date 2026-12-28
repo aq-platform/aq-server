@@ -29,7 +29,7 @@ pub(super) fn bytes(v: &impl Serialize) -> Result<Vec<u8>> {
 pub(super) fn hash(v: &impl Serialize) -> Result<String> {
     Ok(Digest::of(&bytes(v)?).as_str().into())
 }
-pub(super) fn reference(id: String, v: &impl Serialize) -> Result<ArtifactRef> {
+pub(crate) fn reference(id: String, v: &impl Serialize) -> Result<ArtifactRef> {
     Ok(ArtifactRef {
         id: Text::new(id).map_err(|_| AppError::Internal)?,
         version: Text::new("1").map_err(|_| AppError::Internal)?,

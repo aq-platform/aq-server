@@ -5,12 +5,16 @@
 //! finished rows of a namespace generation; one pass deletes at most
 //! `delete_batch` older ones. Rows of work in progress never match: pending,
 //! held or unknown rows, running operations, unanswered decisions, unexpired
-//! scans, unsent notifications, open finding episodes. The aq-server drive quantum runs one
-//! statement per quantum, in turn.
+//! scans, unsent notifications, open finding episodes. The aq-server drive
+//! runs one statement after each quantum, in turn, outside the driver gate
+//! that admits and ticks runs; a pass's failure never reads as the quantum's
+//! capacity being exhausted (task 38ec75aa). [`Report`] keeps the last pass
+//! of each table for `playbook.status`.
 //!
 //! Each statement binds `$1` namespace id, `$2` generation, `$3`
 //! keep_finished, `$4` delete_batch and `$5` the server clock (ms).
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// `[playbooks.retention]`; defaults keep 10,000 finished rows per table and
 /// delete at most 500 per pass.
@@ -62,19 +66,34 @@ pub const TABLES: [(&str, &str); 9] = [
     // for the result (reconcile after a lost acknowledgement). Also never one
     // whose operation is still running, nor an accepted review decision
     // (handle and subject) not yet final and copied.
+    //
+    // A pass skips the newest keep_finished finished effects in the index
+    // (migration 0344), takes the next delete_batch, newest first, and
+    // deletes those of them that nothing above keeps. It reads about
+    // keep_finished index entries and checks at most delete_batch effects,
+    // however many are kept or wait to be deleted. It used to check every
+    // finished effect of the generation before the OFFSET, so on a delivery
+    // backlog a pass ran past the bridge's 2 s statement timeout, deleted
+    // nothing and the next one was slower (task 38ec75aa). A kept effect among
+    // the newest keep_finished counts towards them.
     (
         "playbook_effects",
         "DELETE FROM playbook_effects WHERE (namespace_id,generation,intent_id) IN (\
-         SELECT e.namespace_id,e.generation,e.intent_id FROM playbook_effects e \
-         WHERE e.namespace_id=$1 AND e.generation=$2 AND e.status<>'pending' \
-         AND playbook_run_finished($1,$2,e.run_id) \
+         SELECT e.namespace_id,e.generation,e.intent_id FROM (\
+         SELECT f.namespace_id,f.generation,f.intent_id,f.run_id,f.status,f.command_name,f.receipt FROM playbook_effects f \
+         WHERE f.namespace_id=$1 AND f.generation=$2 AND f.status<>'pending' \
+         AND (f.created_at_ms,f.intent_id)<=(SELECT c.created_at_ms,c.intent_id FROM playbook_effects c \
+          WHERE c.namespace_id=$1 AND c.generation=$2 AND c.status<>'pending' \
+          ORDER BY c.created_at_ms DESC,c.intent_id DESC OFFSET $3 LIMIT 1) \
+         ORDER BY f.created_at_ms DESC,f.intent_id DESC LIMIT $4) e \
+         WHERE playbook_run_finished($1,$2,e.run_id) \
          AND NOT EXISTS(SELECT 1 FROM playbook_host_operations o WHERE o.namespace_id=e.namespace_id \
           AND o.generation=e.generation AND o.intent_id=e.intent_id AND o.status='running') \
          AND (e.status<>'accepted' OR e.command_name<>'decision.request' OR e.receipt->'subject' IS NULL \
           OR (EXISTS(SELECT 1 FROM human_decision_finality f WHERE f.decision_id=(e.receipt->>'handle')::uuid) \
           AND NOT EXISTS(SELECT 1 FROM review_owner_outbox r \
-           WHERE r.decision_id=(e.receipt->>'handle')::uuid AND NOT r.acknowledged))) \
-         ORDER BY e.created_at_ms DESC,e.intent_id DESC OFFSET $3 LIMIT $4) AND $5::bigint>0",
+           WHERE r.decision_id=(e.receipt->>'handle')::uuid AND NOT r.acknowledged)))) \
+         AND $5::bigint>0",
     ),
     (
         "playbook_cancellations",
@@ -88,13 +107,27 @@ pub const TABLES: [(&str, &str); 9] = [
         // is kept for good: deleting it violated their foreign keys, so every
         // pass of this table failed with playbook_storage_unknown and nothing
         // was deleted (task 5d1e2f30).
-        "DELETE FROM playbook_host_operations WHERE operation_id IN (SELECT o.operation_id FROM playbook_host_operations o WHERE o.namespace_id=$1 AND o.generation=$2 AND o.status<>'running' AND NOT EXISTS(SELECT 1 FROM playbook_effects e WHERE e.namespace_id=o.namespace_id AND e.generation=o.generation AND e.intent_id=o.intent_id AND NOT playbook_run_finished($1,$2,e.run_id)) \
+        //
+        // A pass skips the newest keep_finished finished operations in the
+        // index (migration 0314), takes the next delete_batch, newest first,
+        // and deletes those of them that nothing above keeps. It reads about
+        // keep_finished index entries and checks at most delete_batch
+        // operations, however many are kept or wait to be deleted. It used to
+        // check every operation and effect of the generation first: 3.7 s at
+        // 60,000 operations, past the bridge's 2 s statement timeout, so a
+        // pass deleted nothing and the next one was slower (task 90800000).
+        // A kept operation among the newest keep_finished counts towards them.
+        "DELETE FROM playbook_host_operations WHERE operation_id IN (SELECT o.operation_id FROM (\
+         SELECT f.operation_id,f.namespace_id,f.generation,f.intent_id FROM playbook_host_operations f WHERE f.namespace_id=$1 AND f.generation=$2 AND f.status<>'running' \
+         AND (COALESCE(f.completed_at_ms,-1),f.operation_id)<=(SELECT COALESCE(c.completed_at_ms,-1),c.operation_id FROM playbook_host_operations c WHERE c.namespace_id=$1 AND c.generation=$2 AND c.status<>'running' ORDER BY COALESCE(c.completed_at_ms,-1) DESC,c.operation_id DESC OFFSET $3 LIMIT 1) \
+         ORDER BY COALESCE(f.completed_at_ms,-1) DESC,f.operation_id DESC LIMIT $4) o \
+         WHERE NOT EXISTS(SELECT 1 FROM playbook_effects e WHERE e.namespace_id=o.namespace_id AND e.generation=o.generation AND e.intent_id=o.intent_id AND NOT playbook_run_finished($1,$2,e.run_id)) \
          AND NOT EXISTS(SELECT 1 FROM retained_publication_dispatches r WHERE r.operation_id=o.operation_id) \
          AND NOT EXISTS(SELECT 1 FROM retained_publication_recovery_requests r WHERE r.publication_operation_id=o.operation_id) \
          AND NOT EXISTS(SELECT 1 FROM retained_publication_recoveries r WHERE r.publication_operation_id=o.operation_id) \
          AND NOT EXISTS(SELECT 1 FROM retained_publication_redispatch_requests r WHERE r.publication_operation_id=o.operation_id) \
-         AND NOT EXISTS(SELECT 1 FROM retained_publication_redispatches r WHERE r.operation_id=o.operation_id OR r.previous_operation_id=o.operation_id) \
-         ORDER BY o.completed_at_ms DESC NULLS LAST,o.operation_id DESC OFFSET $3 LIMIT $4) AND $5::bigint>0",
+         AND NOT EXISTS(SELECT 1 FROM retained_publication_redispatches r WHERE r.operation_id=o.operation_id OR r.previous_operation_id=o.operation_id)) \
+         AND $5::bigint>0",
     ),
     // Health scans once reconciled or expired (an expired scan cannot be).
     (
@@ -120,9 +153,117 @@ pub const TABLES: [(&str, &str); 9] = [
     ),
 ];
 
+/// One table's passes, for an operator (`playbook.status`): the last pass's
+/// start, duration, rows deleted and failure, and the totals since start.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct TablePasses {
+    /// When the last pass started (server clock, ms).
+    pub last_at_ms: i64,
+    pub last_duration_ms: u64,
+    pub last_deleted: u64,
+    /// Why the last pass failed (the table and the storage's identity of the
+    /// failure, never row contents); `None` when it succeeded.
+    pub last_error: Option<String>,
+    pub passes: u64,
+    pub failures: u64,
+    pub deleted: u64,
+    /// The longest pass since start.
+    pub max_duration_ms: u64,
+}
+/// The rolling deletion as the drive ran it: one entry per table it has
+/// passed over, and the table of the last pass.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Report {
+    pub last_table: Option<&'static str>,
+    pub tables: BTreeMap<&'static str, TablePasses>,
+}
+impl Report {
+    /// Records one pass of `table`, started at `at_ms`, that took `duration`
+    /// and deleted rows or failed.
+    pub fn record(
+        &mut self,
+        table: &'static str,
+        at_ms: i64,
+        duration: std::time::Duration,
+        outcome: Result<u64, String>,
+    ) {
+        let ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        let passes = self.tables.entry(table).or_default();
+        passes.last_at_ms = at_ms;
+        passes.last_duration_ms = ms;
+        passes.passes = passes.passes.saturating_add(1);
+        passes.max_duration_ms = passes.max_duration_ms.max(ms);
+        match outcome {
+            Ok(deleted) => {
+                passes.last_deleted = deleted;
+                passes.last_error = None;
+                passes.deleted = passes.deleted.saturating_add(deleted);
+            }
+            Err(error) => {
+                passes.last_deleted = 0;
+                passes.last_error = Some(error);
+                passes.failures = passes.failures.saturating_add(1);
+            }
+        }
+        self.last_table = Some(table);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_report_keeps_each_tables_last_pass_and_its_totals() {
+        let mut report = Report::default();
+        let ms = std::time::Duration::from_millis;
+        report.record("playbook_effects", 10, ms(2_000), Err("timeout".into()));
+        report.record("playbook_outbox", 11, ms(3), Ok(7));
+        report.record("playbook_effects", 12, ms(40), Ok(500));
+        assert_eq!(report.last_table, Some("playbook_effects"));
+        let effects = &report.tables["playbook_effects"];
+        assert_eq!(
+            effects,
+            &TablePasses {
+                last_at_ms: 12,
+                last_duration_ms: 40,
+                last_deleted: 500,
+                last_error: None,
+                passes: 2,
+                failures: 1,
+                deleted: 500,
+                max_duration_ms: 2_000,
+            }
+        );
+        assert_eq!(report.tables["playbook_outbox"].deleted, 7);
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["tables"]["playbook_effects"]["last_duration_ms"], 40);
+    }
+    /// Task 38ec75aa: the effect pass must not check every finished effect
+    /// before it skips the newest keep_finished. It finds where they end in
+    /// the retention index and checks one batch after them; the per-row
+    /// checks (`playbook_run_finished` and the exclusions) apply to that
+    /// batch only. The plan bound is
+    /// `it_playbook::playbook_bridge::effect_retention`.
+    #[test]
+    fn the_effect_pass_checks_one_batch_after_the_newest_keep_finished() {
+        let (_, sql) = TABLES
+            .iter()
+            .find(|(table, _)| *table == "playbook_effects")
+            .unwrap();
+        let batch = sql.find("LIMIT $4) e").expect("a bounded batch");
+        let finished = sql.find("playbook_run_finished").unwrap();
+        assert!(batch < finished, "{sql}");
+        assert!(sql.contains("OFFSET $3 LIMIT 1"), "{sql}");
+        for kept in [
+            "o.status='running'",
+            "human_decision_finality",
+            "NOT r.acknowledged",
+            "e.status<>'accepted'",
+        ] {
+            let at = sql.find(kept).unwrap_or_else(|| panic!("{kept}"));
+            assert!(at > batch, "{kept} must apply to the batch");
+        }
+    }
     #[test]
     fn retention_defaults_to_10000_and_500_and_refuses_zero() {
         let parsed: Retention = serde_json::from_str("{}").unwrap();

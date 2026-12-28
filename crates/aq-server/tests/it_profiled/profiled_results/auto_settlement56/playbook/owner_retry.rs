@@ -57,6 +57,72 @@ async fn owner_retry_proves_the_pushed_source_and_effects_of_a_failed_policy_hol
     assert!(env.holds_task().await);
 }
 
+/// Self-repair P25: `task.retry` on a result delivery holds starts no agent.
+/// It marks the hold so the next delivery pass announces the result again and
+/// the delivery document decides from its current facts.
+#[tokio::test]
+async fn retry_of_a_held_result_reruns_delivery_and_starts_no_agent() {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let env = Box::pin(held_retry_env(
+        aq_admission::transport::ProcessOutcome::Failed,
+    ))
+    .await;
+    let task = env.f.selection.lineage.task_id;
+    let project = env.f.selection.lineage.project_id;
+    let pool = env.f.db.pool().await;
+    sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,detail,decided_at_ms,facts_digest)
+        VALUES($1,$2,'held','needs_input','The agent needs the API key name.',$3,'held-under')")
+        .bind(env.report.report_id).bind(task).bind(NOW as i64).execute(&pool).await.unwrap();
+    let attempts = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM execution_attempts WHERE task_id=$1")
+            .bind(task)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let before = attempts().await;
+    let operation = Uuid::new_v4();
+    let version = env.expected_version.to_string();
+    let action = json!({"operation_id":operation,"kind":"task.retry",
+        "subject":{"type":"task","id":task,"revision":version},"expected_versions":{"task":version},
+        "payload":{"operation_id":operation,"project_id":project,"expected_version":version}});
+    let response = aq_server::build_admin_router(env.f.state.clone())
+        .oneshot(
+            axum::http::Request::post("/api/v1/actions")
+                .header("x-aq-dev-email", "owner@localhost")
+                .header("x-aq-request", "1")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(action.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
+    assert!(body.to_string().contains("delivery_rerun"), "{body}");
+    let (decision, reason, digest, retried): (String, String, Option<String>, Option<i64>) =
+        sqlx::query_as(
+            "SELECT decision,reason,facts_digest,retried_at_ms FROM delivery_decisions WHERE result_id=$1",
+        )
+        .bind(env.report.report_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        (decision.as_str(), reason.as_str(), digest.as_deref()),
+        ("held", "needs_input", Some("")),
+        "held until delivery decides again"
+    );
+    // Task d5ee42e1: the rerun records the retry, so that a check wait of the
+    // rerun merges current main under checks that failed before main moved.
+    assert!(retried.is_some_and(|at| at > 0), "{retried:?}");
+    assert_eq!(attempts().await, before, "no agent starts");
+    assert!(env.holds_task().await);
+}
+
 #[tokio::test]
 async fn graph_conflict_reconciles_and_the_original_owner_retry_can_replace_it() {
     use http_body_util::BodyExt;
@@ -140,6 +206,70 @@ async fn graph_conflict_reconciles_and_the_original_owner_retry_can_replace_it()
         env.writes.load(Ordering::SeqCst),
         1,
         "no stale Graph replay"
+    );
+}
+
+#[tokio::test]
+async fn owner_retry_of_conflict_and_exhausted_lineage_releases_retained_source() {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let h = RetryHistory::new().await;
+    let project = h.env.f.selection.lineage.project_id;
+    super::super::replacement::seed_native_offer_clock(&h.pool, h.attempt).await;
+    h.seed_pinned_export(project).await;
+    sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'held','policy',$3)")
+        .bind(h.result).bind(h.task).bind(NOW as i64).execute(&h.pool).await.unwrap();
+    sqlx::query("INSERT INTO task_holds(comment_id,task_id,attempts,project_id,reason,attempt_id,comment_body,held_at) VALUES($1,$2,1,$3,'lineage_retry_budget_exhausted',$4,'held for owner',now())")
+        .bind(Uuid::new_v4()).bind(h.task).bind(project).bind(h.attempt).execute(&h.pool).await.unwrap();
+    h.record("pull_request.await_checks", "conflict", h.result)
+        .await;
+    assert!(h.env.holds_task().await);
+    let operation = Uuid::new_v4();
+    let version = h.env.expected_version.to_string();
+    let action = json!({"operation_id":operation,"kind":"task.retry","reason":"Repair the retained branch conflict",
+        "subject":{"type":"task","id":h.task,"revision":version},"expected_versions":{"task":version},
+        "payload":{"operation_id":operation,"project_id":project,"expected_version":version}});
+    let response = aq_server::build_admin_router(h.env.f.state.clone())
+        .oneshot(
+            axum::http::Request::post("/api/v1/actions")
+                .header("x-aq-dev-email", "owner@localhost")
+                .header("x-aq-request", "1")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(action.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
+    assert!(body.to_string().contains("replacement_release"), "{body}");
+    assert!(!body.to_string().contains("delivery_rerun"), "{body}");
+    assert!(!h.env.holds_task().await);
+    let retained: String = sqlx::query_scalar(
+        "SELECT state#>>'{retention,kind}' FROM profiled_authority_hot WHERE attempt_id=$1",
+    )
+    .bind(h.attempt)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(retained, "retained");
+    let pushed = aq_delivery::git_grant::pushed_of(&h.pool, h.result)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pushed.head, "4".repeat(40));
+    assert_ne!(pushed.head, h.env.f.profiled.source.base.hex);
+    let mut fact = serde_json::to_value(pushed).unwrap();
+    fact.sort_all_objects();
+    let digest = aq_admission::Digest::of(&serde_json::to_vec(&fact).unwrap());
+    let released_digest: String = sqlx::query_scalar(
+        "SELECT retained_source_receipt_digest FROM profiled_replacement_releases WHERE attempt_id=$1"
+    ).bind(h.attempt).fetch_one(&h.pool).await.unwrap();
+    assert_eq!(
+        released_digest,
+        digest.as_str(),
+        "release pins the retained task head, not the original base"
     );
 }
 
@@ -1130,5 +1260,65 @@ async fn a_checks_failed_return_posts_what_the_failed_checks_showed() {
     );
 }
 
+/// Task d5ee42e1: a retried result whose merge of current main conflicted is
+/// returned with a task comment that names main's head, the retained commit
+/// and the conflicting paths, for the next attempt. Once per result.
+#[tokio::test]
+async fn a_stale_checks_conflict_return_posts_the_conflicting_paths() {
+    let env = Box::pin(held_retry_env(
+        aq_admission::transport::ProcessOutcome::Failed,
+    ))
+    .await;
+    let history = RetryHistory::of(env).await;
+    let thread = aq_task_comments::Thread {
+        project_id: history.env.f.selection.lineage.project_id,
+        task_id: history.task,
+    };
+    let wait = history
+        .record("pull_request.await_checks", "conflict", history.result)
+        .await;
+    let main = "5".repeat(40);
+    let detail = format!(
+        "Required checks (lint) failed on {}, which lacks main head {main}. Conflicting paths: src/lib.rs, docs/a.md.",
+        "4".repeat(40)
+    );
+    sqlx::query("UPDATE playbook_host_operations SET request=request||jsonb_build_object('answer_note',$2::text) WHERE operation_id=$1")
+        .bind(wait)
+        .bind(format!("{}: {detail}", aq_delivery::commands::STALE_CHECKS_CONFLICT))
+        .execute(&history.pool)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            super::send_back(&history.env, "merge_conflict").await,
+            Settled::Returned
+        );
+    }
+    let (comments, _) = aq_task_comments::list(&history.pool, thread, None, 20)
+        .await
+        .unwrap();
+    let posted: Vec<_> = (comments.iter())
+        .filter(|c| (c.body.as_deref()).is_some_and(|b| b.contains("does not merge")))
+        .collect();
+    assert_eq!(posted.len(), 1, "{comments:?}");
+    let body = posted[0].body.as_deref().unwrap();
+    for shown in [
+        "src/lib.rs, docs/a.md",
+        main.as_str(),
+        &"4".repeat(40),
+        &history.result.to_string(),
+    ] {
+        assert!(body.contains(shown), "{shown} not in {body}");
+    }
+    assert_eq!(
+        posted[0].author,
+        aq_task_comments::Author::System {
+            component: "aq.swarm".into()
+        }
+    );
+}
+
 #[path = "owner_retry/failed_checkpoint.rs"]
 mod failed_checkpoint;
+#[path = "owner_retry/offline_holder.rs"]
+mod offline_holder;

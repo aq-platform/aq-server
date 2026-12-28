@@ -210,42 +210,31 @@ pub(crate) async fn deliver(state: &AppState) -> Result<(), AppError> {
         && row.get::<Option<String>, _>("source_receipt").is_none()
         && row
             .get::<Option<i64>, _>("report_recorded_at_ms")
-            .is_some_and(|at| {
-                now_ms.saturating_sub(at)
-                    >= crate::profiled_execution::disposition::SOURCE_RECONCILE_MS
-            });
-    let source_expired = source_overdue && row.get::<bool, _>("source_interrupted");
+            .zip(crate::profiled_execution::disposition::reconcile_window_ms(state).await?)
+            .is_some_and(|(at, window)| now_ms.saturating_sub(at) >= window);
+    // The stopped-attempt settlement's typed outcome: aq-git did not show the
+    // task branch within its verification bound, so the server's own check no
+    // longer owns the source and the lineage is the supervisor's decision.
+    let source_not_found = still_current && row.get::<bool, _>("source_not_found");
+    let source_expired =
+        (source_overdue && row.get::<bool, _>("source_interrupted")) || source_not_found;
     let revision = row.get::<Option<String>, _>("report_revision");
-    let mut evidence = json!({
+    let evidence = json!({
         "report_id": report, "report_revision": revision,
-        "source_disposition": source_expired.then_some("source_unavailable"),
+        "source_disposition": if source_not_found {
+            Some("source_not_found")
+        } else {
+            source_expired.then_some("source_unavailable")
+        },
         "authority_revision": row.get::<Option<i64>, _>("authority_revision"),
         "stop_receipt": row.get::<Option<String>, _>("stop_receipt"),
         "source_receipt": row.get::<Option<String>, _>("source_receipt"),
         "effects_receipt": row.get::<Option<String>, _>("effects_receipt"),
         "delivery_pending": row.get::<bool, _>("delivery_pending"),
     });
-    // Escalate only the handoff. A timeout does not expire custody,
-    // settle the claim or grant any authority to retry.
-    let missed = source_overdue
-        && !source_expired
-        && blocker == Some("replacement_source_retention_unknown");
-    if missed {
-        let status = aq_manual_sessions::receipt_recovery::source_handoff(
-            pool,
-            check.attempt,
-            check.project,
-            now_ms,
-        )
-        .await
-        .map_err(crate::error::db)?;
-        evidence["source_handoff"] = json!(status);
-    }
     let plan = blocker.and_then(|code| {
         let owner_action = if source_expired {
             "source_unavailable"
-        } else if missed {
-            "missed_source_handoff"
         } else {
             code
         };
@@ -347,6 +336,7 @@ async fn finish(
             let body = format!(
                 "Recover held task {} in project {}. Attempt {}. {retry}Blocker {}. Owner {}. {} \
                  Evidence checked at {} ms: {}. Next check at {} ms. \
+                 Own resolution. Act on current evidence and verify progress. For longer work link a repair dependency. \
                  Use the existing exact owner answer or result feedback if present. \
                  Keep the current claim until the original evidence permits settlement or replacement.",
                 check.task,

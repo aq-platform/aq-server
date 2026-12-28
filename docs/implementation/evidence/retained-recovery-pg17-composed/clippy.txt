@@ -1,0 +1,4 @@
+CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo clippy -p aq-server --locked --features recovery-test-support --test it_native --test it_profiled -- -D warnings
+exit 0
+    Checking aq-server v0.1.0 (/aq/work/crates/aq-server)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 18.36s

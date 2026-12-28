@@ -583,8 +583,8 @@ async fn verified_replay(nested: bool) {
     #[cfg(feature = "scoped_playbooks")]
     {
         use aq_playbook_authoring::scoped_activations::binding;
-        // A listener on another project cannot consume this receipt. Leave
-        // it installed to check that restoring our assignment starts one run.
+        // A listener on another project cannot consume this receipt. The
+        // host reconciler can still settle verified delivery without a binding.
         let other = Uuid::new_v4();
         sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation)
                      VALUES($1,1,$2,1,'{}')")
@@ -608,7 +608,11 @@ async fn verified_replay(nested: bool) {
                 .await
                 .is_err()
         );
-        assert_eq!(report(&c, input.clone()).await["replay"]["state"], "queued");
+        assert_eq!(
+            report(&c, input.clone()).await["replay"]["state"],
+            "completed"
+        );
+        assert!(!c.env.holds_task().await);
         assert!(events(&c).await.is_empty());
         sqlx::query(
             "INSERT INTO scoped_playbook_settings(key,value) VALUES($1,to_jsonb('replay'::text))",
@@ -618,35 +622,54 @@ async fn verified_replay(nested: bool) {
         .await
         .unwrap();
     }
-    // The first eligible quantum durably fans out the event. Recover that same run
-    // after restarting the protected engine, with the result still held.
+    // A queued replay fans out once. Delivery settled without a binding must
+    // not create a run when that binding returns or the engine restarts.
     driver.quantum().await.unwrap();
     let announced = events(&c).await;
-    assert_eq!(
-        announced.len(),
-        1,
-        "accepted exact receipt must re-announce the original result"
-    );
-    assert_eq!(announced[0].1["runs"].as_array().unwrap().len(), 1);
     if cfg!(feature = "scoped_playbooks") {
-        assert_eq!(announced[0].1["project_id"], json!(c.id.project_id));
+        assert!(
+            announced.is_empty(),
+            "completed delivery needs no replay binding"
+        );
+        assert_eq!(
+            report(&c, input.clone()).await["replay"],
+            json!({"state":"completed","event_id":null})
+        );
+        assert!(!c.env.holds_task().await);
+    } else {
+        assert_eq!(
+            announced.len(),
+            1,
+            "the queued receipt re-announces the original result"
+        );
+        assert_eq!(announced[0].1["runs"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            report(&c, input.clone()).await["replay"],
+            json!({"state":"announced","event_id":announced[0].0})
+        );
+        assert!(c.env.holds_task().await);
     }
-    let status = report(&c, input.clone()).await;
-    assert_eq!(
-        status["replay"],
-        json!({"state":"announced","event_id":announced[0].0})
-    );
-    assert!(c.env.holds_task().await);
     driver.stop().await.unwrap();
     let driver = start_driver(service, &url).await;
     driver.recover().await.unwrap();
-    drive_delivery(&c, &driver).await;
+    if announced.is_empty() {
+        assert!(!c.env.holds_task().await);
+        check_graph_completion(&c.env);
+        let commands: i64 = sqlx::query_scalar("SELECT count(*) FROM playbook_host_operations WHERE request#>>'{result_ready,result_id}'=$1")
+            .bind(c.id.report_id.to_string()).fetch_one(&c.pool).await.unwrap();
+        assert_eq!(
+            commands, 0,
+            "native settlement must not dispatch a delivery run"
+        );
+    } else {
+        drive_delivery(&c, &driver).await;
+    }
 
     let finished = report(&c, input).await;
     assert_eq!(finished["receipt"], receipt["receipt"]);
     assert_eq!(
         finished["replay"],
-        json!({"state":"completed","event_id":announced[0].0})
+        json!({"state":"completed","event_id":announced.first().map(|(id, _)| *id)})
     );
     for _ in 0..3 {
         driver.quantum().await.unwrap();
@@ -885,3 +908,127 @@ async fn due_again(c: &Case, operation: Uuid) {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn verified_merge_replay_releases_a_historical_checks_conflict_once() {
+    let (c, service, url, reads) = Box::pin(setup()).await;
+    let id = &c.id;
+    let conflict = Uuid::new_v4();
+    let request = json!({"pull_request":32,"result_head":id.head,"check_target":c.target,
+        "result_ready":{"task_id":id.task_id,"project_id":id.project_id,
+            "attempt_id":id.attempt_id,"result_id":id.report_id}});
+    sqlx::query("INSERT INTO playbook_host_operations(operation_id,namespace_id,generation,intent_id,
+                    command_name,subject_id,subject_revision,request,status,output,created_at_ms,completed_at_ms)
+                 VALUES($1,$2,1,'old-checks','pull_request.await_checks',$3,0,$4,'conflict','{}',$5,$6)")
+        .bind(conflict).bind(service.namespace.namespace_id).bind(id.task_id.to_string())
+        .bind(request).bind(NOW as i64 - 2).bind(NOW as i64 - 1).execute(&c.pool).await.unwrap();
+    sqlx::query("UPDATE delivery_decisions SET reason='policy',detail='PR head changed during required checks' WHERE result_id=$1")
+        .bind(id.report_id).execute(&c.pool).await.unwrap();
+    let hold = Uuid::new_v4();
+    sqlx::query("INSERT INTO task_holds(comment_id,project_id,task_id,attempt_id,attempts,reason,comment_body,held_at)
+                 VALUES($1,$2,$3,$4,1,'delivery_policy_held','PR head changed',to_timestamp(1))")
+        .bind(hold).bind(id.project_id).bind(id.task_id).bind(id.attempt_id).execute(&c.pool).await.unwrap();
+    assert!(c.env.holds_task().await);
+    assert!(events(&c).await.is_empty());
+
+    let updated = "b".repeat(40);
+    let main = c.task_pull(&updated).merge_sha.unwrap();
+    let history = Scratch::new();
+    history.commit("base", &[("file", "before\n")]);
+    history.commit(&id.head, &[("file", "retained change\n")]);
+    history.commit(&updated, &[("other", "new from main\n")]);
+    history.commit(&main, &[]);
+    let Verdict::Merged(merged) = c.verify_at(&updated, &main, &history).await else {
+        panic!("protected main contains the retained change at the updated PR head")
+    };
+    assert_eq!(merged.fit, Fit::Updated);
+    assert_eq!(merged.required_checks, ["tests"]);
+    // Reuse the receipt recorded while the task was held, as on upgrade.
+    let op = Uuid::new_v4();
+    let receipt = c.record(op, &merged).await.unwrap();
+    let checks: (String, String) = sqlx::query_as(
+        "SELECT checks_state,checks_head FROM delivery_pull_requests WHERE task_id=$1 AND number=32",
+    )
+    .bind(id.task_id)
+    .fetch_one(&c.pool)
+    .await
+    .unwrap();
+    assert_eq!(checks, ("passed".into(), updated));
+    let driver = start_driver(service, &url).await;
+    activate(&c, &driver, false).await;
+    let input = params(&c, op);
+    let replay = report(&c, input.clone()).await;
+    assert_eq!(replay["receipt"], receipt);
+    assert_eq!(replay["replay"]["state"], "queued", "{replay}");
+
+    drive_delivery(&c, &driver).await;
+    let announced = events(&c).await;
+    assert_eq!(announced.len(), 1);
+    let completed = report(&c, input.clone()).await;
+    assert_eq!(
+        completed["replay"],
+        json!({"state":"completed","event_id":announced[0].0})
+    );
+    assert_eq!(report(&c, input).await, completed);
+    assert_eq!(
+        report(&c, params(&c, Uuid::new_v4())).await["receipt"],
+        receipt
+    );
+    assert_eq!(c.evidence().await, 1);
+    assert_eq!(events(&c).await, announced);
+    assert_eq!(c.env.writes.load(Ordering::SeqCst), 1);
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+    let (original, task_hold, merge): (Value, Value, Value) = sqlx::query_as(
+        "SELECT original_hold,original_task_hold,merge_evidence
+         FROM delivery_merge_resolutions WHERE result_id=$1",
+    )
+    .bind(id.report_id)
+    .fetch_one(&c.pool)
+    .await
+    .unwrap();
+    assert_eq!(original["reason"], "policy");
+    assert_eq!(original["detail"], "PR head changed during required checks");
+    assert_eq!(task_hold["comment_id"], json!(hold));
+    assert_eq!(merge["operation_id"], json!(op));
+    assert_eq!(merge["merge_sha"], main);
+    let (cleared, status): (bool, String) = sqlx::query_as(
+        "SELECT h.cleared_at IS NOT NULL,o.status FROM task_holds h,playbook_host_operations o
+         WHERE h.comment_id=$1 AND o.operation_id=$2",
+    )
+    .bind(hold)
+    .bind(conflict)
+    .fetch_one(&c.pool)
+    .await
+    .unwrap();
+    assert!(cleared);
+    assert_eq!(status, "conflict");
+    driver.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn verified_merge_report_completes_a_policy_held_result_without_a_playbook_run() {
+    let (c, _service, _url, reads) = Box::pin(setup()).await;
+    sqlx::query("UPDATE delivery_decisions SET reason='policy',detail='stale pre-merge conflict' WHERE result_id=$1")
+        .bind(c.id.report_id).execute(&c.pool).await.unwrap();
+    let input = params(&c, Uuid::new_v4());
+    let receipt = report(&c, input.clone()).await;
+    assert_eq!(receipt["replay"]["state"], "completed", "{receipt}");
+    assert!(!c.env.holds_task().await);
+    assert!(events(&c).await.is_empty());
+    assert_eq!(report(&c, input).await, receipt);
+    assert_eq!(c.env.writes.load(Ordering::SeqCst), 1);
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    let original: Value = sqlx::query_scalar(
+        "SELECT original_hold FROM delivery_merge_resolutions WHERE result_id=$1",
+    )
+    .bind(c.id.report_id)
+    .fetch_one(&c.pool)
+    .await
+    .unwrap();
+    assert_eq!(original["reason"], "policy");
+    assert_eq!(original["detail"], "stale pre-merge conflict");
+}
+
+#[path = "exhausted_budget.rs"]
+mod exhausted_budget;

@@ -67,8 +67,12 @@ pub enum Intent {
     },
     Notify,
     Stop,
+    /// `hold` means the lineage's replacement ceiling is spent: the stop also
+    /// quarantines. Otherwise the stopped attempt is replaced like any other.
     SilenceStop {
         ordinal: u32,
+        #[serde(default)]
+        hold: bool,
     },
     Replace,
     Quarantine {
@@ -90,7 +94,7 @@ impl Intent {
         match self {
             Self::MonitoringIncident { ordinal }
             | Self::Nudge { ordinal, .. }
-            | Self::SilenceStop { ordinal } => *ordinal,
+            | Self::SilenceStop { ordinal, .. } => *ordinal,
             _ => 1,
         }
     }
@@ -220,8 +224,10 @@ pub fn step(
     if blocker.is_some() {
         return (ep, None);
     }
-    if evidence.explanation == Some(Explanation::SignalMissing) {
-        let intent = explain(&mut ep, Explanation::SignalMissing, now);
+    if let Some(explanation @ (Explanation::SignalMissing | Explanation::TelemetryIngressRefused)) =
+        evidence.explanation
+    {
+        let intent = explain(&mut ep, explanation, now);
         return (ep, intent);
     }
     if !ep.rung.is_recovering()
@@ -232,7 +238,8 @@ pub fn step(
         ep.silence_checks += 1;
         ep.explanation = Some(Explanation::SessionSilent);
         let ordinal = ep.silence_checks + 1; // ordinal 1 belongs to the ordinary stop
-        return (ep, Some(Intent::SilenceStop { ordinal }));
+        let hold = ceiling_reached(&ep, policy);
+        return (ep, Some(Intent::SilenceStop { ordinal, hold }));
     }
     // Missing telemetry holds progress-based recovery already under way.
     if evidence.explanation == Some(Explanation::ObservationsUnavailable) {
@@ -292,7 +299,7 @@ fn quiet_step(
     now: u64,
 ) -> Option<Intent> {
     let quiet = now.saturating_sub(ep.quiet_since());
-    if quiet < policy.evidence_window_ms {
+    if policy.evidence_window_ms == 0 || quiet < policy.evidence_window_ms {
         ep.enter(Rung::Observing, now);
         return None;
     }
@@ -304,8 +311,8 @@ fn quiet_step(
         return None;
     }
     if ep.rung == Rung::Notified {
-        let intent = (now - ep.rung_since_ms >= policy.notify_grace_ms).then_some(Intent::Stop);
-        return intent;
+        let due = policy.notify_grace_ms != 0 && now - ep.rung_since_ms >= policy.notify_grace_ms;
+        return due.then_some(Intent::Stop);
     }
     nudge_or_notify(ep, evidence.input, policy, now)
 }
@@ -316,7 +323,8 @@ fn nudge_or_notify(
     policy: &ExecutionPolicy,
     now: u64,
 ) -> Option<Intent> {
-    let escalate = ep.nudges >= policy.nudge_limit || ep.deferrals >= policy.max_deferrals;
+    let escalate = ep.nudges >= policy.nudge_limit
+        || (policy.max_deferrals != 0 && ep.deferrals >= policy.max_deferrals);
     if !escalate {
         let due = ep.last_nudge_ms.is_none_or(|last| {
             let backoff = policy.nudge_backoff_ms << ep.nudges.saturating_sub(1).min(16);
@@ -340,6 +348,10 @@ fn nudge_or_notify(
     Some(Intent::Notify)
 }
 
+fn ceiling_reached(ep: &Episode, policy: &ExecutionPolicy) -> bool {
+    policy.replacement_ceiling != 0 && ep.lineage_replacements >= policy.replacement_ceiling
+}
+
 fn stopping(
     ep: Episode,
     evidence: &Evidence,
@@ -348,14 +360,14 @@ fn stopping(
 ) -> (Episode, Option<Intent>) {
     let requested = ep.stop_requested_ms.unwrap_or(ep.rung_since_ms);
     let intent = if evidence.stop_confirmed {
-        Some(if ep.lineage_replacements >= policy.replacement_ceiling {
+        Some(if ceiling_reached(&ep, policy) {
             Intent::Quarantine {
                 reason: "replacement_ceiling_reached".into(),
             }
         } else {
             Intent::Replace
         })
-    } else if now - requested >= policy.stop_confirm_ms {
+    } else if policy.stop_confirm_ms != 0 && now - requested >= policy.stop_confirm_ms {
         Some(Intent::Quarantine {
             reason: "stop_uncertain".into(),
         })
@@ -389,10 +401,16 @@ pub fn apply(ep: &mut Episode, intent: &Intent, outcome: &Outcome, now: u64) {
             ep.explanation = None;
             ep.enter(Rung::Observing, now);
         }
-        (Intent::SilenceStop { .. }, _) => {
+        (Intent::SilenceStop { hold: true, .. }, _) => {
             ep.stop_requested_ms = Some(now);
             ep.quarantine = Some(crate::evidence::HARNESS_SILENCE.into());
             ep.enter(Rung::Quarantined, now);
+        }
+        // The stop spends one replacement; the offer path replaces the stopped attempt.
+        (Intent::SilenceStop { hold: false, .. }, _) => {
+            ep.stop_requested_ms = Some(now);
+            ep.lineage_replacements += 1;
+            ep.enter(Rung::Replaced, now);
         }
         (Intent::Replace, Outcome::Blocked { reason }) => {
             ep.blocked = Some(reason.clone());
@@ -444,10 +462,20 @@ mod tests {
     }
     /// Step once each minute until `until`, applying default outcomes.
     fn run(ep: &mut Episode, ev: &Evidence, from: u64, until: u64) -> Vec<Intent> {
+        run_with(&policy(), ep, ev, from, until)
+    }
+
+    fn run_with(
+        policy: &ExecutionPolicy,
+        ep: &mut Episode,
+        ev: &Evidence,
+        from: u64,
+        until: u64,
+    ) -> Vec<Intent> {
         let mut seen = vec![];
         let mut now = from;
         while now <= until {
-            let (next, intent) = step(ep, ev, &policy(), now);
+            let (next, intent) = step(ep, ev, policy, now);
             *ep = next;
             if let Some(intent) = intent {
                 apply(ep, &intent, &outcome_for(&intent), now);
@@ -552,21 +580,86 @@ mod tests {
     }
 
     #[test]
-    fn silent_session_is_stopped_at_the_bound_and_held_for_explicit_retry() {
+    fn silent_session_is_stopped_at_the_bound_and_replaced_until_the_ceiling() {
         let bound = policy().silence_bound_ms;
+        // (ceiling, replacements spent, held)
+        for (ceiling, spent, hold) in [(1, 0, false), (1, 1, true), (2, 1, false), (0, 5, false)] {
+            let policy = ExecutionPolicy {
+                replacement_ceiling: ceiling,
+                ..policy()
+            };
+            let mut ep = fresh();
+            ep.lineage_replacements = spent;
+            let mut ev = silent_evidence();
+            // Before the bound: one monitoring incident, nothing destructive.
+            let before = run_with(&policy, &mut ep, &ev, 0, bound - MIN);
+            assert_eq!(before, [Intent::MonitoringIncident { ordinal: 1 }]);
+            // At the bound: a typed stop, once.
+            let at = run_with(&policy, &mut ep, &ev, bound, bound);
+            assert_eq!(at, [Intent::SilenceStop { ordinal: 2, hold }]);
+            if hold {
+                assert_eq!(ep.rung, Rung::Quarantined);
+                assert_eq!(ep.quarantine.as_deref(), Some("harness_silence"));
+                assert_eq!(ep.lineage_replacements, spent);
+            } else {
+                assert_eq!((ep.rung, &ep.quarantine), (Rung::Replaced, &None));
+                assert_eq!(ep.lineage_replacements, spent + 1);
+            }
+            ev.stop_confirmed = true;
+            let after = run_with(&policy, &mut ep, &ev, bound + MIN, bound + 2 * MIN);
+            assert!(after.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_stored_silence_stop_without_the_hold_field_is_read_as_a_replacement() {
+        let stored = serde_json::json!({"kind": "silence_stop", "ordinal": 2});
+        assert_eq!(
+            serde_json::from_value::<Intent>(stored).unwrap(),
+            Intent::SilenceStop {
+                ordinal: 2,
+                hold: false
+            }
+        );
+    }
+
+    #[test]
+    fn a_limit_of_zero_is_off() {
+        let quiet = Evidence::quiet(0);
+        // No evidence window: lack of progress never opens a suspected stall.
+        let mut p = policy();
+        p.evidence_window_ms = 0;
         let mut ep = fresh();
-        let mut ev = silent_evidence();
-        // Before the bound: one monitoring incident, nothing destructive.
-        let before = run(&mut ep, &ev, 0, bound - MIN);
-        assert_eq!(before, [Intent::MonitoringIncident { ordinal: 1 }]);
-        // At the bound: a typed stop, once.
-        let at = run(&mut ep, &ev, bound, bound);
-        assert_eq!(at, [Intent::SilenceStop { ordinal: 2 }]);
-        assert_eq!(ep.rung, Rung::Quarantined);
-        assert_eq!(ep.quarantine.as_deref(), Some("harness_silence"));
-        ev.stop_confirmed = true;
-        let after = run(&mut ep, &ev, bound + MIN, bound + 2 * MIN);
-        assert!(after.is_empty());
+        assert!(run_with(&p, &mut ep, &quiet, 0, 600 * MIN).is_empty());
+        assert_eq!(ep.rung, Rung::Observing);
+        // No notify grace: a notified stall is never stopped.
+        let mut p = policy();
+        p.notify_grace_ms = 0;
+        let mut ep = fresh();
+        let intents = run_with(&p, &mut ep, &quiet, 0, 600 * MIN);
+        assert_eq!(intents.last(), Some(&Intent::Notify));
+        assert_eq!(ep.rung, Rung::Notified);
+        // No nudges: the owner is notified first.
+        let mut p = policy();
+        p.nudge_limit = 0;
+        let mut ep = fresh();
+        let intents = run_with(&p, &mut ep, &quiet, 0, 30 * MIN);
+        assert_eq!(intents.first(), Some(&Intent::Notify));
+        // No stop confirmation limit: an unconfirmed stop waits for its proof.
+        let mut p = policy();
+        p.stop_confirm_ms = 0;
+        let mut ep = fresh();
+        let intents = run_with(&p, &mut ep, &quiet, 0, 600 * MIN);
+        assert_eq!(intents.last(), Some(&Intent::Stop));
+        assert_eq!(ep.rung, Rung::Stopping);
+        // No deferral limit: deferred nudges end at the nudge limit only.
+        let mut p = policy();
+        (p.nudge_limit, p.max_deferrals) = (4, 0);
+        let mut ep = fresh();
+        let mut unknown = Evidence::quiet(0);
+        unknown.input = InputState::Unknown;
+        let intents = run_with(&p, &mut ep, &unknown, 0, 600 * MIN);
+        assert_eq!(intents.iter().filter(|i| i.kind() == "nudge").count(), 4);
     }
 
     #[test]
@@ -579,7 +672,35 @@ mod tests {
         let early = run(&mut ep, &ev, 0, bound + 9 * MIN);
         assert!(!early.iter().any(Intent::is_destructive));
         let stop = run(&mut ep, &ev, bound + 10 * MIN, bound + 10 * MIN);
-        assert_eq!(stop, [Intent::SilenceStop { ordinal: 2 }]);
+        assert_eq!(
+            stop,
+            [Intent::SilenceStop {
+                ordinal: 2,
+                hold: false
+            }]
+        );
+    }
+
+    #[test]
+    fn ingress_refusal_holds_every_rung_even_with_an_old_silence_sample() {
+        for rung in [
+            Rung::Observing,
+            Rung::Suspected,
+            Rung::Nudging,
+            Rung::Notified,
+            Rung::Stopping,
+            Rung::Replacing,
+        ] {
+            let mut ep = fresh();
+            ep.rung = rung;
+            ep.stop_requested_ms = Some(0);
+            ep.blocked = Some("stop_uncertain".into());
+            let mut ev = silent_evidence();
+            ev.explanation = Some(Explanation::TelemetryIngressRefused);
+            let intents = run(&mut ep, &ev, 0, 3 * policy().silence_bound_ms);
+            assert_eq!(intents, [Intent::MonitoringIncident { ordinal: 1 }]);
+            assert_eq!(ep.rung, rung);
+        }
     }
 
     #[test]
@@ -664,6 +785,26 @@ mod tests {
                 reason: "replacement_ceiling_reached".into()
             })
         );
+    }
+
+    #[test]
+    fn replacement_ceiling_is_configurable_and_zero_is_no_ceiling() {
+        let mut ev = Evidence::quiet(0);
+        ev.stop_confirmed = true;
+        for (ceiling, spent, replaces) in [(2, 1, true), (2, 2, false), (0, 5, true)] {
+            let mut ep = fresh();
+            ep.lineage_replacements = spent;
+            let policy = ExecutionPolicy {
+                replacement_ceiling: ceiling,
+                ..policy()
+            };
+            let intents = run_with(&policy, &mut ep, &ev, 0, 200 * MIN);
+            assert_eq!(
+                intents.contains(&Intent::Replace),
+                replaces,
+                "ceiling {ceiling}, spent {spent}: {intents:?}"
+            );
+        }
     }
 
     #[test]

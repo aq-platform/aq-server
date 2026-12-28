@@ -5,8 +5,16 @@ pub(super) fn open<S: Storage>(
     namespace: String,
     store: S,
 ) -> Result<Engine<S>, Error> {
-    let mut engine =
-        Engine::new(store, namespace, uuid::Uuid::new_v4().to_string()).map_err(engine_error)?;
+    open_as(shared, namespace, store, uuid::Uuid::new_v4().to_string())
+}
+
+fn open_as<S: Storage>(
+    shared: &Shared,
+    namespace: String,
+    store: S,
+    owner: String,
+) -> Result<Engine<S>, Error> {
+    let mut engine = Engine::new(store, namespace, owner).map_err(engine_error)?;
     engine.config = shared.limits.engine.clone();
     let state = engine.snapshot().map_err(engine_error)?;
     if state
@@ -67,27 +75,66 @@ impl Shared {
         let mut q = self.queues.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if q.closing {
-                q.work.clear();
-                q.control.clear();
+                q.clear();
                 break None;
             }
-            if let Some(e) = q.control.pop_front().or_else(|| q.work.pop_front()) {
+            // Reads are served ahead of queued work: an inspection waits for
+            // the operation in progress only, never for the work queue.
+            let next = q.control.pop_front();
+            if let Some(e) = next
+                .or_else(|| q.read.pop_front())
+                .or_else(|| q.work.pop_front())
+            {
                 break Some(e);
             }
             q = self.wake.wait(q).unwrap_or_else(|e| e.into_inner());
         }
     }
-    pub(super) fn serve<S: Storage>(&self, engine: &Engine<S>, host: &mut impl DomainHost) {
+    pub(super) fn serve<S: Storage>(
+        &self,
+        engine: &mut Engine<S>,
+        host: &mut impl DomainHost,
+        factory: &mut impl FnMut() -> Result<S, Error>,
+    ) {
         while let Some(envelope) = self.next() {
-            if self.handle(engine, host, envelope) {
-                break;
+            match self.handle(engine, host, envelope) {
+                Handled::Stop => break,
+                Handled::Failed => self.reacquire(engine, factory),
+                Handled::Done => {}
             }
         }
         {
             let mut q = self.queues.lock().unwrap_or_else(|e| e.into_inner());
             q.closing = true;
-            q.work.clear();
-            q.control.clear();
+            q.clear();
+        }
+    }
+    /// A failed operation whose storage session no longer answers left the
+    /// namespace on no live session: take it again on a new one under the
+    /// same owner. The namespace's session advisory lock refuses the new
+    /// session while the old one lives, so only an ended session is replaced.
+    fn reacquire<S: Storage>(
+        &self,
+        engine: &mut Engine<S>,
+        factory: &mut impl FnMut() -> Result<S, Error>,
+    ) {
+        if engine
+            .store
+            .transition_v1_support(&engine.namespace)
+            .is_ok()
+        {
+            return;
+        }
+        let (namespace, owner) = (engine.namespace.clone(), engine.owner.clone());
+        match factory().and_then(|store| open_as(self, namespace, store, owner)) {
+            Ok(fresh) => {
+                *engine = fresh;
+                self.reacquired.fetch_add(1, Ordering::AcqRel);
+                tracing::warn!("playbook engine session was lost; the namespace is taken again");
+            }
+            Err(error) => {
+                tracing::warn!(%error, "playbook engine session was lost; taking the namespace again failed")
+            }
         }
     }
     fn handle<S: Storage>(
@@ -95,7 +142,7 @@ impl Shared {
         engine: &Engine<S>,
         host: &mut impl DomainHost,
         envelope: Envelope,
-    ) -> bool {
+    ) -> Handled {
         let stop = matches!(
             &envelope,
             Envelope::Operation {
@@ -121,7 +168,14 @@ impl Shared {
                         Err(Error::Unknown)
                     }
                 });
+                let failed = result.is_err();
                 let _ = reply.send(result);
+                if stop {
+                    return Handled::Stop;
+                }
+                if failed {
+                    return Handled::Failed;
+                }
             }
             Envelope::ActiveArtifacts { bindings, reply } => {
                 let result = engine.snapshot().map_err(engine_error).and_then(|state| {
@@ -158,6 +212,12 @@ impl Shared {
                 let _ = reply.send(result);
             }
         }
-        stop
+        Handled::Done
     }
+}
+
+enum Handled {
+    Done,
+    Failed,
+    Stop,
 }

@@ -25,6 +25,12 @@ pub(super) async fn begin(
     if let Some(old) = operation.replay(&mut tx).await? {
         return Ok(Json(old));
     }
+    if let Some(sequence) = r.checkpoint_sequence {
+        if sequence <= 0 {
+            return Err(bad("checkpoint sequence must be positive"));
+        }
+        live_checkpoint_authority(&s, &mut tx, &a).await?;
+    }
     r.check_new_transfer(&mut tx, a.retention_released).await?;
     r.check_staging(&mut tx, &rt, &s).await?;
     let out = r.reserve(&mut tx, n.id()).await?;
@@ -187,20 +193,25 @@ impl BeginRequest {
         node: Uuid,
     ) -> Result<TransferStatus> {
         let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM source_transfers WHERE transfer_id=$1 OR artifact_id=$2)",
+            "SELECT EXISTS(SELECT 1 FROM source_transfers WHERE transfer_id=$1 OR artifact_id=$2
+             OR (attempt_id=$3 AND checkpoint_sequence=$4))",
         )
         .bind(self.manifest.transfer_id)
         .bind(self.manifest.artifact_id)
+        .bind(self.manifest.attempt.attempt_id)
+        .bind(self.checkpoint_sequence)
         .fetch_one(&mut **tx)
         .await
         .map_err(internal)?;
         if exists {
-            return Err(conflict("transfer or artifact identity already exists"));
+            return Err(conflict(
+                "transfer, artifact or checkpoint sequence already exists",
+            ));
         }
         // Reserve durable ownership before creating files. Chunk writes lazily create
         // private members, so cancellation cannot leave an unaccounted orphan.
 
-        sqlx::query("INSERT INTO source_transfers(transfer_id,attempt_id,node_id,repository_id,import_operation_id,manifest,artifact_id) VALUES($1,$2,$3,$4,$5,$6::jsonb,$7)").bind(self.manifest.transfer_id).bind(self.manifest.attempt.attempt_id).bind(node).bind(self.manifest.source.repository_id).bind(Uuid::new_v4()).bind(serde_json::to_string(&self.manifest).map_err(internal)?).bind(self.manifest.artifact_id).execute(&mut **tx).await.map_err(internal)?;
+        sqlx::query("INSERT INTO source_transfers(transfer_id,attempt_id,node_id,repository_id,import_operation_id,manifest,artifact_id,checkpoint_sequence) VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$8)").bind(self.manifest.transfer_id).bind(self.manifest.attempt.attempt_id).bind(node).bind(self.manifest.source.repository_id).bind(Uuid::new_v4()).bind(serde_json::to_string(&self.manifest).map_err(internal)?).bind(self.manifest.artifact_id).bind(self.checkpoint_sequence).execute(&mut **tx).await.map_err(internal)?;
         Ok(TransferStatus {
             transfer_id: self.manifest.transfer_id,
             manifest_offset: 0,

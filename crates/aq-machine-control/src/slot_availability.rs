@@ -53,6 +53,7 @@ mod tests {
     use aq_dashboard_contract::UnavailableSlot;
     fn report(node: Uuid, boot: Uuid) -> SlotAvailabilityReport {
         SlotAvailabilityReport {
+            recovery_incidents: Vec::new(),
             node_id: node,
             boot_id: boot,
             observed_at_ms: 10_000,
@@ -61,6 +62,7 @@ mod tests {
                     slot,
                     code: "local_recovery".into(),
                     since_ms: 1_000,
+                    identity: None,
                 })
                 .collect(),
         }

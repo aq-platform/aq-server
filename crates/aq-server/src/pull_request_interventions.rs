@@ -210,6 +210,13 @@ async fn intervene(
     let digest = digest(action, request);
     let enqueue_audit_id = enqueue_audit_id(request.operation_id);
     let repo = format!("{}/{}", repository.owner, repository.name);
+    let repeat_ms = if matches!(action, Action::Enqueue(_)) {
+        aq_role_settings::delivery_limits(&state.store.pool)
+            .await
+            .map_or(0, |(limits, _)| limits.decision_repeat_ms)
+    } else {
+        0
+    };
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     // Retries of one operation wait for the first to finish, then replay it.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -307,6 +314,20 @@ async fn intervene(
             operations: vec![],
         }
     };
+    // Only the fresh forge answer counts. Idempotent replays returned above.
+    let entry = match action {
+        Action::Enqueue(head) => Some((head, None)),
+        Action::Stop(_) => None,
+    };
+    aq_delivery::commands::record_queue(
+        &mut tx,
+        request.project_id,
+        request.number,
+        entry,
+        now,
+        repeat_ms,
+    )
+    .await;
     let audit_id = match action {
         Action::Stop(_) => Uuid::new_v4(),
         Action::Enqueue(_) => enqueue_audit_id,

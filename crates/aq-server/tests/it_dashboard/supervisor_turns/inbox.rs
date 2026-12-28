@@ -391,6 +391,79 @@ async fn owner_mail_is_read_and_acknowledged_through_the_same_scoped_api() {
     assert_eq!(disposition, "read");
 }
 
+/// Owner chat state follows the supervisor: an owner message is queued until
+/// the supervisor's inbox returns it, then delivered, and once acknowledged
+/// (`message.ack` read) History reports the receipt. Without `agent_receipts`
+/// History keeps the fixed values earlier dashboards validate.
+#[tokio::test]
+async fn owner_chat_shows_a_queued_message_as_read_once_the_supervisor_acknowledges_it() {
+    let (f, token) = running(None).await;
+    let owner = f.send().await;
+    let receipts = format!("{}?agent_receipts=true", f.history_path());
+    let item = |history: &Value| {
+        history["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["message_id"] == json!(owner))
+            .cloned()
+            .unwrap()
+    };
+    let state = |item: &Value| {
+        (
+            item["logical_admission"].clone(),
+            item["host_delivery"].clone(),
+            item["agent_receipt"].clone(),
+        )
+    };
+    // Queued: the supervisor has not seen it yet.
+    let (status, history) = f.human("GET", &receipts, None).await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    super::conversation_schema(&history);
+    assert_eq!(
+        state(&item(&history)),
+        (json!("queued"), json!("not_attempted"), Value::Null)
+    );
+    // Delivered by an inbox page but not acknowledged: no receipt yet.
+    let (status, page) = f
+        .post(
+            "/v1/supervisor/inbox",
+            Some(&token),
+            json!({"recipient":mailbox(f.conversation),"after":"0","limit":10}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let (_, history) = f.human("GET", &receipts, None).await;
+    super::conversation_schema(&history);
+    assert_eq!(
+        state(&item(&history)),
+        (json!("queued"), json!("delivered"), Value::Null)
+    );
+    // Acknowledged as read: the next History read reports it.
+    let ack = json!({"operation_id":Uuid::new_v4(),"recipient":mailbox(f.conversation),"message_id":owner,"disposition":"read"});
+    let (status, receipt) = f.post("/v1/supervisor/inbox/ack", Some(&token), ack).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    let (status, history) = f.human("GET", &receipts, None).await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    super::conversation_schema(&history);
+    let acknowledged = item(&history);
+    assert_eq!(acknowledged["host_delivery"], "delivered");
+    assert_eq!(acknowledged["agent_receipt"]["disposition"], "read");
+    assert!(
+        acknowledged["agent_receipt"]["acknowledged_at_ms"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    // The default History is unchanged for clients that do not opt in.
+    let (status, plain) = f.human("GET", &f.history_path(), None).await;
+    assert_eq!(status, StatusCode::OK, "{plain}");
+    assert_eq!(
+        state(&item(&plain)),
+        (json!("queued"), json!("not_attempted"), Value::Null)
+    );
+}
+
 /// The cutover migration (0208) turns each per-turn supervisor reply into a
 /// post, so the owner chat keeps it in order with its attachments.
 #[tokio::test]
@@ -655,4 +728,76 @@ async fn a_send_whose_answer_was_lost_is_recorded_once_when_resubmitted() {
         assert_eq!(stored(&f, &message).await, 1);
         assert_eq!(count(&f, inbox).await, before + 1);
     }
+}
+
+/// Another authenticated request of the supervisor (its credential fence)
+/// share-locks the session row until it commits, as authentication does.
+async fn fence(f: &Fixture) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut fence = f.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM supervisor_sessions WHERE conversation_id=$1 FOR SHARE")
+        .bind(f.conversation)
+        .execute(&mut *fence)
+        .await
+        .unwrap();
+    fence
+}
+
+/// Regression: two acknowledgements of one live supervisor that overlap each
+/// held the session row `FOR SHARE` from authentication and then updated it,
+/// so each waited for the other until `lock_timeout` refused both as
+/// `identity_unavailable` ("supervisor conversation unavailable"). Both succeed.
+#[tokio::test]
+async fn overlapping_acknowledgements_of_one_supervisor_both_succeed() {
+    let (f, token) = running(None).await;
+    let first = inbox_mail(&f, f.conversation, "first", 10).await;
+    let second = inbox_mail(&f, f.conversation, "second", 11).await;
+    let ack = |message: Uuid| json!({"operation_id":Uuid::new_v4(),"recipient":mailbox(f.conversation),"message_id":message,"disposition":"read"});
+    // Hold both acknowledgements on the session row until they overlap.
+    let held = fence(&f).await;
+    let release = async {
+        for _ in 0..80 {
+            let waiting: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND application_name='aq-supervisor-conversation' AND wait_event_type='Lock'")
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+            if waiting == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        held.commit().await.unwrap();
+    };
+    let (one, two, ()) = tokio::join!(
+        f.post("/v1/supervisor/inbox/ack", Some(&token), ack(first)),
+        f.post("/v1/supervisor/inbox/ack", Some(&token), ack(second)),
+        release,
+    );
+    for (status, body) in [one, two] {
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["disposition"], "read", "{body}");
+    }
+}
+
+/// An acknowledgement that cannot lock its session row in time is refused as
+/// retryable contention, not as an unavailable identity, and the same
+/// operation succeeds once retried.
+#[tokio::test]
+async fn a_contended_acknowledgement_is_retryable_and_its_retry_succeeds() {
+    let (f, token) = running(None).await;
+    let message = inbox_mail(&f, f.conversation, "contended", 10).await;
+    let ack = json!({"operation_id":Uuid::new_v4(),"recipient":mailbox(f.conversation),"message_id":message,"disposition":"read"});
+    let held = fence(&f).await;
+    let (status, refused) = f
+        .post("/v1/supervisor/inbox/ack", Some(&token), ack.clone())
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+    assert_eq!(refused["error"], "overloaded", "{refused}");
+    held.rollback().await.unwrap();
+    let (status, done) = f
+        .post("/v1/supervisor/inbox/ack", Some(&token), ack.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["disposition"], "read");
+    let (status, replay) = f.post("/v1/supervisor/inbox/ack", Some(&token), ack).await;
+    assert_eq!((status, &replay), (StatusCode::OK, &done));
 }

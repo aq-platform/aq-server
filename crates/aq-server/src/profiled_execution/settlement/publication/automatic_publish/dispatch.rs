@@ -44,6 +44,36 @@ impl<'a> Prepared<'a> {
             let recorded = match &prepared.candidate {
                 Candidate::Conflicted(conflicted) => Recorded::Unpublished(conflicted.clone()),
                 Candidate::Ready(candidate) => {
+                    // Git submodules M9: recheck the expected old pin, the
+                    // child receipt and metadata on the final candidate
+                    // before its publish is frozen. A replay of a frozen
+                    // publish only reconciles what was already sent.
+                    let frozen = delivery
+                        .frozen_inputs(prepared.target.publish_op)
+                        .await
+                        .map_err(|_| unavailable())?
+                        .is_some();
+                    let spec = &publication.result.spec;
+                    let repository = Repository {
+                        id: spec.source.repository_id,
+                        generation: spec.source.repository_binding_generation,
+                    };
+                    let pins = if frozen {
+                        Ok(())
+                    } else {
+                        crate::profiled_execution::git_grant::workspaces::submodules::pin_update::final_candidate(
+                            state,
+                            spec.task.task_id,
+                            repository,
+                            &prepared.base.hex,
+                            &candidate.hex,
+                        )
+                        .await
+                    };
+                    if let Err(detail) = pins {
+                        tracing::warn!(%report_id, %detail, "final candidate pin check refused; held");
+                        return prepared.hold(state).await;
+                    }
                     match prepared.dispatch(delivery, candidate).await? {
                         None => return prepared.hold(state).await,
                         Some(Sent::Blocked) => return prepared.wait(state, delivery).await,
@@ -56,8 +86,12 @@ impl<'a> Prepared<'a> {
                             tracing::info!(%report_id, observed = %observed.hex, rebases, "publication target moved; re-applying the retained result on it");
                             let target = prepared.target.rebased(&observed);
                             let recorded = prepared.recorded.clone();
-                            let next =
-                                publication.prepare_on(delivery, target, (recorded, observed));
+                            let next = publication.prepare_on(
+                                state,
+                                delivery,
+                                target,
+                                (recorded, observed),
+                            );
                             match next.await? {
                                 Some(next) => {
                                     prepared = next;

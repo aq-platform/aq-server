@@ -42,6 +42,7 @@ mod playbook_review_contract;
 mod playbook_scoped_activations;
 #[cfg(feature = "scoped_playbooks")]
 mod playbook_scoped_settings;
+mod playbook_self_healing;
 // Authors the catalog 2.2.0 routing example on Host9/Host10, which the
 // routing record pinned to 2.5.0 (spec 0017) no longer is.
 #[cfg(not(feature = "project_environments"))]
@@ -51,4 +52,8 @@ mod project_bindings;
 mod real_adapter_pilots;
 mod real_graph_fixture;
 mod repository_onboarding;
+#[cfg(feature = "research_loops")]
+mod research_batch;
+#[cfg(feature = "research_loops")]
+mod research_loop;
 mod supervisor_digest;

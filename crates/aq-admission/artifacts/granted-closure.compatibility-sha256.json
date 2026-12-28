@@ -23,7 +23,7 @@
     },
     {
       "path": "artifacts/control.compatibility-sha256.json",
-      "sha256": "23d083519430c8e4156f73b0b7c41723fd43abe2ddf2a91bbc0ad5db3507304d",
+      "sha256": "15ac547b99a6eaaa990950d0f0cbe8b471be64d7d2ee53e52cb87542117fa8af",
       "bytes": 6252,
       "prefix_only": false
     },
@@ -281,14 +281,14 @@
     },
     {
       "path": "src/stopped.rs",
-      "sha256": "df1b771e981632f475a4d0dfd85db1dad0d9c974cc42d4f41906ad26d0a07395",
-      "bytes": 8803,
+      "sha256": "0a6a2075755a094887038bf0da49313d219816d9ca951d99cdbea977c9368a65",
+      "bytes": 9141,
       "prefix_only": false
     },
     {
       "path": "src/transport.rs",
-      "sha256": "4f19c6c0bb728e781fb6349c4a994e28c31b0ff665fe11628c70169df9ceea50",
-      "bytes": 35252,
+      "sha256": "677241a92df5427ff1a83f09de97a6b0af0472f09c205e8b4fed100053700fd1",
+      "bytes": 36551,
       "prefix_only": false
     },
     {

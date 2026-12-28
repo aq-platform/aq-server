@@ -140,7 +140,8 @@ fn outcome(error: Error) -> Outcome {
         | Error::DeadlineExpired
         | Error::DeadlineElapsed
         | Error::PublicationHeld
-        | Error::RollbackUnavailable(_) => Disposition::Rejected,
+        | Error::RollbackUnavailable(_)
+        | Error::Refused(_) => Disposition::Rejected,
         Error::Conflict | Error::Fenced => Disposition::Conflict,
         Error::Overloaded | Error::Unknown => Disposition::Unknown,
     })

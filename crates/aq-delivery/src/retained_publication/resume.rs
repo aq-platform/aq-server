@@ -18,7 +18,7 @@
 //! intent is never sent again and nothing is ever forced. Only the journal's
 //! own receipt, read back afterwards, proves the publication.
 use super::{Identity, Result, current_dispatch};
-use crate::commands::{Delivery, DeliveryTarget, TaskOperation, task_branch};
+use crate::commands::{Delivery, DeliveryTarget, FrozenCommand, Step, TaskOperation, task_branch};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
@@ -27,12 +27,19 @@ use uuid::Uuid;
 pub(super) const PRIOR_BOUND: usize = 25;
 
 /// A pending journal that aq-git has not dispatched: its push was never sent.
-pub(crate) fn pre_dispatch_intent(journal: &Value) -> bool {
-    journal["status"] == "pending" && journal["phase"] == "intent"
+/// A publication with Git LFS objects waits at `lfs_range_validated` for its upload.
+pub fn pre_dispatch_intent(journal: &Value) -> bool {
+    journal["status"] == "pending"
+        && matches!(
+            journal["phase"].as_str(),
+            Some("intent" | "lfs_range_validated")
+        )
 }
 
 /// The journal names exactly this operation, repository generation, branch,
-/// source commit and lease.
+/// source commit and lease. The caller has proven that `identity` publishes to
+/// `target` ([`Identity::accepts`]), possibly at a later generation that only
+/// changed Home source approvals.
 fn bound(
     journal: &Value,
     operation: Uuid,
@@ -49,7 +56,6 @@ fn bound(
         && journal["repository_id"] == json!(target.git.repository_id)
         && journal["binding_generation"] == json!(target.git.binding_generation)
         && target.git.repository_id == identity.repository_id
-        && target.git.binding_generation == identity.binding_generation
         && source_bound
         && journal["target"] == json!(branch)
         && journal["expected_source"] == json!(identity.head)
@@ -106,7 +112,7 @@ pub(super) async fn bound_dispatch(
     };
     let request: Value = row.get("request");
     if !identity.matches(&request, row.get("subject_id"))
-        || !identity.matches_target(&request, target)
+        || !identity.matches_target(&mut *db, &request, target).await?
     {
         return Ok(None);
     }
@@ -164,6 +170,45 @@ pub(super) async fn bound_dispatch(
         "delivery resumed the pre-dispatch publication intent of the current dispatch");
     Ok(Some(
         json!({"operation_id":dispatch,"resumed":true,"intent":journal,"journal":after}),
+    ))
+}
+
+/// Sends a publication that waits for its own Git LFS upload again. Unlike
+/// [`bound_dispatch`], whose one observation is recorded, this may repeat: aq-git
+/// uploads before it dispatches, so its journal proves each time that nothing was
+/// pushed. `None` leaves the request to the ordinary recovery.
+pub(crate) async fn waiting_upload(
+    db: &mut PgConnection,
+    delivery: &Delivery,
+    target: &DeliveryTarget,
+    identity: &Identity,
+    frozen: FrozenCommand<'_>,
+) -> Result<Option<Step>> {
+    let operation = frozen.operation;
+    if !frozen.request[super::LFS_WAIT].is_object()
+        || current_dispatch(db, identity.report_id).await? != Some(operation)
+    {
+        return Ok(None);
+    }
+    let lease = frozen.request["expected_old"].as_str();
+    let journal = identity
+        .inspect_publisher(delivery, target, operation, frozen.request)
+        .await;
+    if !pre_dispatch_intent(&journal)
+        || !bound(&journal, operation, target, identity, lease)
+        || !others_settled(db, delivery, target, identity, operation).await?
+    {
+        return Ok(None);
+    }
+    Ok(Some(
+        delivery
+            .branch_publish_from(
+                TaskOperation::new(operation, target, identity.task_id),
+                lease,
+                Some(&identity.head),
+                identity.candidate(),
+            )
+            .await,
     ))
 }
 
@@ -228,6 +273,7 @@ mod tests {
             revision: "c".repeat(64),
             head: "a".repeat(40),
             checkpoint: None,
+            pin_candidate: None,
         };
         let target = DeliveryTarget {
             git: GitTarget {
@@ -314,6 +360,9 @@ mod tests {
             other["phase"] = json!(phase);
             assert!(!pre_dispatch_intent(&other), "{phase}");
         }
+        let mut uploading = journal.clone();
+        uploading["phase"] = json!("lfs_range_validated");
+        assert!(pre_dispatch_intent(&uploading));
         let mut done = journal.clone();
         done["status"] = json!("complete");
         assert!(!pre_dispatch_intent(&done));

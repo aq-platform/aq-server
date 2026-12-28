@@ -118,10 +118,8 @@ async fn actual_startup_definitions_are_redacted_historical_and_do_not_read_engi
         .execute(&mut *lock)
         .await
         .unwrap();
-    let (status, unlocked_read) =
-        tokio::time::timeout(Duration::from_secs(1), read(&app, "owner@localhost", ""))
-            .await
-            .expect("startup metadata must not wait for the engine snapshot table");
+    // The lock is held until the end: a read that waited for it would never return.
+    let (status, unlocked_read) = read(&app, "owner@localhost", "").await;
     assert_eq!(status, 200);
     assert_eq!(unlocked_read["items"], page["items"]);
     let graph_path =

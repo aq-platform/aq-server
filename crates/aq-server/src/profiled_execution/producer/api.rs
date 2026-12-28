@@ -27,26 +27,22 @@ async fn poll(
         .map_err(|_| AppError::BadRequest("invalid native poll document".into()))?;
     let slot = super::super::api::slot_header(&headers, aq_admission::node_slots::SLOT_HEADER)?
         .unwrap_or(1);
-    let supports_git_author = headers
-        .get_all(git_author::HEADER)
-        .iter()
-        .eq([axum::http::HeaderValue::from_static(git_author::VERSION)].iter());
-    let supports_workspace = headers
-        .get_all(crate::task_workspace_resume::HEADER)
-        .iter()
-        .eq([axum::http::HeaderValue::from_static(
-            crate::task_workspace_resume::VERSION,
-        )]
-        .iter());
-    let reply = super::workflow::poll_slot(
-        &state,
-        &auth,
-        &request,
-        slot,
-        supports_git_author,
-        supports_workspace,
-    )
-    .await?;
+    let supports = |name: &str, version: &'static str| {
+        headers
+            .get_all(name)
+            .iter()
+            .eq([&axum::http::HeaderValue::from_static(version)])
+    };
+    let workspace = supports(
+        crate::task_workspace_resume::HEADER,
+        crate::task_workspace_resume::VERSION,
+    );
+    let support = super::workflow::PollSupport {
+        git_author: supports(git_author::HEADER, git_author::VERSION),
+        workspace,
+        history: workspace && supports("aq-git-history", "1"),
+    };
+    let reply = super::workflow::poll_slot(&state, &auth, &request, slot, support).await?;
     let value = git_author::PollReply::Poll(reply);
     if serde_json::to_vec(&value)
         .map_err(|_| AppError::Internal)?

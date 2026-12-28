@@ -4,6 +4,8 @@ use crate::policy::PullRequest;
 use sqlx::{Acquire, PgConnection};
 use std::time::Duration;
 
+const OBSERVATION_MS: i64 = 60_000;
+
 struct Poll<'a> {
     head: &'a str,
     url: Option<&'a str>,
@@ -108,7 +110,11 @@ pub(super) async fn merge(
                 poll.confirmed = true;
                 poll.code = progress.running.then_some("checks_running");
             }
-            if let Some(entry) = &observation.queue_entry {
+            if let Some(entry) = observation
+                .queue_entry
+                .as_ref()
+                .or(observation.queue_membership.as_ref())
+            {
                 poll.confirmed = true;
                 poll.code = Some("merge_queued");
                 poll.queue_position = entry.position;
@@ -179,7 +185,7 @@ async fn record(
     .as_i64();
     // A forge observation is expected to be revisited by the driver. Bound
     // its life even if polling stops before the operation deadline.
-    let expires = now.saturating_add(60_000);
+    let expires = now.saturating_add(OBSERVATION_MS);
     let valid_until = deadline.map_or(expires, |deadline| expires.min(deadline));
     let checks = poll
         .checks
@@ -242,5 +248,72 @@ async fn record(
     }.await;
     if let Err(error) = saved {
         tracing::debug!(task = %scope.task, %error, "Work forge observation deferred");
+    }
+}
+
+/// Refresh only an existing, exact delivery observation. This is optional UI
+/// evidence, never a delivery receipt. No history is inferred from the audit log.
+pub async fn record_queue(
+    db: &mut PgConnection,
+    project: Uuid,
+    number: u64,
+    entry: Option<(&str, Option<u64>)>,
+    now: i64,
+    repeat_ms: u64,
+) {
+    let (head, position) = entry.unzip();
+    let position = position.flatten().and_then(|p| i64::try_from(p).ok());
+    let until = now
+        .saturating_add(repeat_ms as i64)
+        .saturating_add(OBSERVATION_MS);
+    let saved = async {
+        let mut tx = db.begin().await?;
+        sqlx::query(
+            "UPDATE work_delivery_observations f
+                SET code=CASE WHEN $3::text IS NOT NULL THEN 'merge_queued' END,
+                    queue_position=$4, stale=false, observed_at_ms=$5, last_poll_at_ms=$5,
+                    valid_until_ms=$6
+               FROM execution_attempts a
+               JOIN profiled_result_heads h USING(attempt_id)
+               JOIN delivery_pull_requests pr USING(task_id)
+               JOIN project_execution_bindings b ON b.project_id=$1
+              WHERE a.holds_task AND a.attempt_id=f.attempt_id AND a.task_id=f.task_id
+                AND h.report_id=f.result_id AND pr.number=f.pull_request
+                AND f.project_id=$1 AND f.pull_request=$2 AND f.last_poll_at_ms<=$5
+                AND b.binding->>'repository_id'=f.repository_id::text
+                AND b.binding->>'repository_binding_generation'=f.binding_generation::text
+                AND (($3::text IS NULL AND f.code='merge_queued') OR
+                     (f.head=$3 AND pr.state='open' AND (pr.checks_head IS NULL OR pr.checks_head=f.head)))",
+        )
+        .bind(project).bind(number as i64).bind(head).bind(position).bind(now).bind(until)
+        .execute(&mut *tx).await?;
+        tx.commit().await
+    }.await;
+    if let Err(error) = saved {
+        tracing::debug!(%project, number, %error, "Work queue observation deferred");
+    }
+}
+
+impl Delivery {
+    /// A held PR no longer has a running merge operation. The existing
+    /// exact-head REST recheck can still observe its live queue membership.
+    pub async fn observe_held_queue(
+        &self,
+        db: &mut PgConnection,
+        project: Uuid,
+        target: &DeliveryTarget,
+        pull: &PullRequest,
+        now: i64,
+        repeat_ms: u64,
+    ) {
+        let entry = if pull.state == PullRequestState::Open {
+            let Ok(entry) = self.github.queue_membership(&target.github, pull).await else {
+                return;
+            };
+            entry.map(|e| (pull.head_sha.as_str(), e.position))
+        } else {
+            None
+        };
+        record_queue(db, project, pull.number, entry, now, repeat_ms).await;
     }
 }

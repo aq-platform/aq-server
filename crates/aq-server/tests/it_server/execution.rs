@@ -1017,6 +1017,55 @@ async fn recovery_call(
 
 #[cfg(feature = "recovery-test-support")]
 #[tokio::test]
+async fn cancelled_attempt_inspection_preserves_authority_and_build_after_store_reload() {
+    use axum::http::StatusCode;
+    use serde_json::{json, to_value};
+    let mut h = Harness::new().await;
+    let offer = h.accepted_offer(Uuid::new_v4()).await;
+    let path = format!("/api/execution/attempts/{}", offer.attempt.attempt_id);
+    let admin = aq_server::build_admin_router(recovery_state(&h));
+    let (status, cancelled) = recovery_call(
+        &admin,
+        "POST",
+        &format!("{path}/cancel"),
+        json!({"operation_id":Uuid::new_v4(),"reason":"restart regression"}),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}");
+    let (status, before) = recovery_call(&admin, "GET", &path, json!(null), None).await;
+    assert_eq!(status, StatusCode::OK, "{before}");
+    assert_eq!(before["node_id"], json!(h.identity.node_id));
+    assert_eq!(
+        before["worker_build"],
+        json!({"worker_version":"0.1.0","worker_commit":null})
+    );
+    // The cancellation receipt is authority state, without inspection metadata.
+    let mut authority = before.clone();
+    authority.as_object_mut().unwrap().remove("node_id");
+    authority.as_object_mut().unwrap().remove("worker_build");
+    assert_eq!(authority, cancelled);
+
+    drop(admin);
+    h.store = h.db.store().await;
+    let admin = aq_server::build_admin_router(recovery_state(&h));
+    let (status, after) = recovery_call(&admin, "GET", &path, json!(null), None).await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(after, before);
+    assert_eq!(
+        to_value(
+            h.store
+                .execution_get(offer.attempt.attempt_id)
+                .await
+                .unwrap()
+        )
+        .unwrap(),
+        cancelled
+    );
+}
+
+#[cfg(feature = "recovery-test-support")]
+#[tokio::test]
 async fn control_auth_and_operations_survive_full_general_pool_and_bulk_saturation() {
     use axum::http::StatusCode;
     use serde_json::{json, to_value};

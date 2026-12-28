@@ -180,6 +180,13 @@ async fn load(
     task: Option<Uuid>,
     cutoff: i64,
 ) -> anyhow::Result<Report> {
+    // Scope, window selectivity and the task-only sort vary between requests.
+    // A generic prepared plan cannot prune the nullable filters and can scan
+    // the whole fleet before applying the report limits. Keep this choice local
+    // to the read snapshot; the observation pool also serves other readers.
+    sqlx::query("SET LOCAL plan_cache_mode = force_custom_plan")
+        .execute(&mut **tx)
+        .await?;
     let start = cutoff.saturating_sub(WEEK_MS);
     let max_attempts = if task.is_some() {
         MAX_TASK_ATTEMPTS

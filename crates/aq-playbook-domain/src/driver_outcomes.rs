@@ -43,12 +43,43 @@ pub fn delivery_error(error: aq_playbook_host::Error) -> Error {
 /// What a quantum deferred. Capacity defers new work without preventing
 /// retained work from reaching its drain and tick; any other failure of one
 /// stage is kept, one reason per stage, while the rest of the quantum runs.
+///
+/// `exhausted` names each stage refused for capacity (task 38ec75aa): the
+/// quantum's `playbook_capacity_exhausted` then says what held it.
 #[derive(Default)]
 pub struct Partial {
     pub overloaded: bool,
     pub reasons: Vec<String>,
+    pub exhausted: Vec<String>,
 }
 impl Partial {
+    /// `what` was refused for capacity; the rest of the quantum goes on.
+    pub fn overload(&mut self, what: &str) {
+        self.overloaded = true;
+        if !self.exhausted.iter().any(|stage| stage == what) {
+            self.exhausted.push(what.to_string());
+        }
+    }
+    /// `result` of the stage `what`, which ends the quantum when it failed;
+    /// a capacity refusal is named first.
+    pub fn stage<T>(&mut self, what: &str, result: Result<T>) -> Result<T> {
+        if matches!(result, Err(Error::Overloaded)) {
+            self.overload(what);
+        }
+        result
+    }
+    /// Why the quantum's capacity was exhausted, if it was: the stages
+    /// refused for capacity, or the stage the quantum stopped at.
+    pub fn capacity_reason<T>(&self, result: &Result<T>) -> Option<String> {
+        let refused = matches!(result, Err(Error::Overloaded)) || self.overloaded;
+        if !refused {
+            return None;
+        }
+        if self.exhausted.is_empty() {
+            return Some("a quantum stage stopped: playbook_capacity_exhausted".into());
+        }
+        Some(self.exhausted.join("; "))
+    }
     pub fn reason<T>(&mut self, result: &Result<T>) -> Option<String> {
         let failure = result
             .as_ref()
@@ -65,7 +96,7 @@ impl Partial {
     pub fn defer<T>(&mut self, what: &str, result: Result<T>) {
         match result {
             Ok(_) => {}
-            Err(Error::Overloaded) => self.overloaded = true,
+            Err(Error::Overloaded) => self.overload(what),
             Err(error) => self.reasons.push(format!("{what}: {error}")),
         }
     }
@@ -123,6 +154,38 @@ pub fn retained_dispatch<T>(
         _ => DispatchResult::Unknown {
             reason: missing.into(),
         },
+    }
+}
+
+#[cfg(test)]
+mod partial_tests {
+    use super::*;
+    #[test]
+    fn a_capacity_refusal_names_its_stages_once_and_other_failures_stay_reasons() {
+        let mut partial = Partial::default();
+        assert_eq!(partial.capacity_reason(&Ok(())), None);
+        partial.defer(
+            "collecting decision events",
+            Err::<(), _>(Error::Overloaded),
+        );
+        partial.defer(
+            "collecting decision events",
+            Err::<(), _>(Error::Overloaded),
+        );
+        partial.defer("ticking runs", Err::<(), _>(Error::Unknown));
+        partial.overload("delivering events");
+        let ended = partial.stage("ticking runs", Err::<(), _>(Error::Overloaded));
+        assert_eq!(ended, Err(Error::Overloaded));
+        assert!(partial.overloaded);
+        assert_eq!(
+            partial.capacity_reason(&Ok(())).as_deref(),
+            Some("collecting decision events; delivering events; ticking runs")
+        );
+        assert_eq!(partial.reasons, ["ticking runs: playbook_storage_unknown"]);
+        // A quantum that stopped for capacity before any stage recorded it.
+        let early = Partial::default();
+        let reason = early.capacity_reason::<()>(&Err(Error::Overloaded));
+        assert!(reason.unwrap().contains("playbook_capacity_exhausted"));
     }
 }
 

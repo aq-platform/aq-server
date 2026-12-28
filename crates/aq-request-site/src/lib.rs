@@ -80,6 +80,8 @@ mod tests {
         let subscriber = tracing_subscriber::fmt()
             .with_writer(sink.clone())
             .with_ansi(false)
+            // A timestamp such as `…:41.2…` would match a leak probe below.
+            .without_time()
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
         let request = axum::http::Request::get(uri).body(Body::empty()).unwrap();

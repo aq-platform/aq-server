@@ -107,7 +107,6 @@ async fn obsolete_return_settlement_projects_once_and_preserves_retry_limits() {
     let limits = replacement::Limits {
         max_attempts: 2,
         max_uncharged_continuations: 0,
-        launch_retry_backoff: Default::default(),
     };
     assert!(
         replacement::assess(&history, &limits, NOW + 1)

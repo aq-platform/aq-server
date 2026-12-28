@@ -3,7 +3,7 @@
 //! work and the clock are.
 use crate::playbooks::{domain::GrantScope, driver::Driver};
 use crate::{AppState, authz::RequireOwner, error::AppError};
-use aq_playbook_authoring::{self as authoring, Error, Result, SourceKind, SourceRecord};
+use aq_playbook_authoring::{self as authoring, Error, Result, SourceRecord};
 use serde_json::Value;
 use sqlx::types::Json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -67,16 +67,9 @@ async fn reactivate_binding(
 
 impl authoring::Host for AppState {
     async fn markdown(&self, source: &SourceRecord) -> Result<(String, u64)> {
-        let stored = match source.kind {
-            SourceKind::Registered => {
-                authoring::stored_markdown(&self.store.pool, &source.id).await?
-            }
-            SourceKind::Builtin => aq_role_settings::document_of(&self.store.pool, &source.id)
-                .await
-                .map_err(|e| Error::Host(e.to_string()))?
-                .map(|(markdown, revision)| (markdown, u64::try_from(revision).unwrap_or(0))),
-        };
-        stored.ok_or_else(|| Error::Host(format!("{} has no document yet", source.id)))
+        authoring::stored_markdown(&self.store.pool, &source.id)
+            .await?
+            .ok_or_else(|| Error::Host(format!("{} has no document yet", source.id)))
     }
     async fn facts(&self, source: &SourceRecord) -> Result<BTreeMap<String, Value>> {
         let mut facts = BTreeMap::new();
@@ -310,6 +303,9 @@ impl authoring::Server for AppState {
     }
     fn now_ms(&self) -> i64 {
         (self.clock)().timestamp_millis()
+    }
+    fn reinstalls(&self) -> authoring::complete::reinstall::Reinstalls {
+        self.internal_work.authoring().reinstalls().clone()
     }
     async fn submit(&self, id: Uuid, request: &aq_internal_work::Request) -> Result<()> {
         let submitted = self.internal_work.submit_as(id, request).await;

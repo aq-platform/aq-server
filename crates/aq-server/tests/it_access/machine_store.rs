@@ -476,7 +476,7 @@ async fn concurrent_mint_and_revoke_leave_no_live_sibling() {
             n.len()
         }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    crate::common::until_lock_wait(&pool).await;
     assert!(!revoke.is_finished(), "the revoke waits for the mint");
     mint.commit().await.unwrap();
     assert_eq!(revoke.await.unwrap(), 3);
@@ -657,7 +657,7 @@ async fn node_revoke_racing_a_key_claim_refuses() {
             mc::revoke_machine(&mut tx, &format!("node:{n}"), now()).await
         }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    crate::common::until_lock_wait(&pool).await;
     assert!(!revoke.is_finished(), "the revoke waits for the claim");
     claim.commit().await.unwrap();
     let r = revoke.await.unwrap();
@@ -683,7 +683,7 @@ async fn racing_slot_one_claims_lose_with_key_in_use() {
             mc::claim_key(&mut tx, b, "desk").await.map(drop)
         }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    crate::common::until_lock_wait(&pool).await;
     first.commit().await.unwrap();
     assert!(matches!(second.await.unwrap(), Err(Error::KeyInUse)));
 }
@@ -1111,17 +1111,16 @@ async fn no_op_switch_writes_and_locks_no_node_row() {
         .await
         .unwrap();
     let mut tx = pool.begin().await.unwrap();
-    let quick = std::time::Duration::from_millis(500);
-    let same = mc::set_owner_availability(&mut tx, true, owner_change(2, who, now()));
-    let same = tokio::time::timeout(quick, same)
+    // The held node lock is never released here: any wait on it fails at once.
+    sqlx::query("SET LOCAL lock_timeout='1ms'")
+        .execute(&mut *tx)
         .await
-        .expect("no node lock wait")
         .unwrap();
-    assert_eq!((same.state, same.generation), (Availability::On, 2));
-    let stale = mc::set_owner_availability(&mut tx, false, owner_change(1, who, now()));
-    let stale = tokio::time::timeout(quick, stale)
+    let same = mc::set_owner_availability(&mut tx, true, owner_change(2, who, now()))
         .await
         .expect("no node lock wait");
+    assert_eq!((same.state, same.generation), (Availability::On, 2));
+    let stale = mc::set_owner_availability(&mut tx, false, owner_change(1, who, now())).await;
     assert!(
         matches!(stale, Err(Error::Conflict { generation: 2 })),
         "{stale:?}"
@@ -1138,7 +1137,7 @@ async fn no_op_switch_writes_and_locks_no_node_row() {
             r
         }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    crate::common::until_lock_wait(&pool).await;
     assert!(!flip.is_finished(), "a flip locks the held node");
     holder.rollback().await.unwrap();
     let flipped = flip.await.unwrap().unwrap();

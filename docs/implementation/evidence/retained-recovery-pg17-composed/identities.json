@@ -1,0 +1,94 @@
+{
+  "conflict": {
+    "conflict": "true",
+    "task": "0e108c84-e268-4c89-beb2-e9c695553ed0",
+    "source": "6265f6ef063a5ffa2960528abf197244774627fd",
+    "retained": "90a6fa9ba4a6c06452135423ddb60f58b8c46464",
+    "target": "624ddd69701c366dbe73280611165bb41b218297",
+    "predecessor": "12496dda-1518-5cf5-8541-86182577ea89",
+    "original_report": "1c1c8547-5b6c-444b-a449-c3e8c69d5df2",
+    "operation": "3e478ad3-da3c-4daf-9bc2-f99df41c0301",
+    "integration_attempt": "918596cd-aef5-571d-8741-5dd48c4b2932"
+  },
+  "conflict_report": "f3f4727b-e93e-4ead-8322-17f44949f62c",
+  "clean": {
+    "conflict": "false",
+    "task": "7ffdfc53-397a-4e9d-aa4e-af057d0f12b1",
+    "source": "ee08e7ac169f6a7dff4139fc4e3e6a6a55d9b6b1",
+    "retained": "06f7b1a688974a2486d5085e33ac52f028c5c5b5",
+    "target": "7ef1104cfca071d950571d167a40c3fc451b8be0",
+    "predecessor": "dbab159a-3e33-5ee3-8426-a9f3b8a40432",
+    "original_report": "e790f534-38f0-4478-a8d3-e75c304b1916",
+    "operation": "0dcaae00-5fcd-4035-84a6-5c97618da5fd",
+    "integration_attempt": "f76fc12d-4eef-50c7-abe6-aebe0093ae32"
+  },
+  "clean_ci": {
+    "check": {
+      "actor_id": "0d5cf3c3-14a8-41b7-bb2b-9b852080f8e2",
+      "commands": [
+        {
+          "command": "git diff --check 7ef1104cfca071d950571d167a40c3fc451b8be0 8fa5bb8b5d40406043ba0427d235287b4e8142f9",
+          "exit_code": 0
+        }
+      ],
+      "head": "8fa5bb8b5d40406043ba0427d235287b4e8142f9",
+      "integration": {
+        "operation_id": "0dcaae00-5fcd-4035-84a6-5c97618da5fd",
+        "original_report_id": "e790f534-38f0-4478-a8d3-e75c304b1916",
+        "original_revision": "4e8bed4cfa137f694e8e7b3573e639d78443b3fe4dfbe8f945b4ad3db4347b11",
+        "patch_sha256": "aa3260d967df74f63cb79448cde3a21ab890e7f5f1ffac5666c5cb720b3c39b6",
+        "source_base": "ee08e7ac169f6a7dff4139fc4e3e6a6a55d9b6b1",
+        "source_head": "06f7b1a688974a2486d5085e33ac52f028c5c5b5",
+        "source_operation_id": "1274e511-0094-40fb-8a84-8581e9eb9a41"
+      },
+      "kind": "owner_or_project_supervisor_ci_attestation",
+      "operation_id": "bb5d9873-eed4-4f50-bbbb-211ebde1947e",
+      "report_id": "b388f35e-5da5-4d79-a995-2be528bce441",
+      "revision": "2c72efdf086dfd65b75980ca2f8823569658ef6ecb14a2c5321ced3b51ff90e0"
+    },
+    "settlement": {
+      "dispatch_count": 1,
+      "disposition": "confirmed",
+      "evidence": {
+        "accepted": {
+          "cancelled": false,
+          "current_report_head": true,
+          "holds_task": true,
+          "revoked": false,
+          "stopped": true
+        },
+        "checks": [
+          {
+            "id": "retained-integration-ci",
+            "validator_digest": "86766806ddd1644320897857f7fb097b120bd5c181debd0a787db21b2d2f814b",
+            "verdict": "passed"
+          }
+        ],
+        "delivery": {
+          "policy": "required",
+          "state": "published"
+        },
+        "policy": {
+          "digest": "f1b6209299a2cdd819b918f91e8f9d7039521ebf02d22aeb3d2f1e80f129701f",
+          "id": "native-test-policy",
+          "version": "1"
+        },
+        "policy_actor": "aq.settlement.default-policy@1",
+        "report": {
+          "digest": "8c5c2c27fd56d6202f40073f4fcc429500eb439d89928f72922eb94cafcd3091",
+          "id": "aq.result-record/b388f35e-5da5-4d79-a995-2be528bce441",
+          "version": "1"
+        },
+        "source": {
+          "changed": true,
+          "checkpoint": "8fa5bb8b5d40406043ba0427d235287b4e8142f9",
+          "operation_id": "aaca9cb9-5163-47e7-a6ff-8d3abfa9105e"
+        }
+      },
+      "operation_id": "df1eeb54-9700-4ee7-a9a1-5f3cd63c1a78",
+      "reason": null,
+      "report_id": "b388f35e-5da5-4d79-a995-2be528bce441"
+    },
+    "verdict": "passed"
+  }
+}

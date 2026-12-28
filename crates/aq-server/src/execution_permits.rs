@@ -175,8 +175,11 @@ async fn issue(
 async fn effects(
     State(s): State<AppState>,
     headers: HeaderMap,
+    claim: Option<axum::Extension<crate::admission::uploads::UploadClaim>>,
     ApiJson(r): ApiJson<EffectsRequest>,
 ) -> Result<Json<EffectsResponse>> {
+    let attempt = Some(r.fence.binding.attempt_id);
+    crate::admission::uploads::claim(claim.clone(), None, attempt);
     let mut ids = r.operation_ids.clone();
     ids.sort();
     ids.dedup();
@@ -187,6 +190,7 @@ async fn effects(
         return Err(bad("operation ids must be unique, non-nil and bounded"));
     }
     let n = authenticate(&s, &headers, RunnerOperation::Observe).await?;
+    crate::admission::uploads::claim(claim, Some(n.id()), None);
     let mut tx = s.store.pool.begin().await.map_err(internal)?;
     let a = view(&s, &mut tx, &n, r.fence.binding.attempt_id).await?;
     if crate::lifecycle_artifacts::binding(&a)? != r.fence.binding {

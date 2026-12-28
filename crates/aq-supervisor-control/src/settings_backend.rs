@@ -16,8 +16,6 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 pub const KEY: &str = "global.supervisors";
-/// Receipts `supervisor_control_operations` holds before it needs maintenance.
-const OPERATIONS_KEPT: i64 = 4096;
 
 const PATTERNS: &[Pattern] = &[Pattern {
     key: KEY,
@@ -305,16 +303,6 @@ impl Backend for Supervisors<'_> {
                     class: Class::Global,
                     needs: "owner",
                 });
-            }
-            let count: i64 =
-                sqlx::query_scalar("SELECT count(*) FROM supervisor_control_operations")
-                    .fetch_one(&mut *tx)
-                    .await?;
-            if count >= OPERATIONS_KEPT {
-                return Err(Error::invalid(
-                    unit,
-                    "Supervisor control history needs maintenance",
-                ));
             }
             let revision = expected + 1;
             let control_request = json!({"conversation_id": id, "expected_revision": expected,

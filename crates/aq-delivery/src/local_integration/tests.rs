@@ -162,7 +162,13 @@ fn recovery_input_is_complete_bounded_and_check_receipts_cannot_turn_red_green()
     assert!(text.contains(&p.patch_base64));
     assert!(text.contains("original_criteria"));
     assert!(text.contains("no human phase approval"));
+    assert!(text.contains("result.integration.submit"));
+    assert!(text.contains("/v1/agent/results/integration/check"));
     assert!(p.startup(512, 512).is_none());
+    let retained = p.startup_from(32768, 512, true).unwrap();
+    assert!(retained.contains("resumes from the retained task branch head"));
+    assert!(!retained.contains("Use git apply --3way"));
+    assert!(p.startup_from(512, 512, true).is_none());
     assert!(!passed(&[]));
     assert!(!passed(&[CiCommand {
         command: "CI red".into(),

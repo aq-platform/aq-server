@@ -2,12 +2,15 @@
 //! and `work.unroutable`. One final effect row per intent; the pure parts
 //! are `aq_playbook_domain::host9`.
 use super::*;
-use aq_playbook_domain::host_rejection::classify;
+use aq_playbook_domain::delivery_runs;
+use aq_playbook_domain::host_rejection::{ReadStep, classify};
 use aq_playbook_domain::host9::{self, Provenance, WorkFacts};
 #[cfg(feature = "project_environments")]
 use aq_playbook_domain::host10;
 use aq_playbook_domain::route_effect::{RouteTarget, RoutingFailure};
 use aq_routing::{Route, Source, Written, classify::Options};
+
+mod read_failures;
 
 /// What the routing commands need of the server besides the graph.
 #[async_trait::async_trait]
@@ -109,8 +112,19 @@ impl Service {
         received_ms: i64,
         error: &Error,
     ) -> Result<HostResult> {
-        let reason = error.to_string();
-        let cause = classify(Some(&reason));
+        self.retain_read_reason(owner, command, received_ms, &error.to_string())
+            .await
+    }
+
+    /// [`Self::retain_read_refusal`] for the host's own `reason` text.
+    async fn retain_read_reason(
+        &self,
+        owner: &RuntimeOwner,
+        command: HostIntent<'_>,
+        received_ms: i64,
+        reason: &str,
+    ) -> Result<HostResult> {
+        let cause = classify(Some(reason));
         let refusal = host_result(
             "refused",
             json!({
@@ -146,8 +160,67 @@ impl Service {
             self.record_refusal_notice(&mut tx, command.intent, &cause)
                 .await?;
         }
+        // The run ends at this read without an answer (task 171e1ace).
+        self.read_closed(&mut tx, command.intent, &cause).await;
         tx.commit().await?;
         Ok(refusal)
+    }
+
+    /// A delivery `work.read` ended without an answer for `cause`, and its
+    /// run ends at that step (task 171e1ace): counted for the run's result,
+    /// raised once per task and step as a supervisor finding naming the run,
+    /// and on the second consecutive run the result is held as
+    /// [`delivery_runs::READ_FAILED_HOLD`]. Kept in its own savepoint of the
+    /// caller's transaction: a failure here is logged and never loses the
+    /// refusal or closure the caller records.
+    pub(super) async fn read_closed(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        intent: &Intent,
+        cause: &aq_playbook_domain::host_rejection::Rejection,
+    ) {
+        use sqlx::Connection;
+        let root = self.execution_root.as_deref().unwrap_or(&intent.run);
+        let closed = async {
+            let runs = self.delivery_runs()?;
+            let now = self.now()?;
+            let mut savepoint = (**tx).begin().await?;
+            match runs
+                .read_closed(&mut savepoint, intent, root, cause, now)
+                .await
+            {
+                Ok(closure) => {
+                    savepoint.commit().await?;
+                    Ok(closure)
+                }
+                Err(error) => {
+                    let _ = savepoint.rollback().await;
+                    Err(error)
+                }
+            }
+        };
+        match closed.await {
+            Ok(Some(closure)) => tracing::warn!(
+                task = %closure.task,
+                result = %closure.result,
+                run = %root,
+                intent = %intent.id,
+                step = %closure.step,
+                class = cause.class.as_str(),
+                code = cause.code,
+                consecutive_runs = closure.runs,
+                held = closure.held,
+                finding = ?closure.finding,
+                "delivery run ended at its work.read step without an answer"
+            ),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(
+                run = %root,
+                intent = %intent.id,
+                %error,
+                "could not record a delivery run that ended at its work.read step"
+            ),
+        }
     }
 
     pub(super) async fn work_routing(
@@ -156,6 +229,7 @@ impl Service {
         command: HostIntent<'_>,
     ) -> Result<HostResult> {
         let intent = command.intent;
+        let received_ms = self.current_time();
         let (mut tx, stage, identity) = self.begin(Some(owner), command).await?;
         match stage.ok_or(Error::Unknown)? {
             Stage::Retained(result) => {
@@ -165,9 +239,105 @@ impl Service {
             Stage::Pending(_) => return Err(Error::Unknown),
             Stage::Fresh => {}
         }
-        let result = self.route_command(&mut tx, intent).await?;
-        self.settle_fresh(tx, command.retained(&identity), result)
+        if !self.delivery_read(intent) {
+            let result = self.route_command(&mut tx, intent).await?;
+            return self
+                .settle_fresh(tx, command.retained(&identity), result)
+                .await;
+        }
+        let read = match self.read_delivery(&mut tx, intent).await {
+            Ok(result) => (self
+                .settle_fresh(tx, command.retained(&identity), result)
+                .await)
+                .map_err(|error| (ReadStep::Receipt, error)),
+            Err(failure) => {
+                // Release the namespace lock before the failure is kept.
+                let _ = tx.rollback().await;
+                Err(failure)
+            }
+        };
+        match read {
+            Ok(result) => {
+                self.read_answered(intent).await;
+                Ok(result)
+            }
+            Err((step, Error::Unknown)) => {
+                self.read_failed(owner, command, step, received_ms).await
+            }
+            Err((_, error)) => Err(error),
+        }
+    }
+
+    /// Catalog 2.3.0 and later `work.read` of a delivery namespace.
+    fn delivery_read(&self, intent: &Intent) -> bool {
+        intent.command.name == "work.read"
+            && self.profile.is_delivery()
+            && intent.command.version != "1.0.0"
+    }
+
+    /// A delivery `work.read` of `command`'s task had no known outcome at
+    /// `step` (task 89baa3bb). Each such failure is logged with the task and
+    /// the step and counted for the task. The first run's failure stays
+    /// unknown (recovery closes it, and delivery announces the result again).
+    /// When the same step fails again on a later run, the read is refused
+    /// with that step as its typed cause and the supervisor is told once per
+    /// task and step, instead of every run ending unknown at the same place.
+    async fn read_failed(
+        &self,
+        owner: &RuntimeOwner,
+        command: HostIntent<'_>,
+        step: ReadStep,
+        received_ms: i64,
+    ) -> Result<HostResult> {
+        let intent = command.intent;
+        let task = intent.input["subject"]["id"].as_str();
+        let Some(task) = task.and_then(|task| Uuid::parse_str(task).ok()) else {
+            return Err(Error::Unknown);
+        };
+        let counted = read_failures::record(&self.pool, task, step, &intent.run, self.now()?).await;
+        let runs = counted.unwrap_or_else(|error| {
+            tracing::warn!(%task, step = step.as_str(), %error,
+                "could not count a delivery work.read failure");
+            0
+        });
+        tracing::warn!(
+            %task,
+            command = %intent.command.name,
+            run = %intent.run,
+            intent = %intent.id,
+            step = step.as_str(),
+            consecutive_runs = runs,
+            "delivery work.read failed at a host step with no known outcome"
+        );
+        if runs < read_failures::REFUSE_AFTER_RUNS {
+            return Err(Error::Unknown);
+        }
+        self.retain_read_reason(owner, command, received_ms, &step.reason())
             .await
+    }
+
+    /// A delivery read settled: the task's run of read failures has ended.
+    async fn read_answered(&self, intent: &Intent) {
+        let task = intent.input["subject"]["id"].as_str();
+        let Some(task) = task.and_then(|task| Uuid::parse_str(task).ok()) else {
+            return;
+        };
+        if let Err(error) = read_failures::clear(&self.pool, task).await {
+            tracing::warn!(%task, %error, "could not clear the delivery work.read failures");
+        }
+        // Task 171e1ace: the runs that ended at their read are over, and so
+        // is the hold they placed; the run that read decides.
+        let answered = async {
+            let mut db = self.pool.acquire().await?;
+            delivery_runs::read_answered(&mut db, task).await
+        };
+        match answered.await {
+            Ok(true) => tracing::info!(%task, "a delivery work.read answered; its read hold ended"),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(%task, %error, "could not end the delivery work.read closures")
+            }
+        }
     }
 
     /// The task a routing command names: its id, workspace and graph node,
@@ -202,9 +372,6 @@ impl Service {
         intent: &Intent,
     ) -> Result<HostResult> {
         let (input, name) = (&intent.input, intent.command.name.as_str());
-        if name == "work.read" && self.profile.is_delivery() && intent.command.version != "1.0.0" {
-            return self.read_delivery(tx, intent).await;
-        }
         let id = text(&input["subject"], "id")?;
         let asked = input["subject"]["revision"]
             .as_i64()
@@ -353,23 +520,27 @@ impl Service {
     /// and 2.7.0 ones add the task's acceptance criteria and the result's
     /// conclusion (2.7.0's up to 4096 bytes), 2.8.0's adds the head the pull
     /// request's checks were evaluated on, and 2.9.0's the head whose checks
-    /// failed as a plain fact (`failed_checks_head`).
+    /// failed as a plain fact (`failed_checks_head`). A failure names the
+    /// step it happened at ([`ReadStep`]).
     async fn read_delivery(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         intent: &Intent,
-    ) -> Result<HostResult> {
+    ) -> std::result::Result<HostResult, (ReadStep, Error)> {
+        use ReadStep::*;
         let (input, version) = (&intent.input, intent.command.version.as_str());
         use aq_playbook_domain::{delivery_store as store, host10};
-        let (ports, id) = (self.ports()?, text(&input["subject"], "id")?);
+        let ports = self.ports().at(Locate)?;
+        let id = text(&input["subject"], "id").at(Locate)?;
         let asked = input["subject"]["revision"]
             .as_i64()
-            .ok_or(Error::Invalid)?;
+            .ok_or(Error::Invalid)
+            .at(Locate)?;
         let refused = |reason| Ok(host_result("refused", host9::refusal(id, asked, reason)));
         // Catalog 2.5.0 is routing's: only a task on the automatic router.
         #[cfg(feature = "project_environments")]
         if version == "2.5.0"
-            && let Err(reason) = self.routed_task(intent).await?
+            && let Err(reason) = self.routed_task(intent).await.at(Locate)?
         {
             return refused(reason);
         }
@@ -377,24 +548,32 @@ impl Service {
             return refused("unknown_task");
         };
         let own = (self.workspace_id(), self.project_id());
-        let fallback = ports.routing.located(task).await?.unwrap_or(own);
-        let (latest, at, bound) = store::locate(&*self.delivery, task, fallback).await?;
-        self.check_target(intent, at)?;
-        let Some(node) = ports.graph.node(at.0, task).await?.filter(|_| bound) else {
+        let fallback = ports.routing.located(task).await.at(Locate)?;
+        let fallback = fallback.unwrap_or(own);
+        let located = store::locate(&*self.delivery, task, fallback).await;
+        let (latest, at, bound) = located.at(Locate)?;
+        self.check_target(intent, at).at(Locate)?;
+        let node = ports.graph.node(at.0, task).await.at(GraphNode)?;
+        let Some(node) = node.filter(|_| bound) else {
             return refused(if bound {
                 "unknown_task"
             } else {
                 "not_on_router"
             });
         };
-        let (charged, ended) = ports.routing.attempts(task).await?;
-        let facts = (self.namespace_work(tx, task).await?, charged, ended);
-        let output = store::observed(tx, task, at, latest.as_ref(), &node, facts).await?;
-        let output = host10::for_catalog(output, version);
+        let (charged, ended) = ports.routing.attempts(task).await.at(Attempts)?;
+        let ours = self.namespace_work(tx, task).await.at(Attempts)?;
+        let facts = (ours, charged, ended);
+        let input = self.task_input(tx, (at.0, task), &node).await.at(Input)?;
+        let output = store::observed(tx, task, at, latest.as_ref(), &node, (facts, &input));
+        let output = host10::for_catalog(output.await.at(ResultFacts)?, version);
         let output = match version {
-            "2.6.0" | "2.7.0" | "2.8.0" | "2.9.0" | "2.12.0" => {
+            "2.6.0" | "2.7.0" | "2.8.0" | "2.9.0" | "2.12.0" | "2.13.0" | "2.14.0" => {
                 let conclusion = match &latest {
-                    Some(l) => self.final_message(task, l).await?,
+                    Some(l) => self
+                        .final_message(&l.ready(task, asked))
+                        .await
+                        .at(Conclusion)?,
                     None => None,
                 };
                 let conclusion = conclusion
@@ -405,7 +584,8 @@ impl Service {
             }
             #[cfg(feature = "project_environments")]
             "2.5.0" => {
-                (ports.routing.environments(at.1).await?).read_output(output, &node["metadata"])
+                let environments = ports.routing.environments(at.1).await.at(Environments)?;
+                environments.read_output(output, &node["metadata"])
             }
             _ => output,
         };
@@ -415,7 +595,8 @@ impl Service {
             output["project_facts"] =
                 aq_playbook_authoring::scoped_settings::read_facts(tx, at.1, &intent.command)
                     .await
-                    .map_err(|_| Error::Unknown)?;
+                    .map_err(|_| Error::Unknown)
+                    .at(ProjectFacts)?;
             output
         } else {
             output
@@ -423,17 +604,29 @@ impl Service {
         Ok(host_result("observed", output))
     }
 
-    /// The whole final message the worker posted as a task comment for the
-    /// attempt of `latest` (the report's conclusion is bounded to 512 bytes).
-    async fn final_message(
+    /// Catalog 2.13.0 `input_revision` of `task` in `workspace`, whose Graph
+    /// node is `node` ([`aq_playbook_domain::delivery_input`]).
+    pub(super) async fn task_input(
         &self,
-        task: Uuid,
-        latest: &aq_playbook_domain::delivery_store::Latest,
+        db: &mut PgConnection,
+        (workspace, task): (Uuid, Uuid),
+        node: &Value,
+    ) -> Result<String> {
+        use aq_playbook_domain::delivery_input;
+        let context = self.ports()?.graph.dependencies(workspace, task).await?;
+        let blockers = delivery_input::blockers(&context, task);
+        delivery_input::revision(db, task, node, &blockers).await
+    }
+
+    /// The whole final message posted by this result's worker attempt.
+    pub(super) async fn final_message(
+        &self,
+        result: &aq_playbook_domain::host10::ResultReady,
     ) -> Result<Option<String>> {
         use aq_task_comments::{Author, MAX_LIMIT, Thread};
         let thread = Thread {
-            project_id: latest.project_id,
-            task_id: task,
+            project_id: result.project_id,
+            task_id: result.task_id,
         };
         // shortcut: only the newest page of comments is searched; the worker posts the final message right after the result, so it is there when delivery reads it. Page with `before` if tasks gather 100+ comments after a result.
         let (comments, _) = aq_task_comments::list(&self.pool, thread, None, MAX_LIMIT)
@@ -441,7 +634,7 @@ impl Service {
             .map_err(|_| Error::Unknown)?;
         // Only the attempt itself can author a comment as it.
         Ok(comments.iter().find_map(|c| match c.author {
-            Author::Agent { attempt_id, .. } if attempt_id == latest.attempt_id => {
+            Author::Agent { attempt_id, .. } if attempt_id == result.attempt_id => {
                 aq_playbook_domain::host10::final_message(c.body.as_deref()?, attempt_id)
                     .map(str::to_owned)
             }
@@ -631,5 +824,15 @@ impl Service {
             (reason, &words),
         );
         Ok(raised.await.map_err(|_| Error::Unknown)?.is_some())
+    }
+}
+
+/// Names the [`ReadStep`] a delivery `work.read` failed at.
+trait At<T> {
+    fn at(self, step: ReadStep) -> std::result::Result<T, (ReadStep, Error)>;
+}
+impl<T> At<T> for Result<T> {
+    fn at(self, step: ReadStep) -> std::result::Result<T, (ReadStep, Error)> {
+        self.map_err(|error| (step, error))
     }
 }

@@ -124,6 +124,42 @@ async fn an_unsourced_result_never_completes_its_task() {
     check_held(&env, "no_source_receipt").await;
 }
 
+/// P54: a result that changed nothing has no source to receipt, so the guard
+/// lets it complete its task; its custody is the task branch at the lease.
+#[tokio::test]
+async fn a_result_that_changed_nothing_is_deliverable_without_a_source_receipt() {
+    let (f, _, mut report) = Box::pin(prepare_with_policy_checks(
+        true,
+        true,
+        None,
+        false,
+        Some(default_policy("not_required")),
+        true,
+    ))
+    .await;
+    report.outcome = ProcessOutcome::Success;
+    report.conclusion = Label::new(
+        "Outcome: done; Changes: none; Copied: none; Codex exit 0; Result: nothing to change",
+    )
+    .unwrap();
+    let env = Box::pin(finish_auto_env(
+        f,
+        report,
+        axum::http::StatusCode::OK,
+        ReportSource::Unpushed,
+    ))
+    .await;
+    assert!(env.report.source_receipt_ids.is_empty());
+    let settled = complete(&env).await;
+    assert_ne!(settled, Settled::NotDeliverable);
+    assert!(
+        delivery_decision(&env)
+            .await
+            .is_none_or(|d| d.1.as_deref() != Some(NOT_DELIVERABLE)),
+        "{settled:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_dangling_receipt_claim_holds_the_successful_result_ready() {
     let receipt = Uuid::new_v4();
@@ -334,7 +370,6 @@ async fn reopen(env: &AutoEnv, operation: Uuid, report: Uuid) -> Value {
     serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
 }
 
-#[cfg(feature = "supervisor_full_access")]
 async fn reopen_as_supervisor(env: &AutoEnv, operation: Uuid) -> Value {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
@@ -409,10 +444,7 @@ async fn reopening_an_unretained_completion_is_versioned_idempotent_and_audited(
     assert_eq!(env.writes.load(Ordering::SeqCst), 0);
 
     let operation = Uuid::new_v4();
-    #[cfg(feature = "supervisor_full_access")]
     let observed = reopen_as_supervisor(&env, operation).await;
-    #[cfg(not(feature = "supervisor_full_access"))]
-    let observed = reopen(&env, operation, env.report.report_id).await;
     assert_eq!(observed["data"]["disposition"], "confirmed", "{observed}");
     let replay = reopen(&env, operation, env.report.report_id).await;
     assert_eq!(replay["data"]["disposition"], "confirmed", "{replay}");

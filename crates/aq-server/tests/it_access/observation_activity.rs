@@ -6,7 +6,6 @@
 //! replacement start. Peer contact never counts as provider progress, and
 //! another project's attempts, manual sessions, terminal bytes, question text
 //! and credentials stay outside the read.
-#![cfg(feature = "supervisor_full_access")]
 use crate::common;
 use aq_server::profiled_execution::{started, stopped};
 use axum::http::StatusCode;
@@ -172,12 +171,80 @@ async fn stall_sweep_observes_a_setting_changed_without_restart() {
         .await
         .unwrap();
     assert_eq!(work[0]["status"], "cancelling");
-    assert_eq!(work[0]["stall"]["reason"], "harness_silence");
-    assert_eq!(work[0]["stall"]["silence_bound_ms"], 120000);
+    let stop: String =
+        sqlx::query_scalar("SELECT reason FROM profiled_cancellations WHERE attempt_id=$1")
+            .bind(c.attempt)
+            .fetch_one(&c.pool)
+            .await
+            .unwrap();
+    assert_eq!(stop, "harness_silence");
 }
 
+/// The stall replacements `task`'s lineage has spent.
+async fn spent(pool: &sqlx::PgPool, task: Uuid) -> Option<i32> {
+    sqlx::query_scalar("SELECT replacements FROM stall_lineage_budgets WHERE lineage_id=$1")
+        .bind(task)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+}
+
+/// Below the replacement ceiling a silence stop only stops: no quarantine and
+/// no hold, so the stopped attempt is replaced like any other. The stop spends
+/// one replacement of the lineage.
 #[tokio::test]
-async fn harness_silence_holds_a_heartbeating_attempt_without_releasing_its_claim() {
+async fn a_silence_stop_below_the_replacement_ceiling_leaves_the_task_to_be_offered_again() {
+    use aq_server::{
+        profiled_execution::replacement::{self, Assessment},
+        stall::{policy::ExecutionPolicy, runtime::Sweep},
+    };
+    let c = case().await;
+    let policy = ExecutionPolicy {
+        silence_bound_ms: 2 * MIN,
+        ..ExecutionPolicy::v1()
+    };
+    assert_eq!(policy.replacement_ceiling, 1);
+    let now = NOW + policy.silence_bound_ms;
+    heartbeat(&c, now).await;
+    for _ in 0..2 {
+        Sweep::default()
+            .tick(&c.f.state, &policy, now)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        common::native_started::state(&c.f, &c.start).await["status"],
+        "cancelling"
+    );
+    let (rung, quarantined): (String, bool) = sqlx::query_as(
+        "SELECT rung,EXISTS(SELECT 1 FROM stall_quarantines q WHERE q.attempt_id=e.attempt_id)
+         FROM stall_episodes e WHERE attempt_id=$1",
+    )
+    .bind(c.attempt)
+    .fetch_one(&c.pool)
+    .await
+    .unwrap();
+    assert_eq!((rung.as_str(), quarantined), ("replaced", false));
+    assert_eq!(spent(&c.pool, c.task).await, Some(1));
+    let hold = aq_machine_control::holds::current(&c.pool, c.project, c.task)
+        .await
+        .unwrap();
+    assert!(hold.is_none(), "{:?}", hold.map(|h| h.reason));
+    // Nothing of the stall ladder stands between the stop's proof and the replacement.
+    let auth = context(&c.f).await;
+    stopped::record(&c.f.state, &auth, &stop_request(&c.start))
+        .await
+        .unwrap();
+    let assessed = replacement::assess_task(&c.f.state, c.task, now)
+        .await
+        .unwrap();
+    assert_ne!(assessed, Assessment::Blocked("stall_quarantined"));
+}
+
+/// At the replacement ceiling a silence stop holds the task, and the hold names
+/// what ends it.
+#[tokio::test]
+async fn harness_silence_at_the_replacement_ceiling_holds_the_task_without_releasing_its_claim() {
     use aq_server::{
         profiled_execution::replacement::{self, Assessment},
         stall::{policy::ExecutionPolicy, runtime::Sweep},
@@ -189,6 +256,15 @@ async fn harness_silence_holds_a_heartbeating_attempt_without_releasing_its_clai
         silence_bound_ms: bound,
         ..ExecutionPolicy::v1()
     };
+    // An earlier attempt of this task was already replaced after a stall.
+    sqlx::query(
+        "INSERT INTO stall_lineage_budgets(lineage_id,replacements,updated_at_ms) VALUES($1,$2,0)",
+    )
+    .bind(c.task)
+    .bind(policy.replacement_ceiling as i32)
+    .execute(&c.pool)
+    .await
+    .unwrap();
     let status = || common::native_started::state(&c.f, &c.start);
     let tick = async |now| {
         Sweep::default()
@@ -239,7 +315,30 @@ async fn harness_silence_holds_a_heartbeating_attempt_without_releasing_its_clai
         .unwrap();
     assert_eq!(
         (hold.attempt_id, hold.reason.as_str()),
-        (c.attempt, "stall_quarantined")
+        (Some(c.attempt), "stall_quarantined")
+    );
+    // The hold names what ends it: new input, such as a comment marked as input.
+    let ends_on = &hold.ends_on;
+    let comment: String =
+        sqlx::query_scalar("SELECT comment_body FROM task_holds_current WHERE task_id=$1")
+            .bind(c.task)
+            .fetch_one(&c.pool)
+            .await
+            .unwrap();
+    assert_eq!(ends_on["on"], "input", "{ends_on}");
+    assert!(ends_on["input"].is_string(), "{ends_on}");
+    assert!(
+        aq_machine_control::holds::ends_on_words(ends_on).contains("a comment marked as input"),
+        "{ends_on}"
+    );
+    assert!(
+        comment.contains("It is offered again when the task's input changes"),
+        "{comment}"
+    );
+    assert_eq!(
+        spent(&c.pool, c.task).await,
+        Some(1),
+        "a hold spends nothing"
     );
     let reason =
         aq_human_work::recorded_hold(&c.pool, c.project, c.task, Some(&hold), &work_before_stop)
@@ -332,7 +431,13 @@ async fn pending_silence_stop_rechecks_output_before_cancelling() {
     let evidence = ports.evidence(&target, &policy, now).await.unwrap();
     let (next, intent) = ladder::step(&ep, &evidence, &policy, now);
     let intent = intent.unwrap();
-    assert_eq!(intent, Intent::SilenceStop { ordinal: 2 });
+    assert_eq!(
+        intent,
+        Intent::SilenceStop {
+            ordinal: 2,
+            hold: false
+        }
+    );
     let action = engine::Action::new(Uuid::new_v4(), &intent);
     assert!(
         store::commit(&c.pool, (&next, ep.revision), Some(action), now)
@@ -399,7 +504,13 @@ async fn inactive_transport_is_signal_missing_and_blocks_pending_silence_stop() 
     assert_eq!(evidence.explanation, Some(Explanation::SessionSilent));
     let (next, intent) = ladder::step(&ep, &evidence, &policy, now);
     let intent = intent.unwrap();
-    assert_eq!(intent, Intent::SilenceStop { ordinal: 2 });
+    assert_eq!(
+        intent,
+        Intent::SilenceStop {
+            ordinal: 2,
+            hold: false
+        }
+    );
     let action = engine::Action::new(Uuid::new_v4(), &intent);
     assert!(
         store::commit(&c.pool, (&next, ep.revision), Some(action), now)
@@ -999,4 +1110,129 @@ async fn other_projects_and_manual_sessions(c: &Case) {
     assert_eq!(attempts.len(), 1, "{body}");
     assert_eq!(attempts[0]["attempt_id"], json!(foreign));
     assert!(!body.to_string().contains(&c.project.to_string()));
+}
+
+#[tokio::test]
+async fn refused_ingress_with_a_live_peer_and_fresh_output_holds_the_stall_ladder() {
+    use aq_server::stall::{
+        engine::{self, Ports, Target, Tick},
+        evidence::Explanation,
+        ladder::Intent,
+        policy::ExecutionPolicy,
+        ports::DbPorts,
+    };
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let mut c = case().await;
+    let policy = ExecutionPolicy::v1();
+    let now = NOW + 2 * policy.silence_bound_ms;
+    heartbeat(&c, now).await;
+    c.token = common::supervisor::supervisor_token(&c.f.state, &c.pool, Some(c.project)).await;
+    c.terminal(now, now).await;
+    let upload_pool = c.f.state.store.terminal_upload_pool_for_testing();
+    let mut held = Vec::new();
+    for _ in 0..upload_pool.options().get_max_connections() {
+        held.push(upload_pool.acquire().await.unwrap());
+    }
+    // Body extraction happens before authentication's bounded pool acquisition.
+    let request = json!({
+        "version":1,"capability":"terminal-relay-v1", "exchange_id":Uuid::new_v4(),"cursor":0,
+        "peer":{"kind":"remote","node_id":c.f.node.node_id,"boot_id":c.f.node.boot_id},
+        "receipts":[],"epoch_receipts":[],"resize_receipts":[],"fence_acks":[],"frames":[],"snapshots":[],
+        "gaps":[{"terminal":{"terminal_id":Uuid::new_v4(),"epoch":1,
+            "session":{"kind":"remote","node_id":c.f.node.node_id,"boot_id":c.f.node.boot_id,
+                "attempt_id":c.attempt,"session_id":c.session,"assignment_generation":1}},
+            "first_missing":1,"last_missing":1}]
+    });
+    let response = c
+        .machine
+        .clone()
+        .oneshot(
+            Request::post("/v1/terminal-relay/upload")
+                .header("authorization", format!("Bearer {}", c.f.credential))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&request).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    drop(held);
+    let activity = c.own().await;
+    assert_eq!(activity["activity"]["peer_live"], true);
+    assert_eq!(activity["activity"]["output_age_ms"], 0);
+    assert_eq!(activity["activity"]["reason"], "telemetry_ingress_refused");
+    assert_eq!(
+        activity["activity"]["telemetry_ingress_refusal"]["reason"],
+        "database_busy"
+    );
+    assert_eq!(
+        activity["activity"]["telemetry_ingress_refusal"]["identity"],
+        "claimed"
+    );
+
+    let target = Target {
+        attempt_id: c.attempt,
+        session_id: c.session,
+        task_id: c.task,
+        project_id: c.project,
+        workspace_id: c.f.selection.lineage.workspace_id,
+        generation: 1,
+    };
+    let ports = DbPorts {
+        state: c.f.state.clone(),
+    };
+    let evidence = ports.evidence(&target, &policy, now).await.unwrap();
+    assert_eq!(
+        evidence.explanation,
+        Some(Explanation::TelemetryIngressRefused)
+    );
+    for time in [
+        now,
+        now + policy.evidence_window_ms,
+        now + 2 * policy.evidence_window_ms,
+    ] {
+        heartbeat(&c, time).await;
+        c.terminal(time, time).await;
+        let intent = engine::tick(&c.pool, &ports, &target, Tick::new(&policy, time))
+            .await
+            .unwrap();
+        assert!(intent.is_none() || matches!(intent, Some(Intent::MonitoringIncident { .. })));
+    }
+    let rung: String = sqlx::query_scalar("SELECT rung FROM stall_episodes WHERE attempt_id=$1")
+        .bind(c.attempt)
+        .fetch_one(&c.pool)
+        .await
+        .unwrap();
+    assert_eq!(rung, "observing");
+
+    // A crash may have left a nudge intent pending before the refusal arrived.
+    // Resuming it must not advance the ladder while ingress is unavailable.
+    let time = now + 2 * policy.evidence_window_ms;
+    let ep = aq_server::stall::store::open(&c.pool, &target, &policy, time)
+        .await
+        .unwrap();
+    let nudge = Intent::Nudge {
+        ordinal: 1,
+        defer: false,
+    };
+    let action = engine::Action::new(Uuid::new_v4(), &nudge);
+    assert!(
+        aq_server::stall::store::commit(&c.pool, (&ep, ep.revision), Some(action), time)
+            .await
+            .unwrap()
+    );
+    assert!(
+        engine::tick(&c.pool, &ports, &target, Tick::new(&policy, time))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        aq_server::stall::store::pending(&c.pool, ep.episode_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
 }

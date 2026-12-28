@@ -118,7 +118,8 @@ services:
     pids_limit: 256
   aq-git:
     <<: *runtime
-    # Same image as server: A3b's verified v0.2.0 binary and pinned Git runtime.
+    # Same image as server: aq-git built from the pinned protected source (its
+    # attestation is /usr/share/agent-q/aq-git-build.json) and the pinned Git/Git LFS runtime.
     image: *server-image
     user: '10001:10001'
     entrypoint: [/bin/sh, /dev-git-supervisor.sh]
@@ -127,6 +128,8 @@ services:
       # with the server like central.sock; the server's vault names it in
       # [delivery] git_http_socket. Empty: aq-git serves no git endpoint.
       AQ_GIT_HTTP_SOCKET: ${AQ_GIT_HTTP_SOCKET:-}
+      # A mounted credential profile file. Empty: credential_profiles.json in the state directory.
+      AQ_GIT_CREDENTIAL_PROFILES: ${AQ_GIT_CREDENTIAL_PROFILES:-}
     volumes:
       - ./scripts/dev-git-supervisor.sh:/dev-git-supervisor.sh:ro
       - aq_source:/var/lib/aq
@@ -142,8 +145,15 @@ services:
       timeout: 3s
       retries: 30
     cpus: 0.25
-    mem_limit: 256m
-    memswap_limit: 256m
+    # One cgroup holds the service and every git child. A first retain of
+    # aq-server into an empty pool peaks at 260 MiB RSS (243 MiB anonymous,
+    # git index-pack alone 246 MiB). It cannot fit the former 256m: an OOM-killed
+    # git child is aq-git's remote_unavailable, and every retry starts from an
+    # empty pool again. 512m is about twice that peak, leaving room for a
+    # concurrent clone and page cache. The +256 MiB came from the sandbox slice
+    # (docs/operations/2026-12-19-aq-git-transport-label.md, 0005 §9.1).
+    mem_limit: 512m
+    memswap_limit: 512m
     pids_limit: 512
   server:
     stop_grace_period: 60s

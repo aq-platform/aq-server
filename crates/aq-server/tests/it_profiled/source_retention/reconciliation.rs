@@ -195,7 +195,6 @@ async fn reconciliation_rereads_frozen_binding_and_revocation_after_git_io() {
     unconfirmed(&h).await;
 }
 
-#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn reconciliation_refuses_a_supervisor_lease_revoked_during_observation() {
     let mut h = Harness::new().await;
@@ -301,20 +300,9 @@ async fn native_import_survives_server_finalize_loss_and_concurrent_reconciliati
     let restarted = source_state(h.db.store().await, h.dir.path());
     h.admin = aq_server::build_admin_router(restarted.clone());
     h.app = aq_server::build_worker_router_with_owner_app(restarted, h.admin.clone());
-    #[cfg(not(feature = "supervisor_full_access"))]
-    let path = transfer_path(&h, h.offer.spec.project_id);
-    #[cfg(not(feature = "supervisor_full_access"))]
-    let path_reconcile = path.clone() + "/reconcile";
-    #[cfg(feature = "supervisor_full_access")]
     let supervisor = supervisor_credential(&h).await;
-    #[cfg(feature = "supervisor_full_access")]
     let show = || supervisor_command(&h, &supervisor, "source.transfer.show");
-    #[cfg(feature = "supervisor_full_access")]
     let reconcile = || supervisor_command(&h, &supervisor, "source.transfer.reconcile");
-    #[cfg(not(feature = "supervisor_full_access"))]
-    let show = || h.request(Request::get(&path), vec![], None);
-    #[cfg(not(feature = "supervisor_full_access"))]
-    let reconcile = || h.json(&path_reconcile, json!({}));
     let (code, pending) = show().await;
     assert_eq!(code, StatusCode::OK, "{pending}");
     assert_eq!(pending["state"], "import_pending");
@@ -410,7 +398,6 @@ async fn forward(
         .unwrap();
 }
 
-#[cfg(feature = "supervisor_full_access")]
 async fn supervisor_credential(h: &Harness) -> String {
     let conversation: Uuid =
         sqlx::query_scalar("SELECT conversation_id FROM global_supervisor_conversation")
@@ -435,7 +422,6 @@ async fn supervisor_credential(h: &Harness) -> String {
     .unwrap()
 }
 
-#[cfg(feature = "supervisor_full_access")]
 async fn supervisor_command(h: &Harness, token: &str, name: &str) -> (StatusCode, Value) {
     let response = h
         .app

@@ -11,7 +11,7 @@ The first two values attest that the successful review result contains the corre
 With a verified review outcome, `facts.kind = review-only`, `facts.changed = false`, and a nonempty `facts.head`, `work.complete` may close the review assignment on its own result ID. Either verified verdict qualifies. The review publishes its verdict in the retained result and requires no merge. For implementation delivery the catalog's usual publication and merge instructions apply.
 
 
-The installation delivery catalog extends `work.read` to version 2.12.0 with
+The delivery catalog's `work.read` (2.13.0) has
 `facts.milestone_handin_complete` (boolean). It is true for an ordinary
 recorded result. For a milestone it requires a headline, summary and every
 required retained capture. Whether to hold, return or deliver on this fact

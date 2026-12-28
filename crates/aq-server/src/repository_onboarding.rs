@@ -77,7 +77,7 @@ fn bad(reason: &str) -> AppError {
 use crate::error::db;
 /// Deterministic aq-git operation id per onboarding step, so a resumed step is
 /// an aq-git idempotent retry rather than a second mutation.
-fn step_operation(operation_id: Uuid, step: &str) -> Uuid {
+pub(crate) fn step_operation(operation_id: Uuid, step: &str) -> Uuid {
     let hex =
         aq_profiles::digest(&json!({"onboarding":operation_id,"step":step})).unwrap_or_default();
     let mut bytes = [0u8; 16];

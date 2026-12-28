@@ -1,0 +1,22 @@
+{
+  "name": "another-projects-round",
+  "situation": "A round starts for another project: the policy does nothing",
+  "start": {
+    "kind": "event",
+    "event": "aq.research.round_started",
+    "payload": {
+      "project": "99999999-9999-4999-8999-999999999999",
+      "loop": "22222222-2222-4222-8222-222222222222",
+      "round": 1,
+      "best_score": null,
+      "best_task": null,
+      "rounds_since_improvement": 0
+    },
+    "correlation": {}
+  },
+  "returns": {},
+  "expect": {
+    "outcome": "elsewhere",
+    "calls": []
+  }
+}

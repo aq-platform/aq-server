@@ -24,7 +24,8 @@ const RETURNS_MAX: u32 = 1000;
 /// report's on its conclusion, which 2.7.0 raises to the report's new bound.
 const ACCEPTANCE_CRITERIA_BYTES: usize = 8192;
 const CONCLUSION_BYTES_2_6: usize = 512;
-const CONCLUSION_BYTES_2_7: usize = 4096;
+/// Wire bound for a conclusion in work.read from catalog 2.7.0 onward.
+pub const CONCLUSION_BYTES_2_7: usize = 4096;
 const PULL_REQUEST_MAX: u64 = 1_000_000_000;
 
 /// The branch of a task's result in the central git (`aq/<task-id>`).
@@ -124,9 +125,26 @@ pub struct ResultFacts {
     pub base: String,
     /// The commit main points at now, or `""`.
     pub main_head: String,
-    /// How many times delivery sent the task back to its agent.
+    /// How many times delivery sent the task back to its agent; `work.read`
+    /// tells 0 for a result whose task got new input since its attempt.
     pub returns: u32,
     pub pull_request: Option<PullRequestFacts>,
+    /// Catalog 2.13.0: the agent's last `Outcome:` line ([`stated_outcome`]),
+    /// `""` (read as `none`) without a result.
+    pub stated_outcome: &'static str,
+    /// The turns the agent took, `None` when its worker did not count them.
+    pub agent_turns: Option<u32>,
+    /// [`crate::delivery_input`]: the task's input now, and when the
+    /// result's attempt was offered (`""` when not recorded).
+    pub input_revision: String,
+    pub attempt_input_revision: String,
+    /// An owner question of the task waits for its answer.
+    pub pending_question: bool,
+    /// Catalog 2.14.0: the check waits runs started by the task's agent made.
+    pub check_runs: u32,
+    /// Catalog 2.14.0: the failed jobs' log excerpt of the pull request's
+    /// failed head (`failed_checks_head`), `""` otherwise.
+    pub checks_log: String,
 }
 
 impl ResultFacts {
@@ -146,7 +164,64 @@ impl ResultFacts {
             "returns": self.returns.min(RETURNS_MAX),
             "pull_request": pull_request.as_ref().map_or(Value::Null, PullRequestFacts::output_2_8),
             "failed_checks_head": pull_request.as_ref().map_or("", PullRequestFacts::failed_checks_head),
+            "stated_outcome": if self.stated_outcome.is_empty() { "none" } else { self.stated_outcome },
+            "agent_turns": self.agent_turns.map_or(-1, |t| i64::from(t.min(TURNS_MAX))),
+            "input_revision": truncate(&self.input_revision, OBJECT_BYTES),
+            "attempt_input_revision": truncate(&self.attempt_input_revision, OBJECT_BYTES),
+            "pending_question": self.pending_question,
+            "check_runs": self.check_runs.min(CHECK_RUNS_MAX),
+            "checks_log": truncate(&self.checks_log, CHECKS_LOG_BYTES),
         })
+    }
+
+    /// What a held result is held under (catalog 2.13.0): its pull request
+    /// and checks, the task's input and whether a question waits. A held
+    /// result whose digest differs from the one stored with its hold is
+    /// announced again. `main_head` is left out: main moving is not news to a
+    /// held result. A `returns_exhausted` hold is also held under its count:
+    /// `returns_left` once that is under the limit.
+    pub fn hold_digest(&self, returns_left: bool) -> String {
+        let pull_request = self
+            .pull_request
+            .as_ref()
+            .and_then(PullRequestFacts::normalized);
+        let mut value = json!({
+            "pull_request": pull_request.as_ref().map_or(Value::Null, PullRequestFacts::output_2_8),
+            "input_revision": self.input_revision,
+            "pending_question": self.pending_question,
+        });
+        if returns_left {
+            value["returns_left"] = json!(true);
+        }
+        aq_playbook_host::model::digest(&value).unwrap_or_default()
+    }
+}
+
+/// The facts catalog 2.13.0 adds to `work.read`.
+const FACTS_2_13: [&str; 5] = [
+    "stated_outcome",
+    "agent_turns",
+    "input_revision",
+    "attempt_input_revision",
+    "pending_question",
+];
+const TURNS_MAX: u32 = 1_000_000;
+/// The facts catalog 2.14.0 adds to `work.read`.
+const FACTS_2_14: [&str; 2] = ["check_runs", "checks_log"];
+const CHECK_RUNS_MAX: u32 = 1_000_000;
+// Within the contract's 32768, so that a whole `work.read` answer stays
+// under its 65536-byte payload with the other facts at their bounds.
+const CHECKS_LOG_BYTES: usize = 16_384;
+
+/// What the agent said in the last `Outcome:` line of its conclusion:
+/// `blocked` when its first word is `blocked`, `done` for any other value,
+/// `none` without such a line (aq-worker's `aq_handoff_note::claim` rules).
+pub fn stated_outcome(conclusion: &str) -> &'static str {
+    use aq_profiled_state::claim::{field, said_blocked};
+    match conclusion.lines().rev().find_map(|l| field(l, "outcome")) {
+        None => "none",
+        Some(value) if said_blocked(value) => "blocked",
+        Some(_) => "done",
     }
 }
 
@@ -154,17 +229,31 @@ impl ResultFacts {
 /// `checks_head` is 2.8.0's and `failed_checks_head` 2.9.0's, so an older
 /// catalog's answer leaves them out.
 pub fn for_catalog(mut output: Value, version: &str) -> Value {
-    if version != "2.12.0"
+    if version != "2.14.0"
+        && let Some(facts) = output["facts"].as_object_mut()
+    {
+        for name in FACTS_2_14 {
+            facts.remove(name);
+        }
+    }
+    if !matches!(version, "2.13.0" | "2.14.0")
+        && let Some(facts) = output["facts"].as_object_mut()
+    {
+        for name in FACTS_2_13 {
+            facts.remove(name);
+        }
+    }
+    if !matches!(version, "2.12.0" | "2.13.0" | "2.14.0")
         && let Some(facts) = output["facts"].as_object_mut()
     {
         facts.remove("milestone_handin_complete");
     }
-    if !matches!(version, "2.9.0" | "2.12.0")
+    if !matches!(version, "2.9.0" | "2.12.0" | "2.13.0" | "2.14.0")
         && let Some(facts) = output["facts"].as_object_mut()
     {
         facts.remove("failed_checks_head");
     }
-    if !matches!(version, "2.8.0" | "2.9.0" | "2.12.0")
+    if !matches!(version, "2.8.0" | "2.9.0" | "2.12.0" | "2.13.0" | "2.14.0")
         && let Some(pull_request) = output["facts"]["pull_request"].as_object_mut()
     {
         pull_request.remove("checks_head");
@@ -686,6 +775,7 @@ mod tests {
             returns: 2,
             pull_request: Some(pull_request()),
             milestone_handin_complete: true,
+            ..Default::default()
         };
         let some = for_catalog(read_output(task, 3, &work, &result), "2.3.0");
         observed.validate(&some).unwrap();
@@ -804,6 +894,109 @@ mod tests {
             facts_digest("m", Some(&moved)),
             facts_digest("m", Some(&pull_request()))
         );
+    }
+
+    /// Catalog 2.13.0 `work.read` reports what the agent said, its turns and
+    /// the task's input; an older catalog's answer leaves them out. Its
+    /// fixtures agree with its registry.
+    #[test]
+    fn work_read_2_13_0_reports_the_stated_outcome_turns_and_input() {
+        let (v2_13, v2_9) = (vendored("2.13.0"), vendored("2.9.0"));
+        let task = Uuid::from_u128(1);
+        let node = json!({"title": "t", "body": "b", "acceptance_criteria": "c", "metadata": {}});
+        let work = WorkFacts::of(&node, false, 0, 0);
+        let read = |result: &ResultFacts, version: &str| {
+            let output = read_output(task, 3, &work, result);
+            let output = with_judgment_facts(output, &node, "Outcome: blocked", version);
+            for_catalog(output, version)
+        };
+        let result = ResultFacts {
+            outcome: "failed".into(),
+            stated_outcome: stated_outcome("Result: no access\nOutcome: blocked on the owner"),
+            agent_turns: Some(12),
+            input_revision: "sha256:b".into(),
+            attempt_input_revision: "sha256:a".into(),
+            pending_question: true,
+            ..Default::default()
+        };
+        let answer = read(&result, "2.13.0");
+        v2_13.commands["work.read"].outcomes["observed"]
+            .validate(&answer)
+            .unwrap();
+        let facts = &answer["facts"];
+        assert_eq!(facts["stated_outcome"], "blocked");
+        assert_eq!(facts["agent_turns"], 12);
+        assert_eq!(facts["input_revision"], "sha256:b");
+        assert_eq!(facts["attempt_input_revision"], "sha256:a");
+        assert_eq!(facts["pending_question"], true);
+        // Without a result: none, unknown turns; readable without a head.
+        let none = read(&ResultFacts::default(), "2.13.0");
+        v2_13.commands["work.read"].outcomes["observed"]
+            .validate(&none)
+            .unwrap();
+        assert_eq!(none["facts"]["stated_outcome"], "none");
+        assert_eq!(none["facts"]["agent_turns"], -1);
+        let older = read(&result, "2.9.0");
+        assert!(older["facts"].get("stated_outcome").is_none());
+        v2_9.commands["work.read"].outcomes["observed"]
+            .validate(&older)
+            .unwrap();
+        let path = format!(
+            "{}/../../vendor/aq-host-catalog-2.13.0/fixtures.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let fixtures: Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        for (i, case) in fixtures["cases"].as_array().unwrap().iter().enumerate() {
+            let contract = &v2_13.commands[case["contract"].as_str().unwrap()];
+            let schema = match case["kind"].as_str() {
+                Some("input") => &contract.input,
+                _ => &contract.outcomes[case["outcome"].as_str().unwrap()],
+            };
+            let valid = schema.validate(&case["value"]).is_ok();
+            assert_eq!(valid, case["valid"].as_bool().unwrap(), "case {i}");
+        }
+    }
+
+    #[test]
+    fn the_stated_outcome_is_the_last_outcome_line() {
+        assert_eq!(stated_outcome("Done it.\n**Outcome:** blocked."), "blocked");
+        assert_eq!(stated_outcome("Outcome: blocked\nOutcome: done"), "done");
+        assert_eq!(stated_outcome("Outcome: partially blocked"), "done");
+        assert_eq!(stated_outcome("All good."), "none");
+        assert_eq!(stated_outcome(""), "none");
+    }
+
+    /// A held result's digest moves with its pull request, input and pending
+    /// question, not with main or the result's own facts.
+    #[test]
+    fn the_hold_digest_leaves_main_out() {
+        let base = ResultFacts {
+            main_head: "1".repeat(40),
+            input_revision: "a".into(),
+            ..Default::default()
+        };
+        let main = ResultFacts {
+            main_head: "2".repeat(40),
+            ..base.clone()
+        };
+        assert_eq!(base.hold_digest(false), main.hold_digest(false));
+        let input = ResultFacts {
+            input_revision: "b".into(),
+            ..base.clone()
+        };
+        assert_ne!(base.hold_digest(false), input.hold_digest(false));
+        let question = ResultFacts {
+            pending_question: true,
+            ..base.clone()
+        };
+        assert_ne!(base.hold_digest(false), question.hold_digest(false));
+        let pr = ResultFacts {
+            pull_request: Some(pull_request()),
+            ..base.clone()
+        };
+        assert_ne!(base.hold_digest(false), pr.hold_digest(false));
+        assert_ne!(base.hold_digest(false), base.hold_digest(true));
     }
 
     fn vendored(version: &str) -> aq_playbook_host::model::Registry {
@@ -1182,6 +1375,131 @@ mod tests {
         for contract in host10.events.values() {
             assert!(aq_playbook_host::accepts_event(&host10, contract));
         }
+    }
+
+    /// Catalog 2.15.0 is 2.14.0 with the self-healing commands and recovery
+    /// events added: its fixtures agree with its registry, its compatibility
+    /// section with the fingerprints, and every other contract and event is
+    /// 2.14.0's. The Host10 delivery namespace takes exactly the additions,
+    /// and a Host10 grant may name their capabilities.
+    #[test]
+    fn catalog_2_15_0_fixtures_agree_with_its_registry() {
+        use crate::review_domain::{CatalogProfile, SELF_HEALING_CAPABILITIES};
+        let commands = aq_playbook_host::SELF_HEALING_COMMANDS;
+        let events = aq_playbook_host::SELF_HEALING_EVENTS;
+        let (registry, v2_14) = (vendored("2.15.0"), vendored("2.14.0"));
+        let root = format!(
+            "{}/../../vendor/aq-host-catalog-2.15.0",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let read = |name: &str| -> Value {
+            serde_json::from_str(&std::fs::read_to_string(format!("{root}/{name}")).unwrap())
+                .unwrap()
+        };
+        let (fixtures, manifest) = (read("fixtures.json"), read("manifest.json"));
+        let cases = fixtures["cases"].as_array().unwrap();
+        assert!(cases.len() >= 16);
+        for (i, case) in cases.iter().enumerate() {
+            let contract = &registry.commands[case["contract"].as_str().unwrap()];
+            let schema = match case["kind"].as_str().unwrap() {
+                "input" => &contract.input,
+                _ => &contract.outcomes[case["outcome"].as_str().unwrap()],
+            };
+            let valid = schema.validate(&case["value"]).is_ok();
+            assert_eq!(valid, case["valid"].as_bool().unwrap(), "case {i}");
+        }
+        let fingerprint = aq_playbook_host::model::digest(&("2.15.0", &registry)).unwrap();
+        assert_eq!(manifest["fingerprint"], fingerprint);
+        assert_eq!(manifest["version"], "2.15.0");
+        let v2_14_fingerprint = aq_playbook_host::model::digest(&("2.14.0", &v2_14)).unwrap();
+        assert_eq!(manifest["supersedes"]["fingerprint"], v2_14_fingerprint);
+        let mut sorted = commands.to_vec();
+        sorted.sort();
+        assert_eq!(manifest["commands_added"], json!(sorted));
+        let mut sorted = events.to_vec();
+        sorted.sort();
+        assert_eq!(manifest["events_added"], json!(sorted));
+        let compatibility = &fixtures["compatibility"];
+        assert_eq!(compatibility["base"]["version"], "2.14.0");
+        assert_eq!(compatibility["base"]["fingerprint"], v2_14_fingerprint);
+        for name in commands {
+            let added = &compatibility["added_commands"][name];
+            let contract = &registry.commands[name];
+            assert_eq!(
+                added["fingerprint"],
+                contract.fingerprint().unwrap(),
+                "{name}"
+            );
+            assert_eq!(added["capabilities"], json!([name]), "{name}");
+            assert_eq!(contract.version, "1.0.0", "{name}");
+            assert!(contract.asynchronous.is_none(), "{name}");
+            assert!(!v2_14.commands.contains_key(name), "{name}");
+        }
+        for name in events {
+            let added = &compatibility["added_events"][name];
+            let contract = &registry.events[name];
+            assert_eq!(
+                added["fingerprint"],
+                contract.fingerprint().unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                contract.trusted_producers,
+                ["aq.host.bridge@1".to_string()].into(),
+                "{name}"
+            );
+            assert!(!v2_14.events.contains_key(name), "{name}");
+        }
+        let unchanged = compatibility["unchanged_commands"].as_object().unwrap();
+        assert_eq!(unchanged.len() + commands.len(), registry.commands.len());
+        for (name, contract) in &v2_14.commands {
+            assert_eq!(&registry.commands[name], contract, "{name}");
+            assert_eq!(unchanged[name], contract.fingerprint().unwrap(), "{name}");
+        }
+        let unchanged = compatibility["unchanged_events"].as_object().unwrap();
+        assert_eq!(unchanged.len() + events.len(), registry.events.len());
+        for (name, contract) in &v2_14.events {
+            assert_eq!(&registry.events[name], contract, "{name}");
+            assert_eq!(unchanged[name], contract.fingerprint().unwrap(), "{name}");
+        }
+        // The delivery namespace (catalog 2.3.0) takes the additions as they
+        // are, and nothing changed under the same name.
+        let host10 = CatalogProfile::Host10.registry();
+        for name in commands {
+            let contract = &registry.commands[name];
+            assert!(
+                aq_playbook_host::accepts_command(&host10, contract),
+                "{name}"
+            );
+            let mut changed = contract.clone();
+            changed.version = "1.0.1".into();
+            assert!(
+                !aq_playbook_host::accepts_command(&host10, &changed),
+                "{name}"
+            );
+        }
+        for name in events {
+            let contract = &registry.events[name];
+            assert!(aq_playbook_host::accepts_event(&host10, contract), "{name}");
+        }
+        // A catalog 2.x grant may name the capabilities; a review profile's may not.
+        let scope = crate::GrantScope {
+            workspace_id: Uuid::new_v4(),
+            project_id: Uuid::new_v4(),
+            recipients: vec![],
+            capabilities: SELF_HEALING_CAPABILITIES
+                .iter()
+                .map(|c| c.to_string())
+                .collect(),
+        };
+        for profile in [
+            CatalogProfile::Host9,
+            CatalogProfile::Host10,
+            CatalogProfile::Host11,
+        ] {
+            assert!(profile.validate_scope(&scope).is_ok(), "{profile:?}");
+        }
+        assert!(CatalogProfile::HumanReview2.validate_scope(&scope).is_err());
     }
 
     #[test]

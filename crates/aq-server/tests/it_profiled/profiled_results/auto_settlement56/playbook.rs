@@ -19,11 +19,22 @@ async fn auto_env(delivery: &str, status: axum::http::StatusCode) -> AutoEnv {
 
 async fn record_merge(env: &AutoEnv) {
     let lineage = &env.f.selection.lineage;
+    let target: Value = sqlx::query_scalar(
+        "SELECT jsonb_build_object(
+        'git',jsonb_build_object('repository_id',execution_spec#>'{source,repository_id}',
+            'binding_generation',execution_spec#>'{source,repository_binding_generation}'),
+        'github',jsonb_build_object('owner','test','name','repo'),'default_branch','main')
+        FROM profiled_launches WHERE attempt_id=$1",
+    )
+    .bind(env.report.binding.attempt_id)
+    .fetch_one(&env.f.db.pool().await)
+    .await
+    .unwrap();
     sqlx::query("INSERT INTO delivery_merge_evidence(operation_id,project_id,task_id,attempt_id,result_id,pull_request,target,target_ref,expected_head_sha,merge_sha,observed_at_ms)
-                 VALUES($1,$2,$3,$4,$5,1,'{}','refs/heads/main',$6,repeat('8',40),$7)")
+                 VALUES($1,$2,$3,$4,$5,1,$8,'refs/heads/main',$6,repeat('8',40),$7)")
         .bind(Uuid::new_v4()).bind(lineage.project_id).bind(lineage.task_id)
         .bind(env.report.binding.attempt_id).bind(env.report.report_id).bind(&env.checkpoint)
-        .bind(NOW as i64).execute(&env.f.db.pool().await).await.unwrap();
+        .bind(NOW as i64).bind(target).execute(&env.f.db.pool().await).await.unwrap();
 }
 
 async fn complete(env: &AutoEnv) -> Settled {
@@ -127,6 +138,34 @@ async fn a_priority_or_route_edit_during_delivery_does_not_block_completion() {
     assert_eq!(env.writes.load(Ordering::SeqCst), 1);
 }
 
+/// Scoped playbooks S8 gained an incoming dependency during protected delivery.
+/// A stale write here would freeze the refusal even after the prerequisite finished.
+#[tokio::test]
+async fn verified_merge_waits_for_a_new_prerequisite_before_its_first_write() {
+    let env = compare_and_set_env().await;
+    env.recovery.edit_task(|node| {
+        node["content_revision"] = json!(node["content_revision"].as_u64().unwrap() + 1);
+    });
+    {
+        let mut graph = env.recovery.context.lock().unwrap();
+        let mut prerequisite = graph["node"].clone();
+        prerequisite["id"] = json!(Uuid::new_v4());
+        graph["edges"] = json!([{"id":Uuid::new_v4(),"workspace_id":prerequisite["workspace_id"],
+            "source":prerequisite["id"],"target":graph["node"]["id"],"edge_type":"blocks",
+            "description":null,"source_revision":null,"target_revision":null,"version":1,
+            "deleted":false,"created_at":"2026-11-01T00:00:00Z"}]);
+        graph["nodes"] = json!([prerequisite]);
+    }
+    assert_eq!(complete(&env).await, Settled::Pending);
+    assert!(env.holds_task().await);
+    assert_eq!(env.writes.load(Ordering::SeqCst), 0);
+    env.recovery.context.lock().unwrap()["nodes"][0]["task_state"] = json!("completed");
+    assert_eq!(complete(&env).await, Settled::Completed);
+    assert_eq!(complete(&env).await, Settled::Completed);
+    assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+    assert!(!env.holds_task().await);
+}
+
 #[tokio::test]
 async fn a_content_edit_during_delivery_still_refuses_with_a_version_conflict_once() {
     let env = compare_and_set_env().await;
@@ -222,9 +261,8 @@ async fn work_return_retries_a_contended_settlement_for_the_same_result() {
 }
 
 #[tokio::test]
-async fn delivery_return_rechecks_hold_and_redispatch_after_expiry_selection() {
+async fn delivery_return_leaves_a_host_refusal_and_a_moved_head_held() {
     use aq_delivery::retained_publication::HOST_REFUSAL_HOLD;
-    use aq_playbook_domain::delivery_decisions::HOLD_EXPIRED;
 
     let env = auto_env("not_required", axum::http::StatusCode::OK).await;
     let pool = env.f.db.pool().await;
@@ -242,31 +280,13 @@ async fn delivery_return_rechecks_hold_and_redispatch_after_expiry_selection() {
     .await
     .unwrap();
     assert_eq!(send_back(&env, "checks_failed").await, Settled::Stale);
-
-    sqlx::query("UPDATE delivery_decisions SET reason='not_mergeable' WHERE result_id=$1")
+    sqlx::query("UPDATE delivery_decisions SET reason=$2 WHERE result_id=$1")
         .bind(report)
+        .bind(aq_delivery::commands::PR_HEAD_HOLD)
         .execute(&pool)
         .await
         .unwrap();
-    assert_eq!(send_back(&env, HOLD_EXPIRED).await, Settled::Stale);
-
-    // The expiry sweep already selected the result when redispatch cleared its hold.
-    sqlx::query("DELETE FROM delivery_decisions WHERE result_id=$1")
-        .bind(report)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query(
-        "INSERT INTO retained_publication_redispatch_requests(operation_id,report_id,actor_id,request)
-         VALUES($1,$2,$3,'{}')",
-    )
-    .bind(Uuid::new_v4())
-    .bind(report)
-    .bind(env.f.actor)
-    .execute(&pool)
-    .await
-    .unwrap();
-    assert_eq!(send_back(&env, HOLD_EXPIRED).await, Settled::Stale);
+    assert_eq!(send_back(&env, "checks_failed").await, Settled::Stale);
     assert!(env.holds_task().await);
 }
 
@@ -349,7 +369,6 @@ async fn delivery_return_cannot_release_a_predecessor_with_an_exhausted_retry_bu
 #[tokio::test]
 async fn delivery_return_leaves_a_legacy_actorless_result_and_owner_draft_held() {
     use aq_delivery::result_guard::{ACTORLESS_LINEAGE, OWNER_DRAFT};
-    use aq_playbook_domain::delivery_decisions::HOLD_EXPIRED;
 
     let env = auto_env("not_required", axum::http::StatusCode::OK).await;
     let pool = env.f.db.pool().await;
@@ -381,8 +400,8 @@ async fn delivery_return_leaves_a_legacy_actorless_result_and_owner_draft_held()
         .unwrap();
     assert_eq!((held, reason.as_deref()), (report, Some(ACTORLESS_LINEAGE)));
 
-    // A held draft still blocks a return after the PR becomes ready or the
-    // forge is unavailable. Only an owner action can clear its protection.
+    // A held draft still blocks a return while the forge is unavailable. It
+    // ends when the forge shows the draft gone.
     sqlx::query("UPDATE delivery_decisions SET reason=$2 WHERE result_id=$1")
         .bind(report)
         .bind(OWNER_DRAFT)
@@ -390,7 +409,7 @@ async fn delivery_return_leaves_a_legacy_actorless_result_and_owner_draft_held()
         .await
         .unwrap();
     drop(db);
-    for reason in ["checks_failed", "merge_conflict", HOLD_EXPIRED] {
+    for reason in ["checks_failed", "merge_conflict"] {
         assert_eq!(send_back(&env, reason).await, Settled::Stale);
     }
     let attempts: i64 =
@@ -535,6 +554,54 @@ async fn work_return_reworks_the_result_once_and_leaves_the_claim_to_the_replace
         ("rework_required", Some("delivery_unpublished"))
     );
     assert_eq!(env.writes.load(Ordering::SeqCst), 0);
+}
+
+/// Plan R9: the server refused delivery's return of an owner-retried attempt's
+/// result as `stale_result` (32 times from 2026-12-20 to 24), and each failed
+/// check became a hold. It is returned, and counted against `max_returns`.
+#[tokio::test]
+async fn work_return_reworks_the_result_of_an_owner_retried_attempt() {
+    use aq_playbook_domain::delivery_decisions as decisions;
+    for reason in ["checks_failed", "merge_conflict"] {
+        let env = auto_env("not_required", axum::http::StatusCode::OK).await;
+        let pool = env.f.db.pool().await;
+        let lineage = &env.f.selection.lineage;
+        let (task, attempt) = (lineage.task_id, env.report.binding.attempt_id);
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL session_replication_role=replica")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        crate::common::retry::owner_retry_before(&mut tx, lineage.project_id, task, env.f.actor)
+            .await;
+        tx.commit().await.unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        assert!(
+            aq_machine_control::owner_retry::single_start_lineage(&mut conn, task, attempt)
+                .await
+                .unwrap()
+        );
+        drop(conn);
+        let port = aq_server::playbooks::host_adapters::ServerSettlement(env.f.state.clone());
+        let input = json!({"reason": reason, "update_from_main": false});
+        let answer = decisions::settle(
+            &port,
+            &pool,
+            || Ok(NOW as i64),
+            "work.return",
+            &input,
+            (task, env.report.report_id),
+        );
+        assert_eq!(answer.await.unwrap().outcome, "returned", "{reason}");
+        let (decision, returns): (String, i32) = sqlx::query_as(
+            "SELECT d.decision,t.returns FROM delivery_decisions d JOIN delivery_tasks t USING(task_id) WHERE d.result_id=$1",
+        )
+        .bind(env.report.report_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((decision.as_str(), returns), ("returned", 1));
+    }
 }
 
 #[path = "playbook/enrollment.rs"]

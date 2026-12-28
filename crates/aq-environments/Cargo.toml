@@ -24,6 +24,7 @@ aq-role-settings = { path = "../aq-role-settings", optional = true, features = [
 axum = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 sqlx.workspace = true
 sqlx-postgres.workspace = true
 tokio = { workspace = true, optional = true }

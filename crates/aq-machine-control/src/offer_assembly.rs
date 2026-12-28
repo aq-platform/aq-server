@@ -72,6 +72,7 @@ pub fn claim_task(
                 stage: "task context",
                 waiting_for: "task context and prerequisites",
                 git_operation_id: None,
+                git_refusal: None,
                 stage_start: start,
                 wait_start: start,
                 next_sample: start,
@@ -96,6 +97,9 @@ pub struct Observation {
     pub waiting_for: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub git_operation_id: Option<Uuid>,
+    /// The bounded aq-git refusal of `git_operation_id`, when Git refused it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_refusal: Option<GitRefusal>,
     pub wait_ms: u64,
     pub stage_ms: u64,
     pub claim_ms: u64,
@@ -111,6 +115,7 @@ struct AssemblyOwner {
     stage: &'static str,
     waiting_for: &'static str,
     git_operation_id: Option<Uuid>,
+    git_refusal: Option<GitRefusal>,
     stage_start: Instant,
     wait_start: Instant,
     next_sample: Instant,
@@ -126,6 +131,7 @@ impl AssemblyOwner {
             stage: self.stage,
             waiting_for: self.waiting_for,
             git_operation_id: self.git_operation_id,
+            git_refusal: self.git_refusal.clone(),
             wait_ms: now.duration_since(self.wait_start).as_millis() as u64,
             stage_ms: now.duration_since(self.stage_start).as_millis() as u64,
             claim_ms: now.duration_since(self.start).as_millis() as u64,
@@ -160,6 +166,7 @@ impl TaskClaim {
         owner.stage = stage;
         owner.waiting_for = stage;
         owner.git_operation_id = None;
+        owner.git_refusal = None;
         owner.stage_start = now;
         owner.wait_start = now;
         owner.next_sample = now;
@@ -177,6 +184,9 @@ impl TaskClaim {
         let mut tasks = TASKS.lock().unwrap_or_else(|e| e.into_inner());
         let owner = tasks.get_mut(&self.0).expect("live task claim");
         if (owner.waiting_for, owner.git_operation_id) != (operation, git_operation_id) {
+            if owner.git_operation_id != git_operation_id {
+                owner.git_refusal = None;
+            }
             owner.waiting_for = operation;
             owner.git_operation_id = git_operation_id;
             let now = Instant::now();
@@ -185,6 +195,41 @@ impl TaskClaim {
         }
     }
 }
+impl TaskClaim {
+    /// aq-git refused the Git operation this claim is waiting for.
+    /// `code` must already be bounded; `retry_after_ms` is when a parked
+    /// scope next asks Git.
+    pub fn git_refused(
+        &self,
+        operation: Uuid,
+        code: Option<String>,
+        operation_state: Option<&'static str>,
+        retry_after_ms: Option<u64>,
+    ) {
+        let mut tasks = TASKS.lock().unwrap_or_else(|e| e.into_inner());
+        let owner = tasks.get_mut(&self.0).expect("live task claim");
+        if owner.git_operation_id == Some(operation) {
+            owner.git_refusal = Some(GitRefusal {
+                code,
+                operation_state,
+                retry_after_ms,
+            });
+        }
+    }
+}
+
+/// The bounded part of an aq-git refusal: no adapter message or details.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct GitRefusal {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// `pending`, `complete` or `failed`; absent when the response omitted it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation_state: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+}
+
 impl Drop for TaskClaim {
     fn drop(&mut self) {
         TASKS

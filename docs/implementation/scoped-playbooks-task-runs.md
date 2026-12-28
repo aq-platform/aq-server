@@ -33,8 +33,20 @@ synchronous work receipts and asynchronous tracked work identify the creating ru
 Show and wait first resolve the engine run's root to its retained project. Other
 projects' runs and missing runs answer 404. Wait returns `status`, `outcome` and
 `output`; terminal statuses are `completed`, `failed`, and `cancelled`. An elapsed
-wait returns `{"status":"running","outcome":null,"output":null}`. A zero wait is
-an immediate observation. With the feature enabled, engine inspection retains the
+wait returns `{"status":"running","outcome":null,"output":null}` with
+`run_status` (the last observed engine status, or null), `requested_timeout_ms`,
+`applied_timeout_ms` and `capped`. A zero wait is an immediate observation.
+
+One request waits at most 10 s (`MAX_WAIT_MS` in `playbooks/agent_runs.rs`), and
+ends at least 2 s before the admission deadline the gate passes to the handler
+as `RequestDeadline` (15 s on the general lane). A longer `timeout_ms` is capped
+and answers `running` with `capped: true`, instead of the 503 `request deadline
+exceeded` it used to get, so the caller waits again. `aq playbook run wait` does
+that itself: it sends waits of at most 10 s (`PLAYBOOK_WAIT_SLICE_MS`) until the
+run ends or the whole `timeout_ms` has passed. No other `/v1/agent/` route
+long-polls: the wait and wake loops in `agent_access/waits.rs` and
+`agent_access/wakes.rs` are background tasks, and `aq question wait` polls
+`question.show` from the CLI. With the feature enabled, engine inspection retains the
 run's output in history so waiting after settlement still returns it. Public
 human inspection projections continue to omit output.
 

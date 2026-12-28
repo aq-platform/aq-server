@@ -101,17 +101,22 @@ struct StatusResponse {
     update: serde_json::Value,
     /// `[workers.install]`: the hosted worker installer as published now.
     worker_install: Option<serde_json::Value>,
-    /// This boot, the deployed commit and `server.restart` / `server.deploy`.
+    /// This boot, the deployed commit and `server.restart` / `server.deploy`
+    /// (for the owner with each operation's reason and detail).
     control: serde_json::Value,
 }
 
-async fn status(State(state): State<AppState>, _user: CurrentUser) -> Json<StatusResponse> {
+async fn status(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+) -> Json<StatusResponse> {
+    let owner = user.role == Role::Owner;
     Json(StatusResponse {
         version: version_info(),
         health: "ok",
         update: crate::updates::status_summary(&state),
         worker_install: state.config.workers.install.published(),
-        control: crate::server_control::status(&state, crate::server_control::boot()).await,
+        control: crate::server_control::status(&state, crate::server_control::boot(), owner).await,
     })
 }
 
@@ -136,6 +141,86 @@ struct WorkerView {
     /// the node has never had an observation source.
     #[serde(skip_serializing_if = "Option::is_none")]
     observation_quota: Option<crate::observations::quota::View>,
+    /// Admitted templates whose check on the node is uncertain or failed in
+    /// at least two consecutive environments ready reports; empty when none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    template_checks: Vec<TemplateCheckView>,
+}
+
+/// A persisting uncertain or failed admitted-template check on a node, from
+/// `POST /v1/worker/environments/ready` (`checks`).
+#[derive(Serialize)]
+struct TemplateCheckView {
+    #[serde(skip)]
+    node_id: Uuid,
+    digest: String,
+    state: String,
+    error_category: Option<String>,
+    /// When the node first saw this state (epoch ms): the state holds since.
+    since_ms: i64,
+    last_seen_ms: i64,
+    repeat_count: i64,
+    /// Consecutive reports that carried this state.
+    reports: i64,
+    reported_at: DateTime<Utc>,
+}
+
+/// The nodes' persisting uncertain or failed template checks.
+async fn template_checks(
+    conn: &mut sqlx::PgConnection,
+    nodes: &[Uuid],
+) -> Result<Vec<TemplateCheckView>, AppError> {
+    type Row = (
+        Uuid,
+        String,
+        String,
+        Option<String>,
+        i64,
+        i64,
+        i64,
+        i64,
+        DateTime<Utc>,
+    );
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT node_id,digest,state,error_category,first_seen_ms,last_seen_ms,repeat_count,reports,reported_at \
+         FROM environment_template_checks WHERE node_id=ANY($1) AND state IN ('uncertain','failed') AND reports>=2 \
+         ORDER BY node_id,digest",
+    )
+    .bind(nodes)
+    .fetch_all(conn)
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "reading template checks failed");
+        AppError::Internal
+    })?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(
+                node_id,
+                digest,
+                state,
+                error_category,
+                since_ms,
+                last_seen_ms,
+                repeat_count,
+                reports,
+                reported_at,
+            )| {
+                TemplateCheckView {
+                    node_id,
+                    digest,
+                    state,
+                    error_category,
+                    since_ms,
+                    last_seen_ms,
+                    repeat_count,
+                    reports,
+                    reported_at,
+                }
+            },
+        )
+        .collect())
 }
 
 async fn workers(
@@ -154,6 +239,7 @@ async fn workers(
         .map_err(|_| AppError::Internal)?;
     let mut storage = crate::node_storage::latest(&mut conn, &ids).await?;
     let mut quotas = crate::observations::quota::views(&mut conn, &ids).await?;
+    let mut checks = template_checks(&mut conn, &ids).await?;
     drop(conn);
     Ok(Json(
         nodes
@@ -173,6 +259,13 @@ async fn workers(
                     .and_then(|r| DateTime::from_timestamp_millis(r.3 as i64)),
                 storage: report.map(|r| r.1),
                 observation_quota: quotas.remove(&n.id),
+                template_checks: {
+                    let (mine, rest) = std::mem::take(&mut checks)
+                        .into_iter()
+                        .partition(|c| c.node_id == n.id);
+                    checks = rest;
+                    mine
+                },
                 id: n.id,
                 name: n.name,
                 worker_version: n.worker_version,
@@ -217,6 +310,11 @@ async fn revoke_worker(
     _owner: RequireOwner,
     Path(id): Path<String>,
 ) -> Result<StatusCode, AppError> {
+    if aq_supervisor_control::read::acting_supervisor().is_some() {
+        return Err(AppError::Forbidden(
+            "Use worker.revoke for supervised dead-node recovery".into(),
+        ));
+    }
     let id: Uuid = id
         .parse()
         .map_err(|_| AppError::BadRequest("worker id must be a UUID".to_string()))?;

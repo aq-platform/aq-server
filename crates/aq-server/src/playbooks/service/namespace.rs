@@ -47,6 +47,13 @@ impl Service {
     /// beyond the newest `keep_finished`, at most `delete_batch` of them. A
     /// failure names the table and the storage's identity of it (task
     /// 5d1e2f30), so a statement that keeps failing can be found.
+    ///
+    /// The pass checks the runtime fence without the namespace row lock that
+    /// every bridge write takes (task 38ec75aa): it deletes only rows that
+    /// nothing can make live again (finished runs, settled events, expired
+    /// grants, final decisions), so it needs no order with those writes, and
+    /// a slow or blocked pass can no longer hold a host command, such as a
+    /// delivery decision, past its lock timeout.
     pub async fn prune(
         &self,
         owner: &RuntimeOwner,
@@ -58,7 +65,7 @@ impl Service {
         let failed = |error| PruneFailure::new(name, error);
         let (keep, batch) = retention.bounds().ok_or(failed(Error::Invalid))?;
         let mut tx = self.tx().await.map_err(failed)?;
-        let ns = self.namespace_locked(&mut tx).await.map_err(failed)?;
+        let ns = self.namespace_read(&mut tx).await.map_err(failed)?;
         self.runtime(&ns, owner).map_err(failed)?;
         let (namespace, generation) = (self.namespace.namespace_id, self.namespace.generation);
         let deleted = sqlx::query(statement)

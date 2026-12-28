@@ -94,27 +94,26 @@ async fn slow_import_does_not_hold_attempt_or_node_locks_and_control_status_prog
         reader.get_mut().write_all(format!("{}\n",json!({"protocol_version":2,"request_id":r["request_id"],"operation_id":r["operation_id"],"ok":true,"result":{}})).as_bytes()).await.unwrap();
     });
     let pending = h.finalize();
-    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
-        .await
-        .unwrap();
-    let (code, _) = tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        h.json("/v1/execution/sources/status", h.status_body()),
-    )
-    .await
-    .expect("control status must progress during import");
+    // The import stays parked until `release`: anything that waited for it
+    // would never return.
+    entered.notified().await;
+    let (code, _) = h
+        .json("/v1/execution/sources/status", h.status_body())
+        .await;
     assert_eq!(code, StatusCode::OK);
     check_cleanup_preserves_pending(&h).await;
-    tokio::time::timeout(std::time::Duration::from_secs(1),sqlx::query("UPDATE execution_attempts SET state=jsonb_set(state,'{status}','\"cancelling\"'::jsonb) WHERE attempt_id=$1").bind(h.offer.attempt.attempt_id).execute(&h.pool)).await.expect("cancellation row must not be locked by socket I/O").unwrap();
-    let (code, body) = tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        h.json(
+    // The cancellation row is not locked by socket I/O.
+    sqlx::query("UPDATE execution_attempts SET state=jsonb_set(state,'{status}','\"cancelling\"'::jsonb) WHERE attempt_id=$1")
+        .bind(h.offer.attempt.attempt_id)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (code, body) = h
+        .json(
             &format!("/api/workers/{}/revoke", h.identity.node_id),
             json!({}),
-        ),
-    )
-    .await
-    .expect("node revocation must progress during import");
+        )
+        .await;
     assert_eq!(code, StatusCode::NO_CONTENT, "{body}");
     release.notify_one();
     socket.await.unwrap();

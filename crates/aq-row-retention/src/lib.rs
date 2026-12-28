@@ -31,17 +31,7 @@ pub trait TaskState: Send + Sync {
 }
 
 async fn refresh(pool: &PgPool, tasks: &dyn TaskState, now: i64, batch: i64) -> anyhow::Result<()> {
-    // Discover retained scopes incrementally. Already-known scopes rotate by
-    // oldest check, so an installation with >512 tasks does not starve later IDs.
-    sqlx::query(r#"INSERT INTO retention_tasks(workspace_id,task_id)
-      SELECT DISTINCT workspace_id,task_id FROM (
-        SELECT (binding->>'workspace_id')::uuid workspace_id,e.task_id FROM agent_launch_bindings b JOIN execution_attempts e USING(attempt_id)
-        UNION SELECT (execution_spec#>>'{task,workspace_id}')::uuid,e.task_id FROM profiled_launches l JOIN execution_attempts e USING(attempt_id)
-        UNION SELECT (recipient->>'workspace_id')::uuid,(recipient->>'task_id')::uuid FROM mailbox_messages WHERE recipient->>'kind' IN ('task','session')
-      ) s WHERE workspace_id IS NOT NULL AND task_id IS NOT NULL
-      AND NOT EXISTS(SELECT 1 FROM retention_tasks t WHERE t.workspace_id=s.workspace_id AND t.task_id=s.task_id)
-      ORDER BY workspace_id,task_id LIMIT $1 ON CONFLICT DO NOTHING"#)
-        .bind(batch).execute(pool).await?;
+    discover(pool, batch).await?;
     let scopes: Vec<(Uuid, Uuid)> = sqlx::query_as("SELECT workspace_id,task_id FROM retention_tasks ORDER BY checked_at_ms,workspace_id,task_id LIMIT $1")
         .bind(batch).fetch_all(pool).await?;
     for (workspace, task) in scopes {
@@ -54,6 +44,69 @@ async fn refresh(pool: &PgPool, tasks: &dyn TaskState, now: i64, batch: i64) -> 
           THEN COALESCE(settled_since_ms,$3) ELSE NULL END
           WHERE workspace_id=$1 AND task_id=$2"#)
           .bind(workspace).bind(task).bind(now).bind(complete).execute(pool).await?;
+    }
+    Ok(())
+}
+
+/// Page the source primary keys before projecting scopes. A LIMIT after UNION
+/// only bounds writes: DISTINCT/sorting still reads the entire retained history.
+/// Each source advances independently, including pages containing only known or
+/// non-task scopes. Wrapping catches newly inserted random UUIDs behind the cursor.
+async fn discover(pool: &PgPool, batch: i64) -> anyhow::Result<()> {
+    for (source, key, projection) in [
+        (
+            "agent_launch_bindings",
+            "attempt_id",
+            "SELECT (p.binding->>'workspace_id')::uuid workspace_id,e.task_id FROM page p JOIN execution_attempts e USING(attempt_id)",
+        ),
+        (
+            "profiled_launches",
+            "attempt_id",
+            "SELECT (p.execution_spec#>>'{task,workspace_id}')::uuid workspace_id,e.task_id FROM page p JOIN execution_attempts e USING(attempt_id)",
+        ),
+        (
+            "mailbox_messages",
+            "message_id",
+            "SELECT (recipient->>'workspace_id')::uuid workspace_id,(recipient->>'task_id')::uuid task_id FROM page WHERE recipient->>'kind' IN ('task','session')",
+        ),
+    ] {
+        let mut tx = pool.begin().await?;
+        sqlx::query("SET LOCAL statement_timeout='500ms'")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SET LOCAL lock_timeout='50ms'")
+            .execute(&mut *tx)
+            .await?;
+        // SKIP LOCKED lets overlapping collectors yield rather than queue.
+        let cursor: Option<Option<Uuid>> = sqlx::query_scalar(
+            "SELECT after_id FROM retention_discovery WHERE source=$1 FOR UPDATE SKIP LOCKED",
+        )
+        .bind(source)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(cursor) = cursor else { continue };
+        let query = format!(
+            r#"WITH page AS MATERIALIZED (
+          SELECT * FROM {source} WHERE {key}>=COALESCE($1,'00000000-0000-0000-0000-000000000000'::uuid)
+          AND ($1::uuid IS NULL OR {key}<>$1) ORDER BY {key} LIMIT $2
+        ), scopes AS ({projection}), inserted AS (
+          INSERT INTO retention_tasks(workspace_id,task_id)
+          SELECT DISTINCT workspace_id,task_id FROM scopes
+          WHERE workspace_id IS NOT NULL AND task_id IS NOT NULL
+          ON CONFLICT DO NOTHING
+        ) SELECT {key} FROM page ORDER BY {key} DESC LIMIT 1"#
+        );
+        let last: Option<Uuid> = sqlx::query_scalar(&query)
+            .bind(cursor)
+            .bind(batch)
+            .fetch_optional(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE retention_discovery SET after_id=$2 WHERE source=$1")
+            .bind(source)
+            .bind(last)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
     }
     Ok(())
 }

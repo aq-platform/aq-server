@@ -20,8 +20,12 @@ confirmation without creating either a release or an attempt.
 
 Admission now recognizes an owner-retried lineage from durable retry intents
 and assignment generations (including retries that only overrode a limit). A
-new delivery return cannot authorize its next start. Selection, release, and final publication also fence previously recorded
-returns and reject stale predecessors once a later start consumed the release.
+failure of that start does not authorize the next one. Delivery's recorded
+`work.return` of its result does: the playbook counts returns and stops at the
+project's `max_returns` (changed 2026-12-24; until then the server refused such
+a return as `stale_result`, and each failed check became a hold). Selection,
+release, and final publication also reject stale predecessors once a later start
+consumed the release.
 An explicit retry of the exact predecessor remains valid; intervening
 never-granted offers do not consume it. Fresh starts and stopped dispositions
 separate lineages. Retry receipts distinguish a new release from an existing
@@ -30,9 +34,8 @@ uses `replacement_release`; an already-existing release uses
 `existing_replacement_release`. Both IDs name the predecessor, not a new attempt.
 
 The regression in `native_offers::holds` covers an expired offer, the first
-owner-authorized run, refusal of the extra delivery return (including a retained
-pre-fix decision), duplicate retry receipts, another expired offer, and the next
-explicitly authorized start. It polls another slot while a claim is live and
+owner-authorized run, the start that delivery's recorded return admits, duplicate
+retry receipts, another expired offer, and the next explicitly authorized start. It polls another slot while a claim is live and
 checks that failure of the last start admits no automatic extra attempt.
 Generation labels in that test refer to the incident's roles, not absolute
 fixture generation numbers.

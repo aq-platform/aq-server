@@ -68,7 +68,7 @@ impl Service {
                         extension_capability(&producer)
                             .is_some_and(|name| command_plugin(&event.contract.name) == Some(name))
                     } else {
-                        aq_playbook_host::model::validate_event(event, self.registry()).is_ok()
+                        aq_playbook_host::validate_served_event(event, self.registry()).is_ok()
                     }
             });
             let Some(event) = event else {

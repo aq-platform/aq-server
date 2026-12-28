@@ -416,3 +416,5 @@ mod credentials;
 mod delivery;
 #[path = "source_retention/publication.rs"]
 mod publication;
+
+mod child_pins;

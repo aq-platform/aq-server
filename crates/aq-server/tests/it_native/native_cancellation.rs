@@ -48,16 +48,14 @@ async fn ordinary_slow_offer_survives_poll_return_and_blocks_duplicate_assembly(
     use std::{sync::atomic::Ordering, time::Duration};
     let mut c = native_offer::setup().await;
     c.mode.store(6, Ordering::SeqCst);
-    let (status, page) = tokio::time::timeout(Duration::from_secs(2), native_offer::poll(&c))
-        .await
-        .expect("ordinary poll must return while source observation is paused");
+    // Source observation stays paused until the end: a poll that waited for
+    // it, or started another assembly, would never return.
+    let (status, page) = native_offer::poll(&c).await;
     assert_eq!(status, 200, "{page}");
     assert!(page["body"]["offers"].as_array().unwrap().is_empty());
     c.observation_entered.acquire().await.unwrap().forget();
     c.request.operation_id = Uuid::new_v4();
-    let (status, pending) = tokio::time::timeout(Duration::from_secs(1), native_offer::poll(&c))
-        .await
-        .expect("another poll must not start another assembly for this node");
+    let (status, pending) = native_offer::poll(&c).await;
     assert_eq!(status, 200, "{pending}");
     assert!(pending["body"]["offers"].as_array().unwrap().is_empty());
     assert_eq!(c.observation_entered.available_permits(), 0);

@@ -182,6 +182,19 @@ pub async fn admit(
     }
 
     store::lock_global_name(&mut tx, &env.id).await?;
+    // Settings may select an existing digest under a new name without
+    // inserting a version. Check that reservation under the same name lock.
+    let configured: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM environment_settings WHERE singleton AND value #>> '{base,id}' = $1)",
+    )
+    .bind(&env.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if configured {
+        return Err(Error::Conflict(
+            "environment ID is configured as the AQ build base",
+        ));
+    }
     let inserted = sqlx::query(
         "INSERT INTO environment_versions(environment_id,version,template_digest,image,provides,harnesses,prebuilt) \
          SELECT $1,$2,$3,$4,$5,$6,true WHERE NOT EXISTS (\

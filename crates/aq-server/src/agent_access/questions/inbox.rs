@@ -232,6 +232,16 @@ fn item(row: &sqlx::postgres::PgRow, task_title: Option<String>) -> Result<Quest
             .map(|o| QuestionOption {
                 option_id: o.option_id,
                 label: o.label,
+                workspace_approval: o.workspace_approval.map(|scope| {
+                    crate::dashboard_api::contract::QuestionWorkspaceApproval {
+                        home_project_id: scope.home_project_id,
+                        task_id: scope.task_id,
+                        workspace_id: scope.workspace_id,
+                        target_project_id: scope.target_project_id,
+                        target_project_revision: scope.target_project_revision,
+                        access: scope.access,
+                    }
+                }),
             })
             .collect()
     });
@@ -408,7 +418,7 @@ async fn list(
 
 async fn detail(state: &AppState, user: &User, id: Uuid) -> Result<QuestionInboxDetail> {
     let row = sqlx::query(&format!(
-        "SELECT {} FROM question_decisions WHERE decision_id=$1",
+        "SELECT {} FROM question_decisions WHERE decision_id=$1 AND state<>'closed'",
         columns()
     ))
     .bind(id)

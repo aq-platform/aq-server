@@ -15,6 +15,25 @@ pub const OUTBOX_EVENTS_MAX: u32 = 64;
 /// The largest `delivery_operations` Settings accepts.
 pub const DELIVERY_OPERATIONS_MAX: u32 = 8;
 
+const fn research_chunk_operations() -> u32 {
+    100 // aq-graph's mutation operation limit.
+}
+
+const fn research_output_max_bytes() -> u32 {
+    1024 * 1024
+}
+
+// An off build can still read and retain Settings saved by an enabled build.
+#[cfg(not(feature = "research_loops"))]
+fn default_research_chunk_operations(value: &u32) -> bool {
+    *value == research_chunk_operations()
+}
+
+#[cfg(not(feature = "research_loops"))]
+fn default_research_output_max_bytes(value: &u32) -> bool {
+    *value == research_output_max_bytes()
+}
+
 /// Every per-quantum bound of the playbook driver. A quantum that reaches a
 /// bound with work left is followed at once by the next one, so a bound sets
 /// the size of a step, not how fast the backlog drains.
@@ -46,6 +65,20 @@ pub struct DriverLimits {
     /// the task asked about again, for one task version (0 to 20). Zero
     /// leaves such a task to the owner.
     pub route_error_retries: u32,
+    /// Maximum Graph operations in one research batch chunk.
+    #[serde(default = "research_chunk_operations")]
+    #[cfg_attr(
+        not(feature = "research_loops"),
+        serde(skip_serializing_if = "default_research_chunk_operations")
+    )]
+    pub research_chunk_operations: u32,
+    /// Maximum bytes read from a research task's output file.
+    #[serde(default = "research_output_max_bytes")]
+    #[cfg_attr(
+        not(feature = "research_loops"),
+        serde(skip_serializing_if = "default_research_output_max_bytes")
+    )]
+    pub research_output_max_bytes: u32,
 }
 impl Default for DriverLimits {
     fn default() -> Self {
@@ -59,13 +92,15 @@ impl Default for DriverLimits {
             tick_transitions: 256,
             tick_budget_ms: 15_000,
             route_error_retries: 3,
+            research_chunk_operations: research_chunk_operations(),
+            research_output_max_bytes: research_output_max_bytes(),
         }
     }
 }
 impl DriverLimits {
     /// Every value in its range; the message names the first that is not.
     pub fn validate(&self) -> Result<(), String> {
-        let fields: [(&str, u64, u64, u64); 9] = [
+        let fields: &[(&str, u64, u64, u64)] = &[
             (
                 "admissions",
                 self.admissions.into(),
@@ -95,8 +130,20 @@ impl DriverLimits {
                 0,
                 20,
             ),
+            (
+                "research_chunk_operations",
+                self.research_chunk_operations.into(),
+                1,
+                research_chunk_operations().into(),
+            ),
+            (
+                "research_output_max_bytes",
+                self.research_output_max_bytes.into(),
+                1,
+                research_output_max_bytes().into(),
+            ),
         ];
-        for (name, value, least, most) in fields {
+        for &(name, value, least, most) in fields {
             if !(least..=most).contains(&value) {
                 return Err(format!(
                     "driver {name} is {value}; it must be between {least} and {most}"
@@ -135,6 +182,44 @@ mod tests {
             ..DriverLimits::default()
         };
         assert_eq!(off.validate(), Ok(()));
+    }
+
+    #[cfg(feature = "research_loops")]
+    #[test]
+    fn research_limits_default_when_missing_from_stored_driver_settings() {
+        let mut stored = serde_json::to_value(DriverLimits::default()).unwrap();
+        let fields = stored.as_object_mut().unwrap();
+        assert_eq!(fields.remove("research_chunk_operations").unwrap(), 100);
+        assert_eq!(
+            fields.remove("research_output_max_bytes").unwrap(),
+            1_048_576
+        );
+        let read: DriverLimits = serde_json::from_value(stored).unwrap();
+        assert_eq!(read, DriverLimits::default());
+        for (chunk_operations, output_bytes) in [(0, 1), (101, 1), (1, 0), (1, 1_048_577)] {
+            assert!(
+                DriverLimits {
+                    research_chunk_operations: chunk_operations,
+                    research_output_max_bytes: output_bytes,
+                    ..read
+                }
+                .validate()
+                .is_err()
+            );
+        }
+    }
+
+    #[cfg(not(feature = "research_loops"))]
+    #[test]
+    fn an_off_build_retains_saved_research_values_and_hides_the_defaults() {
+        let mut stored = serde_json::to_value(DriverLimits::default()).unwrap();
+        assert!(stored.get("research_chunk_operations").is_none());
+        assert!(stored.get("research_output_max_bytes").is_none());
+        stored["research_chunk_operations"] = serde_json::json!(20);
+        stored["research_output_max_bytes"] = serde_json::json!(4096);
+        let limits: DriverLimits = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(limits.validate(), Ok(()));
+        assert_eq!(serde_json::to_value(limits).unwrap(), stored);
     }
 
     #[test]

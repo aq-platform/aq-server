@@ -5,18 +5,12 @@ use super::*;
 
 const REVIEW: &str = "hold_review";
 
-pub const DRAFT_REVIEW: &str = "reconciled_receipts_draft_dependency";
-
-/// Distribute historical failures over five scans. Never sample an active
-/// finding: missing an observation would look like a cleared dependency.
-pub fn inspect_candidate(ledger: &Ledger, task: Uuid, reason: &str, now: u64) -> bool {
-    reason != DRAFT_REVIEW
-        || task.as_u128() % 5 == u128::from(now / MINUTE % 5)
-        || ledger.findings.values().any(|f| {
-            f.cause.task == task
-                && f.cause.state == DRAFT_REVIEW
-                && !matches!(f.status, Status::Resolved { .. })
-        })
+/// Shared identity for joining a digest to the same live review.
+pub fn review_subject(project: Uuid, identity: Uuid, reason: &str) -> Uuid {
+    Uuid::new_v5(
+        &identity,
+        format!("aq.hold-review/{project}/{reason}").as_bytes(),
+    )
 }
 
 pub fn review(
@@ -27,10 +21,7 @@ pub fn review(
     since_ms: u64,
     evidence: String,
 ) -> Transition {
-    let subject = Uuid::new_v5(
-        &identity,
-        format!("aq.hold-review/{project}/{reason}").as_bytes(),
-    );
+    let subject = review_subject(project, identity, &reason);
     Transition {
         project,
         task,
@@ -70,21 +61,23 @@ fn action(reason: &str) -> &'static str {
         | "route_tool_unavailable" => {
             "Compare required tools with the project's permitted environments and current worker inventories. Distinguish busy capacity from a missing capability. Verify pickup when capacity returns."
         }
-        "policy"
-        | "delivery_policy_held"
-        | "owner_draft"
-        | "supervisor_dequeued"
-        | "owner_question_pending" => {
-            "Review the current report and any existing decision. Apply a matching answer, or surface the exact outstanding review or missing evidence once."
+        "policy" | "delivery_policy_held" => {
+            "Check result.detail and task.work for the blocker and any existing decision. Find a repair with task.list. Verify the fix before any authorized retry."
         }
-        DRAFT_REVIEW => {
-            "Check worker.receipt_recovery.show for the exact assignment. The original receiver failure is historical. Check whether the draft still protects a separate owner decision or pending delivery. Preserve the gate until authorized, verify the current result and avoid a duplicate attempt or unnecessary worker restart."
+        "owner_draft" | "supervisor_dequeued" | "owner_question_pending" => {
+            "Review the current report and any existing decision. Apply a matching answer, or surface the exact outstanding review or missing evidence once."
         }
         "stall_quarantined" => {
             "Check the stopped attempt, terminal disposition, retained Git head and protected delivery evidence. Reconcile independently delivered work against the task criteria. Keep missing receipts explicit. A new attempt requires an owner decision."
         }
+        "source_push_owed" => {
+            "The attempt reported changes its task branch does not show; the hold ends when the owed push lands. If it will not, retry the task to re-run it from its last pushed head."
+        }
         "stopped_claim" => {
             "Recover stop, source and effect receipts from the original attempt. Verify delivery or the existing disposition before replacing it."
+        }
+        "pr_branch_in_merge_queue" => {
+            "Delivery sent no push: the task's pull request is in the merge queue at an older head and GitHub refuses pushes to its branch. Compare the queued head with the new result named in the hold detail. If the new result supersedes it, run pull_request.dequeue for the pull request or result.publication.redispatch for the result; delivery then publishes and re-enqueues through the normal checks. Otherwise leave the queued head to merge."
         }
         "publication_host_refused" | "publication_stuck" => {
             "Inspect the existing publication operation and target. Reconcile its receipt before considering redispatch."
@@ -106,11 +99,12 @@ pub(super) fn advance(f: &mut Finding, t: &Transition, now: u64, out: &mut Vec<E
     // Repeated polls, replayed timestamps and restarts never renew this window.
     if now >= f.opened_at_ms.saturating_add(30 * MINUTE) {
         f.status = Status::Escalated;
+        f.owner = Actor::GlobalSupervisor;
         if f.escalations == 0 {
             f.escalations = 1;
             notify(
                 f,
-                Actor::GlobalSupervisor,
+                f.owner,
                 "hold still unresolved after project review",
                 out,
             );

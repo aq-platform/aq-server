@@ -64,7 +64,7 @@ impl Case {
             )
             .await
         });
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        crate::common::until_lock_wait(&self.pool).await;
         assert!(!pending.is_finished());
         self.time
             .store(1_200_000, std::sync::atomic::Ordering::SeqCst);
@@ -91,7 +91,7 @@ impl Case {
             )
             .await
         });
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        crate::common::until_lock_wait(&self.pool).await;
         assert!(!pending.is_finished(), "authority waits for node lock");
         self.time
             .store(1_020_000, std::sync::atomic::Ordering::SeqCst);

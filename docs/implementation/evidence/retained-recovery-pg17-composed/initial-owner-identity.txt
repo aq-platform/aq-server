@@ -1,0 +1,41 @@
+    Blocking waiting for file lock on build directory
+   Compiling aq-server v0.1.0 (/aq/work/crates/aq-server)
+    Finished `test` profile [unoptimized] target(s) in 4m 06s
+     Running tests/it_native/main.rs (/tmp/aq-target/debug/deps/it_native-45592b92ef4abd97)
+
+running 2 tests
+REAL_RECOVERY_ENTRY conflict=false source=fb19df00a59e25fff340324ac5c559e85ffdd427 retained=15d72c5864ac1ecc9a06ef1afe555561b6b5c959
+SOURCE_RETENTION_OWNER group=35222 start=15056667 session=31380 root=/tmp/.tmpoAX03G/real-recovery
+{"bytes_removed":0,"errors":0,"event":"temp_pack_sweep","files_kept_open":0,"files_removed":0,"max_age_secs":3600,"pools_scanned":0,"staging_directories_removed":0,"trigger":"start"}
+REAL_RECOVERY admission_status=200 OK refusal=None
+REAL_RECOVERY_ENTRY task=c1c8326b-c45b-4aeb-bbb9-407e94523157 predecessor=b9b85755-188c-5e2d-8b74-2848286bb153 target=163bc1b13ecd237e05e828d12a856272543a9ad3 original_handle=af425639-88ce-48db-a299-22a5604bbba4
+
+thread 'native_offers::retained_real_git::supervisor_recovers_retained_patch_and_fast_forwards_once' (35148) panicked at crates/aq-server/tests/it_native/native_offers/holds.rs:1604:5:
+assertion `left == right` failed: task.retry: {"code":"unavailable","message":"This request is temporarily unavailable","request_id":"23e9d24a-c018-4987-87a7-6c5c7ba33b70","retryable":true}
+  left: 503
+ right: 200
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+SOURCE_RETENTION_OWNER_DRAINED group=35222
+test native_offers::retained_real_git::supervisor_recovers_retained_patch_and_fast_forwards_once ... FAILED
+REAL_RECOVERY_ENTRY conflict=true source=5bbb0b5c5c6bf9ef911901079e48d8fa2d065a03 retained=2f4cfde1bdfe256189f6bad762f48ab85cd2ee92
+SOURCE_RETENTION_OWNER group=35581 start=15057396 session=31380 root=/tmp/.tmpQpcfQY/real-recovery
+{"bytes_removed":0,"errors":0,"event":"temp_pack_sweep","files_kept_open":0,"files_removed":0,"max_age_secs":3600,"pools_scanned":0,"staging_directories_removed":0,"trigger":"start"}
+REAL_RECOVERY admission_status=200 OK refusal=None
+REAL_RECOVERY_ENTRY task=2291deda-f843-448e-ae7d-c72fd0a51e55 predecessor=2f6d4e7d-e35d-5919-ac23-238f60481c31 target=fb7308b42f10c3e2fb8640b3e0abd62e0c758bb5 original_handle=8b160b2d-c406-41fc-af47-844308acac8a
+
+thread 'native_offers::retained_real_git::supervisor_recovery_conflict_preserves_original_and_main' (35149) panicked at crates/aq-server/tests/it_native/native_offers/holds.rs:1604:5:
+assertion `left == right` failed: task.retry: {"code":"unavailable","message":"This request is temporarily unavailable","request_id":"afaac33d-8eb2-4524-81a3-ae92daaf6a4d","retryable":true}
+  left: 503
+ right: 200
+SOURCE_RETENTION_OWNER_DRAINED group=35581
+test native_offers::retained_real_git::supervisor_recovery_conflict_preserves_original_and_main ... FAILED
+
+failures:
+
+failures:
+    native_offers::retained_real_git::supervisor_recovers_retained_patch_and_fast_forwards_once
+    native_offers::retained_real_git::supervisor_recovery_conflict_preserves_original_and_main
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 544 filtered out; finished in 17.83s
+
+error: test failed, to rerun pass `-p aq-server --test it_native`

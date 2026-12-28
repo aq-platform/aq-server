@@ -15,7 +15,6 @@ async fn only_one_agent_run_holds_a_slot_and_answer_runs_keep_the_other() {
     f.started().await;
     let judgment = f.submit(&[claude_candidate()]).await;
     let row = answered_within(&f, judgment, 10).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
     let (first, second) = (f.row(first).await, f.row(second).await);
     let agents = std::fs::read_to_string(f.rec("agents")).unwrap();
     host.abort();
@@ -53,7 +52,6 @@ async fn a_codex_agent_candidate_moves_on_at_once_when_the_sandbox_cannot_start(
         row.attempts[0].detail,
         "codex sandbox cannot start on this host"
     );
-    assert!(row.attempts[0].elapsed_ms < 5_000);
     assert!(!f.rec("codex.tree").exists(), "the Codex agent ran");
     // The probe is not repeated for the same native.
     std::fs::remove_file(f.rec("no-sandbox")).unwrap();

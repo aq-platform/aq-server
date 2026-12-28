@@ -113,7 +113,7 @@ pub async fn recorded(
          LEFT JOIN delivery_result_facts f ON f.report_id=r.report_id AND f.attempt_id=a.attempt_id
          WHERE a.task_id=$1 AND a.attempt_id=$2 AND a.holds_task
            AND convert_from(r.report_bytes,'UTF8')::jsonb->>'outcome'='failed' AND NOT ",
-        crate::platform_interruption_sql!("r.report_bytes"),
+        crate::launch_failure_sql!("r"),
         " AND hot.state#>>'{stop,kind}'='stopped' AND hot.state->>'cancellation_id' IS NULL
            AND NOT EXISTS(SELECT 1 FROM delivery_decisions d WHERE d.result_id=r.report_id)
            AND NOT EXISTS(SELECT 1 FROM profiled_auto_settlements s WHERE s.report_id=r.report_id)"

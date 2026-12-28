@@ -1,0 +1,16 @@
+[
+  {
+    "body": {
+      "live": true,
+      "ready": true,
+      "valid": true,
+      "unique": false,
+      "primary": false,
+      "immediate": true,
+      "definition": "CREATE INDEX result_reports_supersedes ON public.profiled_result_reports USING btree (supersedes) WHERE (supersedes IS NOT NULL)",
+      "nulls_not_distinct": false
+    },
+    "kind": "index",
+    "name": "result_reports_supersedes"
+  }
+]

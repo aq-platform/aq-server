@@ -21,7 +21,7 @@ async fn postgres_assignments_states_and_project_facts() {
         SET search_path TO pg_temp;
         CREATE TEMP TABLE project_execution_bindings(project_id UUID PRIMARY KEY,binding JSONB NOT NULL);
         CREATE TEMP TABLE repository_onboardings(project_id UUID,repository_id UUID,step TEXT,state JSONB);
-        CREATE TEMP TABLE role_settings(singleton BOOLEAN,limits JSONB);
+        CREATE TEMP TABLE role_settings(singleton BOOLEAN,limits JSONB,delivery_limits JSONB);
         INSERT INTO role_settings VALUES(true,'{}');").execute(&mut *conn).await.unwrap();
     sqlx::raw_sql(include_str!(
         "../../migrations/0277_scoped_playbook_settings.sql"
@@ -40,10 +40,35 @@ async fn postgres_assignments_states_and_project_facts() {
     let key = format!("project.{a}.playbooks.delivery");
     let member = aq_settings::resolve(PATTERNS, &key).unwrap();
     let checks_key = format!("project.{a}.delivery.required_checks");
+    let facts = project_facts(&mut conn, a).await.unwrap();
+    assert_eq!(facts["required_checks"], Value::Null);
     assert_eq!(
-        project_facts(&mut conn, a).await.unwrap()["required_checks"],
-        Value::Null
+        (&facts["max_returns"], &facts["max_check_runs"]),
+        (&json!(3), &json!(5))
     );
+    // The check wait is the global delivery limit: its default until saved.
+    assert_eq!(facts["longest_check_wait_ms"], json!(3_600_000));
+    sqlx::query("UPDATE role_settings SET delivery_limits='{\"longest_check_wait_ms\":7200000}'")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    for project in [a, b] {
+        let facts = project_facts(&mut conn, project).await.unwrap();
+        assert_eq!(facts["longest_check_wait_ms"], json!(7_200_000));
+    }
+    for (limit, value) in [("max_returns", json!(0)), ("max_check_runs", json!(2))] {
+        sqlx::query("INSERT INTO scoped_playbook_settings VALUES($1,$2,1)")
+            .bind(format!("project.{a}.delivery.{limit}"))
+            .bind(&value)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(project_facts(&mut conn, a).await.unwrap()[limit], value);
+        assert_eq!(
+            project_facts(&mut conn, b).await.unwrap()[limit],
+            json!(if limit == "max_returns" { 3 } else { 5 })
+        );
+    }
     for value in [json!([]), json!(["correctness"]), Value::Null] {
         sqlx::query("INSERT INTO scoped_playbook_settings VALUES($1,$2,1) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(&checks_key).bind(&value).execute(&mut *conn).await.unwrap();
         assert_eq!(
@@ -242,7 +267,8 @@ async fn postgres_fresh_compiled_defaults() {
          count(r.internal_task_id)
          FROM playbook_sources s JOIN playbook_authoring_runs r ON s.id=r.source_id"
     ).fetch_one(&pool).await.unwrap();
-    assert_eq!(installed, (9, 2, 9, 0));
+    // Delivery and its six children, routing and its child, and `checks`.
+    assert_eq!(installed, (10, 3, 10, 0));
     for role in ["delivery", "routing"] {
         let key = format!("global.playbooks.{role}");
         let member = aq_settings::resolve(PATTERNS, &key).unwrap();

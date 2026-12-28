@@ -1,0 +1,17 @@
+$ cargo test -p aq-server --test it_native --locked --features recovery-test-support native_initial_grant::published::actual_git::unchanged_main_refreshes_at_completion_and_publishes_an_offer -- --ignored --nocapture
+
+running 1 test
+
+thread 'native_initial_grant::published::actual_git::unchanged_main_refreshes_at_completion_and_publishes_an_offer' (12027) panicked at crates/aq-server/tests/it_native/native_initial_grant/published/actual_git.rs:234:13:
+no offer after unchanged main refresh: HTTP 409 Conflict, {"body":{"code":"conflict","operation_id":null,"schema_version":1},"kind":"failure"}; initial=MainSync { schema_version: 1, project_id: 00000000-0000-0000-0000-000000000001, repository_id: 00000000-0000-0000-0000-000000000002, binding_generation: 1, reference: "refs/heads/main", head: "1c8a4e1f82e4b39b3e80dec2eaf16c6aa3a9075f", retention_handle: 72e2f241-fd54-407a-8119-dc550f11cd50, synced_at_ms: 1797493765472 }; latest=MainSync { schema_version: 1, project_id: 00000000-0000-0000-0000-000000000001, repository_id: 00000000-0000-0000-0000-000000000002, binding_generation: 1, reference: "refs/heads/main", head: "1c8a4e1f82e4b39b3e80dec2eaf16c6aa3a9075f", retention_handle: 72e2f241-fd54-407a-8119-dc550f11cd50, synced_at_ms: 1797493765472 }; refusal=Some(Object {"claim_id": String("db7104ec-41a2-4552-b79d-c2db01891284"), "code": String("source_observation"), "message": String("The source observation expired before it could be used."), "reason": String("observation_expired"), "recorded_at_ms": Number(1797493768403), "source_code": String("source_observation_expired"), "stage": String("initial source read")})
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test native_initial_grant::published::actual_git::unchanged_main_refreshes_at_completion_and_publishes_an_offer ... FAILED
+
+failures:
+
+failures:
+    native_initial_grant::published::actual_git::unchanged_main_refreshes_at_completion_and_publishes_an_offer
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 466 filtered out; finished in 8.36s
+
+error: test failed, to rerun pass `-p aq-server --test it_native`

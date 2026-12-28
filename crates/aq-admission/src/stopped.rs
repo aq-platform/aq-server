@@ -82,6 +82,12 @@ pub struct Request {
     pub runtime: ArtifactRef,
     pub qualification: ArtifactRef,
     pub proof: HostStoppedProof,
+    /// Completed model responses before the stop; absent means unknown, never zero.
+    /// Kept out of the published schema: the phase-terminal contract digest is
+    /// computed from it and must match the worker's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub agent_turns: Option<u32>,
 }
 impl Request {
     pub fn grant_id(&self) -> Result<Uuid> {

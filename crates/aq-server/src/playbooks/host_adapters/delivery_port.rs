@@ -140,6 +140,7 @@ impl Integration for DeliveryIntegration {
                 email: self.settings.commit_email.clone(),
                 message: format!("AQ candidate {}", call.operation),
             },
+            pin_update: None,
         };
         let receipt = match self.delivery.create_candidate(request).await {
             Ok(r) => r,
@@ -317,6 +318,7 @@ mod tests {
             conflicting_paths: vec![],
             conflict_paths_truncated: true,
             conflict_path_count: 7,
+            pin_update: None,
         };
         assert!(matches!(
             prepare_reply(candidate.clone()),

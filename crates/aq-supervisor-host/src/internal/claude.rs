@@ -218,7 +218,7 @@ fn arguments(model: &str, effort: Option<&str>, settings: &Path) -> Option<Vec<S
 /// run only [`agent::SHELL_EXECUTABLES`]. `--restricted` confines the file
 /// tools to the workspace, `dontAsk` refuses whatever is not allowed (nobody
 /// is there to ask), the web tools are refused outright, and the agent stops
-/// after `max_turns` turns.
+/// after `max_turns` turns; 0 is no limit.
 fn agent_arguments(
     model: &str,
     effort: Option<&str>,
@@ -243,8 +243,9 @@ fn agent_arguments(
     .into_iter()
     .chain(shell)
     .chain(file_tools.map(String::from))
-    .chain(["--disallowedTools", "WebFetch", "WebSearch", "--max-turns"].map(String::from))
-    .chain([max_turns.to_string()]);
+    .chain(["--disallowedTools", "WebFetch", "WebSearch"].map(String::from))
+    .chain((max_turns != 0).then(|| "--max-turns".into()))
+    .chain((max_turns != 0).then(|| max_turns.to_string()));
     // In place of `--tools ""`.
     args.splice(tools..tools + 2, agent);
     Some(args)
@@ -331,5 +332,17 @@ fn usage(result: &Value) -> Option<Usage> {
             output_tokens,
         }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_turn_limit_of_zero_leaves_the_flag_out() {
+        let args =
+            |turns| super::agent_arguments("model", None, "settings.json".as_ref(), turns).unwrap();
+        assert!(args(7).windows(2).any(|pair| pair == ["--max-turns", "7"]));
+        assert!(!args(0).iter().any(|arg| arg == "--max-turns"));
+        assert_eq!(args(0).len() + 2, args(7).len());
     }
 }

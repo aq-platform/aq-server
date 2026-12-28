@@ -5,7 +5,7 @@ use crate::{
     error::AppError,
     profiled_execution::registration::{self, NativeRegistration},
 };
-use aq_admission::{Digest, LaunchBinding, SessionIdentity, transport::TransportDocument};
+use aq_admission::{Digest, LaunchBinding, SessionIdentity};
 use aq_session_protocol::Validate;
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
@@ -14,8 +14,7 @@ pub(crate) struct RegistrationHistory {
     pub metadata: NativeRegistration,
 }
 fn validate(metadata: &NativeRegistration) -> Result<(), AppError> {
-    TransportDocument::Register(metadata.request.clone())
-        .validate()
+    super::super::git_grant::workspaces::extensions::validate_registration(&metadata.request)
         .map_err(|_| conflict())?;
     for text in [&metadata.qualification.id, &metadata.qualification.version] {
         text.validate().map_err(|_| conflict())?;

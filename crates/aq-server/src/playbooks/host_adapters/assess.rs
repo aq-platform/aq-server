@@ -6,7 +6,7 @@
 //! answer when its deadline passes fails `deadline_exceeded`
 //! ([`Service::expire_assessments`]), also after a restart.
 use super::*;
-use aq_playbook_domain::host9;
+use aq_playbook_domain::{delivery_runs, host9, host10};
 
 fn ended(outcome: &str, reference: &str, subject: &Value, reason: &str) -> HostResult {
     HostResult {
@@ -23,6 +23,40 @@ struct AssessmentJob {
 }
 
 impl Service {
+    /// Identify the exact delivery result being assessed. When work.read
+    /// supplied a bounded excerpt of its conclusion, restore the full text.
+    async fn expand_conclusion(
+        &self,
+        db: &mut PgConnection,
+        intent: &Intent,
+        input: &mut Value,
+    ) -> Result<Option<Uuid>> {
+        let root = self.execution_root.as_deref().unwrap_or(&intent.run);
+        let event = match delivery_runs::origin(db, &self.execution_namespace(), root).await {
+            Ok(Some(event)) => event,
+            // Manual and unrelated event runs have no delivery evidence.
+            Ok(None) | Err(Error::Forbidden) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let subject = &input["subject"];
+        if event.project_id != self.project_id()
+            || subject["id"] != event.task_id.to_string()
+            || subject["revision"] != event.version
+        {
+            return Ok(None);
+        }
+        if let Some(message) = self.final_message(&event).await?
+            && message.len() > host10::CONCLUSION_BYTES_2_7
+            && let Some(items) = input["context"]["items"].as_array_mut()
+        {
+            let excerpt = host9::truncate(&message, host10::CONCLUSION_BYTES_2_7);
+            if let Some(item) = items.iter_mut().find(|item| item["text"] == excerpt) {
+                item["text"] = message.into();
+            }
+        }
+        Ok(Some(event.result_id))
+    }
+
     pub(super) async fn judgment_assess(
         &self,
         owner: &RuntimeOwner,
@@ -61,7 +95,13 @@ impl Service {
             .await?;
         let purpose = purpose.and_then(|p| serde_json::from_value(Value::String(p)).ok());
         let budget = |name: &str| input["budget"][name].as_u64().ok_or(Error::Invalid);
-        let (instructions, context) = host9::assess_prompt(input);
+        // Keep the sealed command intact. The provider and the provenance
+        // digest must both see the same expanded context.
+        let mut assessment = input.clone();
+        let delivery_result = self
+            .expand_conclusion(&mut tx, intent, &mut assessment)
+            .await?;
+        let (instructions, context) = host9::assess_prompt(&assessment);
         let request = AssessRequest {
             operation,
             purpose: purpose.unwrap_or(aq_internal_work::Purpose::PlaybookCall),
@@ -72,7 +112,10 @@ impl Service {
             max_output_bytes: budget("max_output_tokens")?.saturating_mul(4),
         };
         let deadline_at_ms = self.now()? + request.deadline_ms as i64;
-        let record = json!({"subject": subject, "deadline_at_ms": deadline_at_ms});
+        let mut record = json!({"subject": subject, "deadline_at_ms": deadline_at_ms});
+        if let Some(result) = delivery_result {
+            record["delivery_result_id"] = json!(result);
+        }
         let accepted = self
             .record_operation(
                 tx,
@@ -85,7 +128,7 @@ impl Service {
             provider: ports.judgments.clone(),
             request,
             intent_id: intent.id.clone(),
-            input: input.clone(),
+            input: assessment,
         };
         tokio::spawn(async move {
             let _ = service.run_assessment(job).await;

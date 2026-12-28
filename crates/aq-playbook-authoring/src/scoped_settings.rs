@@ -59,7 +59,7 @@ pub const PATTERNS: &[Pattern] = &[
         "project.<id>.delivery.renumber_migrations",
         Class::Delegable,
         "boolean",
-        "true or false; default false",
+        "Default false. Enable only for trusted repositories. The delivery host runs .aq/prepare-versions.py or migration tools from the default branch. Include version validation in required checks.",
     ),
     pattern(
         "global.playbooks.supervisor_fix_attempts",
@@ -73,6 +73,50 @@ pub const PATTERNS: &[Pattern] = &[
         "integer",
         "Nonnegative whole number; default 3",
     ),
+    pattern(
+        "project.<id>.delivery.max_returns",
+        Class::Delegable,
+        "integer",
+        "Nonnegative whole number; default 3; 0 is no limit. Times delivery may send a result back to its task.",
+    ),
+    pattern(
+        "project.<id>.delivery.max_check_runs",
+        Class::Delegable,
+        "integer",
+        "Nonnegative whole number; default 5; 0 is no limit. Check runs a task may start before it hands back.",
+    ),
+    // Read by aq-server's offer path and startup composition, which do not
+    // depend on this feature (`profiled_execution::producer::qualification`).
+    pattern(
+        "project.<id>.sandbox_check",
+        Class::Delegable,
+        "command_list",
+        "Default []. A list of shell commands, held to global.playbooks.sandbox_check_max_commands and sandbox_check_max_command_bytes. Agents are told to run them before handing back. No node is gated on them: that is node_check.",
+    ),
+    pattern(
+        "project.<id>.node_check",
+        Class::Delegable,
+        "command_list",
+        "Default []: every node qualifies. A list of shell commands, held to the same two limits as sandbox_check. A node takes the project's work only after they pass in its sandbox. Test the node only (toolchain, PostgreSQL, browser); do not build or test the project's main.",
+    ),
+    pattern(
+        "project.<id>.node_check_limit_secs",
+        Class::Delegable,
+        "integer",
+        "Nonnegative whole number of seconds; default 600; 0 is no limit. A node stops the project's node_check after this long and reports a failure.",
+    ),
+    pattern(
+        "global.playbooks.sandbox_check_max_commands",
+        Class::Global,
+        "integer",
+        "Nonnegative whole number; default 32; 0 is no limit. Commands one project's sandbox_check or node_check may list.",
+    ),
+    pattern(
+        "global.playbooks.sandbox_check_max_command_bytes",
+        Class::Global,
+        "integer",
+        "Nonnegative whole number; default 4096; 0 is no limit. Bytes of one sandbox_check or node_check command.",
+    ),
 ];
 
 fn default_value(pattern: &Pattern) -> Value {
@@ -82,6 +126,11 @@ fn default_value(pattern: &Pattern) -> Value {
         "project.<id>.playbooks.delivery" | "project.<id>.playbooks.routing" => json!(""),
         "project.<id>.delivery.required_checks" => Value::Null,
         "project.<id>.delivery.renumber_migrations" => json!(false),
+        "project.<id>.delivery.max_check_runs" => json!(5),
+        "project.<id>.sandbox_check" | "project.<id>.node_check" => json!([]),
+        "project.<id>.node_check_limit_secs" => json!(600),
+        "global.playbooks.sandbox_check_max_commands" => json!(32),
+        "global.playbooks.sandbox_check_max_command_bytes" => json!(4096),
         _ => json!(3),
     }
 }
@@ -100,13 +149,44 @@ async fn stored(
     )
 }
 
-fn validate_value(pattern: &Pattern, value: &Value) -> bool {
+/// `(most commands, most bytes of one)` a `sandbox_check` or `node_check` may
+/// hold, from the two `sandbox_check_max_*` Settings; 0 is no limit.
+async fn sandbox_check_limits(conn: &mut PgConnection) -> Result<(u64, u64), Error> {
+    let mut limits = [0; 2];
+    let settings = PATTERNS
+        .iter()
+        .filter(|p| p.key.starts_with("global.playbooks.sandbox_check_max_"));
+    for (limit, pattern) in limits.iter_mut().zip(settings) {
+        *limit = stored(conn, pattern.key, pattern)
+            .await?
+            .0
+            .as_u64()
+            .unwrap_or(0);
+    }
+    Ok((limits[0], limits[1]))
+}
+
+fn within(limit: u64, value: usize) -> bool {
+    limit == 0 || value as u64 <= limit
+}
+
+fn validate_value(pattern: &Pattern, value: &Value, sandbox_check: (u64, u64)) -> bool {
     match pattern.value_type {
         "string" => value
             .as_str()
             .is_some_and(|s| s.is_empty() || !s.contains('\0')),
         "boolean" => value.is_boolean(),
         "integer" => value.as_i64().is_some_and(|n| n >= 0),
+        "command_list" => value.as_array().is_some_and(|commands| {
+            within(sandbox_check.0, commands.len())
+                && commands.iter().all(|c| {
+                    c.as_str().is_some_and(|c| {
+                        !c.trim().is_empty()
+                            && within(sandbox_check.1, c.len())
+                            && !c.contains('\0')
+                    })
+                })
+        }),
         "nullable_array" => {
             if aq_playbook_host::project_facts::required_checks_schema()
                 .validate(value)
@@ -242,7 +322,11 @@ impl Backend for Settings<'_> {
             });
         }
         let value = &request.set.value;
-        if !validate_value(pattern, value) {
+        let sandbox_check = match pattern.value_type {
+            "command_list" => sandbox_check_limits(&mut tx).await?,
+            _ => (0, 0),
+        };
+        if !validate_value(pattern, value, sandbox_check) {
             return Err(Error::invalid(key, pattern.grammar));
         }
         validate_assignment(&mut tx, request.member, value).await?;
@@ -278,23 +362,38 @@ pub async fn read_facts(
     Ok(aq_playbook_host::project_facts::for_read(contract, facts))
 }
 
+/// The Setting `project.<id>.delivery.max_returns`; 0 is no limit.
+pub async fn max_returns(conn: &mut PgConnection, project: Uuid) -> Result<Option<u64>, Error> {
+    let pattern = &PATTERNS[8];
+    let (value, _) = stored(conn, &pattern.base(Some(project)), pattern).await?;
+    Ok(value.as_u64())
+}
+
 /// Project facts use the project resolved from the observed task/event, never
 /// the playbook namespace's home project. Repository is the onboarded owner/name.
 pub async fn project_facts(conn: &mut PgConnection, project: Uuid) -> Result<Value, Error> {
-    let checks = stored(
-        conn,
-        &format!("project.{project}.delivery.required_checks"),
-        &PATTERNS[4],
+    let mut facts = serde_json::Map::new();
+    for (fact, pattern) in [
+        ("required_checks", &PATTERNS[4]),
+        ("renumber_migrations", &PATTERNS[5]),
+        ("max_returns", &PATTERNS[8]),
+        ("max_check_runs", &PATTERNS[9]),
+    ] {
+        let key = pattern.base(Some(project));
+        facts.insert(fact.into(), stored(conn, &key, pattern).await?.0);
+    }
+    // Global, and the bound the host puts on every check wait.
+    let wait: Option<i64> = sqlx::query_scalar(
+        "SELECT (delivery_limits->>'longest_check_wait_ms')::bigint FROM role_settings WHERE singleton",
     )
+    .fetch_optional(&mut *conn)
     .await?
-    .0;
-    let renumber = stored(
-        conn,
-        &format!("project.{project}.delivery.renumber_migrations"),
-        &PATTERNS[5],
-    )
-    .await?
-    .0;
+    .flatten();
+    let default = aq_role_settings::delivery::DeliveryLimits::default().longest_check_wait_ms;
+    facts.insert(
+        "longest_check_wait_ms".into(),
+        json!(wait.map_or(default, |ms| ms as u64)),
+    );
     let binding: Option<(Uuid,i64)> = sqlx::query_as(
         "SELECT (binding->>'repository_id')::uuid,(binding->>'repository_binding_generation')::bigint FROM project_execution_bindings WHERE project_id=$1",
     ).bind(project).fetch_optional(&mut *conn).await?;
@@ -313,9 +412,9 @@ pub async fn project_facts(conn: &mut PgConnection, project: Uuid) -> Result<Val
         }
         _ => None,
     };
-    Ok(
-        json!({"project_id": project, "required_checks": checks, "renumber_migrations": renumber, "repository": repository}),
-    )
+    facts.insert("project_id".into(), json!(project));
+    facts.insert("repository".into(), json!(repository));
+    Ok(Value::Object(facts))
 }
 
 #[cfg(test)]

@@ -8,7 +8,7 @@
   "session_dependency": {
     "package": "aq-session-protocol",
     "version": "=0.1.0",
-    "archive_sha256": "f33933c64a6d396192e7db03163ec9ee62f81bfdb0af48d81c54914a079c0381"
+    "archive_sha256": "ba7bef82dfcadd1cab9c9136412eefd301367e2dfa206eea151e7866447f0584"
   },
   "files": [
     {

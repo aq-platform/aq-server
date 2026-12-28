@@ -26,16 +26,6 @@ async fn admit(
             "the owner must approve prebuilt environment admission".into(),
         ));
     }
-    if state
-        .config
-        .environment_base
-        .as_ref()
-        .is_some_and(|base| base.id == request.environment.id)
-    {
-        return Err(AppError::Conflict(
-            "environment ID is configured as the AQ build base".into(),
-        ));
-    }
     prebuilt::admit(
         &state.store.pool,
         owner.id,

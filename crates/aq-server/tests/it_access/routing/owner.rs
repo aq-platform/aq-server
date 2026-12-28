@@ -192,22 +192,15 @@ async fn options_offer_each_level_every_pair_its_candidates_list() {
         levels
     );
 
-    // The authoring host reads the routing document the owner saved.
+    // The authoring host reads the saved text of the routing source.
     use aq_playbook_authoring::{Host, builtin};
+    aq_server::routing::ensure_source(&e.pool).await.unwrap();
+    sqlx::query("UPDATE playbook_sources SET description_markdown='Reviews go to deep.'")
+        .execute(&e.pool)
+        .await
+        .unwrap();
     let read = Host::markdown(&e.state, &builtin::routing()).await.unwrap();
-    assert_eq!(read, (String::new(), 0));
-    let id = Uuid::new_v4();
-    let receipt = aq_role_settings::save_routing_document(
-        aq_role_settings::Writer::new(&e.pool, actor, 1).edit(0, id),
-        "Reviews go to deep.",
-    )
-    .await
-    .unwrap();
-    let read = Host::markdown(&e.state, &builtin::routing()).await.unwrap();
-    assert_eq!(
-        read,
-        ("Reviews go to deep.".to_owned(), receipt.revision as u64)
-    );
+    assert_eq!(read, ("Reviews go to deep.".to_owned(), 1));
     let facts = Host::facts(&e.state, &builtin::routing()).await.unwrap();
     assert!(facts.contains_key("level_descriptions"));
 }

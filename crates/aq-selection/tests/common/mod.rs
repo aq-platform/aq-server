@@ -172,6 +172,7 @@ fn profiles() -> Fx {
                 process_limit: 8,
                 startup_context_bytes: 8192,
                 max_output_tokens: 128,
+                worker_absence_ms: 0,
             },
         },
         policy: policy(),

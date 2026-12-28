@@ -3,6 +3,8 @@
 use super::*;
 use aq_worker_protocol::{ObjectAlgorithm, ObjectId};
 
+pub(crate) mod children;
+
 const CHUNK: u64 = 1_048_576;
 
 pub(crate) async fn chunk(
@@ -41,6 +43,22 @@ pub(crate) async fn chunk(
     .await?;
     if out.is_none() && offset == 0 {
         let source_handle = recover_handle(state, project, repository, generation, base).await?;
+        // The first export of this sibling revision needs its tracked objects.
+        use crate::profiled_execution::git_grant::workspaces::extensions::registered;
+        registered::prepare(
+            state,
+            registered::Custody {
+                repo: aq_delivery::source_checks::Repository {
+                    id: repository,
+                    generation,
+                },
+                head: base,
+                handle: source_handle,
+                operation,
+                upstream: registered::Upstream::Followed(project),
+            },
+        )
+        .await?;
         reserve(state, repository, generation, base, max).await?;
         let request = json!({
             "protocol_version":1, "request_id":operation, "operation":"artifact.export",
@@ -56,10 +74,7 @@ pub(crate) async fn chunk(
         let response = exchange(&rt, &request, MAX_MANIFEST, Duration::from_secs(35)).await?;
         let manifest: GitManifest =
             serde_json::from_value(response["manifest"].clone()).map_err(|_| refused())?;
-        if !manifest
-            .matches_export_response(&response, operation)
-            .map_err(|_| refused())?
-        {
+        if !matches_export_response(&manifest, &response, operation)? {
             return Err(refused());
         }
         out = read_chunk(root, repository, generation, object, operation, max, offset).await?;
@@ -97,7 +112,7 @@ pub(crate) async fn chunk(
     Ok((size, digest, bytes))
 }
 
-async fn recover_handle(
+pub(crate) async fn recover_handle(
     state: &AppState,
     project: Uuid,
     repository: Uuid,

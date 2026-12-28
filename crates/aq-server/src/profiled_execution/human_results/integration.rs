@@ -46,14 +46,19 @@ async fn record(
     let plan = super::super::local_integration::active(&mut tx, result.spec.task.task_id)
         .await?
         .ok_or_else(conflict)?;
-    let attempt: Option<Uuid> = sqlx::query_scalar(
-        "SELECT attempt_id FROM retained_local_integration_attempts WHERE operation_id=$1",
+    let mut bound: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM retained_local_integration_attempts WHERE operation_id=$1 AND attempt_id=$2)",
     )
     .bind(plan.operation)
-    .fetch_optional(&mut *tx)
+    .bind(result.report.binding.attempt_id)
+    .fetch_one(&mut *tx)
     .await
     .map_err(db)?;
-    if attempt != Some(result.report.binding.attempt_id) {
+    if !bound && super::super::local_integration::retries_available(&mut tx).await? {
+        bound = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM retained_local_integration_retry_attempts WHERE integration_operation=$1 AND attempt_id=$2)")
+            .bind(plan.operation).bind(result.report.binding.attempt_id).fetch_one(&mut *tx).await.map_err(db)?;
+    }
+    if !bound {
         return Err(conflict());
     }
     let (source_op, source) = crate::source_retention::first_confirmed_locked(&mut tx, &result)

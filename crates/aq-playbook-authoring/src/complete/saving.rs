@@ -8,8 +8,6 @@ use aq_playbooks_simulation::{SavedChild, cases::Case};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::time::Duration;
-#[cfg(feature = "delivery_enrollment")]
-pub mod enrollment;
 
 #[cfg_attr(
     feature = "scoped_playbooks",
@@ -41,8 +39,9 @@ async fn facts_restarts(pool: &PgPool, source: &str) -> Result<usize> {
     Ok(refusals.iter().take_while(changed).count())
 }
 
-/// Automatic authoring can still use the original Host10 catalog. Never let
-/// that remove the qualified route contract from an active built-in router.
+/// While the engine is closed, the build's catalog stands in for the
+/// namespace's. Never let that remove the qualified route contract from an
+/// active built-in router.
 /// Explicit owner restore and rollback select retained artifacts separately.
 fn preserve_route_contract(
     record: &crate::SourceRecord,
@@ -78,6 +77,7 @@ pub(super) async fn saved<S: Server>(s: &S, run: &Run, now: Now, claim: Claim) -
         Some(active) if !claim.children.is_empty() => family::previous(pool, active.id).await?,
         _ => vec![],
     };
+    let owner_tests = now.owner_tests.clone();
     let inputs = inputs_for(
         s,
         run,
@@ -105,18 +105,36 @@ pub(super) async fn saved<S: Server>(s: &S, run: &Run, now: Now, claim: Claim) -
     #[cfg(feature = "scoped_playbooks")]
     let pending_claim = serde_json::to_value(&claim).map_err(|_| Error::Corrupt)?;
     let checked = bounded(deadline, move || {
-        let active = inputs.previous.as_ref().map(|a| &a.content.registry);
-        preserve_route_contract(&inputs.record, active, &inputs.catalog)?;
-        let checked =
-            check_set_accepted(&config, claim, &inputs, &calls, previous_children, accepted)?;
-        preserve_route_contract(
-            &inputs.record,
-            active,
-            &checked.parent.artifact.content.registry,
-        )?;
-        Ok(checked)
+        let mut results = vec![];
+        let checked = (|| {
+            let active = inputs.previous.as_ref().map(|a| &a.content.registry);
+            preserve_route_contract(&inputs.record, active, &inputs.catalog)?;
+            let checked = check_set_required(
+                &config,
+                claim,
+                &inputs,
+                &calls,
+                previous_children,
+                accepted,
+                (&owner_tests, &mut results),
+            )?;
+            preserve_route_contract(
+                &inputs.record,
+                active,
+                &checked.parent.artifact.content.registry,
+            )?;
+            Ok(checked)
+        })();
+        Ok((checked, results))
     })
     .await;
+    let checked = match checked {
+        Ok((checked, results)) => {
+            crate::owner_tests::record_results(pool, run.id, results).await?;
+            checked
+        }
+        Err(refused) => Err(refused),
+    };
     let checked = match checked {
         Ok(checked) => checked,
         Err(refused) if !refused.regressed.is_empty() => {
@@ -337,7 +355,7 @@ async fn previous_cases(pool: &PgPool, in_effect: Option<&ActiveRun>) -> Result<
     }))
 }
 
-#[cfg(any(test, feature = "delivery_enrollment"))]
+#[cfg(test)]
 fn check_set(
     config: &Config,
     claim: Claim,
@@ -345,30 +363,71 @@ fn check_set(
     calls: &crate::calls::Context,
     previous: Vec<family::PreviousChild>,
 ) -> std::result::Result<Checked, save::Refusal> {
-    check_set_accepted(config, claim, inputs, calls, previous, vec![])
+    check_set_required(
+        config,
+        claim,
+        inputs,
+        calls,
+        previous,
+        vec![],
+        (&[], &mut vec![]),
+    )
 }
 
+#[cfg(all(test, feature = "scoped_playbooks"))]
 fn check_set_accepted(
     config: &Config,
     claim: Claim,
     inputs: &save::Inputs,
     calls: &crate::calls::Context,
     previous: Vec<family::PreviousChild>,
+    accepted: Vec<Value>,
+) -> std::result::Result<Checked, save::Refusal> {
+    let owner_tests = (&[][..], &mut vec![]);
+    check_set_required(
+        config,
+        claim,
+        inputs,
+        calls,
+        previous,
+        accepted,
+        owner_tests,
+    )
+}
+
+/// Checks a save: owner tests first, then each child and the parent.
+fn check_set_required(
+    config: &Config,
+    claim: Claim,
+    inputs: &save::Inputs,
+    calls: &crate::calls::Context,
+    previous: Vec<family::PreviousChild>,
     _accepted: Vec<Value>,
+    (owner_tests, results): (
+        &[crate::owner_tests::OwnerTest],
+        &mut crate::owner_tests::Results,
+    ),
 ) -> std::result::Result<Checked, save::Refusal> {
     #[cfg(feature = "scoped_playbooks")]
     let (mut claim, mut inputs) = (claim, inputs.clone());
     #[cfg(feature = "scoped_playbooks")]
     let inputs = &mut inputs;
     if claim.children.is_empty() {
+        let ws = save::workspace(&claim.draft, inputs, calls)?;
+        let artifact = draft::seal(&ws)
+            .map_err(|faults| save::Refusal::new(save::DOES_NOT_CHECK, save::first(&faults)))?;
+        // Owner tests run on the agent's own cases, before any case is
+        // accepted, so a failing owner test is refused, never asked.
+        crate::owner_tests::check(owner_tests, &[(&artifact, &claim.cases)], config, results)?;
         #[cfg(feature = "scoped_playbooks")]
-        {
-            let ws = save::workspace(&claim.draft, inputs, calls)?;
-            let artifact = draft::seal(&ws)
-                .map_err(|faults| save::Refusal::new(save::DOES_NOT_CHECK, save::first(&faults)))?;
+        let retired =
             save::accept_cases(&artifact, &[], &mut claim.cases, inputs, config, &_accepted)?;
-        }
-        let parent = save::check_saved_inner(&claim.draft, &claim.cases, inputs, config, calls)?;
+        save::verify(&artifact, &ws.catalog, inputs)?;
+        calls.verify_interfaces(&inputs.record, &artifact)?;
+        #[allow(unused_mut)]
+        let mut parent = save::check_cases(artifact, &[], &claim.cases, inputs, config)?;
+        #[cfg(feature = "scoped_playbooks")]
+        save::note_retired(&mut parent, retired);
         return Ok(Checked {
             parent,
             children: vec![],
@@ -385,6 +444,14 @@ fn check_set_accepted(
         .collect();
     let sealed = draft::seal_family(&ws, &drafts)
         .map_err(|(_, faults)| save::Refusal::new(save::DOES_NOT_CHECK, save::first(&faults)))?;
+    let mut required_artifacts: Vec<_> = sealed
+        .children
+        .iter()
+        .zip(&claim.children)
+        .map(|(artifact, child)| (&artifact.artifact, child.cases.as_slice()))
+        .collect();
+    required_artifacts.push((&sealed.artifact, &claim.cases));
+    crate::owner_tests::check(owner_tests, &required_artifacts, config, results)?;
     let mut children = Vec::with_capacity(drafts.len());
     #[cfg(feature = "scoped_playbooks")]
     let mut regressions: Option<save::Refusal> = None;
@@ -412,7 +479,7 @@ fn check_set_accepted(
             .and_then(|p| serde_json::from_value(Value::Array(p.cases.clone())).ok())
             .unwrap_or_default();
         #[cfg(feature = "scoped_playbooks")]
-        save::accept_cases(
+        let retired = save::accept_cases(
             &child.artifact,
             &[],
             &mut claim.cases,
@@ -437,7 +504,10 @@ fn check_set_accepted(
             }
             other => other,
         };
-        let checked = checked?;
+        #[allow(unused_mut)]
+        let mut checked = checked?;
+        #[cfg(feature = "scoped_playbooks")]
+        save::note_retired(&mut checked, retired);
         if checked.artifact.digest != claim.artifact {
             tracing::warn!(child = %child.name, "the agent's child artifact digest differs from the server's");
         }
@@ -450,7 +520,7 @@ fn check_set_accepted(
     save::verify(&sealed.artifact, &ws.catalog, inputs)?;
     calls.verify_interfaces(&inputs.record, &sealed.artifact)?;
     #[cfg(feature = "scoped_playbooks")]
-    save::accept_cases(
+    let retired = save::accept_cases(
         &sealed.artifact,
         &family,
         &mut claim.cases,
@@ -470,10 +540,11 @@ fn check_set_accepted(
             None => other,
         },
     };
-    Ok(Checked {
-        parent: parent?,
-        children,
-    })
+    #[allow(unused_mut)]
+    let mut parent = parent?;
+    #[cfg(feature = "scoped_playbooks")]
+    save::note_retired(&mut parent, retired);
+    Ok(Checked { parent, children })
 }
 
 #[cfg(feature = "scoped_playbooks")]

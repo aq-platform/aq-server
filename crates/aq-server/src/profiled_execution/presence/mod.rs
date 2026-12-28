@@ -33,7 +33,19 @@ pub(crate) use storage::legacy as record_legacy_inventory_locked;
 pub(super) async fn begin(
     state: &crate::AppState,
 ) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, crate::error::AppError> {
-    state.store.pool.begin().await.map_err(|_| unavailable())
+    let started = std::time::Instant::now();
+    state.store.pool.begin().await.map_err(|error| {
+        tracing::warn!(
+            %error, pool_wait_ms = started.elapsed().as_millis(),
+            pool_size = state.store.pool.size(), pool_idle = state.store.pool.num_idle(),
+            "scoped presence transaction acquisition refused"
+        );
+        if crate::error::is_saturation(&error) {
+            crate::error::AppError::Busy
+        } else {
+            unavailable()
+        }
+    })
 }
 
 mod anchor;

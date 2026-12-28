@@ -389,7 +389,7 @@ pub(super) async fn record_current_inventory(
             .all(|b| b["available"] == false && !b["preparation"].is_null())
     );
 }
-pub(super) async fn record_operator_availability(case: &Case) {
+pub(in super::super) async fn record_operator_availability(case: &Case) {
     record_operator_availability_sequence(case, 2).await;
 }
 pub(super) async fn record_operator_availability_sequence(case: &Case, sequence: u64) -> Value {

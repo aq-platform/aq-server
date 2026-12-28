@@ -1,0 +1,770 @@
+{
+  "purpose": "Run one round of the parser speed-up research loop",
+  "entries": {
+    "main": {
+      "input": {
+        "type": "object",
+        "properties": {
+          "project": {
+            "type": "string",
+            "max_length": 4096
+          },
+          "loop": {
+            "type": "string",
+            "max_length": 4096
+          }
+        },
+        "required": [
+          "project",
+          "loop"
+        ]
+      },
+      "outcomes": {
+        "elsewhere": {
+          "type": "null"
+        },
+        "continued": {
+          "type": "null"
+        },
+        "ended": {
+          "type": "null"
+        },
+        "reached": {
+          "type": "null"
+        },
+        "stalled": {
+          "type": "null"
+        },
+        "abandoned": {
+          "type": "null"
+        },
+        "failed": {
+          "type": "null"
+        }
+      },
+      "start": "mine"
+    }
+  },
+  "triggers": [
+    {
+      "id": "round",
+      "event": "aq.research.round_started",
+      "entry": "main",
+      "input": {
+        "op": "object",
+        "fields": {
+          "project": {
+            "op": "ref",
+            "root": "event",
+            "path": [
+              "project"
+            ]
+          },
+          "loop": {
+            "op": "ref",
+            "root": "event",
+            "path": [
+              "loop"
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "steps": {
+    "mine": {
+      "op": {
+        "kind": "decide",
+        "predicate": {
+          "op": "eq",
+          "left": {
+            "op": "ref",
+            "root": "input",
+            "path": [
+              "project"
+            ]
+          },
+          "right": {
+            "op": "literal",
+            "value": "11111111-1111-4111-8111-111111111111"
+          }
+        }
+      },
+      "edges": {
+        "true": "plan",
+        "false": "elsewhere",
+        "unknown": "failed"
+      },
+      "on_error": null
+    },
+    "plan": {
+      "op": {
+        "kind": "invoke",
+        "command": "research.batch.start",
+        "bind": "plan_op",
+        "retry": null,
+        "input": {
+          "op": "object",
+          "fields": {
+            "loop": {
+              "op": "ref",
+              "root": "input",
+              "path": [
+                "loop"
+              ]
+            },
+            "batch": {
+              "op": "literal",
+              "value": "plan"
+            },
+            "stage": {
+              "op": "literal",
+              "value": "plan"
+            },
+            "run": {
+              "op": "literal",
+              "value": {
+                "title": "Plan this round's parser experiments",
+                "body": "Read the parser, bench/parse.rs and the results of earlier rounds. List up to 20 ideas that could make parsing faster. Write them as {\"items\": [\"<idea>\", ...]} to .aq/research/output.json, commit and push it.",
+                "acceptance_criteria": "The pushed commit has .aq/research/output.json with an items array of at most 20 ideas."
+              }
+            },
+            "deadline_ms": {
+              "op": "literal",
+              "value": 3600000
+            }
+          }
+        }
+      },
+      "edges": {
+        "accepted": "await_plan",
+        "finished": "stop_plan",
+        "timed_out": "stop_plan",
+        "refused": "stop_plan"
+      },
+      "on_error": "stop_plan"
+    },
+    "await_plan": {
+      "op": {
+        "kind": "join",
+        "members": [
+          {
+            "op": "ref",
+            "root": "plan_op",
+            "path": []
+          }
+        ],
+        "member_keys": [
+          "p"
+        ],
+        "mode": "all",
+        "accepted_outcomes": [
+          "finished",
+          "timed_out"
+        ],
+        "deadline_ms": 3900000,
+        "remaining": "track",
+        "bind": "planned"
+      },
+      "edges": {
+        "completed": "run",
+        "no_match": "stop_plan",
+        "timeout": "stop_plan"
+      },
+      "on_error": "stop_plan"
+    },
+    "run": {
+      "op": {
+        "kind": "invoke",
+        "command": "research.batch.start",
+        "bind": "run_op",
+        "retry": null,
+        "input": {
+          "op": "object",
+          "fields": {
+            "loop": {
+              "op": "ref",
+              "root": "input",
+              "path": [
+                "loop"
+              ]
+            },
+            "batch": {
+              "op": "literal",
+              "value": "run"
+            },
+            "stage": {
+              "op": "literal",
+              "value": "run"
+            },
+            "run": {
+              "op": "literal",
+              "value": {
+                "title": "Try: {{item}}",
+                "body": "Try this idea to make the parser faster: {{item}}. Commit the change and push it.",
+                "acceptance_criteria": "The change is pushed and the existing tests pass."
+              }
+            },
+            "score": {
+              "op": "literal",
+              "value": {
+                "title": "Score run {{run_task}}",
+                "body": "Run bench/parse.rs on the pushed result of task {{run_task}} and on main. Write the speed-up over main as {\"score\": <number>} to .aq/research/output.json, commit and push it.",
+                "acceptance_criteria": "The pushed commit has .aq/research/output.json with a numeric score."
+              }
+            },
+            "items_from": {
+              "op": "ref",
+              "root": "planned",
+              "path": [
+                "p",
+                "output",
+                "batch"
+              ]
+            },
+            "max_items": {
+              "op": "literal",
+              "value": 20
+            },
+            "deadline_ms": {
+              "op": "literal",
+              "value": 1800000
+            }
+          }
+        }
+      },
+      "edges": {
+        "accepted": "await_run",
+        "finished": "stop_run",
+        "timed_out": "stop_run",
+        "refused": "stop_run"
+      },
+      "on_error": "stop_run"
+    },
+    "await_run": {
+      "op": {
+        "kind": "join",
+        "members": [
+          {
+            "op": "ref",
+            "root": "run_op",
+            "path": []
+          }
+        ],
+        "member_keys": [
+          "r"
+        ],
+        "mode": "all",
+        "accepted_outcomes": [
+          "finished",
+          "timed_out"
+        ],
+        "deadline_ms": 2100000,
+        "remaining": "track",
+        "bind": "ran"
+      },
+      "edges": {
+        "completed": "scored",
+        "no_match": "stop_run",
+        "timeout": "stop_run"
+      },
+      "on_error": "stop_run"
+    },
+    "scored": {
+      "op": {
+        "kind": "decide",
+        "predicate": {
+          "op": "exists",
+          "value": {
+            "op": "ref",
+            "root": "ran",
+            "path": [
+              "r",
+              "output",
+              "top",
+              "0"
+            ]
+          }
+        }
+      },
+      "edges": {
+        "true": "target",
+        "false": "unscored",
+        "unknown": "failed"
+      },
+      "on_error": null
+    },
+    "target": {
+      "op": {
+        "kind": "decide",
+        "predicate": {
+          "op": "lt",
+          "left": {
+            "op": "ref",
+            "root": "ran",
+            "path": [
+              "r",
+              "output",
+              "top",
+              "0",
+              "score"
+            ]
+          },
+          "right": {
+            "op": "literal",
+            "value": 2000000
+          }
+        }
+      },
+      "edges": {
+        "true": "stale",
+        "false": "stop_target",
+        "unknown": "failed"
+      },
+      "on_error": null
+    },
+    "stale": {
+      "op": {
+        "kind": "decide",
+        "predicate": {
+          "op": "lt",
+          "left": {
+            "op": "ref",
+            "root": "ran",
+            "path": [
+              "r",
+              "output",
+              "rounds_since_improvement"
+            ]
+          },
+          "right": {
+            "op": "literal",
+            "value": 3
+          }
+        }
+      },
+      "edges": {
+        "true": "review",
+        "false": "stop_stale",
+        "unknown": "failed"
+      },
+      "on_error": null
+    },
+    "unscored": {
+      "op": {
+        "kind": "decide",
+        "predicate": {
+          "op": "lt",
+          "left": {
+            "op": "ref",
+            "root": "ran",
+            "path": [
+              "r",
+              "output",
+              "rounds_since_improvement"
+            ]
+          },
+          "right": {
+            "op": "literal",
+            "value": 3
+          }
+        }
+      },
+      "edges": {
+        "true": "next",
+        "false": "stop_stale",
+        "unknown": "failed"
+      },
+      "on_error": null
+    },
+    "review": {
+      "op": {
+        "kind": "invoke",
+        "command": "research.batch.start",
+        "bind": "review_op",
+        "retry": null,
+        "input": {
+          "op": "object",
+          "fields": {
+            "loop": {
+              "op": "ref",
+              "root": "input",
+              "path": [
+                "loop"
+              ]
+            },
+            "batch": {
+              "op": "literal",
+              "value": "review"
+            },
+            "stage": {
+              "op": "literal",
+              "value": "review"
+            },
+            "run": {
+              "op": "literal",
+              "value": {
+                "title": "Review the best run of this round",
+                "body": "This task starts from the best run of the round. Explain why it helped. If this loop's policy should change, write the whole new policy Markdown as {\"policy\": \"...\"} to .aq/research/output.json; otherwise write {}. Commit and push it.",
+                "acceptance_criteria": "The pushed commit has .aq/research/output.json."
+              }
+            },
+            "base_task": {
+              "op": "ref",
+              "root": "ran",
+              "path": [
+                "r",
+                "output",
+                "top",
+                "0",
+                "task"
+              ]
+            },
+            "deadline_ms": {
+              "op": "literal",
+              "value": 3600000
+            }
+          }
+        }
+      },
+      "edges": {
+        "accepted": "await_review",
+        "finished": "stop_review",
+        "timed_out": "stop_review",
+        "refused": "stop_review"
+      },
+      "on_error": "stop_review"
+    },
+    "await_review": {
+      "op": {
+        "kind": "join",
+        "members": [
+          {
+            "op": "ref",
+            "root": "review_op",
+            "path": []
+          }
+        ],
+        "member_keys": [
+          "v"
+        ],
+        "mode": "all",
+        "accepted_outcomes": [
+          "finished",
+          "timed_out"
+        ],
+        "deadline_ms": 3900000,
+        "remaining": "track",
+        "bind": "reviewed"
+      },
+      "edges": {
+        "completed": "revise",
+        "no_match": "stop_review",
+        "timeout": "stop_review"
+      },
+      "on_error": "stop_review"
+    },
+    "revise": {
+      "op": {
+        "kind": "invoke",
+        "command": "research.policy.revise",
+        "bind": "revised",
+        "retry": null,
+        "input": {
+          "op": "object",
+          "fields": {
+            "loop": {
+              "op": "ref",
+              "root": "input",
+              "path": [
+                "loop"
+              ]
+            },
+            "review_task": {
+              "op": "ref",
+              "root": "reviewed",
+              "path": [
+                "v",
+                "output",
+                "batch"
+              ]
+            }
+          }
+        }
+      },
+      "edges": {
+        "completed": "next"
+      },
+      "on_error": "next"
+    },
+    "next": {
+      "op": {
+        "kind": "invoke",
+        "command": "research.round.start",
+        "bind": "started",
+        "retry": null,
+        "input": {
+          "op": "object",
+          "fields": {
+            "loop": {
+              "op": "ref",
+              "root": "input",
+              "path": [
+                "loop"
+              ]
+            }
+          }
+        }
+      },
+      "edges": {
+        "started": "continued",
+        "refused": "ended"
+      },
+      "on_error": "failed"
+    },
+    "stop_target": {
+      "op": {
+        "kind": "invoke",
+        "command": "research.loop.stop",
+        "bind": "target_stopped",
+        "retry": null,
+        "input": {
+          "op": "object",
+          "fields": {
+            "loop": {
+              "op": "ref",
+              "root": "input",
+              "path": [
+                "loop"
+              ]
+            },
+            "reason": {
+              "op": "literal",
+              "value": "A run scored 2.0 or more"
+            }
+          }
+        }
+      },
+      "edges": {
+        "stopped": "reached"
+      },
+      "on_error": "failed"
+    },
+    "stop_stale": {
+      "op": {
+        "kind": "invoke",
+        "command": "research.loop.stop",
+        "bind": "stale_stopped",
+        "retry": null,
+        "input": {
+          "op": "object",
+          "fields": {
+            "loop": {
+              "op": "ref",
+              "root": "input",
+              "path": [
+                "loop"
+              ]
+            },
+            "reason": {
+              "op": "literal",
+              "value": "Three rounds in a row without a better score"
+            }
+          }
+        }
+      },
+      "edges": {
+        "stopped": "stalled"
+      },
+      "on_error": "failed"
+    },
+    "stop_plan": {
+      "op": {
+        "kind": "invoke",
+        "command": "research.loop.stop",
+        "bind": "plan_stopped",
+        "retry": null,
+        "input": {
+          "op": "object",
+          "fields": {
+            "loop": {
+              "op": "ref",
+              "root": "input",
+              "path": [
+                "loop"
+              ]
+            },
+            "reason": {
+              "op": "literal",
+              "value": "The plan stage could not start or did not answer in time"
+            }
+          }
+        }
+      },
+      "edges": {
+        "stopped": "abandoned"
+      },
+      "on_error": "failed"
+    },
+    "stop_run": {
+      "op": {
+        "kind": "invoke",
+        "command": "research.loop.stop",
+        "bind": "run_stopped",
+        "retry": null,
+        "input": {
+          "op": "object",
+          "fields": {
+            "loop": {
+              "op": "ref",
+              "root": "input",
+              "path": [
+                "loop"
+              ]
+            },
+            "reason": {
+              "op": "literal",
+              "value": "The run stage could not start or did not answer in time"
+            }
+          }
+        }
+      },
+      "edges": {
+        "stopped": "abandoned"
+      },
+      "on_error": "failed"
+    },
+    "stop_review": {
+      "op": {
+        "kind": "invoke",
+        "command": "research.loop.stop",
+        "bind": "review_stopped",
+        "retry": null,
+        "input": {
+          "op": "object",
+          "fields": {
+            "loop": {
+              "op": "ref",
+              "root": "input",
+              "path": [
+                "loop"
+              ]
+            },
+            "reason": {
+              "op": "literal",
+              "value": "The review stage could not start or did not answer in time"
+            }
+          }
+        }
+      },
+      "edges": {
+        "stopped": "abandoned"
+      },
+      "on_error": "failed"
+    },
+    "elsewhere": {
+      "op": {
+        "kind": "return",
+        "outcome": "elsewhere",
+        "output": {
+          "op": "literal",
+          "value": null
+        }
+      },
+      "edges": {},
+      "on_error": null
+    },
+    "continued": {
+      "op": {
+        "kind": "return",
+        "outcome": "continued",
+        "output": {
+          "op": "literal",
+          "value": null
+        }
+      },
+      "edges": {},
+      "on_error": null
+    },
+    "ended": {
+      "op": {
+        "kind": "return",
+        "outcome": "ended",
+        "output": {
+          "op": "literal",
+          "value": null
+        }
+      },
+      "edges": {},
+      "on_error": null
+    },
+    "reached": {
+      "op": {
+        "kind": "return",
+        "outcome": "reached",
+        "output": {
+          "op": "literal",
+          "value": null
+        }
+      },
+      "edges": {},
+      "on_error": null
+    },
+    "stalled": {
+      "op": {
+        "kind": "return",
+        "outcome": "stalled",
+        "output": {
+          "op": "literal",
+          "value": null
+        }
+      },
+      "edges": {},
+      "on_error": null
+    },
+    "abandoned": {
+      "op": {
+        "kind": "return",
+        "outcome": "abandoned",
+        "output": {
+          "op": "literal",
+          "value": null
+        }
+      },
+      "edges": {},
+      "on_error": null
+    },
+    "failed": {
+      "op": {
+        "kind": "return",
+        "outcome": "failed",
+        "output": {
+          "op": "literal",
+          "value": null
+        }
+      },
+      "edges": {},
+      "on_error": null
+    }
+  },
+  "source_map": {
+    "mine": 3,
+    "plan": 13,
+    "await_plan": 14,
+    "run": 15,
+    "await_run": 16,
+    "scored": 19,
+    "target": 25,
+    "stale": 25,
+    "unscored": 27,
+    "review": 19,
+    "await_review": 21,
+    "revise": 21,
+    "next": 26,
+    "stop_target": 25,
+    "stop_stale": 25,
+    "stop_plan": 29,
+    "stop_run": 29,
+    "stop_review": 29
+  }
+}

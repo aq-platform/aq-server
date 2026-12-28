@@ -116,7 +116,8 @@ impl MergeTarget<'_> {
             }
         }
         // Behind is no obstacle to a merge queue: it merges onto the base it builds.
-        if let Some(outcome) = self.through_queue(s, &pull, observation).await? {
+        let queued = s.queue_look(self.repo, pr).await?;
+        if let Some(outcome) = self.through_queue(s, &queued, observation).await? {
             return Ok(outcome);
         }
         if !matches!(self.queue.action, QueueAction::Normal) {
@@ -127,7 +128,7 @@ impl MergeTarget<'_> {
         if pull.mergeability(PullRequestState::Open) == Mergeability::Behind {
             return Ok(MergeOutcome::Behind);
         }
-        if let Some(outcome) = self.migration_order(s, observation, &pull.base.sha).await? {
+        if let Some(outcome) = self.check_order(s, &queued, observation).await? {
             return Ok(outcome);
         }
         if !observation.reserve_dispatch().await? {
@@ -154,18 +155,6 @@ impl MergeTarget<'_> {
             Some(outcome) => Ok(outcome),
             None => Ok(self.refused(s, message, observation).await),
         }
-    }
-
-    pub(super) async fn migration_order(
-        &self,
-        s: &Session<'_>,
-        observation: &MergeObservation,
-        base: &str,
-    ) -> GitHubResult<Option<MergeOutcome>> {
-        if !observation.verify_migrations {
-            return Ok(None);
-        }
-        s.migration_order(self.head, base).await
     }
 }
 

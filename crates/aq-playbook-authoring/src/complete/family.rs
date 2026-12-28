@@ -30,6 +30,7 @@ pub(super) async fn restore_target(
     expected: &str,
     document: &str,
     facts: &str,
+    record_digest: &str,
 ) -> Result<Value> {
     let row: Option<Json<Value>> = sqlx::query_scalar(
         "SELECT r.artifact FROM playbook_authoring_runs r
@@ -47,7 +48,7 @@ pub(super) async fn restore_target(
     .bind(expected)
     .bind(document)
     .bind(facts)
-    .bind(crate::record_digest(record))
+    .bind(record_digest)
     .fetch_optional(db)
     .await?;
     row.map(|artifact| artifact.0).ok_or_else(|| Error::Conflict(

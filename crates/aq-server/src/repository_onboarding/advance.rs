@@ -158,7 +158,31 @@ impl Run<'_> {
         Transition::sync(reply, &target)
     }
     async fn tree(&self, row: &Row) -> Transition {
-        let oid = json!({"algorithm":"sha1","hex":row.state["base"]["oid"]});
+        let Some(head) = row.state["base"]["oid"].as_str() else {
+            return Transition::retry("source_profile_mismatch", "retained revision is absent");
+        };
+        let oid = json!({"algorithm":"sha1","hex":head});
+        let repository = aq_delivery::source_checks::Repository {
+            id: self.request.repository_id,
+            generation: generation(row),
+        };
+        match self
+            .git("inspect", repository.generation, json!({"oid":oid}))
+            .await
+        {
+            Git::Ok(value) => {
+                if let Some(transition) = Transition::profile(&value, repository, head) {
+                    return transition;
+                }
+            }
+            // Never interpret a failed inspection as an ordinary tree.
+            Git::Refused { .. } | Git::Unavailable => {
+                return Transition::retry(
+                    "source_profile_unavailable",
+                    "aq-git could not inspect the retained revision",
+                );
+            }
+        }
         Transition::tree(
             self.git("tree", generation(row), json!({"oid":oid,"limit":1000}))
                 .await,

@@ -10,6 +10,9 @@ pub struct HostControlConfig {
     /// The spool shared with `aq-host-control`: the server writes `requests/`
     /// and reads `receipts/`. An absolute path.
     pub spool_dir: PathBuf,
+    /// Opt in after installing the host's worker receiver adapter.
+    #[serde(default)]
+    pub worker_rollout_enabled: bool,
     /// A git checkout the server can fetch into, for the main-ancestry check of a
     /// deploy. Without it `server.deploy` answers `not_configured`.
     #[serde(default)]

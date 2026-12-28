@@ -29,7 +29,10 @@ elif 'healthcheck' in a:
     if (root / 'fail_first_probe').exists():
         (root / 'fail_first_probe').unlink()
         sys.exit(1)
-    sys.exit(1 if (root / 'unhealthy').exists() else 0)
+    if (root / 'unhealthy').exists():
+        print('private value', file=sys.stderr)
+        sys.exit(1)
+    sys.exit(0)
 elif 'ps' in a:
     print(json.dumps({'Service':'server','State':'running','Health':'healthy','ExitCode':0,'Command':'private value'}))
 elif (root / 'fail').exists():
@@ -197,10 +200,34 @@ fn host_restart_timeout_and_compose_error_are_nonzero_and_private() {
     let out = h.run(&["restart", "--timeout", "1"]);
     assert_eq!(out.status.code(), Some(16));
     assert!(String::from_utf8_lossy(&out.stderr).contains("Timed out waiting"));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("private value"));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("private value"));
+    let compose: Vec<_> = h
+        .calls()
+        .into_iter()
+        .filter(|a| a[0] == "compose")
+        .collect();
+    assert_eq!(compose[0], h.expected(false, &["stop", "server"]));
+    assert_eq!(
+        compose[1],
+        h.expected(
+            false,
+            &["up", "-d", "--no-deps", "--force-recreate", "server"]
+        )
+    );
+    // Startup can consume the timeout before any probe runs. Every probe
+    // that does run must use the selected deployment; its count is irrelevant.
+    for probe in &compose[2..] {
+        assert_eq!(
+            *probe,
+            h.expected(false, &["exec", "-T", "server", "aq-server", "healthcheck"])
+        );
+    }
     fs::write(h.path().join("fail"), "").unwrap();
     let out = h.run(&["stop"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(!String::from_utf8_lossy(&out.stderr).contains("private value"));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("private value"));
 }
 #[test]
 fn host_overrides_and_management_refusal() {

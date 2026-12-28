@@ -268,6 +268,8 @@ fn antigravity_engines(
         "cbd26f21fec43be8c7c7c2f3035de9638507157f8150d8249c4556d0837d8121",
         // aq-worker 2c8b835b
         "f4464b283dd789de787d8daea2dac782512f04295e318d680130c492516d8bef",
+        // aq-worker W1 (agent turn counting)
+        "bf20a55a6586c2f4664b4caa450451c228881bab80736b036495da8c7a95001b",
     ]
 }
 

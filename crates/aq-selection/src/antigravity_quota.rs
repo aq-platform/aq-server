@@ -4,6 +4,29 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub const PROVIDER: &str = "google";
+/// The limit provider of the Claude-and-GPT pool: its own concurrency limits,
+/// running counts and usage measurement. Credentials and routes stay `google`.
+pub const CLAUDE_AND_GPT_PROVIDER: &str = "google-claude";
+
+/// The provider id AQ keys limits, running counts and balancing by.
+pub fn limit_provider<'a>(provider: &'a str, harness: &str, model: &str) -> &'a str {
+    if harness == "antigravity"
+        && provider == PROVIDER
+        && let Some(pool) = Pool::for_model(model)
+    {
+        return pool.limit_provider();
+    }
+    provider
+}
+
+/// The credential provider a limit provider's agents run on.
+pub fn credential_provider(limit_provider: &str) -> &str {
+    if limit_provider == CLAUDE_AND_GPT_PROVIDER {
+        PROVIDER
+    } else {
+        limit_provider
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pool {
@@ -25,6 +48,13 @@ impl Pool {
         match self {
             Self::Gemini => "Gemini Models",
             Self::ClaudeAndGpt => "Claude and GPT models",
+        }
+    }
+
+    pub fn limit_provider(self) -> &'static str {
+        match self {
+            Self::Gemini => PROVIDER,
+            Self::ClaudeAndGpt => CLAUDE_AND_GPT_PROVIDER,
         }
     }
 
@@ -236,6 +266,28 @@ mod tests {
                 [Some(71.0), Some(29.0)]
             );
         }
+    }
+
+    #[test]
+    fn claude_and_gpt_models_on_antigravity_have_their_own_limit_provider() {
+        assert_eq!(
+            limit_provider("google", "antigravity", "gemini-4-neon-high"),
+            "google"
+        );
+        assert_eq!(
+            limit_provider("google", "antigravity", "claude-opus-5-5-high"),
+            "google-claude"
+        );
+        assert_eq!(
+            limit_provider("anthropic", "claude", "claude-opus-5-5-high"),
+            "anthropic"
+        );
+        assert_eq!(
+            limit_provider("google", "gemini", "claude-opus-5-5-high"),
+            "google"
+        );
+        assert_eq!(credential_provider("google-claude"), "google");
+        assert_eq!(credential_provider("anthropic"), "anthropic");
     }
 
     #[test]

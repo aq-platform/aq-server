@@ -13,6 +13,7 @@ pub mod allocation;
 pub mod attempts;
 pub mod closed_launch;
 pub mod connections;
+pub mod dead_node;
 pub mod failed_checkpoint;
 pub mod fresh;
 mod handoffs;
@@ -29,16 +30,20 @@ pub use owner_availability::{
 };
 pub mod lapse;
 pub mod launch;
+pub mod launch_failure;
+pub mod launch_health;
 pub mod limits;
 pub mod lost;
 pub mod management;
 pub mod offer_assembly;
 pub mod owner_retry;
-pub mod platform_retry;
+pub mod provider_limit;
+pub mod readoption;
 pub mod recent;
 pub mod settings_backend;
 pub mod skip_memo;
 pub mod slots;
+pub mod worker_runtime;
 
 /// First `state_format_version` with these tables.
 pub const FORMAT: u32 = 101;

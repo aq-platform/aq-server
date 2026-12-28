@@ -23,6 +23,7 @@ mod queue;
 mod recovery;
 mod refresh;
 mod repair;
+mod rerun;
 mod retired;
 
 async fn open(delivery: &Delivery) -> Completion {
@@ -36,6 +37,7 @@ async fn open(delivery: &Delivery) -> Completion {
                     body: "Report",
                     known_pr: None,
                     retired: &[],
+                    draft: false,
                 },
             )
             .await,

@@ -27,6 +27,7 @@ pub(crate) fn registry(
         .expect("static decision adapter");
     crate::results_feedback::actions::register(&mut registry);
     crate::agent_access::human::milestones::register(&mut registry);
+    crate::agent_access::human::pause::register(&mut registry);
     crate::agent_access::human::graph_actions::register(state, &mut registry);
     crate::agent_access::human::task_execution::register(state, &mut registry);
     crate::agent_access::messaging::session_action::register(&mut registry);
@@ -55,6 +56,7 @@ pub(crate) fn schemas() -> Registry {
         .expect("decision schema");
     crate::results_feedback::actions::schemas(&mut registry);
     crate::agent_access::human::milestones::schemas(&mut registry);
+    crate::agent_access::human::pause::schemas(&mut registry);
     crate::agent_access::human::graph_actions::schemas(&mut registry);
     crate::agent_access::human::task_execution::schemas(&mut registry);
     crate::agent_access::messaging::session_action::schemas(&mut registry);
@@ -137,11 +139,7 @@ pub(crate) fn subject(
 pub(crate) fn disposition(disposition: Disposition) -> Outcome {
     Outcome {
         disposition,
-        receipt_refs: vec![],
-        affected_entities: vec![],
-        current_versions: Default::default(),
-        reason: None,
-        activation: None,
+        ..Outcome::unknown()
     }
 }
 pub(crate) fn failure(error: AppError) -> Outcome {

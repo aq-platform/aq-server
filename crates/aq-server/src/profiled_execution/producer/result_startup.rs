@@ -390,8 +390,8 @@ mod tests {
         let adapter = reference("aq.opencode-result-local-adapter");
         let profile = "opencode-docker-local-result-local-v1";
         let recipe_id = "aq.opencode-docker-local-result-local-recipe";
-        let digest = "2a8c0a3ea607043f7620bbd3b84bc285abef8d640a52469387a70e5eeb71d845";
-        assert_eq!(sandbox.cli_version, "1.18.35");
+        let digest = "dc9fb49a0915b5b85593bdd2fc5924e5306edd0cfccdcbd0456bbd6b9a6a39d0";
+        assert_eq!(sandbox.cli_version, "1.19.6");
         assert_eq!(sandbox.adapter, adapter.id.as_str());
         assert_eq!(sandbox.profile, profile);
         assert_eq!(sandbox.recipe_id, recipe_id);

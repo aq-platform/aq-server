@@ -37,3 +37,30 @@ Registration or editing starts authoring. Read the source status and active
 artifact after submission. Activation and rollback change live policy and
 require the corresponding authorization. The deployed bindings and routing
 settings determine which pipeline applies.
+
+## Research loops
+
+A research loop runs a project's policy source unattended, one playbook run
+per round (`docs/operations/research-loops.md`). It needs a server built with
+`research_loops`. Start one only when it is authorized: for its own project
+as a project supervisor, or for any project as the owner or the global
+supervisor. The source must be registered with `research.batch.start`,
+`research.round.start`, `research.loop.stop`, `research.policy.revise` and
+the event `aq.research.round_started`, and must show a playbook in effect.
+
+```sh
+aq playbook source show --source-id "$source_id"
+aq run research.loop.start --params-file research-loop.json  # {project_id, source_id, direction}
+aq playbook inspection runs --project-id "$project_id"       # one run per round
+```
+
+Keep the returned `{loop}`. One loop runs per project; a second start is
+refused until the first stops. Each round's run shows its batches' join
+outputs (counts, `top`, round, best score). The policy stops its own loop
+with `research.loop.stop`. There is no command that stops a loop from
+outside. To stop it, edit the source so its next round stops the loop
+(`playbook source edit`, which needs authorization for that change). Do not
+cancel a round's run to stop a loop: the loop stays running and nothing can
+stop it. The loop's work is bounded by the existing agent limits and project
+ceilings. A loop cannot change those, and neither should a supervisor change
+them on a loop's behalf without authorization.

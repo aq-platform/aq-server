@@ -148,7 +148,13 @@ pub async fn receipt(
     let revision = u64::try_from(row.get::<i64, _>("revision")).map_err(|_| AppError::Internal)?;
     let mut ep: Episode = decode(row.get("state"))?;
     ladder::apply(&mut ep, intent, outcome, now);
-    if let (Intent::Replace, Outcome::Replaced { .. }) = (intent, outcome) {
+    // A replacement the lineage spent: the ladder's own, or a silence stop that
+    // leaves the stopped attempt to be replaced.
+    if matches!(
+        (intent, outcome),
+        (Intent::Replace, Outcome::Replaced { .. })
+            | (Intent::SilenceStop { hold: false, .. }, Outcome::Done)
+    ) {
         let lineage: Uuid = row.get("lineage_id");
         sqlx::query("INSERT INTO stall_lineage_budgets(lineage_id,replacements,updated_at_ms) VALUES($1,1,$2) ON CONFLICT(lineage_id) DO UPDATE SET replacements=stall_lineage_budgets.replacements+1,updated_at_ms=EXCLUDED.updated_at_ms")
             .bind(lineage)

@@ -154,7 +154,11 @@ static CATALOG: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
         crate::notifications::settings_backend::PATTERNS,
         aq_login_store::settings_backend::PATTERNS,
         crate::milestones::settings::PATTERNS,
+        crate::results_feedback::feed_settings::PATTERNS,
         crate::stall::settings::PATTERNS,
+        crate::source_retention::admission::PATTERNS,
+        #[cfg(feature = "project_environments")]
+        crate::environment_settings::PATTERNS,
     ])
 });
 
@@ -164,7 +168,14 @@ fn backends<'a>(state: &'a AppState, available: &[Provider]) -> Backends<'a> {
         &CATALOG,
         vec![
             Box::new(crate::milestones::settings::Store(pool.clone())),
+            Box::new(crate::results_feedback::feed_settings::Store(pool.clone())),
             Box::new(crate::stall::settings::Store(pool.clone())),
+            Box::new(crate::source_retention::admission::Store {
+                pool: pool.clone(),
+                git: state.source_retention.clone(),
+            }),
+            #[cfg(feature = "project_environments")]
+            Box::new(crate::environment_settings::Store(pool.clone())),
             Box::new(aq_role_settings::settings_backend::RoleStore::new(
                 pool,
                 crate::project_bindings::role_references,
@@ -287,13 +298,6 @@ async fn run(
                     .is_some_and(|unit| unit.starts_with("global."))
             {
                 crate::routing::author(state).await;
-                // The same playbook authoring an owner route save starts.
-                if let Some(path) = value["unit"]
-                    .as_str()
-                    .and_then(aq_role_settings::settings_backend::owner_path)
-                {
-                    aq_playbook_authoring::author_saved(state, path).await;
-                }
                 if let Ok(receipt) = serde_json::from_value(value.clone()) {
                     aq_playbook_authoring::settings_backend::after_set(state, &receipt).await;
                 }

@@ -1,10 +1,10 @@
 //! Custody for independent delivery only. A retry can push the merge made
-//! during checkout without producing any edits. Keep the failed report and
+//! during checkout without producing any edits. Keep the original report and
 //! identify the exact source tree in protected history. Never publish this
-//! ref or attribute the independent edits to the failed attempt.
+//! ref or attribute the independent edits to this attempt.
 use crate::{
     commands::{GitTarget, SocketGit, task_branch},
-    main_sync::MainSync,
+    main_sync::{MainSync, commit_contains},
     offer_source::read,
     source_checks::{Repository, commit_matches, hex40, retention_holds},
 };
@@ -22,14 +22,16 @@ pub async fn retained_checkout(
     main: &MainSync,
     delivered: &str,
 ) -> sqlx::Result<Option<Value>> {
-    if !main.validate()
-        || !hex40(delivered)
-        || !matches!(report.outcome, ProcessOutcome::Failed)
-        || !matches!(report.stop.reason, StopReason::Reconciliation)
-        || !report
+    let done = super::unchanged::eligible(report);
+    let blocked = matches!(report.outcome, ProcessOutcome::Failed)
+        && report
             .conclusion
             .as_str()
-            .starts_with("Outcome: blocked; Changes: none; Copied: none; ")
+            .starts_with("Outcome: blocked; Changes: none; Copied: none; ");
+    if !main.validate()
+        || !hex40(delivered)
+        || !(blocked || done)
+        || !matches!(report.stop.reason, StopReason::Reconciliation)
         || !report.source_receipt_ids.is_empty()
         || !report.pending_effect_ids.is_empty()
         || report.supersedes.is_some()
@@ -37,14 +39,27 @@ pub async fn retained_checkout(
         return Ok(None);
     }
     let reference = task_branch(task);
-    let rows = sqlx::query_as::<_, (String, String, Uuid)>(include_str!("prepared.sql"))
+    let refs_only = |launch: &str| {
+        crate::binding_refs::refs_only_sql(
+            "g.repository_id",
+            &format!(
+                "({launch}.execution_spec#>>'{{source,repository_binding_generation}}')::bigint"
+            ),
+            "$7::bigint",
+        )
+    };
+    let sql = include_str!("prepared.sql")
+        .replace("{same_launch}", &refs_only("l"))
+        .replace("{same_prior}", &refs_only("pl"));
+    let rows = sqlx::query_as::<_, (String, String, Uuid)>(&sql)
         .bind(report.binding.attempt_id)
         .bind(task)
         .bind(report.report_id)
         .bind(main.repository_id)
         .bind(&reference)
         .bind(main.project_id.to_string())
-        .bind(main.binding_generation.to_string())
+        .bind(i64::try_from(main.binding_generation).unwrap_or(-1))
+        .bind(done)
         .fetch_all(db)
         .await?;
     let [(lease, base, prior)] = rows.as_slice() else {
@@ -77,7 +92,7 @@ async fn verify(
         let head = git.show_ref(&target, reference).await.ok()??;
         let prepared = inspect(socket, repo, &head).await?;
         let parents = json!([oid(lease), oid(base)]);
-        if prepared["parents"] != parents {
+        if head != lease && (lease == base || prepared["parents"] != parents) {
             return None;
         }
         let retained = read(
@@ -92,6 +107,22 @@ async fn verify(
             return None;
         }
         // The caller independently verified delivered is on retained main.
+        // When the checkout already included the base, there was no merge
+        // to push. Prove the predecessor's exact commit remains retained.
+        if head == lease {
+            if (base != lease && !commit_contains(socket, &target, base, lease).await.ok()?)
+                || !commit_contains(socket, &target, lease, delivered)
+                    .await
+                    .ok()?
+                || git.show_ref(&target, reference).await.ok()?? != head
+            {
+                return None;
+            }
+            return Some(json!({"repository_id":repo.id,"generation":repo.generation,
+                "task_ref":reference,"inherited_lease":lease,"base":base,
+                "predecessor_report":prior,"tree":prepared["tree"],"retained_commit":lease,
+                "delivered_head":delivered,"protected_head":main.head,"handle":main.retention_handle}));
+        }
         // Follow only the PR side of the merge, then first parents of edits.
         let merge = inspect(socket, repo, delivered).await?;
         let mut current = parent(&merge, 2, 1)?;
@@ -187,7 +218,22 @@ mod tests {
         };
         let reference = task_branch(Uuid::new_v4());
         let prior = Uuid::new_v4();
-        for scenario in ["ok", "gone", "moved", "extra_edit", "foreign_base"] {
+        for scenario in [
+            "ok",
+            "gone",
+            "moved",
+            "extra_edit",
+            "foreign_base",
+            "lease",
+            "lease_moved",
+            "lease_unrelated",
+            "lease_missing",
+            "lease_gone",
+            "lease_base",
+            "lease_base_moved",
+            "lease_base_missing",
+            "lease_base_gone",
+        ] {
             let socket = tmp.path().join(scenario);
             let listener = tokio::net::UnixListener::bind(&socket).unwrap();
             let serve = tokio::spawn(async move {
@@ -201,17 +247,27 @@ mod tests {
                     let id = |c: &str| oid(&c.repeat(40));
                     let result = match request["operation"].as_str().unwrap() {
                         "ref.show" => {
-                            let changed = seen && scenario == "moved";
+                            let changed = seen && scenario.ends_with("moved");
                             seen = true;
-                            json!({"ref":p["ref"],"oid":id(if changed {"9"} else {"1"})})
+                            json!({"ref":p["ref"],"oid":id(if changed {"9"} else if scenario.starts_with("lease") {"a"} else {"1"})})
                         }
                         "retention.inspect" => json!({"version":1,"id":p["handle_id"],
                             "repository_id":request["repository_id"],"binding_generation":1,"generation":1,
-                            "state":if scenario=="gone" {"released"} else {"active"},
+                            "state":if scenario.ends_with("gone") {"released"} else {"active"},
                             "refs":[{"name":"refs/aq/retained","oid":"f".repeat(40)}],
                             "release_operation":null,"release_reason":null}),
+                        "contains" => {
+                            let contains = (p["ancestor"] == id("b")
+                                && p["descendant"] == id("a")
+                                && scenario != "lease_unrelated")
+                                || (p["ancestor"] == id("a")
+                                    && p["descendant"] == id("2")
+                                    && !scenario.ends_with("missing"));
+                            json!({"contains":contains,"semantics":"strict_commit_ancestry_v1"})
+                        }
                         "inspect" => {
                             let (tree, parents) = match &p["oid"]["hex"].as_str().unwrap()[..1] {
+                                "a" => ("e", vec![id("b")]),
                                 "1" => ("c", vec![id("a"), id("b")]),
                                 "2" => ("d", vec![id("7"), id("3")]),
                                 "3" => ("d", vec![id("4")]),
@@ -241,12 +297,32 @@ mod tests {
                 &reference,
                 &main,
                 &"2".repeat(40),
-                (&"a".repeat(40), &"b".repeat(40), prior),
+                (
+                    &"a".repeat(40),
+                    &if scenario.starts_with("lease_base") {
+                        "a"
+                    } else {
+                        "b"
+                    }
+                    .repeat(40),
+                    prior,
+                ),
             )
             .await;
             serve.abort();
             assert!(serve.await.unwrap_err().is_cancelled());
-            assert_eq!(proof.is_some(), scenario == "ok", "{scenario}");
+            assert_eq!(
+                proof.is_some(),
+                matches!(scenario, "ok" | "lease" | "lease_base"),
+                "{scenario}"
+            );
+            if matches!(scenario, "lease" | "lease_base") {
+                let proof = proof.unwrap();
+                assert_eq!(proof["retained_commit"], "a".repeat(40));
+                assert_eq!(proof["predecessor_report"], json!(prior));
+                assert!(proof.get("prepared_head").is_none());
+                continue;
+            }
             if let Some(proof) = proof {
                 assert_eq!(proof["retained_commit"], "4".repeat(40));
                 assert_eq!(proof["prepared_head"], "1".repeat(40));

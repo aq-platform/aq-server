@@ -15,20 +15,36 @@ use sqlx::{Postgres, Transaction};
 
 mod publication;
 
-struct HumanOwner(crate::store::User);
+/// Who records workspace evidence: the human owner, or the global supervisor
+/// acting for the owner. A project supervisor's delegated Home access never
+/// reaches it.
+struct Attester {
+    user: crate::store::User,
+    /// The global supervisor's actor when it, not the human, makes the request.
+    supervisor: Option<Uuid>,
+}
 
-impl FromRequestParts<AppState> for HumanOwner {
+/// The global supervisor behind a delegated request, `None` for the human.
+fn global_supervisor(extensions: &axum::http::Extensions) -> Result<Option<Uuid>, AppError> {
+    use aq_supervisor_control::read::{delegated, delegated_supervisor};
+    let supervisor = delegated_supervisor(extensions);
+    if supervisor.is_some_and(|s| s.project_id.is_some())
+        || (supervisor.is_none() && delegated(extensions).is_some())
+    {
+        return Err(AppError::Forbidden(
+            "task workspace delivery requires the human owner or the global supervisor".into(),
+        ));
+    }
+    Ok(supervisor.map(|s| s.actor_id))
+}
+
+impl FromRequestParts<AppState> for Attester {
     type Rejection = AppError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, AppError> {
-        if aq_supervisor_control::read::delegated(&parts.extensions).is_some() {
-            return Err(AppError::Forbidden(
-                "task workspace delivery requires the human owner".into(),
-            ));
-        }
-        RequireOwner::from_request_parts(parts, state)
-            .await
-            .map(|owner| Self(owner.0))
+        let supervisor = global_supervisor(&parts.extensions)?;
+        let RequireOwner(user) = RequireOwner::from_request_parts(parts, state).await?;
+        Ok(Self { user, supervisor })
     }
 }
 
@@ -75,9 +91,22 @@ enum Action {
     },
 }
 
+impl Action {
+    /// The global supervisor attests what a run or the forge proves. Owner
+    /// acceptance and publication stay the human owner's.
+    fn open_to_supervisor(&self) -> bool {
+        matches!(
+            self,
+            Self::IntegratedChecks { .. }
+                | Self::ExternalDelivery { .. }
+                | Self::VerifyMerge { .. }
+        )
+    }
+}
+
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Verdict {
+pub(super) enum Verdict {
     Passed,
     Failed,
 }
@@ -102,7 +131,7 @@ pub(crate) fn routes() -> Router<AppState> {
 
 async fn read(
     State(state): State<AppState>,
-    HumanOwner(_): HumanOwner,
+    _: Attester,
     Path(subject): Path<Subject>,
 ) -> Result<Json<Value>, AppError> {
     let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
@@ -114,7 +143,7 @@ async fn read(
 
 async fn write(
     State(state): State<AppState>,
-    HumanOwner(actor): HumanOwner,
+    Attester { user, supervisor }: Attester,
     Path(subject): Path<Subject>,
     Json(command): Json<Command>,
 ) -> Result<Json<Value>, AppError> {
@@ -123,7 +152,12 @@ async fn write(
             "invalid workspace delivery operation ID".into(),
         ));
     }
-    let actor = ActorPin::observe(&state, &actor).await?;
+    if supervisor.is_some() && !command.action.open_to_supervisor() {
+        return Err(AppError::Forbidden(
+            "this workspace delivery action requires the human owner".into(),
+        ));
+    }
+    let actor = ActorPin::observe(&state, &user).await?;
     let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
     let plan = plan(&state, &mut tx, subject, true).await?;
     actor.fence(&mut tx).await?;
@@ -135,25 +169,8 @@ async fn write(
             verdict,
             evidence,
         } => {
-            if !plan.complete()
-                || heads.len() != plan.sources.len()
-                || plan
-                    .sources
-                    .iter()
-                    .any(|(project, source)| heads.get(project) != Some(&source.head))
-            {
-                return Err(conflict(
-                    "integrated checks must name every exact frozen checkout",
-                ));
-            }
-            record_checks(
-                &mut tx,
-                &plan,
-                (operation, actor.id(), at),
-                verdict,
-                &evidence,
-            )
-            .await?;
+            let stamp = (operation, actor.id(), at);
+            attest_checks(&mut tx, &plan, stamp, &heads, verdict, &evidence).await?;
         }
         Action::OwnerAcceptance {
             target_project_id,
@@ -240,6 +257,9 @@ async fn write(
             .await?;
         }
     }
+    if let Some(supervisor) = supervisor {
+        by_supervisor(&mut tx, operation, supervisor, at).await?;
+    }
     let body = read_plan(&mut tx, &plan).await?;
     tx.commit().await.map_err(crate::error::db)?;
     // Bundle-backed Home tasks use the existing default settlement loop.
@@ -319,11 +339,18 @@ pub(super) async fn read_plan(db: &mut PgConnection, plan: &Plan) -> Result<Valu
         targets.insert(s.project_id, json!({"accepted":accepted,"publication":pr}));
     }
     // `integrated_checks` says what satisfied them: the Home required checks
-    // when no sibling changed, or the owner's attestation at the exact set.
+    // when no sibling changed, or an attestation at the exact set, the
+    // owner's or the global supervisor's.
     let integrated = integrated(db, plan).await?;
+    let basis = match integrated {
+        Some(Integrated::Attestation) if supervisor_attested(db, plan).await? => {
+            Some("supervisor_attestation")
+        }
+        other => other.map(Integrated::basis),
+    };
     let checks = json!({
         "required": !siblings_unchanged(plan),
-        "satisfied_by": integrated.map(Integrated::basis),
+        "satisfied_by": basis,
     });
     Ok(json!({
         "plan": plan,
@@ -371,6 +398,67 @@ fn evidence_valid(text: &str) -> Result<(), AppError> {
 
 type Stamp = (Uuid, Uuid, i64);
 
+/// Records `verdict` for the plan when `heads` names every exact frozen
+/// checkout. The record is keyed by the digest of that set, so any head that
+/// changes afterwards leaves it void.
+pub(super) async fn attest_checks(
+    db: &mut PgConnection,
+    plan: &Plan,
+    stamp: Stamp,
+    heads: &BTreeMap<Uuid, String>,
+    verdict: Verdict,
+    evidence: &str,
+) -> Result<(), AppError> {
+    if !plan.complete()
+        || heads.len() != plan.sources.len()
+        || plan
+            .sources
+            .iter()
+            .any(|(project, source)| heads.get(project) != Some(&source.head))
+    {
+        return Err(conflict(
+            "integrated checks must name every exact frozen checkout",
+        ));
+    }
+    record_checks(db, plan, stamp, verdict, evidence).await
+}
+
+/// Marks evidence `operation` as recorded by the global supervisor: its row
+/// names the owner the supervisor acts for.
+pub(super) async fn by_supervisor(
+    db: &mut PgConnection,
+    operation: Uuid,
+    supervisor: Uuid,
+    at: i64,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "INSERT INTO task_workspace_supervisor_attestations(operation_id,supervisor_id,recorded_at_ms)
+         VALUES($1,$2,$3) ON CONFLICT(operation_id) DO NOTHING",
+    )
+    .bind(operation)
+    .bind(supervisor)
+    .bind(at)
+    .execute(db)
+    .await
+    .map_err(crate::error::db)?;
+    Ok(())
+}
+
+async fn supervisor_attested(db: &mut PgConnection, plan: &Plan) -> Result<bool, AppError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM task_workspace_supervisor_attestations WHERE operation_id=(
+           SELECT operation_id FROM task_workspace_integrated_checks
+           WHERE home_project_id=$1 AND task_id=$2 AND inputs_digest=$3
+           ORDER BY sequence DESC LIMIT 1))",
+    )
+    .bind(plan.home)
+    .bind(plan.task)
+    .bind(plan.digest()?)
+    .fetch_one(db)
+    .await
+    .map_err(crate::error::db)
+}
+
 async fn record_checks(
     db: &mut PgConnection,
     plan: &Plan,
@@ -399,7 +487,7 @@ async fn record_checks(
     Ok(())
 }
 
-async fn record_target(
+pub(super) async fn record_target(
     db: &mut PgConnection,
     plan: &Plan,
     source: &Source,
@@ -429,4 +517,66 @@ async fn record_target(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aq_supervisor_control::read::{DelegatedSupervisor, ReadOwner};
+
+    fn delegated(supervisor: Option<DelegatedSupervisor>) -> axum::http::Extensions {
+        let mut extensions = axum::http::Extensions::new();
+        extensions.insert(ReadOwner {
+            id: Uuid::new_v4(),
+            email: "owner@example.org".into(),
+            issuer: None,
+            subject: None,
+        });
+        if let Some(supervisor) = supervisor {
+            extensions.insert(supervisor);
+        }
+        extensions
+    }
+
+    #[test]
+    fn only_the_human_owner_and_the_global_supervisor_reach_workspace_evidence() {
+        let actor_id = Uuid::new_v4();
+        let human = axum::http::Extensions::new();
+        assert_eq!(global_supervisor(&human).unwrap(), None);
+        let global = delegated(Some(DelegatedSupervisor {
+            actor_id,
+            project_id: None,
+        }));
+        assert_eq!(global_supervisor(&global).unwrap(), Some(actor_id));
+        let project = delegated(Some(DelegatedSupervisor {
+            actor_id,
+            project_id: Some(Uuid::new_v4()),
+        }));
+        // A bridged owner with no supervisor identity is not the human either.
+        for refused in [project, delegated(None)] {
+            assert!(matches!(
+                global_supervisor(&refused),
+                Err(AppError::Forbidden(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn the_supervisor_attests_what_a_run_or_the_forge_proves_and_nothing_else() {
+        let action = |value: Value| serde_json::from_value::<Action>(value).unwrap();
+        let (target, head) = (Uuid::new_v4(), "a".repeat(40));
+        for (kind, open) in [("external_delivery", true), ("owner_acceptance", false)] {
+            let body =
+                json!({"kind":kind,"target_project_id":target,"head":head,"evidence":"PR 7"});
+            assert_eq!(action(body).open_to_supervisor(), open, "{kind}");
+        }
+        let checks =
+            json!({"kind":"integrated_checks","heads":{},"verdict":"passed","evidence":"run 7"});
+        assert!(action(checks).open_to_supervisor());
+        let merge =
+            json!({"kind":"verify_merge","target_project_id":target,"head":head,"pull_request":7});
+        assert!(action(merge).open_to_supervisor());
+        let publish = json!({"kind":"publish","target_project_id":target,"head":head});
+        assert!(!action(publish).open_to_supervisor());
+    }
 }

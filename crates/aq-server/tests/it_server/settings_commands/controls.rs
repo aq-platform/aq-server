@@ -261,6 +261,7 @@ async fn the_global_supervisor_sets_a_project_supervisor_level_but_not_its_own()
         .expect("a level candidate a supervisor runs");
     let selection =
         json!({"profile_id": choice["profile_id"], "candidate_id": choice["candidate_id"]});
+    crate::common::supervisor::seed_control_history(&f.pool, f.owner).await;
     let key = format!("global.supervisors.{conversation}");
     let field = format!("{key}.intelligence_profile");
     let read = f.get(Some(&token), &key).await;
@@ -368,7 +369,7 @@ async fn a_playbook_source_record_is_read_only_and_names_the_register_command() 
         );
         assert_eq!(refused["use"], "playbook.source.register");
     }
-    // The built-in source's document is the server's (global.documents.routing).
+    // The built-in source's text changes in the playbook library.
     assert_refusal(
         f.command(
             None,

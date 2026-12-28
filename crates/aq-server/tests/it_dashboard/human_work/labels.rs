@@ -15,7 +15,7 @@ const FIXTURE_WORKSPACE: &str = "00000000-0000-0000-0000-000000000002";
 type Calls = Arc<Mutex<Vec<(String, Value)>>>;
 
 /// `fake_graph` plus the `extra` routes for the profiled fixture project's workspace.
-async fn serve(extra: impl FnOnce(Uuid) -> Router) -> Fixture {
+pub(super) async fn serve(extra: impl FnOnce(Uuid) -> Router) -> Fixture {
     let mut f = common::profiled::fixture().await;
     common::profiled::insert(&f).await;
     let graph = Graph::default();
@@ -37,7 +37,7 @@ async fn serve(extra: impl FnOnce(Uuid) -> Router) -> Fixture {
     }
 }
 
-async fn send(app: &Router, path: &str, email: &str) -> (StatusCode, Value) {
+pub(super) async fn send(app: &Router, path: &str, email: &str) -> (StatusCode, Value) {
     let res = app
         .clone()
         .oneshot(
@@ -55,7 +55,7 @@ async fn send(app: &Router, path: &str, email: &str) -> (StatusCode, Value) {
         serde_json::from_slice(&bytes).unwrap_or(Value::Null),
     )
 }
-async fn owner(x: &Fixture, path: &str) -> (StatusCode, Value) {
+pub(super) async fn owner(x: &Fixture, path: &str) -> (StatusCode, Value) {
     send(&x.app, path, "owner@localhost").await
 }
 fn project_path(x: &Fixture, query: &str) -> String {
@@ -70,7 +70,7 @@ fn labelled(id: Uuid, w: Uuid, title: &str, state: &str, labels: &[&str]) -> Val
     node
 }
 /// AQ's normal read problem for an unavailable Graph.
-fn assert_unavailable((status, body): (StatusCode, Value), what: &str) {
+pub(super) fn assert_unavailable((status, body): (StatusCode, Value), what: &str) {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{what}: {body}");
     assert_eq!(body["message"], "Graph read unavailable", "{what}: {body}");
 }
@@ -108,7 +108,7 @@ fn asked(body: &Value, hidden: Uuid) -> Value {
 fn record(calls: &Calls, route: &str, value: Value) {
     calls.lock().unwrap().push((route.into(), value));
 }
-fn all_capabilities() -> Router {
+pub(super) fn all_capabilities() -> Router {
     Router::new().route(
         "/v1/capabilities",
         get(|| async {

@@ -1,6 +1,6 @@
 {
   "git": {
-    "sha1": "71b222ab034622b0fd5c32a22747ef0d9204431d"
+    "sha1": "bb6bbc09e3cf36969770d98e64cc393e49d4f72d"
   },
   "path_in_vcs": "crates/aq-session-protocol"
 }

@@ -64,6 +64,13 @@ struct DependencyReadinessReport {
     /// Latest PostgreSQL connection pressure; read without the database.
     #[serde(skip_serializing_if = "Option::is_none")]
     connection_pressure: Option<aq_machine_control::connections::Status>,
+    /// With a playbook engine configured: whether the active authored
+    /// playbooks (delivery first) are back in it after this start. Its own
+    /// `status` is `degraded` while one is not; it does not change the
+    /// top-level `status`, which the container health check and the deploy
+    /// gate read, so a slow reinstall cannot fail a deploy (task 7817fa9e).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    playbook_reinstall: Option<aq_playbook_authoring::complete::reinstall::View>,
 }
 
 pub async fn dependency_readyz(State(state): State<AppState>, req: Request) -> Response {
@@ -95,6 +102,8 @@ pub async fn dependency_readyz(State(state): State<AppState>, req: Request) -> R
             .filter_map(|(name, ok)| ok.map(|ok| (name, if ok { "ready" } else { "degraded" })))
             .collect(),
         connection_pressure: aq_machine_control::connections::latest(),
+        playbook_reinstall: (state.config.playbooks.is_some())
+            .then(|| state.internal_work.authoring().reinstalls().view()),
     };
     let status = if ready {
         StatusCode::OK

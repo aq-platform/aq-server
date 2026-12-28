@@ -31,8 +31,6 @@ pub(in crate::diagnostics) async fn inspect(
                AND ((d.result IS NULL AND d.unavailable_reason IS NULL) OR
                    (d.receiver_boot_id=$2 AND d.target->>'expected_attempt_id'=c.attempt_id::text
                     AND (d.result IS NOT NULL OR d.requested_at_ms>$3))))
-           AND NOT EXISTS(SELECT FROM worker_receipt_recoveries w WHERE w.node_id=c.node_id
-               AND w.result IS NULL AND w.unavailable_reason IS NULL AND w.expires_at_ms>$4)
            AND NOT EXISTS(SELECT FROM worker_diagnostic_jobs j WHERE j.node_id=c.node_id
                AND j.status IN ('queued','running'))
          ORDER BY s.slot LIMIT 1",
@@ -48,9 +46,7 @@ pub(in crate::diagnostics) async fn inspect(
     };
     if !target.valid()
         || !matches!(
-            target
-                .current_hold(conn, Some(boot), false, now(), Purpose::Diagnosis)
-                .await?,
+            target.current_hold(conn, Some(boot), false, now()).await?,
             Hold::Present { since: None, .. }
         )
     {

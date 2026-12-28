@@ -5,18 +5,18 @@
 //! restart: [`tick`] finds what is unfinished.
 use crate::{
     Ended, Error, Finished, Result, Run, Server, SourceKind, SourceRecord, facts_digest, finish,
-    in_flight, now_ms, record_digest, request, running, running_for_task, runs, source_digest,
-    store, stranded, task_for,
+    in_flight, now_ms, request, running, running_for_task, runs, source_digest, store, stranded,
+    task_for,
 };
 #[cfg(feature = "scoped_playbooks")]
 pub mod defaults;
 mod family;
+pub mod reinstall;
 mod saving;
 use aq_internal_work::{Outcome, Reason, store as internal};
 use aq_playbooks_model::Artifact;
 use aq_playbooks_simulation::cases::{Outcome as Authored, quote};
-#[cfg(feature = "delivery_enrollment")]
-pub use saving::enrollment;
+pub use reinstall::reinstall_active;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::time::Duration;
@@ -76,6 +76,8 @@ struct Now {
     record: SourceRecord,
     markdown: String,
     facts: std::collections::BTreeMap<String, Value>,
+    owner_tests: Vec<crate::owner_tests::OwnerTest>,
+    owner_tests_revision: i64,
 }
 
 impl Now {
@@ -88,6 +90,8 @@ impl Now {
             record,
             markdown,
             facts,
+            owner_tests: crate::owner_tests::list(pool, source).await?,
+            owner_tests_revision: crate::owner_tests::revision(pool, source).await?,
         })
     }
 
@@ -101,7 +105,11 @@ impl Now {
 
     fn document_is(&self, run: &Run) -> bool {
         source_digest(&self.markdown) == run.source_digest
-            && record_digest(&self.record) == run.record_digest
+            && crate::owner_tests::record_digest(
+                &self.record,
+                &self.owner_tests,
+                self.owner_tests_revision,
+            ) == run.record_digest
     }
 
     fn facts_are(&self, run: &Run) -> bool {
@@ -201,6 +209,7 @@ async fn submit_workspace<S: Server>(s: &S, run: &Run, now: Now) -> Result<()> {
             request::write_previous(&mut files, &path, &format!("{path}/artifact.json"), &child)?;
         }
     }
+    crate::owner_tests::write_workspace(&mut files, &now.owner_tests)?;
     let Some(task) = task_for(pool, run.id).await? else {
         return Ok(());
     };
@@ -453,6 +462,12 @@ async fn switch(s: &impl Server, source: &str, selection: Selection<'_>) -> Resu
                 expected_artifact,
                 &source_digest(&markdown),
                 &facts_digest(&facts),
+                // Owner tests are authoring inputs: restore only onto the same set.
+                &crate::owner_tests::record_digest(
+                    &record,
+                    &crate::owner_tests::list(pool, source).await?,
+                    crate::owner_tests::revision(pool, source).await?,
+                ),
             )
             .await?;
             (run, artifact)
@@ -636,65 +651,6 @@ pub async fn remove<S: Server>(s: &S, source: &str) -> Result<()> {
     Ok(())
 }
 
-/// Installs and activates every active run's artifact again, as the server
-/// does at start: an engine that lost one, or a stop between recording a
-/// save and activating it, is repaired. Returns how many are active.
-pub async fn reinstall_active<S: Server>(s: &S) -> Result<usize> {
-    let pool: &PgPool = s.as_ref();
-    let (_gate, tx) = crate::calls::lock(pool).await?;
-    type Row = (i64, String, String, sqlx::types::Json<Value>);
-    let rows: Vec<Row> = sqlx::query_as(
-        "SELECT r.id,r.source_id,s.binding,r.artifact FROM playbook_authoring_runs r
-         JOIN playbook_sources s ON s.id=r.source_id
-         WHERE r.status='saved' AND r.active AND s.deleted_at_ms IS NULL
-           AND s.parent_source_id IS NULL ORDER BY r.id",
-    )
-    .fetch_all(pool)
-    .await?;
-    // One source that cannot be put back does not keep the others out.
-    let mut first = Ok(rows.len());
-    for (run, source, binding, artifact) in &rows {
-        if let Err(e) = reinstall_set(s, *run, source, binding, &artifact.0).await {
-            tracing::warn!(%source, error = %e, "active playbook not reinstalled");
-            first = first.and(Err(e));
-        }
-    }
-    tx.commit().await?;
-    first
-}
-
-async fn reinstall_set(
-    s: &impl Server,
-    run: i64,
-    source: &str,
-    binding: &str,
-    artifact: &Value,
-) -> Result<()> {
-    let children = family::bindings(s.as_ref(), source).await?;
-    if children.is_empty() {
-        return reinstall(s, source, binding, artifact).await;
-    }
-    let record = store::get(s.as_ref(), source)
-        .await?
-        .ok_or_else(|| not_found(source))?;
-    if !cfg!(feature = "scoped_playbooks") {
-        s.ensure_grant(source, &record.capabilities).await?;
-    }
-    let artifact = serde_json::from_value(artifact.clone()).map_err(|_| Error::Corrupt)?;
-    family::publish(s, s.as_ref(), &record, run, artifact, children).await
-}
-
-async fn reinstall<S: Server>(s: &S, source: &str, binding: &str, artifact: &Value) -> Result<()> {
-    let artifact: Artifact =
-        serde_json::from_value(artifact.clone()).map_err(|_| Error::Corrupt)?;
-    let record = (store::get(s.as_ref(), source).await?).ok_or_else(|| not_found(source))?;
-    if !cfg!(feature = "scoped_playbooks") {
-        s.ensure_grant(source, &record.capabilities).await?;
-    }
-    s.install(&artifact).await?;
-    s.activate(source, binding, &artifact.digest).await
-}
-
 /// One pass over the unfinished runs: a run without its internal task gets
 /// it submitted, and a run whose task has ended has the result recorded.
 /// Returns how many runs it looked at.
@@ -777,7 +733,7 @@ pub async fn deploy<S: Server>(s: &S, id: i64) -> Result<bool> {
     let Some((binding, artifact)) = row else {
         return Ok(false);
     };
-    reinstall(s, &source, &binding, &artifact.0).await?;
+    reinstall::reinstall(s, &source, &binding, &artifact.0).await?;
     sqlx::query("UPDATE playbook_authoring_runs SET deployed=TRUE WHERE id=$1")
         .bind(id)
         .execute(&mut *tx)
@@ -807,7 +763,12 @@ pub async fn author_missed<S: Server>(s: &S, source: &str) -> Result<Option<i64>
     let same = newest.is_some_and(|(document, facts, record)| {
         document == source_digest(&now.markdown)
             && facts == facts_digest(&now.facts)
-            && record == record_digest(&now.record)
+            && record
+                == crate::owner_tests::record_digest(
+                    &now.record,
+                    &now.owner_tests,
+                    now.owner_tests_revision,
+                )
     });
     match same {
         true => Ok(None),
@@ -825,30 +786,35 @@ pub fn internal_error(e: aq_internal_work::Error) -> Error {
     }
 }
 
-/// Runs [`tick`] every [`config::POLL_MS`](crate::config::POLL_MS) until `stop`, after putting the active
-/// playbooks back in the engine ([`reinstall_active`], tried until it
-/// succeeds once: the engine may open after the server does).
+/// Runs [`tick`] every [`config::POLL_MS`](crate::config::POLL_MS) until `stop`, while putting the active
+/// playbooks back in the engine ([`reinstall::pass`]): each source until it
+/// is back, a failed one again after its backoff (the engine may open after
+/// the server does, or be busy recovering). [`Server::reinstalls`] shows where
+/// each source is.
 pub async fn serve<S: Server>(s: S, mut stop: tokio::sync::watch::Receiver<bool>) {
     let poll = Duration::from_millis(crate::config::POLL_MS);
-    let mut reinstalled = false;
+    let reinstalls = s.reinstalls();
     for pass in 0_u64.. {
-        // Every 15th pass until it has succeeded once.
-        if !reinstalled && pass % 15 == 0 {
-            reinstalled = reinstall_active(&s).await.is_ok();
+        if !reinstalls.complete() {
+            reinstall::pass(&s, &reinstalls).await;
         }
         if let Err(e) = tick(&s).await {
             tracing::warn!(error = %e, "authoring runs not advanced");
         }
-        // The delivery document is Settings' too: a missed save is caught up
-        // on a slower pass (spec 0016 §8).
+        // A saved delivery text is authored on a slower pass (spec 0016 §8).
         if pass % 30 == 0
             && let Some(record) = s.delivery()
         {
             crate::catch_up(&s, &record).await;
         }
+        // A reinstall retry due before the next poll is not kept waiting.
+        let due = (reinstalls.next_due_ms()).map(|at| at.saturating_sub(reinstalls.now_ms()));
+        let wait = due.map_or(poll, |ms| {
+            poll.min(Duration::from_millis(u64::try_from(ms).unwrap_or(0)))
+        });
         tokio::select! {
             _ = stop.wait_for(|stop| *stop) => return,
-            () = tokio::time::sleep(poll) => {}
+            () = tokio::time::sleep(wait) => {}
         }
     }
 }

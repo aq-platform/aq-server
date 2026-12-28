@@ -1,0 +1,120 @@
+{
+  "description": "Executable worker contract for Git LFS reads through the existing workspace grants. The server owns these exact routes, headers and bytes; the worker matches them. Identities are fixed example values: a test substitutes the live attempt, repository_id and checkout_head and must then produce identical bytes.",
+  "identities": {
+    "attempt": "3f1d2c4b-5a69-4e70-8b1c-2d3e4f5a6b7c",
+    "repository_id": "0c9b8a7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d",
+    "binding_generation": 1,
+    "checkout_head": "9f2c4e1a7b3d5f6081a2c3d4e5f60718293a4b5c"
+  },
+  "fixture": {
+    "path": "design/brand logo.bin",
+    "gitattributes_path": "design/.gitattributes",
+    "gitattributes": "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+    "generator": "bytes(range(256)) * 4096",
+    "pointer": "version https://git-lfs.github.com/spec/v1\noid sha256:fbbab289f7f94b25736c58be46a994c441fd02552cc6022352e3d86d2fab7c83\nsize 1048576\n",
+    "blob_oid": "008d9adda7574f0a91412e68b9c2e501251606c2",
+    "sha256": "fbbab289f7f94b25736c58be46a994c441fd02552cc6022352e3d86d2fab7c83",
+    "size": 1048576
+  },
+  "primary_lfs_v1": {
+    "repository_id": "0c9b8a7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d",
+    "binding_generation": 1,
+    "checkout_head": "9f2c4e1a7b3d5f6081a2c3d4e5f60718293a4b5c",
+    "manifest_sha256": "92f16abadb68be45107f66b8184319abff141ff599c25334cc8e4a0afeabc6d5",
+    "manifest_size": 344
+  },
+  "exchanges": [
+    {
+      "name": "manifest",
+      "request": {
+        "method": "GET",
+        "path": "/v1/git/grants/3f1d2c4b-5a69-4e70-8b1c-2d3e4f5a6b7c/workspaces/lfs/0c9b8a7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d/92f16abadb68be45107f66b8184319abff141ff599c25334cc8e4a0afeabc6d5",
+        "headers": {
+          "authorization": "Bearer <node credential>"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"repository_id\":\"0c9b8a7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d\",\"binding_generation\":1,\"checkout_head\":\"9f2c4e1a7b3d5f6081a2c3d4e5f60718293a4b5c\",\"entries\":[{\"path\":\"design/brand logo.bin\",\"mode\":\"100644\",\"blob_oid\":\"008d9adda7574f0a91412e68b9c2e501251606c2\",\"sha256\":\"fbbab289f7f94b25736c58be46a994c441fd02552cc6022352e3d86d2fab7c83\",\"size\":1048576}]}",
+        "body_sha256": "92f16abadb68be45107f66b8184319abff141ff599c25334cc8e4a0afeabc6d5",
+        "body_size": 344
+      }
+    },
+    {
+      "name": "object",
+      "request": {
+        "method": "GET",
+        "path": "/v1/git/grants/3f1d2c4b-5a69-4e70-8b1c-2d3e4f5a6b7c/workspaces/lfs/0c9b8a7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d/fbbab289f7f94b25736c58be46a994c441fd02552cc6022352e3d86d2fab7c83/object?binding_generation=1&checkout_head=9f2c4e1a7b3d5f6081a2c3d4e5f60718293a4b5c&size=1048576",
+        "headers": {
+          "authorization": "Bearer <node credential>"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/octet-stream",
+          "cache-control": "no-store",
+          "aq-source-sha256": "fbbab289f7f94b25736c58be46a994c441fd02552cc6022352e3d86d2fab7c83",
+          "aq-source-size": "1048576"
+        },
+        "body_generator": "fixture",
+        "body_sha256": "fbbab289f7f94b25736c58be46a994c441fd02552cc6022352e3d86d2fab7c83",
+        "body_size": 1048576
+      }
+    },
+    {
+      "name": "object for another binding generation",
+      "request": {
+        "method": "GET",
+        "path": "/v1/git/grants/3f1d2c4b-5a69-4e70-8b1c-2d3e4f5a6b7c/workspaces/lfs/0c9b8a7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d/fbbab289f7f94b25736c58be46a994c441fd02552cc6022352e3d86d2fab7c83/object?binding_generation=2&checkout_head=9f2c4e1a7b3d5f6081a2c3d4e5f60718293a4b5c&size=1048576",
+        "headers": {
+          "authorization": "Bearer <node credential>"
+        }
+      },
+      "response": {
+        "status": 403
+      }
+    },
+    {
+      "name": "object with another size",
+      "request": {
+        "method": "GET",
+        "path": "/v1/git/grants/3f1d2c4b-5a69-4e70-8b1c-2d3e4f5a6b7c/workspaces/lfs/0c9b8a7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d/fbbab289f7f94b25736c58be46a994c441fd02552cc6022352e3d86d2fab7c83/object?binding_generation=1&checkout_head=9f2c4e1a7b3d5f6081a2c3d4e5f60718293a4b5c&size=1048575",
+        "headers": {
+          "authorization": "Bearer <node credential>"
+        }
+      },
+      "response": {
+        "status": 403
+      }
+    },
+    {
+      "name": "manifest for another digest",
+      "request": {
+        "method": "GET",
+        "path": "/v1/git/grants/3f1d2c4b-5a69-4e70-8b1c-2d3e4f5a6b7c/workspaces/lfs/0c9b8a7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d/0000000000000000000000000000000000000000000000000000000000000000",
+        "headers": {
+          "authorization": "Bearer <node credential>"
+        }
+      },
+      "response": {
+        "status": 403
+      }
+    },
+    {
+      "name": "unauthenticated manifest",
+      "request": {
+        "method": "GET",
+        "path": "/v1/git/grants/3f1d2c4b-5a69-4e70-8b1c-2d3e4f5a6b7c/workspaces/lfs/0c9b8a7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d/92f16abadb68be45107f66b8184319abff141ff599c25334cc8e4a0afeabc6d5",
+        "headers": {}
+      },
+      "response": {
+        "status": 401
+      }
+    }
+  ]
+}

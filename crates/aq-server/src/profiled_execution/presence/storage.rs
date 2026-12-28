@@ -25,14 +25,13 @@ pub(super) struct Head {
 }
 /// Lock and statement timeouts are retryable (503); anything else is a logged 500.
 pub(super) fn db(e: sqlx::Error) -> AppError {
-    if aq_machine_control::is_contention(&e) || matches!(e, sqlx::Error::PoolTimedOut) {
+    tracing::warn!(error = %e, sqlstate = ?e.as_database_error().and_then(|e| e.code()), "scoped presence database refusal");
+    if aq_machine_control::is_contention(&e) || crate::error::is_saturation(&e) {
         AppError::Busy
-    } else if (e.as_database_error())
-        .is_some_and(|e| matches!(e.code().as_deref(), Some("54000" | "57014")))
+    } else if (e.as_database_error()).is_some_and(|e| matches!(e.code().as_deref(), Some("54000")))
     {
         unavailable()
     } else {
-        tracing::warn!(error = %e, "scoped presence store error");
         AppError::Internal
     }
 }

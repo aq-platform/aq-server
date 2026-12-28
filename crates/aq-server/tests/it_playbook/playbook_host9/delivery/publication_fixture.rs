@@ -12,6 +12,7 @@ impl D {
         let repository = uuid(&target["repository_id"]);
         let branch = aq_delivery::commands::task_branch(task);
         let spec = json!({"lifecycle":{"project_id":request["project"]},
+            "task":{"workspace_id":self.scope.workspace_id},
             "source":{"repository_id":repository,"repository_binding_generation":target["binding_generation"]}});
         let pool = self.pool().await;
         let mut tx = pool.begin().await.unwrap();

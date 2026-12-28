@@ -16,25 +16,35 @@ mod head_ancestry;
 pub mod default_branch_checks;
 mod run;
 use checks::Refresh;
-pub use checks::{CheckRequest, HeldHead, Refreshed};
+pub use checks::{CheckRequest, HeldHead, Refreshed, STALE_CHECKS_CONFLICT};
 pub use head_ancestry::{HeadEvidence, PR_HEAD_HOLD};
 pub use run::FrozenCommand;
 mod git;
 mod host;
 mod renumber;
+pub mod repair;
 mod work_observation;
 pub use renumber::{RENUMBER_TIMEOUT, RenumberScope};
+pub use work_observation::record_queue;
+mod fresh_pr;
 mod requeue;
 mod retired;
+pub use fresh_pr::{
+    ClosedPullRequestHold, automatic_opening_actor, automatic_opening_operation,
+    closed_pull_request_holds, open_after_closed_pull_request, open_retained_pull_request,
+};
 pub use retired::{REFUSAL_HOLD, RetiredPullRequest, finished_elsewhere, retirement};
 
+pub(crate) use git::empty_push;
 pub use git::{
-    CheckpointCandidate, GitFailure, GitPort, RefDeletion, RefPublication, RetainedRef, SocketGit,
-    TASK_BRANCH_PREFIX, TRY_PREFIX, object_id,
+    CheckpointCandidate, GitFailure, GitPort, RefDeletion, RefPublication, RetainedRef,
+    ReturnCheckout, ReturnOperations, ReturnRequest, SocketGit, TASK_BRANCH_PREFIX, TRY_PREFIX,
+    object_id,
 };
 pub use host::{
-    Accepting, DeliveryRuntime, DueOperations, accepted_head, due_operations, frozen_request,
-    onboarded_target, published_head, pull_request_text, run_step,
+    Accepting, CHECK_RUN_BODY, CheckRunRefusal, DeliveryRuntime, DueOperations, accepted_head,
+    check_run_refusal, due_operations, frozen_request, onboarded_target, published_head,
+    pull_request_text, run_step,
 };
 
 use crate::github::GitHubApiError;
@@ -140,8 +150,14 @@ pub struct Completion {
     /// What failed, in words, retained after the diagnostic (`<diagnostic>: <detail>`).
     /// Only on completions whose diagnostic no query matches exactly.
     pub detail: Option<String>,
+    /// aq-git's code of a Git LFS upload that failed before any push. aq-git keeps
+    /// that publication pending and does not journal the code, so only this says why.
+    pub lfs_failure: Option<&'static str>,
     /// Ancestry of the pull request head whose required checks passed.
     pub head_evidence: Option<Box<HeadEvidence>>,
+    /// Why the remote refused a push, bounded and redacted
+    /// ([`rejection_class`]), kept with the operation as `rejection_class`.
+    pub rejection_class: Option<&'static str>,
 }
 impl Completion {
     pub fn new(outcome: &'static str, output: Value) -> Self {
@@ -151,7 +167,9 @@ impl Completion {
             pull_request: None,
             diagnostic: None,
             detail: None,
+            lfs_failure: None,
             head_evidence: None,
+            rejection_class: None,
         }
     }
     fn behind_base() -> Self {
@@ -280,6 +298,8 @@ pub struct OpenPullRequest<'a> {
     /// Finished pull requests of the task branch's earlier results, which a
     /// new result's pull request never reuses ([`Delivery::retired_pull_request`]).
     pub retired: &'a [u64],
+    /// A new pull request is opened as a draft (a task agent's check run, P34).
+    pub draft: bool,
 }
 #[derive(Clone, Copy)]
 pub struct MergeGuard<'a> {
@@ -316,6 +336,47 @@ fn failure_diagnostic(failure: &git::GitFailure) -> &'static str {
         ("protocol", _) => "git_protocol",
         _ => "git_error",
     }
+}
+
+/// The bounded classes a refused push is recorded under. aq-git's own
+/// classification (`publication_rejection_classification_v1`) is kept when it
+/// names one of them; any other value it reports is `unknown`. Delivery adds
+/// [`crate::queue_lock::MERGE_QUEUE_LOCKED`] from the forge, and
+/// `unclassified` when neither says more. Never raw remote text.
+pub fn rejection_class(class: &str) -> &'static str {
+    [
+        "non_fast_forward",
+        "stale_lease",
+        "hook_declined",
+        "protected_branch",
+        "permission",
+        crate::queue_lock::MERGE_QUEUE_LOCKED,
+        "unclassified",
+    ]
+    .into_iter()
+    .find(|known| *known == class)
+    .unwrap_or("unknown")
+}
+
+/// aq-git's class of a push the remote refused, when its answer carried one.
+fn failure_rejection_class(failure: &git::GitFailure) -> Option<&'static str> {
+    (failure.code == "rejected")
+        .then(|| failure.details["rejection_class"].as_str())
+        .flatten()
+        .map(rejection_class)
+}
+
+fn lfs_failure(failure: &git::GitFailure) -> Option<&'static str> {
+    [
+        "lfs_object_unavailable",
+        "lfs_object_corrupt",
+        "lfs_credentials_unavailable",
+        "lfs_grant_revoked",
+        "lfs_remote_denied",
+        "lfs_remote_unavailable",
+    ]
+    .into_iter()
+    .find(|code| *code == failure.code)
 }
 
 impl Delivery {
@@ -455,9 +516,28 @@ impl Delivery {
             .map_err(|_| ())
     }
 
+    /// Remove pull request `pr` from the target's merge queue. A merge gate
+    /// that refuses a result after AQ enqueued it must withdraw that entry,
+    /// or the queue lands the held result anyway. `Ok(false)`: it was not
+    /// queued (nothing removed). `Err`: the forge could not be asked; the
+    /// caller keeps the merge pending and asks again.
+    pub async fn withdraw_from_queue(&self, target: &DeliveryTarget, pr: u64) -> Result<bool, ()> {
+        self.github
+            .dequeue(&target.github, pr)
+            .await
+            .map_err(|error| {
+                tracing::warn!(pull_request = pr, %error, "could not withdraw a held merge from the merge queue");
+            })
+    }
+
     /// The forge adapter, for reads outside the catalog commands.
     pub(crate) fn forge(&self) -> &dyn GitHubAdapter {
         self.github.as_ref()
+    }
+
+    /// The central aq-git port, for calls outside the catalog commands.
+    pub(crate) fn git_port(&self) -> &dyn GitPort {
+        self.git.as_ref()
     }
 
     pub fn new(git: Arc<dyn GitPort>, github: Arc<dyn GitHubAdapter>) -> Self {
@@ -543,6 +623,8 @@ impl Delivery {
             Ok(RefPublication::Moved) => Completion::new("conflict", json!({})),
             Err(e) => Completion {
                 diagnostic: Some(failure_diagnostic(&e)),
+                lfs_failure: lfs_failure(&e),
+                rejection_class: failure_rejection_class(&e),
                 ..Completion::refused("unreachable")
             },
         };
@@ -570,19 +652,22 @@ impl Delivery {
             body,
             known_pr,
             retired,
+            draft,
         } = request;
         // Older frozen requests may still name a retired PR as the cached PR.
         let known_pr = known_pr.filter(|number| !retired.contains(number));
+        let branch = task_branch(task);
+        let branches = (short(&branch), target.default_branch.as_str());
         let opened = match known_pr {
             Some(pr) => self.github.pull_request(&target.github, pr).await,
+            None if draft => {
+                self.github
+                    .open_draft_or_find(&target.github, branches, (title, body), retired)
+                    .await
+            }
             None => {
                 self.github
-                    .open_or_find_after(
-                        &target.github,
-                        (short(&task_branch(task)), &target.default_branch),
-                        (title, body),
-                        retired,
-                    )
+                    .open_or_find_after(&target.github, branches, (title, body), retired)
                     .await
             }
         };
@@ -904,6 +989,47 @@ impl Delivery {
                 checks_log: None,
             }),
         )
+    }
+
+    /// `pull_request.rerun_checks` (P36): reruns the failed GitHub Actions
+    /// jobs of the head pull request `pr` has now. A requested rerun records
+    /// that head's checks as pending again, so `failed_checks_head` clears and
+    /// the next check wait reads the new run.
+    pub async fn rerun_checks(&self, target: &DeliveryTarget, pr: u64) -> Step {
+        let pull = match self.github.pull_request(&target.github, pr).await {
+            Ok(pull) if pull.state == PullRequestState::Open => pull,
+            Ok(_) | Err(GitHubApiError::NotFound) => {
+                return Step::Done(Completion::refused("no_pull_request"));
+            }
+            Err(error) => return Step::Retry(format!("read the pull request: {}", error.code())),
+        };
+        match self
+            .github
+            .rerun_failed_jobs(&target.github, &pull.head_sha)
+            .await
+        {
+            Ok(crate::policy::Rerun::NothingToRerun) => {
+                Step::Done(Completion::new("nothing_to_rerun", json!({})))
+            }
+            Ok(crate::policy::Rerun::Requested) => {
+                let mut seen = PullRequestObserved::from_pull(&pull);
+                seen.checks_state = "pending";
+                seen.checks_head = Some(pull.head_sha.clone());
+                Step::Done(Completion::new("requested", json!({})).with(seen))
+            }
+            Err(
+                error @ (GitHubApiError::Transport(_)
+                | GitHubApiError::Retryable { .. }
+                | GitHubApiError::Status {
+                    status: 500..=599, ..
+                }),
+            ) => Step::Retry(format!("rerun the failed jobs: {}", error.code())),
+            Err(error) => Step::Done(Completion {
+                diagnostic: Some("rerun_refused"),
+                detail: Some(error.to_string()),
+                ..Completion::refused("unreachable")
+            }),
+        }
     }
 
     /// `pull_request.close`: closes the pull request without merging it and

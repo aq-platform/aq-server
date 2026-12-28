@@ -87,10 +87,41 @@ pub async fn record(
         }
         return Ok(receipt);
     }
+    // A launch failure goes to no settlement or delivery: its replacement facts
+    // free the task now (the rework sweep repeats this if it is deferred).
+    let mut conn = pool.acquire().await.map_err(db)?;
+    let launch_failed =
+        aq_machine_control::launch_failure::report_failed(&mut conn, report.report_id);
+    let launch_failed = launch_failed.await.map_err(db)?;
+    drop(conn);
+    if let Some(limit) = report.provider_limit {
+        // The provider's limit, not the node's or the task's: it goes on the account,
+        // and the pair's streak moves only if the agent did take a turn.
+        super::provider_limit::reported(state, attempt, limit).await;
+        if report.agent_turns.is_some_and(|turns| turns > 0) {
+            super::launch_health::succeeded(state, attempt).await;
+        }
+    } else if launch_failed {
+        let reason = serde_json::json!(report.stop.reason);
+        let reason = reason.as_str().unwrap_or("stopped");
+        let error = format!("{reason}: {}", report.conclusion.as_str());
+        super::launch_health::failed(state, attempt, &error).await;
+    } else {
+        super::launch_health::succeeded(state, attempt).await;
+    }
+    if launch_failed
+        && let Err(error) =
+            super::settlement::record_replacement_facts(state, report.report_id).await
+    {
+        tracing::warn!(report_id = %report.report_id, ?error, "launch failure facts deferred");
+    }
     if enrolled {
         if let Err(error) = super::settlement::record_facts(state, report.report_id).await {
             tracing::warn!(report_id = %report.report_id, ?error, "result facts deferred");
         }
+        return Ok(receipt);
+    }
+    if launch_failed {
         return Ok(receipt);
     }
     match super::settlement::settle_after_record(state, report.report_id).await {
@@ -131,16 +162,192 @@ pub async fn record_pushed(
     report: &ResultReport,
     headers: &axum::http::HeaderMap,
 ) -> Result<Receipt, AppError> {
-    super::git_grant::confirm(state, node.id(), report, headers).await?;
+    if let Some(receipt) = superseded(state, node, report).await? {
+        return Ok(receipt);
+    }
+    let confirmed = async {
+        super::git_grant::workspaces::extensions::checkpoint::require_complete(
+            state, node, report, headers,
+        )
+        .await?;
+        super::git_grant::confirm(state, node.id(), report, headers).await
+    };
+    if let Err(error) = confirmed.await {
+        return Err(final_without_source(state, report, error).await);
+    }
+    pin_candidate(state, report, headers).await?;
     record(state, node, report).await
 }
+/// A report whose pushed head cannot be confirmed once the stopped-attempt
+/// settlement has recorded `source_not_found` for its attempt (aq-git did not
+/// show the task branch within `SOURCE_VERIFY_LIMIT_MS`) is answered finally,
+/// so its worker frees the slot instead of resending it forever (live
+/// 2026-12-25: a 503 every 5 s while recovery waited for that slot). Other
+/// refusals, and every refusal before that outcome, are returned unchanged.
+async fn final_without_source(
+    state: &AppState,
+    report: &ResultReport,
+    error: AppError,
+) -> AppError {
+    if !matches!(
+        error,
+        AppError::Unavailable { .. }
+            | AppError::Maintenance(_)
+            | AppError::Conflict(_)
+            | AppError::WorkspaceSource(_)
+    ) {
+        return error;
+    }
+    let attempt = report.binding.attempt_id;
+    match super::stopped_settlement::source_not_found(state, attempt).await {
+        Ok(true) => {
+            tracing::warn!(%attempt, report_id = %report.report_id, refused = ?error,
+                "result refused finally: the stopped attempt's source was not found in aq-git");
+            AppError::ResultRefusedFinal {
+                code: "result_source_not_found",
+                detail: "AQ did not find this attempt's task branch in aq-git within the verification bound and recorded source_not_found; the report is not recorded. Archive the attempt and free the slot; the project supervisor decides the lineage".into(),
+            }
+        }
+        Ok(false) => error,
+        Err(lookup) => {
+            tracing::debug!(%attempt, ?lookup, "stopped source outcome unread");
+            error
+        }
+    }
+}
+/// The report's own checks. `started_head` is checked here because
+/// `aq_admission::result_record` is a pinned compatibility source.
+fn validate(report: &ResultReport) -> Result<(), AppError> {
+    let commit_id = |head: &str| {
+        matches!(head.len(), 40 | 64)
+            && head.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    if result_record::validate_report(report).is_err()
+        || !report.started_head.as_deref().is_none_or(commit_id)
+    {
+        return Err(AppError::BadRequest("invalid result report".into()));
+    }
+    Ok(())
+}
+/// The answer to a new report of an attempt that no longer holds its task
+/// (completed, abandoned or retried through another attempt): it can change
+/// nothing, so it is acknowledged without being recorded and the worker
+/// archives the attempt and frees its slot. Its pushed head is never checked,
+/// its source never retained and nothing is delivered. `None`: the attempt
+/// holds its task, or the report is recorded (a replay), and takes the normal
+/// path. Only the stop the server acknowledged for the attempt is answered.
+async fn superseded(
+    state: &AppState,
+    node: &AuthenticatedNode,
+    report: &ResultReport,
+) -> Result<Option<Receipt>, AppError> {
+    let (pool, binding) = (&state.store.pool, &report.binding);
+    let SessionIdentity::Remote { node_id, .. } = binding.session else {
+        return Ok(None);
+    };
+    if node_id != node.id()
+        || !aq_machine_control::attempt_released(pool, binding.attempt_id, node_id).await
+    {
+        return Ok(None);
+    }
+    validate(report)?;
+    let mut tx = pool.begin().await.map_err(db)?;
+    crate::worker_api::lock_current_node(&mut tx, node).await?;
+    let view =
+        authority::load_locked(state, &mut tx, &binding.session, Policy::IdentityOnly).await?;
+    let recorded: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM profiled_result_reports WHERE report_id=$1)",
+    )
+    .bind(report.report_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db)?;
+    if view.holds_task || recorded {
+        return Ok(None);
+    }
+    if view.kind != Kind::ProfiledV1
+        || view.offer_id != binding.offer_id
+        || view.launch_manifest_digest.as_ref() != Some(&binding.launch_manifest_digest)
+        || view.execution_spec_digest != binding.execution_spec_digest.as_str()
+    {
+        return Err(conflict());
+    }
+    let grant = view.grant_id.ok_or_else(conflict)?;
+    let terminal = origin::load_locked(&mut tx, node_id, binding, grant, false).await?;
+    terminal.require_report(report)?;
+    let (_, spec) = load_outcome_locked(&mut tx, binding, view.project_id).await?;
+    let receipt = Receipt {
+        schema_version: 1,
+        operation_id: report.operation_id,
+        report_id: report.report_id,
+        binding: binding.clone(),
+        report_digest: result_record::report_digest(report).map_err(|_| conflict())?,
+        expected_outcome: spec.outcome_artifact,
+        stopped_receipt: terminal.artifact()?,
+        recorded_at_ms: u64::try_from((state.clock)().timestamp_millis())
+            .map_err(|_| conflict())?,
+        // The only disposition the worker accepts as settled; nothing is stored.
+        disposition: Disposition::Recorded,
+    };
+    receipt.validate_for(report).map_err(|_| conflict())?;
+    tracing::info!(report_id = %report.report_id, attempt_id = %binding.attempt_id,
+        "result of an attempt that no longer holds its task acknowledged as superseded, not recorded");
+    Ok(Some(receipt))
+}
+/// Git submodules M9b: before a successful result of a parent whose plan
+/// sealed a pin transition is recorded, create (or replay) the trusted
+/// aq-git candidate from its transport source: the confirmed pushed head,
+/// the retained source, or the parent commit itself when nothing changed.
+/// The result is then recorded with the candidate as its delivery head.
+async fn pin_candidate(
+    state: &AppState,
+    report: &ResultReport,
+    headers: &axum::http::HeaderMap,
+) -> Result<(), AppError> {
+    use aq_delivery::git_grant::Pushed;
+    if !matches!(
+        report.outcome,
+        aq_admission::transport::ProcessOutcome::Success
+    ) {
+        return Ok(());
+    }
+    use super::git_grant::workspaces::submodules::pin_update::candidate::{Source, prepare};
+    // `None`: the worker changed nothing; `Some(None)`: a named source is not retained.
+    let head: Option<Option<String>> = match Pushed::from_headers(headers) {
+        Ok(Some(Pushed::At(at))) => Some(Some(at.head)),
+        Ok(Some(Pushed::Conflict)) => return Ok(()),
+        Ok(None) if !report.source_receipt_ids.is_empty() => Some(
+            sqlx::query_scalar(
+                "SELECT receipt#>>'{source,hex}' FROM source_transfers
+                 WHERE import_operation_id=ANY($1) AND attempt_id=$2 AND state='retained'
+                 ORDER BY array_position($1,import_operation_id) LIMIT 1",
+            )
+            .bind(&report.source_receipt_ids)
+            .bind(report.binding.attempt_id)
+            .fetch_optional(&state.store.pool)
+            .await
+            .map_err(db)?
+            .flatten(),
+        ),
+        Ok(None) => None,
+        Err(_) => return Err(AppError::BadRequest("invalid pushed ref headers".into())),
+    };
+    let source = match &head {
+        Some(Some(head)) => Source::Head(head),
+        Some(None) => Source::Unretained,
+        None => Source::Unchanged,
+    };
+    prepare(state, report.binding.attempt_id, report.report_id, source)
+        .await
+        .map(|_| ())
+}
+use super::git_grant::workspaces::submodules::pin_update::candidate::bind_locked as pin_bind_locked;
 async fn record_only(
     state: &AppState,
     node: &AuthenticatedNode,
     report: &ResultReport,
 ) -> Result<(Receipt, bool), AppError> {
-    result_record::validate_report(report)
-        .map_err(|_| AppError::BadRequest("invalid result report".into()))?;
+    validate(report)?;
     let binding = &report.binding;
     let SessionIdentity::Remote { node_id, .. } = binding.session else {
         return Err(conflict());
@@ -208,6 +415,7 @@ async fn record_only(
             crate::task_workspace_resume::checkpoint_required(&mut tx, binding.attempt_id).await?;
         if !checkpoint {
             retained_source::bind_locked(&mut tx, report, &spec).await?;
+            pin_bind_locked(&mut tx, state, report.report_id).await?;
         }
         tx.commit().await.map_err(db)?;
         return Ok((receipt, checkpoint));
@@ -298,6 +506,7 @@ async fn record_only(
         && super::settlement::settle_workspace_checkpoint_locked(&mut tx, &receipt).await?;
     if !checkpoint {
         retained_source::bind_locked(&mut tx, report, &spec).await?;
+        pin_bind_locked(&mut tx, state, report.report_id).await?;
     }
     tx.commit().await.map_err(db)?;
     Ok((receipt, checkpoint))
@@ -407,6 +616,9 @@ pub struct RecordedResult {
     pub outcome_descriptor: aq_admission::RetainedArtifact,
     pub head_report_id: Uuid,
     pub is_current_report_head: bool,
+    /// Stopped before the agent's first turn and left nothing, or ended by a
+    /// provider limit ([`aq_machine_control::launch_failure`]): closed like a non-start.
+    pub launch_failed: bool,
 }
 /// Historical read under common node/attempt locks. No current machine
 /// credential, launch allowlist or fresh node incarnation is required. The
@@ -478,7 +690,11 @@ pub async fn load_locked(
     let head = aq_profiled_state::result_reads::head_report(tx, binding.attempt_id);
     let head_report_id = head.await.map_err(db)?.ok_or(AppError::Internal)?;
     let receipt_artifact = receipt.artifact(&report).map_err(|_| AppError::Internal)?;
+    let launch_failed = aq_machine_control::launch_failure::report_failed(tx, report.report_id)
+        .await
+        .map_err(db)?;
     Ok(RecordedResult {
+        launch_failed,
         origin: result_origin,
         is_current_report_head: head_report_id == report.report_id,
         head_report_id,
@@ -513,8 +729,11 @@ pub fn routes(state: AppState) -> axum::Router<AppState> {
 async fn report(
     axum::extract::State(state): axum::extract::State<AppState>,
     headers: axum::http::HeaderMap,
+    claim: Option<axum::Extension<crate::admission::uploads::UploadClaim>>,
     crate::admin_api::ApiJson(request): crate::admin_api::ApiJson<ResultReport>,
 ) -> Result<axum::response::Response, AppError> {
+    let attempt = Some(request.binding.attempt_id);
+    crate::admission::uploads::claim(claim, Some(request.identity.node_id), attempt);
     let node = crate::delegated_permits::runtime::authenticate_runner(
         &state,
         &headers,

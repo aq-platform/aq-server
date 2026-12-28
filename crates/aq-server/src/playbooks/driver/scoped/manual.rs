@@ -66,6 +66,7 @@ impl Driver {
         origin: Option<(Uuid, i64)>,
     ) -> Result<AdmissionStatus> {
         let _gate = self.gate.lock().await;
+        self.held_gate("a manual admission");
         let _bindings = self.binding_gate.lock().await;
         let original = source.artifact.digest;
         let binding = source.artifact.content.playbook.id;

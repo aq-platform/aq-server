@@ -293,12 +293,16 @@ async fn delivery_driver(h: &D, command: &str) -> aq_server::playbooks::driver::
     step["op"]["input"]["fields"] = json!({
         "task":{"op":"ref","root":"input","path":["task"]}
     });
+    if command == "work.complete" {
+        step["op"]["input"]["fields"]["result_id"] =
+            json!({"op":"ref","root":"input","path":["result"]});
+    }
     step["edges"] = catalog.commands[command]
         .outcomes
         .keys()
         .map(|outcome| {
             let to = match outcome.as_str() {
-                "accepted" | "published" | "passed" => "delivered",
+                "accepted" | "published" | "passed" | "completed" => "delivered",
                 _ => "failed",
             };
             (outcome.clone(), json!(to))
@@ -457,6 +461,73 @@ async fn an_expired_unadmitted_publication_releases_its_result_for_a_fresh_run()
 #[tokio::test]
 async fn an_expired_unadmitted_read_releases_its_result_for_a_fresh_run() {
     expired_unadmitted_delivery("work.read", "playbook_effects").await;
+}
+
+/// The 2026-12-25 run of pull request 1137: the recorded merge completed the
+/// task, then the run's own `work.complete` met a busy database. The run was
+/// recorded as failed although its result was delivered.
+#[tokio::test]
+async fn a_completion_the_database_refused_ends_delivered_once_the_result_is_completed() {
+    let h = delivery(false).await;
+    let driver = delivery_driver(&h, "work.complete").await;
+    let pool = h.pool().await;
+    let (task, result) = {
+        let pending = h.port.pending.lock().unwrap();
+        (pending[0].task_id, pending[0].result_id)
+    };
+    sqlx::raw_sql(
+        "CREATE FUNCTION busy_completion() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN IF NEW.command_name='work.complete' THEN
+           RAISE EXCEPTION 'lock timeout' USING ERRCODE='55P03'; END IF;
+         RETURN NEW; END $$;
+         CREATE TRIGGER busy_completion BEFORE INSERT ON playbook_effects
+         FOR EACH ROW EXECUTE FUNCTION busy_completion();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut lost = None;
+    for _ in 0..20 {
+        driver.quantum().await.unwrap();
+        let runs = driver.inspect_runs(h.f.actor, Default::default());
+        let Some(run) = runs.await.unwrap().items.pop() else {
+            continue;
+        };
+        let detail = driver.inspect_run_timeline(h.f.actor, run.id, Default::default());
+        let mut effects = detail.await.unwrap().effects.items.into_iter();
+        lost = effects.find(|e| {
+            e.command == "work.complete" && matches!(e.status.as_str(), "unknown" | "rejected")
+        });
+        if lost.is_some() {
+            break;
+        }
+    }
+    let lost = lost.expect("the engine recorded the refused completion");
+    assert_eq!(lost.status, "unknown");
+    // The reconciliation of recorded merges completes the task by itself.
+    sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,decided_at_ms) VALUES($1,$2,'completed',$3)")
+        .bind(result)
+        .bind(task)
+        .bind(h.clock())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DROP TRIGGER busy_completion ON playbook_effects")
+        .execute(&pool)
+        .await
+        .unwrap();
+    h.later((lost.deadline_at_ms.unwrap() - h.clock()).max(0) + 1);
+    for _ in 0..8 {
+        driver.quantum().await.unwrap();
+    }
+    let runs = driver
+        .inspect_runs(h.f.actor, Default::default())
+        .await
+        .unwrap();
+    assert_eq!(runs.items.len(), 1);
+    assert_eq!(runs.items[0].outcome.as_deref(), Some("delivered"));
+    assert!(h.settled().is_empty(), "nothing is settled again");
+    driver.stop().await.unwrap();
 }
 
 async fn expired_unadmitted_delivery(command: &str, table: &str) {
@@ -837,12 +908,77 @@ async fn work_return_sends_the_task_back_and_counts_each_result_once() {
     let receipt = h.refused_return_receipt("return-4").await;
     assert_eq!(
         receipt["return_hold"]["wake_condition"],
-        "owner task.retry authorized"
+        "its facts change or task.retry"
     );
     assert_eq!(
         h.refused_return_receipt("return-5").await,
         json!({"reason":"stale_result"})
     );
+}
+
+#[tokio::test]
+async fn a_paused_tasks_return_is_refused_and_asked_again_on_resume() {
+    use aq_machine_control::holds;
+    let h = delivery(false).await;
+    let (task, p) = h.stopped(h.scope.project_id, "success");
+    let (mut db, now) = (h.pool().await.acquire().await.unwrap(), (h.f.state.clock)());
+    let paused = holds::pause(
+        &mut db,
+        (h.scope.project_id, task),
+        Uuid::new_v4(),
+        ("owner", "rework the plan"),
+        None,
+        now,
+    );
+    assert!(paused.await.unwrap().is_some());
+    let input = back(task, p.result_id, "policy");
+    let answer = h.run("paused", "work.return", input.clone()).await;
+    assert_eq!(answer, refused("stale_result"));
+    assert!(
+        h.settled().is_empty(),
+        "nothing is sent back during a pause"
+    );
+    assert_eq!(h.decision(p.result_id).await, Some(held_for("policy")));
+    // A digest of the facts: held until they move, or until the pause ends.
+    let hold = "UPDATE delivery_decisions SET facts_digest='held-under' WHERE result_id=$1";
+    let marked = "SELECT facts_digest='' FROM delivery_decisions WHERE result_id=$1";
+    let until = serde_json::json!({"on":"merge","pull_request":7});
+    for by_itself in [false, true] {
+        sqlx::query(hold)
+            .bind(p.result_id)
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        let ended = if by_itself {
+            let project = h.scope.project_id;
+            let why = ("owner", "wait for #7");
+            holds::pause(
+                &mut db,
+                (project, task),
+                Uuid::new_v4(),
+                why,
+                Some(&until),
+                now,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let pool = h.pool().await;
+            holds::pause_ended(&pool, (project, task), &until, "#7 merged", now).await
+        } else {
+            holds::resume(&mut db, task, now).await
+        };
+        assert!(ended.unwrap());
+        let marked: bool = sqlx::query_scalar(marked)
+            .bind(p.result_id)
+            .fetch_one(&mut *db)
+            .await
+            .unwrap();
+        assert!(marked, "the held result is announced again");
+    }
+    h.answers(Settled::Returned);
+    let sent = h.run("resumed", "work.return", input).await;
+    assert_eq!(sent, empty("returned"));
 }
 
 #[tokio::test]
@@ -863,10 +999,10 @@ async fn work_hold_holds_a_result_until_a_later_decision() {
     assert_eq!(decided, held_for("returns_exhausted"));
     h.later(10_000_000);
     assert_eq!(h.asked().await, 0);
-    // A second hold keeps the first.
+    // A second hold, decided again on new facts, records its own reason.
     let again = h.run("hold-2", "work.hold", hold(task, p.result_id, "policy"));
     assert_eq!(again.await, empty("held"));
-    assert_eq!(h.decision(p.result_id).await, Some(decided));
+    assert_eq!(h.decision(p.result_id).await, Some(held_for("policy")));
     // A later decision ends the hold.
     h.answers(Settled::Returned);
     let input = back(task, p.result_id, "policy");
@@ -897,209 +1033,6 @@ async fn work_hold_holds_a_result_until_a_later_decision() {
     ] {
         let intent = h.intent(&format!("hold-{}", Uuid::new_v4()), "work.hold", input);
         assert!(matches!(h.try_run(&intent).await, Err(Error::Invalid)));
-    }
-}
-
-#[tokio::test]
-async fn a_hold_expires_and_its_task_returns_to_an_agent_on_current_main() {
-    let h = delivery(false).await;
-    h.activated().await;
-    let (task, p) = h.stopped(h.scope.project_id, "failed");
-    assert_eq!(h.asked().await, 1);
-    let held = h.run(
-        "hold-1",
-        "work.hold",
-        hold(task, p.result_id, "checks_failed"),
-    );
-    assert_eq!(held.await, empty("held"));
-    h.answers(Settled::Returned);
-    let (limits, _) = aq_role_settings::delivery_limits(&h.pool().await)
-        .await
-        .unwrap();
-    // Inside the interval the hold stays.
-    h.later(limits.hold_followup_interval_ms as i64 - 1);
-    h.asked().await;
-    assert!(h.settled().is_empty());
-    // A task whose pull request was merged outside delivery is not sent back.
-    *h.settle.merged.lock().unwrap() = true;
-    h.later(1);
-    h.asked().await;
-    assert!(h.settled().is_empty());
-    *h.settle.merged.lock().unwrap() = false;
-    h.asked().await;
-    assert_eq!(h.settled(), [("hold_expired".to_owned(), p.result_id)]);
-    assert_eq!(
-        h.decision(p.result_id).await.unwrap(),
-        returned_for("hold_expired", None, true)
-    );
-    let returns: i32 = sqlx::query_scalar("SELECT returns FROM delivery_tasks WHERE task_id=$1")
-        .bind(task)
-        .fetch_one(&h.pool().await)
-        .await
-        .unwrap();
-    assert_eq!(returns, 1);
-}
-
-/// A result held for `reason` and the delivery limits (the live 30-minute interval),
-/// with the hold watch begun now.
-async fn held_and_watched(
-    h: &D,
-    reason: &str,
-) -> (Uuid, aq_role_settings::delivery::DeliveryLimits) {
-    h.limits(aq_role_settings::delivery::DeliveryLimits {
-        hold_followup_interval_ms: 1_800_000,
-        ..Default::default()
-    })
-    .await;
-    h.activated().await;
-    let (task, p) = h.stopped(h.scope.project_id, "failed");
-    assert_eq!(h.asked().await, 1);
-    let held = h.run("hold-1", "work.hold", hold(task, p.result_id, reason));
-    assert_eq!(held.await, empty("held"));
-    h.answers(Settled::Returned);
-    let (limits, _) = aq_role_settings::delivery_limits(&h.pool().await)
-        .await
-        .unwrap();
-    (p.result_id, limits)
-}
-
-// Task dfef977f: deploys every 15 to 20 minutes kept restarting the 30-minute watch.
-#[tokio::test]
-async fn a_short_restart_continues_the_hold_watch() {
-    let mut h = delivery(false).await;
-    let (result, limits) = held_and_watched(&h, "checks_failed").await;
-    let (after, gap) = (
-        limits.hold_followup_interval_ms as i64,
-        limits.hold_watch_restart_gap_ms as i64,
-    );
-    let watched = h.clock();
-    h.later(after / 2);
-    h.asked().await;
-    // A deploy: the server is back within the gap and continues its watch.
-    h.service = h.service.clone().restarted();
-    h.later(gap);
-    h.asked().await;
-    assert!(h.settled().is_empty());
-    h.later(watched + after - 1 - h.clock());
-    h.asked().await;
-    assert!(h.settled().is_empty(), "only a whole interval ends a hold");
-    h.later(1);
-    h.asked().await;
-    assert_eq!(h.settled(), [("hold_expired".to_owned(), result)]);
-    // Stopped attempts' holds are released on the same watch.
-    let released = h.settle.released.lock().unwrap().clone();
-    assert_eq!(released, [watched]);
-}
-
-#[tokio::test]
-async fn an_outage_longer_than_the_gap_starts_a_new_hold_watch() {
-    let mut h = delivery(false).await;
-    let (result, limits) = held_and_watched(&h, "checks_failed").await;
-    let (after, gap) = (
-        limits.hold_followup_interval_ms as i64,
-        limits.hold_watch_restart_gap_ms as i64,
-    );
-    h.later(after / 2);
-    h.asked().await;
-    // An outage: the server is back after longer than the gap.
-    h.service = h.service.clone().restarted();
-    h.later(gap + 1);
-    let back = h.clock();
-    h.asked().await;
-    h.later(after - 1);
-    h.asked().await;
-    assert!(
-        h.settled().is_empty(),
-        "the new watch has not lasted an interval"
-    );
-    assert!(h.settle.released.lock().unwrap().is_empty());
-    h.later(1);
-    h.asked().await;
-    assert_eq!(h.settled(), [("hold_expired".to_owned(), result)]);
-    assert_eq!(*h.settle.released.lock().unwrap(), [back]);
-}
-
-// Task 0890c907: after the 2026-12-10 outage and deploy, a `policy` hold and a
-// `returns_exhausted` hold expired into new attempts half an hour after the restart,
-// with no retry. Such a hold is ended only by an explicit command, however many
-// restarts and intervals pass.
-#[tokio::test]
-async fn an_owner_gated_hold_survives_restarts_and_never_returns_its_task() {
-    for (reason, legacy_dequeue) in [
-        ("policy", false),
-        ("returns_exhausted", false),
-        ("supervisor_dequeued", false),
-        ("delivery_result_not_deliverable", false),
-        ("actorless_lineage", false),
-        ("owner_draft", false),
-        ("not_mergeable", false),
-        ("not_mergeable", true),
-    ] {
-        let mut h = delivery(false).await;
-        let (result, limits) = held_and_watched(&h, "policy").await;
-        let pool = h.pool().await;
-        let (task, held_since): (Uuid, i64) = sqlx::query_as(
-            "SELECT task_id,decided_at_ms FROM delivery_decisions WHERE result_id=$1",
-        )
-        .bind(result)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        // Settlement and dequeue paths record internal reasons that the pinned
-        // work.hold catalog does not accept. Model their persisted decision;
-        // later playbook observations still use the catalog's policy reason.
-        sqlx::query("UPDATE delivery_decisions SET reason=$2 WHERE result_id=$1")
-            .bind(result)
-            .bind(reason)
-            .execute(&pool)
-            .await
-            .unwrap();
-        if legacy_dequeue {
-            let operation = Uuid::new_v4();
-            sqlx::query("INSERT INTO playbook_host_operations(operation_id,namespace_id,generation,intent_id,command_name,subject_id,subject_revision,request,status,output,created_at_ms,completed_at_ms) VALUES($1,$2,1,$3,'pull_request.merge',$4,0,$5,'not_mergeable','{}',$6,$6)")
-                .bind(operation).bind(h.service.namespace.namespace_id).bind(operation.to_string())
-                .bind(task.to_string())
-                .bind(json!({"result_ready":{"result_id":result},"pull_request_intervention":"dequeue"}))
-                .bind(held_since).execute(&pool).await.unwrap();
-        }
-        let (after, gap) = (
-            limits.hold_followup_interval_ms as i64,
-            limits.hold_watch_restart_gap_ms as i64,
-        );
-        // A deploy within the gap, then an outage longer than it, each followed by
-        // the server (and its workers) watching for several whole intervals.
-        for away in [gap, gap + 1, 5 * 60 * 60 * 1000] {
-            h.service = h.service.clone().restarted();
-            h.later(away);
-            h.asked().await;
-            for _ in 0..3 {
-                h.later(after);
-                h.asked().await;
-                // A later playbook run may observe the same held result again.
-                // Neither that observation nor the expiry sweep restarts its timer.
-                let id = format!("hold-again-{}", h.clock());
-                let held = h.run(&id, "work.hold", hold(task, result, "policy"));
-                assert_eq!(held.await, empty("held"));
-                let decided_at: i64 = sqlx::query_scalar(
-                    "SELECT decided_at_ms FROM delivery_decisions WHERE result_id=$1",
-                )
-                .bind(result)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-                assert_eq!(decided_at, held_since, "{reason}: hold start changed");
-            }
-        }
-        assert!(h.settled().is_empty(), "{reason}: nothing was sent back");
-        assert_eq!(
-            h.decision(result).await,
-            Some(held_for(reason)),
-            "{reason}: the hold is still recorded"
-        );
-        // The explicit command still ends it.
-        let sent = h.run("return", "work.return", back(task, result, "policy"));
-        assert_eq!(sent.await, empty("returned"), "{reason}");
-        assert_eq!(h.settled(), [("policy".to_owned(), result)]);
     }
 }
 
@@ -1149,6 +1082,7 @@ async fn held_result_notice_identifies_the_work_that_needs_attention() {
         assert!(body.contains(&id.to_string()), "{body}");
     }
     assert!(body.contains("policy") && body.contains("Delivery requires attention."));
+    assert!(body.contains("Own resolution") && body.contains("A delivery hold has no deadline"));
     assert!(body.contains("Recorded outcome: failed.") && body.contains("task.work"));
     assert!(
         body.contains(&format!("Retained head: {}", "a".repeat(40)))
@@ -1280,7 +1214,7 @@ async fn refused_return_records_one_owner_decision_and_stops_result_ready_dispat
                     "task_id": task,
                     "result_id": failed,
                     "owner_user_id": h.service.namespace.owner_user_id,
-                    "wake_condition": "owner task.retry authorized",
+                    "wake_condition": "its facts change or task.retry",
                 }
             })
         );

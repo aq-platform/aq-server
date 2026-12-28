@@ -14,11 +14,21 @@ pub(super) fn routes() -> Router<AppState> {
 async fn request(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<RequestBody>,
+    body: std::result::Result<Json<RequestBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let caller = match checked_caller(&s, &headers, "task.workspace.request").await {
         Ok(caller) => caller,
         Err(response) => return response,
+    };
+    let Json(body) = match body {
+        Ok(body) => body,
+        Err(rejection) => {
+            return (
+                rejection.status(),
+                Json(json!({"error":"invalid_request","message":rejection.body_text()})),
+            )
+                .into_response();
+        }
     };
     let home = match crate::project_bindings::current(&s, caller.ids.project_id).await {
         Ok(r) => r,
@@ -40,6 +50,11 @@ async fn request(
     .await
     {
         Ok(receipt) => receipt.into_response(),
+        Err(crate::error::AppError::BadRequest(message)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid_request","message":message})),
+        )
+            .into_response(),
         Err(e) => e.into_response(),
     }
 }

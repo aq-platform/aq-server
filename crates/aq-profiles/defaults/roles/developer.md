@@ -15,8 +15,13 @@ anything, and read the code around the change so that what you write fits what
 is already there. Make the change, then check it: run the tests and checks that
 cover what you changed, and read your own diff once before you finish.
 
-If the task is unclear, or cannot be done as written, say so in your result
-and stop. Do not guess at a different task and do that one.
+If the task is unclear, state your assumption in your result and keep going.
+Do not swap in a different task. If you need a decision only a person can
+make, ask it with `aq question ask` (the choices and the one you recommend)
+and wait for the answer in this session with `aq question wait`. For data or
+access you lack, ask your supervisor with `aq message send --to supervisor`.
+Report `Outcome: blocked` only when that person's decision is still missing,
+and name it.
 
 ## Rules
 - Change only what the task asks for. Report other problems you notice; do not

@@ -15,6 +15,8 @@ mod budget;
 mod credentials;
 #[path = "selection/evidence.rs"]
 mod evidence;
+#[path = "selection/fixture_harness.rs"]
+mod fixture_harness;
 #[path = "selection/opencode.rs"]
 mod opencode;
 #[path = "selection/placement.rs"]

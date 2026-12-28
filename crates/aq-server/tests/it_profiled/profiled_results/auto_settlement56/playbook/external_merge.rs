@@ -245,9 +245,15 @@ impl Case {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        let id = publication::identity(&pool, project, report, &revision, repo)
-            .await
-            .unwrap();
+        let id = publication::identity(
+            &mut pool.acquire().await.unwrap(),
+            project,
+            report,
+            &revision,
+            repo,
+        )
+        .await
+        .unwrap();
         let target = DeliveryTarget {
             git: GitTarget {
                 repository_id: repo,
@@ -640,6 +646,8 @@ async fn external_merge_supersedes_an_unissued_first_publication() {
     assert_eq!(count, 0);
 }
 
+#[path = "external_merge/paused_merge.rs"]
+mod paused_merge;
 #[path = "external_merge/renumbered.rs"]
 mod renumbered;
 #[path = "external_merge/stuck_merge.rs"]
@@ -647,3 +655,5 @@ mod stuck_merge;
 
 #[path = "external_merge/receipt_replay.rs"]
 mod receipt_replay;
+#[path = "external_merge/version_recovery.rs"]
+mod version_recovery;

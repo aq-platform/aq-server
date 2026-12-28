@@ -1,6 +1,6 @@
 //! Public predicates and projections for the playbook inspector.
 use crate::{Error, Namespace, Result, playbook_view};
-use aq_playbook_host::runner::InspectionPage;
+use aq_playbook_host::runner::{InspectionPage, InspectionQuery};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -64,9 +64,6 @@ impl RunsQuery {
     }
     pub fn ranged(&self) -> bool {
         self.since_ms.is_some() || self.until_ms.is_some()
-    }
-    pub fn contains(&self, at_ms: i64) -> bool {
-        self.since_ms.is_none_or(|v| at_ms >= v) && self.until_ms.is_none_or(|v| at_ms < v)
     }
     pub fn page(&self, after: Option<String>, limit: Option<usize>) -> PageQuery {
         PageQuery {
@@ -282,19 +279,107 @@ pub fn receipt(v: Value) -> Result<ReceiptView> {
         child: optional(&v["detail"], "child")?,
     })
 }
+/// The engine's public projections of a namespace: its live rows and its run
+/// history. No commit leaves an item in both.
+macro_rules! public_rows {
+    ($filter:literal) => {
+        concat!(
+            "(SELECT item_key,public_value FROM aq_playbooks.inspection_rows WHERE namespace=$1 AND ",
+            $filter,
+            " UNION ALL SELECT item_key,public_value FROM aq_playbooks.run_history WHERE namespace=$1 AND ",
+            $filter,
+            ")"
+        )
+    };
+}
+/// One page of the runs admitted in `query`'s time range, newest first. The
+/// cursor is the last run's `<admitted_at_ms>:<id>`. It is read from the
+/// database, not through the engine's owner thread, so a running quantum
+/// neither delays it nor waits for it.
+// shortcut: sorts every retained run (history_keep, 10,000 by default); index the admission time in the engine's schema if that number grows.
+pub async fn newest_runs(
+    db: &mut sqlx::PgConnection,
+    namespace: &Namespace,
+    query: &RunsQuery,
+    after: Option<&str>,
+    limit: usize,
+) -> Result<InspectionPage> {
+    let after: Option<(i64, &str)> = after
+        .map(|cursor| {
+            let (at, id) = cursor.split_once(':').ok_or(Error::Invalid)?;
+            Ok::<_, Error>((at.parse().map_err(|_| Error::Invalid)?, id))
+        })
+        .transpose()?;
+    let rows: Vec<(String, i64, Value)> = sqlx::query_as(concat!(
+        "SELECT item_key,at,public_value FROM ",
+        public_rows!("kind='runs'"),
+        " r CROSS JOIN LATERAL (SELECT (public_value->>'admitted_at_ms')::bigint AS at) t
+          WHERE ($2::bigint IS NULL OR (at,item_key)<($2,$3::text))
+            AND ($4::bigint IS NULL OR at>=$4) AND ($5::bigint IS NULL OR at<$5)
+          ORDER BY at DESC,item_key DESC LIMIT $6"
+    ))
+    .bind(namespace.engine_namespace())
+    .bind(after.map(|(at, _)| at))
+    .bind(after.map(|(_, id)| id))
+    .bind(query.since_ms)
+    .bind(query.until_ms)
+    .bind(limit as i64 + 1)
+    .fetch_all(&mut *db)
+    .await?;
+    let rows = rows
+        .into_iter()
+        .map(|(id, at, value)| (format!("{at}:{id}"), value));
+    stored_page(db, namespace, rows.collect(), limit).await
+}
+/// One page of one run's own row, effects or receipts, in key order; read from
+/// the database like [`newest_runs`].
+pub async fn run_items(
+    db: &mut sqlx::PgConnection,
+    namespace: &Namespace,
+    query: &InspectionQuery,
+) -> Result<InspectionPage> {
+    let rows: Vec<(String, Value)> = sqlx::query_as(concat!(
+        "SELECT item_key,public_value FROM ",
+        public_rows!("kind=$2 AND run_id=$3 AND ($4::text IS NULL OR item_key>$4)"),
+        " r ORDER BY item_key LIMIT $5"
+    ))
+    .bind(namespace.engine_namespace())
+    .bind(query.kind.key())
+    .bind(&query.run)
+    .bind(&query.after)
+    .bind(query.limit as i64 + 1)
+    .fetch_all(&mut *db)
+    .await?;
+    stored_page(db, namespace, rows, query.limit).await
+}
+/// `rows` (each with its cursor) hold one more than `limit` when more follow.
+async fn stored_page(
+    db: &mut sqlx::PgConnection,
+    namespace: &Namespace,
+    mut rows: Vec<(String, Value)>,
+    limit: usize,
+) -> Result<InspectionPage> {
+    let revision: Option<i64> =
+        sqlx::query_scalar("SELECT revision FROM aq_playbooks.namespaces WHERE namespace=$1")
+            .bind(namespace.engine_namespace())
+            .fetch_optional(db)
+            .await?;
+    let more = rows.len() > limit;
+    rows.truncate(limit);
+    Ok(InspectionPage {
+        next: rows.last().filter(|_| more).map(|(key, _)| key.clone()),
+        items: rows.into_iter().map(|(_, value)| value).collect(),
+        revision: revision.unwrap_or(0) as u64,
+    })
+}
 pub const VERSION: &str = "playbooks-inspection-1";
 
 pub fn project_page<T>(
     namespace: &Namespace,
-    raw: Value,
-    limit: usize,
+    raw: InspectionPage,
     now: i64,
     project: impl Fn(Value) -> Result<T>,
 ) -> Result<Page<T>> {
-    let raw: InspectionPage = serde_json::from_value(raw).map_err(|_| Error::Unknown)?;
-    if raw.items.len() > limit {
-        return Err(Error::Unknown);
-    }
     let items = raw
         .items
         .into_iter()
@@ -361,8 +446,6 @@ mod tests {
         assert!(q(Some(10), Some(10)).validate().is_err());
         let range = q(Some(10), Some(20));
         assert!(range.validate().is_ok() && range.ranged());
-        assert!(range.contains(10) && range.contains(19));
-        assert!(!range.contains(9) && !range.contains(20));
         assert!(serde_json::from_value::<RunsQuery>(serde_json::json!({"from": 1})).is_err());
     }
     #[test]

@@ -285,6 +285,7 @@ pub async fn allows(
 }
 
 pub(crate) fn includes(providers: Option<&Value>, provider: &str) -> bool {
+    let provider = aq_selection::antigravity_quota::credential_provider(provider);
     providers.is_none_or(|ids| {
         ids.as_array()
             .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(provider)))

@@ -111,6 +111,35 @@ async fn mutate(State(g): State<Graph>, headers: HeaderMap, bytes: Bytes) -> Res
     graph_response(status, &reply)
 }
 
+async fn cross_mutate(State(g): State<Graph>, bytes: Bytes) -> Response {
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    g.posts.lock().unwrap().push(body.clone());
+    let key = body["operation_id"].as_str().unwrap().to_owned();
+    if let Some((original, receipt)) = g.receipts.lock().unwrap().get(&key) {
+        assert_eq!(original, bytes.as_ref());
+        return graph_response(200, receipt);
+    }
+    let (status, reply) = g
+        .reply
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("cross-project reply");
+    if status == 200 {
+        g.receipts
+            .lock()
+            .unwrap()
+            .insert(key, (bytes.to_vec(), reply.clone()));
+        let task = body["task_id"].as_str().unwrap().parse().unwrap();
+        g.nodes.lock().unwrap().get_mut(&task).unwrap()["version"] =
+            json!(reply["version"].as_str().unwrap().parse::<u64>().unwrap());
+    }
+    if g.timeout_after_commit.swap(false, Ordering::SeqCst) {
+        return graph_response(200, &json!({}));
+    }
+    graph_response(status, &reply)
+}
+
 impl Graph {
     fn stage_updates(&self, body: &Value) -> (u16, Value) {
         assert!(self.tree.lock().unwrap().is_some(), "configured reply");
@@ -252,6 +281,10 @@ pub(crate) async fn graph_runtime(
         .route("/v1/workspaces/{w}/nodes/{id}/tree", get(read_tree))
         .route("/v1/workspaces/{w}/nodes/{id}/context", get(read_context))
         .route("/v1/workspaces/{w}/mutations", post(mutate))
+        .route(
+            "/v1/workspaces/{w}/cross-project-dependencies",
+            post(cross_mutate),
+        )
         .with_state(graph.clone());
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();

@@ -232,6 +232,10 @@ async fn a_run_recorded_without_its_task_is_stranded_after_the_grace() {
 fn a_source_may_register_research_commands_and_the_round_event() {
     use aq_playbook_authoring::request;
     use aq_server::playbooks::{domain::GrantScope, review_domain::CatalogProfile};
+    #[cfg(feature = "scoped_playbooks")]
+    let with_project_facts = aq_playbook_host::project_facts::extend;
+    #[cfg(not(feature = "scoped_playbooks"))]
+    let with_project_facts = std::convert::identity;
     let commands = names(&[
         "research.batch.start",
         "research.round.start",
@@ -246,7 +250,7 @@ fn a_source_may_register_research_commands_and_the_round_event() {
     assert_eq!(capabilities, other.capabilities);
     assert_eq!(
         request::pinned_catalog(&other).unwrap(),
-        aq_playbooks_compiler::docs::catalog_registry()
+        with_project_facts(aq_playbooks_compiler::docs::catalog_registry())
     );
     let mut mixed = commands.clone();
     mixed.insert("work.delete".into());
@@ -277,15 +281,16 @@ fn a_source_may_register_research_commands_and_the_round_event() {
         "../../../../../vendor/aq-host-catalog-2.11.0/registry.json"
     ))
     .unwrap();
-    assert_eq!(catalog, vendored);
     let manifest: Value = serde_json::from_str(include_str!(
         "../../../../../vendor/aq-host-catalog-2.11.0/manifest.json"
     ))
     .unwrap();
     assert_eq!(
-        aq_playbook_host::model::digest(&("2.11.0", &catalog)).unwrap(),
+        aq_playbook_host::model::digest(&("2.11.0", &vendored)).unwrap(),
         manifest["fingerprint"]
     );
+    let expected_catalog = with_project_facts(vendored);
+    assert_eq!(catalog, expected_catalog);
     assert_eq!(request::catalog_for(&record, &catalog).unwrap(), kept);
     // A record naming the round event alone is a research source too.
     let event_only = SourceRecord {
@@ -293,7 +298,10 @@ fn a_source_may_register_research_commands_and_the_round_event() {
         capabilities: names(&["message.send"]),
         ..record.clone()
     };
-    assert_eq!(request::pinned_catalog(&event_only).unwrap(), vendored);
+    assert_eq!(
+        request::pinned_catalog(&event_only).unwrap(),
+        expected_catalog
+    );
     // The workspace describes them with 2.11.0's notes.
     let facts = BTreeMap::new();
     let files = request::workspace_files(

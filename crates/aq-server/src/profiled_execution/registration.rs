@@ -1,9 +1,6 @@
 //! Actual admitted runtimes, current launch rights and historical terminal evidence.
 use crate::{AppState, error::AppError};
-use aq_admission::{
-    ArtifactRef, Digest,
-    transport::{Register, TransportDocument},
-};
+use aq_admission::{ArtifactRef, Digest, transport::Register};
 use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
@@ -96,8 +93,7 @@ pub(super) async fn admitted_runtime_locked(
             .ok_or_else(|| AppError::Conflict("native runtime is not registered".into()))?,
     )
     .map_err(|_| AppError::Conflict("invalid native registration".into()))?;
-    TransportDocument::Register(metadata.request.clone())
-        .validate()
+    super::git_grant::workspaces::extensions::validate_registration(&metadata.request)
         .map_err(|_| AppError::Conflict("invalid native registration".into()))?;
     if metadata.schema_version != 1
         || metadata.configuration_revision == 0
@@ -183,8 +179,7 @@ fn validate_registration(
     request: &Register,
     slots: Option<u32>,
 ) -> Result<(), AppError> {
-    TransportDocument::Register(request.clone())
-        .validate()
+    super::git_grant::workspaces::extensions::validate_registration(request)
         .map_err(|_| AppError::BadRequest("invalid native registration".into()))?;
     if request.identity.node_id != auth.id() {
         return Err(AppError::Forbidden("registration node mismatch".into()));

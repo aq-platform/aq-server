@@ -1,0 +1,473 @@
+{
+  "description": "Executable worker and aq-git examples for the Git LFS L9b verified checkpoint exchange. The worker sends the `worker` requests and must accept these responses; the server sends the `aq_git` requests to the pinned aq-git's Git HTTP socket and checks these responses. Identities are fixed example values; a test substitutes live ones. `import_operation_id` and `artifact_handle` are server-assigned and never reach the worker. Request order is the normal flow: stage, (replay), missing, upload, complete, (replay), push, sibling result.",
+  "identities": {
+    "attempt": "3f1d2c4b-5a69-4e70-8b1c-2d3e4f5a6b7c",
+    "node_id": "2d3e4f5a-6b7c-4d8e-9f0a-1b2c3d4e5f6a",
+    "repository_id": "0c9b8a7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d",
+    "binding_generation": 1,
+    "task_ref": "refs/heads/aq/1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f",
+    "checkpoint_operation_id": "6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d",
+    "transfer_id": "7b8c9d0e-1f2a-4b3c-9d4e-5f6a7b8c9d0e",
+    "import_operation_id": "8c9d0e1f-2a3b-4c4d-8e5f-6a7b8c9d0e1f",
+    "artifact_handle": "9d0e1f2a-3b4c-4d5e-9f6a-7b8c9d0e1f2a",
+    "base": "9f2c4e1a7b3d5f6081a2c3d4e5f60718293a4b5c",
+    "intermediate": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
+    "head": "2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e"
+  },
+  "fixture": {
+    "path": "design/brand logo.bin",
+    "gitattributes_path": "design/.gitattributes",
+    "gitattributes": "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+    "history": "base: design/brand logo.bin is bytes(range(256)) * 4096; intermediate: the same bytes followed by b'revision 2'; head: git revert of the intermediate commit, so head's tree equals base's and only the intermediate commit names the second object",
+    "objects": {
+      "base": {
+        "sha256": "fbbab289f7f94b25736c58be46a994c441fd02552cc6022352e3d86d2fab7c83",
+        "size": 1048576,
+        "blob_oid": "008d9adda7574f0a91412e68b9c2e501251606c2"
+      },
+      "intermediate": {
+        "sha256": "1b9c85b5c8df1a268097a1025205d65da5b1c0511bb8d8a5c0d4df0a0405c926",
+        "size": 1048586,
+        "blob_oid": "aff9eabae21517544217bd741feb3383482bebf1"
+      }
+    }
+  },
+  "bundle": {
+    "command": "git update-ref refs/aq-git/transfers/7b8c9d0e-1f2a-4b3c-9d4e-5f6a7b8c9d0e 2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e && git bundle create checkpoint.bundle refs/aq-git/transfers/7b8c9d0e-1f2a-4b3c-9d4e-5f6a7b8c9d0e ^9f2c4e1a7b3d5f6081a2c3d4e5f60718293a4b5c",
+    "header": "# v2 git bundle\n-9f2c4e1a7b3d5f6081a2c3d4e5f60718293a4b5c brand asset\n2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e refs/aq-git/transfers/7b8c9d0e-1f2a-4b3c-9d4e-5f6a7b8c9d0e\n\n",
+    "size": 812,
+    "sha256": "a8cc471fc47d6ad3c29e612481e067f32c7fefa0847696f31a8049a52c97f89f"
+  },
+  "worker": [
+    {
+      "name": "stage",
+      "request": {
+        "method": "PUT",
+        "path": "/v1/git/grants/3f1d2c4b-5a69-4e70-8b1c-2d3e4f5a6b7c/workspaces/lfs/0c9b8a7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d/checkpoint/bundle?operation_id=6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d&binding_generation=1&base=9f2c4e1a7b3d5f6081a2c3d4e5f60718293a4b5c&head=2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e&transfer_id=7b8c9d0e-1f2a-4b3c-9d4e-5f6a7b8c9d0e&size=812&sha256=a8cc471fc47d6ad3c29e612481e067f32c7fefa0847696f31a8049a52c97f89f",
+        "headers": {
+          "authorization": "Bearer <node credential>",
+          "content-type": "application/x-git-bundle"
+        },
+        "body": "<the 812 raw bundle bytes, starting with bundle.header>"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "operation_id": "6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d",
+          "binding_generation": 1,
+          "base": "9f2c4e1a7b3d5f6081a2c3d4e5f60718293a4b5c",
+          "head": "2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e",
+          "transfer_id": "7b8c9d0e-1f2a-4b3c-9d4e-5f6a7b8c9d0e",
+          "size": 812,
+          "sha256": "a8cc471fc47d6ad3c29e612481e067f32c7fefa0847696f31a8049a52c97f89f"
+        }
+      }
+    },
+    {
+      "name": "stage_replay",
+      "note": "A replay after a lost reply, or a concurrent identical request: the same reply, the body is not read again.",
+      "request": {
+        "method": "PUT",
+        "path": "/v1/git/grants/3f1d2c4b-5a69-4e70-8b1c-2d3e4f5a6b7c/workspaces/lfs/0c9b8a7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d/checkpoint/bundle?operation_id=6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d&binding_generation=1&base=9f2c4e1a7b3d5f6081a2c3d4e5f60718293a4b5c&head=2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e&transfer_id=7b8c9d0e-1f2a-4b3c-9d4e-5f6a7b8c9d0e&size=812&sha256=a8cc471fc47d6ad3c29e612481e067f32c7fefa0847696f31a8049a52c97f89f",
+        "headers": {
+          "authorization": "Bearer <node credential>",
+          "content-type": "application/x-git-bundle"
+        },
+        "body": "<the same bundle bytes>"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "operation_id": "6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d",
+          "binding_generation": 1,
+          "base": "9f2c4e1a7b3d5f6081a2c3d4e5f60718293a4b5c",
+          "head": "2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e",
+          "transfer_id": "7b8c9d0e-1f2a-4b3c-9d4e-5f6a7b8c9d0e",
+          "size": 812,
+          "sha256": "a8cc471fc47d6ad3c29e612481e067f32c7fefa0847696f31a8049a52c97f89f"
+        }
+      }
+    },
+    {
+      "name": "missing",
+      "request": {
+        "method": "POST",
+        "path": "/v1/git/grants/3f1d2c4b-5a69-4e70-8b1c-2d3e4f5a6b7c/workspaces/lfs/0c9b8a7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d/checkpoint",
+        "headers": {
+          "authorization": "Bearer <node credential>",
+          "content-type": "application/json"
+        },
+        "body": {
+          "operation_id": "6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d",
+          "binding_generation": 1,
+          "base": "9f2c4e1a7b3d5f6081a2c3d4e5f60718293a4b5c",
+          "head": "2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "missing": [
+            {
+              "sha256": "1b9c85b5c8df1a268097a1025205d65da5b1c0511bb8d8a5c0d4df0a0405c926",
+              "size": 1048586
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "upload",
+      "request": {
+        "method": "PUT",
+        "path": "/v1/git/grants/3f1d2c4b-5a69-4e70-8b1c-2d3e4f5a6b7c/workspaces/lfs/0c9b8a7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d/checkpoint/1b9c85b5c8df1a268097a1025205d65da5b1c0511bb8d8a5c0d4df0a0405c926?operation_id=6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d&binding_generation=1&base=9f2c4e1a7b3d5f6081a2c3d4e5f60718293a4b5c&head=2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e&size=1048586",
+        "headers": {
+          "authorization": "Bearer <node credential>",
+          "content-type": "application/octet-stream"
+        },
+        "body": "<the 1048586 raw object bytes>"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "sha256": "1b9c85b5c8df1a268097a1025205d65da5b1c0511bb8d8a5c0d4df0a0405c926",
+          "size": 1048586
+        }
+      }
+    },
+    {
+      "name": "complete",
+      "request": {
+        "method": "POST",
+        "path": "/v1/git/grants/3f1d2c4b-5a69-4e70-8b1c-2d3e4f5a6b7c/workspaces/lfs/0c9b8a7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d/checkpoint",
+        "headers": {
+          "authorization": "Bearer <node credential>",
+          "content-type": "application/json"
+        },
+        "body": {
+          "operation_id": "6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d",
+          "binding_generation": 1,
+          "base": "9f2c4e1a7b3d5f6081a2c3d4e5f60718293a4b5c",
+          "head": "2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "missing": []
+        }
+      }
+    },
+    {
+      "name": "complete_replay",
+      "request": {
+        "method": "POST",
+        "path": "/v1/git/grants/3f1d2c4b-5a69-4e70-8b1c-2d3e4f5a6b7c/workspaces/lfs/0c9b8a7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d/checkpoint",
+        "headers": {
+          "authorization": "Bearer <node credential>",
+          "content-type": "application/json"
+        },
+        "body": {
+          "operation_id": "6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d",
+          "binding_generation": 1,
+          "base": "9f2c4e1a7b3d5f6081a2c3d4e5f60718293a4b5c",
+          "head": "2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "missing": []
+        }
+      }
+    },
+    {
+      "name": "push",
+      "note": "The existing protected task ref push of the accepted head; the server adds the import scope (aq_git.push).",
+      "request": {
+        "method": "POST",
+        "path": "/v1/git/0c9b8a7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d/git-receive-pack",
+        "headers": {
+          "authorization": "Bearer <node credential>",
+          "aq-attempt": "3f1d2c4b-5a69-4e70-8b1c-2d3e4f5a6b7c",
+          "content-type": "application/x-git-receive-pack-request"
+        },
+        "body": "<pkt-line '9f2c4e1a7b3d5f6081a2c3d4e5f60718293a4b5c 2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e refs/heads/aq/1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f\\0report-status' then flush and pack>"
+      },
+      "response": {
+        "status": 200,
+        "body": "<receive-pack result: ok refs/heads/aq/1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f>"
+      }
+    },
+    {
+      "name": "missing_before_staging",
+      "request": {
+        "method": "POST",
+        "path": "/v1/git/grants/3f1d2c4b-5a69-4e70-8b1c-2d3e4f5a6b7c/workspaces/lfs/0c9b8a7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d/checkpoint",
+        "headers": {
+          "authorization": "Bearer <node credential>",
+          "content-type": "application/json"
+        },
+        "body": {
+          "operation_id": "0d1e2f3a-4b5c-4d6e-8f7a-8b9c0d1e2f3a",
+          "binding_generation": 1,
+          "base": "9f2c4e1a7b3d5f6081a2c3d4e5f60718293a4b5c",
+          "head": "2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e"
+        }
+      },
+      "response": {
+        "status": 409
+      }
+    },
+    {
+      "name": "sibling_result",
+      "note": "Writable siblings sharing one checkpoint operation each staged and completed their own range under their own repository prefix; the result names that operation once, beside workspaces.",
+      "request": {
+        "method": "PUT",
+        "path": "/v1/git/grants/3f1d2c4b-5a69-4e70-8b1c-2d3e4f5a6b7c/workspaces/result",
+        "headers": {
+          "authorization": "Bearer <node credential>",
+          "content-type": "application/json"
+        },
+        "body": {
+          "workspaces": [
+            {
+              "project_id": "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9",
+              "repository_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
+              "result": {
+                "status": "pushed",
+                "head": "4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70"
+              }
+            }
+          ],
+          "checkpoint_operation_id": "6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "status": "recorded"
+        }
+      },
+      "staged": {
+        "path": "/v1/git/grants/3f1d2c4b-5a69-4e70-8b1c-2d3e4f5a6b7c/workspaces/lfs/4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8/checkpoint/bundle?operation_id=6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d&binding_generation=1&base=3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f&head=4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70&transfer_id=6f7a8b9c-0d1e-4f2a-83b4-c5d6e7f8a9b0&size=812&sha256=a8cc471fc47d6ad3c29e612481e067f32c7fefa0847696f31a8049a52c97f89f"
+      }
+    }
+  ],
+  "aq_git": [
+    {
+      "name": "candidate_pending",
+      "request": {
+        "method": "POST",
+        "path": "/0c9b8a7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d/aq-lfs/candidate",
+        "headers": {
+          "host": "aq-git",
+          "aq-repository": "0c9b8a7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d",
+          "aq-base": "9f2c4e1a7b3d5f6081a2c3d4e5f60718293a4b5c",
+          "aq-task-ref": "refs/heads/aq/1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f",
+          "aq-max-push-bytes": "<Settings delivery-limits.max_push_bytes>",
+          "aq-operation": "8c9d0e1f-2a3b-4c4d-8e5f-6a7b8c9d0e1f",
+          "aq-attempt": "3f1d2c4b-5a69-4e70-8b1c-2d3e4f5a6b7c",
+          "aq-binding-generation": "1",
+          "content-type": "application/json"
+        },
+        "body": {
+          "artifact_handle": "9d0e1f2a-3b4c-4d5e-9f6a-7b8c9d0e1f2a",
+          "source": {
+            "algorithm": "sha1",
+            "hex": "2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e"
+          }
+        }
+      },
+      "response": {
+        "status": 409,
+        "body": {
+          "protocol_version": 1,
+          "request_id": "8c9d0e1f-2a3b-4c4d-8e5f-6a7b8c9d0e1f",
+          "operation_id": "8c9d0e1f-2a3b-4c4d-8e5f-6a7b8c9d0e1f",
+          "operation_state": "pending",
+          "ok": false,
+          "error": {
+            "code": "lfs_object_unavailable",
+            "message": "Candidate range needs verified LFS bytes",
+            "details": {
+              "attempt_id": "3f1d2c4b-5a69-4e70-8b1c-2d3e4f5a6b7c",
+              "repository_id": "0c9b8a7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d",
+              "binding_generation": 1,
+              "operation_id": "8c9d0e1f-2a3b-4c4d-8e5f-6a7b8c9d0e1f",
+              "base": {
+                "algorithm": "sha1",
+                "hex": "9f2c4e1a7b3d5f6081a2c3d4e5f60718293a4b5c"
+              },
+              "source": {
+                "algorithm": "sha1",
+                "hex": "2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e"
+              },
+              "missing": [
+                {
+                  "sha256": "1b9c85b5c8df1a268097a1025205d65da5b1c0511bb8d8a5c0d4df0a0405c926",
+                  "size": 1048586
+                }
+              ]
+            },
+            "retry": "manual"
+          }
+        }
+      }
+    },
+    {
+      "name": "object",
+      "request": {
+        "method": "PUT",
+        "path": "/0c9b8a7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d/aq-lfs/objects/1b9c85b5c8df1a268097a1025205d65da5b1c0511bb8d8a5c0d4df0a0405c926",
+        "headers": {
+          "host": "aq-git",
+          "aq-repository": "0c9b8a7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d",
+          "aq-base": "9f2c4e1a7b3d5f6081a2c3d4e5f60718293a4b5c",
+          "aq-task-ref": "refs/heads/aq/1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f",
+          "aq-max-push-bytes": "<Settings delivery-limits.max_push_bytes>",
+          "aq-operation": "8c9d0e1f-2a3b-4c4d-8e5f-6a7b8c9d0e1f",
+          "aq-attempt": "3f1d2c4b-5a69-4e70-8b1c-2d3e4f5a6b7c",
+          "aq-binding-generation": "1",
+          "content-type": "application/octet-stream",
+          "content-length": "1048586",
+          "aq-lfs-source": "2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e",
+          "aq-lfs-size": "1048586"
+        },
+        "body": "<the 1048586 raw object bytes>"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "attempt_id": "3f1d2c4b-5a69-4e70-8b1c-2d3e4f5a6b7c",
+          "repository_id": "0c9b8a7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d",
+          "binding_generation": 1,
+          "operation_id": "8c9d0e1f-2a3b-4c4d-8e5f-6a7b8c9d0e1f",
+          "base": {
+            "algorithm": "sha1",
+            "hex": "9f2c4e1a7b3d5f6081a2c3d4e5f60718293a4b5c"
+          },
+          "source": {
+            "algorithm": "sha1",
+            "hex": "2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e"
+          },
+          "sha256": "1b9c85b5c8df1a268097a1025205d65da5b1c0511bb8d8a5c0d4df0a0405c926",
+          "size": 1048586
+        }
+      }
+    },
+    {
+      "name": "candidate_accepted",
+      "request": {
+        "method": "POST",
+        "path": "/0c9b8a7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d/aq-lfs/candidate",
+        "headers": {
+          "host": "aq-git",
+          "aq-repository": "0c9b8a7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d",
+          "aq-base": "9f2c4e1a7b3d5f6081a2c3d4e5f60718293a4b5c",
+          "aq-task-ref": "refs/heads/aq/1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f",
+          "aq-max-push-bytes": "<Settings delivery-limits.max_push_bytes>",
+          "aq-operation": "8c9d0e1f-2a3b-4c4d-8e5f-6a7b8c9d0e1f",
+          "aq-attempt": "3f1d2c4b-5a69-4e70-8b1c-2d3e4f5a6b7c",
+          "aq-binding-generation": "1",
+          "content-type": "application/json"
+        },
+        "body": {
+          "artifact_handle": "9d0e1f2a-3b4c-4d5e-9f6a-7b8c9d0e1f2a",
+          "source": {
+            "algorithm": "sha1",
+            "hex": "2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "protocol_version": 1,
+          "request_id": "8c9d0e1f-2a3b-4c4d-8e5f-6a7b8c9d0e1f",
+          "operation_id": "8c9d0e1f-2a3b-4c4d-8e5f-6a7b8c9d0e1f",
+          "operation_state": "complete",
+          "ok": true,
+          "result": {
+            "attempt_id": "3f1d2c4b-5a69-4e70-8b1c-2d3e4f5a6b7c",
+            "repository_id": "0c9b8a7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d",
+            "binding_generation": 1,
+            "operation_id": "8c9d0e1f-2a3b-4c4d-8e5f-6a7b8c9d0e1f",
+            "base": {
+              "algorithm": "sha1",
+              "hex": "9f2c4e1a7b3d5f6081a2c3d4e5f60718293a4b5c"
+            },
+            "source": {
+              "algorithm": "sha1",
+              "hex": "2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e"
+            },
+            "receiver_installation_id": "<aq-git installation>",
+            "transfer_id": "7b8c9d0e-1f2a-4b3c-9d4e-5f6a7b8c9d0e",
+            "retention_handle": "7b8c9d0e-1f2a-4b3c-9d4e-5f6a7b8c9d0e",
+            "manifest_digest": "<sha256 of the artifact manifest>",
+            "accepted_at": "<operation creation time>",
+            "retention_state": "active",
+            "historical": false,
+            "lfs": {
+              "coverage_sha256": "<sha256 of the coverage identity>",
+              "revisions": 3,
+              "objects": 2
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "push",
+      "request": {
+        "method": "POST",
+        "path": "/0c9b8a7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d/git-receive-pack",
+        "headers": {
+          "host": "aq-git",
+          "aq-repository": "0c9b8a7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d",
+          "aq-base": "9f2c4e1a7b3d5f6081a2c3d4e5f60718293a4b5c",
+          "aq-task-ref": "refs/heads/aq/1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f",
+          "aq-max-push-bytes": "<Settings delivery-limits.max_push_bytes>",
+          "aq-operation": "8c9d0e1f-2a3b-4c4d-8e5f-6a7b8c9d0e1f",
+          "aq-attempt": "3f1d2c4b-5a69-4e70-8b1c-2d3e4f5a6b7c",
+          "aq-binding-generation": "1",
+          "content-type": "application/x-git-receive-pack-request"
+        }
+      }
+    }
+  ],
+  "manifest": {
+    "path": "artifacts/incoming/9d0e1f2a-3b4c-4d5e-9f6a-7b8c9d0e1f2a/manifest.json",
+    "body": {
+      "format_version": 1,
+      "repository_id": "0c9b8a7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d",
+      "repository_identity": "<aq-git repo.show identity>",
+      "binding_generation": 1,
+      "transfer_id": "7b8c9d0e-1f2a-4b3c-9d4e-5f6a7b8c9d0e",
+      "object_format": "sha1",
+      "base": {
+        "algorithm": "sha1",
+        "hex": "9f2c4e1a7b3d5f6081a2c3d4e5f60718293a4b5c"
+      },
+      "source": {
+        "algorithm": "sha1",
+        "hex": "2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e"
+      },
+      "prerequisites": [
+        {
+          "algorithm": "sha1",
+          "hex": "9f2c4e1a7b3d5f6081a2c3d4e5f60718293a4b5c"
+        }
+      ],
+      "bundle_size": 812,
+      "bundle_sha256": "a8cc471fc47d6ad3c29e612481e067f32c7fefa0847696f31a8049a52c97f89f",
+      "producer_installation_id": "2d3e4f5a-6b7c-4d8e-9f0a-1b2c3d4e5f6a",
+      "reference_only": false,
+      "caller_correlation": {
+        "attempt_id": "3f1d2c4b-5a69-4e70-8b1c-2d3e4f5a6b7c",
+        "checkpoint_operation_id": "6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d",
+        "import_operation_id": "8c9d0e1f-2a3b-4c4d-8e5f-6a7b8c9d0e1f"
+      }
+    }
+  }
+}

@@ -66,18 +66,19 @@ impl Publication {
             return Ok(None);
         };
         let recorded = self.recorded_head(state, &base).await?;
-        self.prepare_on(delivery, self.target.clone(), (recorded, base))
+        self.prepare_on(state, delivery, self.target.clone(), (recorded, base))
             .await
     }
     /// The candidate for `target` built on `base`; `recorded` is the head AQ had
     /// recorded when the publication started (the compare-and-swap's old value).
     pub(super) async fn prepare_on(
         &self,
+        state: &AppState,
         delivery: &DeliveryService,
         target: PublicationTarget,
         (recorded, base): (ObjectId, ObjectId),
     ) -> Result<Option<Prepared<'_>>> {
-        let Some(candidate) = self.candidate(delivery, &target, &base).await? else {
+        let Some(candidate) = self.candidate(state, delivery, &target, &base).await? else {
             return Ok(None);
         };
         Ok(Some(Prepared {
@@ -150,6 +151,7 @@ impl Publication {
     }
     async fn candidate(
         &self,
+        state: &AppState,
         delivery: &DeliveryService,
         target: &PublicationTarget,
         base: &ObjectId,
@@ -161,9 +163,37 @@ impl Publication {
             source: self.source_op,
             oid: &self.checkpoint,
         };
-        let created = delivery
-            .create_candidate(checkpoint.request(target, base))
-            .await;
+        let mut request = checkpoint.request(target, base);
+        // Git submodules M9b: the retained source keeps the old pin; aq-git's
+        // trusted candidate applies the sealed transition. A replay keeps the
+        // frozen transition of its first intent.
+        match delivery
+            .frozen_inputs(target.candidate_op)
+            .await
+            .map_err(|_| unavailable())?
+        {
+            Some(inputs) => {
+                request.pin_update =
+                    serde_json::from_value(inputs["pin_update"].clone()).map_err(|_| conflict())?;
+            }
+            None => {
+                let pin = crate::profiled_execution::git_grant::workspaces::submodules::pin_update::candidate::for_base(
+                    state,
+                    self.result.report.binding.attempt_id,
+                    self.result.spec.task.task_id,
+                    &base.hex,
+                )
+                .await;
+                match pin {
+                    Ok(pin) => request.pin_update = pin,
+                    Err(detail) => {
+                        tracing::warn!(%report_id, %detail, "pin candidate not prepared; held");
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        let created = delivery.create_candidate(request).await;
         let candidate = match created {
             Ok(receipt) => match receipt.outcome {
                 Ok(candidate) => Candidate::from_receipt(candidate).ok_or_else(conflict)?,

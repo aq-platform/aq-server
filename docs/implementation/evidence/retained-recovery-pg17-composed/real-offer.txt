@@ -1,0 +1,9 @@
+    Finished `test` profile [unoptimized] target(s) in 19.33s
+     Running tests/it_native/main.rs (/tmp/aq-target/debug/deps/it_native-45592b92ef4abd97)
+
+running 1 test
+{"bytes_removed":0,"errors":0,"event":"temp_pack_sweep","files_kept_open":0,"files_removed":0,"max_age_secs":3600,"pools_scanned":0,"staging_directories_removed":0,"trigger":"start"}
+followed-main offer proof base=89add239812a3250df82a4e934bcecd331a020a9 handle=4f01d852-e511-441a-9eb2-b0cf3e74fd9e old_sync=1797790000658 poll_start=1797790001911 new_sync=1797790002346 source_observed=1797790002962
+test native_initial_grant::published::actual_git::unchanged_main_refreshes_at_completion_and_publishes_an_offer ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 545 filtered out; finished in 6.68s

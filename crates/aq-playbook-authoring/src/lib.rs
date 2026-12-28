@@ -17,6 +17,7 @@ pub mod document;
 pub mod http;
 #[cfg(feature = "scoped_playbooks")]
 pub mod library;
+pub mod owner_tests;
 pub mod request;
 pub mod runs;
 pub mod save;
@@ -35,7 +36,7 @@ pub use complete::{
 };
 pub use config::Config;
 pub use deploy::{Deployer, Server};
-pub use document::{author_document, author_saved, catch_up};
+pub use document::catch_up;
 pub use request::{INSTRUCTIONS, OUTCOME_SCHEMA, PreviousPlaybook, workspace_files};
 pub use runs::{
     ActiveRun, Ended, Finished, GRACE_MS, Run, active, finish, in_flight, prune, requested,

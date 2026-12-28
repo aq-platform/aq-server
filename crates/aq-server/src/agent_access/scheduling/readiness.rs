@@ -3,6 +3,7 @@
 use super::{Result, Runtime, SchedulingReadError, contract, now, observed_now};
 use aq_admission::TaskRevision;
 use aq_human_work::BlockerSummary;
+use aq_human_work::cross_project::Incoming;
 
 /// The longest list of unsatisfied blocker ids Graph returns.
 const NAMED_LIMIT: u16 = 200;
@@ -10,6 +11,8 @@ const NAMED_LIMIT: u16 = 200;
 const PAGE_LIMIT: u16 = 200;
 /// The most blockers one task's offer pages through.
 const MAX_BLOCKERS: u64 = 10_000;
+/// The most pages of cross-project dependencies one read follows (64 edges each).
+const CROSS_PROJECT_PAGES: usize = 16;
 
 impl Runtime {
     /// The task's blockers, aggregated by Graph regardless of Context bounds.
@@ -53,6 +56,61 @@ impl Runtime {
         }
         BlockerSummary::parse(&value).ok_or(SchedulingReadError::InvalidResponse)
     }
+    /// As [`Self::scheduling_readiness_current`], with the task's
+    /// cross-project prerequisites folded in. Graph's aggregate can leave out a
+    /// cross-project `blocks` edge, so an unsatisfied one listed by Graph's
+    /// dependency endpoint makes the task not ready here.
+    pub(crate) async fn scheduling_readiness_gated(
+        &self,
+        task: &TaskRevision,
+        project: uuid::Uuid,
+        clock: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync),
+    ) -> Result<BlockerSummary> {
+        let summary = self.scheduling_readiness_current(task, clock).await?;
+        let edges = self
+            .cross_project_blockers((task.workspace_id, project, task.task_id), clock)
+            .await?;
+        Ok(summary.with_cross_project(&edges))
+    }
+
+    /// Every live cross-project `blocks` edge into the task, paged from
+    /// Graph's dependency endpoint. A Graph without that endpoint (404) has no
+    /// such edges; any other failure fails the read.
+    pub(crate) async fn cross_project_blockers(
+        &self,
+        (workspace, project, task): (uuid::Uuid, uuid::Uuid, uuid::Uuid),
+        clock: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync),
+    ) -> Result<Vec<Incoming>> {
+        let observed_now = || observed_now(clock);
+        let path = format!("/v1/workspaces/{workspace}/cross-project-dependencies");
+        let mut edges = Vec::new();
+        let mut cursor: Option<uuid::Uuid> = None;
+        for _ in 0..CROSS_PROJECT_PAGES {
+            let mut query = vec![
+                ("project_id".to_owned(), project.to_string()),
+                ("task_id".to_owned(), task.to_string()),
+            ];
+            query.extend(cursor.map(|c| ("cursor".to_owned(), c.to_string())));
+            let page = self
+                .scheduling_get_clock(&path, &query, 524_288, &observed_now, false)
+                .await;
+            let page = match page {
+                Ok((page, ..)) => page,
+                Err(SchedulingReadError::NotFound) if cursor.is_none() => return Ok(edges),
+                Err(e) => return Err(e),
+            };
+            let (items, next) = aq_human_work::cross_project::incoming(&page, task)
+                .ok_or(SchedulingReadError::InvalidResponse)?;
+            edges.extend(items);
+            match next {
+                Some(next) if Some(next) != cursor => cursor = Some(next),
+                Some(_) => return Err(SchedulingReadError::InvalidResponse),
+                None => return Ok(edges),
+            }
+        }
+        Err(SchedulingReadError::InvalidResponse)
+    }
+
     /// Every live `blocks` edge into the task, paged from Graph's relationship
     /// reads, as the ids of their sources. A bounded Context cannot list them.
     /// The list must match Graph's aggregate, which must say every one is
@@ -89,6 +147,26 @@ impl Runtime {
         outgoing: bool,
         clock: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync),
     ) -> Result<Vec<uuid::Uuid>> {
+        let other = if outgoing { "target" } else { "source" };
+        self.block_edges(workspace, task, outgoing, clock)
+            .await?
+            .iter()
+            .map(|edge| {
+                edge[other]
+                    .as_str()
+                    .and_then(|id| id.parse().ok())
+                    .ok_or(SchedulingReadError::InvalidResponse)
+            })
+            .collect()
+    }
+
+    pub(crate) async fn block_edges(
+        &self,
+        workspace: uuid::Uuid,
+        task: uuid::Uuid,
+        outgoing: bool,
+        clock: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync),
+    ) -> Result<Vec<serde_json::Value>> {
         let observed_now = || observed_now(clock);
         let path = format!("/v1/workspaces/{workspace}/nodes/{task}/relationships");
         let (workspace, task) = (workspace.to_string(), task.to_string());
@@ -97,7 +175,7 @@ impl Runtime {
         } else {
             ("incoming", "target", "source")
         };
-        let mut blockers = std::collections::BTreeSet::new();
+        let mut blockers = std::collections::BTreeMap::<uuid::Uuid, serde_json::Value>::new();
         let mut cursor: Option<String> = None;
         let total = loop {
             let mut query = vec![
@@ -122,7 +200,9 @@ impl Runtime {
                     && edge[this] == task.as_str()
                     && edge["workspace_id"] == workspace.as_str();
                 match source {
-                    Some(source) if live && blockers.insert(source) => {}
+                    Some(source) if live && !blockers.contains_key(&source) => {
+                        blockers.insert(source, edge.clone());
+                    }
                     _ => return Err(SchedulingReadError::InvalidResponse),
                 }
             }
@@ -141,6 +221,6 @@ impl Runtime {
         if blockers.len() as u64 != total {
             return Err(SchedulingReadError::InvalidResponse);
         }
-        Ok(blockers.into_iter().collect())
+        Ok(blockers.into_values().collect())
     }
 }

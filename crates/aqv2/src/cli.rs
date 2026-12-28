@@ -156,6 +156,11 @@ pub enum Tasks {
     /// Release a task whose attempt has settled for a replacement attempt (`task.retry`).
     /// On a task a budget holds this overrides the budget; give `--reason`.
     Retry(TaskChange),
+    /// Pause a task (`task.pause`, `--reason` required): no attempt of it starts until
+    /// `task resume`; a running attempt continues.
+    Pause(TaskChange),
+    /// End a task's pause (`task.resume`, `--reason` required).
+    Resume(TaskChange),
     /// Cross-project dependencies: list, show, add, remove.
     #[command(subcommand, after_help = crate::dependencies::EXAMPLES)]
     Dependencies(crate::dependencies::Dependencies),

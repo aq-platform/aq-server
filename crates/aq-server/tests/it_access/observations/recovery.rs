@@ -266,22 +266,19 @@ async fn recover_and_drain(restarted: bool) {
             .is_err()
     );
 
-    #[cfg(feature = "supervisor_full_access")]
-    {
-        let delegated = common::supervisor::supervisor_token(&f.state, &pool, None).await;
-        let bridge = aq_server::build_worker_router_with_owner_app(f.state.clone(), admin.clone());
-        assert_eq!(
-            post(
-                &bridge,
-                "/v1/supervisor/owner/api/observations/transport/recover",
-                request.clone(),
-                Some(&delegated)
-            )
-            .await
-            .status(),
-            StatusCode::FORBIDDEN
-        );
-    }
+    let delegated = common::supervisor::supervisor_token(&f.state, &pool, None).await;
+    let bridge = aq_server::build_worker_router_with_owner_app(f.state.clone(), admin.clone());
+    assert_eq!(
+        post(
+            &bridge,
+            "/v1/supervisor/owner/api/observations/transport/recover",
+            request.clone(),
+            Some(&delegated)
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
 
     sqlx::query("UPDATE users SET role='viewer' WHERE id=$1")
         .bind(f.actor)

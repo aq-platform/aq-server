@@ -1,0 +1,46 @@
+   Compiling aq-server v0.1.0 (/aq/work/crates/aq-server)
+    Finished `test` profile [unoptimized] target(s) in 16.97s
+     Running tests/it_native/main.rs (/tmp/aq-target/debug/deps/it_native-45592b92ef4abd97)
+
+running 2 tests
+REAL_RECOVERY_ENTRY conflict=false source=34cbdc284db34b1e20f0957bacd0a252a4e86e12 retained=5cadc6828dfdd396e7ffc58d36498a9b0bfe85b9
+SOURCE_RETENTION_OWNER group=37226 start=15071084 session=36815 root=/tmp/.tmpYhZ874/real-recovery
+{"bytes_removed":0,"errors":0,"event":"temp_pack_sweep","files_kept_open":0,"files_removed":0,"max_age_secs":3600,"pools_scanned":0,"staging_directories_removed":0,"trigger":"start"}
+REAL_RECOVERY admission_status=200 OK refusal=None
+REAL_RECOVERY_ENTRY task=e3b7c8c6-5128-4243-b634-943f39962fcf predecessor=70595841-4a9b-5dfa-8be8-b5c0adaa5125 target=a694cca8e71ea0b368c21037f8a464d814eacc85 original_handle=231d9cfb-56a4-4977-a34d-625aec96dd80
+REAL_RECOVERY original_report=3d1aff55-caa7-42eb-8625-e9bfd980d902 unpublished=AutoSettlement { report_id: 3d1aff55-caa7-42eb-8625-e9bfd980d902, disposition: ReworkRequired, reason: Some("delivery_unpublished"), operation_id: None, dispatch_count: 0, next_graph_check_at_ms: None, evidence: Object {"accepted": Object {"cancelled": Bool(false), "current_report_head": Bool(true), "holds_task": Bool(true), "revoked": Bool(false), "stopped": Bool(true)}, "checks": Array [], "delivery": Object {"policy": String("required"), "state": String("unpublished")}, "policy": Object {"digest": String("f1b6209299a2cdd819b918f91e8f9d7039521ebf02d22aeb3d2f1e80f129701f"), "id": String("native-test-policy"), "version": String("1")}, "policy_actor": String("aq.settlement.default-policy@1"), "report": Object {"digest": String("5d4d4b8a4ed18bb8beea08ba9f1d2f507bba9afe721b0ed6ec79963d9e7859e7"), "id": String("aq.result-record/3d1aff55-caa7-42eb-8625-e9bfd980d902"), "version": String("1")}, "source": Object {"changed": Bool(true), "checkpoint": String("5cadc6828dfdd396e7ffc58d36498a9b0bfe85b9"), "operation_id": String("ced672e3-fd51-4f47-bee8-224deb9e52d5")}} }
+REAL_RECOVERY admission_status=200 OK refusal=None
+REAL_RECOVERY conflict=false task=e3b7c8c6-5128-4243-b634-943f39962fcf source=34cbdc284db34b1e20f0957bacd0a252a4e86e12 retained=5cadc6828dfdd396e7ffc58d36498a9b0bfe85b9 target=a694cca8e71ea0b368c21037f8a464d814eacc85 predecessor=70595841-4a9b-5dfa-8be8-b5c0adaa5125 original_report=3d1aff55-caa7-42eb-8625-e9bfd980d902 operation=715f56b7-c70a-4041-abd0-0ff71285ccf3 integration_attempt=8e5aabf0-14d4-56f8-8596-604f639dacf5
+
+thread 'native_offers::retained_real_git::supervisor_recovers_retained_patch_and_fast_forwards_once' (37153) panicked at crates/aq-server/tests/it_native/native_offers/../../support/actual_git_owner.rs:31:5:
+To /tmp/.tmpYhZ874/remote.git
+ ! [rejected]        HEAD -> saved (non-fast-forward)
+error: failed to push some refs to '/tmp/.tmpYhZ874/remote.git'
+hint: Updates were rejected because a pushed branch tip is behind its remote
+hint: counterpart. If you want to integrate the remote changes, use 'git pull'
+hint: before pushing again.
+hint: See the 'Note about fast-forwards' in 'git push --help' for details.
+
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+SOURCE_RETENTION_OWNER_DRAINED group=37226
+test native_offers::retained_real_git::supervisor_recovers_retained_patch_and_fast_forwards_once ... FAILED
+REAL_RECOVERY_ENTRY conflict=true source=7e33a417f8629ec25b4e4c342db9fa49568b1217 retained=254143cb0841b4467cdbd6faec799b545d52cc23
+SOURCE_RETENTION_OWNER group=37657 start=15072110 session=36815 root=/tmp/.tmpIDKHvZ/real-recovery
+{"bytes_removed":0,"errors":0,"event":"temp_pack_sweep","files_kept_open":0,"files_removed":0,"max_age_secs":3600,"pools_scanned":0,"staging_directories_removed":0,"trigger":"start"}
+REAL_RECOVERY admission_status=200 OK refusal=None
+REAL_RECOVERY_ENTRY task=7e2639b6-abd7-41fd-bd51-061a8d803240 predecessor=c4b2eec6-21d9-5ff5-b1fb-618d175eef0d target=c4b9aa373989088934bd47f62aac43dce32247ce original_handle=2910cc55-9be1-4e7a-8e16-592dff3a40ea
+REAL_RECOVERY original_report=c7235215-3db5-46fd-b088-cf24563b4435 unpublished=AutoSettlement { report_id: c7235215-3db5-46fd-b088-cf24563b4435, disposition: ReworkRequired, reason: Some("delivery_unpublished"), operation_id: None, dispatch_count: 0, next_graph_check_at_ms: None, evidence: Object {"accepted": Object {"cancelled": Bool(false), "current_report_head": Bool(true), "holds_task": Bool(true), "revoked": Bool(false), "stopped": Bool(true)}, "checks": Array [], "delivery": Object {"policy": String("required"), "state": String("unpublished")}, "policy": Object {"digest": String("f1b6209299a2cdd819b918f91e8f9d7039521ebf02d22aeb3d2f1e80f129701f"), "id": String("native-test-policy"), "version": String("1")}, "policy_actor": String("aq.settlement.default-policy@1"), "report": Object {"digest": String("ba4155e8199bd95db20ee0162251199afebc724b090c4df70e305b429128cdd7"), "id": String("aq.result-record/c7235215-3db5-46fd-b088-cf24563b4435"), "version": String("1")}, "source": Object {"changed": Bool(true), "checkpoint": String("254143cb0841b4467cdbd6faec799b545d52cc23"), "operation_id": String("0a1999d8-69d1-443f-91ca-73731d8fa1ba")}} }
+REAL_RECOVERY admission_status=200 OK refusal=None
+REAL_RECOVERY conflict=true task=7e2639b6-abd7-41fd-bd51-061a8d803240 source=7e33a417f8629ec25b4e4c342db9fa49568b1217 retained=254143cb0841b4467cdbd6faec799b545d52cc23 target=c4b9aa373989088934bd47f62aac43dce32247ce predecessor=c4b2eec6-21d9-5ff5-b1fb-618d175eef0d original_report=c7235215-3db5-46fd-b088-cf24563b4435 operation=33fc0702-d86d-4a14-a0d4-9124775057fd integration_attempt=0f6223a7-5585-56d3-af94-b78e47b83ac2
+REAL_RECOVERY conflict_report=e3b2a46f-7fc6-492b-bef6-d15a7cf2dfa6 supervisor={"coverage":"recorded_legacy_native_only","items":[{"attempt_id":"0f6223a7-5585-56d3-af94-b78e47b83ac2","conclusion":"Outcome: blocked; conflict in source; original retained implementation preserved","current_report_head":true,"head_report_id":"e3b2a46f-7fc6-492b-bef6-d15a7cf2dfa6","pending_effect_ids":[],"process_outcome":"failed","project_id":"00000000-0000-0000-0000-000000000001","recorded_at_ms":1797789430376,"report_id":"e3b2a46f-7fc6-492b-bef6-d15a7cf2dfa6","repository_id":"00000000-0000-0000-0000-000000000002","revision":"57bd49470ced225b72edef82cbc41931e28f8ed41b4f2125a99bd8a943034a6d","source_base":{"format":"sha1","hex":"c4b9aa373989088934bd47f62aac43dce32247ce"},"source_receipt_ids":["ec57e696-6151-43cc-bde5-23577ea373ee"],"supersedes":null,"task_id":"7e2639b6-abd7-41fd-bd51-061a8d803240"}],"next_after":null,"schema_version":1,"server_time_ms":1797789431968}
+SOURCE_RETENTION_OWNER_DRAINED group=37657
+test native_offers::retained_real_git::supervisor_recovery_conflict_preserves_original_and_main ... ok
+
+failures:
+
+failures:
+    native_offers::retained_real_git::supervisor_recovers_retained_patch_and_fast_forwards_once
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 544 filtered out; finished in 24.54s
+
+error: test failed, to rerun pass `-p aq-server --test it_native`

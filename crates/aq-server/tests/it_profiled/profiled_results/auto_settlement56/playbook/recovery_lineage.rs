@@ -8,7 +8,12 @@ use super::*;
 use aq_delivery::result_guard::ACTORLESS_LINEAGE;
 
 /// Copy the fixture's launched attempt as an earlier launch of the same task.
-async fn earlier_launch(tx: &mut sqlx::PgConnection, attempt: Uuid, prior: Uuid, before: i64) {
+pub(super) async fn earlier_launch(
+    tx: &mut sqlx::PgConnection,
+    attempt: Uuid,
+    prior: Uuid,
+    before: i64,
+) {
     sqlx::query("INSERT INTO execution_attempts(attempt_id,task_id,node_id,offer_id,session_id,kind,state,holds_task)
         SELECT $2,task_id,node_id,$3,$4,kind,state,false FROM execution_attempts WHERE attempt_id=$1")
         .bind(attempt).bind(prior).bind(Uuid::new_v4()).bind(Uuid::new_v4())

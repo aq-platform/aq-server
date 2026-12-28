@@ -44,6 +44,7 @@ impl Fixture {
             revision: "report-revision".into(),
             head,
             checkpoint: None,
+            pin_candidate: None,
         };
         let watcher = Watcher {
             required_suite: "required-ci-v1".into(),

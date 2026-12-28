@@ -47,9 +47,9 @@ async fn hierarchy_of(s: &AppState, w: Uuid, id: Uuid, raw: &Value) -> Result<(V
     Ok((found.blocking, found.complete))
 }
 
-/// Graph's aggregate of the task's blockers, which a truncated Context cannot
-/// give. None when the read fails or answers inconsistently, so the caller
-/// falls back to reporting the truncation.
+/// Graph's aggregate includes cross-project blockers absent from local Context.
+/// None when the read fails or answers inconsistently, so the caller falls back
+/// to the Context's coverage.
 async fn blocker_summary(s: &AppState, w: Uuid, id: Uuid) -> Option<aq_human_work::BlockerSummary> {
     let query = [("limit".to_owned(), "200".to_owned())];
     let path = format!("/v1/workspaces/{w}/nodes/{id}/readiness");
@@ -61,6 +61,43 @@ async fn blocker_summary(s: &AppState, w: Uuid, id: Uuid) -> Option<aq_human_wor
         .ok()
         .filter(|v| contract::upstream_valid("ReadinessSummary", v))?;
     aq_human_work::BlockerSummary::parse(&raw)
+}
+
+/// Adds the task's cross-project blockers to `blockers`, or settles the row
+/// already there for the same prerequisite. False when the read fails or a
+/// blocker is unnamed, so the readiness is not complete.
+async fn cross_project_blockers(
+    s: &AppState,
+    (w, p, id): (Uuid, Uuid, Uuid),
+    blockers: &mut Vec<Value>,
+) -> bool {
+    let Ok(graph) = runtime(s) else {
+        return false;
+    };
+    let edges = graph
+        .cross_project_blockers((w, p, id), s.clock.as_ref())
+        .await;
+    let edges = match edges {
+        Ok(edges) => edges,
+        Err(e) => {
+            tracing::warn!(task = %id, error = %e, "cross-project blockers unavailable");
+            return false;
+        }
+    };
+    let mut complete = true;
+    for edge in edges {
+        let Some(blocker) = edge.blocker_id else {
+            complete = false;
+            continue;
+        };
+        let row = edge.blocker();
+        match blockers.iter().position(|b| b["id"] == json!(blocker)) {
+            Some(known) => blockers[known] = row,
+            None if blockers.len() < MAX_BLOCKERS => blockers.push(row),
+            None => complete = false,
+        }
+    }
+    complete
 }
 
 struct TaskWork<'a> {
@@ -100,12 +137,13 @@ impl TaskWork<'_> {
         h: &mut aq_machine_control::holds::Current,
     ) -> Result<()> {
         let current = self.record.revision;
-        let pinned = aq_profiled_state::replacement_sql::predecessor_project_revision(
-            self.pool,
-            h.attempt_id,
-        )
-        .await
-        .map_err(|_| unavailable())?;
+        let Some(attempt) = h.attempt_id else {
+            return Ok(());
+        };
+        let pinned =
+            aq_profiled_state::replacement_sql::predecessor_project_revision(self.pool, attempt)
+                .await
+                .map_err(|_| unavailable())?;
         if pinned == Some(current) {
             return Ok(());
         }
@@ -131,12 +169,8 @@ impl TaskWork<'_> {
         }
     }
     async fn offer_hold(&self, open: bool, execution: &Value, raw: &Value) -> Option<Value> {
-        if !open || !crate::role_settings::tables(self.state) {
+        if !open || !execution.is_null() || !crate::role_settings::tables(self.state) {
             return None;
-        }
-        if !execution.is_null() {
-            let reason = aq_role_settings::refusals::shown(self.pool, self.id).await?;
-            return (reason["code"] == "policy_retry_input_missing").then_some(reason);
         }
         if let Err(error) =
             super::offer_waits::refresh(self.state, &self.record.binding, self.id, raw).await
@@ -310,15 +344,14 @@ impl TaskWork<'_> {
         let root = node(&raw["node"], w, "task")?;
         let mut complete = !raw["truncated"].as_bool().ok_or_else(unavailable)?;
         let mut blockers = aq_human_work::blockers(&raw, id).ok_or_else(unavailable)?;
-        // A bounded Context cannot show every blocker; Graph's aggregate can.
-        let summary = match complete {
-            true => None,
-            false => blocker_summary(s, w, id).await,
-        };
+        // Local Context can be complete while cross-project blockers are absent.
+        let summary = blocker_summary(s, w, id).await;
         if let Some(summary) = &summary {
             blockers = summary.settle(blockers, MAX_BLOCKERS);
             complete = true;
         }
+        // Graph's aggregate can leave out cross-project blockers too.
+        complete &= cross_project_blockers(s, (w, p, id), &mut blockers).await;
         let execution = executions(pool, p, &[id])
             .await?
             .pop()
@@ -335,7 +368,12 @@ impl TaskWork<'_> {
             None
         };
         let role_hold = task.role_hold(&raw["node"]).await?;
-        let offer_hold = task.offer_hold(open, &execution, &raw).await;
+        let (offer_hold, node_refusal) = match task.offer_hold(open, &execution, &raw).await {
+            Some(reason) if reason["code"] == "node_opencode_route_unavailable" => {
+                (None, Some(reason))
+            }
+            other => (other, None),
+        };
         #[cfg(feature = "project_environments")]
         let (offer_hold, previous) = match offer_hold {
             Some(reason)
@@ -389,12 +427,6 @@ impl TaskWork<'_> {
         let owner_retry_operation = owner_retry
             .as_ref()
             .and_then(|reason| reason["operation_id"].as_str()?.parse::<Uuid>().ok());
-        let retry_custody = if open && hold.is_none() {
-            crate::profiled_execution::policy_retry::work_reason(pool, self.record, id, &raw)
-                .await?
-        } else {
-            None
-        };
         let delivery_holds = crate::delivery_holds::inspect(s, p, id).await?;
         let admission = delivery_holds
             .iter()
@@ -412,8 +444,19 @@ impl TaskWork<'_> {
                     "wake_condition": hold["release_condition"],
                 })
             });
+        // Task daa6cfd5: a merge-gate withdrawal from the merge queue that
+        // AQ made, which GitHub reports as manual like a supervisor dequeue.
+        let withdrawals = if open {
+            let mut conn = pool.acquire().await.map_err(crate::error::db)?;
+            aq_delivery::queue_withdrawals::open(&mut conn, id)
+                .await
+                .map_err(crate::error::db)?
+        } else {
+            Vec::new()
+        };
         let held = held
             .into_iter()
+            .chain(withdrawals)
             .chain(admission)
             .chain(owner_question)
             .chain(workspace_wait)
@@ -423,8 +466,6 @@ impl TaskWork<'_> {
             .chain(role_hold)
             .chain(offer_hold)
             .chain(graph_wait)
-            .chain(retry_custody)
-            .chain(aq_human_work::launch_retry_wait(pool, id, (s.clock)().timestamp_millis()).await)
             .chain(owner_retry.filter(|reason| {
                 !supervised_recovery_available
                     || reason["code"] != "owner_retry_evidence_wait_expired"
@@ -473,6 +514,13 @@ impl TaskWork<'_> {
         )
         .await
         .map_err(|_| unavailable())?;
+        // A prior poll on one node cannot override live admission for the task.
+        if readiness["state"] == "ready"
+            && let Some(reason) = node_refusal
+        {
+            readiness["state"] = json!("held");
+            readiness["reasons"] = json!([reason]);
+        }
         #[cfg(feature = "project_environments")]
         if readiness["state"] == "ready"
             && crate::role_settings::tables(s)
@@ -488,6 +536,9 @@ impl TaskWork<'_> {
                 };
             readiness["reasons"] = json!([reason]);
         }
+        if open && let Some(decision) = super::admission::latest_decision(s, pool, id).await? {
+            readiness["poll_decision"] = json!(decision);
+        }
         if open
             && supervised_recovery_available
             && let Some(recovery) = aq_human_work::recovery::read(pool, p, id, now_ms, &readiness)
@@ -495,6 +546,13 @@ impl TaskWork<'_> {
                 .map_err(crate::error::db)?
         {
             readiness["recovery"] = recovery;
+        }
+        if readiness["state"] == "held"
+            && let Some(reasons) = readiness["reasons"].as_array_mut()
+        {
+            for reason in reasons {
+                aq_human_work::hold_labels::describe(reason);
+            }
         }
         Ok(Assessed {
             raw,
@@ -538,12 +596,23 @@ pub(super) async fn work(
     let parent = parent(&raw, w, id)?;
     let mut data = json!({"task_id":id,"task_state":root["task_state"],"version":root["version"],
         "readiness":readiness,"parent":parent,"execution":execution});
+    if let Ok(evidence) = crate::recovery_repairs::evidence(&r.pool, p, id).await
+        && !evidence.is_empty()
+    {
+        data["recovery_evidence"] = json!(evidence);
+    }
     let capture_policy = crate::milestones::policy(&r.pool, p, id).await?;
     data["milestone"] = json!(capture_policy.is_some());
     data["capture_policy"] = json!(capture_policy);
     if !delivery_holds.is_empty() {
         data["delivery_holds"] = json!(delivery_holds);
     }
+    let mut conn = r.pool.acquire().await.map_err(crate::error::db)?;
+    let closure = aq_profiled_state::replacement_sql::early_closure(&mut conn, (None, Some(id)));
+    if let Some(closure) = closure.await.map_err(|_| AppError::Internal)? {
+        data["last_closure"] = closure;
+    }
+    drop(conn);
     data["workspace_services"] = crate::task_workspace_resume::service_status(&s, p, id).await?;
     crate::role_settings::show(&mut data, &raw["node"], &a.record.binding.default_role);
     aq_human_work::show_no_change_settlement(&mut data, &r.pool, id).await;
@@ -744,28 +813,73 @@ pub(super) async fn list_readiness(
 ) -> Result<std::collections::HashMap<Uuid, (Value, Option<Value>)>> {
     use futures_util::{StreamExt, TryStreamExt};
     // Boxed as Send futures: a stream of borrowing closures is not provably Send in a handler.
-    type One<'a> = std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<(Uuid, (Value, Option<Value>))>> + Send + 'a>,
-    >;
+    type One<'a> =
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<ListRow>> + Send + 'a>>;
     let reads: Vec<One<'_>> = tasks
         .into_iter()
         .map(|t| Box::pin(list_one(s, pool, requested, t)) as One<'_>)
         .collect();
-    futures_util::stream::iter(reads)
+    let rows: Vec<_> = futures_util::stream::iter(reads)
         .buffer_unordered(LIST_CONCURRENCY)
         .try_collect()
-        .await
+        .await?;
+    let mut found = std::collections::HashMap::with_capacity(rows.len());
+    let mut held = Vec::new();
+    for (id, readiness, node, subject) in rows {
+        found.insert(id, (readiness, node));
+        held.extend(subject);
+    }
+    if !held.is_empty() {
+        let query = sqlx::query_as::<_, (Uuid, Uuid, Uuid, i64, String)>(include_str!(
+            "work/merge_queue.sql"
+        ))
+        .bind(Value::Array(held))
+        .bind(stamp(s))
+        .fetch_all(pool);
+        if let Ok(result) = tokio::time::timeout(Duration::from_millis(500), query).await
+            && let Ok(entries) = result
+                .inspect_err(|error| tracing::debug!(%error,"Work queue observations unavailable"))
+        {
+            for (task, attempt, report, until, code) in entries {
+                if let Some((readiness, _)) = found.get_mut(&task)
+                    && let Some(reasons) = readiness["reasons"].as_array()
+                    && aq_human_work::hold_observation::workspace_approval(
+                        reasons,
+                        Some(attempt),
+                        Some(report),
+                    )
+                    .is_none()
+                {
+                    let field = if code == "merge_queued" {
+                        "merge_queued_until_ms"
+                    } else {
+                        "awaiting_checks_until_ms"
+                    };
+                    readiness[field] = json!(until);
+                }
+            }
+        }
+    }
+    Ok(found)
 }
 
-async fn list_one(
-    s: &AppState,
-    pool: &PgPool,
-    requested: i64,
-    t: ListTask<'_>,
-) -> Result<(Uuid, (Value, Option<Value>))> {
+type ListRow = (Uuid, Value, Option<Value>, Option<Value>);
+
+async fn list_one(s: &AppState, pool: &PgPool, requested: i64, t: ListTask<'_>) -> Result<ListRow> {
     let mut node = None;
+    let mut subject = None;
     let readiness = if t.task_state == "active" {
         let assessed = assess(s, pool, t.record, requested, t.id).await?;
+        if assessed.readiness["state"] == "held"
+            && let Some(attempt) = assessed.execution["attempt_id"].as_str()
+        {
+            let b = &t.record.binding;
+            subject = Some(
+                json!({"task": t.id, "attempt": attempt, "project": b.project_id,
+                "workspace": b.graph_workspace_id, "repository": b.repository_id,
+                "generation": b.repository_binding_generation, "version": assessed.root["version"]}),
+            );
+        }
         node = Some(assessed.raw["node"].clone());
         assessed.readiness
     } else {
@@ -779,5 +893,5 @@ async fn list_one(
     if aq_human_work::list_states::state(&readiness).is_none() {
         return Err(unavailable());
     }
-    Ok((t.id, (readiness, node)))
+    Ok((t.id, readiness, node, subject))
 }

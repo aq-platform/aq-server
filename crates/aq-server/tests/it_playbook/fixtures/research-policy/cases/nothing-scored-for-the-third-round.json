@@ -1,0 +1,108 @@
+{
+  "name": "nothing-scored-for-the-third-round",
+  "situation": "No run was scored, the third round in a row without a better score: the loop stops",
+  "start": {
+    "kind": "event",
+    "event": "aq.research.round_started",
+    "payload": {
+      "project": "11111111-1111-4111-8111-111111111111",
+      "loop": "22222222-2222-4222-8222-222222222222",
+      "round": 1,
+      "best_score": null,
+      "best_task": null,
+      "rounds_since_improvement": 0
+    },
+    "correlation": {}
+  },
+  "returns": {
+    "research.batch.start": [
+      {
+        "outcome": "finished",
+        "output": {
+          "batch": "33333333-3333-4333-8333-000000000001",
+          "tasks": 1,
+          "dropped": 0,
+          "finished": 1,
+          "failed": 0,
+          "cancelled": 0,
+          "unscored": 0,
+          "top": [],
+          "round": 1,
+          "best_score": null,
+          "best_task": null,
+          "rounds_since_improvement": 0
+        }
+      },
+      {
+        "outcome": "finished",
+        "output": {
+          "batch": "33333333-3333-4333-8333-000000000002",
+          "tasks": 1,
+          "dropped": 0,
+          "finished": 0,
+          "failed": 1,
+          "cancelled": 0,
+          "unscored": 1,
+          "top": [],
+          "round": 1,
+          "best_score": null,
+          "best_task": null,
+          "rounds_since_improvement": 3
+        }
+      }
+    ],
+    "research.loop.stop": [
+      {
+        "outcome": "stopped",
+        "output": {}
+      }
+    ]
+  },
+  "expect": {
+    "outcome": "stalled",
+    "calls": [
+      {
+        "command": "research.batch.start",
+        "input": {
+          "loop": "22222222-2222-4222-8222-222222222222",
+          "batch": "plan",
+          "stage": "plan",
+          "run": {
+            "title": "Plan this round's parser experiments",
+            "body": "Read the parser, bench/parse.rs and the results of earlier rounds. List up to 20 ideas that could make parsing faster. Write them as {\"items\": [\"<idea>\", ...]} to .aq/research/output.json, commit and push it.",
+            "acceptance_criteria": "The pushed commit has .aq/research/output.json with an items array of at most 20 ideas."
+          },
+          "deadline_ms": 3600000
+        }
+      },
+      {
+        "command": "research.batch.start",
+        "input": {
+          "loop": "22222222-2222-4222-8222-222222222222",
+          "batch": "run",
+          "stage": "run",
+          "run": {
+            "title": "Try: {{item}}",
+            "body": "Try this idea to make the parser faster: {{item}}. Commit the change and push it.",
+            "acceptance_criteria": "The change is pushed and the existing tests pass."
+          },
+          "score": {
+            "title": "Score run {{run_task}}",
+            "body": "Run bench/parse.rs on the pushed result of task {{run_task}} and on main. Write the speed-up over main as {\"score\": <number>} to .aq/research/output.json, commit and push it.",
+            "acceptance_criteria": "The pushed commit has .aq/research/output.json with a numeric score."
+          },
+          "items_from": "33333333-3333-4333-8333-000000000001",
+          "max_items": 20,
+          "deadline_ms": 1800000
+        }
+      },
+      {
+        "command": "research.loop.stop",
+        "input": {
+          "loop": "22222222-2222-4222-8222-222222222222",
+          "reason": "Three rounds in a row without a better score"
+        }
+      }
+    ]
+  }
+}

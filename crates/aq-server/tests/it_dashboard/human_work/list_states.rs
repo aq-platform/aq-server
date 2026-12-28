@@ -112,7 +112,7 @@ impl Fixture {
     }
     /// Every row of a task list read, following its cursors; the project list
     /// when `all` is false, else the all-project list.
-    async fn rows(&self, all: bool, query: &str) -> Vec<Value> {
+    pub(super) async fn rows(&self, all: bool, query: &str) -> Vec<Value> {
         let mut rows = Vec::new();
         let mut cursor: Option<String> = None;
         loop {
@@ -222,7 +222,14 @@ async fn task_lists_show_the_work_readiness_state_counts_filters_and_order() {
         );
         assert_eq!(
             state(t.role_held),
-            (json!("held"), json!({"code":"role_missing"}))
+            (
+                json!("held"),
+                json!({
+                    "code":"role_missing",
+                    "label":"Task role unavailable",
+                    "ends_when":"The hold ends when the role is enabled or the task uses an available role."
+                })
+            )
         );
         assert_eq!(state(t.draft), (json!("draft"), Value::Null));
     }

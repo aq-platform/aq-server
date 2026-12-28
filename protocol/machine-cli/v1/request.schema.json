@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CliUpdateRequest",
+  "type": "object",
+  "properties": {
+    "cli": {
+      "description": "CLI name in the server's compiled harness catalog.",
+      "type": "string"
+    },
+    "operation_id": {
+      "type": "string",
+      "format": "uuid"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "operation_id",
+    "cli"
+  ]
+}

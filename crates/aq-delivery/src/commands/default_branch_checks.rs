@@ -29,7 +29,9 @@ pub struct Observation {
 
 impl Delivery {
     /// Read through the App, record the observation, and roll per-project history.
-    /// A forge failure records nothing; the next sync can try again.
+    /// A forge failure records nothing; the next sync can try again. It is
+    /// [`DeliveryError::Forge`] with GitHub's class and sanitized reason, never
+    /// aq-git transport: this read makes no aq-git call.
     pub async fn observe_default_branch(
         &self,
         pool: &PgPool,
@@ -41,7 +43,7 @@ impl Delivery {
             .github
             .default_branch_checks(&target.github, &target.default_branch)
             .await
-            .map_err(|_| DeliveryError::Transport)?;
+            .map_err(|error| DeliveryError::forge(&error))?;
         record(pool, project, &read, now).await
     }
 }
@@ -86,3 +88,6 @@ pub async fn record(
     tx.commit().await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

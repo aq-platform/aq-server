@@ -140,11 +140,13 @@ WITH pins AS MATERIALIZED (
         WHERE o.subject_id=y.task_id::text AND o.request#>>'{result_ready,result_id}'=r.report_id::text
           AND o.status='running' AND (o.command_name IN ('branch.publish','branch.renumber_migrations')
                                       OR o.command_name LIKE 'pull_request.%')
+          AND NOT EXISTS(SELECT 1 FROM retained_publication_stale_markers s WHERE s.marker_id=o.operation_id)
         UNION ALL
         SELECT q.operation_id FROM retained_publication_redispatch_requests q WHERE q.report_id=r.report_id
           AND NOT EXISTS(SELECT 1 FROM retained_publication_redispatches p WHERE p.authorization_id=q.operation_id)
           AND (q.publication_operation_id IS NOT NULL OR NOT EXISTS(
                SELECT 1 FROM retained_publication_dispatches p WHERE p.report_id=q.report_id))
+          AND NOT EXISTS(SELECT 1 FROM retained_publication_stale_markers s WHERE s.marker_id=q.operation_id)
         ORDER BY id LIMIT 1
     ) publication ON true
     WHERE y.rank <= $3

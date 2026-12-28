@@ -14,6 +14,8 @@ use sqlx::Row;
 use std::sync::{Arc, atomic::Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use uuid::Uuid;
+#[path = "profiled_source/real_git.rs"]
+mod real_git;
 // A named ref never reads `repo.observation` or the
 // configured handle (spec 0016 §4); the test below covers that path.
 #[tokio::test]

@@ -101,8 +101,19 @@ fn refused(reason: &str) -> AppError {
     AppError::Conflict(format!("reviewed delivery refused: {reason}"))
 }
 
+/// The next supported route when no merged pull request carries the exact
+/// retained commit: a change carried with rewritten commits (a repair pull
+/// request) is settled from independent acceptance evidence instead.
+const INDEPENDENT_ROUTE: &str = "when another merged change carries the work with rewritten commits, decide from acceptance evidence with result.delivery.independent.show";
+
 fn delivery_error(error: DeliveryError) -> AppError {
+    use aq_delivery::alternate_integration as alt;
     match error {
+        DeliveryError::InvalidInput(reason)
+            if [alt::NOT_INTEGRATED, alt::NOT_CONTAINED, alt::UNPROVEN].contains(&reason) =>
+        {
+            refused(&format!("{reason}; {INDEPENDENT_ROUTE}"))
+        }
         DeliveryError::InvalidInput(reason) => refused(reason),
         _ => super::merged::error(error),
     }
@@ -237,7 +248,7 @@ async fn identity(
     key: &Key,
     repo: Uuid,
 ) -> Result<(Identity, bool)> {
-    match publication::identity(&mut **tx, key.0, key.1, &key.2, repo).await {
+    match publication::identity(tx, key.0, key.1, &key.2, repo).await {
         Ok(id) => Ok((id, false)),
         Err(DeliveryError::InvalidInput(publication::MISSING_RESULT)) => {
             let r = super::super::results::load_locked(state, tx, key.1).await?;
@@ -255,7 +266,21 @@ async fn eligible(
     managed: bool,
 ) -> Result<RecordedResult> {
     if !managed {
-        return super::merged::eligible(state, tx, id).await.map(|(_, r)| r);
+        let (_, result) = super::merged::eligible(state, tx, id).await?;
+        if crate::task_workspace_delivery::has_scope(
+            state,
+            tx,
+            id.attempt_id,
+            id.project_id,
+            id.task_id,
+        )
+        .await?
+        {
+            return Err(refused(
+                crate::task_workspace_delivery::TARGET_ACCEPTANCE_REQUIRED,
+            ));
+        }
+        return Ok(result);
     }
     let r = super::super::results::load_locked(state, tx, id.report_id).await?;
     if managed_review::identity(tx, &r, id.project_id, id.repository_id, &id.revision).await? != *id
@@ -359,7 +384,7 @@ async fn retain(
     .await?
     {
         return Err(refused(
-            "workspace delivery requires its own target acceptance",
+            crate::task_workspace_delivery::TARGET_ACCEPTANCE_REQUIRED,
         ));
     }
     let superseded = if kind == Kind::Correction {
@@ -542,6 +567,21 @@ async fn safe_first_publication(
     .map_err(db)
 }
 
+/// `id` at the binding generation aq-git accepts for it now: to read and
+/// compare with, never to record (the retained identity keeps its launch's).
+async fn at_current_binding(tx: &mut Transaction<'_, Postgres>, id: &Identity) -> Result<Identity> {
+    Ok(Identity {
+        binding_generation: aq_delivery::binding_refs::current(
+            &mut **tx,
+            id.repository_id,
+            id.binding_generation,
+        )
+        .await
+        .map_err(db)?,
+        ..id.clone()
+    })
+}
+
 async fn freeze(
     state: &AppState,
     tx: &mut Transaction<'_, Postgres>,
@@ -552,6 +592,7 @@ async fn freeze(
 ) -> Result<Frozen> {
     let project = crate::project_bindings::current_locked(tx, id.project_id).await?;
     let binding = project.binding;
+    let id = &at_current_binding(tx, id).await?;
     if !binding.enabled
         || binding.repository_id != id.repository_id
         || binding.repository_binding_generation != id.binding_generation
@@ -587,7 +628,7 @@ async fn freeze(
                 .is_some_and(|p| p.mode == PublicationMode::FastForward && p.target == reference)
         {
             return Err(refused(
-                "the project must fast-forward its onboarded default branch",
+                "the project must fast-forward its onboarded default branch; review a merged pull request with result.delivery.correction.show, or decide from acceptance evidence with result.delivery.independent.show",
             ));
         }
         let scope = Scope::new(
@@ -681,6 +722,11 @@ async fn observe(
     };
     let mut basis = json!({"identity":id,"target":f.target,"project_revision":f.project_revision,
         "assignment_generation":f.assignment_generation,"main_retention_handle":f.retention_handle});
+    // The frozen target proved that only refs changed since this launch.
+    let id = &Identity {
+        binding_generation: f.target.git().binding_generation,
+        ..id.clone()
+    };
     let candidate = if let Some(digest) = &f.criteria_digest {
         let task = super::super::settlement::observe_reviewed_overlap_task(state, r).await?;
         basis["task"] = json!(task);
@@ -751,9 +797,10 @@ pub(crate) async fn alternate_review(
         }
         error => Err(error),
     };
-    let id = match publication::identity(&state.store.pool, project, report, revision, repository)
-        .await
-    {
+    let mut conn = state.store.pool.acquire().await.map_err(db)?;
+    let identified = publication::identity(&mut conn, project, report, revision, repository).await;
+    drop(conn);
+    let id = match identified {
         Ok(id) => id,
         Err(error) => return declined(super::publication::error(error)),
     };

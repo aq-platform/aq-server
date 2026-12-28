@@ -105,14 +105,17 @@ pub struct Retained {
 }
 impl Retained {
     /// The only report of an exact-revision `page`, or `None` when it holds none.
-    pub async fn from_page(
-        db: impl sqlx::PgExecutor<'_>,
-        page: ResultPage,
-    ) -> sqlx::Result<Option<Self>> {
+    pub async fn from_page(db: &sqlx::PgPool, page: ResultPage) -> sqlx::Result<Option<Self>> {
         let Some(item) = page.items.into_iter().next() else {
             return Ok(None);
         };
-        let recorded = result_work::recorded(db, item.report_id).await?;
+        let mut recorded = result_work::recorded(db, item.report_id).await?;
+        if let (Some(repository), Some(launched)) =
+            (recorded.repository_id, recorded.binding_generation)
+        {
+            recorded.binding_generation =
+                Some(crate::binding_refs::current(db, repository, launched).await?);
+        }
         Ok(Some(Self {
             coverage: page.coverage,
             item,

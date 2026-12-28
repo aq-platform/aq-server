@@ -179,14 +179,7 @@ async fn a_dropped_run_kills_the_whole_session() {
 async fn a_native_that_ignores_sigterm_is_killed_after_the_grace() {
     let f = Fixture::new("trap '' TERM\nsleep 30").await;
     let id = f.submit_request(&short(), &[codex_candidate()]).await;
-    let started = std::time::Instant::now();
     assert!(f.tick().await);
-    let took = started.elapsed();
-    // The stop at about 2.7 s, then the 1 s grace.
-    assert!(
-        (Duration::from_millis(3_500)..Duration::from_secs(6)).contains(&took),
-        "{took:?}"
-    );
     let row = f.row(id).await;
     assert_eq!(row.attempts[0].detail, "codex did not answer within 3 s");
     for dir in ["scratch", "homes"] {

@@ -1,0 +1,8 @@
+$ cargo test -p aq-delivery --lib --locked local_integration:: -- --nocapture
+Exit: 0
+
+running 2 tests
+test local_integration::tests::recovery_input_is_complete_bounded_and_check_receipts_cannot_turn_red_green ... ok
+test local_integration::tests::retained_patch_integrates_over_external_main_and_keeps_unrelated_edit ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 278 filtered out; finished in 0.31s

@@ -40,6 +40,12 @@
     },
     {
       "$ref": "#/$defs/Envelope4"
+    },
+    {
+      "$ref": "#/$defs/Envelope5"
+    },
+    {
+      "$ref": "#/$defs/Envelope6"
     }
   ],
   "$defs": {
@@ -482,6 +488,28 @@
         "state"
       ]
     },
+    "DeliveredTask": {
+      "type": "object",
+      "properties": {
+        "completed_at_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "task_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "task_id",
+        "title",
+        "completed_at_ms"
+      ]
+    },
     "Detail": {
       "type": "object",
       "properties": {
@@ -671,6 +699,96 @@
         },
         "data": {
           "$ref": "#/$defs/Detail"
+        },
+        "observation": {
+          "$ref": "#/$defs/Observation"
+        },
+        "pending_operations": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "request_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "scope": {
+          "$ref": "#/$defs/Scope"
+        },
+        "server_time": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "api_version",
+        "request_id",
+        "server_time",
+        "scope",
+        "data",
+        "observation",
+        "pending_operations",
+        "coverage"
+      ]
+    },
+    "Envelope5": {
+      "type": "object",
+      "properties": {
+        "api_version": {
+          "$ref": "#/$defs/ApiVersion"
+        },
+        "coverage": {
+          "$ref": "#/$defs/Coverage"
+        },
+        "data": {
+          "$ref": "#/$defs/HighlightsPage"
+        },
+        "observation": {
+          "$ref": "#/$defs/Observation"
+        },
+        "pending_operations": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "request_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "scope": {
+          "$ref": "#/$defs/Scope"
+        },
+        "server_time": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "api_version",
+        "request_id",
+        "server_time",
+        "scope",
+        "data",
+        "observation",
+        "pending_operations",
+        "coverage"
+      ]
+    },
+    "Envelope6": {
+      "type": "object",
+      "properties": {
+        "api_version": {
+          "$ref": "#/$defs/ApiVersion"
+        },
+        "coverage": {
+          "$ref": "#/$defs/Coverage"
+        },
+        "data": {
+          "$ref": "#/$defs/ProgressPage"
         },
         "observation": {
           "$ref": "#/$defs/Observation"
@@ -1022,6 +1140,150 @@
         }
       ]
     },
+    "HighlightItem": {
+      "description": "One stored card of the Results feed, written once when its work completed.",
+      "type": "object",
+      "properties": {
+        "delivered_at_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "delivered_tasks": {
+          "description": "Titles delivered under the label; empty on a milestone card.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DeliveredTask"
+          }
+        },
+        "demo_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "headline": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "kind": {
+          "$ref": "#/$defs/HighlightKind"
+        },
+        "label": {
+          "description": "The spec label; for a milestone, its first label (all are in `labels`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "media": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/HighlightMedia"
+          }
+        },
+        "project_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "pull_request_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "summary": {
+          "type": "string"
+        },
+        "task_id": {
+          "description": "The milestone task; absent on a spec card.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "id",
+        "project_id",
+        "labels",
+        "headline",
+        "summary",
+        "media",
+        "delivered_at_ms",
+        "delivered_tasks"
+      ]
+    },
+    "HighlightKind": {
+      "description": "What a highlight card celebrates: one milestone task, or every task of a\nspec label delivered.",
+      "type": "string",
+      "enum": [
+        "milestone",
+        "spec_completed"
+      ]
+    },
+    "HighlightMedia": {
+      "description": "A retained result artifact; its bytes come from the owner media routes.",
+      "type": "object",
+      "properties": {
+        "artifact_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "kind": {
+          "$ref": "#/$defs/HighlightMediaKind"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "artifact_id",
+        "digest",
+        "kind"
+      ]
+    },
+    "HighlightMediaKind": {
+      "type": "string",
+      "enum": [
+        "image",
+        "video"
+      ]
+    },
+    "HighlightsPage": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/HighlightItem"
+          }
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "items"
+      ]
+    },
     "ObjectFormat": {
       "type": "string",
       "enum": [
@@ -1081,6 +1343,71 @@
         "cancelled",
         "expired",
         "unknown"
+      ]
+    },
+    "ProgressEntry": {
+      "description": "Progress of one spec (project + label). Canceled tasks are left out; tasks\nwithout an estimate count in the task numbers only.",
+      "type": "object",
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "points_completed": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "points_total": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "project_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "recent": {
+          "description": "The newest five completed tasks, newest first.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DeliveredTask"
+          }
+        },
+        "tasks_completed": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "tasks_total": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "project_id",
+        "label",
+        "tasks_completed",
+        "tasks_total",
+        "points_completed",
+        "points_total",
+        "recent"
+      ]
+    },
+    "ProgressPage": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ProgressEntry"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "items"
       ]
     },
     "Quality": {

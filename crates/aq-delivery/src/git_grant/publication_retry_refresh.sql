@@ -14,9 +14,10 @@ SELECT EXISTS (
       AND (i.project_revision = b.revision OR (
         i.project_revision < b.revision
         AND (approved.record->'binding') - ARRAY['allowed_node_ids', 'allow_enrolled_nodes',
-          'allowed_worker_groups', 'allowed_environments']
+          'allowed_worker_groups', 'allowed_environments', 'repository_binding_generation']
           = b.binding - ARRAY['allowed_node_ids', 'allow_enrolled_nodes',
-          'allowed_worker_groups', 'allowed_environments']
+          'allowed_worker_groups', 'allowed_environments', 'repository_binding_generation']
+        AND {same_approval}
         AND (approved.record#>'{binding,allowed_environments}' IS NOT DISTINCT FROM b.binding->'allowed_environments'
           OR (jsonb_typeof(approved.record#>'{binding,allowed_environments}') = 'array'
             AND jsonb_typeof(b.binding->'allowed_environments') = 'array'
@@ -24,7 +25,7 @@ SELECT EXISTS (
       ))
       AND i.released_at IS NOT NULL
       AND p.head = $2 AND g.repository_id = ($3::jsonb->>'repository_id')::uuid AND p.task_ref = $6 AND g.task_ref = $6
-      AND l.execution_spec#>>'{source,repository_binding_generation}' = $3::jsonb->>'binding_generation'
+      AND {same_launch}
       AND s.disposition = 'rework_required' AND s.reason = 'branch_publication_rejected'
       AND s.evidence->>'decided_by' = 'owner_publication_retry'
       AND s.evidence->>'owner_operation_id' = i.operation_id::text

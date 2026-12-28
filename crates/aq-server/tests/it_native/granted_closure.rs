@@ -1129,3 +1129,187 @@ async fn closure_service_provisioning_is_recorded_and_shown_for_the_attempt() {
     }
     assert!(shown["recorded_at_ms"].as_i64().unwrap() > 0);
 }
+
+/// A launch the worker refused before its harness started because a required
+/// service was unavailable proves nonstart through its recorded service
+/// evidence: the closure settles as not started with quiescent effects, even
+/// though its host proof alone (a reaped process) would keep it for an operator.
+#[tokio::test]
+async fn a_closure_refused_for_a_required_service_settles_as_never_started() {
+    use aq_admission::granted_closure::{DriverIntent, HostStoppedProof, StoppedObservation};
+    use aq_server::profiled_execution::closure::settlement::{self, ClosureSettlement};
+    use serde_json::json;
+    let c = closure::setup().await;
+    let mut r = request(&c).await;
+    let running = started(&r, c.request.journal_revision).observation;
+    let intent = DriverIntent {
+        binding: r.binding.clone(),
+        grant_id: r.grant_id,
+        guardian_id: r.guardian_id,
+        reservation_id: r.reservation_id,
+        host: running.guardian.intent.clone(),
+        journal: JournalCheckpoint {
+            revision: c.request.journal_revision + 1,
+            digest: Digest::of(b"synthetic persisted prehook launch intent"),
+        },
+    };
+    let proof = HostStoppedProof {
+        observation: StoppedObservation {
+            guardian: running.guardian,
+            phase: aq_admission::stopped::StoppedPhase::Stopped,
+            pane: None,
+            permit_sequence: 1,
+            permit_deadline_boot_ms: 100,
+            observed_boot_ms: 101,
+            reaped_count: 1,
+            kernel_wait_echild: true,
+            root_status: None,
+            stop_reason: None,
+        },
+    };
+    r.journal.revision = c.request.journal_revision + 2;
+    r.evidence = Evidence::HostStopped {
+        driver_intent: Box::new(intent),
+        proof_digest: proof.digest().unwrap(),
+        proof,
+    };
+    r.validate().unwrap();
+    assert!(!r.evidence.proves_never_started());
+    let p = policy(&c, &r, 1).await;
+    let mut document = json!(r);
+    document["service_provisioning"] = json!({
+        "workspace_required": true, "backend": "docker_local",
+        "services": [{"service":"postgres","status":"unavailable",
+            "reason":"required_service_unavailable",
+            "detail":"required PostgreSQL service was unavailable"}]
+    });
+    let (status, bytes) = post_document(&c, p, document).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    let state = &c.case.env.env.state;
+    let attempt = r.binding.attempt_id;
+    let settled = settlement::settle_and_release(state, attempt, None)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            settled,
+            ClosureSettlement::Settled | ClosureSettlement::Released
+        ),
+        "{settled:?}"
+    );
+    let hot: serde_json::Value =
+        sqlx::query_scalar("SELECT state FROM profiled_authority_hot WHERE attempt_id=$1")
+            .bind(attempt)
+            .fetch_one(&c.case.env.env.pool)
+            .await
+            .unwrap();
+    assert_eq!(hot["stop"]["kind"], "not_started", "{hot}");
+    assert_eq!(hot["effects"]["kind"], "quiescent", "{hot}");
+    assert_eq!(hot["retention"]["kind"], "retained", "{hot}");
+}
+
+/// Self-repair R12: a launch the worker closes after the grant carries the worker's own
+/// error to the closure's settlement and to `task.work`; it counts toward the same bound as
+/// a never-granted offer, and that hold's comment lists the distinct errors.
+#[tokio::test]
+async fn a_closed_granted_launch_carries_the_workers_error_and_counts_toward_the_bound() {
+    use aq_server::profiled_execution::{closure::settlement, no_grant};
+    use serde_json::{Value, json};
+    let mut c = closure::setup().await;
+    let r = request(&c).await;
+    common::native_offer::pin_policy(&mut c.case, |d| d.max_never_granted_offers = 1).await;
+    let (state, pool) = (&c.case.env.env.state, &c.case.env.env.pool);
+    let attempt = r.binding.attempt_id;
+    // The worker says why before it closes the launch. The attempt is granted, so the
+    // report closes nothing: its launch closure still owns it.
+    let body = json!({"attempt_id": attempt, "stage": "launch",
+        "error": "guardian exited before identity"});
+    let reply = common::native_offer::post(
+        state,
+        &c.case.env.env.credential,
+        "/v2/worker/launch-failure",
+        serde_json::to_vec(&body).unwrap(),
+    )
+    .await;
+    assert_eq!(reply.status(), 200);
+    let reply: Value =
+        serde_json::from_slice(&reply.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        (&reply["reason"], &reply["changed"]),
+        (&json!("launch_error"), &json!(true))
+    );
+    let never_granted: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM profiled_never_granted_closures WHERE attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(never_granted, 0);
+    let p = policy(&c, &r, 1).await;
+    let (status, bytes) = post(&c, p, &r).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    let settled = settlement::settle_and_release(state, attempt, None)
+        .await
+        .unwrap();
+    // The failed launch is released, so its node is free; the bound stops the next offer.
+    assert!(
+        matches!(settled, settlement::ClosureSettlement::Released),
+        "{settled:?}"
+    );
+    // The closure's settlement names the worker's error on the pair's launch health ...
+    let error: String = sqlx::query_scalar(
+        "SELECT last_error FROM node_harness_launch_health WHERE last_attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        error,
+        "launch_closed: launch: guardian exited before identity"
+    );
+    // ... and task.work shows it as the attempt's closure.
+    let task: Uuid =
+        sqlx::query_scalar("SELECT task_id FROM execution_attempts WHERE attempt_id=$1")
+            .bind(attempt)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    let shown = aq_profiled_state::replacement_sql::early_closure(&mut conn, (None, Some(task)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(shown["reason"], "launch_closed");
+    assert_eq!(shown["detail"], "launch: guardian exited before identity");
+    // One failed launch after a grant reaches the bound of one, as a never-granted offer would.
+    let counts = no_grant::attempt_counts(pool, task).await.unwrap();
+    assert_eq!((counts.never_granted, counts.launch_failures), (0, 1));
+    assert!(counts.never_granted_bound_exhausted());
+    let errors = aq_machine_control::attempts::launch_errors(&mut conn, task, 5)
+        .await
+        .unwrap();
+    assert_eq!(
+        errors,
+        ["launch_closed: launch: guardian exited before identity"]
+    );
+    drop(conn);
+    // The poll holds the task at the bound, and the hold's comment lists what failed.
+    let (status, body) = common::native_offer::poll(&c.case).await;
+    common::native_offer::assembled(&c.case).await;
+    assert_eq!(status, 200, "{body}");
+    let comment: String = sqlx::query_scalar(
+        "SELECT comment_body FROM task_holds WHERE task_id=$1 AND reason='never_granted_retry_bound_exhausted'",
+    )
+    .bind(task)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(
+        comment.ends_with(
+            " Distinct launch errors, newest first: (1) launch_closed: launch: guardian exited before identity"
+        ),
+        "{comment}"
+    );
+}

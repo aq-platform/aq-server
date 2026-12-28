@@ -1,4 +1,5 @@
 use super::{Git, Row};
+use crate::{offer_source::lfs, source_checks::Repository};
 use serde_json::{Value, json};
 use std::ops::ControlFlow;
 
@@ -172,15 +173,65 @@ impl Transition {
     }
     pub fn tree(reply: Git) -> Self {
         Self::read(reply, |v| {
-            let entries = v["entries"]
-                .as_array()
-                .map(Vec::as_slice)
-                .unwrap_or_default();
+            let Some(entries) = v["entries"].as_array().filter(|_| v["truncated"] == false) else {
+                return Self::retry(
+                    "source_tree_incomplete",
+                    "repository tree check was incomplete",
+                );
+            };
             match tree_refusal(entries) {
                 Some((reason, message)) => Self::unsupported(reason, &message),
                 None => Self::Checked,
             }
         })
+    }
+
+    /// A classified tree is complete for this exact retained commit. Legacy
+    /// peers still use the checkout profile precheck.
+    pub fn profile(value: &Value, repo: Repository, head: &str) -> Option<Self> {
+        let invalid = || {
+            Self::retry(
+                "source_profile_mismatch",
+                "aq-git did not verify the retained revision",
+            )
+        };
+        match lfs::profile(value, repo, head) {
+            Err(_) => return Some(invalid()),
+            Ok(Some(refusal)) => {
+                let reason = match refusal.cause {
+                    lfs::ProfileCause::UnsupportedFilter => UnsupportedReason::Gitattributes,
+                    _ => UnsupportedReason::Lfs,
+                };
+                return Some(Self::unsupported(
+                    reason,
+                    &format!("{} at {}", refusal.cause.message(), refusal.path),
+                ));
+            }
+            Ok(None) => {}
+        }
+        let inventory = value.get("source_inventory_v1")?;
+        if inventory["repository_id"] != json!(repo.id)
+            || inventory["binding_generation"] != repo.generation
+            || inventory["checkout_head"] != head
+        {
+            return Some(invalid());
+        }
+        let Some(children) = inventory["submodules"].as_array() else {
+            return Some(invalid());
+        };
+        if !children.is_empty() {
+            return Some(Self::unsupported(
+                UnsupportedReason::Submodules,
+                "repository head contains submodules requiring approved workspace sources",
+            ));
+        }
+        if !inventory["lfs_v1"].is_null()
+            && !serde_json::from_value::<lfs::Descriptor>(inventory["lfs_v1"].clone())
+                .is_ok_and(|descriptor| descriptor.matches(repo, head))
+        {
+            return Some(invalid());
+        }
+        Some(Self::Checked)
     }
 }
 /// Pre-check the retained head's top-level tree against the v1 checkout
@@ -190,9 +241,9 @@ fn tree_refusal(entries: &[Value]) -> Option<(UnsupportedReason, String)> {
         let path = e["path"]["value"].as_str().unwrap_or("");
         let found = if e["mode"] == "160000" || path == ".gitmodules" {
             Some(UnsupportedReason::Submodules)
-        } else if path == ".lfsconfig" {
+        } else if path.rsplit('/').next() == Some(".lfsconfig") {
             Some(UnsupportedReason::Lfs)
-        } else if path == ".gitattributes" {
+        } else if path.rsplit('/').next() == Some(".gitattributes") {
             Some(UnsupportedReason::Gitattributes)
         } else {
             None

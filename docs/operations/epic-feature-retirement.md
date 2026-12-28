@@ -93,6 +93,19 @@ Use an HTTPS Graph origin or a loopback HTTP listener. The owner is the actor pr
 
    Use `request_changes` to leave the approval and cleanup draft. Approval records the verified decision, completes the protected prerequisite and activates the existing cleanup task in one Graph batch. The protected draft closure task keeps the epic open even if the cleanup agent's result settles early. All three tasks have deterministic IDs, or the two explicitly adopted IDs.
 
+## Production feature string in the cleanup
+
+When the retired flag is in AQ Server's production feature string
+(`CARGO_FEATURES` in `.github/workflows/server-image.yml`), the cleanup changes
+how production is built. The host reads the string from the image label.
+
+1. In the cleanup PR, remove the flag from `CARGO_FEATURES` and from
+   `PRODUCTION_FEATURES` in `scripts/release-pair.py`. The CI lint check
+   (`python3 -I scripts/release-pair.py check-workflow`) fails if only one of
+   them changes.
+2. Update operations documents that quote the old string in the same PR
+   (`docs/operations/host-control.md`, `docs/operations/supervisor-release-cache.md`).
+
 ## Record evidence and close
 
 Use `retirement evidence REGISTRATION evidence.json` for each receipt below. Every manifest includes `kind`, `approval_revision` and `evidence`, an object with the retained `artifact_id` and its content `sha256` as in the decision manifest. These are owner attestations about artifacts inspected by the owner. Graph records the provenance and owner verification. Preserve the referenced bytes separately and confirm they match the cited digests before recording them.
@@ -106,6 +119,10 @@ Use `retirement evidence REGISTRATION evidence.json` for each receipt below. Eve
 A failed or unmerged PR stays in the normal delivery repair flow. Record its merge receipt after the corrected PR merges. Retain failed ordinary or integrated checks with `passed: false`, then record a fresh report when repaired. If a repair required another merge, add `supersedes_merge` with the repository's current ID from `status.merge_receipts` to the repair merge manifest. That retains the old receipts and requires a new ordinary build for the repaired SHA and a fresh integrated check. Run `retirement status REGISTRATION` to see the active decision, blocked repositories, failed checks and open work. Once the cleanup task has completed through normal AQ work settlement and all evidence is present, run `retirement close REGISTRATION`. Graph completes the protected closure task and the epic atomically with a verified closure receipt. Graph also checks ordinary child-task completion.
 
 The JSON output for a mutation is the applied Graph changeset receipt, including `change_set_id`. Registration returns both the registration and setup receipts. Repeating an applied operation recovers its original receipt from Graph history. Each new attempt freezes expected versions and checks the author before applying. After a transport timeout, repeat the same command and manifest. On a concurrent edit, reread with `status` and reconcile the current facts.
+
+## Compatibility-only feature names
+
+Removing a retired flag from `server-image.yml`'s `CARGO_FEATURES` also changes both images' `io.agent-q.supervisor-features` label, which a host that still runs its own release adapter compares with a fixed string. The [release scripts](host-control.md#release-scripts) read it from the image instead. `supervisor_full_access` (epic `24541482`, retired by PR #1018) remains in `CARGO_FEATURES`, as `[]` in aq-server and as a forward in aq-supervisor-host, only so the label keeps the string the installed adapter expects. No code is gated on it. `scripts/check-compat-features.py` keeps it that way. Its retirement receipts, which verified the flag-free build and behaviour, still stand, and an `ordinary` receipt for such a flag means that no source refers to it, though the manifests and workflows still name it for the label. [Compatibility feature label](automated-deploy.md#compatibility-feature-label) gives the reason and what lets the name be dropped.
 
 ## Qualification boundary and follow-up
 

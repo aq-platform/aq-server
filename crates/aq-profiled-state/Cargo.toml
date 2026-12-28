@@ -16,4 +16,4 @@ serde.workspace = true
 sqlx.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
-uuid.workspace = true
+uuid = { workspace = true, features = ["v5"] }

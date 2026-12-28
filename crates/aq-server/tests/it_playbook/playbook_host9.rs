@@ -219,6 +219,7 @@ mod adapters {
     #[derive(Default)]
     pub(super) struct FakeGraph {
         pub nodes: Mutex<BTreeMap<Uuid, Value>>,
+        pub repairs: Mutex<Vec<Value>>,
         /// The graph gateway does not answer (as `GatewayGraph` after its
         /// 3 s call timeout): every read is an unknown outcome.
         pub unavailable: std::sync::atomic::AtomicBool,
@@ -231,8 +232,32 @@ mod adapters {
             }
             Ok(self.nodes.lock().unwrap().get(&id).cloned())
         }
-        async fn mutate(&self, _: Uuid, _: Value) -> Result<(u16, Value)> {
-            Err(Error::Invalid)
+        async fn mutation_recorded(&self, _: Uuid, body: &Value) -> Result<bool> {
+            Ok(self.repairs.lock().unwrap().contains(body))
+        }
+        async fn mutate(&self, _: Uuid, body: Value) -> Result<(u16, Value)> {
+            if !body["idempotency_key"]
+                .as_str()
+                .is_some_and(|key| key.starts_with("aq-delivery-repair-"))
+            {
+                return Err(Error::Invalid);
+            }
+            let mut repairs = self.repairs.lock().unwrap();
+            if !repairs.contains(&body) {
+                let repair = &body["operations"][0];
+                let id = serde_json::from_value(repair["id"].clone()).unwrap();
+                let target: Uuid =
+                    serde_json::from_value(body["operations"][1]["target"].clone()).unwrap();
+                let mut nodes = self.nodes.lock().unwrap();
+                let original = nodes.get_mut(&target).unwrap();
+                // Graph checkpoints both endpoints when adding a blocks edge.
+                for key in ["version", "content_revision"] {
+                    original[key] = json!(original[key].as_u64().unwrap() + 1);
+                }
+                nodes.insert(id, repair.clone());
+                repairs.push(body);
+            }
+            Ok((200, json!({})))
         }
     }
     impl FakeGraph {
@@ -270,6 +295,9 @@ mod adapters {
         /// While set, the attempt-count read inside a command does not answer
         /// (the transient `playbook_capacity_exhausted` of a busy store).
         pub unavailable: Mutex<bool>,
+        /// While set, the attempt-count read inside a command has no known
+        /// outcome (a store that does not answer in time, task 171e1ace).
+        pub unknown: std::sync::atomic::AtomicBool,
     }
     impl FakeRouting {
         /// The host's reads take `ms` of its clock from now on.
@@ -291,6 +319,9 @@ mod adapters {
             }
             if *self.unavailable.lock().unwrap() {
                 return Err(Error::Overloaded);
+            }
+            if self.unknown.load(Ordering::SeqCst) {
+                return Err(Error::Unknown);
             }
             Ok(*self.attempts.lock().unwrap())
         }
@@ -409,6 +440,7 @@ mod adapters {
             environments: Mutex::default(),
             read_cost: Mutex::default(),
             unavailable: Mutex::default(),
+            unknown: Default::default(),
         });
         let service = Service::new_host2(
             &f.state,
@@ -790,14 +822,14 @@ mod adapters {
 
     /// Provider fake: one scripted answer; `held` makes it wait for `release`.
     #[derive(Default)]
-    struct FakeAssessor {
+    pub(super) struct FakeAssessor {
         answer: Mutex<Option<std::result::Result<Value, &'static str>>>,
-        requests: Mutex<Vec<AssessRequest>>,
+        pub(super) requests: Mutex<Vec<AssessRequest>>,
         held: std::sync::atomic::AtomicBool,
         release: tokio::sync::Notify,
     }
     impl FakeAssessor {
-        fn answering(answer: std::result::Result<Value, &'static str>) -> Arc<Self> {
+        pub(super) fn answering(answer: std::result::Result<Value, &'static str>) -> Arc<Self> {
             let fake = Self::default();
             *fake.answer.lock().unwrap() = Some(answer);
             Arc::new(fake)
@@ -833,7 +865,7 @@ mod adapters {
         }
     }
 
-    fn assess_input(task: Uuid) -> Value {
+    pub(super) fn assess_input(task: Uuid) -> Value {
         json!({"subject": {"id": task.to_string(), "revision": 3},
             "question": "Classify this task for routing.",
             "context": {"items": [{"label": "Title", "text": "Fix billing rounding"}]},
@@ -845,26 +877,30 @@ mod adapters {
             "rationale_max_bytes": 200,
             "budget": {"deadline_ms": 120000, "max_output_tokens": 2048}})
     }
-    impl Host {
-        /// (status, output) of the operation behind a handle.
-        async fn operation(&self, handle: &str) -> (String, Option<Value>) {
-            sqlx::query_as(
-                "SELECT status,output FROM playbook_host_operations WHERE operation_id=$1",
-            )
+    /// (status, output) of the operation behind a handle.
+    async fn operation(pool: &sqlx::PgPool, handle: &str) -> (String, Option<Value>) {
+        sqlx::query_as("SELECT status,output FROM playbook_host_operations WHERE operation_id=$1")
             .bind(Uuid::parse_str(handle).unwrap())
-            .fetch_one(&self.f.db.pool().await)
+            .fetch_one(pool)
             .await
             .unwrap()
+    }
+    pub(super) async fn completed(pool: &sqlx::PgPool, handle: &str) -> (String, Value) {
+        for _ in 0..400 {
+            let (status, output) = operation(pool, handle).await;
+            if status != "running" {
+                return (status, output.unwrap());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("judgment {handle} did not complete");
+    }
+    impl Host {
+        async fn operation(&self, handle: &str) -> (String, Option<Value>) {
+            operation(&self.f.db.pool().await, handle).await
         }
         async fn completed(&self, handle: &str) -> (String, Value) {
-            for _ in 0..400 {
-                let (status, output) = self.operation(handle).await;
-                if status != "running" {
-                    return (status, output.unwrap());
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-            panic!("judgment {handle} did not complete");
+            completed(&self.f.db.pool().await, handle).await
         }
         /// The sealed `aq.judgment.assessed` events queued for the engine.
         async fn events(&self) -> i64 {
@@ -1913,6 +1949,8 @@ mod delivery {
             CatalogProfile::Host9.commands().iter().copied().collect();
         expected.extend(HOST10_DELIVERY_COMMANDS);
         expected.extend(DELIVERY_COMMANDS);
+        // Catalog 2.14.0's synchronous rerun of failed checks.
+        expected.insert(aq_playbook_host::RERUN_CHECKS);
         assert_eq!(served, expected);
         for name in HOST10_DELIVERY_COMMANDS {
             let contract = &registry.commands[name];
@@ -1959,6 +1997,45 @@ mod delivery {
                 file["sha256"].as_str().unwrap(),
                 hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes))
             );
+        }
+    }
+
+    /// An answer the table refuses blocks its run for good: the effect happened,
+    /// but no receipt of it can be kept (`pull_request.rerun_checks` before 0353).
+    #[tokio::test]
+    async fn every_answer_of_a_served_command_can_be_recorded() {
+        let f = common::profiled::fixture().await;
+        let mut db = f.db.pool().await.acquire().await.unwrap();
+        sqlx::query("CREATE TEMP TABLE recorded (LIKE playbook_effects INCLUDING CONSTRAINTS)")
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        let (_, mut catalog) = vendored_delivery_catalog("2.14.0");
+        // A lookup records nothing.
+        catalog.commands.remove("operation.get").unwrap();
+        for (name, contract) in &catalog.commands {
+            // An asynchronous command records its admission here and its
+            // completion in playbook_host_operations.
+            let answers = contract.outcomes.keys().filter(|answer| {
+                contract.asynchronous.is_none()
+                    || ["accepted", "refused"].contains(&answer.as_str())
+            });
+            for answer in answers {
+                let digest = "0".repeat(64);
+                sqlx::query(
+                    "INSERT INTO recorded(namespace_id,generation,intent_id,run_id,command_name,
+                     request_digest,command_fingerprint,input_digest,grant_id,grant_revision,
+                     operation_id,status,receipt,created_at_ms)
+                     VALUES($1,1,'i','r',$2,$3,$3,$3,$1,1,$1,$4,'{}',1)",
+                )
+                .bind(Uuid::new_v4())
+                .bind(name)
+                .bind(digest)
+                .bind(answer)
+                .execute(&mut *db)
+                .await
+                .unwrap_or_else(|error| panic!("{name} answered {answer}: {error}"));
+            }
         }
     }
 
@@ -2051,15 +2128,19 @@ mod delivery {
         assert_eq!(v2_10.commands.len(), v2_9.commands.len() + 1);
         assert_eq!(v2_9.events, v2_10.events);
         // Without environments (spec 0017, see playbook_environments) the
-        // record keeps 2.10.0 with only the milestone work.read extended.
+        // record keeps 2.10.0 with work.read (2.14.0), work.return and
+        // work.hold (2.13.0) and catalog 2.14.0's pull_request.rerun_checks.
         let milestone_catalog = {
             let record = aq_playbook_authoring::builtin::delivery(false);
             let pinned = aq_playbook_authoring::request::pinned_catalog(&record).unwrap();
-            assert_eq!(pinned.commands["work.read"].version, "2.12.0");
+            assert_eq!(pinned.commands["work.read"].version, "2.14.0");
             let mut historical = pinned.clone();
-            historical
-                .commands
-                .insert("work.read".into(), v2_10.commands["work.read"].clone());
+            for name in ["work.read", "work.return", "work.hold"] {
+                historical
+                    .commands
+                    .insert(name.into(), v2_10.commands[name].clone());
+            }
+            historical.commands.remove("pull_request.rerun_checks");
             assert_eq!(historical, v2_10);
             let kept = aq_playbook_authoring::request::catalog_for(&record, &pinned).unwrap();
             assert!(kept.commands.contains_key("judgment.assess"));
@@ -2132,18 +2213,12 @@ mod delivery {
         pub answer: Mutex<Settled>,
         /// (`complete` or the return reason, result) per call.
         pub calls: Mutex<Vec<(String, Uuid)>>,
-        /// Whether the task's pull request was merged outside delivery.
-        pub merged: Mutex<bool>,
-        /// The cutoff of each `release_stopped` call (stopped-attempt hold expiry).
-        pub released: Mutex<Vec<i64>>,
     }
     impl Default for Settle {
         fn default() -> Self {
             Self {
                 answer: Mutex::new(Settled::Completed),
                 calls: Mutex::default(),
-                merged: Mutex::default(),
-                released: Mutex::default(),
             }
         }
     }
@@ -2156,13 +2231,6 @@ mod delivery {
         async fn send_back(&self, result: Uuid, reason: &str) -> Result<Settled> {
             self.calls.lock().unwrap().push((reason.into(), result));
             Ok(*self.answer.lock().unwrap())
-        }
-        async fn merged_elsewhere(&self, _: Uuid, _: Uuid) -> Result<bool> {
-            Ok(*self.merged.lock().unwrap())
-        }
-        async fn release_stopped(&self, _: Uuid, cutoff_ms: i64) -> Result<Vec<Uuid>> {
-            self.released.lock().unwrap().push(cutoff_ms);
-            Ok(Vec::new())
         }
     }
 
@@ -2179,6 +2247,12 @@ mod delivery {
         other_project: Uuid,
     }
     async fn delivery(installation_routing: bool) -> D {
+        delivery_with_judge(installation_routing, None).await
+    }
+    async fn delivery_with_judge(
+        installation_routing: bool,
+        judge: Option<Arc<dyn aq_server::playbooks::host_adapters::JudgmentProvider>>,
+    ) -> D {
         let f = common::profiled::fixture().await;
         common::profiled::insert(&f).await;
         let l = f.selection.lineage.clone();
@@ -2208,6 +2282,7 @@ mod delivery {
             environments: Mutex::default(),
             read_cost: Mutex::default(),
             unavailable: Mutex::default(),
+            unknown: Default::default(),
         });
         let port = Arc::new(Port::default());
         let settle = Arc::new(Settle::default());
@@ -2229,7 +2304,7 @@ mod delivery {
             CatalogProfile::Host10,
             graph.clone(),
             None,
-            None,
+            judge,
             None,
         )
         .await
@@ -2690,7 +2765,10 @@ mod delivery {
     }
 
     mod decisions;
+    mod judgment;
     mod publication_fixture;
+    mod read_failures;
+    mod retention_stall;
 
     #[tokio::test]
     async fn a_stopped_result_is_announced_once_and_again_after_the_decision_repeat_setting() {
@@ -2726,11 +2804,10 @@ mod delivery {
     }
 
     #[tokio::test]
-    async fn definitive_publication_rejection_uses_the_slow_followup_cadence() {
+    async fn definitive_publication_rejection_waits_one_decision_repeat() {
         let h = delivery(false).await;
         h.limits(DeliveryLimits {
-            decision_repeat_ms: 120_000,
-            hold_followup_interval_ms: 600_000,
+            decision_repeat_ms: 600_000,
             ..Default::default()
         })
         .await;
@@ -2805,7 +2882,7 @@ mod delivery {
             .execute(&h.pool().await)
             .await
             .unwrap();
-        h.later(119_999);
+        h.later(599_999);
         assert_eq!(
             h.asked().await,
             1,
@@ -2859,6 +2936,32 @@ mod delivery {
         h.publication_requested(task, pending).await;
         h.later(10_000_000);
         assert_eq!(h.asked().await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_held_announcement_blocks_another_until_it_ends() {
+        let h = delivery(false).await;
+        h.activated().await;
+        h.stopped(h.scope.project_id, "success");
+        assert_eq!(h.asked().await, 1);
+        // The engine refused the event (2026-12-21: its storage was lost). It
+        // is held, and a retry delivers it, so it still owns the result.
+        let pool = h.pool().await;
+        let set = |from: &str, to: &str, reason: Option<&str>| {
+            sqlx::query("UPDATE playbook_outbox SET status=$3,held_reason=$4 WHERE namespace_id=$1 AND status=$2")
+                .bind(h.service.namespace.namespace_id)
+                .bind(from.to_owned())
+                .bind(to.to_owned())
+                .bind(reason.map(str::to_owned))
+                .execute(&pool)
+        };
+        set("pending", "unknown", Some("refused")).await.unwrap();
+        h.later(10_000_000);
+        assert_eq!(h.asked().await, 0, "the held event still owns the result");
+        // Retried, it fans out to no run: it ended without a decision.
+        set("unknown", "pending", None).await.unwrap();
+        h.acknowledge_ready(Some(&[]), true).await;
+        assert_eq!(h.asked().await, 1, "announced again once it ended");
     }
 
     #[tokio::test]
@@ -3050,6 +3153,12 @@ mod delivery {
             assert_eq!(
                 result.output["project_facts"]["renumber_migrations"],
                 json!(false)
+            );
+            assert_eq!(result.output["project_facts"]["max_returns"], json!(3));
+            assert_eq!(result.output["project_facts"]["max_check_runs"], json!(5));
+            assert_eq!(
+                result.output["project_facts"]["longest_check_wait_ms"],
+                json!(3_600_000)
             );
             // The same namespace/grant serves both projects; a historical
             // read still returns exactly its original output shape.
@@ -3397,10 +3506,15 @@ mod delivery {
         };
         use aq_server::playbooks::host_adapters::DeliveryOps;
         mod enqueue_guard;
+        mod lfs_publication;
         // Task 6e732601: a rejected first read recovers on the timer to one publication.
         mod queue_recovery;
         mod read_recovery;
+        // Task 384d1ac2: a conflicted publication re-leased onto the forge head.
+        mod re_lease;
         mod retired_pr;
+        // Task d5ee42e1: a retry merges current main under stale failed checks.
+        mod stale_check_retry;
 
         fn oid(c: char) -> String {
             c.to_string().repeat(40)
@@ -3409,6 +3523,8 @@ mod delivery {
         /// Both the central git and the forge, scripted.
         struct Fake {
             disabled: Mutex<bool>,
+            /// The task input the server reads.
+            input: Mutex<Option<String>>,
             log: Mutex<Vec<String>>,
             checks: Mutex<(ChecksState, Vec<String>)>,
             pr_state: Mutex<PullRequestState>,
@@ -3420,11 +3536,17 @@ mod delivery {
             merge_sha: Mutex<String>,
             branch_head: Mutex<String>,
             refresh_refused: Mutex<bool>,
+            /// The head GitHub's branch update makes (`None`: it leaves the
+            /// head as it is). The updated head is clean with pending checks.
+            refresh_to: Mutex<Option<String>>,
             pr_head: Mutex<String>,
             pr_base: Mutex<String>,
             parents: Mutex<Vec<String>>,
             /// The git remote `branch.renumber_migrations` fetches and pushes.
             remote: Mutex<Option<aq_delivery::migration_renumber::ForgeRemote>>,
+            /// A real repository that answers comparisons, parents and branch
+            /// updates instead of the scripted answers (task d5ee42e1).
+            real: Mutex<Option<Arc<stale_check_retry::Forge>>>,
             /// How many times the checks were read.
             check_reads: Mutex<u32>,
             /// The operation runner cannot step a running operation (its
@@ -3434,7 +3556,18 @@ mod delivery {
             publisher_receipt: Mutex<Option<Uuid>>,
             open_validation_failed: Mutex<bool>,
             dependencies_unmet: Mutex<bool>,
+            repair_branch: Mutex<Option<String>>,
             queue: Mutex<Option<queue_recovery::Queue>>,
+            /// Central aq-git's `contains` answer (`None`: the ancestor is not there).
+            descends: Mutex<Option<bool>>,
+            /// Task 36719f1d: the pull request is in the merge queue at its head.
+            queued: Mutex<bool>,
+            /// Queue reads that still answer "not queued" (a race with an enqueue).
+            queue_hidden: Mutex<u32>,
+            /// The remote refuses every push (`remote_rejected`).
+            push_rejected: Mutex<bool>,
+            /// A push moves the pull request head to the published head.
+            pr_follows_push: Mutex<bool>,
         }
         #[async_trait::async_trait]
         impl GitPort for Fake {
@@ -3455,6 +3588,40 @@ mod delivery {
                 )
             }
 
+            async fn contains(
+                &self,
+                _: &GitTarget,
+                ancestor: &str,
+                descendant: &str,
+            ) -> std::result::Result<bool, GitFailure> {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("contains {ancestor} {descendant}"));
+                (*self.descends.lock().unwrap()).ok_or_else(|| GitFailure {
+                    code: "object_unavailable".into(),
+                    message: "no such commit".into(),
+                    transient: false,
+                    details: Value::Null,
+                })
+            }
+            async fn publish_fast_forward(
+                &self,
+                _: Uuid,
+                _: &GitTarget,
+                reference: &str,
+                expected_old: &str,
+                expected_source: &str,
+                _: Option<aq_delivery::commands::CheckpointCandidate<'_>>,
+            ) -> std::result::Result<RefPublication, GitFailure> {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("fast-forward {reference} lease {expected_old}"));
+                Ok(RefPublication::Published {
+                    head: expected_source.into(),
+                })
+            }
             async fn retain_ref(
                 &self,
                 _: Uuid,
@@ -3488,7 +3655,18 @@ mod delivery {
                         details: Value::Null,
                     });
                 }
+                if *self.push_rejected.lock().unwrap() {
+                    return Err(GitFailure {
+                        code: "rejected".into(),
+                        message: "remote_rejected".into(),
+                        transient: false,
+                        details: Value::Null,
+                    });
+                }
                 let head = expected_source.map_or_else(|| oid('a'), str::to_owned);
+                if *self.pr_follows_push.lock().unwrap() {
+                    *self.pr_head.lock().unwrap() = head.clone();
+                }
                 Ok(RefPublication::Published { head })
             }
             async fn delete_ref(
@@ -3537,8 +3715,52 @@ mod delivery {
         }
         #[async_trait::async_trait]
         impl GitHubAdapter for Fake {
+            async fn delivery_pull_request(
+                &self,
+                repo: &GitHubRepository,
+                pr: u64,
+            ) -> GitHubResult<Option<aq_delivery::TaskPullRequest>> {
+                let branch = self.repair_branch.lock().unwrap().clone();
+                let Some(branch) = branch else {
+                    return Ok(None);
+                };
+                Ok(Some(aq_delivery::TaskPullRequest {
+                    head_branch: branch.trim_start_matches("refs/heads/").into(),
+                    pull_request: self.pull_request(repo, pr).await?,
+                    merge_sha: None,
+                }))
+            }
             async fn branch_has_draft(&self, _: &GitHubRepository, _: &str) -> GitHubResult<bool> {
                 Ok(*self.owner_draft.lock().unwrap())
+            }
+            async fn describe(&self, _: &GitHubRepository, pr: u64, _: &str) -> GitHubResult<()> {
+                self.log.lock().unwrap().push(format!("describe {pr}"));
+                Ok(())
+            }
+            async fn queue_membership(
+                &self,
+                _: &GitHubRepository,
+                _: &PullRequest,
+            ) -> GitHubResult<Option<aq_delivery::QueueEntry>> {
+                let mut hidden = self.queue_hidden.lock().unwrap();
+                if *hidden > 0 {
+                    *hidden -= 1;
+                    return Ok(None);
+                }
+                Ok(self
+                    .queued
+                    .lock()
+                    .unwrap()
+                    .then_some(aq_delivery::QueueEntry { position: Some(1) }))
+            }
+            async fn dequeue(&self, _: &GitHubRepository, pr: u64) -> GitHubResult<bool> {
+                self.log.lock().unwrap().push(format!("dequeue {pr}"));
+                Ok(std::mem::take(&mut *self.queued.lock().unwrap()))
+            }
+            async fn ready_for_review(&self, _: &GitHubRepository, pr: u64) -> GitHubResult<()> {
+                *self.owner_draft.lock().unwrap() = false;
+                self.log.lock().unwrap().push(format!("ready {pr}"));
+                Ok(())
             }
 
             async fn open_or_find(
@@ -3678,6 +3900,10 @@ mod delivery {
                     ComparedCommitMetadata,
                 };
                 *self.comparisons.lock().unwrap() += 1;
+                let real = self.real.lock().unwrap().clone();
+                if let Some(real) = real {
+                    return Ok(real.compare(base, head));
+                }
                 if self.previous_pr.lock().unwrap().is_some()
                     && base == oid('e')
                     && head == oid('a')
@@ -3734,12 +3960,28 @@ mod delivery {
                     .lock()
                     .unwrap()
                     .push(format!("update-branch {pr} {head}"));
-                match *self.refresh_refused.lock().unwrap() {
-                    true => Err(aq_delivery::github::GitHubApiError::Invalid {
+                if *self.refresh_refused.lock().unwrap() {
+                    return Err(aq_delivery::github::GitHubApiError::Invalid {
                         message: "merge conflict between base and head".into(),
-                    }),
-                    false => Ok(()),
+                    });
                 }
+                let real = self.real.lock().unwrap().clone();
+                if let Some(real) = real {
+                    // GitHub merges the base into the branch as a new commit, or refuses.
+                    let updated = real.update_branch(head).map_err(|message| {
+                        aq_delivery::github::GitHubApiError::Invalid { message }
+                    })?;
+                    *self.pr_head.lock().unwrap() = updated;
+                    *self.mergeability.lock().unwrap() = Mergeability::Clean;
+                    *self.checks.lock().unwrap() = (ChecksState::Pending, vec![]);
+                    return Ok(());
+                }
+                if let Some(updated) = self.refresh_to.lock().unwrap().clone() {
+                    *self.pr_head.lock().unwrap() = updated;
+                    *self.mergeability.lock().unwrap() = Mergeability::Clean;
+                    *self.checks.lock().unwrap() = (ChecksState::Pending, vec![]);
+                }
+                Ok(())
             }
             async fn refresh_queue_branch(
                 &self,
@@ -3766,8 +4008,12 @@ mod delivery {
             async fn commit_parents(
                 &self,
                 _: &GitHubRepository,
-                _: &str,
+                sha: &str,
             ) -> GitHubResult<Vec<String>> {
+                let real = self.real.lock().unwrap().clone();
+                if let Some(real) = real {
+                    return Ok(real.parents(sha));
+                }
                 Ok(self.parents.lock().unwrap().clone())
             }
             async fn git_remote(
@@ -3787,8 +4033,21 @@ mod delivery {
             async fn commands(&self) -> Option<Delivery> {
                 Some(Delivery::new(self.0.clone(), self.0.clone()))
             }
-            async fn pull_request_text(&self, _: Uuid, _: Uuid) -> Result<(String, String)> {
+            async fn pull_request_text(
+                &self,
+                _: Uuid,
+                _: Uuid,
+                _: Option<Uuid>,
+            ) -> Result<(String, String)> {
                 Ok(("Task title".into(), "The report".into()))
+            }
+            async fn task_input(
+                &self,
+                _: &mut sqlx::PgConnection,
+                _: Uuid,
+                _: Uuid,
+            ) -> Result<Option<String>> {
+                Ok(self.0.input.lock().unwrap().clone())
             }
             async fn merge_readiness(
                 &self,
@@ -3837,6 +4096,7 @@ mod delivery {
             let mut h = delivery(false).await;
             let fake = Arc::new(Fake {
                 disabled: Mutex::default(),
+                input: Mutex::new(Some("input".into())),
                 log: Mutex::default(),
                 checks: Mutex::new((ChecksState::Pending, vec![])),
                 pr_state: Mutex::new(PullRequestState::Open),
@@ -3848,18 +4108,26 @@ mod delivery {
                 merge_sha: Mutex::new(oid('d')),
                 branch_head: Mutex::new(oid('b')),
                 refresh_refused: Mutex::new(false),
+                refresh_to: Mutex::default(),
                 pr_head: Mutex::new(oid('a')),
                 pr_base: Mutex::new(oid('b')),
                 // Every head is the merge of result head a and main b.
                 parents: Mutex::new(vec![oid('a'), oid('b')]),
                 remote: Mutex::new(None),
+                real: Mutex::default(),
                 check_reads: Mutex::default(),
                 stalled: Mutex::default(),
                 publication_transport_lost: Mutex::default(),
                 publisher_receipt: Mutex::default(),
                 open_validation_failed: Mutex::default(),
                 dependencies_unmet: Mutex::default(),
+                repair_branch: Mutex::default(),
                 queue: Mutex::default(),
+                descends: Mutex::default(),
+                queued: Mutex::default(),
+                queue_hidden: Mutex::default(),
+                push_rejected: Mutex::default(),
+                pr_follows_push: Mutex::default(),
             });
             // By value: the port of a shared (cloned) service is not replaced.
             h.service = h
@@ -3957,6 +4225,208 @@ mod delivery {
         }
 
         #[tokio::test]
+        async fn fix_forward_links_one_repair_after_pause_and_resumes_the_original_after_green() {
+            let (h, forge) = harness().await;
+            let (attempt, task, result, branch) = seed_recoverable_hold(&h, "checks_failed").await;
+            seed_held_pull_request(&h, (attempt, task, result)).await;
+            let pool = h.pool().await;
+            let project = h.scope.project_id;
+            *forge.repair_branch.lock().unwrap() = Some(branch.clone());
+            *forge.checks.lock().unwrap() = (ChecksState::Failed, vec!["lint".into()]);
+            h.graph.nodes.lock().unwrap().get_mut(&task).unwrap()["content_revision"] = json!(2);
+            h.graph.nodes.lock().unwrap().get_mut(&task).unwrap()["acceptance_criteria"] =
+                json!("Preserve the original behavior.");
+            let pause = |state: Option<Value>| {
+                sqlx::query(
+                    "UPDATE project_execution_bindings
+                   SET paused=$2, binding=jsonb_set(binding,'{repository_id}',to_jsonb($3::uuid))
+                   WHERE project_id=$1",
+                )
+                .bind(project)
+                .bind(state)
+                .bind(Uuid::from_u128(1))
+            };
+            pause(Some(json!({"reason":"owner pause"})))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE delivery_pull_requests
+                    SET checks_head=$2,checks_log_head=$2,checks_log_tail=$3,checks_failed='[\"lint\"]'
+                    WHERE task_id=$1")
+                .bind(task).bind(oid('a')).bind("FAIL [0.005s] tests::policy")
+                .execute(&pool).await.unwrap();
+            sqlx::query("UPDATE playbook_host_operations SET status='failed' WHERE command_name='pull_request.await_checks'")
+                .execute(&pool).await.unwrap();
+            let repair_count =
+                || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM delivery_repairs");
+            h.later(120_000);
+            assert_eq!(h.asked().await, 0);
+            assert_eq!(repair_count().fetch_one(&pool).await.unwrap(), 0);
+
+            pause(None).execute(&pool).await.unwrap();
+            assert_eq!(h.asked().await, 0);
+            assert_eq!(repair_count().fetch_one(&pool).await.unwrap(), 1);
+            assert_eq!(h.asked().await, 0);
+            let repair: Uuid =
+                sqlx::query_scalar("SELECT repair_task FROM delivery_repairs WHERE linked")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            {
+                let calls = h.graph.repairs.lock().unwrap();
+                assert_eq!(calls.len(), 1);
+                let node = &calls[0]["operations"][0];
+                let edge = &calls[0]["operations"][1];
+                assert_eq!(
+                    node["acceptance_criteria"],
+                    "Preserve the original behavior."
+                );
+                let body = node["body"].as_str().unwrap();
+                for evidence in [branch.as_str(), &oid('a'), "tests::policy", "PR #7"] {
+                    assert!(body.contains(evidence));
+                }
+                assert_eq!(
+                    (
+                        edge["source"].clone(),
+                        edge["target"].clone(),
+                        edge["edge_type"].clone()
+                    ),
+                    (json!(repair), json!(task), json!("blocks"))
+                );
+            }
+            h.later(120_000);
+            assert_eq!(h.asked().await, 0);
+            assert_eq!(repair_count().fetch_one(&pool).await.unwrap(), 1);
+
+            assert_eq!(h.graph.node_of(task)["content_revision"], 3);
+            // Graph committed the link, but the server lost the response.
+            sqlx::query("UPDATE delivery_repairs SET linked=FALSE WHERE repair_task=$1")
+                .bind(repair)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let linked = || {
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT linked FROM delivery_repairs WHERE repair_task=$1",
+                )
+                .bind(repair)
+            };
+            // A different edit at the same revision has no matching receipt.
+            let receipt = h.graph.repairs.lock().unwrap().pop().unwrap();
+            h.later(120_000);
+            assert_eq!(h.asked().await, 0);
+            assert!(!linked().fetch_one(&pool).await.unwrap());
+            assert!(h.graph.repairs.lock().unwrap().is_empty());
+            h.graph.repairs.lock().unwrap().push(receipt);
+            // A receipt for the link cannot also justify a later content edit.
+            let revision = |n: u64| {
+                h.graph.nodes.lock().unwrap().get_mut(&task).unwrap()["content_revision"] =
+                    json!(n);
+            };
+            revision(4);
+            h.later(120_000);
+            assert_eq!(h.asked().await, 0);
+            assert!(!linked().fetch_one(&pool).await.unwrap());
+            revision(3);
+            h.later(120_000);
+            assert_eq!(h.asked().await, 0);
+            assert!(
+                linked().fetch_one(&pool).await.unwrap(),
+                "recover the committed link"
+            );
+            assert_eq!(h.graph.repairs.lock().unwrap().len(), 1);
+            assert_eq!(h.graph.node_of(task)["content_revision"], 3);
+
+            // Model the repair's successful publication receipt and Graph
+            // completion. The original result and claim are still in place.
+            sqlx::query(
+                "UPDATE delivery_repairs SET finished=TRUE,published_head=$2 WHERE repair_task=$1",
+            )
+            .bind(repair)
+            .bind(oid('e'))
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query("INSERT INTO delivery_branch_refreshes(task_id,project_id,repository_id,result_head,from_head,
+                        base_head,merged_head,repair_head,refreshes,queued_at_ms,seen_at_ms,requested_at_ms)
+                        VALUES($1,$2,$3,$4,$4,$5,$6,$6,1,$7,$7,$7)")
+                .bind(task).bind(project).bind(Uuid::from_u128(1))
+                .bind(oid('a')).bind(oid('b')).bind(oid('e')).bind(h.clock())
+                .execute(&pool).await.unwrap();
+            *forge.pr_head.lock().unwrap() = oid('e');
+            *forge.checks.lock().unwrap() = (ChecksState::Pending, vec![]);
+            h.later(120_000);
+            assert_eq!(h.asked().await, 0);
+            *forge.checks.lock().unwrap() = (ChecksState::Passed, vec![]);
+            h.later(120_000);
+            assert_eq!(h.asked().await, 1);
+            assert_eq!(
+                h.events().await,
+                [json!({"task_id":task,"attempt_id":attempt,
+                "project_id":project,"result_id":result,"version":4})]
+            );
+            let (holds, retained): (bool,String) = sqlx::query_as(
+                "SELECT a.holds_task,p.head FROM execution_attempts a JOIN delivery_pushed_results p USING(attempt_id)
+                 WHERE a.attempt_id=$1 AND p.report_id=$2",
+            ).bind(attempt).bind(result).fetch_one(&pool).await.unwrap();
+            assert!(holds);
+            assert_eq!(retained, oid('a'));
+        }
+
+        #[tokio::test]
+        async fn fix_forward_exhaustion_raises_one_owner_decision_for_merge_group_failure() {
+            let (h, forge) = harness().await;
+            let (attempt, task, result, branch) =
+                seed_recoverable_hold(&h, "returns_exhausted").await;
+            seed_held_pull_request(&h, (attempt, task, result)).await;
+            let pool = h.pool().await;
+            let repo = Uuid::from_u128(1);
+            let project = h.scope.project_id;
+            *forge.repair_branch.lock().unwrap() = Some(branch);
+            sqlx::query("UPDATE project_execution_bindings SET binding=jsonb_set(binding,'{repository_id}',to_jsonb($2::uuid)) WHERE project_id=$1")
+                .bind(project).bind(repo).execute(&pool).await.unwrap();
+            sqlx::query("UPDATE delivery_pull_requests SET checks_head=$2,checks_log_head=$2,
+                    checks_log_tail='FAIL [0.01s] tests::combined',checks_failed='[\"lint\"]' WHERE task_id=$1")
+                .bind(task).bind(oid('a')).execute(&pool).await.unwrap();
+            let op = Uuid::new_v4();
+            sqlx::query("INSERT INTO playbook_host_operations(operation_id,namespace_id,generation,intent_id,
+                command_name,subject_id,subject_revision,request,status,output,created_at_ms,completed_at_ms)
+                SELECT $1,namespace_id,generation,$1::uuid::text,'pull_request.merge',subject_id,
+                subject_revision,request || jsonb_build_object('answer_note','merge_group_failed'),
+                'conflict','{}',created_at_ms+1,completed_at_ms+1
+                FROM playbook_host_operations WHERE command_name='pull_request.await_checks'")
+                .bind(op).execute(&pool).await.unwrap();
+            let attempts = [Uuid::new_v4(), Uuid::new_v4()];
+            for (i, repair) in attempts.iter().enumerate() {
+                sqlx::query("INSERT INTO delivery_repairs(repair_task,original_task,original_result,project_id,
+                    repository_id,repository_generation,pull_request,failing_head,failure,graph_request,created_at_ms,linked,finished)
+                    VALUES($1,$2,$3,$4,$5,1,7,$6,$7,'{}',$8,TRUE,TRUE)")
+                    .bind(repair).bind(task).bind(result).bind(project).bind(repo)
+                    .bind(oid(if i == 0 { 'c' } else { 'd' }))
+                    .bind(json!({"source":"merge_group","names":["lint"],"log":"FAIL [0.01s] tests::combined","required":["lint"]}))
+                    .bind(h.clock()-100+i as i64).execute(&pool).await.unwrap();
+            }
+            h.later(120_000);
+            assert_eq!(h.asked().await, 0);
+            let decision = Uuid::new_v5(&attempts[1], b"owner-decision");
+            let pending = || {
+                sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM question_decisions WHERE decision_id=$1 AND task_id=$2 AND state='pending')",
+            ).bind(decision).bind(task)
+            };
+            assert!(pending().fetch_one(&pool).await.unwrap());
+            h.later(120_000);
+            assert_eq!(h.asked().await, 0);
+            assert!(pending().fetch_one(&pool).await.unwrap());
+            let count: i64 = sqlx::query_scalar("SELECT count(*) FROM delivery_repairs")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(count, 2);
+            assert!(h.graph.repairs.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
         async fn a_recorded_external_merge_recovers_a_conflicted_publication_lease() {
             use aq_delivery::{external_merge as merge, retained_publication::Identity};
             let (h, forge) = harness().await;
@@ -3975,6 +4445,7 @@ mod delivery {
                 revision: oid('f'),
                 head: oid('a'),
                 checkpoint: None,
+                pin_candidate: None,
             };
             let merged = merge::Merged {
                 pull_request: 7,
@@ -5160,6 +5631,36 @@ mod delivery {
             }
         }
 
+        #[tokio::test]
+        async fn version_hook_requires_project_opt_in_even_for_a_direct_command() {
+            let (h, fake) = harness().await;
+            let steps = Steps::new(&h, &fake).await;
+            let forge = MigrationForge::new();
+            *fake.remote.lock().unwrap() = Some(forge.remote());
+            forge.write(
+                ".aq/prepare-versions.py",
+                r#"import sys
+from pathlib import Path
+if '--check' in sys.argv:
+    sys.exit(int(not Path('prepared').exists()))
+Path('prepared').write_text('ready')
+"#,
+            );
+            forge.commit_to("add version tool", "main");
+            let task = Uuid::new_v4();
+            let head = forge.result(task, "feature.txt", "work");
+            const COMMAND: &str = "branch.renumber_migrations";
+            let no_opt_in = steps.run_at(task, &head, COMMAND, 0).await.unwrap();
+            assert_eq!(no_opt_in.outcome, "passed");
+            assert_eq!(forge.head(task), head);
+            sqlx::query("INSERT INTO scoped_playbook_settings(key,value,revision) VALUES ($1,'true'::jsonb,1) ON CONFLICT (key) DO UPDATE SET value=excluded.value")
+                .bind(format!("project.{}.delivery.renumber_migrations",h.scope.project_id))
+                .execute(&steps.pool).await.unwrap();
+            let opted_in = steps.run_at(task, &head, COMMAND, 0).await.unwrap();
+            assert_eq!(opted_in.outcome, "published");
+            assert_eq!(opted_in.output["head"], forge.head(task));
+        }
+
         /// Task e8fd200b: two results add migration 3. After the first merges,
         /// the second is renumbered on its forge branch by
         /// `branch.renumber_migrations`, its checks pass on the renumbered head
@@ -5230,11 +5731,42 @@ mod delivery {
             );
             assert_eq!(String::from_utf8_lossy(&catalog.stdout).trim(), "4");
 
-            // The forge runs the checks on the renumbered head; they pass and
-            // the merge is pinned to it under the result head b.
+            // The first renumbered head passes its checks.
             *fake.pr_head.lock().unwrap() = head.clone();
             *fake.mergeability.lock().unwrap() = Mergeability::Clean;
             *fake.checks.lock().unwrap() = (ChecksState::Passed, vec![]);
+            let wait = steps
+                .run_at(
+                    second,
+                    &b,
+                    "pull_request.await_checks",
+                    h.clock() + 1_800_000,
+                )
+                .await
+                .unwrap();
+            assert_eq!(wait.outcome, "passed");
+            // #941: main took this number during checks. Delivery asks to
+            // renumber again under the *original* result, then checks and
+            // merges the new head without another publication or task.
+            forge.write(
+                "crates/aq-server/migrations/0004_parallel.sql",
+                &MigrationForge::migration(4),
+            );
+            forge.commit_to("another migration lands", "main");
+            let repaired = steps.run_at(second, &b, RENUMBER, 0).await.unwrap();
+            assert_eq!(repaired.outcome, "published");
+            let updated = forge.head(second);
+            assert_ne!(updated, head);
+            assert_eq!(repaired.output["head"], updated);
+            forge.git(&["fetch", "--quiet", "../forge.git", &updated]);
+            assert_eq!(
+                forge.git(&[
+                    "show",
+                    &format!("{updated}:crates/aq-server/migrations/0005_second.sql")
+                ]),
+                MigrationForge::migration(5).trim()
+            );
+            *fake.pr_head.lock().unwrap() = updated.clone();
             let wait = steps
                 .run_at(
                     second,
@@ -5251,7 +5783,7 @@ mod delivery {
                 .unwrap();
             assert_eq!(merge.outcome, "merged");
             let log = fake.log.lock().unwrap().clone();
-            assert!(log.contains(&format!("merge merge {head}")), "{log:?}");
+            assert!(log.contains(&format!("merge merge {updated}")), "{log:?}");
             assert!(!log.iter().any(|l| l.starts_with("publish")), "{log:?}");
             let returns: i64 =
                 sqlx::query_scalar("SELECT count(*) FROM delivery_tasks WHERE returns>0")
@@ -5263,15 +5795,15 @@ mod delivery {
             // A real content conflict with main is not renumbered.
             forge.git(&["checkout", "--quiet", "--detach", "main"]);
             forge.write(
-                "crates/aq-server/migrations/0004_third.sql",
-                &MigrationForge::migration(4),
+                "crates/aq-server/migrations/0005_third.sql",
+                &MigrationForge::migration(5),
             );
             forge.write("src/lib.rs", "// the result's line\n");
             let c = forge.commit_to("third", &aq_delivery::commands::task_branch(third));
             forge.git(&["checkout", "--quiet", "main"]);
             forge.write(
-                "crates/aq-server/migrations/0004_main.sql",
-                &MigrationForge::migration(4),
+                "crates/aq-server/migrations/0005_main.sql",
+                &MigrationForge::migration(5),
             );
             forge.write("src/lib.rs", "// main's line\n");
             forge.commit_to("main moves", "main");

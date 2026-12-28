@@ -510,13 +510,14 @@ pub fn parse_intelligence(source: &str) -> Parsed<Intelligence> {
     })
 }
 
-const LIMIT_KEYS: [&str; 6] = [
+const LIMIT_KEYS: [&str; 7] = [
     "wall_time_ms",
     "memory_bytes",
     "cpu_millis",
     "process_limit",
     "startup_context_bytes",
     "max_output_tokens",
+    "worker_absence_ms",
 ];
 /// Parse an execution profile document (spec 0014 §5.3).
 pub fn parse_execution(source: &str) -> Parsed<Execution> {
@@ -562,6 +563,7 @@ pub fn parse_execution(source: &str) -> Parsed<Execution> {
             process_limit: limits.required("process_limit", number)?,
             startup_context_bytes: limits.required("startup_context_bytes", number)?,
             max_output_tokens: limits.required("max_output_tokens", number)?,
+            worker_absence_ms: limits.optional("worker_absence_ms", number)?.unwrap_or(0),
         },
     })
 }
@@ -732,6 +734,9 @@ impl Execution {
             l.startup_context_bytes,
             l.max_output_tokens
         );
+        if l.worker_absence_ms != 0 {
+            let _ = writeln!(out, "- worker_absence_ms: {}", l.worker_absence_ms);
+        }
         out
     }
 }

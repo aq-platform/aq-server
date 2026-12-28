@@ -140,6 +140,7 @@ fn synthetic_result(
         outcome_descriptor,
         head_report_id,
         is_current_report_head: true,
+        launch_failed: false,
     }
 }
 

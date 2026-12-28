@@ -1,18 +1,22 @@
 use super::*;
 use crate::policy::{Checks, PullRequest};
 use std::ops::ControlFlow::{self, Break, Continue};
+use std::time::Duration;
 
 /// The branch refresh the host recorded for a wait's result head
 /// (`request.refresh`): the head the last refresh was asked from, the base
 /// commit it was behind, the merge commit GitHub made of them once seen, and
 /// whether this wait may ask for one now (`None`: a behind head is a
-/// conflict, as it is without a refresh).
+/// conflict, as it is without a refresh). `retried`: `task.retry` reran the
+/// held result this wait is for (task d5ee42e1), so failed required checks on
+/// a head that lacks the base's current head ask for a refresh as well.
 #[derive(Clone, Copy)]
 pub struct Refresh<'a> {
     pub from: Option<&'a str>,
     pub base: Option<&'a str>,
     pub merged: Option<&'a str>,
     pub allow: Option<bool>,
+    pub retried: bool,
 }
 impl<'a> Refresh<'a> {
     pub(super) fn from_request(refresh: &'a Value) -> Self {
@@ -21,9 +25,21 @@ impl<'a> Refresh<'a> {
             base: refresh["base"].as_str(),
             merged: refresh["merged"].as_str(),
             allow: refresh["allow"].as_bool(),
+            retried: refresh["retried"].as_bool().unwrap_or(false),
         }
     }
 }
+
+/// The diagnostic of a check wait whose refresh of stale failed checks GitHub
+/// refused: main does not merge into the head. Its detail names the base
+/// head, the head and the conflicting paths (`stale_checks_conflict: ...`).
+pub const STALE_CHECKS_CONFLICT: &str = "stale_checks_conflict";
+/// The most conflicting paths a stale-checks conflict names.
+const CONFLICT_PATHS: usize = 50;
+/// The longest the scratch merge that lists conflicting paths may take.
+/// shortcut: a fixed budget; move it to Settings `delivery-limits` if a
+/// repository ever needs longer.
+const CONFLICT_PATHS_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// What a wait did to the refresh of its pull request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +81,11 @@ pub struct CheckRequest<'a> {
     owner_id: Option<u64>,
     moved_detail: Option<&'static str>,
     unavailable: Option<&'static str>,
+    /// A task agent's check run (P34): only the checks decide; a head behind
+    /// the base is no reason to wait or refresh.
+    checks_only: bool,
+    /// The task whose branch this pull request is (`aq/<task>`), when known.
+    task: Option<Uuid>,
 }
 impl<'a> CheckRequest<'a> {
     pub fn new(number: u64, required: Option<&'a [String]>, log_bytes: u64) -> Self {
@@ -80,7 +101,17 @@ impl<'a> CheckRequest<'a> {
             owner_id: None,
             moved_detail: None,
             unavailable: None,
+            checks_only: false,
+            task: None,
         }
+    }
+    pub(super) fn for_task(mut self, task: Option<Uuid>) -> Self {
+        self.task = task;
+        self
+    }
+    pub(super) fn checks_only(mut self, checks_only: bool) -> Self {
+        self.checks_only = checks_only;
+        self
     }
     pub(super) fn for_head(mut self, head: Option<&'a str>, frozen_target: bool) -> Self {
         self.expected_head = head;
@@ -116,6 +147,7 @@ impl<'a> CheckRequest<'a> {
                 seen.mergeable = "conflicting";
                 Break(Some(Completion::new("conflict", json!({}))))
             }
+            Mergeability::Behind if self.checks_only => Continue(()),
             Mergeability::Behind if !self.repair_behind => Break(None),
             _ => Continue(()),
         }
@@ -541,6 +573,7 @@ impl Delivery {
         if checks.state == ChecksState::Passed
             && pr.state == PullRequestState::Open
             && !checks.merge_queue
+            && !request.checks_only
         {
             match pr.mergeability {
                 // A check may verify an external descendant for reporting.
@@ -555,6 +588,32 @@ impl Delivery {
                 // GitHub recomputes after main moves: a merge now could find it behind.
                 Mergeability::Unknown if request.repair_behind => return None,
                 _ => {}
+            }
+        }
+        // Task d5ee42e1: required checks that failed on a head lacking the base's
+        // current head ran before the target moved. For a held result that
+        // task.retry reran, merge the base into the head (the refresh above) and
+        // wait for the checks on that new head instead of answering the old failure.
+        if checks.state == ChecksState::Failed
+            && pr.state == PullRequestState::Open
+            && !request.checks_only
+            && ancestry.is_none()
+            && request
+                .refresh
+                .is_some_and(|r| r.retried && r.allow.is_some())
+        {
+            match self.lacks_base(target, pr).await {
+                None => return None,
+                Some(true) => {
+                    return match self.refresh(target, request, pr).await {
+                        None => None,
+                        Some(_) => Some(
+                            self.stale_conflict(target, (pr, request.task), &checks.failed)
+                                .await,
+                        ),
+                    };
+                }
+                Some(false) => {}
             }
         }
         // A failed courtesy log read leaves the failed check recorded without a tail.
@@ -575,6 +634,92 @@ impl Delivery {
             completion.head_evidence = ancestry.map(Box::new);
         }
         completion
+    }
+
+    /// Whether `pr`'s head lacks the current head of its base branch
+    /// (`Some(true)`): checks that ran on it predate the base's last move.
+    /// `None` while GitHub cannot say for now; a definite refusal reads as
+    /// current, so the checks decide as they did before task d5ee42e1.
+    async fn lacks_base(&self, target: &DeliveryTarget, pr: &PullRequest) -> Option<bool> {
+        match self
+            .github
+            .compare_commits(&target.github, &pr.base_sha, &pr.head_sha, false)
+            .await
+        {
+            Ok(compared) => Some(compared.behind_by > 0),
+            Err(
+                error @ (GitHubApiError::Transport(_)
+                | GitHubApiError::Retryable { .. }
+                | GitHubApiError::Status {
+                    status: 500..=599, ..
+                }),
+            ) => {
+                unread(pr.number, &error);
+                None
+            }
+            Err(_) => Some(false),
+        }
+    }
+
+    /// The `conflict` of a stale-checks refresh GitHub refused: main's head
+    /// does not merge into the head. Nothing is merged or resolved; the
+    /// detail names both heads and the conflicting paths a scratch merge
+    /// lists, for the agent the task goes back to.
+    async fn stale_conflict(
+        &self,
+        target: &DeliveryTarget,
+        (pr, task): (&PullRequest, Option<Uuid>),
+        failed: &[String],
+    ) -> Completion {
+        let (base, head) = (pr.base_sha.as_str(), pr.head_sha.as_str());
+        let main = &target.default_branch;
+        let scratch = self.scratch.clone().unwrap_or_else(std::env::temp_dir);
+        let paths = match (task, self.github.git_remote(&target.github).await) {
+            (Some(task), Ok(remote)) => crate::migration_renumber::conflicting_paths(
+                &remote,
+                (&task_branch(task), main),
+                (base, head),
+                &scratch,
+                CONFLICT_PATHS_TIMEOUT,
+            )
+            .await
+            .map_err(|error| error.0),
+            (None, _) => Err("the wait names no task".to_owned()),
+            (_, Err(error)) => Err(error.to_string()),
+        };
+        let names: Vec<&str> = failed.iter().take(8).map(String::as_str).collect();
+        let mut detail = format!(
+            "Required checks ({}) failed on {head}, which lacks {main} head {base}. AQ asked GitHub to merge {base} into {head} and GitHub refused: the merge conflicts. Nothing was merged or resolved.",
+            names.join(", ")
+        );
+        match paths {
+            Ok(Some(paths)) if !paths.is_empty() => {
+                let shown: Vec<&str> = paths
+                    .iter()
+                    .take(CONFLICT_PATHS)
+                    .map(String::as_str)
+                    .collect();
+                let more = paths.len().saturating_sub(shown.len());
+                detail.push_str(&format!(" Conflicting paths: {}", shown.join(", ")));
+                if more > 0 {
+                    detail.push_str(&format!(" and {more} more"));
+                }
+                detail.push('.');
+            }
+            Ok(_) => detail.push_str(" A scratch merge of the two found no conflicting path."),
+            Err(error) => {
+                tracing::warn!(pull_request = pr.number, %error, "could not list conflicting paths");
+                detail.push_str(" AQ could not list the conflicting paths.");
+            }
+        }
+        detail.push_str(&format!(
+            " Merge {main} at {base} into the task branch at {head}, resolve the conflicts keeping both sides' intended changes, and rerun the checks."
+        ));
+        Completion {
+            diagnostic: Some(STALE_CHECKS_CONFLICT),
+            detail: Some(detail.chars().take(4096).collect()),
+            ..Completion::new("conflict", json!({}))
+        }
     }
 }
 

@@ -21,6 +21,7 @@ fn options(pairs: &[(&str, &str)]) -> Vec<questions::ChoiceOption> {
             option_id: (*id).into(),
             label: (*label).into(),
             checkpoint_action: None,
+            workspace_approval: None,
         })
         .collect()
 }

@@ -71,7 +71,8 @@ impl Service {
         let ops = Operations(&namespace);
         let mut tx = self.tx().await?;
         Self::owner(&mut tx, actor).await?;
-        ops.require_project_workspace(&mut *tx).await?;
+        // Reading needs no execution: a paused project's decisions stay visible.
+        ops.require_installation_workspace(&mut *tx).await?;
         let views = ops.decisions(&mut *tx, self.now()?, handle).await?;
         tx.commit().await?;
         Ok(views)

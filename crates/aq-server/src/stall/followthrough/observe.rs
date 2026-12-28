@@ -2,7 +2,7 @@ use super::{Result, admission, ancestry, app_error};
 use crate::{AppState, agent_access};
 use aq_stall_ladder::followthrough::{
     Actor, Edge, Ledger, Observation, Outcome, Stage, Status, TaskState, TaskView, Transition,
-    WaiterFacts, catalog, holds,
+    WaiterFacts, catalog,
 };
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
@@ -114,6 +114,13 @@ impl Pending {
                 Stage::Publication,
                 "publication_stuck",
                 "forge_observation",
+                self.publication_at,
+                limits.digest_operation_running_ms,
+            ),
+            (_, Some(aq_delivery::queue_lock::PR_IN_MERGE_QUEUE), _) => (
+                Stage::Publication,
+                aq_delivery::queue_lock::PR_IN_MERGE_QUEUE,
+                "merge_queue",
                 self.publication_at,
                 limits.digest_operation_running_ms,
             ),
@@ -361,7 +368,25 @@ pub(super) async fn read(
             }) else {
                 continue;
             };
-            if row.merge_operation.is_some() {
+            if let Some(operation) = row.merge_operation {
+                // A running merge can be waiting for admission before any Forge call.
+                // The original operation remains the only one allowed to dispatch.
+                let holds = crate::delivery_holds::inspect(state, row.project, row.task)
+                    .await
+                    .map_err(app_error)?;
+                if let Some(hold) = holds.iter().find(|h| h["active"] == true) {
+                    t.state = "delivery_admission_held".into();
+                    t.mechanism = "delivery_admission".into();
+                    t.evidence = vec![format!(
+                        "PR #{} merge operation {operation} waits on {} hold {} from {} {}. Release condition: {}",
+                        row.merge_pr.as_deref().unwrap_or("unknown"),
+                        hold["mode"],
+                        hold["hold_id"],
+                        hold["owner"]["kind"],
+                        hold["owner"]["id"],
+                        hold["release_condition"]
+                    )];
+                }
                 nodes.insert((row.workspace, row.task), raw);
                 queue.push_back(((row.workspace, row.task), t.since_ms));
                 obs.transitions.push(t);
@@ -459,7 +484,7 @@ pub(super) async fn read(
 
     // Extend coverage without admitting protected work to the repair commands.
     // Existing result paths retain priority, including their actual CI deadlines.
-    let tracked: BTreeSet<_> = obs.transitions.iter().map(|t| t.task).collect();
+    let mut tracked: BTreeSet<_> = obs.transitions.iter().map(|t| t.task).collect();
     for row in sqlx::query(include_str!("holds.sql"))
         .bind((obs.now_ms as i64).saturating_sub(30 * 60_000))
         .fetch_all(pool)
@@ -471,7 +496,7 @@ pub(super) async fn read(
             continue;
         };
         let reason: String = row.get("reason");
-        if tracked.contains(&task) || !holds::inspect_candidate(ledger, task, &reason, obs.now_ms) {
+        if tracked.contains(&task) {
             continue;
         }
         let Some(raw) = node(graph, workspace, task).await? else {
@@ -487,50 +512,9 @@ pub(super) async fn read(
         {
             continue;
         }
-        let mut since = row.get::<i64, _>("since_ms").max(0) as u64;
-        let mut identity = row.get("identity");
-        let mut proof = row.get::<String, _>("evidence");
-        if reason == holds::DRAFT_REVIEW {
-            let mut gates = graph
-                .block_relationships(workspace, task, false, &*state.clock)
-                .await?;
-            gates.sort_unstable();
-            let mut found = None;
-            for gate in gates {
-                let Some(draft) = node(graph, workspace, gate).await? else {
-                    continue;
-                };
-                if draft["task_state"] != "draft"
-                    || draft["retired"] != false
-                    || draft["deleted"] != false
-                    || project_of(&draft) != Some(project)
-                {
-                    continue;
-                }
-                let Some(created) = draft["created_at"]
-                    .as_str()
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                else {
-                    continue;
-                };
-                found = Some((gate, created.timestamp_millis().max(0) as u64));
-                break;
-            }
-            let Some((gate, created)) = found else {
-                continue;
-            };
-            let mut db = pool.acquire().await?;
-            let Some(evidence) = aq_manual_sessions::receipt_recovery::reconciled_gate(
-                &mut db, project, identity, gate,
-            )
-            .await?
-            else {
-                continue;
-            };
-            proof = evidence;
-            identity = gate;
-            since = since.max(created);
-        }
+        let since = row.get::<i64, _>("since_ms").max(0) as u64;
+        let identity = row.get("identity");
+        let proof = row.get::<String, _>("evidence");
         let id = |key: &str| {
             row.get::<Option<Uuid>, _>(key)
                 .map_or_else(|| "none".into(), |v| v.to_string())
@@ -542,6 +526,7 @@ pub(super) async fn read(
             id("report_id"),
             proof
         );
+        tracked.insert(task);
         obs.transitions
             .push(aq_stall_ladder::followthrough::holds::review(
                 project, task, identity, reason, since, evidence,
@@ -616,10 +601,12 @@ pub(super) async fn read(
         .collect();
     let mut ids: Vec<_> = affected.keys().map(|(_, task)| *task).collect();
     ids.extend(causes.iter().map(|(_, task)| *task));
-    // An open owner gate or decision on a waiting task keeps it waiting.
+    // Graph readiness alone does not clear a task hold, even after the
+    // attempt releases its claim. Keep watching the waiter across sweeps.
     let gated: BTreeSet<Uuid> = sqlx::query_scalar(
         "SELECT task_id FROM task_offer_refusals WHERE task_id=ANY($1)
-         AND (owner_gate_decision IS NOT NULL OR refusal->>'code'='startup_over_limit')",
+         AND (owner_gate_decision IS NOT NULL OR refusal->>'code'='startup_over_limit')
+         UNION ALL SELECT task_id FROM task_holds_current WHERE task_id=ANY($1)",
     )
     .bind(&ids)
     .fetch_all(pool)

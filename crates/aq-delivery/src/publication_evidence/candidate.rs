@@ -47,6 +47,7 @@ impl SavedCheckpoint<'_> {
                     self.task, target.report_id, self.oid, OWNER
                 ),
             },
+            pin_update: None,
         }
     }
 }

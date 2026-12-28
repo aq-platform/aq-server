@@ -104,6 +104,7 @@ async fn verify(
         &o.original_head,
         &merge.merge_sha,
         &o.published_head,
+        None,
     )
     .await?;
     let proof = json!({"merge_operation_id":merge.merge_operation_id,"pull_request":merge.pull_request,

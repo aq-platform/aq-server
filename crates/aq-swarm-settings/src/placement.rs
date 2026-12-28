@@ -3,7 +3,8 @@ use crate::admission::{self, Cell};
 use aq_profiles::roles::Launch;
 use aq_selection::{
     ConcreteChoice, SelectionError, SelectionInputs, SelectionOutcome,
-    select_for_offer_with_capacity, select_for_workspace_environment_with_capacity,
+    antigravity_quota::limit_provider, select_for_offer_with_capacity,
+    select_for_workspace_environment_with_capacity,
 };
 use sqlx::PgPool;
 use std::collections::BTreeMap;
@@ -18,7 +19,7 @@ pub enum PlacementError {
 
 pub fn cell(input: &SelectionInputs, choice: &ConcreteChoice) -> Cell {
     Cell {
-        provider: choice.provider.clone(),
+        provider: limit_provider(&choice.provider, &choice.harness, &choice.model).into(),
         intelligence_class: input.project.intelligence_profile.clone(),
     }
 }
@@ -62,18 +63,17 @@ async fn select_with_capacity(
     // Capacity and usage enter the same retained snapshot before scoring.
     // A caller without quota data still gets headroom balancing.
     let snapshot = input.balancing.get_or_insert_with(Default::default);
-    for candidate in &launch.candidates {
+    for (candidate, provider) in limit_providers(launch) {
         for credential in input
             .credentials
             .iter()
             .filter(|c| c.provider == candidate.provider)
         {
             if !snapshot.providers.iter().any(|m| {
-                m.provider == candidate.provider
-                    && m.account_reference == credential.account_reference
+                m.provider == provider && m.account_reference == credential.account_reference
             }) {
                 snapshot.providers.push(aq_selection::ProviderMeasurement {
-                    provider: candidate.provider.clone(),
+                    provider: provider.into(),
                     account_reference: credential.account_reference.clone(),
                     ..Default::default()
                 });
@@ -93,12 +93,10 @@ async fn select_with_capacity(
         provider,
         intelligence_class: class.clone(),
     };
-    let blocked_cells: Vec<_> = launch
-        .candidates
-        .iter()
-        .filter(|c| routed(policy, c))
-        .filter_map(|candidate| {
-            let cell = cell_for(candidate.provider.clone());
+    let blocked_cells: Vec<_> = limit_providers(launch)
+        .filter(|(c, _)| routed(policy, c))
+        .filter_map(|(_, provider)| {
+            let cell = cell_for(provider.into());
             capacity.reason(Some(&cell)).map(|reason| (cell, reason))
         })
         .collect();
@@ -133,9 +131,10 @@ async fn select_with_capacity(
             .traces
             .iter()
             .find_map(|trace| {
-                let &reason = unavailable.get(&trace.provider)?;
+                let provider = limit_provider(&trace.provider, &trace.harness, &trace.model);
+                let &reason = unavailable.get(provider)?;
                 (trace.reason_codes.first()?.as_str() == reason)
-                    .then(|| (cell_for(trace.provider.clone()), reason))
+                    .then(|| (cell_for(provider.into()), reason))
             })
             .or_else(|| {
                 // Qualified routes require an otherwise eligible composition.
@@ -165,6 +164,20 @@ async fn select_with_capacity(
     .await?;
     tx.commit().await?;
     Ok(outcome)
+}
+
+/// Each candidate with the limit provider of each of its harnesses.
+fn limit_providers<'a>(
+    launch: &'a Launch<'_>,
+) -> impl Iterator<Item = (&'a aq_profiles::roles::Candidate, &'a str)> {
+    launch.candidates.iter().flat_map(|candidate| {
+        candidate.harnesses.iter().map(move |harness| {
+            (
+                candidate,
+                limit_provider(&candidate.provider, harness, &candidate.model),
+            )
+        })
+    })
 }
 
 /// Whether the route's required harnesses and providers admit `candidate`.

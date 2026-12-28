@@ -95,6 +95,7 @@ pub async fn view(pool: &PgPool, source: &SourceRecord, now_ms: i64) -> Result<V
         "revision": source.revision,
         "active": active,
         "children": children,
+        "owner_tests": crate::owner_tests::list(pool, &source.id).await?,
         "latest": latest(pool, &source.id, now_ms).await?,
     }))
 }

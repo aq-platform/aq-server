@@ -184,7 +184,7 @@ async fn basis(
             r.report.outcome,
             aq_admission::transport::ProcessOutcome::Success
         )
-        || r.report.platform_interrupted()
+        || r.launch_failed
     {
         return Err(refused(
             "the stopped attempt no longer holds an eligible task",
@@ -455,7 +455,6 @@ async fn record(
     }
 }
 
-#[cfg(feature = "supervisor_full_access")]
 pub(crate) async fn recovery_candidate(
     state: &AppState,
     s: &Subject<'_>,

@@ -203,8 +203,14 @@ def compose_prod_reaches_ready_with_graph_and_git():
         evidence["graph_token_permissions"] = ownership
         checksum = compose("exec", "-T", "aq-git", "sha256sum", "/usr/local/bin/aq-git").stdout.split()[0]
         candidate = json.loads((ROOT / "vendor/git-candidate.json").read_text())
-        assert checksum == candidate["binary_sha256"], "Git binary differs from A3b"
+        # The executable is built from the pinned source in each image; compare
+        # it with that image's own build attestation and the candidate source.
+        attestation = json.loads(compose("exec", "-T", "aq-git", "cat", candidate["attestation"]).stdout)
+        assert checksum == attestation["binary_sha256"], "aq-git binary differs from its build attestation"
+        assert (attestation["source_revision"], attestation["archive_sha256"]) == (
+            candidate["source_revision"], candidate["archive_sha256"]), "aq-git attestation names another source"
         evidence["aq_git_binary_sha256"] = checksum
+        evidence["aq_git_attestation"] = attestation
         def sql(query):
             return compose("exec", "-T", "postgres", "sh", "-ec",
                 'export PGPASSWORD="$(cat /run/secrets/postgres_password)"; exec psql -h 127.0.0.1 -U agent_q -d agent_q -tAc "$1"',

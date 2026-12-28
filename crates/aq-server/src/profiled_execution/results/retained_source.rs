@@ -18,23 +18,21 @@ pub(super) async fn bind_locked(
         return Ok(false);
     }
     let attempt = report.binding.attempt_id;
-    let task_ref = aq_delivery::commands::task_branch(spec.task.task_id);
-    let needs_source: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM delivery_git_grants
-         WHERE attempt_id=$1 AND repository_id=$2 AND base=$3 AND task_ref=$4)
-         AND NOT EXISTS(SELECT 1 FROM delivery_pushed_results WHERE report_id=$5)",
+    let task_ref: Option<String> = sqlx::query_scalar(
+        "SELECT task_ref FROM delivery_git_grants
+         WHERE attempt_id=$1 AND repository_id=$2 AND base=$3
+         AND NOT EXISTS(SELECT 1 FROM delivery_pushed_results WHERE report_id=$4)",
     )
     .bind(attempt)
     .bind(spec.source.repository_id)
     .bind(&spec.source.resolved_object.hex)
-    .bind(&task_ref)
     .bind(report.report_id)
-    .fetch_one(&mut **tx)
+    .fetch_optional(&mut **tx)
     .await
     .map_err(db)?;
-    if !needs_source {
+    let Some(task_ref) = task_ref else {
         return Ok(false);
-    }
+    };
     let Some((receipt, source)) =
         crate::source_retention::first_for_report_locked(tx, report, &spec.source).await?
     else {
