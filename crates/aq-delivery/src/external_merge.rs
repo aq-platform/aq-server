@@ -24,6 +24,11 @@
 //! read path-scoped over the retained result's own paths (and their
 //! renumbered migrations) and judged the same way; anything that cannot be
 //! read that way is still refused as unverifiable.
+//! When the original patch itself is over that limit (task 2c5918f3), it is
+//! measured from the newest main the retained head merged (`own_change`,
+//! recorded as `own_base`) and, if that is still over it, both patches are
+//! read path by path ([`bounded`]); a path that cannot be verified is
+//! refused by name.
 //!
 //! [`verify_reviewed`] (task d864d725) is the reviewed route for an updated
 //! task branch the automatic proof refused only because later edits overlap
@@ -51,6 +56,8 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
 use uuid::Uuid;
 
+pub mod bounded;
+mod own_change;
 mod record;
 pub use record::{Exact, Recorded, exact, record, recorded, replay};
 
@@ -155,6 +162,19 @@ pub trait Lineage: Send + Sync {
     async fn migrations(&self, _commit: &str) -> std::result::Result<Vec<String>, PatchError> {
         Err(PatchError::Unsupported)
     }
+    /// The ordered parents of `commit` ([`diff_patch::parents`]).
+    async fn parents(&self, _commit: &str) -> std::result::Result<Vec<String>, PatchError> {
+        Err(PatchError::Unsupported)
+    }
+    /// Every path changed from `base` to `target`
+    /// ([`diff_patch::changed_listing`]); `None`: listed only in part.
+    async fn changed(
+        &self,
+        _base: &str,
+        _target: &str,
+    ) -> std::result::Result<Option<Vec<Vec<u8>>>, PatchError> {
+        Err(PatchError::Unsupported)
+    }
     /// The exact full-index patch from `base` to `target`.
     async fn patch(&self, base: &str, target: &str) -> std::result::Result<Patch, PatchError>;
 }
@@ -195,6 +215,17 @@ impl Lineage for CentralLineage<'_> {
     }
     async fn migrations(&self, commit: &str) -> std::result::Result<Vec<String>, PatchError> {
         diff_patch::migration_catalog(self.socket, self.repository(), commit).await
+    }
+    async fn parents(&self, commit: &str) -> std::result::Result<Vec<String>, PatchError> {
+        diff_patch::parents(self.socket, self.repository(), commit).await
+    }
+    async fn changed(
+        &self,
+        base: &str,
+        target: &str,
+    ) -> std::result::Result<Option<Vec<Vec<u8>>>, PatchError> {
+        let range = CommitRange { base, target };
+        diff_patch::changed_listing(self.socket, self.repository(), range).await
     }
     async fn patch(&self, base: &str, target: &str) -> std::result::Result<Patch, PatchError> {
         let range = CommitRange { base, target };
@@ -501,8 +532,40 @@ async fn survived(
         PatchError::Unavailable => Err(DeliveryError::Transport),
         e => Ok(Err((UNVERIFIABLE, json!({"why":e.to_string()})))),
     };
-    let original = match lineage.patch(base, retained).await {
-        Ok(original) => original,
+    let (original, own) = match lineage.patch(base, retained).await {
+        Ok(original) => (original, None),
+        // Task 2c5918f3: the original itself is over the limit. Measure it
+        // from the newest main the retained head merged, read whole when that
+        // fits, and otherwise judge it path by path.
+        Err(PatchError::LimitExceeded { .. }) => {
+            let pr = (merged.merge_sha.as_str(), head);
+            // `Err(own)`: judge path by path from `own` (or the lineage base).
+            let narrowed = match own_change::own_base(lineage, base, retained, pr).await? {
+                Some(own) => match lineage.patch(&own.commit, retained).await {
+                    Ok(original) if !original.bytes.is_empty() => Ok((original, own)),
+                    // An empty own change proves nothing: the lineage base.
+                    Ok(_) => Err(None),
+                    Err(PatchError::LimitExceeded { .. }) => Err(Some(own)),
+                    Err(e) => return unverifiable(e),
+                },
+                None => Err(None),
+            };
+            match narrowed {
+                Ok((original, own)) => (original, Some(own)),
+                Err(_) if review.is_some() => {
+                    let why =
+                        "a review needs the whole original patch, which exceeds the patch limit";
+                    return Ok(Err((UNVERIFIABLE, json!({"why":why}))));
+                }
+                Err(own) => {
+                    let from = own.as_ref().map_or(base, |own| own.commit.as_str());
+                    return match bounded::judge(lineage, from, retained, head, true).await {
+                        Ok(judged) => Ok(path_scoped(base, own.as_ref(), judged)),
+                        Err(e) => unverifiable(e),
+                    };
+                }
+            }
+        }
         Err(e) => return unverifiable(e),
     };
     // Task f30f1e75: an update with main can carry far more than the patch
@@ -522,6 +585,9 @@ async fn survived(
     let patches = |renumbered: Vec<crate::delivered_ancestry::Renumbering>| {
         let mut patches = json!({"original_sha256":original.sha256,
             "later_sha256":later.sha256,"source_base":base});
+        if let Some(own) = &own {
+            patches["own_base"] = json!(own);
+        }
         if let Some(selection) = &selection {
             patches["original_paths_selection_sha256"] = json!(selection);
         }
@@ -556,6 +622,30 @@ async fn survived(
             Err((UNVERIFIABLE, detail))
         }
     })
+}
+
+/// The receipt patches of a path-scoped judgement, or its refusal.
+fn path_scoped(
+    base: &str,
+    own: Option<&own_change::OwnBase>,
+    judged: std::result::Result<bounded::Proven, bounded::Refused>,
+) -> std::result::Result<Value, (&'static str, Value)> {
+    match judged {
+        Ok(proven) => {
+            let mut patches = json!({"source_base":base,"original_path_scoped":proven.evidence});
+            if let Some(own) = own {
+                patches["own_base"] = json!(own);
+            }
+            if !proven.renumbered.is_empty() {
+                patches["renumbered_migrations"] = json!(proven.renumbered);
+            }
+            Ok(patches)
+        }
+        Err(bounded::Refused::Reverted { path }) => Err((REVERTED, json!({"path":path}))),
+        Err(bounded::Refused::Unverifiable { path, why }) => {
+            Err((UNVERIFIABLE, json!({"path":path,"why":why})))
+        }
+    }
 }
 
 /// The reviewed paths, when they are exactly the overlapping later edits the

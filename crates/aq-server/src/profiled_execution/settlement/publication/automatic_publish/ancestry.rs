@@ -296,6 +296,11 @@ async fn verify_survival(
     }
     let original = match diff_patch::read(socket, repository, range, MAX_PATCH_BYTES).await {
         Ok(original) => original,
+        // Task 2c5918f3: the original itself is over the limit; judge it
+        // path by path from the same base.
+        Err(PatchError::LimitExceeded { .. }) if integrated_head == original_head => {
+            return path_scoped(socket, git, base, original_head, published_head, review).await;
+        }
         Err(error) => return unread("original", range, error),
     };
     let later_range = CommitRange {
@@ -431,6 +436,47 @@ async fn path_proof(
                 "why":error.to_string(),"later_paths":scoped}),
         )),
     }
+}
+
+/// [`verify_survival`] for an original patch over the `diff.patch` limit:
+/// both patches read path by path ([`aq_delivery::external_merge::bounded`]),
+/// a path that cannot be verified named in the refusal. A reviewed overlap
+/// needs the whole patches, so a review is refused here.
+async fn path_scoped(
+    socket: &std::path::Path,
+    git: &GitTarget,
+    base: &str,
+    original_head: &str,
+    published_head: &str,
+    review: Option<&BTreeMap<String, String>>,
+) -> Result<Verdict> {
+    use aq_delivery::external_merge::{CentralLineage, bounded};
+    if review.is_some_and(|r| !r.is_empty()) {
+        let why = "a review needs the whole original patch, which exceeds the patch limit";
+        return Ok(Verdict::Held(UNVERIFIABLE, json!({"why":why})));
+    }
+    let lineage = CentralLineage {
+        socket,
+        git: git.clone(),
+    };
+    let judged = bounded::judge(&lineage, base, original_head, published_head, false).await;
+    Ok(match judged {
+        Ok(Ok(proven)) => Verdict::Delivered {
+            patches: json!({"original_path_scoped":proven.evidence}),
+        },
+        Ok(Err(bounded::Refused::Reverted { path })) => {
+            Verdict::Held(REVERTED, json!({"path":path}))
+        }
+        Ok(Err(bounded::Refused::Unverifiable { path, why })) => {
+            Verdict::Held(UNVERIFIABLE, json!({"path":path,"why":why}))
+        }
+        Err(PatchError::Unavailable) => {
+            return Err(AppError::UpdatesUnavailable(
+                "central Git could not read the original or later patch".into(),
+            ));
+        }
+        Err(e) => Verdict::Held(UNVERIFIABLE, json!(e.to_string())),
+    })
 }
 
 /// Task 98fd1031: whether the independently delivered change `base..head`

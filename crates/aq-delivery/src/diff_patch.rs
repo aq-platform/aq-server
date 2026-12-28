@@ -20,7 +20,10 @@
 //! names the exact check, an aq-git refusal outside the contract keeps its
 //! error code and a path proof that does not fit its bounds says which bound.
 mod path_proof;
-pub use path_proof::{PathProof, later_on_original_paths, migration_catalog, unchanged_paths};
+pub use path_proof::{
+    MAX_LISTED_PATHS, PathProof, changed_listing, later_on_original_paths, migration_catalog,
+    parents, unchanged_paths,
+};
 pub(crate) use path_proof::{paths_patch, selected_patch};
 
 use crate::protocol::{MAX_RESPONSE, exchange_within};
