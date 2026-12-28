@@ -450,7 +450,7 @@ impl Runtime for FakeRuntime {
         let r = self.free_bytes_impl(path).await;
         self.finish(r)
     }
-    async fn backup(&self, dest: &Path) -> Result<u64, RuntimeError> {
+    async fn backup(&self, dest: &Path, _helper_image: &str) -> Result<u64, RuntimeError> {
         let r = self.backup_impl(dest).await;
         self.finish(r)
     }

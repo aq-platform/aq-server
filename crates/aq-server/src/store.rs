@@ -557,6 +557,17 @@ impl Store {
         Self::from_pool(pool).await
     }
 
+    /// Open the installed schema for the host's pre-upgrade source backup.
+    /// The candidate may run this before it is allowed to migrate the database.
+    pub async fn connect_for_source_backup(options: PgConnectOptions) -> Result<Store> {
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect_with(options)
+            .await?;
+        Self::initialize_pools(pool).await
+    }
+
     pub async fn from_pool(pool: PgPool) -> Result<Store> {
         migrate(&pool).await?;
         Self::initialize_pools(pool).await

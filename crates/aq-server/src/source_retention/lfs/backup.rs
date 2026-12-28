@@ -718,6 +718,44 @@ pub(crate) async fn capture(state: &AppState, request: &Capture) -> Result<Value
     Ok(answer(&references))
 }
 
+/// The updater retains dumps by count. A dump can remain active indefinitely,
+/// so its references are released when the updater discards that dump.
+pub(crate) async fn capture_upgrade(state: &AppState, backup: Uuid) -> Result<()> {
+    // Serialize against the updater's discard, including when its Docker
+    // client went away while this one-shot container was still running.
+    let mut capture_guard = state.store.pool.begin().await.map_err(internal)?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 21012))")
+        .bind(backup.to_string())
+        .execute(&mut *capture_guard)
+        .await
+        .map_err(internal)?;
+    let tasks: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT task_id FROM lfs_source_receipts
+         WHERE released_at_ms IS NULL ORDER BY task_id",
+    )
+    .fetch_all(&state.store.pool)
+    .await
+    .map_err(internal)?;
+    if tasks.is_empty() {
+        return Ok(());
+    }
+    for task_id in tasks {
+        capture(
+            state,
+            &Capture {
+                operation_id: derived(b"aq-upgrade-lfs-backup", backup, task_id),
+                backup_id: backup,
+                task_id,
+                expires_at_ms: i64::MAX as u64,
+            },
+        )
+        .await?;
+    }
+    restore(state, backup).await?;
+    capture_guard.commit().await.map_err(internal)?;
+    Ok(())
+}
+
 /// Restore: for every live reference of the backup, recheck the exact
 /// source with the peer and read each object back, verifying size and
 /// SHA-256 independently. Nothing is contacted upstream by AQ.

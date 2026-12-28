@@ -74,7 +74,7 @@ impl<R: Runtime, V: ReleaseVerifier> Engine<R, V> {
             }
             (Step::Maintenance | Step::BackedUp, _) => {
                 if cur.step == Step::BackedUp {
-                    self.remove_backup(cur.backup.as_deref());
+                    self.remove_backup(cur.backup.as_deref()).await;
                 }
                 self.abort_recovered(cur, why, true).await?
             }

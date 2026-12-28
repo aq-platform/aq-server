@@ -600,7 +600,7 @@ class ImageBackend:
         # names no check on the wire (CI runs 50830312841 and 50836506442).
         logging = self.work / "compose.handoff.yaml"
         logging.write_text(f"services:\n  server:\n    environment:\n      RUST_LOG: {SERVER_LOG}\n")
-        self.compose_overrides = [logging]
+        self.compose_overrides.append(logging)
         self.prepared = self.dev.prepare()
         inputs = self.image_inputs()
         self.ids["stack"] = {"project": self.project, "source_revision": inputs["revision"],

@@ -787,6 +787,14 @@ pub async fn build_state(
 ) -> anyhow::Result<AppState> {
     #[cfg(feature = "provider_records")]
     let config = provider_records::initialize(config, &store).await?;
+    build_state_inner(config, store, http).await
+}
+
+async fn build_state_inner(
+    config: Config,
+    store: Store,
+    http: reqwest::Client,
+) -> anyhow::Result<AppState> {
     let agent_access = match &config.agent_access {
         Some(settings) => Some(Arc::new(agent_access::Runtime::new(settings).await?)),
         None => None,

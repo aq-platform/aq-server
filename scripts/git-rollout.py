@@ -1184,6 +1184,7 @@ def main(argv=None):
     g.add_argument("--report-dir", required=True)
     g.add_argument("--require", action="append", default=[], help="exit 1 unless this stage is enabled")
     d = sub.add_parser("drill")
+    d.add_argument("--backend", choices=("fixture", "images"), default="fixture")
     d.add_argument("--case", action="append", default=[])
     d.add_argument("--list", action="store_true")
     d.add_argument("--evidence-dir")
@@ -1212,6 +1213,13 @@ def main(argv=None):
             for case in CASES:
                 print(f"{case.name}: {case.description}")
             return 0
+        if args.backend == "images":
+            if args.work or args.candidate or args.report_dir:
+                raise Refused("the image drill owns its disposable stack and takes no gate overrides")
+            import git_rollout_live
+
+            evidence = Path(args.evidence_dir or tempfile.mkdtemp(prefix="aq-rollout-live-"))
+            return git_rollout_live.run(args.case, evidence, ["scripts/git-rollout.py", *(argv or sys.argv[1:])])
         if args.candidate:
             OVERRIDE_GATE = gate(args.candidate, args.report_dir or ".")
         evidence = Path(args.evidence_dir or tempfile.mkdtemp(prefix="aq-rollout-evidence-"))
