@@ -214,6 +214,29 @@ class PublicationConfigTest(unittest.TestCase):
                          [{"owner": hp.FORGE_OWNER, "installation_id": hp.FORGE_INSTALLATION}])
         self.assertNotIn("project_allowlist", config["delivery"], "the dashboard registration enrolls the project")
 
+    def test_forge_tables_survive_vault_regeneration(self):
+        """Every prepare() regenerates the vault, then the backend appends the forge's tables; the
+        settlement copy (config.toml plus [playbooks]) must keep config.toml as its prefix."""
+        import os
+        import tomllib
+        from unittest.mock import patch
+        import handoff_stack as stack
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+                "AQ_DEV_STATE_DIR": f"{directory}/state", "AQ_SECRETS_DIR": f"{directory}/secrets"}):
+            backend = stack.ImageBackend({}, publication=True)
+            backend.base = backend.work = Path(directory)
+            os.environ["AQ_DEV_REPLACE_OPERATOR_SECTION"] = backend.stack_env()["AQ_DEV_REPLACE_OPERATOR_SECTION"]
+            vault = Path(backend.dev.prepare()["AQ_VAULT_DIR"])
+            config = (vault / "config.toml").read_text()
+            (vault / "playbooks.toml").write_text(config + "\n[playbooks]\nenabled = true\n")
+            for _ in range(3):
+                backend.dev.prepare()
+            config, playbooks = ((vault / n).read_text() for n in ("config.toml", "playbooks.toml"))
+            self.assertTrue(playbooks.startswith(config))
+            self.assertEqual((config.count("[delivery.github]"), playbooks.count("[delivery.github]")), (1, 1))
+            self.assertIn("playbooks", tomllib.loads(playbooks))
+            self.assertEqual(tomllib.loads(config)["delivery"]["github"]["api_base"], hp.FORGE_API)
+
     def test_credential_map_names_the_app_profile(self):
         self.assertEqual(json.loads(hp.credential_profiles()),
                          {"aq-github-app": {"kind": "github_app", "token_dir": hp.GRANTS}})

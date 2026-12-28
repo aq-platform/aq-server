@@ -111,9 +111,10 @@ PUBLISHED = "handoff-published"
 # (required_checks), which only a server built with the release features has
 # (scripts/release-pair.py PRODUCTION_FEATURES; the test keeps the two equal).
 PRODUCTION_FEATURES = "project_environments,supervisor_full_access,provider_records,scoped_playbooks"
-# How long a push that never landed may wait for the host's automatic re-send (it re-announces a
-# result after a decision repeat) before the case uses the owner's result.publication.redispatch.
-AUTOMATIC_RESEND_S = 240
+# How long a push that never landed may wait for the host's automatic re-send before the case uses
+# the owner's result.publication.redispatch: the host announces an undecided result again after
+# delivery-limits.decision_repeat_ms (120 s by default), so this covers one repeat with slack.
+AUTOMATIC_RESEND_S = 300
 
 
 def load(name, file):
@@ -362,12 +363,20 @@ class ImageBackend:
             prepare = self.dev.prepare
 
             def with_forge():
+                # As the LFS custody driver does: the settlement copy is config.toml plus [playbooks],
+                # so the forge's tables go right after the generated vault in both.
                 value = prepare()
                 vault = Path(value["AQ_VAULT_DIR"])
-                for name in ("config.toml", "playbooks.toml"):
-                    path = vault / name
-                    if path.exists():
-                        path.write_text(self.publication.vault(path.read_text()))
+                config = vault / "config.toml"
+                previous = config.read_text()
+                updated = self.publication.vault(previous)
+                playbooks = vault / "playbooks.toml"
+                if playbooks.exists() and updated != previous:
+                    retained = playbooks.read_text()
+                    if not retained.startswith(previous):
+                        raise hs.ScenarioError("settlement configuration lost its generated prefix")
+                    playbooks.write_text(updated + retained[len(previous):])
+                config.write_text(updated)
                 return value
             self.dev.prepare = with_forge
 
@@ -408,7 +417,10 @@ class ImageBackend:
                 "AQ_STACK_TMUX": str(self.base / "runtime/tmux"),
                 "AQ_SERVER_IMAGE": self.project + "-server:candidate",
                 # X7d: central aq-git serves git smart HTTP for the delivery-enrolled project's grants.
-                **({"AQ_GIT_HTTP_SOCKET": "/run/aq-git/git-http.sock"} if self.publication else {}),
+                # Each prepare() regenerates the vault without the forge's tables, then appends them: only
+                # an explicit replacement of the operator section accepts that (dev_vault.write_vault).
+                **({"AQ_GIT_HTTP_SOCKET": "/run/aq-git/git-http.sock", "AQ_DEV_REPLACE_OPERATOR_SECTION": "1"}
+                   if self.publication else {}),
                 **self.ports}
 
     def compose(self, *args, label, **kwargs):
@@ -1170,19 +1182,26 @@ class ImageBackend:
             return {"path": "redispatch", "receipt": receipt, "state": state}
 
     def reconcile_publication(self, task, attempt, operation_id=None):
-        """The owner's result.publication.reconcile of the result's dispatched publication. Retries
-        while the publication is still in flight; returns (status, receipt, operation ids)."""
+        """The owner's result.publication.reconcile of the result's latest publication operation.
+
+        With `operation_id`, one request (a repeat returns that operation's receipt). Without, as the
+        recovery procedure says: each request a new operation ID, again after a `held` observation
+        (the publication still in flight), until one records it as `published`. Every request and
+        answer is kept in the evidence."""
         project = self.project_of(task)
-        operation_id = operation_id or str(uuid.uuid4())
+        tried = self.ids.setdefault("forge", {}).setdefault("reconciles", [])
 
         def reconciled():
             state = self.publication_state(task, attempt)
             if not state["operations"]:
                 raise hs.ScenarioError("no publication operation yet: " + json.dumps(hs.sanitize(state))[:1500])
-            status, receipt = self.publication.reconcile(project, attempt, state["operations"][-1], operation_id)
-            if status in (200, 201):
-                return {"status": status, "receipt": receipt, "operation_id": operation_id,
-                        "publication_operation_id": state["operations"][-1]}
+            target, ours = state["operations"][-1], operation_id or str(uuid.uuid4())
+            status, receipt = self.publication.reconcile(project, attempt, target, ours)
+            found = {"status": status, "receipt": receipt, "operation_id": ours, "publication_operation_id": target}
+            tried.append(hs.sanitize({**found, "at": hs.utc(), "task": task}))
+            observation = (receipt or {}).get("observation") if isinstance(receipt, dict) else None
+            if status in (200, 201) and (operation_id or (observation or {}).get("state") == "published"):
+                return found
             raise hs.ScenarioError(f"reconcile answered {status}: {json.dumps(hs.sanitize(receipt))[:800]}")
         return self.wait(f"result.publication.reconcile of task {task}", reconciled, SETTLE_S)
 
