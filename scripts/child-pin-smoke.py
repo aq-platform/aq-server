@@ -134,6 +134,23 @@ def immutable(project, oid, handle):
             "source": {"kind": "immutable", "object": {"format": "sha1", "hex": oid}}, "retention_handle": handle}
 
 
+def probe_mapping(document, work):
+    """The node's registration probes `submodule_v1` against the enrolled template's own
+    `git_root` (aq-worker NativeConfig::read_only_mounts), not a slot's: that directory
+    must exist and lie inside the worker-to-daemon mapping. The LFS sibling maps only the
+    node's home, which holds the slots but not the template's state directory (CI run
+    52286819544: "read-only sibling mounts unavailable: No such file or directory").
+    Map the whole disposable work directory with the same identity mapping instead.
+    Returns the updated document and the Git root to create."""
+    work = Path(work)
+    git_root = Path(document["git_root"])
+    if work not in git_root.parents:
+        raise hs.ScenarioError(f"the template's Git root {git_root} is outside the disposable stack {work}")
+    docker = document["executor"]["settings"]["host"]["docker_local"]
+    docker["workspace_bind_paths"] = {"worker_root": str(work), "daemon_root": str(work)}
+    return document, git_root
+
+
 class ImageBackend(lfs.ImageBackend):
     """The LFS custody stack without its secondary source, with six registered children."""
 
@@ -161,6 +178,16 @@ class ImageBackend(lfs.ImageBackend):
             self.machine_action(worker, "worker.start")
             self.stopped.discard(worker["name"])
         super().start(worker)
+
+    def worker(self, name):
+        known = name in self.nodes
+        worker = super().worker(name)
+        if not known:
+            path = self.nodes[name].config_dir / "native.json"
+            document, git_root = probe_mapping(json.loads(path.read_text()), self.work)
+            git_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            path.write_text(json.dumps(document))
+        return worker
 
     def identities(self):
         found = super().identities()

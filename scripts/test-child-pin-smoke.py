@@ -604,6 +604,16 @@ class PolicyAndAgentTests(unittest.TestCase):
             raw = subprocess.check_output([sys.executable, "-c", driver.PROFILED_FEATURES, directory, "configure"])
         self.assertEqual([c["id"] for c in json.loads(raw)], ["ordinary", "lfs_v1", "submodule_v1"])
 
+    def test_probe_mapping_covers_the_template_git_root(self):
+        document = {"git_root": "/w/stack/node/state/git", "executor": {"settings": {"host": {"docker_local": {
+            "workspace_bind_paths": {"worker_root": "/w/nodes/worker-one", "daemon_root": "/w/nodes/worker-one"}}}}}}
+        got, git_root = driver.probe_mapping(document, "/w")
+        self.assertEqual(git_root, Path("/w/stack/node/state/git"))
+        self.assertEqual(got["executor"]["settings"]["host"]["docker_local"]["workspace_bind_paths"],
+                         {"worker_root": "/w", "daemon_root": "/w"})
+        with self.assertRaisesRegex(hs.ScenarioError, "outside the disposable stack"):
+            driver.probe_mapping({**document, "git_root": "/elsewhere/git"}, "/w")
+
     def test_template_copies_the_fixture_beside_the_agent(self):
         dockerfile = (ROOT / "Dockerfile.worker").read_text()
         self.assertIn("COPY scripts/child_pin_fixture.py /opt/aq/bin/child_pin_fixture.py", dockerfile)
