@@ -20,4 +20,4 @@ CREATE TABLE task_workspace_dependency_advances (
     PRIMARY KEY (home_project_id, task_id, target_project_id, blocker_task_id)
 );
 
-UPDATE meta SET value='390' WHERE key='state_format_version';
+UPDATE meta SET value='391' WHERE key='state_format_version';
