@@ -217,10 +217,12 @@ services:
                                  head=head, file="pin.txt", digest=hs.sha256(text.encode())))
         return children
 
-    def retain_main(self, repository):
+    def retain_main(self, repository, *, content=None):
         synced = self.git_rpc(repository, "repo.sync", {"refs": ["refs/heads/main"]}, mutate=True)
         oid = {"algorithm": "sha1", "hex": synced["refs"]["refs/heads/main"]}
         workspace = self.git_rpc(repository, "workspace.create", {"base": oid}, mutate=True)
+        if content is not None:
+            self.cache_fixture_asset(workspace, content)
         params = {"workspace_id": workspace["workspace_id"], "expected_generation": 1,
                   "expected_head": oid, "quiescent": True}
         saved = self.git_rpc(repository, "workspace.checkpoint", {**params, "mode": "head"}, mutate=True)
@@ -228,7 +230,7 @@ services:
                      {**params, "expected_generation": saved["workspace_generation"]}, mutate=True)
         return oid["hex"], saved["retention_handle"]
 
-    def parent_with_children(self, children, *, custody=False):
+    def parent_with_children(self, children, *, custody=False, primary_lfs=False):
         modules = ""
         index = []
         files = {}
@@ -239,12 +241,20 @@ services:
             modules += f'[submodule "{name}"]\n\tpath = {path}\n\turl = {remote}\n'
             index.append(f"git update-index --add --cacheinfo 160000,{head},{path}")
             files[f"{path}/{child['file']}"] = child["digest"]
-        base = {**lfs.BASE_FILES, "notes/rollout-pins.json": json.dumps(sorted(files))} if custody else {
-            **hs.PLAIN_BASE, PROBE: json.dumps(sorted(files))}
+        content = None
+        if custody:
+            base = {**lfs.BASE_FILES, "notes/rollout-pins.json": json.dumps(sorted(files))}
+        else:
+            base = dict(hs.PLAIN_BASE)
+            if primary_lfs:
+                content = b"mixed parent LFS asset\n"
+                base.update({"design/.gitattributes": asset.ATTRIBUTES, asset.PATH: asset.pointer(content).decode()})
+                files[asset.PATH] = asset.facts(content)["sha256"]
+            base[PROBE] = json.dumps(sorted(files))
         script = stack.base_script({**base, ".gitmodules": modules}, "Rollout parent")
         script = script.replace("git add -A\n", "git add -A\n" + "\n".join(index) + "\n")
         self.compose("exec", "-T", "aq-git", "sh", "-s", input=script, label="seed-parent-links")
-        head, handle = self.retain_main(self.dev.REPOSITORY)
+        head, handle = self.retain_main(self.dev.REPOSITORY, content=content)
         path = self.base / "intelligence.toml"
         current = path.read_text()
         config = tomllib.loads(current)["profiled_execution"]
@@ -436,7 +446,7 @@ def staged_rollout(ctx):
                      remote=source["upstream"], head=source["head"], file=asset.SECONDARY_PATH,
                      digest=source["sha256"])
     for stage, entries in (("single_child", children[:1]), ("six_children", children), ("mixed", [lfs_child])):
-        head, files = b.parent_with_children(entries)
+        head, files = b.parent_with_children(entries, primary_lfs=stage == "mixed")
         b.map_children(entries)
         _, checks = b.http(f"{b.server}/api/projects/{b.dev.PROJECT}/submodules/check", {"commit": head})
         ctx.event("checked_child_pins", stage=stage, commit=head, check=checks)

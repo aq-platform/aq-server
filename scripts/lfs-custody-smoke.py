@@ -320,6 +320,14 @@ class ImageBackend(stack.ImageBackend):
         super().configure_execution()
         self.secondary = self.seed_read_only()
 
+    def cache_fixture_asset(self, workspace, content):
+        sha = asset.facts(content)["sha256"]
+        cached = str(Path(workspace["path"]) / ".git/lfs/objects" / sha[:2] / sha[2:4] / sha)
+        self.compose("exec", "-T", "aq-git", "python3", "-c",
+                     "import base64,pathlib,sys; p=pathlib.Path(sys.argv[1]); "
+                     "p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(base64.b64decode(sys.stdin.buffer.read()))",
+                     cached, input=base64.b64encode(content).decode(), label="fixture-checkpoint-cache")
+
     def seed_read_only(self):
         """The shipped real-peer checkpoint fixture, scoped to a new repository.
 
@@ -343,12 +351,7 @@ class ImageBackend(stack.ImageBackend):
         # workspace.checkpoint ingests the checkout's real LFS cache, exactly
         # as L9a's setup_lfs fixture does. It verifies the bytes itself.
         content = asset.secondary_bytes()
-        sha = asset.facts(content)["sha256"]
-        cached = str(Path(workspace["path"]) / ".git/lfs/objects" / sha[:2] / sha[2:4] / sha)
-        self.compose("exec", "-T", "aq-git", "python3", "-c",
-                     "import base64,pathlib,sys; p=pathlib.Path(sys.argv[1]); "
-                     "p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(base64.b64decode(sys.stdin.buffer.read()))",
-                     cached, input=base64.b64encode(content).decode(), label="secondary-checkpoint-cache")
+        self.cache_fixture_asset(workspace, content)
         saved = self.git_rpc(repository, "workspace.checkpoint", {
             "workspace_id": workspace["workspace_id"], "expected_generation": 1,
             "expected_head": oid, "quiescent": True, "mode": "head"}, mutate=True)
