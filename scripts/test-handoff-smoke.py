@@ -934,6 +934,14 @@ class ImageBackendTest(unittest.TestCase):
         self.assertIn("run: scripts/handoff-smoke --require-all", job)
         self.assertIn("checkpoint-handoff", workflow.split("\n  tests:\n", 1)[1].split("\n\n  ", 1)[0])
         self.assertIn("name: two-worker recovery", job)
+        # X7d: the publication cases run the release-feature server, which only this job downloads.
+        self.assertIn("name: recovery-images-server-production", job)
+        images = workflow.split("\n  lfs-custody-images:\n", 1)[1].split("\n  lfs-custody:\n", 1)[0]
+        self.assertIn("'recovery-images-server-production'", images)
+        release = (ROOT / "scripts/release-pair.py").read_text()
+        self.assertIn(f'PRODUCTION_FEATURES = "{stack.PRODUCTION_FEATURES}"', release)
+        self.assertEqual(stack.ImageBackend({}, publication=True).server_name, "server-production")
+        self.assertEqual(stack.ImageBackend({}).server_name, "server")
 
 
 class RepositoryFixtureTest(unittest.TestCase):

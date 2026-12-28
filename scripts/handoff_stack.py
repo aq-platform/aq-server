@@ -107,6 +107,10 @@ FIXTURE_DOCUMENTS = (
 
 # X7d: the fake forge's repository of the project registered through the dashboard route.
 PUBLISHED = "handoff-published"
+# The production publication path runs the delivery playbook and its project Settings
+# (required_checks), which only a server built with the release features has
+# (scripts/release-pair.py PRODUCTION_FEATURES; the test keeps the two equal).
+PRODUCTION_FEATURES = "project_environments,supervisor_full_access,provider_records,scoped_playbooks"
 # How long a push that never landed may wait for the host's automatic re-send (it re-announces a
 # result after a decision repeat) before the case uses the owner's result.publication.redispatch.
 AUTOMATIC_RESEND_S = 240
@@ -352,6 +356,8 @@ class ImageBackend:
         # X7d: the fake forge and the projects registered against it, only when a selected case
         # needs them; the X7 cases and the LFS custody sibling keep their stack unchanged.
         self.publication = hp.Publication(self) if publication else None
+        # The server image: release features with the forge, the plain CI build otherwise.
+        self.server_name = "server-production" if publication else "server"
         if self.publication:
             prepare = self.dev.prepare
 
@@ -473,7 +479,7 @@ class ImageBackend:
         directory = self.env.get("AQ_HANDOFF_IMAGES_DIR")
         if directory:
             saved = json.loads((Path(directory) / f"{name}.json").read_text())
-            if saved["inputs"] != self.image_inputs():
+            if saved["inputs"] != self.image_inputs(name):
                 raise hs.ScenarioError(f"the saved {name} image was built from other inputs: {saved['inputs']}")
             self.session.host_images.append(saved["tag"])
             self.run(["docker", "load", "-i", str(Path(directory) / f"{name}.tar")], label="load-" + name)
@@ -485,9 +491,12 @@ class ImageBackend:
             raise hs.ScenarioError(f"the loaded {name} image is {found}, not the built {saved['image_id']}")
         return found
 
-    def image_inputs(self):
-        return {"revision": self.run(["git", "rev-parse", "--verify", "HEAD"], label="server-revision").strip(),
-                "cargo_profile": self.env.get("AQ_IMAGE_CARGO_PROFILE", "ci-image")}
+    def image_inputs(self, name=None):
+        inputs = {"revision": self.run(["git", "rev-parse", "--verify", "HEAD"], label="server-revision").strip(),
+                  "cargo_profile": self.env.get("AQ_IMAGE_CARGO_PROFILE", "ci-image")}
+        if name == "server-production":
+            inputs["cargo_features"] = PRODUCTION_FEATURES
+        return inputs
 
     def save_images(self, group, directory):
         """Build one group of this stack's images and save each with its identity."""
@@ -499,10 +508,12 @@ class ImageBackend:
         try:
             if group == "worker":
                 images = self.worker_images(self.runtime.verify_inputs())
-            elif group == "server":
+            elif group in ("server", "server-production"):
+                if group != self.server_name:
+                    raise hs.ScenarioError(f"the {group} image needs a backend built for it")
                 os.environ.update(self.stack_env())
                 self.prepared = self.dev.prepare()
-                images = {"server": (self.prepared["AQ_SERVER_IMAGE"], self.server_image())}
+                images = {group: (self.prepared["AQ_SERVER_IMAGE"], self.server_image())}
             elif group == "graph":
                 images = {"graph": self.graph_image()[:2]}
             else:
@@ -510,7 +521,7 @@ class ImageBackend:
             for name, (tag, image) in images.items():
                 self.run(["docker", "save", "-o", str(directory / f"{name}.tar"), tag], label="save-" + name)
                 (directory / f"{name}.json").write_text(json.dumps(
-                    {"tag": tag, "image_id": image, "inputs": self.image_inputs()}))
+                    {"tag": tag, "image_id": image, "inputs": self.image_inputs(name)}))
         finally:
             (self.logs / "commands.json").write_text(json.dumps(hs.sanitize(self.identities()), indent=2) + "\n")
             shutil.rmtree(self.work, ignore_errors=True)
@@ -570,10 +581,11 @@ class ImageBackend:
         return images
 
     def server_image(self):
-        inputs = self.image_inputs()
-        return self.image("server", self.prepared["AQ_SERVER_IMAGE"], lambda: self.compose(
+        inputs = self.image_inputs(self.server_name)
+        features = ["--build-arg", f"CARGO_FEATURES={inputs['cargo_features']}"] if "cargo_features" in inputs else []
+        return self.image(self.server_name, self.prepared["AQ_SERVER_IMAGE"], lambda: self.compose(
             "build", "--build-arg", f"CARGO_PROFILE={inputs['cargo_profile']}", "--build-arg",
-            f"AQ_SOURCE_REVISION={inputs['revision']}", "server", label="server-build", timeout=None))
+            f"AQ_SOURCE_REVISION={inputs['revision']}", *features, "server", label="server-build", timeout=None))
 
     def graph_image(self):
         """The Graph revision the server's retained upstream contract names."""
@@ -1301,5 +1313,6 @@ class ImageBackend:
 
 
 if __name__ == "__main__":
-    # Build one group of images for a later AQ_HANDOFF_IMAGES_DIR: worker, server or graph.
-    ImageBackend().save_images(sys.argv[1], Path(sys.argv[2]))
+    # Build one group of images for a later AQ_HANDOFF_IMAGES_DIR: worker, server, server-production
+    # (the release features, for the X7d publication cases) or graph.
+    ImageBackend(publication=sys.argv[1] == "server-production").save_images(sys.argv[1], Path(sys.argv[2]))
