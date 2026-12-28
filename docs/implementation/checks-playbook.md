@@ -38,7 +38,7 @@ one of:
 | `limit` | The task started `project.<id>.delivery.max_check_runs` check runs already (0 is no limit). |
 | `unconfigured` | `project.<id>.delivery.required_checks` is unset. |
 | `no_checks` | The project requires no checks. |
-| `failed` | The playbook itself failed. |
+| `failed` | The playbook itself failed. The answer's `cause` names the last command the run could not complete: its `step`, `command`, engine `status`, and the typed `class`, `code` and `required_action` (for example `timeout` / `deadline_expired_in_engine` for a `work.read` whose deadline passed before the engine dispatched it). `cause` is null when no command failed. |
 
 ## What the host does for it (catalog 2.14.0)
 

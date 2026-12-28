@@ -22,6 +22,10 @@ To list tasks that were completed from a failed or unsourced result, or to
 find results the delivery playbook refused to complete, see
 [Undeliverable completions](operations/undeliverable-completions.md).
 
+To preview, apply and reconcile observation records whose source has no
+enrollment or whose final drain is over, see
+[Observation quarantine and recovery](operations/observation-quarantine.md).
+
 To set the AQ base template that project environments are built on, and the
 nodes that build them (the Setting `global.environments`), see
 [AQ base template: publish, configure and confirm](operations/environment-base.md).

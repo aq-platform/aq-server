@@ -395,6 +395,82 @@ pub fn project_page<T>(
     })
 }
 
+/// Why a finished run ended without its verdict: the last command it could
+/// not complete, typed (task 8b2822d4). Before this, an agent's
+/// `playbook.run.show` or `playbook.run.wait` of a `checks` run whose
+/// `work.read` timed out answered only `outcome: failed, output: null`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct RunCause {
+    pub step: String,
+    pub command: String,
+    /// The engine's status of the command: `rejected` or `unknown`.
+    pub status: String,
+    /// `timeout`, `stale_authority`, `unavailable` or `permanent`.
+    pub class: String,
+    pub code: String,
+    pub required_action: String,
+}
+
+/// What to do about a refusal the host gave but did not record.
+const UNRECORDED: &str = "the host refused this command without recording a cause; find the \
+     server log line 'playbook host refused a dispatched command' for this run";
+
+/// The cause of a run's last `rejected` or `unknown` command among
+/// `effects`, ordered by `receipts`, the run's receipts. The host's recorded
+/// cause (`EffectView::rejection`) comes first. Without one, the engine's
+/// receipts tell a deadline the engine itself expired before dispatch
+/// (`deadline_expired_in_engine`, never handed to the host) from one that
+/// elapsed after dispatch. `None` when every command completed.
+pub fn run_cause(effects: &[EffectView], receipts: &[ReceiptView]) -> Option<RunCause> {
+    use crate::host_rejection::{HOST_OUTCOME_UNKNOWN, Rejection, classify};
+    let of = |effect: &EffectView, kind: &str| {
+        receipts
+            .iter()
+            .filter(|r| r.kind == kind && r.operation.as_deref() == Some(effect.id.as_str()))
+            .filter_map(|r| r.sequence.parse::<u64>().ok())
+            .max()
+    };
+    let ended = |effect: &EffectView| {
+        [
+            "operation_rejected",
+            "operation_unknown",
+            "command_deadline_expired",
+        ]
+        .iter()
+        .filter_map(|kind| of(effect, kind))
+        .max()
+    };
+    let failed = effects
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| matches!(e.status.as_str(), "rejected" | "unknown"));
+    let (_, effect) = failed.max_by_key(|(at, e)| (ended(e), *at))?;
+    let view = effect.rejection.clone().unwrap_or_else(|| {
+        let expired = of(effect, "command_deadline_expired").is_some();
+        let cause = match (expired, of(effect, "dispatch").is_some()) {
+            (true, false) => classify(Some("command deadline expired before dispatch")),
+            (true, true) => classify(Some(
+                "operation deadline elapsed with unresolved external outcome",
+            )),
+            _ if effect.status == "unknown" => classify(Some(HOST_OUTCOME_UNKNOWN)),
+            _ => Rejection {
+                class: crate::FailureClass::Permanent,
+                code: "unrecorded",
+                required_action: UNRECORDED,
+            },
+        };
+        crate::host_rejection::view_of(&cause)
+    });
+    Some(RunCause {
+        step: effect.step.clone(),
+        command: effect.command.clone(),
+        status: effect.status.clone(),
+        class: view.class,
+        code: view.code,
+        required_action: view.required_action,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -481,6 +557,71 @@ mod tests {
         let view = effect(v).unwrap();
         assert_eq!(view.rejection, None);
         assert!(!serde_json::to_string(&view).unwrap().contains("omitted"));
+    }
+    #[test]
+    fn a_run_cause_names_the_last_failed_command_and_its_typed_cause() {
+        use crate::host_rejection::{RejectionView, classify, view_of};
+        let effect = |id: &str, step: &str, status: &str| EffectView {
+            id: id.into(),
+            step: step.into(),
+            command: "work.read".into(),
+            status: status.into(),
+            deadline_at_ms: Some(10),
+            cancel_requested: false,
+            rejection: None,
+        };
+        let receipt = |sequence: u64, kind: &str, operation: &str| ReceiptView {
+            sequence: sequence.to_string(),
+            step: "s".into(),
+            at_ms: 1,
+            kind: kind.into(),
+            operation: Some(operation.into()),
+            outcome: None,
+            child: None,
+        };
+        assert_eq!(run_cause(&[effect("a", "read", "completed")], &[]), None);
+        // The engine expired it before it handed it over: not a host timeout.
+        let engine = [receipt(3, "command_deadline_expired", "a")];
+        let cause = run_cause(&[effect("a", "read", "rejected")], &engine).unwrap();
+        assert_eq!(
+            (&*cause.step, &*cause.class, &*cause.code),
+            ("read", "timeout", "deadline_expired_in_engine")
+        );
+        let elapsed = [
+            receipt(2, "dispatch", "a"),
+            receipt(3, "command_deadline_expired", "a"),
+        ];
+        let cause = run_cause(&[effect("a", "read", "unknown")], &elapsed).unwrap();
+        assert_eq!(cause.code, "operation_deadline_elapsed");
+        // The host's recorded cause wins; the latest failed command is named.
+        let mut refused = effect("b", "read_failed_at_once", "rejected");
+        refused.rejection = Some(view_of(&classify(Some(
+            aq_playbook_host::HOST_DEADLINE_EXPIRED,
+        ))));
+        let receipts = [
+            receipt(2, "operation_rejected", "b"),
+            receipt(1, "operation_unknown", "a"),
+        ];
+        let effects = [effect("a", "read", "unknown"), refused.clone()];
+        let cause = run_cause(&effects, &receipts).unwrap();
+        assert_eq!(
+            (&*cause.step, &*cause.status, &*cause.code),
+            (
+                "read_failed_at_once",
+                "rejected",
+                "deadline_expired_at_host"
+            )
+        );
+        let unknown = run_cause(&[effect("a", "read", "unknown")], &[]).unwrap();
+        assert_eq!(
+            (&*unknown.class, &*unknown.code),
+            ("unavailable", "outcome_unknown")
+        );
+        let unrecorded = run_cause(&[effect("a", "read", "rejected")], &[]).unwrap();
+        assert_eq!(unrecorded.code, "unrecorded");
+        let shown = serde_json::to_value(&cause).unwrap();
+        let expected: RejectionView = refused.rejection.unwrap();
+        assert_eq!(shown["required_action"], expected.required_action);
     }
     #[test]
     fn public_receipt_projection_excludes_values_and_private_diagnostics() {
