@@ -887,3 +887,19 @@ fn lfs_workspace_read_examples_are_the_server_bytes() {
         )
     );
 }
+
+#[test]
+fn only_competing_asset_bytes_at_the_same_path_need_conflict_resolution() {
+    let asset = |path: &str, digest: &str| Entry {
+        path: path.into(),
+        mode: "100644".into(),
+        blob_oid: "a".repeat(40),
+        sha256: digest.repeat(64),
+        size: 12,
+    };
+    let lease = [asset("first", "b"), asset("second", "c")];
+    assert!(!divergent_assets(&[], &lease));
+    assert!(!divergent_assets(&[asset("new", "a")], &lease));
+    assert!(!divergent_assets(&[asset("second", "c")], &lease));
+    assert!(divergent_assets(&[asset("second", "b")], &lease));
+}
