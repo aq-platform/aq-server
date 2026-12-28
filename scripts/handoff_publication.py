@@ -309,4 +309,3 @@ def landed_pushes(events, name, ref):
             landed.append({"at": event.get("at"), "mode": event.get("mode"), "head": current})
         previous = current
     return landed
-
