@@ -177,6 +177,9 @@ pub async fn recorded_hold(
         &h.reason,
         &phrase,
     );
+    if h.reason == aq_machine_control::holds::PAUSED {
+        shown["message"] = json!(h.comment_body);
+    }
     shown["attempt_id"] = json!(h.attempt_id);
     shown["ends_on"] = json!(aq_machine_control::holds::ends_on_words(&h.ends_on));
     if h.reason == "stall_quarantined"
