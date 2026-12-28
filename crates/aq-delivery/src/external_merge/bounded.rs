@@ -84,7 +84,9 @@ pub async fn judge(
     };
     if paths.is_empty() {
         // A patch over the limit changes something.
-        return Err(PatchError::Protocol);
+        return Err(PatchError::Protocol(
+            "the changed-path listing of a patch over the limit is empty",
+        ));
     }
     let catalog = if paths.iter().any(|p| migration(p).is_some()) {
         lineage.migrations(head).await?
@@ -178,7 +180,9 @@ fn split(mut group: Vec<Vec<u8>>, queue: &mut VecDeque<Vec<Vec<u8>>>) -> Result<
 /// Every listed path changed, so its path-scoped original patch is not empty.
 fn empty_means_protocol(original: &Patch) -> Result<(), PatchError> {
     if original.bytes.is_empty() {
-        return Err(PatchError::Protocol);
+        return Err(PatchError::Protocol(
+            "a listed path's path-scoped original patch is empty",
+        ));
     }
     Ok(())
 }
