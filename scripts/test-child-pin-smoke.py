@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -604,15 +605,25 @@ class PolicyAndAgentTests(unittest.TestCase):
             raw = subprocess.check_output([sys.executable, "-c", driver.PROFILED_FEATURES, directory, "configure"])
         self.assertEqual([c["id"] for c in json.loads(raw)], ["ordinary", "lfs_v1", "submodule_v1"])
 
-    def test_probe_mapping_covers_the_template_git_root(self):
-        document = {"git_root": "/w/stack/node/state/git", "executor": {"settings": {"host": {"docker_local": {
-            "workspace_bind_paths": {"worker_root": "/w/nodes/worker-one", "daemon_root": "/w/nodes/worker-one"}}}}}}
-        got, git_root = driver.probe_mapping(document, "/w")
-        self.assertEqual(git_root, Path("/w/stack/node/state/git"))
-        self.assertEqual(got["executor"]["settings"]["host"]["docker_local"]["workspace_bind_paths"],
-                         {"worker_root": "/w", "daemon_root": "/w"})
-        with self.assertRaisesRegex(hs.ScenarioError, "outside the disposable stack"):
-            driver.probe_mapping({**document, "git_root": "/elsewhere/git"}, "/w")
+    def test_reusing_worker_keeps_git_probe_inside_its_private_mapping(self):
+        backend = driver.ImageBackend.__new__(driver.ImageBackend)
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory) / "worker-one"
+            home.mkdir()
+            node = SimpleNamespace(home=home, config_dir=home)
+            backend.nodes = {"worker-one": node}
+            path = home / "native.json"
+            path.write_text(json.dumps({"git_root": str(home.parent / "shared"), "node_git": {},
+                                       "executor": {"settings": {"host": {"docker_local": {}}}}}))
+            with patch.object(driver.stack.ImageBackend, "worker", return_value={}):
+                for _ in range(2):
+                    backend.worker("worker-one")
+                    document = json.loads(path.read_text())
+                    mapping = document["executor"]["settings"]["host"]["docker_local"]["workspace_bind_paths"]
+                    self.assertEqual(mapping, {"worker_root": str(home), "daemon_root": str(home)})
+                    root = Path(document["git_root"])
+                    self.assertTrue(root.is_dir())
+                    self.assertTrue(root.resolve().is_relative_to(home.resolve()))
 
     def test_template_copies_the_fixture_beside_the_agent(self):
         dockerfile = (ROOT / "Dockerfile.worker").read_text()
