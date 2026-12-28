@@ -18,7 +18,7 @@ process stands in for github.com inside one disposable stack and nowhere else:
 - a control API (`--control-listen`, the driver only) that seeds repositories,
   reads branches and events, and sets the git transport mode:
     online       serve git normally
-    offline      the upstream is unreachable: every git request is dropped
+    offline      pushes are unavailable: each receive-pack POST is dropped
                  before git runs, so no push lands
     lost_reply   a push (POST git-receive-pack) runs to completion, so the ref
                  update lands, then the connection is closed before any reply:
@@ -169,11 +169,11 @@ class Forge:
 
     def take_mode(self, kind):
         """The mode for one git request of `kind` (`fetch`, `push_advertisement` or `push`). `offline`
-        drops every request; `lost_reply` affects only a push. A `once` mode is spent by the first
+        drops the push before git runs; `lost_reply` affects only a push. A `once` mode is spent by the first
         push-related request it affects."""
         with self.lock:
             mode = self.mode
-            if mode == "lost_reply" and kind != "push":
+            if kind != "push":
                 return "online"
             if self.once and kind != "fetch" and mode != "online":
                 self.mode, self.once = "online", False

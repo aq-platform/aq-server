@@ -117,6 +117,32 @@ def overlay(image, forge_dir, script):
         "  forge_grants: {}\n")
 
 
+def delivery_catalogue(settlement):
+    """The host catalogue and scope of a live server, so the shipped playbooks install and run."""
+    old, inspection = 'profile = "human_review_v2"\n', "[[playbooks.deployments]]"
+    if settlement.count(old) != 1 or settlement.count(inspection) != 1:
+        raise hs.ScenarioError("the development playbook configuration changed shape")
+    return settlement.split(inspection)[0].replace(old, 'profile = "host_v10"\ninstallation_routing = true\ndeployments = []\n')
+
+
+def enable_checkout(node, runtime):
+    """A delivery grant requires a Git checkout. Keep D1's bundle workers unchanged until X7d."""
+    path = node.config_dir / "native.json"
+    document = json.loads(path.read_text())
+    state = node.home / "publication-state"
+    root = state / "git"
+    state.mkdir(mode=0o700, exist_ok=True)
+    root.mkdir(mode=0o700, exist_ok=True)
+    document.update(state_dir=str(state), git_root=str(root), node_git={
+        "repositories": str(node.home / "repositories"), "git": str(runtime / "git-runtime/bin/git"),
+        "author_name": "AQ Recovery Fixture", "author_email": "fixture@invalid",
+        "command_timeout_ms": 60000, "push_attempts": 3, "retry_delay_ms": 100,
+    })
+    docker = document["executor"]["settings"]["host"]["docker_local"]
+    docker["workspace_bind_paths"] = {"worker_root": str(node.home), "daemon_root": str(node.home)}
+    path.write_text(json.dumps(document))
+
+
 def prepare_files(forge_dir, system_bundle=Path(CA_BUNDLE)):
     """Certificates, the CA bundle central aq-git trusts and the GitHub App key, all generated for this run."""
     forge_dir = Path(forge_dir)
@@ -200,6 +226,23 @@ class Publication:
                                                     "message": message})[1]["commit"]
 
     # Projects ----------------------------------------------------------------
+
+    def enable_delivery(self):
+        """Select the delivery profile before first boot. Namespace profiles are immutable."""
+        b = self.b
+        settlement = b.dev.settlement_config
+        b.dev.settlement_config = lambda *args: delivery_catalogue(settlement(*args))
+        b.dev.enable_settlement()
+        # The dev helper recreates services without the forge volumes.
+        b.compose("up", "-d", "--no-build", "--wait", "--wait-timeout", "120", "aq-git", label="forge-trust")
+
+        def ready():
+            installed = b.http(b.server + "/api/playbooks/status")[1]["playbook_reinstall"]
+            if (installed or {}).get("status") != "ready":
+                raise hs.ScenarioError(json.dumps(installed)[:800])
+            return installed
+        b.wait("the shipped delivery playbook", ready, 120)
+        b.http(b.server + "/api/settings/routing", {"enabled": False})
 
     def register(self, name):
         """Register the forge repository `name` as a dashboard project and wait until it is bound."""

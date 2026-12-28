@@ -330,7 +330,7 @@ repository.
   empty configuration and reject the execution settings on restart.
 - **Fault modes.** The forge's control port sets its git transport:
   - `online`;
-  - `offline`: every git request is dropped before git runs;
+  - `offline`: push requests are dropped before Git writes the ref. Read-only preflight still works;
   - `lost_reply`: a push runs to completion, then its reply is lost.
 
   `once` returns to `online` after the first push it affects. These modes are
