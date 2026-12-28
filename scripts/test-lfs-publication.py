@@ -74,6 +74,13 @@ class ConflictingReturnTests(unittest.TestCase):
         self.assertIsNone(backend.task_workspaces[task])
         self.assertIsNone(backend.task_projects[task])
 
+    def test_slot_numbers_are_local_to_the_registered_node(self):
+        slot = driver.slot_identity
+        first = {"node": "node-one", "slot": 2, "attempt_id": "a"}
+        self.assertNotEqual(slot(first), slot(dict(first, node="node-two")))
+        self.assertNotEqual(slot(first), slot(dict(first, slot=1)))
+        self.assertEqual(slot(first), slot(dict(first, attempt_id="b")))
+
     def test_a_task_the_server_gave_up_on_fails_at_once(self):
         backend = driver.ImageBackend()
         backend.rows = lambda *_, **__: []
