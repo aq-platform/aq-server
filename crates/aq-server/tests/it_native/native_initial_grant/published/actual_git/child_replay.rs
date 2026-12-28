@@ -82,7 +82,7 @@ struct Child {
 /// Use the same startup-owned policy path after changing the retained tree as
 /// initial setup uses. Updating only the vault leaves the registered worker
 /// fenced against the previously installed configuration at Poll.
-async fn select_parent_source(case: &mut Case, head: &str, handle: Uuid) {
+pub(super) async fn select_parent_source(case: &mut Case, head: &str, handle: Uuid) {
     let config = Arc::make_mut(&mut case.env.env.state.config);
     let profiled = Arc::make_mut(config.profiled_execution.as_mut().unwrap());
     profiled.revision += 1;
