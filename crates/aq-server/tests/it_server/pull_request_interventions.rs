@@ -1145,9 +1145,14 @@ async fn a_task_started_run_acts_only_on_its_own_task_without_a_result() {
     ] {
         let refused = refused.err().unwrap();
         assert_eq!(
-            (refused.outcome.as_str(), refused.output["reason"].as_str()),
+            (
+                refused.answer.outcome.as_str(),
+                refused.answer.output["reason"].as_str()
+            ),
             answer
         );
+        // Task 76596966: each refusal says why, not only `unknown_task`.
+        assert_eq!(refused.cause.code, "check_run_unserved");
     }
     let prepared = prepare(intent("pull_request.await_checks", wait.clone()))
         .await
@@ -1205,15 +1210,23 @@ async fn a_task_started_run_acts_only_on_its_own_task_without_a_result() {
 }
 
 /// Task 312c8c59, production 2026-12-25 (task 67a9f4c8, PR #1145): an older
-/// attempt retained a result (owner stop, "Changes: none"); the newer
-/// attempt was still running when its agent's check run (P34) published the
-/// task branch at the head it had pushed, opened a draft described by the
-/// older result's conclusion and waited for its checks. A task with a
-/// retained result is that result's to deliver: the check run is refused
-/// with a typed reason before any publication, pull request or check wait
-/// starts. A pull request body names exactly the result it publishes.
+/// attempt retained a result (owner stop, "Changes: none") and its agent's
+/// check run (P34) published the task branch, opened a draft described by
+/// that result's conclusion and waited for its checks. Task 76596966,
+/// production 2026-12-28: after a send-back, replacement attempts that held
+/// the task were refused hosted checks with no reason anyone could see,
+/// although the earlier result could no longer be delivered.
+///
+/// The rule ([`aq_delivery::commands::CheckRunRefusal`]): a check run is
+/// refused, with a typed cause naming the result and what clears it, while
+/// a retained result is still the task's to deliver (its attempt holds the
+/// task, or no other attempt does) or a delivery operation of it still runs.
+/// Once a newer attempt holds the task and nothing of the earlier result's
+/// delivery runs, the replacement's check run proceeds and leaves that
+/// result, its decision and its retained head as they were. A pull request
+/// body names exactly the result it publishes.
 #[tokio::test]
-async fn a_running_attempts_check_run_starts_nothing_under_an_older_result() {
+async fn a_check_run_waits_for_a_deliverable_result_and_runs_after_a_send_back() {
     use aq_playbook_host::runner::{Intent, IntentStatus};
     let f = Fixture::new().await;
     let run = "agent-run";
@@ -1221,7 +1234,8 @@ async fn a_running_attempts_check_run_starts_nothing_under_an_older_result() {
     let (superseded, newest) = (Uuid::new_v4(), Uuid::new_v4());
     let mut tx = f.pool.begin().await.unwrap();
     // Fixture construction only: the admission, the two attempts and the
-    // older attempt's retained result.
+    // older attempt's retained result. The older attempt holds the task: it
+    // stopped and its result waits for delivery.
     sqlx::query("SET LOCAL session_replication_role=replica")
         .execute(&mut *tx)
         .await
@@ -1230,7 +1244,7 @@ async fn a_running_attempts_check_run_starts_nothing_under_an_older_result() {
         .bind(f.namespace.namespace_id).bind(Uuid::new_v4()).bind(Uuid::new_v4())
         .bind(json!({"run_id": run})).bind(f.task)
         .execute(&mut *tx).await.unwrap();
-    for (attempt, holds) in [(older, false), (running, true)] {
+    for (attempt, holds) in [(older, true), (running, false)] {
         sqlx::query("INSERT INTO execution_attempts(attempt_id,task_id,node_id,offer_id,session_id,holds_task,state) VALUES($1,$2,$3,gen_random_uuid(),gen_random_uuid(),$4,'{}')")
             .bind(attempt).bind(f.task).bind(node).bind(holds)
             .execute(&mut *tx).await.unwrap();
@@ -1296,23 +1310,7 @@ async fn a_running_attempts_check_run_starts_nothing_under_an_older_result() {
     let check_runs =
         "SELECT COALESCE(sum(check_runs),0)::bigint FROM delivery_pull_requests WHERE task_id=$1";
     let operations_sql = "SELECT count(*) FROM playbook_host_operations WHERE subject_id=$1::text";
-    let before = (
-        count(pull_requests).await,
-        count(check_runs).await,
-        count(operations_sql).await,
-    );
-    let forge_calls = f.forge.lock().unwrap().calls.len();
-    let mut conn = f.pool.acquire().await.unwrap();
-    assert_eq!(
-        aq_delivery::commands::check_run_refusal(&mut conn, f.task)
-            .await
-            .unwrap()
-            .map(|r| r.code()),
-        Some("check_run_retained_result"),
-    );
-    // Each answers its catalog's refusal: a wait, which has no refusal
-    // outcome, answers `closed` and waits on nothing.
-    for (name, input, answer) in [
+    let commands = [
         (
             "branch.publish",
             json!({"task": f.task}),
@@ -1328,8 +1326,162 @@ async fn a_running_attempts_check_run_starts_nothing_under_an_older_result() {
             json!({"task": f.task, "required": ["tests"], "deadline_ms": 60_000}),
             ("closed", None),
         ),
-    ] {
-        let refused = runs
+    ];
+    // Each command answers its catalog's refusal (a wait, which has no
+    // refusal outcome, answers `closed` and waits on nothing) and carries
+    // the typed cause the host keeps with the refused effect.
+    let refused_all = |code: &'static str| {
+        let (runs, commands, intent, f) = (&runs, &commands, &intent, &f);
+        let pool = f.pool.clone();
+        async move {
+            let before = (
+                count(pull_requests).await,
+                count(check_runs).await,
+                count(operations_sql).await,
+            );
+            let forge_calls = f.forge.lock().unwrap().calls.len();
+            let mut causes = vec![];
+            for (name, input, answer) in commands.iter().cloned() {
+                let mut conn = pool.acquire().await.unwrap();
+                let refused = runs
+                    .prepare(
+                        &mut conn,
+                        &intent(name, input),
+                        run,
+                        |_, _| async { Ok(1) },
+                        || Ok(NOW),
+                    )
+                    .await
+                    .unwrap()
+                    .err()
+                    .unwrap_or_else(|| panic!("{name} was accepted under a deliverable result"));
+                assert_eq!(
+                    (
+                        refused.answer.outcome.as_str(),
+                        refused.answer.output["reason"].as_str()
+                    ),
+                    answer,
+                    "{name}"
+                );
+                assert_eq!(refused.cause.code, code, "{name}");
+                causes.push(refused.cause);
+            }
+            // Nothing was opened, counted or started, and the forge was not called.
+            assert_eq!(
+                (
+                    count(pull_requests).await,
+                    count(check_runs).await,
+                    count(operations_sql).await,
+                ),
+                before
+            );
+            assert_eq!(f.forge.lock().unwrap().calls.len(), forge_calls);
+            causes.pop().unwrap()
+        }
+    };
+    let mut conn = f.pool.acquire().await.unwrap();
+    assert_eq!(
+        aq_delivery::commands::check_run_refusal(&mut conn, f.task)
+            .await
+            .unwrap(),
+        Some(aq_delivery::commands::CheckRunRefusal::RetainedResult {
+            attempt: older,
+            result: newest
+        }),
+    );
+    drop(conn);
+
+    // 1. The older result is still the task's to deliver: its attempt holds
+    // the task. The refusal names the result and the command that clears it.
+    let cause = refused_all("check_run_retained_result").await;
+    assert!(cause.detail.contains(&newest.to_string()), "{cause:?}");
+    assert!(cause.detail.contains(&older.to_string()), "{cause:?}");
+    assert!(
+        cause.required_action.contains("task.delivery.settle")
+            && cause.required_action.contains(&newest.to_string()),
+        "{cause:?}"
+    );
+    // The cause is what inspection reads back from the refused effect row.
+    let mut receipt = json!({"reason": "unknown_task"});
+    receipt[aq_playbook_domain::host_rejection::REFUSAL_CAUSE] = cause.receipt();
+    let shown = aq_playbook_domain::host_rejection::view(&receipt).unwrap();
+    assert_eq!(shown, cause.view());
+    assert_eq!(
+        (shown.class.as_str(), shown.code.as_str()),
+        ("permanent", "check_run_retained_result")
+    );
+
+    // 2. Send-back: the result is returned (and automatically settled as
+    // rework), its attempt released the task and the replacement holds it.
+    // A delivery operation of the returned result still runs.
+    let waiting = Uuid::new_v4();
+    let mut tx = f.pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    for (attempt, holds) in [(older, false), (running, true)] {
+        sqlx::query("UPDATE execution_attempts SET holds_task=$2 WHERE attempt_id=$1")
+            .bind(attempt)
+            .bind(holds)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms,update_from_main) VALUES($1,$2,'returned','checks_failed',$3,false)")
+        .bind(newest).bind(f.task).bind(NOW)
+        .execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO profiled_auto_settlements(report_id,attempt_id,policy_actor,disposition,reason,evidence,created_at_ms,updated_at_ms) VALUES($1,$2,'aq.settlement.default-policy@1','rework_required','workspace_expansion_requested','{}',$3,$3)")
+        .bind(newest).bind(older).bind(NOW)
+        .execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO playbook_host_operations(operation_id,namespace_id,generation,intent_id,command_name,subject_id,subject_revision,request,status,created_at_ms) VALUES($1,$2,1,'returned-wait','pull_request.await_checks',$3,1,$4,'running',$5)")
+        .bind(waiting).bind(f.namespace.namespace_id).bind(f.task.to_string())
+        .bind(json!({"project": f.project, "task": f.task,
+            "result_ready": {"attempt_id": older, "result_id": newest, "task_id": f.task}}))
+        .bind(NOW)
+        .execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let cause = refused_all("check_run_delivery_running").await;
+    assert!(cause.detail.contains(&waiting.to_string()), "{cause:?}");
+    assert!(
+        cause.required_action.contains(&waiting.to_string()),
+        "{cause:?}"
+    );
+    assert_eq!(cause.view().class, "unavailable");
+
+    // 3. That operation completed. The returned result can no longer be
+    // delivered, so the replacement's check run proceeds: nothing names the
+    // earlier result, and its decision, settlement and retained head stay.
+    let mut conn = f.pool.acquire().await.unwrap();
+    let passed = HostResult {
+        outcome: "passed".into(),
+        output: json!({}),
+    };
+    assert!(
+        Operations(&f.namespace)
+            .complete(&mut conn, waiting, &passed, NOW, None)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        aq_delivery::commands::check_run_refusal(&mut conn, f.task)
+            .await
+            .unwrap(),
+        None
+    );
+    let retained = || async {
+        sqlx::query_as::<_, (Uuid, String, Option<String>)>(
+            "SELECT h.report_id,d.decision,d.reason FROM profiled_result_heads h
+             JOIN delivery_decisions d ON d.result_id=h.report_id WHERE h.attempt_id=$1",
+        )
+        .bind(older)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap()
+    };
+    let before = retained().await;
+    for (name, input, _) in commands.iter().cloned() {
+        let prepared = runs
             .prepare(
                 &mut conn,
                 &intent(name, input),
@@ -1339,25 +1491,24 @@ async fn a_running_attempts_check_run_starts_nothing_under_an_older_result() {
             )
             .await
             .unwrap()
-            .err()
-            .unwrap_or_else(|| panic!("{name} was accepted for a running attempt"));
-        assert_eq!(
-            (refused.outcome.as_str(), refused.output["reason"].as_str()),
-            answer,
-            "{name}"
-        );
+            .unwrap_or_else(|refused| panic!("{name} was refused: {refused:?}"));
+        let request = prepared.request();
+        assert_eq!(request["started_by_task"], json!(f.task.to_string()));
+        // A check run carries no result: it never acts for the returned one.
+        assert!(request.get("result_ready").is_none(), "{name}: {request}");
+        assert!(request["result_head"].is_null(), "{name}: {request}");
     }
     drop(conn);
-    // Nothing was opened, counted or started, and the forge was not called.
+    assert_eq!(retained().await, before);
     assert_eq!(
+        before,
         (
-            count(pull_requests).await,
-            count(check_runs).await,
-            count(operations_sql).await,
-        ),
-        before
+            newest,
+            "returned".to_owned(),
+            Some("checks_failed".to_owned())
+        )
     );
-    assert_eq!(f.forge.lock().unwrap().calls.len(), forge_calls);
+
     // A delivered result's pull request is described by exactly that result,
     // not by the task's latest report; a check run's draft by no result.
     let text = |result| aq_delivery::commands::pull_request_text(&f.pool, f.task, result, None);

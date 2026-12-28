@@ -1,4 +1,5 @@
 //! Trusted result-ready provenance and the preparation and dispatch of durable delivery operations.
+use crate::host_rejection::RefusalCause;
 use crate::{
     Error, Namespace, Result, delivery_decisions,
     delivery_store::DeliveryPort,
@@ -195,6 +196,16 @@ pub struct Prepared {
     subject_id: String,
     request: Value,
 }
+
+/// A delivery command the host refuses before any operation starts: the
+/// catalog's answer the run gets, and why (task 76596966). The server keeps
+/// the cause with the refused effect ([`crate::host_rejection::REFUSAL_CAUSE`])
+/// so run inspection and the agent's `playbook.run.wait` name it.
+#[derive(Clone, Debug)]
+pub struct Refused {
+    pub answer: HostResult,
+    pub cause: RefusalCause,
+}
 impl Prepared {
     /// A request another command family (catalog 2.5.0's environments) froze.
     pub fn new(subject_id: String, request: Value) -> Self {
@@ -312,7 +323,7 @@ impl DeliveryRuns<'_> {
     }
 
     /// Resolve and lock the task's current result before freezing the operation request.
-    /// A catalog refusal needs no operation row.
+    /// A catalog refusal needs no operation row; it carries its cause.
     pub async fn prepare<F: Future<Output = Result<i64>>>(
         &self,
         db: &mut PgConnection,
@@ -320,7 +331,7 @@ impl DeliveryRuns<'_> {
         root: &str,
         task_version: impl FnOnce(Uuid, Uuid) -> F,
         now: impl FnOnce() -> Result<i64>,
-    ) -> Result<std::result::Result<Prepared, HostResult>> {
+    ) -> Result<std::result::Result<Prepared, Refused>> {
         let (name, input) = (intent.command.name.as_str(), &intent.input);
         // The sealed result event announces the root. A waiting sub-playbook
         // has its own run ID, absent from the outbox's list of destinations.
@@ -331,14 +342,11 @@ impl DeliveryRuns<'_> {
         };
         let started_by = started_by_task(db, self.namespace, root).await?;
         if let Some(task) = started_by {
-            return self
-                .prepare_check_run(db, intent, task, now()?)
-                .await
-                .map(|prepared| prepared.map_err(|reason| refusal(name, reason)));
+            return self.prepare_check_run(db, intent, task, now()?).await;
         }
         let subject = match self.resolve(name, input).await? {
             Ok(subject) => subject,
-            Err(reason) => return Ok(Err(refusal(name, reason))),
+            Err(reason) => return Ok(Err(refusal(name, reason, catalog_cause(name, reason)))),
         };
         if intent.authority.scope != "project"
             && (subject.project != self.namespace.project_id
@@ -461,7 +469,7 @@ impl DeliveryRuns<'_> {
             .map_err(delivery_error)?
         {
             Ok(request) => request,
-            Err(reason) => return Ok(Err(refusal(name, reason))),
+            Err(reason) => return Ok(Err(refusal(name, reason, catalog_cause(name, reason)))),
         };
         if let Some(ready) = current {
             request["result_ready"] = json!(ready);
@@ -477,8 +485,8 @@ impl DeliveryRuns<'_> {
 
     /// A delivery command of a playbook run the task's own agent started
     /// (P34, `playbook_admissions.started_by_task`): it may name only that
-    /// task, which has no result yet; a task that has one refuses it
-    /// ([`delivery::CheckRunRefusal`]). `branch.publish` publishes the task
+    /// task, and is refused while a retained result of the task is still
+    /// its to deliver ([`delivery::CheckRunRefusal`] has the rule). `branch.publish` publishes the task
     /// branch's current head, `pull_request.open` opens a draft and
     /// `pull_request.await_checks` waits for the checks of the pull request
     /// head; an accepted wait counts one check run for the task (`work.read`
@@ -490,24 +498,49 @@ impl DeliveryRuns<'_> {
         intent: &Intent,
         task: Uuid,
         now: i64,
-    ) -> Result<std::result::Result<Prepared, &'static str>> {
+    ) -> Result<std::result::Result<Prepared, Refused>> {
         let name = intent.command.name.as_str();
-        if Uuid::parse_str(text(&intent.input, "task")?).ok() != Some(task)
+        let named = text(&intent.input, "task")?;
+        if Uuid::parse_str(named).ok() != Some(task)
             || !matches!(
                 name,
                 "branch.publish" | "pull_request.open" | "pull_request.await_checks"
             )
         {
-            return Ok(Err("unknown_task"));
+            let cause = RefusalCause {
+                class: crate::FailureClass::Permanent,
+                code: "check_run_unserved",
+                detail: format!(
+                    "a check run of task {task} may only publish, open a pull request for and \
+                     wait on the checks of that task; {name} naming task {named} is not served"
+                ),
+                required_action: "start the checks playbook with the task's own id; it \
+                    serves only branch.publish, pull_request.open and pull_request.await_checks"
+                    .into(),
+            };
+            return Ok(Err(refusal(name, "unknown_task", cause)));
         }
-        // Task 312c8c59: a task with a retained result is that result's to
-        // deliver. A check run of the attempt running after it would publish
-        // that attempt's head, open a pull request under it and wait on its
-        // checks; nothing of it is started.
-        if let Some(refusal) = delivery::check_run_refusal(db, task).await? {
-            tracing::warn!(%task, command = name, code = refusal.code(), ?refusal,
+        // Tasks 312c8c59 and 76596966: a retained result that is still the
+        // task's to deliver owns its branch and pull request. A check run of
+        // the attempt running after it would publish that attempt's head,
+        // open a pull request under it and wait on its checks; nothing of it
+        // is started, and the refusal names the result and what clears it.
+        if let Some(refused) = delivery::check_run_refusal(db, task).await? {
+            tracing::warn!(%task, command = name, code = refused.code(), ?refused,
                 "a check run is refused: the task has a retained result");
-            return Ok(Err(refusal.reason()));
+            let class = match refused {
+                delivery::CheckRunRefusal::DeliveryRunning { .. } => {
+                    crate::FailureClass::Unavailable
+                }
+                delivery::CheckRunRefusal::RetainedResult { .. } => crate::FailureClass::Permanent,
+            };
+            let cause = RefusalCause {
+                class,
+                code: refused.code(),
+                detail: refused.detail(),
+                required_action: refused.required_action(),
+            };
+            return Ok(Err(refusal(name, refused.reason(), cause)));
         }
         let (project, workspace) = (self.namespace.project_id, self.namespace.workspace_id);
         let text = match name {
@@ -548,7 +581,7 @@ impl DeliveryRuns<'_> {
             .map_err(delivery_error)?
         {
             Ok(request) => request,
-            Err(reason) => return Ok(Err(reason)),
+            Err(reason) => return Ok(Err(refusal(name, reason, catalog_cause(name, reason)))),
         };
         if name == "pull_request.await_checks" {
             // One run per head: a second wait on the head the last counted
@@ -1130,15 +1163,43 @@ pub async fn started_by_task(
     .flatten())
 }
 
-/// The answer to a command that cannot start. Waiting for checks and closing
-/// have no refusal in any catalog: there is nothing to wait for or close.
-fn refusal(command: &str, reason: &str) -> HostResult {
-    match command {
+/// The answer to a command that cannot start, and why. Waiting for checks
+/// and closing have no refusal in any catalog: there is nothing to wait for
+/// or close, and only the cause tells why.
+fn refusal(command: &str, reason: &str, cause: RefusalCause) -> Refused {
+    let answer = match command {
         "pull_request.await_checks" | "pull_request.close" => HostResult {
             outcome: "closed".into(),
             output: json!({}),
         },
         _ => delivery_decisions::refused(reason),
+    };
+    Refused { answer, cause }
+}
+
+/// The cause of a catalog refusal `reason` the host gave `command` before
+/// any operation started, other than a check run's own refusals.
+fn catalog_cause(command: &str, reason: &'static str) -> RefusalCause {
+    let required_action = match reason {
+        "unknown_task" => {
+            "none for this run: delivery serves a task once an attempt that holds it retained \
+             a result in this project; check task.delivery.show and the task's latest result"
+        }
+        "unknown_project" => {
+            "bind the project to a delivery target (project.<id>.binding), or name a project \
+             this namespace delivers"
+        }
+        "no_branch" => {
+            "none for this run: the task's result has no pushed head to publish; delivery \
+             publishes the next result that has one"
+        }
+        _ => "read the command's refusal reason in the delivery catalog; no operation was started",
+    };
+    RefusalCause {
+        class: crate::FailureClass::Permanent,
+        code: reason,
+        detail: format!("{command} was refused with {reason} before any operation started"),
+        required_action: required_action.into(),
     }
 }
 
@@ -1195,7 +1256,7 @@ mod tests {
                 "main.sync" => "unknown_project",
                 _ => "unknown_task",
             };
-            let early = refusal(command, reason);
+            let early = refusal(command, reason, catalog_cause(command, reason)).answer;
             assert!(fits(command, &early.outcome, &early.output), "{command}");
             let mut answers = vec![delivery::without_target(command)];
             answers.extend(delivery::without_delivery(command));

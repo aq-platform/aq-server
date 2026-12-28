@@ -223,14 +223,16 @@ enum Stage {
     Fresh,
 }
 
-/// The hold evidence in a refused return receipt is private to the host.
-/// Both retained lookup and a concurrent resume must replay the catalog output.
+/// The hold evidence in a refused return receipt, and the cause of a
+/// delivery command refused before it started (task 76596966), are private
+/// to the host. Both retained lookup and a concurrent resume must replay the
+/// catalog output.
 fn catalog_reply(intent: &Intent, mut result: HostResult) -> HostResult {
-    if intent.command.name == "work.return"
-        && result.outcome == "refused"
-        && let Some(output) = result.output.as_object_mut()
-    {
-        output.remove("return_hold");
+    if let Some(output) = result.output.as_object_mut() {
+        if intent.command.name == "work.return" && result.outcome == "refused" {
+            output.remove("return_hold");
+        }
+        output.remove(aq_playbook_domain::host_rejection::REFUSAL_CAUSE);
     }
     result
 }
@@ -653,6 +655,46 @@ impl Service {
             EffectReceipt::new(&settled.result.outcome, &settled.result.output),
         )
         .await?;
+        self.effect_event(&mut tx, intent, &settled).await?;
+        self.commit_fresh(tx, id, intent).await?;
+        Ok(settled.result)
+    }
+
+    /// [`Self::settle_fresh`] for a delivery command refused before it
+    /// started anything (task 76596966): the run gets the catalog's answer,
+    /// and the effect row also keeps `cause` under
+    /// [`aq_playbook_domain::host_rejection::REFUSAL_CAUSE`], which run
+    /// inspection and the agent's `playbook.run.wait` show and which
+    /// [`catalog_reply`] removes from a replay.
+    async fn settle_refused(
+        &self,
+        mut tx: Transaction<'_, Postgres>,
+        effect: EffectIdentity<'_>,
+        refused: aq_playbook_domain::delivery_runs::Refused,
+    ) -> Result<HostResult> {
+        use aq_playbook_domain::host_rejection::REFUSAL_CAUSE;
+        let (id, intent) = (effect.grant, effect.intent);
+        let settled = self.work_accepted(intent, refused.answer)?;
+        let (outcome, output) = (&settled.result.outcome, &settled.result.output);
+        self.validated(intent, outcome, output)?;
+        let mut receipt = output.clone();
+        if let Some(fields) = receipt.as_object_mut() {
+            fields.insert(REFUSAL_CAUSE.into(), refused.cause.receipt());
+        }
+        tracing::warn!(namespace = %self.namespace.namespace_id, run = %intent.run,
+            intent = %intent.id, command = %intent.command.name, outcome = %outcome,
+            class = refused.cause.class.as_str(), code = refused.cause.code,
+            detail = %refused.cause.detail, "playbook host refused a delivery command");
+        Effects(&self.namespace)
+            .insert(
+                &mut tx,
+                EffectRecord {
+                    effect,
+                    receipt: EffectReceipt::new(outcome, &receipt),
+                },
+                || self.now(),
+            )
+            .await?;
         self.effect_event(&mut tx, intent, &settled).await?;
         self.commit_fresh(tx, id, intent).await?;
         Ok(settled.result)
