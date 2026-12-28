@@ -156,6 +156,7 @@ class ForgeTest(unittest.TestCase):
         self.git("fetch", "-q", "origin", cwd=work, token=token)
         result = self.git("push", "-q", "origin", "HEAD:refs/heads/aq/task", cwd=work, token=token, check=False)
         self.assertNotEqual(result.returncode, 0)
+        self.assertIn("remote rejected", str(result.stderr))
         self.assertNotIn("refs/heads/aq/task", self.refs())
         self.assertEqual(self.call(f"{self.api}/repos/{OWNER}/{NAME}/git/matching-refs/heads/aq/task"), [])
         self.call(self.control + "/mode", {"mode": "online"})

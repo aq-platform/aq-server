@@ -338,7 +338,7 @@ class Publication:
 def publication_operations(shown):
     """Publication operation IDs that result.publication.show lists, oldest first."""
     found = []
-    for entry in (shown or {}).get("operations") or []:
+    for entry in reversed((shown or {}).get("operations") or []):
         oid = entry.get("publication_operation_id") or entry.get("operation_id")
         if isinstance(oid, str) and re.fullmatch(r"[0-9a-f-]{36}", oid) and oid not in found:
             found.append(oid)
