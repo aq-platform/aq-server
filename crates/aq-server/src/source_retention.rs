@@ -164,10 +164,12 @@ pub fn admin_routes() -> Router<AppState> {
 /// owner routes. It already has database and Git socket access and needs no
 /// human login or exception to the server's maintenance gate.
 pub async fn capture_upgrade_backup(
-    config: crate::config::Config,
+    mut config: crate::config::Config,
     store: crate::store::Store,
     backup: Uuid,
 ) -> anyhow::Result<()> {
+    config.agent_access = None;
+    config.internal_work = None;
     let state = crate::build_state_inner(config, store, reqwest::Client::new()).await?;
     lfs::backup::capture_upgrade(&state, backup)
         .await

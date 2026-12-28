@@ -26,10 +26,10 @@ SELECT to_regclass('public.lfs_source_receipts') IS NOT NULL AS aq_has_lfs \gset
         SELECT NOT EXISTS(
             SELECT 1 FROM public.lfs_source_receipts r WHERE r.released_at_ms IS NULL
             AND NOT EXISTS(
-            SELECT 1 FROM public.lfs_backup_references b
-            WHERE b.receipt_id = r.receipt_id AND b.backup_id = :'aq_backup'
-              AND b.released_at_ms IS NULL
-              AND b.expires_at_ms > extract(epoch FROM now()) * 1000
+                SELECT 1 FROM public.lfs_backup_references b
+                WHERE b.receipt_id = r.receipt_id AND b.backup_id = :'aq_backup'
+                  AND b.released_at_ms IS NULL
+                  AND b.expires_at_ms > extract(epoch FROM now()) * 1000
             )
         ) AS aq_covered \gset
         \if :aq_covered
@@ -40,7 +40,7 @@ SELECT to_regclass('public.lfs_source_receipts') IS NOT NULL AS aq_has_lfs \gset
 \endif
 SELECT pg_export_snapshot() AS aq_snapshot \gset
 \setenv AQ_UPGRADE_SNAPSHOT :aq_snapshot
-\! pg_dump -Fc --snapshot="$AQ_UPGRADE_SNAPSHOT"
+\! pg_dump -w -Fc --snapshot="$AQ_UPGRADE_SNAPSHOT"
 \if :SHELL_ERROR
     SELECT 1/0;
 \endif
@@ -83,7 +83,7 @@ impl DockerCli {
             // psql keeps the snapshot open while its shell command runs.
             // Quiet mode leaves stdout entirely to pg_dump.
             "export PGUSER=\"$1\" PGDATABASE=\"$2\"; printf '%s\\n' \"$3\" | \
-             psql -XqtA -v ON_ERROR_STOP=1 -v aq_backup=\"$4\"",
+             psql -XwqtA -v ON_ERROR_STOP=1 -v aq_backup=\"$4\"",
             "aq-upgrade-backup",
             DB_ADMIN,
             SERVER_DB,

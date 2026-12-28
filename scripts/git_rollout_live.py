@@ -22,6 +22,8 @@ BACKUPS = "/api/source-retention/lfs-backups"
 
 
 class Backend(lfs.ImageBackend):
+    profiled_setup = lfs.profiled_with_capabilities("lfs_v1", "submodule_v1")
+
     def __init__(self, case, **kwargs):
         super().__init__(**kwargs)
         self.case = case
@@ -100,20 +102,7 @@ services:
     def seed(self):
         super().seed()
         if self.case not in CUSTODY_CASES:
-            self.seed_base = self.upstream_base({**hs.PLAIN_BASE, PROBE: "{}\n"}, "Ordinary rollout probe")
-
-    def profiled(self, command):
-        # Keep feature claims in the qualification envelope. Actual registration
-        # only offers the capabilities the worker's runtime probe proves.
-        source = lfs.PROFILED_LFS.replace(
-            "print(json.dumps(", "profiled.CAPABILITIES.append({'id':'submodule_v1','version':1}); print(json.dumps(")
-        raw = self.run([sys.executable, "-c", source, str(hs.ROOT / "scripts"), command],
-                       label="rollout-profiled-" + command)
-        if command == "configure":
-            path = self.base / "node/config/native.json"
-            path.write_text(json.dumps(lfs.native_config(json.loads(path.read_text()), self.base / "runtime",
-                                                        self.base / "node/repositories")))
-        return json.loads(raw)
+            self.seed_base = self.upstream_base({**hs.PLAIN_BASE, PROBE: "[]\n"}, "Ordinary rollout probe")
 
     def task(self, repo, title, *, lfs_source=None):
         if lfs_source is None:
@@ -172,12 +161,20 @@ services:
         container, = self.run([*sandbox, "ps", "-q"], label="rollout-probe-sandbox").split()
         self.run([*sandbox, "exec", container, "touch", "/tmp/aq-rollout-finish"], label="conclude-rollout-probe")
         self.finish(attempt, published=False)
+        pushed = self.wait("verified checkpoint on central task ref", lambda: self.rows(
+            "SELECT to_json(p.head) FROM delivery_pushed_results p "
+            "JOIN profiled_result_heads h USING (attempt_id, report_id) "
+            "WHERE p.attempt_id=:'p0' AND p.head IS NOT NULL",
+            attempt["attempt_id"], label="rollout-pushed-result"), 90)
         self.wait("probe sandbox stopped",
                   lambda: container not in self.run([*sandbox, "ps", "-q"], label="probe-sandbox-gone",
                                                     quiet=True).split(), 90)
+        return pushed[0]
 
     def restart_server(self, *, recreate=False):
         args = ("up", "-d", "--no-build", "--force-recreate", "--wait", "--wait-timeout", "90", "server")
+        if recreate:
+            self.compose("run", "--rm", "--no-deps", "-T", "dev-state-init", label="rollout-sync-vault")
         self.compose(*(args if recreate else ("restart", "server")), label="rollout-server-restart")
         self.wait("server after restart", lambda: self.http(self.server + "/healthz", expected=None)[0] == 200, 90)
         self.last_sync = 0
@@ -406,7 +403,9 @@ def probe(ctx, task, worker, files, stage, *, lfs_source=False, finish=True):
     ctx.event("stage_observed", stage=stage, task=task, worker=worker["node_id"],
               base=attempt["base"], files=seen["files"], checkpoint=seen["checkpoint"])
     if finish:
-        b.finish_probe(attempt)
+        pushed = b.finish_probe(attempt)
+        ctx.check(b.descends(pushed, seen["checkpoint"]), "central task ref includes the worker's checkpoint")
+        ctx.event("checkpoint_published_to_task_ref", task=task, head=pushed)
         b.retire_task(task)
     return attempt
 
@@ -437,7 +436,7 @@ def staged_rollout(ctx):
         ctx.event("checked_child_pins", stage=stage, commit=head, check=checks)
         task = b.task(repo, f"Rollout {stage}")
         attempt = probe(ctx, task, second, files, stage)
-        ctx.equal(attempt["base"]["hex"], head, "assigned the exact rolled-out parent revision")
+        ctx.equal(attempt["base"], head, "assigned the exact rolled-out parent revision")
 
 
 def missing_access(ctx):
@@ -483,9 +482,15 @@ def rollback_keeps_readers(ctx):
     probe(ctx, plain, first, {}, "ordinary_during_rollback")
     ctx.check(hs.directory_bytes(first["repositories"]) > 0, "rollback kept worker Git cache")
     b.start(second)
-    after = probe(ctx, feature, second, {}, "resumed_after_rollback", lfs_source=True)
-    ctx.equal(after["base"]["hex"], handoff["checkpoint_oid"], "feature successor uses retained head")
-    probe(ctx, held, second, {}, "new_feature_after_reenable", lfs_source=True)
+    remaining = {feature: "resumed_after_rollback", held: "new_feature_after_reenable"}
+    while remaining:
+        picked = b.wait("feature work on the capable worker",
+                        lambda: next((task for task in remaining if any(
+                            row["started"] and row["node"] == second["node_id"] for row in b.attempt_rows(task))),
+                                     None), 120)
+        after = probe(ctx, picked, second, {}, remaining.pop(picked), lfs_source=True)
+        if picked == feature:
+            ctx.equal(after["base"], handoff["checkpoint_oid"], "feature successor uses retained head")
 
 
 def upgrade_case(ctx, *, cold=False):

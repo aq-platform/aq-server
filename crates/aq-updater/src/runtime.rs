@@ -423,22 +423,6 @@ impl DockerCli {
         result
     }
 
-    async fn restore_database(&self, src: &Path) -> RuntimeResult<()> {
-        let [drop_db, create_db, pg_restore] = self.restore_argvs();
-        // Opened first: a missing dump must not cost the database.
-        let dump = std::fs::File::open(src)
-            .map_err(|e| failed(format!("cannot open backup {}: {e}", src.display())))?;
-        self.compose("psql (drop database)", drop_db, CMD_TIMEOUT)
-            .await?;
-        self.compose("psql (create database)", create_db, CMD_TIMEOUT)
-            .await?;
-        self.compose_ready()?;
-        self.exec(Invocation::new("pg_restore", pg_restore, BACKUP_TIMEOUT).with_stdin(dump.into()))
-            .await?
-            .ok("pg_restore")
-            .map(drop)
-    }
-
     // --------------------------------------------------------- execution
 
     /// Compose fails on a missing `--env-file`, and compose.yaml requires
@@ -565,8 +549,21 @@ impl Runtime for DockerCli {
     }
 
     async fn restore(&self, src: &Path) -> RuntimeResult<()> {
-        self.restore_database(src).await
+        let [drop_db, create_db, pg_restore] = self.restore_argvs();
+        // Opened first: a missing dump must not cost the database.
+        let dump = std::fs::File::open(src)
+            .map_err(|e| failed(format!("cannot open backup {}: {e}", src.display())))?;
+        self.compose("psql (drop database)", drop_db, CMD_TIMEOUT)
+            .await?;
+        self.compose("psql (create database)", create_db, CMD_TIMEOUT)
+            .await?;
+        self.compose_ready()?;
+        self.exec(Invocation::new("pg_restore", pg_restore, BACKUP_TIMEOUT).with_stdin(dump.into()))
+            .await?
+            .ok("pg_restore")
+            .map(drop)
     }
+
     async fn start_server(&self, image: &str) -> RuntimeResult<()> {
         write_release_env(&self.release_env, image, &self.spool)?;
         self.compose("docker compose up", self.start_server_argv(), CMD_TIMEOUT)
