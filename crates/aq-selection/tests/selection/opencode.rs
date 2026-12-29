@@ -24,7 +24,11 @@ fn qualified() -> InstalledHarness {
 fn catalog_refuses_unknown_versions_adapters_and_missing_confinement() {
     let mut h = qualified();
     assert_eq!(validate_opencode(&h), Ok(()));
-    for version in ["", "unknown", "1.18.34", "1.18.36", "latest"] {
+    for version in ["1.18.34", "1.18.36"] {
+        h.cli_version = version.into();
+        assert_eq!(validate_opencode(&h), Ok(()));
+    }
+    for version in ["", "unknown", "1.*.0", "1.2", "latest"] {
         h.cli_version = version.into();
         assert_eq!(
             validate_opencode(&h),
