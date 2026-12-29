@@ -9,6 +9,7 @@ publish = false
 project_environments = ["aq-profiles/project_environments"]
 
 [dependencies]
+tracing.workspace = true
 schemars = "1"
 aq-profiles = { path = "../aq-profiles", version = "=0.1.2" }
 aq-routing = { path = "../aq-routing" }

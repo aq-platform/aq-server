@@ -80,18 +80,36 @@ fn legacy_capabilities_are_unknown_for_models_with_catalog_floors() {
 #[test]
 fn uninstalled_missing_and_digest_mismatched_bundles_are_skipped() {
     let (fx, input) = codex();
-    for kind in 0..5 {
+    for kind in 0..4 {
         let mut changed = input.clone();
         let h = &mut changed.node.harnesses[0];
         match kind {
             0 => h.bundle = None,
             1 => h.bundle.as_mut().unwrap().installed = false,
             2 => h.bundle.as_mut().unwrap().bundle_digest = None,
-            3 => h.bundle.as_mut().unwrap().bundle_digest = Some("f".repeat(64)),
-            _ => h.bundle.as_mut().unwrap().version = "0.166.0".into(),
+            _ => h.bundle.as_mut().unwrap().bundle_digest = Some("f".repeat(64)),
         }
         refuses(&fx, &changed, "harness_bundle_unavailable");
     }
+}
+
+#[test]
+fn verified_archive_allows_label_drift_but_preserves_model_floors() {
+    let (mut fx, mut input) = codex();
+    input.node.harnesses[0].bundle.as_mut().unwrap().version = "0.166.0".into();
+    refuses(&fx, &input, "harness_model_unsupported");
+    fx.intelligence.candidates[0].model = "model-a".into();
+    input.observations[0].scope.model = Some("model-a".into());
+    assert_eq!(
+        select(&fx, &input).unwrap().resolved.unwrap().choice.model,
+        "model-a"
+    );
+    input.node.harnesses[0]
+        .bundle
+        .as_mut()
+        .unwrap()
+        .bundle_digest = Some("f".repeat(64));
+    refuses(&fx, &input, "harness_bundle_unavailable");
 }
 
 #[test]

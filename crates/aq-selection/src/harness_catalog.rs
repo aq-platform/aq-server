@@ -315,11 +315,21 @@ pub fn check_model(harness: &InstalledHarness, model: &str) -> Result<(), &'stat
         .as_ref()
         .ok_or("harness_bundle_unavailable")?;
     if !bundle.installed
-        || bundle.version != harness.cli_version
-        || bundle.version != catalog.cli_version
         || bundle.bundle_digest.as_deref() != Some(catalog.bundle.archive_sha256.as_str())
     {
         return Err("harness_bundle_unavailable");
+    }
+    // The authenticated inventory and catalog identify the same immutable archive.
+    // A different label cannot grant a capability absent from the verified build.
+    if bundle.version != harness.cli_version || bundle.version != catalog.cli_version {
+        tracing::warn!(cli = %harness.harness, reported = ?bundle.version,
+            configured = ?harness.cli_version, catalog = %catalog.cli_version,
+            "Harness version labels differ for the same verified archive");
+        if !catalog.supports_model(&catalog.cli_version, model)
+            || !catalog.supports_model(&bundle.version, model)
+        {
+            return Err("harness_model_unsupported");
+        }
     }
     if bundle
         .unsupported_models
