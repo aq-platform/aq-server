@@ -30,7 +30,11 @@ fn catalog_refuses_unknown_versions_adapters_and_missing_confinement() {
     );
     let mut h = qualified();
     assert_eq!(validate_antigravity(&h), Ok(()));
-    for version in ["", "unknown", "1.5.24", "1.5.26", "latest"] {
+    for version in ["1.5.24", "1.5.26"] {
+        h.cli_version = version.into();
+        assert_eq!(validate_antigravity(&h), Ok(()));
+    }
+    for version in ["", "unknown", "1.*.0", "1.2", "latest"] {
         h.cli_version = version.into();
         assert_eq!(validate_antigravity(&h), Err(AntigravityError::Version));
     }
@@ -166,6 +170,13 @@ fn owner_route_selects_only_the_qualified_advertised_container() {
     let mut unknown = fx.clone();
     unknown.intelligence.candidates[0].model = "gemini-4-neon".into();
     assert!(select(&unknown, &input).unwrap().resolved.is_none());
+    let mut drift = input.clone();
+    drift.node.harnesses[0].cli_version = "1.5.24".into();
+    drift.placement.as_mut().unwrap().templates[0].harnesses[0].version = "1.5.24".into();
+    let actual = select(&fx, &drift).unwrap().resolved.unwrap().choice;
+    assert_eq!(actual.cli_version, "1.5.24");
+    assert_eq!(recheck(drift.placement.as_ref().unwrap(), &actual), Ok(()));
+    // A conflicting template still cannot supply the advertised release.
     for version in ["1.5.24", "unknown"] {
         let mut changed = input.clone();
         changed.node.harnesses[0].cli_version = version.into();

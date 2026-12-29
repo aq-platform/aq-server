@@ -225,7 +225,11 @@ pub fn recheck(placement: &Placement, choice: &ConcreteChoice) -> Result<(), &'s
         if !container_only(placement.backend) {
             return Err("antigravity_confinement_unqualified");
         }
-        if choice.cli_version != crate::harness_catalog::ANTIGRAVITY_VERSION {
+        if !crate::harness_catalog::concrete_release(
+            "antigravity",
+            &choice.cli_version,
+            crate::harness_catalog::ANTIGRAVITY_VERSION,
+        ) {
             return Err("antigravity_version_unqualified");
         }
         if choice.adapter.id.as_str() != crate::harness_catalog::ANTIGRAVITY_ADAPTER {
@@ -233,7 +237,11 @@ pub fn recheck(placement: &Placement, choice: &ConcreteChoice) -> Result<(), &'s
         }
     }
     if choice.harness == "opencode" {
-        if choice.cli_version != crate::harness_catalog::OPENCODE_VERSION {
+        if !crate::harness_catalog::concrete_release(
+            "opencode",
+            &choice.cli_version,
+            crate::harness_catalog::OPENCODE_VERSION,
+        ) {
             return Err("opencode_version_unqualified");
         }
         if choice.adapter.id.as_str() != crate::harness_catalog::OPENCODE_ADAPTER {

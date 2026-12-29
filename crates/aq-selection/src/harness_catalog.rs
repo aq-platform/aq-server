@@ -56,9 +56,28 @@ pub enum HarnessCatalogError {
     RouteUnqualified,
 }
 
-/// Unknown versions are never inferred compatible with the qualified pin.
+/// Version drift is advisory. Selection checks archive identity and model support separately.
+pub(crate) fn concrete_release(harness: &str, reported: &str, expected: &str) -> bool {
+    if reported == expected {
+        return true;
+    }
+    let mut parts = reported.split('.');
+    if parts.clone().count() != 3
+        || !parts.all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    tracing::warn!(
+        harness,
+        reported,
+        expected,
+        "CLI release differs from catalog"
+    );
+    true
+}
+
 pub fn validate_opencode(harness: &InstalledHarness) -> Result<(), HarnessCatalogError> {
-    if harness.cli_version != OPENCODE_VERSION {
+    if !concrete_release("opencode", &harness.cli_version, OPENCODE_VERSION) {
         return Err(HarnessCatalogError::VersionUnqualified);
     }
     if harness.adapter.id.as_str() != OPENCODE_ADAPTER {
@@ -120,7 +139,7 @@ pub enum AntigravityError {
     Route,
 }
 pub fn validate_antigravity(h: &InstalledHarness) -> Result<(), AntigravityError> {
-    if h.cli_version != ANTIGRAVITY_VERSION {
+    if !concrete_release("antigravity", &h.cli_version, ANTIGRAVITY_VERSION) {
         return Err(AntigravityError::Version);
     }
     if h.adapter.id.as_str() != ANTIGRAVITY_ADAPTER {
@@ -315,11 +334,21 @@ pub fn check_model(harness: &InstalledHarness, model: &str) -> Result<(), &'stat
         .as_ref()
         .ok_or("harness_bundle_unavailable")?;
     if !bundle.installed
-        || bundle.version != harness.cli_version
-        || bundle.version != catalog.cli_version
         || bundle.bundle_digest.as_deref() != Some(catalog.bundle.archive_sha256.as_str())
     {
         return Err("harness_bundle_unavailable");
+    }
+    // The authenticated inventory and catalog identify the same immutable archive.
+    // A different label cannot grant a capability absent from the verified build.
+    if bundle.version != harness.cli_version || bundle.version != catalog.cli_version {
+        tracing::warn!(cli = %harness.harness, reported = ?bundle.version,
+            configured = ?harness.cli_version, catalog = %catalog.cli_version,
+            "Harness version labels differ for the same verified archive");
+        if !catalog.supports_model(&catalog.cli_version, model)
+            || !catalog.supports_model(&bundle.version, model)
+        {
+            return Err("harness_model_unsupported");
+        }
     }
     if bundle
         .unsupported_models
