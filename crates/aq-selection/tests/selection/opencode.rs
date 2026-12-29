@@ -126,6 +126,13 @@ fn owner_route_selects_only_the_qualified_advertised_container() {
         ("opencode", "openai", OPENCODE_VERSION)
     );
     assert_eq!(recheck(input.placement.as_ref().unwrap(), &choice), Ok(()));
+    let mut drift = input.clone();
+    drift.node.harnesses[0].cli_version = "1.18.34".into();
+    drift.placement.as_mut().unwrap().templates[0].harnesses[0].version = "1.18.34".into();
+    let actual = select(&fx, &drift).unwrap().resolved.unwrap().choice;
+    assert_eq!(actual.cli_version, "1.18.34");
+    assert_eq!(recheck(drift.placement.as_ref().unwrap(), &actual), Ok(()));
+    // A conflicting template still cannot supply the advertised release.
     for version in ["1.18.34", "unknown"] {
         let mut changed = input.clone();
         changed.node.harnesses[0].cli_version = version.into();
