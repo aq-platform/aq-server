@@ -341,6 +341,13 @@ def permission_contract():
     return permissions, permission_digest
 
 
+def worker_recipe(builder, definition):
+    # Image and mounted bundle recipes share an id but have distinct versions.
+    ref = builder.raw(definition["id"], definition["body"], definition.get("version", "1"))
+    require(ref["digest"] == definition["digest"], "recipe digest")
+    return ref
+
+
 def define_runtime(b, node, permission_digest):
     scope, template = node.scope, node.template
     host, client, tmux = node.host, node.client, node.tmux
@@ -364,8 +371,7 @@ def define_runtime(b, node, permission_digest):
             "result-local bodies differ from the pinned aq-worker")
     b.raw("aq.agent-result-local", contract_body)
     b.raw("aq.agent-result-startup", startup_body)
-    recipe = b.raw(worker_defs["recipe"]["id"], worker_defs["recipe"]["body"])
-    require(recipe["digest"] == worker_defs["recipe"]["digest"], "recipe digest")
+    recipe = worker_recipe(b, worker_defs["recipe"])
     client_manifest = {"schema_version": 1, "profile": "aq-agent-result-client-named-readonly-v1",
                        "contract": contract, "environment": environment,
                        "executable": {"path": client["path"], "artifact": client["artifact"]},

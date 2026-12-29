@@ -230,3 +230,46 @@ pub(super) async fn check_base_download(h: &Harness, socket: &std::path::Path, r
         StatusCode::FORBIDDEN
     );
 }
+
+impl WorkerBundle {
+    /// Import exactly the three files the isolated game driver validated.
+    pub(super) async fn play(h: &mut Harness, root: &std::path::Path) -> Self {
+        let worker = tempfile::tempdir().unwrap();
+        let seed = worker.path().join("seed");
+        let original = root.join("work");
+        git_cmd(
+            worker.path(),
+            &["clone", "--no-local", original.to_str().unwrap(), "seed"],
+        )
+        .await;
+        let base = git_cmd(&seed, &["rev-parse", "HEAD"]).await;
+        for file in ["gate.gd", "gate.tscn", "project.godot"] {
+            std::fs::copy(original.join(file), seed.join(file)).unwrap();
+        }
+        assert_eq!(git_cmd(&seed, &["diff", "--name-only"]).await, "gate.gd");
+        git_cmd(
+            &seed,
+            &["commit", "-am", "Fix the gate collision after opening"],
+        )
+        .await;
+        let source = git_cmd(&seed, &["rev-parse", "HEAD"]).await;
+        let transfer = format!("refs/aq-git/transfers/{}", h.manifest.artifact_id);
+        git_cmd(&seed, &["update-ref", &transfer, &source]).await;
+        let bundle = worker.path().join("play.bundle");
+        git_cmd(
+            &seed,
+            &["bundle", "create", bundle.to_str().unwrap(), &transfer],
+        )
+        .await;
+        let bytes = std::fs::read(bundle).unwrap();
+        let result = Self {
+            worker,
+            seed,
+            base,
+            source,
+            bytes,
+        };
+        result.bind(h).await;
+        result
+    }
+}

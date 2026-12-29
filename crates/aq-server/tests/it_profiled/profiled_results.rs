@@ -244,7 +244,11 @@ async fn prepare_before_start(
         task_observation: if pilot {
             task_context.clone()
         } else {
-            artifact("synthetic-task-observation", b"graph-context")
+            // Also support a real ContextSnapshot digest in the agent-channel fixture.
+            ArtifactRef {
+                digest: serde_json::from_value(json!(f.profiled.graph.context_digest)).unwrap(),
+                ..artifact("synthetic-task-observation", b"graph-context")
+            }
         },
         task_context,
         selection_digest,

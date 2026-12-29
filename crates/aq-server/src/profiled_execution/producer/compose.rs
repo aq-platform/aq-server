@@ -209,6 +209,17 @@ pub async fn compile(
             }
         }
     };
+    #[cfg(feature = "project_environments")]
+    if !aq_project_policy::environments::workstation_allowed(
+        binding,
+        node,
+        execution.environment.as_deref(),
+        &environment,
+    ) {
+        return Err(refused(
+            "trusted game execution requires exact workstation environment and exclusive node",
+        ));
+    }
     if !binding.allowed_environments.contains(&environment) {
         return Err(refused("environment not allowed by project"));
     }

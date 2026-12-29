@@ -101,6 +101,28 @@ pub fn place(
     })
 }
 
+/// This profile executes project code under a Windows user. A route, a default,
+/// a predecessor or an alternative selected for a service cannot authorize it.
+pub fn workstation_allowed(
+    binding: &ProjectBinding,
+    node: uuid::Uuid,
+    pin: Option<&str>,
+    chosen: &str,
+) -> bool {
+    let live = |s: &str| s.split('@').next() == Some("aq-workstation-godot-live-v1");
+    if !live(chosen) && !pin.is_some_and(live) {
+        return true;
+    }
+    pin == Some(chosen)
+        && chosen
+            .split_once('@')
+            .is_some_and(|(_, v)| !v.is_empty() && !v.contains('@'))
+        && !binding.allow_enrolled_nodes
+        && binding.allowed_worker_groups.is_empty()
+        && binding.allowed_node_ids == [node]
+        && binding.allowed_environments.iter().any(|e| e == chosen)
+}
+
 /// A durable workspace service requirement can make the former environment
 /// unusable. Only that service, not arbitrary task metadata, permits an
 /// alternative to an existing pin. All capabilities still have to be present.
@@ -136,6 +158,20 @@ mod tests {
         b.allowed_environments = vec!["rust".into(), "web".into(), "full".into()];
         b.default_environment = default.map(Into::into);
         b
+    }
+    #[test]
+    fn workstation_requires_exact_pin_and_exclusive_node() {
+        let mut b = binding(None);
+        let node = b.allowed_node_ids[0];
+        let e = "aq-workstation-godot-live-v1@1";
+        b.allowed_environments.push(e.into());
+        assert!(workstation_allowed(&b, node, Some(e), e));
+        assert!(!workstation_allowed(&b, node, None, e));
+        assert!(!workstation_allowed(&b, node, Some(e), "rust"));
+        assert!(!workstation_allowed(&b, uuid::Uuid::nil(), Some(e), e));
+        b.allow_enrolled_nodes = true;
+        assert!(!workstation_allowed(&b, node, Some(e), e));
+        assert!(workstation_allowed(&b, node, None, "rust"));
     }
     fn provides(environment: &str) -> Vec<String> {
         let labels: &[&str] = match environment {
